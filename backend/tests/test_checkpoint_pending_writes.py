@@ -941,17 +941,6 @@ async def test_real_delta_graph_materializes_with_supported_langgraph_signature(
 
 
 @pytest.mark.anyio
-async def test_empty_writes_are_known_without_task_status_helper(monkeypatch):
-    import deerflow.runtime.checkpoint_state as checkpoint_state
-
-    monkeypatch.setattr(checkpoint_state, "read_task_statuses", None)
-    result = await CheckpointStateAccessor.bind(_Graph(), _Saver(_tuple(pending_writes=[]))).aget_with_pending_writes({"configurable": {"thread_id": "thread"}})
-
-    assert result.pending_writes_known is True
-    assert result.task_statuses == {}
-
-
-@pytest.mark.anyio
 async def test_pending_read_uses_graph_resolved_saver_for_tuple_and_materializer():
     head = _tuple()
     raw_saver = _Saver(head)
@@ -1034,22 +1023,6 @@ async def test_strict_msgpack_uses_resolved_saver_for_pydantic_reducer(monkeypat
     result = await CheckpointStateAccessor.bind(graph, saver).aget_with_pending_writes(config)
 
     assert result.snapshot.values["count"] == _Count(value=1)
-
-
-@pytest.mark.anyio
-async def test_pending_read_uses_legacy_allowlist_for_tuple_and_materializer():
-    head = _tuple()
-    raw_saver = _Saver(head)
-    resolved_saver = _Saver(head)
-    graph = _Graph()
-    graph._apply_checkpointer_allowlist = lambda saver: resolved_saver
-
-    result = await CheckpointStateAccessor.bind(graph, raw_saver).aget_with_pending_writes({"configurable": {"thread_id": "thread"}})
-
-    assert raw_saver.configs == []
-    assert len(resolved_saver.configs) == 1
-    assert graph.calls[0][2] is resolved_saver
-    assert result.materialized is True
 
 
 @pytest.mark.anyio

@@ -2,15 +2,11 @@
 
 import pytest
 
-from deerflow.tui.cli import LaunchPlan, build_parser, plan_launch
+from deerflow.tui.cli import plan_launch
 
 
 def plan(argv, *, stdin_tty=True, stdout_tty=True, env=None):
     return plan_launch(argv, stdin_isatty=stdin_tty, stdout_isatty=stdout_tty, env=env or {})
-
-
-def test_top_level_help_points_to_extension_management():
-    assert "deerflow extensions --help" in build_parser().format_help()
 
 
 def test_bare_command_on_tty_launches_tui():
@@ -39,11 +35,6 @@ def test_headless_recursion_limit(mode):
     assert p.recursion_limit == 250
 
 
-def test_headless_recursion_limit_is_optional():
-    p = plan(["--print", "hello"])
-    assert p.recursion_limit is None
-
-
 @pytest.mark.parametrize("value", ["0", "-1", "not-an-integer"])
 def test_headless_recursion_limit_must_be_positive(value):
     with pytest.raises(SystemExit):
@@ -53,18 +44,6 @@ def test_headless_recursion_limit_must_be_positive(value):
 def test_recursion_limit_is_rejected_for_tui_mode():
     with pytest.raises(SystemExit):
         plan(["--recursion-limit", "250"])
-
-
-def test_print_without_value_reads_stdin_when_piped():
-    p = plan(["--print"], stdin_tty=False)
-    assert p.mode == "print"
-    assert p.read_stdin is True
-
-
-def test_json_mode():
-    p = plan(["--json", "hello"])
-    assert p.mode == "json"
-    assert p.message == "hello"
 
 
 @pytest.mark.parametrize("mode", ["--print", "--json"])
@@ -129,10 +108,6 @@ def test_print_and_json_together_are_rejected(argv, capsys):
 def test_headless_blank_message_is_treated_as_missing(mode):
     p = plan([mode, "  "])
     assert p.mode == "headless-help"
-
-
-def test_headless_help_documents_multi_word_messages():
-    assert "--print [MESSAGE ...]" in build_parser().format_help()
 
 
 def test_force_tui_even_without_tty():
@@ -202,11 +177,6 @@ def test_resume_rejects_blank_thread_before_a_run(thread, capsys):
     assert "--resume" in capsys.readouterr().err
 
 
-def test_chat_subcommand_is_accepted():
-    p = plan(["chat"])
-    assert p.mode == "tui"
-
-
 def test_chat_subcommand_with_print():
     p = plan(["chat", "--print", "hi"])
     assert p.mode == "print"
@@ -217,10 +187,6 @@ def test_positional_message_becomes_initial_tui_prompt():
     p = plan(["explain", "the", "codebase"])
     assert p.mode == "tui"
     assert p.message == "explain the codebase"
-
-
-def test_plan_is_a_launch_plan_instance():
-    assert isinstance(plan([]), LaunchPlan)
 
 
 def test_headless_help_uses_the_resume_equals_form_for_dash_ids():

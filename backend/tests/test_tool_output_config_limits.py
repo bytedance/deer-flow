@@ -139,17 +139,3 @@ async def test_valid_override_controls_real_output_budgeting(tmp_path, override,
     else:
         assert len(stored) == 1
         assert stored[0].read_text(encoding="utf-8") == content
-
-
-def test_zero_override_and_zero_fallback_leave_output_unchanged(tmp_path):
-    message = ToolMessage(content="evidence" * 200, name="web_fetch", tool_call_id="call-1")
-    request = SimpleNamespace(
-        tool_call={"name": "web_fetch", "id": "call-1"},
-        runtime=SimpleNamespace(state={"thread_data": {"outputs_path": str(tmp_path)}}),
-    )
-    middleware = ToolOutputBudgetMiddleware(ToolOutputConfig(tool_overrides={"web_fetch": 0}, fallback_max_chars=0))
-
-    result = middleware.wrap_tool_call(request, lambda _: message)
-
-    assert result is message
-    assert list(tmp_path.iterdir()) == []

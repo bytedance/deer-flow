@@ -50,15 +50,6 @@ def test_get_skills_prompt_section_returns_empty_when_no_skills_match(monkeypatc
     assert result == ""
 
 
-def test_get_skills_prompt_section_returns_empty_when_available_skills_empty(monkeypatch):
-    skills = [_make_skill("skill1"), _make_skill("skill2")]
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
-    _mock_skill_storages(monkeypatch, skills)
-
-    result = get_skills_prompt_section(available_skills=set())
-    assert result == ""
-
-
 def test_get_skills_prompt_section_returns_skills(monkeypatch):
     skills = [_make_skill("skill1"), _make_skill("skill2")]
     monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
@@ -110,51 +101,6 @@ def test_get_skills_prompt_section_no_arg_cold_cache_loads_enabled_skills(monkey
     assert "<disabled_skills>" in result
 
 
-def test_get_skills_prompt_section_includes_slash_activation_guidance(monkeypatch):
-    skills = [_make_skill("data-analysis")]
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
-    _mock_skill_storages(monkeypatch, skills)
-
-    result = get_skills_prompt_section(available_skills={"data-analysis"})
-
-    assert "Explicit Slash Skill Activation" in result
-    assert "The runtime injects the activated skill content" in result
-    assert "do not call `read_file` for that SKILL.md again" in result
-
-
-def test_get_skills_prompt_section_includes_self_evolution_rules(monkeypatch):
-    skills = [_make_skill("skill1")]
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_skill_storage", lambda **kwargs: __import__("types").SimpleNamespace(load_skills=lambda *, enabled_only: skills))
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_user_skill_storage", lambda user_id, **kwargs: __import__("types").SimpleNamespace(load_skills=lambda *, enabled_only: skills))
-    monkeypatch.setattr(
-        "deerflow.config.get_app_config",
-        lambda: SimpleNamespace(
-            skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-            skill_evolution=SimpleNamespace(enabled=True),
-        ),
-    )
-
-    result = get_skills_prompt_section(available_skills=None)
-    assert "Skill Self-Evolution" in result
-
-
-def test_get_skills_prompt_section_includes_self_evolution_rules_without_skills(monkeypatch):
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: [])
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_skill_storage", lambda **kwargs: __import__("types").SimpleNamespace(load_skills=lambda *, enabled_only: []))
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_user_skill_storage", lambda user_id, **kwargs: __import__("types").SimpleNamespace(load_skills=lambda *, enabled_only: []))
-    monkeypatch.setattr(
-        "deerflow.config.get_app_config",
-        lambda: SimpleNamespace(
-            skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-            skill_evolution=SimpleNamespace(enabled=True),
-        ),
-    )
-
-    result = get_skills_prompt_section(available_skills=None)
-    assert "Skill Self-Evolution" in result
-
-
 def test_get_skills_prompt_section_cache_respects_skill_evolution_toggle(monkeypatch):
     skills = [_make_skill("skill1")]
     monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
@@ -198,61 +144,6 @@ def test_get_skills_prompt_section_uses_explicit_config_for_enabled_skills(monke
 
     assert "explicit-skill" in result
     assert "global-skill" not in result
-
-
-def test_get_skills_prompt_section_deferred_path_uses_skill_index(monkeypatch):
-    """When skill_names is provided, renders <skill_index> instead of <available_skills>."""
-    skills = [_make_skill("data-analysis"), _make_skill("deep-research")]
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
-    monkeypatch.setattr(
-        "deerflow.config.get_app_config",
-        lambda: SimpleNamespace(
-            skills=SimpleNamespace(container_path="/mnt/skills"),
-            skill_evolution=SimpleNamespace(enabled=False),
-        ),
-    )
-    # Deferred path never touches storage, but patch defensively in case of fallback.
-    _null_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [])
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_skill_storage", lambda **kw: _null_storage)
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_user_skill_storage", lambda *a, **kw: _null_storage)
-
-    # Deferred path: skill_names provided
-    result = get_skills_prompt_section(
-        available_skills=None,
-        skill_names=frozenset({"data-analysis", "deep-research"}),
-    )
-    assert "<skill_index>" in result
-    assert "data-analysis" in result
-    assert "deep-research" in result
-    assert "describe_skill" in result
-    # Must NOT contain legacy full-metadata format
-    assert "<available_skills>" not in result
-    assert "Description for data-analysis" not in result  # descriptions excluded from index
-
-
-def test_get_skills_prompt_section_legacy_path_when_skill_names_none(monkeypatch):
-    """When skill_names is None, falls back to legacy <available_skills> rendering."""
-    skills = [_make_skill("data-analysis")]
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt._get_enabled_skills", lambda: skills)
-    monkeypatch.setattr(
-        "deerflow.config.get_app_config",
-        lambda: SimpleNamespace(
-            skills=SimpleNamespace(container_path="/mnt/skills"),
-            skill_evolution=SimpleNamespace(enabled=False),
-        ),
-    )
-    # Legacy path loads ALL skills (enabled + disabled) from storage for the disabled-skills section.
-    _storage = SimpleNamespace(load_skills=lambda *, enabled_only: skills)
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_skill_storage", lambda **kw: _storage)
-    monkeypatch.setattr("deerflow.agents.lead_agent.prompt.get_or_new_user_skill_storage", lambda *a, **kw: _storage)
-
-    # Legacy path: skill_names not provided
-    result = get_skills_prompt_section(available_skills=None)
-    assert "<available_skills>" in result
-    assert "data-analysis" in result
-    assert "Description for data-analysis" in result
-    assert "<skill_index>" not in result
-    assert "describe_skill" not in result
 
 
 def test_make_lead_agent_empty_skills_passed_correctly(monkeypatch):

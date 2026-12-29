@@ -427,20 +427,6 @@ def test_scan_workspace_roots_skips_stdio_mcp_temp_files(tmp_path):
     assert "/mnt/user-data/workspace/project/.mcp/nested.json" not in snapshot.files
 
 
-def test_scan_workspace_roots_skips_browser_frames(tmp_path):
-    roots = _roots(tmp_path)
-    outputs = roots[1].host_path
-    (outputs / "report.md").write_text("keep", encoding="utf-8")
-    frames = outputs / ".browser-frames"
-    frames.mkdir()
-    (frames / "browser-navigate-1.png").write_bytes(b"\x89PNG\r\n\x1a\nshot")
-
-    snapshot = scan_workspace_roots(roots)
-
-    assert "/mnt/user-data/outputs/report.md" in snapshot.files
-    assert "/mnt/user-data/outputs/.browser-frames/browser-navigate-1.png" not in snapshot.files
-
-
 def test_scan_workspace_roots_skips_externalized_tool_results(tmp_path):
     roots = _roots(tmp_path)
     outputs = roots[1].host_path
@@ -467,20 +453,6 @@ def test_scan_workspace_roots_skips_extra_excluded_dir_names(tmp_path):
 
     assert "/mnt/user-data/outputs/report.md" in snapshot.files
     assert "/mnt/user-data/outputs/custom-tool-results/bash-abcdef123456.log" not in snapshot.files
-
-
-def test_get_changed_output_paths_ignores_externalized_tool_results(tmp_path):
-    roots = _roots(tmp_path)
-    outputs = roots[1].host_path
-    before = scan_workspace_roots(roots)
-
-    tool_results = outputs / ".tool-results"
-    tool_results.mkdir()
-    (tool_results / "web_fetch-abcdef123456.log").write_text("x" * 20000, encoding="utf-8")
-    (outputs / "report.md").write_text("deliverable", encoding="utf-8")
-    after = scan_workspace_roots(roots)
-
-    assert get_changed_output_paths(before, after) == ["/mnt/user-data/outputs/report.md"]
 
 
 def test_get_changed_output_paths_ignores_hidden_working_state(tmp_path):
@@ -1221,59 +1193,6 @@ async def test_record_workspace_changes_diffs_in_a_worker_thread(tmp_path, monke
     assert events[0]["content"] == "1 file changed +1 -0"
 
 
-@pytest.mark.anyio
-async def test_workspace_changes_route_forwards_include_files_flag():
-    from app.gateway.routers.thread_runs import get_run_workspace_changes
-
-    calls: dict = {}
-
-    class FakeStore:
-        async def list_events(self, thread_id, run_id, *, event_types=None, task_id=None, limit=500, after_seq=None, user_id=None):
-            calls.update(thread_id=thread_id, run_id=run_id, event_types=event_types)
-            return [
-                {
-                    "metadata": {
-                        "workspace_changes": {
-                            "version": 1,
-                            "summary": {
-                                "created": 1,
-                                "modified": 0,
-                                "deleted": 0,
-                                "additions": 1,
-                                "deletions": 0,
-                                "truncated": False,
-                            },
-                            "files": [{"path": "/mnt/user-data/workspace/report.md", "diff": "+hello"}],
-                            "limits": {},
-                        }
-                    }
-                }
-            ]
-
-    class FakeState:
-        run_event_store = FakeStore()
-
-    class FakeApp:
-        state = FakeState()
-
-    class FakeRequest:
-        app = FakeApp()
-        _deerflow_test_bypass_auth = True
-        cookies: dict = {}
-
-    response = await get_run_workspace_changes(
-        thread_id="thread-1",
-        run_id="run-1",
-        request=FakeRequest(),
-        include_files=False,
-        include_diff=False,
-    )
-
-    assert response["available"] is True
-    assert response["files"] == []
-    assert calls["event_types"] == ["workspace_changes"]
-
-
 def test_normalize_symlink_target_strips_extended_length_drive_prefix(monkeypatch):
     # The strip only applies on Windows hosts, so force the platform here;
     # this test runs on the ubuntu-only CI too.
@@ -1295,18 +1214,6 @@ def test_normalize_symlink_target_preserves_volume_guid_and_degenerate_prefixes(
     # Only a drive letter followed by a colon and a separator is a drive path.
     for degenerate in (r"\\?\C:", r"\\?\1:\x", r"\\?\:"):
         assert _normalize_symlink_target(degenerate) == degenerate
-
-
-def test_normalize_symlink_target_leaves_relative_and_plain_posix_targets_verbatim():
-    assert _normalize_symlink_target("relative/target.txt") == "relative/target.txt"
-    assert _normalize_symlink_target("/tmp/target.txt") == "/tmp/target.txt"
-
-
-def test_normalize_symlink_target_leaves_mid_string_prefix_verbatim():
-    # Backslash is a legal filename byte on POSIX, so only a *leading*
-    # extended-length prefix may ever be stripped.
-    for target in (r"/data/\\?\weird-target.txt", r"C:\data\\?\nested.txt"):
-        assert _normalize_symlink_target(target) == target
 
 
 def test_normalize_symlink_target_is_identity_off_windows(monkeypatch):

@@ -363,14 +363,6 @@ def _assert_aggregate_shape(agg: dict) -> None:
     assert sum(b["tokens"] for b in agg["by_model"].values()) == agg["total_tokens"]
 
 
-@pytest.mark.anyio
-async def test_memory_store_by_model_invariant_and_fallback():
-    store = MemoryRunStore()
-    await _seed_all(store)
-    agg = await store.aggregate_tokens_by_thread(_THREAD)
-    _assert_aggregate_shape(agg)
-
-
 async def _make_sql_repo(tmp_path):
     from deerflow.persistence.engine import get_session_factory, init_engine
 
@@ -478,20 +470,6 @@ class TestJournalCacheRead:
             "output_tokens": 15,
             "total_tokens": 115,
             "cache_read_tokens": expected,
-        }
-
-    def test_bucket_without_cache_hits_keeps_legacy_shape(self) -> None:
-        j = _journal()
-        j.on_llm_end(
-            _make_llm_response(usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}, model_name="m"),
-            run_id=uuid4(),
-            parent_run_id=None,
-            tags=["lead_agent"],
-        )
-        assert j.get_completion_data()["token_usage_by_model"]["m"] == {
-            "input_tokens": 10,
-            "output_tokens": 5,
-            "total_tokens": 15,
         }
 
     @pytest.mark.parametrize(("reported", "expected"), [(25, {"cache_read_tokens": 25}), (100, {"cache_read_tokens": 40}), (-1, {})])

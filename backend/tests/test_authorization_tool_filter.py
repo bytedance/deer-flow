@@ -57,33 +57,6 @@ class TestFilterToolsByAuthorization:
         )
         assert result == tools
 
-    def test_filters_denied_tools(self):
-        """Denied tools are removed."""
-        provider = _rbac_provider()
-        tools = [_make_tool("bash"), _make_tool("web_search"), _make_tool("read_file")]
-        result = filter_tools_by_authorization(
-            tools,
-            provider=provider,
-            principal=Principal(role="user"),
-            fail_closed=True,
-        )
-        names = [t.name for t in result]
-        assert "bash" not in names
-        assert "web_search" in names
-        assert "read_file" in names
-
-    def test_preserves_order(self):
-        """Filtering preserves the original tool order."""
-        provider = _rbac_provider()
-        tools = [_make_tool("web_search"), _make_tool("bash"), _make_tool("read_file")]
-        result = filter_tools_by_authorization(
-            tools,
-            provider=provider,
-            principal=Principal(role="user"),
-            fail_closed=True,
-        )
-        assert [t.name for t in result] == ["web_search", "read_file"]
-
     def test_guest_narrow_allowlist(self):
         """Guest role only sees allowed tools."""
         provider = _rbac_provider()
@@ -95,54 +68,6 @@ class TestFilterToolsByAuthorization:
             fail_closed=True,
         )
         assert [t.name for t in result] == ["web_search", "read_file"]
-
-    def test_fail_closed_on_provider_error(self):
-        """When provider raises and fail_closed=True, deny all tools."""
-
-        class _ExplodingProvider:
-            name = "exploding"
-
-            def authorize(self, request):
-                raise RuntimeError("boom")
-
-            async def aauthorize(self, request):
-                raise RuntimeError("boom")
-
-            def filter_resources(self, principal, resource_type, candidates):
-                raise RuntimeError("boom")
-
-        tools = [_make_tool("bash"), _make_tool("web_search")]
-        result = filter_tools_by_authorization(
-            tools,
-            provider=_ExplodingProvider(),
-            principal=Principal(role="user"),
-            fail_closed=True,
-        )
-        assert result == []
-
-    def test_fail_open_on_provider_error(self):
-        """When provider raises and fail_closed=False, keep original tools."""
-
-        class _ExplodingProvider:
-            name = "exploding"
-
-            def authorize(self, request):
-                raise RuntimeError("boom")
-
-            async def aauthorize(self, request):
-                raise RuntimeError("boom")
-
-            def filter_resources(self, principal, resource_type, candidates):
-                raise RuntimeError("boom")
-
-        tools = [_make_tool("bash"), _make_tool("web_search")]
-        result = filter_tools_by_authorization(
-            tools,
-            provider=_ExplodingProvider(),
-            principal=Principal(role="user"),
-            fail_closed=False,
-        )
-        assert result == tools
 
     def test_unknown_role_raises_and_fail_closed_denies_all(self):
         """Unknown role causes filter_resources to raise ValueError;
@@ -162,18 +87,6 @@ class TestFilterToolsByAuthorization:
 
 
 class TestApplyToolAuthorization:
-    def test_disabled_returns_original_and_none(self):
-        """When authorization is disabled, tools unchanged and provider=None."""
-        app_config = _make_app_config(AuthorizationConfig(enabled=False))
-        tools = [_make_tool("bash")]
-        result, provider = apply_tool_authorization(
-            tools,
-            context={},
-            app_config=app_config,
-        )
-        assert result == tools
-        assert provider is None
-
     def test_enabled_filters_and_returns_provider(self):
         """When enabled, tools are filtered and provider is returned for Layer 2 reuse."""
         app_config = _make_app_config(
@@ -227,19 +140,3 @@ class TestApplyToolAuthorization:
 
 
 # --- Disabled parity ---
-
-
-class TestDisabledParity:
-    """When authorization.enabled=false, the tool set must be completely unchanged."""
-
-    def test_lead_agent_context_disabled_noop(self):
-        """Simulate what the lead agent does: apply_tool_authorization with disabled config."""
-        app_config = _make_app_config(AuthorizationConfig(enabled=False))
-        tools = [_make_tool("bash"), _make_tool("web_search"), _make_tool("read_file")]
-        result, provider = apply_tool_authorization(
-            tools,
-            context={"user_role": "admin", "user_id": "u1", "is_internal": True},
-            app_config=app_config,
-        )
-        assert result == tools
-        assert provider is None

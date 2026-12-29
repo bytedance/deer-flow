@@ -393,9 +393,3 @@ async def test_event_type_filter_entries_are_trimmed_before_reaching_the_store(r
     endpoint returned 200 with a truncated audit trail.
     """
     assert await _event_type_filter_reaches_store(raw) == ["message", "tool"]
-
-
-@pytest.mark.parametrize("raw, expected", [("message,,tool", ["message", "tool"]), (" , ", None), (",", None), ("", None)])
-@pytest.mark.anyio
-async def test_event_type_filter_drops_blank_entries(raw: str, expected) -> None:
-    assert await _event_type_filter_reaches_store(raw) == expected

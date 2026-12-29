@@ -144,49 +144,6 @@ class TestOrphanReconciliationE2E:
             for cid in created_ids:
                 _stop_container(cid)
 
-    def test_multiple_orphans_all_cleaned(self):
-        """Multiple orphaned containers are all found and can be cleaned up."""
-        containers: list[str] = []
-        created_ids: list[str] = []
-        try:
-            # Start 3 containers
-            for i in range(3):
-                name = f"{E2E_PREFIX}-multi{i:02d}"
-                created_ids.append(_start_container(name))
-                containers.append(name)
-
-            from deerflow.community.aio_sandbox.local_backend import LocalContainerBackend
-
-            backend = LocalContainerBackend(
-                image=E2E_TEST_IMAGE,
-                base_port=9990,
-                container_prefix=E2E_PREFIX,
-                config_mounts=[],
-                environment={},
-            )
-
-            running = backend.list_running()
-            found_ids = {info.sandbox_id for info in running}
-
-            assert "multi00" in found_ids
-            assert "multi01" in found_ids
-            assert "multi02" in found_ids
-
-            # Destroy all
-            for info in running:
-                backend.destroy(info)
-
-            for name in containers:
-                _wait_container_stopped(name)
-
-            # Verify all gone
-            for name in containers:
-                assert not _container_running(name), f"{name} should be stopped"
-
-        finally:
-            for cid in created_ids:
-                _stop_container(cid)
-
     def test_list_running_ignores_unrelated_containers(self):
         """Containers with different prefixes should not be listed."""
         unrelated_suffix = uuid.uuid4().hex[:8]

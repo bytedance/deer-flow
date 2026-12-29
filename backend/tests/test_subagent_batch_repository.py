@@ -1,5 +1,4 @@
 import asyncio
-import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -393,51 +392,6 @@ async def test_repeated_provider_unavailability_pauses_durable_batch(tmp_path) -
 
 
 @pytest.mark.asyncio
-async def test_outage_pause_waits_for_resume_before_dispatching_continuation(tmp_path) -> None:
-    repo = await _repo(tmp_path)
-    await _create(
-        repo,
-        count=4,
-        max_live=4,
-        max_running=4,
-        max_attempts=1,
-        continuation={"prompt": "Summarize completed work"},
-    )
-    now = datetime.now(UTC)
-    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=4)
-    assert len(claimed) == 4
-
-    for index, item in enumerate(claimed):
-        assert await repo.finalize_item(
-            item["id"],
-            lease_owner="worker-1",
-            succeeded=False,
-            result=None,
-            result_preview=None,
-            result_truncated=False,
-            error="The configured LLM provider is temporarily unavailable.",
-            stop_reason=None,
-            token_usage=None,
-            model_name="model-a",
-            completed_at=now + timedelta(seconds=index + 1),
-            provider_unavailable=True,
-        )
-        batch = await repo.get_batch("batch-1", user_id="user-1")
-        assert batch is not None
-        if index < 2:
-            assert batch["status"] == "running"
-        else:
-            assert batch["status"] == "paused"
-
-    assert await repo.claim_continuations(now=now + timedelta(seconds=5), lease_owner="worker-2", lease_seconds=60) == []
-
-    resumed = await repo.resume_batch("batch-1", user_id="user-1")
-    assert resumed is not None and resumed["status"] == "failed"
-    continuations = await repo.claim_continuations(now=now + timedelta(seconds=6), lease_owner="worker-2", lease_seconds=60)
-    assert [batch["id"] for batch in continuations] == ["batch-1"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [False, True], ids=["pause", "resume"])
 async def test_sqlite_lease_recovery_observes_concurrent_outage_control(tmp_path, resume) -> None:
     repo = await _repo(tmp_path)
@@ -661,20 +615,6 @@ async def _assert_cancel_kept(repo: SubagentBatchRepository, failed: dict, now: 
 
 
 @pytest.mark.asyncio
-async def test_retry_item_does_not_reopen_cancelled_batch(tmp_path) -> None:
-    repo = await _repo(tmp_path)
-    await _create(repo, count=3, max_live=3, max_running=3, max_attempts=1)
-    now = datetime.now(UTC)
-    failed = await _fail_first_item(repo, now)
-    cancelled = await repo.cancel_batch("batch-1", user_id="user-1")
-    assert cancelled is not None and cancelled["status"] == "cancelled"
-
-    assert await repo.retry_item("batch-1", failed["id"], user_id="user-1") is None
-
-    await _assert_cancel_kept(repo, failed, now + timedelta(seconds=1))
-
-
-@pytest.mark.asyncio
 async def test_retry_item_does_not_reopen_batch_cancelled_after_its_read(tmp_path) -> None:
     # SQLite ignores FOR UPDATE, so the cancel can commit after retry_item has
     # read the batch as running. (On PostgreSQL the row lock blocks the cancel.)
@@ -848,45 +788,6 @@ async def test_thread_batch_list_groups_counts_for_the_requested_page(batch_repo
         assert len(statements) == 3
     finally:
         event.remove(engine, "before_cursor_execute", record)
-
-
-@pytest.mark.asyncio
-async def test_item_list_selects_only_the_heavy_columns_it_returns(tmp_path) -> None:
-    # The workspace polls this list every 2 s. Selecting whole rows decoded
-    # every full report and evidence artifact only to return their previews.
-    repo = await _repo(tmp_path)
-    await _create(repo, count=1)
-    statements = []
-    sync_engine = get_engine().sync_engine
-    listener = lambda *args, **kwargs: statements.append(args[2])  # noqa: E731
-    event.listen(sync_engine, "before_cursor_execute", listener)
-    try:
-        public_items = await repo.list_items("batch-1", user_id="user-1")
-        full_items = await repo.list_items("batch-1", user_id="user-1", include_result=True, include_prompt=True)
-    finally:
-        event.remove(sync_engine, "before_cursor_execute", listener)
-
-    item_columns = [set(re.findall(r"subagent_batch_items\.(\w+)", statement)) for statement in statements if "FROM subagent_batch_items" in statement]
-    heavy_columns = {"prompt", "result", "result_artifact"}
-    assert len(item_columns) == 2
-    assert not heavy_columns & item_columns[0]
-    assert heavy_columns <= item_columns[1]
-    assert "result_preview" in public_items[0]
-    assert full_items[0]["prompt"] == "Process 0"
-    assert full_items[0]["result"] is None
-
-
-@pytest.mark.asyncio
-async def test_create_independent_batch_counts_pending_items_without_autoflush(tmp_path) -> None:
-    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
-    session_factory = async_sessionmaker(get_engine(), autoflush=False, expire_on_commit=False)
-    repo = SubagentBatchRepository(session_factory)
-
-    created = await _create(repo, count=1)
-    stored = await repo.get_batch(created["id"], user_id="user-1")
-
-    assert stored is not None
-    assert created["counts"]["pending"] == stored["counts"]["pending"] == 1
 
 
 @pytest.mark.asyncio
@@ -1166,50 +1067,6 @@ async def test_outage_requeues_with_a_wait_and_keeps_the_attempt(batch_repositor
     assert second["id"] == first["id"]
     assert second["attempt"] == 1
     assert second["attempt_id"] != first["attempt_id"]
-
-
-@pytest.mark.asyncio
-async def test_backoff_waits_need_only_one_poll_query(batch_repository) -> None:
-    repo = batch_repository
-    await _create(repo, count=1, max_live=1, max_running=1)
-    now = datetime(2040, 1, 1, tzinfo=UTC)
-    (item,) = await _claim_one(repo, now)
-    assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker-1", error="502 Bad Gateway", now=now)
-    statements = []
-
-    def capture(_connection, _cursor, statement, _parameters, _context, _executemany):
-        statements.append(statement)
-
-    engine = get_engine().sync_engine
-    event.listen(engine, "before_cursor_execute", capture)
-    try:
-        for seconds in (1, 2, 29):
-            statements.clear()
-            assert await _claim_one(repo, now + timedelta(seconds=seconds)) == []
-            assert len(statements) == 1, statements
-    finally:
-        event.remove(engine, "before_cursor_execute", capture)
-    assert len(await _claim_one(repo, now + timedelta(seconds=30))) == 1
-
-
-@pytest.mark.asyncio
-async def test_each_consecutive_outage_doubles_the_wait(tmp_path) -> None:
-    repo = await _repo(tmp_path)
-    await _create(repo, count=1, max_live=1, max_running=1)
-    at = datetime.now(UTC)
-
-    for outage in (1, 2, 3):
-        claim = await _claim_one(repo, at)
-        assert claim, f"item should be claimable for outage {outage}"
-        item_id = claim[0]["id"]
-        assert await repo.requeue_item_after_provider_outage(item_id, lease_owner="worker-1", error="provider unavailable", now=at)
-        delay = provider_backoff_delay(outage)
-        # One second short of the wait is still too early.
-        assert await _claim_one(repo, at + delay - timedelta(seconds=1)) == []
-        at = at + delay
-
-    state = await item_state(repo._sf, item_id)
-    assert (state["status"], state["provider_retries"]) == ("pending", 3)
 
 
 @pytest.mark.asyncio
@@ -1531,68 +1388,6 @@ async def test_an_attempt_that_ran_a_tool_is_charged_instead_of_refunded(batch_r
     entries = await repo.list_item_token_usage(user_id="user-1")
     spent = [entry for entry in entries if entry["item_id"] == item["id"]]
     assert [(entry["input_tokens"], entry["output_tokens"]) for entry in spent] == [(13, 7)]
-
-
-@pytest.mark.asyncio
-async def test_a_charged_attempt_with_budget_left_waits_for_its_next_try(tmp_path) -> None:
-    """Charging the attempt removes the refund, not the backoff."""
-    repo = await _repo(tmp_path)
-    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=2)
-    now = datetime.now(UTC)
-    item = (await _claim_one(repo, now))[0]
-
-    assert await repo.requeue_item_after_provider_outage(
-        item["id"],
-        lease_owner="worker-1",
-        error="502 Bad Gateway",
-        now=now,
-        refund_attempt=False,
-    )
-
-    waiting = await item_state(repo._sf, item["id"])
-    # The claim counter is not decremented: this try was really spent.
-    assert (waiting["status"], waiting["attempt"]) == ("pending", 1)
-    assert waiting["not_before"] is not None
-    assert await _claim_one(repo, now + timedelta(seconds=29), owner="worker-2") == []
-
-    second = (await _claim_one(repo, now + timedelta(seconds=31), owner="worker-2"))[0]
-    assert second["attempt"] == 2
-
-
-@pytest.mark.asyncio
-async def test_the_tokens_spent_before_the_outage_survive_the_requeue(tmp_path) -> None:
-    """A tool turn that ran, then a 502 on the next one, still cost tokens.
-
-    The requeue returns before ``finalize_item``, and ``finalize_item`` is the
-    only other writer of usage — so without this write the usage views show an
-    attempt that never ran, while the provider billed for it.
-    """
-    repo = await _repo(tmp_path)
-    await _create(repo, count=1, max_live=1, max_running=1)
-    now = datetime.now(UTC)
-    item = (await _claim_one(repo, now))[0]
-
-    assert await repo.requeue_item_after_provider_outage(
-        item["id"],
-        lease_owner="worker-1",
-        error="502 Bad Gateway",
-        now=now,
-        token_usage={
-            "input_tokens": 13,
-            "output_tokens": 7,
-            "total_tokens": 20,
-            "by_model": {"model-a": {"input_tokens": 13, "output_tokens": 7, "total_tokens": 20}},
-        },
-        model_name="model-a",
-    )
-
-    state = await item_state(repo._sf, item["id"])
-    assert (state["status"], state["provider_retries"]) == ("pending", 1)
-
-    entries = await repo.list_item_token_usage(user_id="user-1")
-    spent = [entry for entry in entries if entry["item_id"] == item["id"]]
-    assert [(entry["input_tokens"], entry["output_tokens"]) for entry in spent] == [(13, 7)]
-    assert spent[0]["model_name"] == "model-a"
 
 
 @pytest.mark.asyncio

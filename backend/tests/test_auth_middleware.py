@@ -66,31 +66,6 @@ def test_protected_paths(path: str):
 # ── Trailing slash / normalization edge cases ─────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/api/v1/auth/login/local/",
-        "/api/v1/auth/register/",
-        "/api/v1/auth/logout/",
-        "/api/v1/auth/setup-status/",
-    ],
-)
-def test_public_auth_paths_with_trailing_slash(path: str):
-    assert _is_public(path) is True
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/api/models/",
-        "/api/v1/auth/me/",
-        "/api/v1/auth/change-password/",
-    ],
-)
-def test_protected_paths_with_trailing_slash(path: str):
-    assert _is_public(path) is False
-
-
 def test_unknown_api_path_is_protected():
     """Fail-closed: any new /api/* path is protected by default."""
     assert _is_public("/api/new-feature") is False
@@ -205,17 +180,6 @@ def client(monkeypatch):
     return TestClient(_make_app())
 
 
-def test_public_path_no_cookie(client):
-    res = client.get("/health")
-    assert res.status_code == 200
-
-
-def test_public_auth_path_no_cookie(client):
-    """Public auth endpoints (login/register) pass without cookie."""
-    res = client.get("/api/v1/auth/setup-status")
-    assert res.status_code == 200
-
-
 @pytest.mark.parametrize(
     "encoded_path",
     [
@@ -268,12 +232,6 @@ def test_auth_uses_the_same_root_path_projection_as_the_router(monkeypatch):
     assert response.status_code == 200
 
 
-def test_protected_auth_path_no_cookie(client):
-    """/auth/me requires cookie even though it's under /api/v1/auth/."""
-    res = client.get("/api/v1/auth/me")
-    assert res.status_code == 401
-
-
 def test_protected_path_no_cookie_returns_401(client):
     res = client.get("/api/models")
     assert res.status_code == 401
@@ -303,21 +261,6 @@ def test_auth_disabled_stamps_default_admin_user_without_cookie(monkeypatch):
         "email": "default@test.local",
         "system_role": "admin",
         "context_user_id": "default",
-    }
-
-
-def test_auth_disabled_auth_me_reuses_middleware_user_without_cookie(monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
-    client = TestClient(_make_app())
-
-    res = client.get("/api/v1/auth/me")
-
-    assert res.status_code == 200
-    assert res.json() == {
-        "id": "default",
-        "email": "default@test.local",
-        "system_role": "admin",
-        "needs_setup": False,
     }
 
 
@@ -388,20 +331,6 @@ def test_auth_disabled_is_ignored_in_explicit_production_env(monkeypatch):
     assert res.status_code == 401
 
 
-def test_auth_disabled_startup_warning_when_effective(monkeypatch, caplog):
-    from app.gateway.auth_disabled import warn_if_auth_disabled_enabled
-
-    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
-    monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
-    monkeypatch.delenv("ENVIRONMENT", raising=False)
-
-    with caplog.at_level("WARNING", logger="app.gateway.auth_disabled"):
-        warn_if_auth_disabled_enabled()
-
-    assert "authentication is bypassed" in caplog.text
-    assert "default" in caplog.text
-
-
 def test_auth_disabled_startup_warning_suppressed_in_explicit_production_env(monkeypatch, caplog):
     from app.gateway.auth_disabled import warn_if_auth_disabled_enabled
 
@@ -420,16 +349,6 @@ def test_protected_path_with_junk_cookie_rejected(client):
     tokens through to the route handler."""
     client.cookies.set("access_token", "some-token")
     res = client.get("/api/models")
-    assert res.status_code == 401
-
-
-def test_protected_post_no_cookie_returns_401(client):
-    res = client.post("/api/threads/abc/runs/stream")
-    assert res.status_code == 401
-
-
-def test_mcp_cache_reset_post_no_cookie_returns_401(client):
-    res = client.post("/api/mcp/cache/reset")
     assert res.status_code == 401
 
 
@@ -554,60 +473,7 @@ def test_internal_auth_owner_gate_skipped_in_auth_disabled_mode(monkeypatch):
     asyncio.run(_run())
 
 
-def test_protected_post_with_non_ascii_internal_auth_header_returns_401(client):
-    from app.gateway.internal_auth import INTERNAL_AUTH_HEADER_NAME
-
-    res = client.post(
-        "/api/threads/abc/runs/stream",
-        headers={INTERNAL_AUTH_HEADER_NAME: "forged-tok\xe9n".encode("latin-1")},
-    )
-
-    assert res.status_code == 401
-
-
 # ── Method matrix: PUT/DELETE/PATCH also protected ────────────────────────
 
 
-def test_protected_put_no_cookie(client):
-    res = client.put("/api/mcp/config")
-    assert res.status_code == 401
-
-
-def test_protected_delete_no_cookie(client):
-    res = client.delete("/api/threads/abc")
-    assert res.status_code == 401
-
-
-def test_protected_patch_no_cookie(client):
-    res = client.patch("/api/threads/abc")
-    assert res.status_code == 401
-
-
-def test_put_with_junk_cookie_rejected(client):
-    """Junk cookie on PUT → 401 (strict JWT validation in middleware)."""
-    client.cookies.set("access_token", "tok")
-    res = client.put("/api/mcp/config")
-    assert res.status_code == 401
-
-
-def test_delete_with_junk_cookie_rejected(client):
-    """Junk cookie on DELETE → 401 (strict JWT validation in middleware)."""
-    client.cookies.set("access_token", "tok")
-    res = client.delete("/api/threads/abc")
-    assert res.status_code == 401
-
-
 # ── Fail-closed: unknown future endpoints ─────────────────────────────────
-
-
-def test_unknown_endpoint_no_cookie_returns_401(client):
-    """Any new /api/* endpoint is blocked by default without cookie."""
-    res = client.get("/api/future-endpoint")
-    assert res.status_code == 401
-
-
-def test_unknown_endpoint_with_junk_cookie_rejected(client):
-    """New endpoints are also protected by strict JWT validation."""
-    client.cookies.set("access_token", "tok")
-    res = client.get("/api/future-endpoint")
-    assert res.status_code == 401

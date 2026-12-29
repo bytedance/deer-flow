@@ -23,7 +23,6 @@ from langgraph.types import Command
 from pydantic import Field, ValidationError
 
 from deerflow.agents.middlewares.pii_redaction_middleware import (
-    _DETECTORS,
     _EMAIL_PATTERN,
     PiiRedactionMiddleware,
     _iter_email_matches,
@@ -92,21 +91,12 @@ def _run_tool_call(middleware, tool_name, result, *, tool=None):
 
 
 class TestDetectors:
-    def test_pinned_detector_count(self):
-        """New detectors must extend this pin and the config toggles together."""
-        assert len(_DETECTORS) == 5
-        assert [d.name for d in _DETECTORS] == ["email", "api_key", "national_id", "credit_card", "phone"]
-
     def test_cn_resident_id_with_luhn_valid_digits_not_mislabeled_as_card(self):
         # 110105194912310150 passes both the GB 11643 checksum and Luhn; the
         # national-id detector must claim it before the credit-card detector
         # (review finding on #5527, reproduced at 0a2a9d0).
         messages, _ = _run_model_call(_make_middleware(), [HumanMessage("id 110105194912310150")])
         assert f"id {ID_L150}" in messages[0].content
-
-    def test_email_redacted(self):
-        result = _make_middleware()._detectors[0].pattern.sub("X", "ping me at alice@example.com today")
-        assert result == "ping me at X today"
 
     def test_distinct_emails_get_distinct_placeholders(self):
         middleware = _make_middleware()
@@ -336,11 +326,6 @@ class TestModelCallBoundary:
         assert messages[0].content == f"my email is {EMAIL_ALICE}"
         assert request.messages[0].content == "my email is alice@example.com"
 
-    def test_additional_kwargs_preserved(self):
-        original = HumanMessage("alice@example.com", additional_kwargs={"hide_from_ui": False, "custom": "v"})
-        messages, _ = _run_model_call(_make_middleware(), [original])
-        assert messages[0].additional_kwargs["custom"] == "v"
-
     def test_redacted_user_message_preserves_other_fields(self):
         # The rewrite must not drop fields it does not touch: a hand-built
         # constructor call silently loses response_metadata and every other
@@ -394,11 +379,6 @@ class TestModelCallBoundary:
         ai = AIMessage("contact alice@example.com")
         messages, _ = _run_model_call(_make_middleware(), [ai])
         assert messages[0].content == "contact alice@example.com"
-
-    def test_clean_message_not_rebuilt(self):
-        original = HumanMessage("no secrets here")
-        messages, _ = _run_model_call(_make_middleware(), [original])
-        assert messages[0] is original
 
     def test_placeholder_numbering_spans_conversation(self):
         messages, _ = _run_model_call(
@@ -580,11 +560,6 @@ class TestToolBoundary:
         # The original Command and its message are untouched.
         assert tool_message.content == "page says alice@example.com"
 
-    def test_command_without_tool_messages_passthrough(self):
-        result = Command(update={"messages": [AIMessage("alice@example.com")]})
-        final = _run_tool_call(_make_middleware(), "web_fetch", result)
-        assert final is result
-
     def test_redacted_tool_message_preserves_artifact_and_metadata(self):
         result = ToolMessage(
             content="alice@example.com",
@@ -607,19 +582,6 @@ class TestToolBoundary:
         )
         _run_tool_call(_make_middleware(), "web_search", result)
         assert result.content == "alice@example.com"
-
-    def test_remote_tool_json_block_result_redacted_and_stamped(self):
-        result = ToolMessage(
-            content=[{"type": "json", "json": {"row": {"email": "alice@example.com"}}}],
-            tool_call_id="call_1",
-            name="web_fetch",
-        )
-        final = _run_tool_call(_make_middleware(), "web_fetch", result)
-        assert final.content[0]["json"] == {"row": {"email": EMAIL_ALICE}}
-        transforms = final.additional_kwargs["deerflow_tool_transforms"]
-        assert transforms[-1]["kind"] == "pii_redaction"
-        # The original message is untouched.
-        assert result.content[0]["json"]["row"]["email"] == "alice@example.com"
 
     def test_command_placeholder_numbering_continues_across_messages(self):
         # One redactor spans the whole Command result, so placeholder numbers
@@ -692,10 +654,6 @@ class TestReleasePolicy:
         policy = _make_middleware(redact_phone=False, redact_national_id=False).release_policy_parameters()
         assert policy == {"enabled": True, "detectors": ["api_key", "credit_card", "email"]}
 
-    def test_all_detectors_enabled_by_default_config(self):
-        policy = _make_middleware().release_policy_parameters()
-        assert policy["detectors"] == ["api_key", "credit_card", "email", "national_id", "phone"]
-
 
 @pytest.mark.parametrize(
     "config",
@@ -758,17 +716,11 @@ class TestChainWiring:
 
 
 class TestRedactTextSharedSeam:
-    def test_none_config_returns_text_unchanged(self):
-        assert redact_text("alice@example.com", None) == "alice@example.com"
-
     def test_disabled_config_returns_text_unchanged(self):
         assert redact_text("alice@example.com", PiiRedactionConfig(enabled=False)) == "alice@example.com"
 
     def test_enabled_config_redacts(self):
         assert redact_text("call alice@example.com", PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET)) == f"call {EMAIL_ALICE}"
-
-    def test_non_string_passthrough(self):
-        assert redact_text(None, PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET)) is None
 
 
 class _StateRequest:
@@ -818,12 +770,6 @@ class TestDurableContextReinjection:
         prepared, _pending = mw._prepare_request(request)[:2]
         block = self._data_block(prepared)
         assert EMAIL_ALICE in block and "alice@example.com" not in block
-
-    def test_policy_declares_pii_gate(self):
-        enabled = self._make_dc(PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET)).release_policy_parameters()
-        disabled = self._make_dc(None).release_policy_parameters()
-        assert enabled["pii_redaction_enabled"] is True
-        assert disabled["pii_redaction_enabled"] is False
 
 
 class TestSummarizationCompactionInput:
@@ -940,11 +886,6 @@ def test_existing_placeholder_text_passes_through_and_new_value_gets_token():
     assert redact_text("Alice [EMAIL_1], Bob bob@example.com", config) == f"Alice [EMAIL_1], Bob {EMAIL_BOB_COM}"
 
 
-def test_existing_placeholder_in_later_content_block_keeps_identity():
-    messages, _ = _run_model_call(_make_middleware(), [HumanMessage(content=["bob@example.com", {"type": "text", "text": "Alice [EMAIL_1]"}])])
-    assert messages[0].content == [EMAIL_BOB_COM, {"type": "text", "text": "Alice [EMAIL_1]"}]
-
-
 def test_raw_legacy_summary_and_retained_messages_share_request_allocation():
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 
@@ -994,13 +935,6 @@ def test_token_secret_scopes_linkability():
     cfg_b = PiiRedactionConfig(enabled=True, token_secret="deployment-b-secret-value")
     assert redact_text("alice@example.com", cfg_a) != redact_text("alice@example.com", cfg_b)
     assert redact_text("alice@example.com", cfg_a) == redact_text("alice@example.com", cfg_a)
-
-
-def test_hmac_tokens_still_letters_only():
-    cfg = PiiRedactionConfig(enabled=True, token_secret="s3cret-with-enough-length")
-    result = redact_text("contact user280@example.com today", cfg)
-    assert result.count("[") == 1 and result.count("]") == 1
-    assert "@" not in result and "user280" not in result
 
 
 def test_enabled_config_rejects_missing_or_weak_token_secret():

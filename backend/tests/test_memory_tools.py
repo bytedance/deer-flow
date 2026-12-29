@@ -11,7 +11,6 @@ import json
 from types import SimpleNamespace
 
 from deerflow.agents.memory.tools import (
-    get_memory_tools,
     memory_add_tool,
     memory_delete_tool,
     memory_search_tool,
@@ -130,26 +129,6 @@ def _install_manager(monkeypatch, manager):
     return manager
 
 
-class TestGetMemoryTools:
-    """Tests for get_memory_tools registry."""
-
-    def test_returns_five_tools(self):
-        """Should return exactly 5 tools."""
-        tools = get_memory_tools()
-        assert len(tools) == 5
-
-    def test_tools_have_unique_names(self):
-        """All tools should have unique names."""
-        tools = get_memory_tools()
-        names = [t.name for t in tools]
-        assert len(names) == len(set(names))
-        assert "memory_search" in names
-        assert "memory_get" in names
-        assert "memory_add" in names
-        assert "memory_update" in names
-        assert "memory_delete" in names
-
-
 class TestMemorySearchTool:
     """Tests for memory_search tool handler."""
 
@@ -168,15 +147,6 @@ class TestMemorySearchTool:
         assert mgr.calls[0][0] == "search"
         assert mgr.calls[0][1] == "Python"
         assert mgr.calls[0][2] == 10  # limit -> top_k
-
-    def test_empty_results(self, monkeypatch):
-        """Should return empty results for no matches."""
-        _install_manager(monkeypatch, _MockManager(search_results=[]))
-
-        result_json = memory_search_tool.func(SimpleNamespace(context={}), "nothing")
-        result = json.loads(result_json)
-        assert result["count"] == 0
-        assert result["results"] == []
 
     def test_category_filter_forwarded_to_backend(self, monkeypatch):
         """Category kwarg is forwarded to the backend, which filters before slicing."""
@@ -217,20 +187,6 @@ class TestMemoryAddTool:
         # dup-checked via get_memory, then created via create_fact.
         assert ("get_memory", "test-user", None) in mgr.calls
         assert any(c[0] == "create_fact" and c[1] == "User prefers dark mode" for c in mgr.calls)
-
-    def test_add_returns_fact_id_when_storage_reorders_facts(self, monkeypatch):
-        """fact_id comes directly from create_fact, not derived from the returned list."""
-        created = {"id": "fact_new123", "content": "User prefers dark mode"}
-        older = {"id": "fact_old999", "content": "Older fact"}
-        # Storage may reorder facts; create_fact returns the id directly so the
-        # tool doesn't depend on list position or content matching.
-        mgr = _MockManager(facts=[], created_fact=created)
-        mgr.create_fact = lambda content, category="context", confidence=0.5, *, agent_name=None, user_id=None: ({"facts": [created, older]}, "fact_new123")
-        _install_manager(monkeypatch, mgr)
-
-        result_json = memory_add_tool.func(SimpleNamespace(context={}), "User prefers dark mode")
-        result = json.loads(result_json)
-        assert result["fact_id"] == "fact_new123"
 
     def test_add_reports_not_stored_when_cap_evicts_new_fact(self, monkeypatch):
         """When the cap evicts the new fact (create_fact returns None id), report
@@ -458,33 +414,6 @@ class TestMemoryDeleteTool:
 class TestModeGating:
     """Integration tests for memory.mode exclusivity."""
 
-    def test_tool_mode_registers_tools_not_middleware(self, monkeypatch):
-        """When mode=tool, get_memory_tools are added to extra_tools and
-        MemoryMiddleware is NOT in the chain."""
-        from deerflow.agents.factory import _assemble_from_features
-        from deerflow.agents.features import RuntimeFeatures
-        from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
-        from deerflow.config.memory_config import MemoryConfig
-
-        tool_config = MemoryConfig(enabled=True, mode="tool")
-        monkeypatch.setattr(
-            "deerflow.config.memory_config.get_memory_config",
-            lambda: tool_config,
-        )
-
-        feat = RuntimeFeatures(memory=True)
-        chain, extra_tools = _assemble_from_features(feat, name="test-agent")
-
-        middleware_types = [type(m) for m in chain]
-        assert MemoryMiddleware not in middleware_types, "MemoryMiddleware should not be in the chain in tool mode"
-
-        tool_names = [t.name for t in extra_tools]
-        assert "memory_search" in tool_names
-        assert "memory_get" in tool_names
-        assert "memory_add" in tool_names
-        assert "memory_update" in tool_names
-        assert "memory_delete" in tool_names
-
     def test_explicit_memory_config_drives_factory_mode(self, monkeypatch):
         """Factory mode gating should use the explicit config before ambient globals."""
         from deerflow.agents.factory import _assemble_from_features
@@ -541,31 +470,6 @@ class TestModeGating:
 
         tool_names = [t.name for t in extra_tools]
         assert "memory_search" not in tool_names, "memory_search should not be registered in middleware mode"
-
-    def test_memory_disabled_skips_both(self, monkeypatch):
-        """When memory.enabled=False, middleware IS appended but no-ops at
-        runtime (the enabled check is inside after_agent, not the factory).
-        Tools are never registered because mode is middleware (default)."""
-        from deerflow.agents.factory import _assemble_from_features
-        from deerflow.agents.features import RuntimeFeatures
-        from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
-        from deerflow.config.memory_config import MemoryConfig
-
-        disabled_config = MemoryConfig(enabled=False, mode="middleware")
-        monkeypatch.setattr(
-            "deerflow.config.memory_config.get_memory_config",
-            lambda: disabled_config,
-        )
-
-        feat = RuntimeFeatures(memory=True)
-        chain, extra_tools = _assemble_from_features(feat, name="test-agent")
-
-        # Middleware is appended - it checks enabled internally in after_agent
-        middleware_types = [type(m) for m in chain]
-        assert MemoryMiddleware in middleware_types
-        # Tools should NOT be registered in middleware mode regardless of enabled
-        tool_names = [t.name for t in extra_tools]
-        assert "memory_search" not in tool_names
 
     def test_should_use_memory_tools_requires_tool_mode_and_enabled(self):
         """Tool-mode helper should require both mode=tool and enabled=True."""

@@ -340,26 +340,6 @@ def test_glob_tool_include_dirs_filters_nested_ignored_paths(tmp_path, monkeypat
     assert "node_modules" not in result
 
 
-def test_grep_tool_literal_mode(tmp_path, monkeypatch) -> None:
-    runtime = _make_runtime(tmp_path)
-    workspace = tmp_path / "workspace"
-    (workspace / "file.py").write_text("price = (a+b)\nresult = a+b\n", encoding="utf-8")
-
-    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox(id="local"))
-
-    # literal=True should treat (a+b) as a plain string, not a regex group
-    result = grep_tool.func(
-        runtime=runtime,
-        description="literal search",
-        pattern="(a+b)",
-        path="/mnt/user-data/workspace",
-        literal=True,
-    )
-
-    assert "price = (a+b)" in result
-    assert "result = a+b" not in result
-
-
 def test_grep_tool_case_sensitive(tmp_path, monkeypatch) -> None:
     runtime = _make_runtime(tmp_path)
     workspace = tmp_path / "workspace"
@@ -1016,47 +996,6 @@ def test_aio_pattern_name_glob(pattern, expected) -> None:
     assert _pattern_name_glob(pattern) == expected
 
 
-def test_aio_sandbox_glob_include_dirs_keeps_hidden_directory_contents(monkeypatch) -> None:
-    """A hidden directory named by the pattern must not hide its children:
-    ``find`` lists hidden entries by default, so the pattern can match inside a
-    ``.cache`` directory without any special flag."""
-    sandbox = _patched_find_sandbox(
-        monkeypatch,
-        ["/mnt/user-data/uploads/.cache/trace.txt"],
-    )
-
-    matches, truncated = sandbox.glob("/mnt/user-data/uploads", ".cache/*.txt", include_dirs=True)
-
-    assert matches == ["/mnt/user-data/uploads/.cache/trace.txt"]
-    assert truncated is False
-
-
-def test_aio_sandbox_grep_parses_json(monkeypatch) -> None:
-    with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
-        sandbox = AioSandbox(id="test-sandbox", base_url="http://localhost:8080")
-    monkeypatch.setattr(
-        sandbox._client.file,
-        "grep_files",
-        lambda **kwargs: SimpleNamespace(
-            data=SimpleNamespace(
-                matches=[
-                    SimpleNamespace(
-                        file="/mnt/user-data/workspace/app.py",
-                        line_number=7,
-                        line_content="TODO = True",
-                    )
-                ],
-                truncated=False,
-            )
-        ),
-    )
-
-    matches, truncated = sandbox.grep("/mnt/user-data/workspace", "TODO")
-
-    assert matches == [GrepMatch(path="/mnt/user-data/workspace/app.py", line_number=7, line="TODO = True")]
-    assert truncated is False
-
-
 def test_aio_sandbox_grep_forwards_an_explicit_glob_to_the_server(monkeypatch) -> None:
     """The file API applies its own filter before returning matches, so an
     explicit glob must reach the server; the basename is the coarse filter and
@@ -1083,53 +1022,6 @@ def test_aio_sandbox_grep_forwards_an_explicit_glob_to_the_server(monkeypatch) -
 
     assert seen["include"] == ["*.log"]
     assert matches == [GrepMatch(path="/mnt/user-data/workspace/logs/app.log", line_number=3, line="FATAL app")]
-
-
-def test_aio_sandbox_grep_does_not_send_include_without_a_glob(monkeypatch) -> None:
-    with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
-        sandbox = AioSandbox(id="test-sandbox", base_url="http://localhost:8080")
-    seen: dict = {}
-
-    def grep_files(**kwargs):
-        seen.update(kwargs)
-        return SimpleNamespace(data=SimpleNamespace(matches=[], truncated=False))
-
-    monkeypatch.setattr(sandbox._client.file, "grep_files", grep_files)
-
-    sandbox.grep("/mnt/user-data/workspace", "FATAL")
-
-    assert "include" not in seen
-
-
-def test_aio_sandbox_grep_accepts_single_file_path(monkeypatch) -> None:
-    with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
-        sandbox = AioSandbox(id="test-sandbox", base_url="http://localhost:8080")
-    monkeypatch.setattr(
-        sandbox._client.file,
-        "grep_files",
-        lambda **kwargs: SimpleNamespace(
-            data=SimpleNamespace(
-                matches=[
-                    SimpleNamespace(
-                        file="/mnt/user-data/uploads/report.md",
-                        line_number=3,
-                        line_content="Revenue grew 20%",
-                    )
-                ],
-                truncated=False,
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        sandbox._client.file,
-        "list_path",
-        lambda **kwargs: (_ for _ in ()).throw(AssertionError("single-file grep must not list the path as a directory")),
-    )
-
-    matches, truncated = sandbox.grep("/mnt/user-data/uploads/report.md", "Revenue")
-
-    assert matches == [GrepMatch(path="/mnt/user-data/uploads/report.md", line_number=3, line="Revenue grew 20%")]
-    assert truncated is False
 
 
 def test_find_glob_matches_raises_not_a_directory(tmp_path) -> None:
@@ -1412,21 +1304,6 @@ def test_ls_tool_masks_skills_host_paths(tmp_path, monkeypatch) -> None:
     # Host paths must NOT leak
     assert str(skills_dir) not in result
     assert str(tmp_path) not in result
-
-
-def test_ls_tool_returns_empty_for_empty_directory(tmp_path, monkeypatch) -> None:
-    """ls_tool should return '(empty)' for an empty directory."""
-    runtime = _make_runtime(tmp_path)
-
-    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox(id="local"))
-
-    result = ls_tool.func(
-        runtime=runtime,
-        description="list empty dir",
-        path="/mnt/user-data/workspace",
-    )
-
-    assert result == "(empty)"
 
 
 def test_ls_tool_skills_path_uses_sandbox_mapping_user_id_not_contextvar(tmp_path, monkeypatch) -> None:

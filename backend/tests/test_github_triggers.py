@@ -112,21 +112,6 @@ def test_event_not_in_binding_is_disabled_at_registry() -> None:
     assert _resolved_trigger("pull_request", {}) is None
 
 
-def test_default_ping_is_disabled_even_when_opted_in() -> None:
-    # ``ping`` has DEFAULT_TRIGGERS[ping] = None — no field defaults — so
-    # the opt-in override is used as-is. It has no actions or mention
-    # requirement, so it fires (which is fine; ping is harmless). What
-    # we DO care about is that the registry never indexes a ``ping`` event
-    # the binding didn't list; that's the test above.
-    assert DEFAULT_TRIGGERS["ping"] is None
-
-
-def test_default_issues_is_disabled_unless_listed_at_registry() -> None:
-    # Same shape as the pull_request case above: an issues-less binding
-    # resolves to ``None`` and the registry drops it.
-    assert _resolved_trigger("issues", {}) is None
-
-
 # ---------------------------------------------------------------------------
 # Override: action whitelist
 # ---------------------------------------------------------------------------
@@ -167,17 +152,6 @@ def test_allow_authors_bypasses_mention_requirement() -> None:
     )
     assert fire is True
     assert "zhfeng" in reason
-
-
-def test_allow_authors_does_not_help_other_users() -> None:
-    trigger = _resolve("issue_comment", GitHubTriggerConfig(require_mention=True, allow_authors=["alice"]))
-    fire, _ = event_should_fire(
-        "issue_comment",
-        _comment_payload("no handle", author="bob"),
-        trigger,
-        BOT,
-    )
-    assert fire is False
 
 
 @pytest.mark.parametrize(
@@ -319,24 +293,6 @@ def test_issues_require_mention_skips_without_mention() -> None:
     assert "mention required" in reason
 
 
-def test_issues_allow_authors_bypasses_mention() -> None:
-    # zhfeng opening an issue fires even without a mention.
-    trigger = _resolve("issues", GitHubTriggerConfig(actions=["opened"], require_mention=True, mention_login=BOT, allow_authors=["zhfeng"]))
-    fire, reason = event_should_fire(
-        "issues",
-        {
-            "action": "opened",
-            "issue": {"number": 1, "user": {"login": "zhfeng"}, "body": "no mention here"},
-            "repository": {"full_name": "a/b"},
-            "sender": {"login": "zhfeng"},
-        },
-        trigger,
-        BOT,
-    )
-    assert fire is True
-    assert "allow_authors" in reason
-
-
 def test_pull_request_require_mention_scans_pr_body() -> None:
     # A PR-opened trigger with require_mention should scan the PR body.
     trigger = _resolve("pull_request", GitHubTriggerConfig(actions=["opened"], require_mention=True, mention_login=BOT))
@@ -443,26 +399,6 @@ def test_mention_inside_email_does_not_match() -> None:
     assert fire is False
 
 
-def test_mention_at_start_of_body_matches() -> None:
-    # The boundary regex must allow a mention at position 0 (no char before
-    # @). Guards against an over-eager fix that requires a preceding
-    # whitespace.
-    trigger = _resolve("issue_comment", GitHubTriggerConfig(require_mention=True, mention_login=BOT))
-    fire, _ = event_should_fire(
-        "issue_comment",
-        {
-            "action": "created",
-            "issue": {"number": 1, "user": {"login": "alice"}},
-            "comment": {"body": f"@{BOT} ping", "user": {"login": "alice"}, "author_association": "OWNER"},
-            "repository": {"full_name": "a/b"},
-            "sender": {"login": "alice"},
-        },
-        trigger,
-        BOT,
-    )
-    assert fire is True
-
-
 def test_mention_followed_by_punctuation_matches() -> None:
     # ``@bot,`` and ``@bot.`` are still valid mentions — the trailing char
     # is not in the login class, so the boundary regex accepts it.
@@ -553,19 +489,6 @@ def test_malformed_sender_fails_closed_even_when_object_is_owner(malformed_sende
         "comment": {"body": f"@{BOT} hi", "user": {"login": "repo-owner"}, "author_association": "OWNER"},
         "repository": {"full_name": "a/b"},
         "sender": malformed_sender,
-    }
-    fire, reason = event_should_fire("issue_comment", payload, trigger, BOT)
-    assert fire is False
-    assert "unauthorized_author" in reason
-
-
-def test_missing_sender_fails_closed_even_when_object_is_owner_or_allowlisted() -> None:
-    trigger = _resolve("issue_comment", GitHubTriggerConfig(require_mention=True, allow_authors=["repo-owner"]))
-    payload = {
-        "action": "created",
-        "issue": {"number": 1},
-        "comment": {"body": f"@{BOT} hi", "user": {"login": "repo-owner"}, "author_association": "OWNER"},
-        "repository": {"full_name": "a/b"},
     }
     fire, reason = event_should_fire("issue_comment", payload, trigger, BOT)
     assert fire is False

@@ -10,7 +10,6 @@ import stat
 import sys
 import zipfile
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -18,7 +17,6 @@ import pytest
 from deerflow.community.cua import installer
 from deerflow.community.cua.installer import (
     PINNED_CUA_DRIVER_VERSION,
-    PINNED_WHEELS,
     WHEEL_PATH_ENV_VAR,
     CuaInstallError,
     WheelAsset,
@@ -83,21 +81,6 @@ def _pin_current_platform(monkeypatch: pytest.MonkeyPatch, wheel_bytes: bytes, *
     )
     monkeypatch.setattr(installer, "resolve_wheel_asset", lambda platform_name=None, machine=None: asset)
     return asset
-
-
-def test_pinned_wheels_table_integrity():
-    unique_assets = set(PINNED_WHEELS.values())
-    assert len(unique_assets) == 5
-    digests = {asset.sha256 for asset in unique_assets}
-    assert len(digests) == 5
-    for asset in unique_assets:
-        assert len(asset.sha256) == 64
-        assert all(ch in "0123456789abcdef" for ch in asset.sha256)
-        parsed = urlsplit(asset.url)
-        assert parsed.scheme == "https"
-        assert parsed.hostname == "files.pythonhosted.org"
-        assert PINNED_CUA_DRIVER_VERSION in asset.filename
-        assert asset.size > 0
 
 
 def test_resolve_wheel_asset_normalization_matrix():

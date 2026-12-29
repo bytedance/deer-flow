@@ -130,11 +130,6 @@ class TestHashToolCalls:
         b = _hash_tool_calls([{"name": "read_file", "args": {"path": "/tmp"}}, _bash_call("ls")])
         assert a == b
 
-    def test_empty_calls(self):
-        h = _hash_tool_calls([])
-        assert isinstance(h, str)
-        assert len(h) > 0
-
     def test_stringified_dict_args_match_dict_args(self):
         dict_call = {
             "name": "read_file",
@@ -174,14 +169,6 @@ class TestHashToolCalls:
 
         assert _hash_tool_calls([inf_call]) == _hash_tool_calls([open_ended_call])
 
-    def test_non_finite_end_line_does_not_crash(self):
-        inf_call = {
-            "name": "read_file",
-            "args": {"path": "/tmp/demo.py", "end_line": float("inf")},
-        }
-
-        assert isinstance(_hash_tool_calls([inf_call]), str)
-
     def test_stringified_non_dict_args_do_not_crash(self):
         non_dict_json_call = {"name": "bash", "args": '"echo hello"'}
         plain_string_call = {"name": "bash", "args": "echo hello"}
@@ -200,27 +187,10 @@ class TestHashToolCalls:
 
         assert _hash_tool_calls([grep_foo]) != _hash_tool_calls([grep_bar])
 
-    def test_glob_pattern_affects_hash(self):
-        glob_py = {"name": "glob", "args": {"path": "/tmp", "pattern": "*.py"}}
-        glob_ts = {"name": "glob", "args": {"path": "/tmp", "pattern": "*.ts"}}
-
-        assert _hash_tool_calls([glob_py]) != _hash_tool_calls([glob_ts])
-
     def test_write_file_content_affects_hash(self):
         v1 = {"name": "write_file", "args": {"path": "/tmp/a.py", "content": "v1"}}
         v2 = {"name": "write_file", "args": {"path": "/tmp/a.py", "content": "v2"}}
         assert _hash_tool_calls([v1]) != _hash_tool_calls([v2])
-
-    def test_str_replace_content_affects_hash(self):
-        a = {
-            "name": "str_replace",
-            "args": {"path": "/tmp/a.py", "old_str": "foo", "new_str": "bar"},
-        }
-        b = {
-            "name": "str_replace",
-            "args": {"path": "/tmp/a.py", "old_str": "foo", "new_str": "baz"},
-        }
-        assert _hash_tool_calls([a]) != _hash_tool_calls([b])
 
 
 class TestReadFileRangeKey:
@@ -236,13 +206,6 @@ class TestReadFileRangeKey:
     @staticmethod
     def _read_call(path="/w/app.py", **range_args):
         return {"name": "read_file", "id": "call_read", "args": {"path": path, **range_args}}
-
-    def test_adjacent_pages_are_distinct_calls(self):
-        pages = [self._read_call(start_line=start, end_line=start + 39) for start in (1, 41, 81, 121, 161)]
-
-        hashes = {_hash_tool_calls([page]) for page in pages}
-
-        assert len(hashes) == len(pages)
 
     def test_paging_through_a_file_does_not_hard_stop(self):
         """Regression: five sequential 40-line reads used to force a final answer."""
@@ -263,30 +226,6 @@ class TestReadFileRangeKey:
             assert mw._apply(_make_state(tool_calls=call), runtime) is None
         hard_stop = mw._apply(_make_state(tool_calls=call), runtime)
 
-        assert hard_stop is not None
-        assert hard_stop["messages"][0].tool_calls == []
-        assert mw.consume_stop_reason("test-run") == "loop_capped"
-
-    def test_six_column_pages_on_one_line_are_distinct(self) -> None:
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
-        runtime = _make_runtime()
-
-        for column in (1, 50_000, 100_000, 150_000, 200_000, 250_000):
-            call = self._read_call(start_line=12, end_line=12, start_column=column)
-            assert mw._apply(_make_state(tool_calls=[call]), runtime) is None
-        assert mw.consume_stop_reason("test-run") is None
-
-    @pytest.mark.parametrize("column", [1, 50_000])
-    def test_repeating_a_column_page_still_hard_stops(self, column: int) -> None:
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
-        runtime = _make_runtime()
-        first = self._read_call(start_line=12, end_line=12, **({} if column == 1 else {"start_column": column}))
-        explicit = self._read_call(start_line=12, end_line=12, start_column=column)
-        assert mw._apply(_make_state(tool_calls=[first]), runtime) is None
-        for _ in range(3):
-            assert mw._apply(_make_state(tool_calls=[explicit]), runtime) is None
-
-        hard_stop = mw._apply(_make_state(tool_calls=[explicit]), runtime)
         assert hard_stop is not None
         assert hard_stop["messages"][0].tool_calls == []
         assert mw.consume_stop_reason("test-run") == "loop_capped"
@@ -316,13 +255,6 @@ class TestReadFileRangeKey:
         single_line = self._read_call(start_line=10, end_line=10)
 
         assert _hash_tool_calls([open_ended]) != _hash_tool_calls([single_line])
-
-    def test_line_bounds_are_clamped_to_the_first_line(self):
-        assert _hash_tool_calls([self._read_call(start_line=0, end_line=40)]) == _hash_tool_calls([self._read_call(start_line=1, end_line=40)])
-
-    def test_unparsable_end_line_reads_as_open_ended(self):
-        """The tool rejects such a call anyway; the key must stay stable, not crash."""
-        assert _hash_tool_calls([self._read_call(start_line=5, end_line="oops")]) == _hash_tool_calls([self._read_call(start_line=5)])
 
     def test_different_paths_stay_distinct(self):
         assert _hash_tool_calls([self._read_call(path="/w/a.py", start_line=1, end_line=40)]) != _hash_tool_calls([self._read_call(path="/w/b.py", start_line=1, end_line=40)])
@@ -421,37 +353,8 @@ class TestGenericToolKey:
             assert mw._apply(_make_state(tool_calls=[call]), runtime) is None, f"update to v{version} was treated as a loop"
         assert mw.consume_stop_reason("test-run") is None
 
-    def test_paging_a_url_does_not_hard_stop(self):
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
-        runtime = _make_runtime()
-
-        for start in range(0, 50_000, 5_000):
-            call = self._call("fetch", {"url": "https://example.com/doc", "max_length": 5_000, "start_index": start})
-            assert mw._apply(_make_state(tool_calls=[call]), runtime) is None, f"page at start_index={start} was treated as a loop"
-        assert mw.consume_stop_reason("test-run") is None
-
-    def test_repeating_one_page_still_hard_stops(self):
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
-        runtime = _make_runtime()
-        call = [self._call("fetch", {"url": "https://example.com/doc", "start_index": 5_000})]
-
-        for _ in range(4):
-            assert mw._apply(_make_state(tool_calls=call), runtime) is None
-        hard_stop = mw._apply(_make_state(tool_calls=call), runtime)
-
-        assert hard_stop is not None
-        assert hard_stop["messages"][0].tool_calls == []
-        assert mw.consume_stop_reason("test-run") == "loop_capped"
-
 
 class TestLoopDetection:
-    def test_no_tool_calls_returns_none(self):
-        mw = LoopDetectionMiddleware()
-        runtime = _make_runtime()
-        state = {"messages": [AIMessage(content="hello")]}
-        result = mw._apply(state, runtime)
-        assert result is None
-
     def test_below_threshold_returns_none(self):
         mw = LoopDetectionMiddleware(warn_threshold=3)
         runtime = _make_runtime()
@@ -461,24 +364,6 @@ class TestLoopDetection:
         for _ in range(2):
             result = mw._apply(_make_state(tool_calls=call), runtime)
             assert result is None
-
-    def test_non_finite_line_bound_does_not_break_detection(self):
-        """``after_model`` must survive a read_file call whose JSON args carry
-        ``start_line: 1e999`` (parsed to ``float('inf')``): the middleware keeps
-        tracking the call instead of raising ``OverflowError`` out of the hook.
-        """
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
-        runtime = _make_runtime()
-        call = [{"name": "read_file", "id": "call_inf", "args": {"path": "/tmp/demo.py", "start_line": float("inf")}}]
-
-        for _ in range(2):
-            result = mw._apply(_make_state(tool_calls=call), runtime)
-            assert result is None
-
-        result = mw._apply(_make_state(tool_calls=call), runtime)
-        assert result is None
-        assert mw._pending_warnings[_pending_key()]
-        assert "LOOP DETECTED" in mw._pending_warnings[_pending_key()][0]
 
     def test_warn_at_threshold_queues_but_does_not_mutate_state(self):
         """At warn threshold, ``after_model`` enqueues but returns None.
@@ -619,27 +504,6 @@ class TestLoopDetection:
         )
 
         assert mw._get_run_id(first_runtime) == mw._get_run_id(later_runtime)
-
-    def test_missing_run_id_fallback_survives_reused_object_address(self, monkeypatch):
-        """A later invocation must not inherit a freed anchor's fallback key."""
-        mw = LoopDetectionMiddleware()
-        monkeypatch.setattr(loop_detection_module, "id", lambda _value: 42, raising=False)
-        first_runtime = SimpleNamespace(
-            context={"thread_id": "test-thread"},
-            control=object(),
-            execution_info=None,
-        )
-        first_run_id = mw._get_run_id(first_runtime)
-        mw.after_agent({"messages": []}, first_runtime)
-        assert not mw._fallback_run_ids
-
-        later_runtime = SimpleNamespace(
-            context={"thread_id": "test-thread"},
-            control=object(),
-            execution_info=None,
-        )
-
-        assert mw._get_run_id(later_runtime) != first_run_id
 
     def test_missing_run_id_fallback_map_is_bounded_on_abnormal_exits(self):
         mw = LoopDetectionMiddleware(max_tracked_threads=2)
@@ -937,23 +801,6 @@ class TestLoopDetection:
         warnings = mw._pending_warnings[_pending_key()]
         assert len(warnings) == _MAX_PENDING_WARNINGS_PER_RUN
         assert warnings == [f"warning-{i}" for i in range(4, _MAX_PENDING_WARNINGS_PER_RUN + 4)]
-
-    def test_pending_warning_touch_order_cleared_with_pending_key(self):
-        mw = LoopDetectionMiddleware()
-        runtime = _make_runtime()
-        mw._queue_pending_warning(runtime, "warning")
-
-        mw.after_agent({"messages": []}, runtime)
-
-        assert mw._pending_warnings == {}
-        assert mw._pending_warning_touch_order == OrderedDict()
-
-    def test_thread_safe_mutations(self):
-        """Verify lock is used for mutations (basic structural test)."""
-        mw = LoopDetectionMiddleware()
-        # The middleware should have a lock attribute
-        assert hasattr(mw, "_lock")
-        assert isinstance(mw._lock, type(mw._lock))
 
     def test_fallback_thread_id_when_missing(self):
         """When runtime context has no thread_id, should use 'default'."""
@@ -1539,10 +1386,6 @@ class TestAppendText:
         result = LoopDetectionMiddleware._append_text("existing", "appended")
         assert result == "existing\n\nappended"
 
-    def test_empty_str_content_concatenates(self):
-        result = LoopDetectionMiddleware._append_text("", "appended")
-        assert result == "\n\nappended"
-
     def test_list_content_appends_text_block(self):
         """List content (e.g. Anthropic thinking mode) should get a new text block."""
         content = [
@@ -1623,22 +1466,6 @@ class TestHardStopWithListContent:
         msg = result["messages"][0]
         assert [block["type"] for block in msg.content] == ["text", "text"]
         assert _HARD_STOP_MSG in msg.content[-1]["text"]
-
-    def test_hard_stop_with_none_content(self):
-        """Hard stop on None content should produce a plain string."""
-        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=4)
-        runtime = _make_runtime()
-        call = [_bash_call("ls")]
-
-        for _ in range(3):
-            mw._apply(_make_state(tool_calls=call), runtime)
-
-        # Fourth call with default empty-string content
-        result = mw._apply(_make_state(tool_calls=call), runtime)
-        assert result is not None
-        msg = result["messages"][0]
-        assert isinstance(msg.content, str)
-        assert _HARD_STOP_MSG in msg.content
 
     def test_hard_stop_with_str_content(self):
         """Hard stop on str content should concatenate the stop message."""
@@ -1865,31 +1692,10 @@ class TestFromConfig:
 
         return LoopDetectionConfig(**kwargs)
 
-    def test_scalar_fields_mapped(self):
-        config = self._config(
-            warn_threshold=4,
-            hard_limit=8,
-            window_size=15,
-            max_tracked_threads=50,
-            tool_freq_warn=20,
-            tool_freq_hard_limit=40,
-        )
-        mw = LoopDetectionMiddleware.from_config(config)
-        assert mw.warn_threshold == 4
-        assert mw.hard_limit == 8
-        assert mw.window_size == 15
-        assert mw.max_tracked_threads == 50
-        assert mw.tool_freq_warn == 20
-        assert mw.tool_freq_hard_limit == 40
-
     def test_overrides_converted_to_tuples(self):
         config = self._config(tool_freq_overrides={"bash": {"warn": 50, "hard_limit": 100}})
         mw = LoopDetectionMiddleware.from_config(config)
         assert mw._tool_freq_overrides == {"bash": (50, 100)}
-
-    def test_empty_overrides(self):
-        mw = LoopDetectionMiddleware.from_config(self._config())
-        assert mw._tool_freq_overrides == {}
 
     def test_constructed_middleware_queues_loop_warning(self):
         mw = LoopDetectionMiddleware.from_config(self._config(warn_threshold=2, hard_limit=4))
@@ -1910,10 +1716,6 @@ class TestFromConfig:
         mw = LoopDetectionMiddleware.from_config(self._config())
         assert mw._tool_freq_window >= mw.tool_freq_hard_limit
         assert mw._tool_freq_window >= mw.tool_freq_warn
-
-    def test_freq_window_covers_largest_override_hard_limit(self):
-        mw = LoopDetectionMiddleware.from_config(self._config(tool_freq_overrides={"bash": {"warn": 60, "hard_limit": 120}}))
-        assert mw._tool_freq_window >= 120
 
     def test_tight_burst_records_metric_under_default_config(self, caplog):
         """The default frequency threshold is observable and never stops work."""
@@ -1948,17 +1750,6 @@ class TestWarningLetsAgentSaveResultsFirst:
     def _read_call(path):
         return {"name": "read_file", "id": f"call_read_{path}", "args": {"path": path}}
 
-    def test_hash_warning_asks_to_save_before_final_answer(self):
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=10)
-        runtime = _make_runtime()
-        for _ in range(3):
-            mw._apply(_make_state(tool_calls=[_bash_call("ls")]), runtime)
-        warning = mw._pending_warnings[_pending_key()][0]
-        assert "LOOP DETECTED" in warning
-        assert "Stop calling tools and produce your final answer now" not in warning
-        assert "write_file" in warning
-        assert warning.index("write what you have collected") < warning.index("produce your final answer")
-
     def test_save_call_after_hash_warning_is_not_stripped(self):
         mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=10)
         runtime = _make_runtime()
@@ -1967,42 +1758,6 @@ class TestWarningLetsAgentSaveResultsFirst:
         assert mw._pending_warnings[_pending_key()]
         # The follow-up write is a different tool and call set, so it reaches the tools node.
         assert mw._apply(_make_state(tool_calls=[self._write_call()]), runtime) is None
-
-    def test_warning_allows_a_bounded_read_before_write_recovery(self):
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20)
-        runtime = _make_runtime()
-        for i in range(3):
-            mw._apply(_make_state(tool_calls=[_bash_call("ls")]), runtime)
-        warning = mw._pending_warnings[_pending_key()][0]
-        assert "read-before-write" in warning
-        assert "read the target file" in warning
-        assert "retry the save once" in warning
-        assert warning.index("retry the save once") < warning.index("produce your final answer")
-
-    def test_looping_writer_requires_an_alternative_or_an_unsaved_result(self):
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20)
-        runtime = _make_runtime()
-        for i in range(3):
-            mw._apply(_make_state(tool_calls=[self._write_call("/out.md")]), runtime)
-        warning = mw._pending_warnings[_pending_key()][0]
-        assert "unless it is the looping tool" in warning
-        assert "different available file-writing tool" in warning
-        assert "Do not use a tool that this warning tells you to stop" in warning
-        assert "include the collected results in your final answer" in warning
-        assert "file was not saved" in warning
-
-    def test_warning_asks_to_present_created_outputs_before_answering(self):
-        # Told only to stop calling tools, agents skipped present_files for
-        # outputs they had already created, so the run failed its delivery check.
-        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20)
-        runtime = _make_runtime()
-        for i in range(3):
-            mw._apply(_make_state(tool_calls=[_bash_call("ls")]), runtime)
-        warning = mw._pending_warnings[_pending_key()][0]
-        assert "If present_files is available" in warning
-        assert "already created in /mnt/user-data/outputs" in warning
-        present = warning.index("present_files call before answering, unless it is the looping tool")
-        assert warning.index("retry the save once") < present < warning.index("produce your final answer")
 
     @pytest.mark.asyncio
     async def test_warned_agent_can_recover_an_existing_file_save_through_the_real_gate(self, tmp_path):

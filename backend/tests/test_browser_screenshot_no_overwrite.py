@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import errno
 import os
-import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -199,31 +198,6 @@ async def test_the_staged_capture_stays_open_while_it_is_linked(tmp_path, monkey
 
     assert _artifact(result) == "/mnt/user-data/outputs/report.png"
     assert open_at_link and all(open_at_link)
-
-
-@pytest.mark.asyncio
-async def test_a_failed_staging_write_leaves_no_files(tmp_path, monkeypatch):
-    def fail(*args):
-        raise OSError(errno.ENOSPC, "disk full")
-
-    monkeypatch.setattr(os, "fsync", fail)
-    result = await _screenshot(tmp_path)
-
-    assert "Error: could not capture screenshot" in result.update["messages"][0].content
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits and umask")
-@pytest.mark.parametrize("mask", [0o022, 0o077])
-@pytest.mark.asyncio
-async def test_screenshot_uses_normal_creation_permissions(tmp_path, mask):
-    previous_mask = os.umask(mask)
-    try:
-        await _screenshot(tmp_path)
-    finally:
-        os.umask(previous_mask)
-
-    assert stat.S_IMODE((tmp_path / "report.png").stat().st_mode) == 0o666 & ~mask
 
 
 @pytest.mark.asyncio

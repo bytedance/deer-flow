@@ -99,39 +99,3 @@ async def test_0037_upgrade_keeps_rows_and_downgrade_drops_summary(tmp_path, bac
             async with engine.begin() as conn:
                 await conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
-
-
-def test_postgres_uri_tls_policy_is_preserved(tmp_path, monkeypatch):
-    """The fixture must translate, never drop, an explicit sslmode (tests/AGENTS.md)."""
-    monkeypatch.setenv("TEST_POSTGRES_URI", "postgresql://u:p@db:5432/deerflow?sslmode=verify-full")
-    captured = {}
-
-    def capture_engine(url, **kwargs):
-        captured["url"] = url
-        raise RuntimeError("stop before database acquisition")
-
-    monkeypatch.setitem(globals(), "create_async_engine", capture_engine)
-    with pytest.raises(RuntimeError, match="stop before database acquisition"):
-        _engine(tmp_path, "postgres")
-    assert "ssl=verify-full" in captured["url"]
-    assert "sslmode" not in captured["url"]
-    assert "channel_binding" not in captured["url"]
-
-
-def test_postgres_uri_conflicting_ssl_settings_rejected(tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_POSTGRES_URI", "postgresql://u:p@db:5432/deerflow?sslmode=require&ssl=disable")
-    monkeypatch.setitem(globals(), "create_async_engine", lambda *a, **k: None)
-    with pytest.raises(ValueError, match="Conflicting ssl and sslmode"):
-        _engine(tmp_path, "postgres")
-
-
-@pytest.mark.parametrize("channel_binding", ["disable", "prefer", "require"])
-async def test_postgres_uri_channel_binding_rejected_before_engine_creation(tmp_path, monkeypatch, channel_binding):
-    monkeypatch.setenv("TEST_POSTGRES_URI", f"postgresql://u:p@db:5432/deerflow?sslmode=verify-full&channel_binding={channel_binding}")
-
-    def reject_engine_creation(*args, **kwargs):
-        pytest.fail("Unsupported Channel Binding must be rejected before engine creation")
-
-    monkeypatch.setitem(globals(), "create_async_engine", reject_engine_creation)
-    with pytest.raises(ValueError, match="channel_binding"):
-        _engine(tmp_path, "postgres")

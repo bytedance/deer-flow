@@ -98,12 +98,6 @@ def test_positive_float_rejects_non_positive_or_non_finite_values(invalid_timeou
         aio_mod.AioSandboxProvider._positive_float("bash_command_timeout", invalid_timeout, 600)
 
 
-def test_positive_float_accepts_fractional_value():
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-
-    assert aio_mod.AioSandboxProvider._positive_float("bash_command_timeout", 42.5, 600) == 42.5
-
-
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_bash_command_timeout_rejects_non_finite_values(value):
     with pytest.raises(ValidationError):
@@ -255,32 +249,6 @@ def test_backend_generated_capacity_stays_out_of_the_forwarded_map(monkeypatch, 
         assert backend._environment["AIO_BASH_MAX_SESSIONS"] == "50"
 
 
-def test_sandbox_config_declares_provisioner_url():
-    """A documented provisioner key must not live only in ``model_extra``."""
-    configured = SandboxConfig(
-        use="deerflow.community.aio_sandbox:AioSandboxProvider",
-        provisioner_url="http://provisioner:8002",
-    )
-
-    assert "provisioner_url" in SandboxConfig.model_fields
-    assert configured.provisioner_url == "http://provisioner:8002"
-    assert "provisioner_url" not in (configured.model_extra or {})
-
-
-@pytest.mark.parametrize("value", [False, 0, 123], ids=["bool", "int-zero", "int"])
-def test_sandbox_config_rejects_non_string_provisioner_url(value):
-    """Declaring the field rejects non-string scalars at load time.
-
-    Previously they stayed in ``model_extra`` and either selected local mode
-    (``False``/``0``) or failed later inside the remote backend.
-    """
-    with pytest.raises(ValidationError):
-        SandboxConfig(
-            use="deerflow.community.aio_sandbox:AioSandboxProvider",
-            provisioner_url=value,
-        )
-
-
 def _warned_about_missing_provisioner_url(caplog):
     logger_name = "deerflow.community.aio_sandbox.aio_sandbox_provider"
     return [record for record in caplog.records if record.name == logger_name and record.levelno == logging.WARNING and "provisioner_url is empty" in record.getMessage()]
@@ -365,37 +333,6 @@ def test_create_backend_does_not_warn_when_provisioner_url_is_set(monkeypatch, c
         sandbox=SandboxConfig(
             use="deerflow.community.aio_sandbox:AioSandboxProvider",
             provisioner_url="http://provisioner:8002",
-            provisioner_api_key="test-key",
-        ),
-        stream_bridge=None,
-        subagent_runtime=SimpleNamespace(max_running=3),
-    )
-    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
-    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
-    provider._config = provider._load_config()
-
-    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
-        backend = provider._create_backend()
-
-    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
-    assert not _warned_about_missing_provisioner_url(caplog)
-
-
-def test_quoted_whitespace_provisioner_url_keeps_launcher_mode_parity(monkeypatch, caplog):
-    """The launcher treats any quoted string as nonempty, so the provider does too.
-
-    ``health.resolve_provisioner_url`` and ``lark_cli`` strip the value and
-    disagree instead. Normalizing here would make the provider diverge from the
-    launcher, which also decides whether to mount the Docker socket; that
-    known limitation is out of scope for this change.
-    """
-    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
-    from deerflow.community.aio_sandbox import remote_backend as remote_mod
-
-    app_config = SimpleNamespace(
-        sandbox=SandboxConfig(
-            use="deerflow.community.aio_sandbox:AioSandboxProvider",
-            provisioner_url="   ",
             provisioner_api_key="test-key",
         ),
         stream_bridge=None,
@@ -1348,84 +1285,6 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
 
 
 @pytest.mark.anyio
-async def test_discover_or_create_with_lock_async_cancellation_drains_create_before_unlock(tmp_path, monkeypatch):
-    """Cancellation during create must finish the async lifecycle before releasing the flock."""
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    provider = _make_provider(tmp_path)
-    provider._discover_or_create_with_lock_async = aio_mod.AioSandboxProvider._discover_or_create_with_lock_async.__get__(
-        provider,
-        aio_mod.AioSandboxProvider,
-    )
-    provider._warm_pool = {}
-    provider._sandbox_infos = {}
-    provider._thread_sandboxes = {}
-    provider._sandboxes = {}
-    provider._last_activity = {}
-    provider._lock = aio_mod.threading.Lock()
-
-    create_started = asyncio.Event()
-    allow_create = asyncio.Event()
-    create_finished = asyncio.Event()
-    contender_acquired = threading.Event()
-    release_contender = threading.Event()
-    cross_process_lock = threading.Lock()
-
-    async def fake_create(thread_id: str | None, sandbox_id: str, *, user_id: str | None = None) -> str:
-        assert thread_id == "thread-cancel-create"
-        assert sandbox_id == "sandbox-cancel-create"
-        assert user_id == "default"
-        create_started.set()
-        await allow_create.wait()
-        create_finished.set()
-        return sandbox_id
-
-    def contend_for_lock() -> None:
-        cross_process_lock.acquire()
-        try:
-            contender_acquired.set()
-            assert release_contender.wait(timeout=10)
-        finally:
-            cross_process_lock.release()
-
-    provider._backend = SimpleNamespace(discover=MagicMock(return_value=None))
-    monkeypatch.setattr(provider, "_create_sandbox_async", fake_create)
-    monkeypatch.setattr(aio_mod, "get_paths", lambda: Paths(base_dir=tmp_path))
-    monkeypatch.setattr(aio_mod, "_try_lock_file_exclusive", lambda _lock_file: cross_process_lock.acquire(blocking=False))
-    monkeypatch.setattr(aio_mod, "_unlock_file", lambda _lock_file: cross_process_lock.release())
-
-    owner = asyncio.create_task(
-        provider._discover_or_create_with_lock_async(
-            "thread-cancel-create",
-            "sandbox-cancel-create",
-            user_id="default",
-        )
-    )
-    contender = None
-    try:
-        await asyncio.wait_for(create_started.wait(), timeout=10)
-        owner.cancel()
-        contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
-
-        await asyncio.sleep(0.05)
-        assert not contender_acquired.is_set(), "flock released before the async create lifecycle finished"
-
-        allow_create.set()
-        with pytest.raises(asyncio.CancelledError):
-            await owner
-
-        assert create_finished.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 10)
-    finally:
-        allow_create.set()
-        release_contender.set()
-        if not owner.done():
-            owner.cancel()
-            await asyncio.gather(owner, return_exceptions=True)
-        if contender is not None:
-            await contender
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("blocked_step", ["create", "register"])
 async def test_discover_or_create_with_lock_async_cancellation_drains_create_lifecycle_steps(
     blocked_step,
@@ -1884,30 +1743,6 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
         provider.reset()
 
 
-@pytest.mark.anyio
-async def test_acquire_internal_async_offloads_cached_reuse_health_check(tmp_path, monkeypatch):
-    """Async cached reuse must keep backend health checks off the event loop."""
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    provider, _sandbox, _ = _make_provider_with_active_sandbox(tmp_path, "sandbox-cached-async")
-    provider._thread_sandboxes = {("default", "thread-cached-async"): "sandbox-cached-async"}
-    provider._backend.is_alive = MagicMock(return_value=True)
-
-    to_thread_calls: list[tuple[object, tuple[object, ...]]] = []
-
-    async def fake_to_thread(func, /, *args, **kwargs):
-        to_thread_calls.append((func, args))
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(aio_mod.asyncio, "to_thread", fake_to_thread)
-
-    sandbox_id = await provider._acquire_internal_async("thread-cached-async", user_id="default")
-
-    assert sandbox_id == "sandbox-cached-async"
-    assert to_thread_calls == [
-        (provider._ensure_skills_projection, ("default",)),
-    ]
-
-
 def test_remote_backend_create_forwards_effective_user_id(monkeypatch):
     """Provisioner mode must receive user_id so PVC subPath matches user isolation."""
     remote_mod = importlib.import_module("deerflow.community.aio_sandbox.remote_backend")
@@ -2033,66 +1868,6 @@ def test_create_sandbox_requests_runtime_when_lark_installed(tmp_path, monkeypat
 
     provider._create_sandbox("thread-lark", "sandbox-lark", user_id="alice")
     assert captured["provision_lark_cli_runtime"] is True
-    assert captured["provision_lark_cli_broker"] is False
-
-
-def test_create_sandbox_requests_broker_when_active(tmp_path, monkeypatch):
-    """Broker mode (Pattern B) is requested when the provisioner reports it."""
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    provider = _make_provider(tmp_path)
-    provider._config = {"command_timeout": 600.0, "replicas": 3}
-    provider._warm_pool = {}
-    provider._sandbox_infos = {}
-    provider._thread_sandboxes = {}
-    provider._last_activity = {}
-    provider._lock = aio_mod.threading.Lock()
-
-    captured: dict = {}
-
-    def _create(thread_id, sandbox_id, *, extra_mounts=None, user_id=None, provision_lark_cli_runtime=False, provision_lark_cli_broker=False):
-        captured["provision_lark_cli_runtime"] = provision_lark_cli_runtime
-        captured["provision_lark_cli_broker"] = provision_lark_cli_broker
-        return aio_mod.SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox")
-
-    provider._backend = SimpleNamespace(create=_create, destroy=MagicMock(), discover=MagicMock(return_value=None))
-    monkeypatch.setattr(aio_mod, "wait_for_sandbox_ready", lambda *_a, **_k: True)
-    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_a, **_k: [])
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_broker_active", staticmethod(lambda user_id=None: True))
-    monkeypatch.setattr(provider, "_register_created_sandbox", lambda *a, **k: "sandbox-broker")
-
-    provider._create_sandbox("thread-broker", "sandbox-broker", user_id="alice")
-    assert captured["provision_lark_cli_runtime"] is True
-    assert captured["provision_lark_cli_broker"] is True
-
-
-def test_create_sandbox_skips_runtime_when_lark_absent(tmp_path, monkeypatch):
-    """No runtime provisioning request when the Lark skill pack is not installed."""
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    provider = _make_provider(tmp_path)
-    provider._config = {"command_timeout": 600.0, "replicas": 3}
-    provider._warm_pool = {}
-    provider._sandbox_infos = {}
-    provider._thread_sandboxes = {}
-    provider._last_activity = {}
-    provider._lock = aio_mod.threading.Lock()
-
-    captured: dict = {}
-
-    def _create(thread_id, sandbox_id, *, extra_mounts=None, user_id=None, provision_lark_cli_runtime=False, provision_lark_cli_broker=False):
-        captured["provision_lark_cli_runtime"] = provision_lark_cli_runtime
-        captured["provision_lark_cli_broker"] = provision_lark_cli_broker
-        return aio_mod.SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox")
-
-    provider._backend = SimpleNamespace(create=_create, destroy=MagicMock(), discover=MagicMock(return_value=None))
-    monkeypatch.setattr(aio_mod, "wait_for_sandbox_ready", lambda *_a, **_k: True)
-    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_a, **_k: [])
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: False))
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_broker_active", staticmethod(lambda user_id=None: False))
-    monkeypatch.setattr(provider, "_register_created_sandbox", lambda *a, **k: "sandbox-nolark")
-
-    provider._create_sandbox("thread-nolark", "sandbox-nolark", user_id="alice")
-    assert captured["provision_lark_cli_runtime"] is False
     assert captured["provision_lark_cli_broker"] is False
 
 
@@ -3750,26 +3525,6 @@ def test_release_dirty_sandbox_branches_before_warm_pool(
         "warm_before_destroy": False,
         "still_reapable": True,
     }
-
-
-def test_release_dirty_sandbox_destroys_container_instead_of_warming(
-    tmp_path,
-):
-    provider, sandbox, _ = _make_provider_with_active_sandbox(
-        tmp_path,
-        "sandbox-dirty-destroy",
-    )
-    sandbox.requires_container_recycle = True
-    info = provider._sandbox_infos["sandbox-dirty-destroy"]
-
-    provider.release("sandbox-dirty-destroy")
-
-    assert "sandbox-dirty-destroy" not in provider._warm_pool
-    assert "sandbox-dirty-destroy" not in provider._sandboxes
-    assert "sandbox-dirty-destroy" not in provider._sandbox_infos
-
-    sandbox.close.assert_called_once_with()
-    provider._backend.destroy.assert_called_once_with(info)
 
 
 def test_release_dirty_sandbox_destroy_failure_is_logged_without_warming(

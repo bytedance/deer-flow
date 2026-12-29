@@ -70,20 +70,6 @@ class FakeSubmitter:
         }
 
 
-def test_unconfigured_server_tools_are_returned_unchanged() -> None:
-    tools = [_tool("reports_search")]
-
-    configured = _configure_task_tools_for_server(
-        tools,
-        server_name="reports",
-        server_config=McpServerConfig(),
-        tool_name_prefix=True,
-    )
-
-    assert configured == tools
-    assert configured[0] is tools[0]
-
-
 def test_configured_status_and_cancel_tools_are_hidden_from_the_agent() -> None:
     tools = [
         _tool("reports_submit_report"),
@@ -100,28 +86,6 @@ def test_configured_status_and_cancel_tools_are_hidden_from_the_agent() -> None:
     )
 
     assert [tool.name for tool in configured] == ["reports_submit_report", "reports_search"]
-
-
-def test_submit_wrapper_preserves_server_description_and_appends_background_contract() -> None:
-    tools = [
-        _tool(
-            "submit_report",
-            description="Generate a quarterly financial report for the requested topic.",
-        ),
-        _tool("get_report_status"),
-        _tool("cancel_report"),
-    ]
-
-    configured = _configure_task_tools_for_server(
-        tools,
-        server_name="reports",
-        server_config=_server_config(),
-        tool_name_prefix=False,
-    )
-
-    assert configured[0].description == (
-        "Generate a quarterly financial report for the requested topic.\n\nSubmitted as durable background task 'report-generation'; returns a DeerFlow task ID immediately and status polling is handled automatically."
-    )
 
 
 def test_configured_task_toolsets_fail_when_a_raw_tool_is_missing() -> None:

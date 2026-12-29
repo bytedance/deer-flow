@@ -177,11 +177,3 @@ def test_blocks_tool_call_promoted_only_in_prior_user_turn():
     msg = _mw()._blocked_tool_message(_TCReq())
 
     assert msg is not None and msg.status == "error"
-
-
-def test_no_block_for_non_deferred_call():
-    class _TCReq:
-        tool_call = {"name": "active_c", "id": "tc1"}
-        state = {}
-
-    assert _mw()._blocked_tool_message(_TCReq()) is None

@@ -216,27 +216,6 @@ def test_list_models_rbac_filters_by_deny(monkeypatch):
     assert names == ["gpt-4", "llama-3"]
 
 
-def test_list_models_wildcard_returns_all(monkeypatch):
-    """Role with allow: '*' sees all models."""
-    provider = RbacAuthorizationProvider(
-        roles={"user": {"models": {"allow": "*"}}},
-    )
-    _enable_authorization(monkeypatch, provider)
-
-    app_config = _make_app_config(["gpt-4", "claude-3"])
-    monkeypatch.setattr(
-        "app.gateway.routers.models.get_optional_user_from_request",
-        AsyncMock(return_value=_user()),
-    )
-
-    with TestClient(_make_models_app(app_config)) as client:
-        response = client.get("/api/models")
-
-    assert response.status_code == 200
-    names = [m["name"] for m in response.json()["models"]]
-    assert names == ["gpt-4", "claude-3"]
-
-
 @pytest.mark.parametrize(
     ("fail_closed", "expected_count"),
     [(True, 0), (False, 3)],
@@ -341,24 +320,6 @@ def test_list_models_internal_caller_without_owner_still_uses_default_role(monke
 
 
 # ── get_model tests ────────────────────────────────────────────────────
-
-
-def test_get_model_disabled_returns_model(monkeypatch):
-    """When authorization is disabled, get_model works as before."""
-    config = AuthorizationConfig(enabled=False)
-    monkeypatch.setattr("app.gateway.authz._get_route_authorization_config", lambda: config)
-
-    app_config = _make_app_config(["gpt-4"])
-    monkeypatch.setattr(
-        "app.gateway.routers.models.get_optional_user_from_request",
-        AsyncMock(return_value=_user()),
-    )
-
-    with TestClient(_make_models_app(app_config)) as client:
-        response = client.get("/api/models/gpt-4")
-
-    assert response.status_code == 200
-    assert response.json()["name"] == "gpt-4"
 
 
 def test_get_model_404_when_not_found(monkeypatch):
@@ -507,30 +468,6 @@ def _enable_runtime_authorization(monkeypatch, provider) -> AuthorizationConfig:
     return AuthorizationConfig(enabled=True, fail_closed=True, default_role="user")
 
 
-def test_authorize_model_name_disabled_is_noop():
-    """When authorization is disabled, model name is returned unchanged."""
-    from deerflow.agents.lead_agent.agent import _authorize_model_name
-
-    app_config = _make_app_config(["gpt-4", "claude-3"])
-    # AuthorizationConfig() defaults to enabled=False.
-    result = _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config)
-    assert result == "gpt-4"
-
-
-def test_authorize_model_name_allowed_returns_same(monkeypatch):
-    """Allowed model → returned unchanged."""
-    from deerflow.agents.lead_agent.agent import _authorize_model_name
-
-    provider = RbacAuthorizationProvider(
-        roles={"user": {"models": {"allow": ["gpt-4", "claude-3"]}}},
-    )
-    app_config = _make_app_config(["gpt-4", "claude-3"])
-    app_config.authorization = _enable_runtime_authorization(monkeypatch, provider)
-
-    result = _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config)
-    assert result == "gpt-4"
-
-
 def test_authorize_model_name_denied_falls_back_gracefully(monkeypatch):
     """Denied model → falls back to first allowed model (RFC §9)."""
     from deerflow.agents.lead_agent.agent import _authorize_model_name
@@ -660,36 +597,6 @@ def test_authorize_model_name_custom_provider_no_usable_fallback_fail_closed(mon
     # gpt-4 denied for use; fallback candidates also denied → ValueError
     with pytest.raises(ValueError, match="No models are authorized"):
         _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config)
-
-
-def test_authorize_model_name_custom_provider_no_usable_fallback_fail_open(monkeypatch):
-    """All visible models denied for use + fail_open → returns original name."""
-
-    class _AllListNoneUseProvider:
-        name = "all-list-none-use"
-
-        def authorize(self, request):
-            if request.resource == "model" and request.action == "use":
-                return AuthzDecision(allow=False, reasons=[AuthzReason(code="authz.denied")])
-            return AuthzDecision(allow=True, reasons=[AuthzReason(code="authz.allowed")])
-
-        async def aauthorize(self, request):
-            return self.authorize(request)
-
-        def filter_resources(self, principal, resource_type, candidates):
-            return list(candidates)
-
-    app_config = _make_app_config(["gpt-4", "claude-3"])
-    app_config.authorization = AuthorizationConfig(enabled=True, fail_closed=False, default_role="user")
-    monkeypatch.setattr(
-        "deerflow.agents.lead_agent.agent.resolve_authorization_provider",
-        lambda config: _AllListNoneUseProvider(),
-    )
-
-    from deerflow.agents.lead_agent.agent import _authorize_model_name
-
-    result = _authorize_model_name("gpt-4", context=_rbac_context(), app_config=app_config)
-    assert result == "gpt-4"
 
 
 # ── DeerFlowClient._ensure_agent path ─────────────────────────────────

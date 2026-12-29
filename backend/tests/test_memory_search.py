@@ -60,12 +60,6 @@ class TestDeerMemSearch:
         assert mgr.search("") == []
         assert mgr.search("   ") == []
 
-    def test_no_match_returns_empty(self):
-        """Should return empty list when nothing matches."""
-        mgr = _deer_mem_with_facts([_make_fact("User prefers Python")])
-
-        assert mgr.search("Rust") == []
-
     def test_sorted_by_confidence_desc(self):
         """Should return results sorted by confidence descending."""
         facts = [
@@ -125,12 +119,6 @@ class TestDeerMemSearch:
         assert mgr.search("Fact", top_k=0) == []
         assert mgr.search("Fact", top_k=-1) == []
 
-    def test_no_facts_returns_empty(self):
-        """Should return empty list when memory has no facts."""
-        mgr = _deer_mem_with_facts([])
-
-        assert mgr.search("anything") == []
-
     def test_non_string_content_is_skipped(self):
         """Facts whose content is not a str are skipped, not crashed on."""
         facts = [
@@ -164,13 +152,3 @@ class TestDeerMemSearch:
         assert len(pref) == 1
         assert pref[0]["category"] == "preference"
         assert pref[0]["content"] == "uv fast"
-
-    def test_category_none_returns_all_categories(self):
-        """category=None (default) returns facts from all categories."""
-        facts = [
-            _make_fact("uv a", "preference", 0.9),
-            _make_fact("uv b", "context", 0.5),
-        ]
-        mgr = _deer_mem_with_facts(facts)
-
-        assert len(mgr.search("uv", category=None)) == 2

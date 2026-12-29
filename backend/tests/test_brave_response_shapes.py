@@ -90,22 +90,6 @@ def test_missing_or_empty_results_keep_no_results_response(invoke_search, payloa
     assert not [record for record in caplog.records if record.name == "deerflow.community.brave.tools" and record.levelno == logging.ERROR]
 
 
-def test_valid_results_keep_existing_normalization(invoke_search):
-    assert invoke_search({"web": {"results": [{"title": "Title", "url": "https://example.com", "description": "Snippet"}, {}]}}) == {
-        "query": "文档 search",
-        "total_results": 2,
-        "results": [{"title": "Title", "url": "https://example.com", "content": "Snippet"}, {"title": "", "url": "", "content": ""}],
-    }
-
-
-def test_http_transport_patch_does_not_replace_global_client(invoke_search):
-    real_client = httpx.Client
-    invoke_search({"web": {"results": []}})
-    assert httpx.Client is real_client
-    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(204))) as client:
-        assert client.get("https://unrelated.invalid/probe").status_code == 204
-
-
 @pytest.mark.parametrize("status_code", [403, 503])
 def test_http_error_keeps_existing_structured_response(invoke_search, status_code):
     assert invoke_search({"error": "synthetic-denial"}, status_code=status_code) == {

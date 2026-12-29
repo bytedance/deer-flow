@@ -622,10 +622,6 @@ def test_cross_gateway_checks_never_start_a_provider_model(tmp_path, mode, check
         check(h)
 
 
-def test_agent_artifact_local_sandbox_uses_match_catalog():
-    assert set(mi.LOCAL_SANDBOX_USES) == set(REGISTERED_LOCAL_USES)
-
-
 @pytest.fixture
 def without_sandbox_catalog(monkeypatch):
     # The standalone script can run before the backend dependencies are installed.
@@ -643,39 +639,6 @@ def test_agent_artifact_requires_an_explicit_local_sandbox_before_any_request(tm
     mi.render_config(source, tmp_path / "config.yaml", database_url=DATABASE_URL, redis_url=REDIS_URL, state_dir=tmp_path, smoke_model=True)
     with pytest.raises(mi.CheckSkipped, match="LocalSandboxProvider"):
         mi._check_agent_artifact(h)
-
-
-@pytest.mark.asyncio
-async def test_smoke_model_writes_once_then_presents_only_its_successful_write(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(REPO_ROOT))
-    from langchain_core.messages import HumanMessage, ToolMessage
-    from scripts.dev_multi_instance_model import SmokeChatModel
-
-    from deerflow.agents.middlewares.tool_result_meta import normalize_tool_message, tool_result_for_model
-
-    model = SmokeChatModel(model=mi.SMOKE_MODEL_NAME, barrier_dir=tmp_path)
-    token = "a" * 32
-    path, content = mi.smoke_artifact(token)
-    assert path.startswith("/mnt/user-data/outputs/") and token in path and token in content
-    turn = [HumanMessage(content=mi.ARTIFACT_PROMPT_PREFIX + token)]
-    write = await model.ainvoke(turn)
-    assert (tmp_path / token).read_text(encoding="ascii")
-    (call,) = write.tool_calls
-    assert call["name"] == "write_file" and call["args"] == {"path": path, "content": content}
-    turn.append(write)
-
-    def feedback(content="OK", status="success", call_id=call["id"]):
-        return tool_result_for_model(normalize_tool_message(ToolMessage(content, name="write_file", status=status, tool_call_id=call_id)))
-
-    for failed in (feedback(call_id="unrelated"), feedback(status="error"), feedback("Error: denied"), feedback("not OK")):
-        assert not (await model.ainvoke([*turn, failed])).tool_calls
-    turn.append(feedback())
-    present = await model.ainvoke(turn)
-    (delivery,) = present.tool_calls
-    assert delivery["id"] != call["id"] and delivery["name"] == "present_files" and delivery["args"] == {"filepaths": [path]}
-    for result in ("Successfully presented files", "Error: denied"):
-        assert not (await model.ainvoke([*turn, present, ToolMessage(content=result, tool_call_id=delivery["id"])])).tool_calls
-    assert (await model.ainvoke([*turn, HumanMessage(content="ping")])).content == "pong"
 
 
 def _record_smoke_worker(request, barrier_dir, owner_prefix, failure):

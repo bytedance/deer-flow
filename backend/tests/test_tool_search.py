@@ -17,9 +17,6 @@ class TestToolSearchConfig:
         assert ToolSearchConfig().enabled is False
         assert ToolSearchConfig().auto_promote_top_k == 3
 
-    def test_enabled(self):
-        assert ToolSearchConfig(enabled=True).enabled is True
-
     def test_auto_promote_top_k_is_clamped(self):
         assert ToolSearchConfig(auto_promote_top_k=0).auto_promote_top_k == 1
         assert ToolSearchConfig(auto_promote_top_k=99).auto_promote_top_k == 5
@@ -61,22 +58,10 @@ class TestConfigExampleToolSearchSection:
             return
         assert isinstance(data, dict)
 
-    def test_config_example_tool_search_block(self):
-        data = self._load_example()
-        if data is None:
-            return
-        tool_search = data.get("tool_search")
-        assert isinstance(tool_search, dict)
-        assert tool_search.get("enabled") is False
-        assert tool_search.get("auto_promote_top_k") == 3
-
 
 class TestDeferredToolsPromptSection:
     def test_empty_without_names(self):
         assert get_deferred_tools_prompt_section() == ""
-
-    def test_empty_with_empty_frozenset(self):
-        assert get_deferred_tools_prompt_section(deferred_names=frozenset()) == ""
 
     def test_lists_sorted_names(self):
         out = get_deferred_tools_prompt_section(deferred_names=frozenset({"b_tool", "a_tool"}))

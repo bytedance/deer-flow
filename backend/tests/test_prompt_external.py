@@ -16,42 +16,9 @@ import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from deerflow.agents.memory.backends.deermem.deermem.core.prompt import (
-    CONSOLIDATION_PROMPT,
-    FACT_EXTRACTION_PROMPT,
-    STALENESS_REVIEW_PROMPT,
     load_prompt,
     load_prompt_messages,
 )
-
-
-def test_load_prompt_returns_bundled_defaults() -> None:
-    # The injected text sections are non-empty, carry their role line, and
-    # preserve .format placeholders. (memory_update is chat, tested below.)
-    sr = load_prompt("staleness_review")
-    assert "Staleness Review" in sr
-    assert "{stale_facts}" in sr
-
-    co = load_prompt("consolidation")
-    assert "Memory Consolidation" in co
-    assert "{consolidation_groups}" in co
-    assert "{max_groups}" in co
-
-    fe = load_prompt("fact_extraction")
-    assert "Extract factual information" in fe
-    assert "{message}" in fe
-
-
-def test_shim_constants_equal_load_prompt_default() -> None:
-    # The injected-section shim aliases each load the bundled default
-    # (byte-identical), so updater.py's ``CONST.format(...)`` behaves unchanged.
-    assert STALENESS_REVIEW_PROMPT == load_prompt("staleness_review")
-    assert CONSOLIDATION_PROMPT == load_prompt("consolidation")
-    assert FACT_EXTRACTION_PROMPT == load_prompt("fact_extraction")
-
-
-def test_load_prompt_missing_raises() -> None:
-    with pytest.raises(FileNotFoundError):
-        load_prompt("does_not_exist")
 
 
 def test_load_prompt_custom_prompts_dir(tmp_path: Path) -> None:

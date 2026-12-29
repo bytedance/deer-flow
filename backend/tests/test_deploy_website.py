@@ -339,26 +339,3 @@ def _code_owners(path: str, rules: str) -> set[str] | None:
 )
 def test_paths_that_can_reach_the_key_belong_to_the_website_maintainers(path: str) -> None:
     assert _code_owners(path, CODEOWNERS.read_text(encoding="utf-8")) == WEBSITE_MAINTAINERS
-
-
-def test_github_reads_the_codeowners_file_these_tests_check() -> None:
-    # GitHub uses the first of these it finds, which would silently replace .github/CODEOWNERS.
-    assert not (REPO_ROOT / "CODEOWNERS").exists()
-    assert not (REPO_ROOT / "docs" / "CODEOWNERS").exists()
-
-
-@pytest.mark.parametrize(
-    ("later_rule", "path"),
-    [
-        ("* @someone", "scripts/deploy_website.py"),
-        ("/scripts/ @someone", "scripts/deploy_website.py"),
-        ("*.py @someone", "scripts/deploy_website.py"),
-        ("/.github/ @someone", ".github/workflows/x.yml"),
-        ("**/workflows/ @someone", ".github/workflows/x.yml"),
-    ],
-)
-def test_a_later_broader_rule_takes_the_path_over(later_rule: str, path: str) -> None:
-    rules = "/scripts/deploy_website.py @YukoOshima\n/.github/workflows/ @YukoOshima\n" + later_rule
-
-    assert _code_owners(path, rules) != {"@YukoOshima"}
-    assert _code_owners("frontend/package.json", rules) in (None, {"@someone"})

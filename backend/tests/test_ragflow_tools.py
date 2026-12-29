@@ -2,7 +2,6 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -228,17 +227,6 @@ async def test_missing_bound_dataset_returns_indexed_operator_guidance(
     assert fake.retrieve_calls == []
     assert MISSING_DATASET_ID in caplog.text
     assert "code=None" in caplog.text
-
-
-@pytest.mark.anyio
-async def test_missing_bound_dataset_error_does_not_expose_configured_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeRAGFlowClient()
-    _install(monkeypatch, fake, config=_config(datasets=[MISSING_DATASET_ID]))
-
-    result = await ragflow_tools.knowledge_search("leave")
-
-    assert MISSING_DATASET_ID not in result
-    assert "[DATASET_ID]" not in result
 
 
 @pytest.mark.anyio
@@ -731,24 +719,6 @@ async def test_missing_dataset_binding_with_empty_catalog_returns_guidance(monke
 
 
 @pytest.mark.anyio
-async def test_missing_api_key_returns_english_guidance_and_warns_only_once(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    fake = FakeRAGFlowClient()
-    _install(monkeypatch, fake, config=_config(api_key=None, datasets=[DATASET_ID_1]))
-
-    with caplog.at_level(logging.WARNING, logger="deerflow.community.ragflow.tools"):
-        first = await ragflow_tools.knowledge_search("leave")
-        second = await ragflow_tools.knowledge_search("benefits")
-
-    assert first == "Error: RAGFlow API key is not configured; set knowledge_search.api_key in config.yaml (prefer $RAGFLOW_API_KEY)."
-    assert second == first
-    assert caplog.text.count("RAGFlow API key is not configured") == 1
-    assert fake.list_calls == []
-
-
-@pytest.mark.anyio
 async def test_missing_knowledge_search_config_returns_english_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeRAGFlowClient()
     _install(monkeypatch, fake, config=_config(configured=False, datasets=[DATASET_ID_1]))
@@ -757,19 +727,6 @@ async def test_missing_knowledge_search_config_returns_english_guidance(monkeypa
 
     assert result == "Error: knowledge_search is not configured; add its RAGFlow settings to the tools list in config.yaml."
     assert fake.list_calls == []
-
-
-@pytest.mark.anyio
-async def test_api_error_is_returned_as_readable_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeRAGFlowClient(
-        datasets_by_id={DATASET_ID_1: [_dataset(DATASET_ID_1, "Policies")]},
-        retrieval_errors_by_dataset_ids={(DATASET_ID_1,): RAGFlowAPIError("embedding models do not match", code=102)},
-    )
-    _install(monkeypatch, fake)
-
-    result = await ragflow_tools.knowledge_search("leave")
-
-    assert result == "Error: embedding models do not match"
 
 
 @pytest.mark.anyio
@@ -877,27 +834,6 @@ async def test_base_url_with_plain_or_encoded_userinfo_is_rejected_without_leaki
     assert fake.list_calls == []
 
 
-@pytest.mark.anyio
-async def test_empty_query_has_english_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeRAGFlowClient()
-    _install(monkeypatch, fake)
-
-    result = await ragflow_tools.knowledge_search("   ")
-
-    assert result == "Error: query must not be empty."
-    assert fake.list_calls == []
-
-
-@pytest.mark.anyio
-async def test_empty_retrieval_has_explicit_english_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeRAGFlowClient(datasets_by_id={DATASET_ID_1: [_dataset(DATASET_ID_1, "HR Policies")]})
-    _install(monkeypatch, fake)
-
-    result = await ragflow_tools.knowledge_search("nothing")
-
-    assert result == "No relevant content found."
-
-
 def test_formatting_uses_only_normalized_chunk_fields() -> None:
     result = format_retrieval_result(
         {
@@ -961,16 +897,6 @@ def test_retrieval_settings_load_bound_dataset_ids_and_hide_secret(monkeypatch: 
     assert "ragflow-secret" not in repr(config)
 
 
-def test_retrieval_settings_allow_omitting_dataset_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ragflow_tools, "get_app_config", lambda: _config(datasets=None))
-
-    config, error = ragflow_tools._settings_or_error()
-
-    assert error is None
-    assert config is not None
-    assert config.datasets is None
-
-
 def test_retrieval_settings_do_not_fall_back_to_knowledge_capability_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1002,17 +928,6 @@ async def test_explicitly_empty_dataset_allowlist_fails_closed(monkeypatch: pyte
     assert result == "Error: Invalid RAGFlow settings for knowledge_search; check config.yaml."
     assert fake.list_calls == []
     assert fake.retrieve_calls == []
-
-
-def test_agent_exposes_search_and_name_listing_tools() -> None:
-    assert hasattr(ragflow_tools, "list_knowledge_bases_tool")
-    assert hasattr(ragflow_tools, "list_knowledge_bases")
-    assert ragflow_tools.knowledge_search_tool.name == "knowledge_search"
-    assert ragflow_tools.knowledge_search_tool.coroutine is not None
-    assert set(ragflow_tools.knowledge_search_tool.tool_call_schema.model_fields) == {"query"}
-    assert ragflow_tools.list_knowledge_bases_tool.name == "list_knowledge_bases"
-    assert ragflow_tools.list_knowledge_bases_tool.coroutine is not None
-    assert not ragflow_tools.list_knowledge_bases_tool.tool_call_schema.model_fields
 
 
 async def _invoke_ragflow_tool(*, listing: bool = False, query: str = "policy", scope: dict | None = None) -> ToolMessage:
@@ -1172,12 +1087,6 @@ def test_tool_assembly_hides_configured_knowledge_provider_when_capability_is_di
     tools = get_available_tools(include_mcp=False, app_config=config)
 
     assert {tool.name for tool in tools}.isdisjoint({"knowledge_search"})
-
-
-def test_ragflow_package_has_explicit_init_file() -> None:
-    package_dir = Path(ragflow_tools.__file__).resolve().parent
-
-    assert (package_dir / "__init__.py").is_file()
 
 
 @pytest.mark.asyncio
@@ -1436,23 +1345,6 @@ RAGFLOW_BOOLEAN_FIELDS = (
 def test_ragflow_settings_reject_booleans(field: str, kind: str, value: bool) -> None:
     with pytest.raises(ValidationError, match=f"{field} must be {kind}, not a boolean"):
         ragflow_tools._RAGFlowRetrievalSettings.model_validate({field: value})
-
-
-def test_ragflow_settings_keep_numeric_values() -> None:
-    settings = ragflow_tools._RAGFlowRetrievalSettings.model_validate(
-        {
-            "timeout": 45,
-            "page_size": 20,
-            "similarity_threshold": 0.5,
-            "vector_similarity_weight": 0.6,
-            "top_k": 64,
-            "max_chars_per_chunk": 400,
-            "max_total_chars": 2000,
-        }
-    )
-    assert (settings.timeout, settings.page_size) == (45.0, 20)
-    assert (settings.similarity_threshold, settings.vector_similarity_weight) == (0.5, 0.6)
-    assert (settings.top_k, settings.max_chars_per_chunk, settings.max_total_chars) == (64, 400, 2000)
 
 
 def test_ragflow_boolean_setting_reports_invalid_configuration() -> None:

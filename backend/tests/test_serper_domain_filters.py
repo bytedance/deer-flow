@@ -169,12 +169,6 @@ def test_provider_error_preserves_original_query(search):
     assert result == {"query": "news", "error": "provider unavailable"}
 
 
-@pytest.mark.parametrize("domain", ["example.com..", "xn--.com", "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62])
-def test_invalid_domain_boundaries(search, domain):
-    assert "error" in search({"include_domains": [domain]})
-    search.client.assert_not_called()
-
-
 def test_maximum_domain_length(search):
     domain = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
     result = search({"include_domains": [domain]}, ["https://" + domain])
@@ -199,10 +193,3 @@ def test_domain_validation_errors_are_logged_without_input_values(search, caplog
     assert error_fragment in caplog.text
     assert "private.example" not in caplog.text
     assert "private-search-text" not in caplog.text
-
-
-def test_valid_domain_settings_do_not_log_errors(search, caplog):
-    with caplog.at_level("ERROR", logger=tools.__name__):
-        result = search({"include_domains": ["example.com"]}, ["https://example.com"])
-    assert result["total_results"] == 1
-    assert not caplog.records

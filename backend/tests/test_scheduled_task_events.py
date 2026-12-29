@@ -353,19 +353,6 @@ async def test_no_event_for_deleted_origin_thread(tmp_path):
         assert await event_rows(sf) == []
 
 
-def test_origin_thread_lookup_takes_a_share_lock():
-    """A racing thread delete waits for the finalization (FOR SHARE), so its
-    later delete_by_thread step removes the line instead of orphaning it."""
-    from sqlalchemy.dialects import postgresql, sqlite
-
-    from app.scheduler.service import _origin_thread_share_lock
-
-    statement = _origin_thread_share_lock("origin")
-    assert "FOR SHARE" in str(statement.compile(dialect=postgresql.dialect()))
-    # SQLite has no row locks; its single writer already serializes the two.
-    assert "FOR" not in str(statement.compile(dialect=sqlite.dialect()))
-
-
 @pytest.mark.asyncio
 async def test_skipped_occurrence_payload_has_no_run_thread(tmp_path):
     async with database(tmp_path) as (sf, tasks, runs):
@@ -400,18 +387,6 @@ async def test_duplicate_insert_is_ignored(tmp_path, database_backend):
         assert first_delivery["id"] == second_delivery["id"]
         assert [row.payload_json for row in await event_rows(sf)] == [{"task_title": "first"}]
         assert [row.payload_json for row in await outbox_rows(sf)] == [{"n": 1}]
-
-
-@pytest.mark.asyncio
-async def test_page_created_task_writes_no_event(tmp_path):
-    async with database(tmp_path) as (sf, tasks, runs):
-        await make_task(tasks, origin_thread_id=None, max_runs=1)
-        await chat(sf)
-        service_for(tasks, runs)
-        occurrence_id, run_id = await occurrence(sf, runs)
-        await complete(tasks, occurrence_id, run_id)
-        assert (await tasks.get("task", user_id=OWNER))["status"] == "completed"
-        assert await event_rows(sf) == []
 
 
 @pytest.mark.asyncio

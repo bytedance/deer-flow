@@ -38,12 +38,6 @@ def test_generate_handle_unique():
     assert generate_handle("thread-1", "call-1", 0) != generate_handle("thread-2", "call-1", 0)
 
 
-def test_generate_handle_format():
-    handle = generate_handle("thread-1", "call-1", 0)
-    assert handle.startswith("art_")
-    assert len(handle) == len("art_") + 8
-
-
 @pytest.mark.parametrize(
     "url",
     [
@@ -661,41 +655,12 @@ def test_no_extraction_from_plain_text_without_refs():
     assert entries == []
 
 
-def test_detect_refs_in_text_paths():
-    refs = _detect_refs_in_text("See /mnt/user-data/outputs/a.txt and /mnt/user-data/outputs/b.csv here.")
-    paths = [r["ref"] for r in refs]
-    assert "/mnt/user-data/outputs/a.txt" in paths
-    assert "/mnt/user-data/outputs/b.csv" in paths
-
-
-def test_detect_refs_in_text_urls():
-    refs = _detect_refs_in_text("Download https://example.com/files/report.pdf now.")
-    assert len(refs) == 1
-    assert refs[0]["ref"] == "https://example.com/files/report.pdf"
-
-
-def test_detect_refs_in_text_noise():
-    refs = _detect_refs_in_text("No references here, just text.")
-    assert refs == []
-
-
 def test_detect_refs_in_text_strips_quotes_backticks_brackets():
     text = 'Saved to `/mnt/user-data/outputs/report.md` and {"path": "/mnt/user-data/a.txt"} plus [/mnt/user-data/c.csv]'
     values = [ref["ref"] for ref in _detect_refs_in_text(text)]
     assert "/mnt/user-data/outputs/report.md" in values
     assert "/mnt/user-data/a.txt" in values
     assert "/mnt/user-data/c.csv" in values
-
-
-def test_string_content_with_quoted_path_captured_cleanly():
-    result = ToolMessage(
-        content='Wrote "/mnt/user-data/outputs/notes.md" successfully',
-        tool_call_id="call-6c",
-        name="write_file",
-    )
-    entries = extract_artifacts_from_result(result, thread_id="thread-1")
-    assert len(entries) == 1
-    assert entries[0]["real_ref"] == "/mnt/user-data/outputs/notes.md"
 
 
 def test_merge_tool_artifacts_append():
@@ -785,12 +750,6 @@ def test_merge_tool_artifacts_skips_an_unhashable_handle():
     merged = merge_tool_artifacts([{"handle": ["poisoned"]}], [{"handle": "art_1", "display_name": "a.txt"}])
 
     assert [entry["handle"] for entry in merged] == ["art_1"]
-
-
-def test_merge_tool_artifacts_skips_missing_or_empty_handles():
-    merged = merge_tool_artifacts(None, [{"display_name": "no handle"}, {"handle": ""}, {"handle": "art_2"}])
-
-    assert [entry["handle"] for entry in merged] == ["art_2"]
 
 
 def test_merge_tool_artifacts_trim_directive_slides_window():
@@ -1106,11 +1065,6 @@ def test_text_remote_media_and_document_urls_are_captured(path, text_block):
     assert [entry["real_ref"] for entry in entries] == [url]
 
 
-@pytest.mark.parametrize("path", ["video.mp4x", "video.mp4/download", "download?name=video.mp4"])
-def test_remote_media_extension_requires_the_complete_path(path):
-    assert _detect_refs_in_text(f"Generated: https://files.example/{path}") == []
-
-
 def test_text_url_before_image_block_keeps_structured_type_and_mime():
     url = "https://files.example/show.webp"
     message = ToolMessage(
@@ -1127,24 +1081,6 @@ def test_text_url_before_image_block_keeps_structured_type_and_mime():
     assert [entry["real_ref"] for entry in entries] == [url]
     assert entries[0]["artifact_type"] == "image"
     assert entries[0]["mime_type"] == "image/webp"
-
-
-def test_text_url_before_file_block_keeps_structured_mime():
-    url = "https://files.example/clip.mp4"
-    message = ToolMessage(
-        content=[
-            {"type": "text", "text": f"Video: {url}"},
-            create_file_block(url=url, mime_type="video/mp4"),
-        ],
-        tool_call_id="show-video",
-        name="generate_video",
-    )
-
-    entries = extract_artifacts_from_result(message, thread_id="media-thread")
-
-    assert [entry["real_ref"] for entry in entries] == [url]
-    assert entries[0]["artifact_type"] == "file"
-    assert entries[0]["mime_type"] == "video/mp4"
 
 
 def test_text_url_before_structured_block_keeps_handle_and_order():

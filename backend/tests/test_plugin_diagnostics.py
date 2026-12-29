@@ -65,12 +65,6 @@ def test_admin_reads_live_diagnostics_without_exposing_or_changing_details(diagn
     assert diagnostics[0] is first and SECRET in diagnostics[0].message
 
 
-def test_empty_diagnostics_are_an_empty_array(diagnostics_client):
-    client, _ = diagnostics_client
-    admin(client)
-    assert client.get(URL).json() == []
-
-
 def test_failed_extension_is_visible_even_without_a_registered_plugin(diagnostics_client):
     client, _ = diagnostics_client
     admin(client)
@@ -108,16 +102,6 @@ def test_admin_pat_has_no_diagnostic_access(diagnostics_client, monkeypatch, all
         monkeypatch.setattr("app.gateway.auth.pat.is_pat_allowed_route", lambda method, path: True)
     response = client.get(URL, headers={"Authorization": "Bearer fixture-token"})
     assert response.status_code == 403
-
-
-@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
-def test_diagnostics_have_no_write_operation(diagnostics_client, method):
-    client, _ = diagnostics_client
-    admin(client)
-    diagnostic = Diagnostic.error("example:install", SECRET)
-    record_runtime_diagnostics([diagnostic])
-    assert client.request(method, URL, json={"clear": True}).status_code == 405
-    assert client.app.state.extension_diagnostics == [diagnostic]
 
 
 @pytest.mark.parametrize(

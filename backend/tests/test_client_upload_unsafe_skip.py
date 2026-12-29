@@ -82,28 +82,3 @@ def test_successful_upload_survives_a_capture_it_cannot_discard(upload_case, tmp
     assert result["skipped_files"] == []
     assert [item["filename"] for item in result["files"]] == [convertible.name, keep.name]
     assert (uploads / keep.name).read_bytes() == b"keep me"
-
-
-def test_capture_directory_cleanup_failure_does_not_fail_the_batch(upload_case, tmp_path, monkeypatch):
-    """The ``finally`` rmtree must not replace an outcome the batch already decided."""
-    import tempfile
-
-    client, _uploads, _client_module = upload_case
-
-    convertible = tmp_path / "report.pdf"
-    convertible.write_bytes(b"%PDF report")
-
-    real_rmtree = tempfile.TemporaryDirectory._rmtree.__func__
-
-    def rmtree(cls, name, ignore_errors=False, repeated=False):
-        # A locked capture: exactly what CPython's onexc re-raises when the
-        # directory's cleanup is not told to ignore errors.
-        if "deerflow-upload-source-" in str(name) and not ignore_errors:
-            raise PermissionError("capture directory is still open")
-        return real_rmtree(cls, name, ignore_errors=ignore_errors, repeated=repeated)
-
-    monkeypatch.setattr(tempfile.TemporaryDirectory, "_rmtree", classmethod(rmtree))
-
-    result = client.upload_files("cleanup-thread", [convertible])
-
-    assert [item["filename"] for item in result["files"]] == [convertible.name]

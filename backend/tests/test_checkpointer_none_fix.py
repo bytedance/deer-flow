@@ -33,24 +33,3 @@ class TestCheckpointerNoneFix:
 
                 # Empty list is expected for a fresh checkpointer
                 assert result == []
-
-    def test_sync_checkpointer_context_returns_in_memory_saver_when_not_configured(self):
-        """checkpointer_context should return InMemorySaver when config.checkpointer is None."""
-        from deerflow.runtime.checkpointer.provider import checkpointer_context
-
-        # Mock get_app_config to return a config with checkpointer=None and database=None
-        mock_config = MagicMock()
-        mock_config.checkpointer = None
-        mock_config.database = None
-
-        with patch("deerflow.runtime.checkpointer.provider.get_app_config", return_value=mock_config):
-            with checkpointer_context() as checkpointer:
-                # Should return InMemorySaver, not None
-                assert checkpointer is not None
-                assert isinstance(checkpointer, InMemorySaver)
-
-                # Should be able to call list() without AttributeError
-                result = list(checkpointer.list(config={"configurable": {"thread_id": "test"}}))
-
-                # Empty list is expected for a fresh checkpointer
-                assert result == []

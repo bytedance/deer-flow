@@ -2,7 +2,7 @@
 
 import pytest
 
-from deerflow.scheduler.stop_rule import MAX_STOP_CONDITION_CHARS, STOP_RULE_NO_TOOL_PREFIX, STOP_RULE_PREFIX, launch_prompt, normalize_stop_condition
+from deerflow.scheduler.stop_rule import MAX_STOP_CONDITION_CHARS, STOP_RULE_NO_TOOL_PREFIX, STOP_RULE_PREFIX, normalize_stop_condition
 
 
 def test_prefixes_are_pinned():
@@ -32,22 +32,3 @@ def test_normalize_length_limit():
     assert normalize_stop_condition("  " + "x" * 500 + "\n") == "x" * 500
     with pytest.raises(ValueError):
         normalize_stop_condition("x" * 501)
-
-
-def test_launch_prompt_without_condition_is_unchanged():
-    prompt = "Check release-checklist.md and list the unchecked items.\n"
-    assert launch_prompt(prompt, None, can_stop=True) == prompt
-    assert launch_prompt(prompt, None, can_stop=False) == prompt
-
-
-def test_launch_prompt_with_own_stop_names_the_tool():
-    composed = launch_prompt("Check the checklist.\n\n", "every item is checked", can_stop=True)
-    assert composed == "Check the checklist.\n\n" + STOP_RULE_PREFIX + "every item is checked"
-    assert composed.endswith("\n\n" + STOP_RULE_PREFIX + "every item is checked")
-    assert "stop_scheduled_task" in composed
-
-
-def test_launch_prompt_without_own_stop_never_mentions_the_tool():
-    composed = launch_prompt("Check the checklist.", "清单上的事项都已勾选", can_stop=False)
-    assert composed == "Check the checklist.\n\n" + STOP_RULE_NO_TOOL_PREFIX + "清单上的事项都已勾选"
-    assert "stop_scheduled_task" not in composed

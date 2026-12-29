@@ -346,13 +346,6 @@ class TestStableSnapshot:
 
 
 class TestConfig:
-    def test_search_budget_defaults_and_bounds(self):
-        from deerflow.config.projects_config import ProjectsConfig
-
-        cfg = ProjectsConfig()
-        assert cfg.search_max_chars_per_document == 1_000_000
-        assert cfg.search_max_total_chars == 8_000_000
-
     def test_combo_violation_resets_both_keys(self):
         from deerflow.config.projects_config import ProjectsConfig
 

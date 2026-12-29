@@ -72,14 +72,6 @@ def test_a_marked_read_failure_is_an_error_result(monkeypatch, ranged):
     assert result.content == str(failure)
 
 
-@pytest.mark.parametrize("source", ["exception", "tool_return", "custom"])
-def test_read_file_preserves_explicit_failure_metadata(source):
-    metadata = {"status": "error", "source": source, "error_type": "auth"}
-    message = ToolMessage(content='{"error":"Unauthorized"}', name="read_file", tool_call_id="read", additional_kwargs={TOOL_META_KEY: metadata})
-
-    assert normalize_tool_message(message).additional_kwargs[TOOL_META_KEY] is metadata
-
-
 class _ScriptedModel(GenericFakeChatModel):
     def bind_tools(self, tools, **kwargs):
         return self

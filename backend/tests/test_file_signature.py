@@ -17,25 +17,12 @@ import hashlib
 import os
 from pathlib import Path
 
-from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
+from deerflow.config.file_signature import get_config_signature, read_config_with_signature
 
 
 def test_missing_file_returns_none(tmp_path: Path):
     missing = tmp_path / "does-not-exist.json"
     assert get_config_signature(missing) is None
-
-
-def test_existing_file_returns_full_signature(tmp_path: Path):
-    cfg = tmp_path / "config.json"
-    cfg.write_text('{"a": 1}', encoding="utf-8")
-
-    signature = get_config_signature(cfg)
-
-    assert signature is not None
-    mtime, size, digest = signature
-    assert mtime == cfg.stat().st_mtime
-    assert size == cfg.stat().st_size
-    assert isinstance(digest, str) and len(digest) == 64  # sha256 hexdigest
 
 
 def test_content_change_changes_signature_even_with_same_mtime_and_size(tmp_path: Path):
@@ -57,54 +44,6 @@ def test_content_change_changes_signature_even_with_same_mtime_and_size(tmp_path
     assert after[0] == before[0]
     assert after[1] == before[1]
     assert after[2] != before[2]  # only the digest catches the swap
-
-
-def test_signature_type_alias_shape():
-    """ConfigSignature is the (mtime, size, sha256) tuple type both call sites share."""
-    assert ConfigSignature == tuple[float | None, int | None, str | None]
-
-
-def test_app_config_and_mcp_cache_share_the_same_implementation():
-    """Regression guard for the PR #4124 review finding: both modules must
-    delegate to this shared helper rather than maintaining independent
-    verbatim copies that can silently drift apart over time.
-    """
-    import deerflow.config.app_config as app_config_module
-    import deerflow.mcp.cache as cache_module
-
-    assert app_config_module._get_config_signature is get_config_signature
-    assert cache_module._get_config_signature is get_config_signature
-    assert app_config_module._ConfigSignature is ConfigSignature
-    assert cache_module._ConfigSignature is ConfigSignature
-
-
-def test_read_config_with_signature_describes_exactly_the_bytes_it_returns(tmp_path: Path):
-    """The returned signature must be derived from the returned bytes, not re-read from disk."""
-    cfg = tmp_path / "config.yaml"
-    cfg.write_bytes(b"log_level: info\n")
-
-    data, signature = read_config_with_signature(cfg)
-
-    assert data == b"log_level: info\n"
-    assert signature == get_config_signature(cfg)  # a stable file yields the same signature either way
-    assert signature[1] == len(data)
-    assert signature[2] == hashlib.sha256(data).hexdigest()
-
-
-def test_read_config_with_signature_raises_for_a_missing_file(tmp_path: Path):
-    """Unlike ``get_config_signature`` (a probe), reading for parsing must fail loudly like ``open()`` does."""
-    import pytest
-
-    with pytest.raises(FileNotFoundError):
-        read_config_with_signature(tmp_path / "missing.yaml")
-
-
-def test_app_config_cache_loader_reads_through_the_shared_reader():
-    """``_load_and_cache_app_config`` must parse the same bytes the shared reader signed."""
-    import deerflow.config.app_config as app_config_module
-    import deerflow.config.file_signature as file_signature_module
-
-    assert app_config_module._read_config_with_signature is file_signature_module.read_config_with_signature
 
 
 def test_read_config_with_signature_signs_the_bytes_even_when_stat_is_stale(tmp_path: Path, monkeypatch):

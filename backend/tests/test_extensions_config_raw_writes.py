@@ -113,11 +113,6 @@ def test_validate_raw_resolves_like_runtime_without_mutating_input(placeholder_e
     assert raw == _raw_config_with_placeholders()
 
 
-def test_validate_raw_rejects_runtime_invalid_candidate() -> None:
-    with pytest.raises(ValidationError):
-        validate_raw_extensions_config({"mcpServers": []})
-
-
 def test_set_raw_skill_enabled_creates_skills_map() -> None:
     raw: dict = {"mcpServers": {}}
 

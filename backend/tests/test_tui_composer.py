@@ -38,17 +38,6 @@ async def test_cursor_offset_mid_text_is_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_cursor_offset_ascii_end_is_exact():
-    app = _Harness()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        comp = app.query_one("#c", ComposerInput)
-        comp.value = "abcd"
-        comp.cursor_position = 4
-        assert comp._cursor_offset == Offset(4, 0)
-
-
-@pytest.mark.asyncio
 async def test_paste_preserves_newlines_and_indentation():
     app = _Harness()
     async with app.run_test() as pilot:

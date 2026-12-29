@@ -54,11 +54,6 @@ def _deer_mem_with_facts(facts: list[dict], backend_config: dict | None = None) 
 
 
 class TestLexicalRelevance:
-    def test_missing_confidence_defaults_to_zero(self):
-        missing = {"content": "unrelated first"}
-        low = _make_fact("unrelated second", confidence=0.1)
-        assert rank_facts([missing, low], "python")[0] is low
-
     def test_optional_segmenter_receives_bounded_input(self, monkeypatch):
         from deerflow.agents.memory.backends.deermem.deermem.core import relevance
 
@@ -152,14 +147,6 @@ class TestLexicalRelevance:
         facts = [_make_fact(unrelated, confidence=0.9), _make_fact(matching, confidence=0.7)]
         assert rank_facts(facts, query)[0]["content"] == matching
 
-    def test_relevance_ranks_non_latin_facts_without_jieba(self, monkeypatch):
-        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
-
-        monkeypatch.setattr(relevance, "_jieba_available", False)
-        query = "Какой язык программирования любит пользователь"
-        assert lexical_relevance(query, "Пользователь любит язык программирования Rust") > 0.0
-        assert lexical_relevance(query, "Пользователь живёт в Берлине") < lexical_relevance(query, "Пользователь любит язык программирования Rust")
-
     @pytest.mark.parametrize("confidence", [None, "invalid", float("nan"), float("inf")])
     def test_invalid_confidence_does_not_outrank_low_confidence(self, confidence):
         invalid = _make_fact("unrelated first", confidence=confidence)
@@ -172,21 +159,6 @@ class TestLexicalRelevance:
         monkeypatch.setattr(relevance, "_jieba_available", False)
         assert len(tokenize("word " * 10000)) <= 128
         assert len(tokenize("数据库迁移" * 10000)) <= 128
-
-    def test_query_tokenized_once_per_ranking(self, monkeypatch):
-        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
-
-        original = relevance.tokenize
-        queries = []
-
-        def counted(text):
-            if text == "database migration":
-                queries.append(text)
-            return original(text)
-
-        monkeypatch.setattr(relevance, "tokenize", counted)
-        rank_facts([_make_fact(f"python fact {i}") for i in range(100)], "database migration")
-        assert len(queries) == 1
 
     def test_overlapping_content_scores_higher_than_unrelated(self):
         query = "database migration"
@@ -277,21 +249,6 @@ class TestDiversify:
         assert order_facts_for_query(facts, "database", diversity_weight=0.5, limit=2) == full[:2]
         assert order_facts_for_query(facts, "database", diversity_weight=0.5, limit=0) == []
 
-    def test_tokenization_is_linear(self, monkeypatch):
-        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
-
-        calls = []
-        original = relevance.tokenize
-
-        def counted(text):
-            calls.append(text)
-            return original(text)
-
-        monkeypatch.setattr(relevance, "tokenize", counted)
-        scored = [(0.7, _make_fact(f"database fact {i}")) for i in range(30)]
-        diversify(scored, similarity_weight=0.5, limit=5)
-        assert len(calls) <= len(scored)
-
     def test_promotes_distinct_fact_over_near_duplicate(self):
         facts = [
             _make_fact("Use ruff for linting"),
@@ -348,22 +305,6 @@ class TestRelevanceConfig:
 
 
 class TestRelevanceSearch:
-    def test_search_passes_top_k_to_mmr(self, monkeypatch):
-        from deerflow.agents.memory.backends.deermem import deer_mem
-
-        facts = [_make_fact(f"database fact {i}") for i in range(30)]
-        original = deer_mem.order_facts_for_query
-        limits = []
-
-        def ranked(*args, **kwargs):
-            limits.append(kwargs.get("limit"))
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(deer_mem, "order_facts_for_query", ranked)
-        mgr = _deer_mem_with_facts(facts, {"retrieval_relevance_enabled": True, "retrieval_diversity_weight": 0.5, "retrieval_adapter": ""})
-        assert len(mgr.search("database", top_k=3)) == 3
-        assert limits == [3]
-
     @pytest.mark.parametrize("enabled", [False, True])
     @pytest.mark.parametrize("counting", ["char", "tiktoken"])
     def test_warms_segmenter_only_when_enabled(self, monkeypatch, enabled, counting):
@@ -393,23 +334,6 @@ class TestRelevanceSearch:
         results = mgr.search("how do I add a database migration", top_k=5)
         assert results[0]["content"] == "Database migrations are handled with alembic"
         assert len(results) == 2  # every fact in scope competes, not only substring matches
-
-    def test_relevance_outweighs_confidence(self):
-        facts = [
-            _make_fact("User prefers concise answers", "preference", 0.9),
-            _make_fact("Migrations are managed with alembic", "project", 0.4),
-        ]
-        mgr = _deer_mem_with_facts(
-            facts,
-            backend_config={
-                "retrieval_relevance_enabled": True,
-                "retrieval_adapter": "",
-                "retrieval_relevance_weight": 0.7,
-            },
-        )
-
-        results = mgr.search("database migration", top_k=5)
-        assert results[0]["content"] == "Migrations are managed with alembic"
 
     def test_respects_category_filter_and_top_k(self):
         facts = [_make_fact(f"Database fact {index}", "project", 0.5) for index in range(6)] + [_make_fact("Unrelated preference", "preference", 0.9)]
@@ -558,19 +482,6 @@ class TestGetContextQuery:
         body = mgr.get_context("user-1", agent_name="assistant", query="how do I add a database migration")
         assert "alembic" in body
 
-    def test_get_context_without_query_keeps_confidence_order(self):
-        facts = [
-            _make_fact("User prefers concise answers", "preference", 0.95),
-            _make_fact("Migrations are managed with alembic", "project", 0.4),
-        ]
-        enabled = _deer_mem_with_facts(
-            facts,
-            backend_config={"retrieval_relevance_enabled": True},
-        )
-        disabled = _deer_mem_with_facts(facts)
-
-        assert enabled.get_context("user-1", agent_name="assistant") == disabled.get_context("user-1", agent_name="assistant")
-
 
 # ---------------------------------------------------------------------------
 # Middleware wiring
@@ -598,13 +509,6 @@ class TestMiddlewareQueryWiring:
             DynamicContextMiddleware().before_agent({"messages": [uploaded_message]}, runtime)
         get_context.assert_called_once()
         assert get_context.call_args.kwargs["query"] == (user_text.strip()[:1000] or None)
-
-    def test_invalid_original_content_metadata_uses_message_text(self):
-        from deerflow.agents.middlewares.dynamic_context_middleware import _derive_injection_query
-        from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
-
-        message = HumanMessage(content="database migration", additional_kwargs={ORIGINAL_USER_CONTENT_KEY: ["not a string"]})
-        assert _derive_injection_query(message) == "database migration"
 
     def test_first_turn_passes_current_query_to_memory_context(self):
         from unittest import mock

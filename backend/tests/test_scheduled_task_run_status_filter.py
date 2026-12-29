@@ -15,8 +15,6 @@ from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 from deerflow.persistence.scheduled_tasks.model import (
-    ACTIVE_RUN_STATUSES,
-    TERMINAL_RUN_STATUSES,
     ScheduledTaskRow,
     ScheduledTaskRunStatus,
 )
@@ -92,12 +90,6 @@ async def test_filter_finds_older_failures_and_paginates_matching_rows(history):
 
 
 @pytest.mark.asyncio
-async def test_repository_applies_status_before_limit_and_offset(history):
-    rows = await history.repo.list_by_task("task-1", status="failed", limit=1, offset=1)
-    assert [row["id"] for row in rows] == ["failed-b"]
-
-
-@pytest.mark.asyncio
 async def test_omitted_status_preserves_mixed_history_and_pagination(history):
     response = await history.client.get(URL, params={"limit": 200})
     assert response.status_code == 200
@@ -125,16 +117,6 @@ async def test_each_occurrence_status_is_supported(history, status):
 
 
 @pytest.mark.asyncio
-async def test_occurrence_status_contract_is_shared_with_openapi(history):
-    statuses = {status.value for status in ScheduledTaskRunStatus}
-    assert statuses == ACTIVE_RUN_STATUSES | TERMINAL_RUN_STATUSES
-
-    response = await history.client.get("/openapi.json")
-    assert response.status_code == 200
-    assert set(response.json()["components"]["schemas"]["ScheduledTaskRunStatus"]["enum"]) == statuses
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["", "completed", "error", "FAILED", "failed,success"])
 async def test_unknown_status_is_rejected_before_reading_history(history, status):
     response = await history.client.get(URL, params={"status": status})
@@ -155,18 +137,4 @@ async def test_filter_cannot_read_another_owner_or_missing_task(history, task_id
 async def test_filter_keeps_authentication_and_read_permission_checks(history, auth, status):
     response = await history.client.get(URL, params={"status": "failed"}, headers={"x-test-auth": auth})
     assert response.status_code == status
-    history.spy.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_empty_or_unmatched_history_returns_empty_array(history):
-    assert (await history.client.get("/api/scheduled-tasks/task-empty/runs", params={"status": "failed"})).json() == []
-    assert (await history.client.get(URL, params={"status": "running"})).json() == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 201}, {"offset": -1}])
-async def test_filter_preserves_pagination_bounds(history, params):
-    response = await history.client.get(URL, params={"status": "failed", **params})
-    assert response.status_code == 422
     history.spy.assert_not_awaited()

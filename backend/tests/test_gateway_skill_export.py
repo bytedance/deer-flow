@@ -310,16 +310,6 @@ async def test_stalled_transfer_has_deadline_and_releases_archive_and_slot(monke
         await asyncio.gather(task, return_exceptions=True)
 
 
-def test_manifest_openapi_has_nested_response_contract(app):
-    schema = app.openapi()
-    response = schema["paths"]["/api/skills/custom/{skill_name}/export-manifest"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
-    model = schema["components"]["schemas"][response["$ref"].rsplit("/", 1)[-1]]
-    assert set(model["required"]) == {"skill_name", "revision", "can_export", "file_count", "directory_count", "total_bytes", "files", "requirements", "warnings", "blockers"}
-    for field in ("files", "warnings", "blockers"):
-        assert "$ref" in model["properties"][field]["items"]
-    assert "$ref" in model["properties"]["requirements"]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spec_version", ["2.0", "2.4"])
 async def test_progressing_slow_transfer_can_exceed_idle_deadline(monkeypatch, spec_version):

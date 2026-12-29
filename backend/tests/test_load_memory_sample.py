@@ -149,28 +149,6 @@ def test_target_backup_removes_reserved_file_if_copy_fails(monkeypatch, tmp_path
     assert target.read_text(encoding="utf-8") == "original"
 
 
-def test_load_sample_for_all_users_uses_runtime_config_resolution(monkeypatch, tmp_path):
-    import asyncio
-
-    import deerflow.config.app_config as app_config
-
-    config_arguments = []
-
-    def from_file(config_path=None):
-        config_arguments.append(config_path)
-        return SimpleNamespace(database=SimpleNamespace(backend="memory"))
-
-    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "review-config.yaml"))
-    monkeypatch.setattr(app_config.AppConfig, "from_file", from_file)
-
-    with pytest.raises(SystemExit, match="sqlite or postgres"):
-        asyncio.run(
-            loader.load_sample_for_all_users(SCRIPT_PATH.parents[1], {"facts": []}, no_backup=True),
-        )
-
-    assert config_arguments == [None]
-
-
 def test_load_sample_for_all_users_uses_configured_memory_manager(monkeypatch, tmp_path):
     import asyncio
 

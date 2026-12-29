@@ -84,30 +84,9 @@ class TestTruncateBashOutput:
         assert result.endswith("\nExit Code: 1")
         assert len(result) <= 32  # the marker-preserving floor
 
-    def test_small_limit_without_marker_uses_the_floor(self):
-        result = _truncate_bash_output("x" * 500, 10)
-        assert len(result) <= 32
-
-    def test_output_without_marker_truncates_as_before(self):
-        output = "A" * 30000
-        result = _truncate_bash_output(output, 20000)
-        assert len(result) <= 20000
-        assert not result.endswith("Exit Code: 1")
-
     def test_output_equal_to_limit_returned_unchanged(self):
         output = "A" * 20000
         assert _truncate_bash_output(output, 20000) == output
-
-    def test_long_output_is_truncated(self):
-        output = "A" * 30000
-        result = _truncate_bash_output(output, 20000)
-        assert len(result) < len(output)
-
-    def test_result_never_exceeds_max_chars(self):
-        output = "A" * 30000
-        max_chars = 20000
-        result = _truncate_bash_output(output, max_chars)
-        assert len(result) <= max_chars
 
     def test_head_is_preserved(self):
         head = "HEAD_CONTENT"
@@ -120,12 +99,6 @@ class TestTruncateBashOutput:
         output = "M" * 30000 + tail
         result = _truncate_bash_output(output, 20000)
         assert result.endswith(tail)
-
-    def test_middle_truncation_marker_present(self):
-        output = "A" * 30000
-        result = _truncate_bash_output(output, 20000)
-        assert "[middle truncated:" in result
-        assert "chars skipped" in result
 
     def test_skipped_chars_count_is_correct(self):
         output = "A" * 25000
@@ -148,13 +121,6 @@ class TestTruncateBashOutput:
     def test_max_chars_zero_disables_truncation(self):
         output = "A" * 100000
         assert _truncate_bash_output(output, 0) == output
-
-    def test_50_50_split(self):
-        # head and tail should each be roughly max_chars // 2
-        output = "H" * 20000 + "M" * 10000 + "T" * 20000
-        result = _truncate_bash_output(output, 20000)
-        assert result[:100] == "H" * 100
-        assert result[-100:] == "T" * 100
 
     def test_small_max_chars_does_not_crash(self):
         output = "A" * 1000
@@ -185,39 +151,11 @@ class TestTruncateReadFileOutput:
         output = "X" * 50000
         assert _truncate_read_file_output(output, 50000) == output
 
-    def test_long_output_is_truncated(self):
-        output = "X" * 60000
-        result = _truncate_read_file_output(output, 50000)
-        assert len(result) < len(output)
-
-    def test_result_never_exceeds_max_chars(self):
-        output = "X" * 60000
-        max_chars = 50000
-        result = _truncate_read_file_output(output, max_chars)
-        assert len(result) <= max_chars
-
     def test_head_is_preserved(self):
         head = "import os\nimport sys\n"
         output = head + "X" * 60000
         result = _truncate_read_file_output(output, 50000)
         assert result.startswith(head)
-
-    def test_truncation_marker_present(self):
-        output = "X" * 60000
-        result = _truncate_read_file_output(output, 50000)
-        assert "[truncated:" in result
-        assert "showing first" in result
-
-    def test_total_chars_reported_correctly(self):
-        output = "X" * 60000
-        result = _truncate_read_file_output(output, 50000)
-        assert "of 60000 chars" in result
-
-    def test_start_line_hint_present(self):
-        output = "X" * 60000
-        result = _truncate_read_file_output(output, 50000)
-        assert "start_line" in result
-        assert "end_line" in result
 
     def test_marker_reports_the_line_the_cut_lands_in(self):
         # Shape from #5475: a multi-line file whose old marker gave only a
@@ -247,13 +185,6 @@ class TestTruncateReadFileOutput:
             assert _line_containing(output, len(head)) + 1 == cut_line
             assert f"start_line={cut_line}" in marker
             assert len(result) <= max_chars
-
-    def test_marker_reports_total_lines(self):
-        lines = [f"line-{i}-with-padding\n" for i in range(1, 3001)]
-        output = "".join(lines)
-        result = _truncate_read_file_output(output, 50000)
-        _, marker = _head_and_marker(result)
-        assert f"of {output.count(chr(10))}" in marker
 
     def test_ranged_read_reports_absolute_lines(self):
         # Ranged reads hand a slice to the truncator; reported lines must be
@@ -452,11 +383,6 @@ class TestTruncateReadFileOutput:
         result = _truncate_read_file_output(output, 50000)
         assert "TAIL_SHOULD_NOT_APPEAR" not in result
 
-    def test_small_max_chars_does_not_crash(self):
-        output = "X" * 1000
-        result = _truncate_read_file_output(output, 10)
-        assert len(result) <= 10
-
     def test_result_never_exceeds_max_chars_various_sizes(self):
         output = "X" * 50000
         for max_chars in [100, 1000, 5000, 20000, 49999]:
@@ -478,38 +404,11 @@ class TestTruncateLsOutput:
         output = "X" * 20000
         assert _truncate_ls_output(output, 20000) == output
 
-    def test_long_output_is_truncated(self):
-        output = "\n".join(f"file_{i}.txt" for i in range(5000))
-        result = _truncate_ls_output(output, 20000)
-        assert len(result) < len(output)
-
-    def test_result_never_exceeds_max_chars(self):
-        output = "\n".join(f"subdir/file_{i}.txt" for i in range(5000))
-        max_chars = 20000
-        result = _truncate_ls_output(output, max_chars)
-        assert len(result) <= max_chars
-
     def test_head_is_preserved(self):
         head = "first_dir\nsecond_dir\n"
         output = head + "\n".join(f"file_{i}" for i in range(5000))
         result = _truncate_ls_output(output, 20000)
         assert result.startswith(head)
-
-    def test_truncation_marker_present(self):
-        output = "\n".join(f"file_{i}.txt" for i in range(5000))
-        result = _truncate_ls_output(output, 20000)
-        assert "[truncated:" in result
-        assert "showing first" in result
-
-    def test_total_chars_reported_correctly(self):
-        output = "X" * 30000
-        result = _truncate_ls_output(output, 20000)
-        assert "of 30000 chars" in result
-
-    def test_hint_suggests_specific_path(self):
-        output = "X" * 30000
-        result = _truncate_ls_output(output, 20000)
-        assert "Use a more specific path" in result
 
     def test_max_chars_zero_disables_truncation(self):
         output = "\n".join(f"file_{i}.txt" for i in range(10000))

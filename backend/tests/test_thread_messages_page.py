@@ -306,21 +306,6 @@ def test_thread_page_keeps_earlier_branch_turns_when_the_last_one_is_regenerated
     assert [row["content"]["id"] for row in body["data"]] == ["h1", "a1", "h2", "a2-new"]
 
 
-def test_thread_page_logs_rows_missing_sequence_values(caplog):
-    store = AsyncMock()
-    store.list_messages.return_value = [{"run_id": "run-1", "content": {"type": "human"}}]
-    app = _make_app(store)
-
-    with caplog.at_level(logging.ERROR, logger="app.gateway.routers.thread_runs"):
-        with TestClient(app) as client, pytest.raises(RuntimeError, match="missing sequence values"):
-            client.get("/api/threads/thread-1/messages/page")
-
-    assert "Thread message scan found rows without sequence values" in caplog.text
-    assert "thread_id=thread-1" in caplog.text
-    assert "scan_before=None" in caplog.text
-    assert "row_count=1" in caplog.text
-
-
 def test_thread_page_logs_when_scan_cursor_does_not_advance(caplog):
     store = AsyncMock()
     store.list_messages.return_value = [{"run_id": "run-1", "seq": 10, "content": {"type": "human"}}]

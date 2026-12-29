@@ -144,12 +144,6 @@ async def test_fetch_skips_malformed_entries_and_returns_the_first_usable_result
     assert await invoke_fetch({"results": [None, {"title": "Page", "content": "Body text", "url": "https://other.example"}]}) == "# Page\n\nBody text"
 
 
-async def test_valid_fetch_keeps_existing_response(invoke_fetch, caplog):
-    target = "https://docs.example/pages%2Fsummary?ref=one&ref=two"
-    assert await invoke_fetch({"results": [{"title": "Page", "content": "Body text"}]}, url=target) == "# Page\n\nBody text"
-    assert _error_logs(caplog) == []
-
-
 async def test_fetch_rejects_private_url_before_any_request(invoke_fetch, caplog):
     caplog.set_level(logging.DEBUG, logger=_LOGGER_NAME)
     marker = "private-fetch-marker"
@@ -171,14 +165,6 @@ async def test_fetch_rejects_private_url_before_any_request(invoke_fetch, caplog
 async def test_fetch_coerces_non_string_fields(invoke_fetch, payload, expected, caplog):
     assert await invoke_fetch(payload) == expected
     assert _error_logs(caplog) == []
-
-
-async def test_http_transport_patch_does_not_replace_global_client(invoke_search):
-    real_client = httpx.AsyncClient
-    await invoke_search({"results": []})
-    assert httpx.AsyncClient is real_client
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(204))) as client:
-        assert (await client.get("https://unrelated.invalid/probe")).status_code == 204
 
 
 @pytest.mark.parametrize("status_code", [402, 503])

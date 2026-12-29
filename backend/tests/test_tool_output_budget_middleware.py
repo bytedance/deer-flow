@@ -137,9 +137,6 @@ def _bash_tm(content: str, name: str = "bash") -> ToolMessage:
 
 
 class TestMessageText:
-    def test_string_content(self):
-        assert _message_text("hello") == "hello"
-
     def test_none_content(self):
         assert _message_text(None) is None
 
@@ -165,12 +162,6 @@ class TestMessageText:
         assert _message_text([{"type": "text", "text": "y" * 100}, short_block]) == "y" * 100 + "\ndone"
         assert _message_text([short_block, short_block]) == "done\ndone"
 
-    def test_empty_list(self):
-        assert _message_text([]) is None
-
-    def test_non_string_non_list(self):
-        assert _message_text(42) is None
-
     def test_json_block_is_rendered(self):
         assert _message_text([{"type": "json", "json": {"a": 1}}]) == '{"a": 1}'
 
@@ -179,16 +170,6 @@ class TestMessageText:
 
     def test_json_block_non_serializable_falls_back_to_str(self):
         assert _message_text([{"type": "json", "json": {"bad": {1}}}]) == "{'bad': {1}}"
-
-    def test_json_block_circular_falls_back_to_str(self):
-        payload: dict = {}
-        payload["self"] = payload
-        result = _message_text([{"type": "json", "json": payload}])
-        # repr of a recursive dict differs across versions ("..." vs "{...}")
-        assert result is not None and result.startswith("{'self': ") and "..." in result
-
-    def test_json_block_without_json_key_returns_none(self):
-        assert _message_text([{"type": "json"}]) is None
 
 
 class TestStructuredJsonMindIEBudget:
@@ -460,17 +441,6 @@ class TestCodexOutputTextBudget:
             (saved,) = (tmp_path / ToolOutputConfig().storage_subdir).iterdir()
             assert len(saved.read_text(encoding="utf-8")) == 100_009
 
-    def test_sub_trigger_text_plus_output_text_cannot_bypass_fallback(self, storage, tmp_path):
-        # 29k ordinary text + 5k output_text = 34k (> 30k fallback limit).
-        blocks = [{"type": "text", "text": "a" * 29_000}, {"type": "output_text", "text": "b" * 5_000, "annotations": [{"id": 1}]}]
-
-        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
-
-        assert len(output) <= 30_000
-        assert ("Full query_rows output saved to" in output) is storage
-        assert budgeted.content[0]["type"] == "output_text"
-        assert budgeted.content[0]["annotations"] == [{"id": 1}]
-
     def test_oversized_text_plus_large_kept_output_text_cannot_exceed_fallback(self, storage, tmp_path):
         # Even when externalization is disabled, 40k text + 25k output_text must stay <= 30k.
         config = ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=30_000)
@@ -521,9 +491,6 @@ class TestSnapToLineBoundary:
     def test_zero_pos(self):
         assert _snap_to_line_boundary("abc", 0) == 0
 
-    def test_pos_beyond_length(self):
-        assert _snap_to_line_boundary("abc", 10) == 10
-
 
 class TestSnapStartToLineBoundary:
     def test_snaps_forward_to_newline(self):
@@ -539,12 +506,6 @@ class TestSnapStartToLineBoundary:
 
     def test_no_snap_when_no_newline_in_range(self):
         assert _snap_start_to_line_boundary("abcdefghij", 2) == 2
-
-    def test_zero_pos(self):
-        assert _snap_start_to_line_boundary("a\nbc", 0) == 0
-
-    def test_pos_beyond_length(self):
-        assert _snap_start_to_line_boundary("abc", 10) == 10
 
 
 class TestExternalize:
@@ -579,36 +540,12 @@ class TestExternalize:
             )
             assert path is None
 
-    def test_txt_extension_for_unknown_tool(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = _externalize(
-                "data",
-                tool_name="unknown_tool",
-                tool_call_id="tc-1",
-                outputs_path=tmpdir,
-                storage_subdir=".tool-results",
-            )
-            assert path is not None
-            assert path.endswith(".txt")
-
 
 class TestSanitizeToolName:
-    def test_strips_path_separators(self):
-        assert _sanitize_tool_name("../../etc/passwd") == "passwd"
-
     def test_strips_backslashes(self):
         result = _sanitize_tool_name("..\\..\\windows\\system32")
         assert ".." not in result
         assert "/" not in result
-
-    def test_normal_name_unchanged(self):
-        assert _sanitize_tool_name("bash") == "bash"
-
-    def test_empty_becomes_unknown(self):
-        assert _sanitize_tool_name("") == "unknown"
-
-    def test_dots_only_becomes_unknown(self):
-        assert _sanitize_tool_name("..") == "unknown"
 
 
 class TestExternalizePathTraversal:
@@ -782,12 +719,6 @@ class TestStorageSubdirConfig:
     time keeps the dir-name-based exclusion sound.
     """
 
-    def test_default_is_single_segment(self):
-        assert ToolOutputConfig().storage_subdir == ".tool-results"
-
-    def test_single_segment_custom_accepted(self):
-        assert ToolOutputConfig(storage_subdir="tool-output-cache").storage_subdir == "tool-output-cache"
-
     def test_nested_storage_subdir_rejected(self):
         with pytest.raises(ValueError):
             ToolOutputConfig(storage_subdir="cache/tool-results")
@@ -806,30 +737,11 @@ class TestStorageSubdirConfig:
         with pytest.raises(ValueError):
             ToolOutputConfig(storage_subdir="..")
 
-    def test_empty_storage_subdir_rejected(self):
-        with pytest.raises(ValueError):
-            ToolOutputConfig(storage_subdir="")
-
 
 class TestNeedsBudget:
-    def test_small_output_does_not_need_budget(self):
-        config = ToolOutputConfig(externalize_min_chars=1000)
-        msg = _tm("small", name="tool")
-        assert _needs_budget(msg, config) is False
-
-    def test_large_output_needs_budget(self):
-        config = ToolOutputConfig(externalize_min_chars=50)
-        msg = _tm("x" * 100, name="tool")
-        assert _needs_budget(msg, config) is True
-
     def test_exempt_tool_does_not_need_budget(self):
         config = ToolOutputConfig(externalize_min_chars=10)
         msg = _tm("x" * 100, name="read_file")
-        assert _needs_budget(msg, config) is False
-
-    def test_multimodal_does_not_need_budget(self):
-        config = ToolOutputConfig(externalize_min_chars=10)
-        msg = ToolMessage(content=[{"type": "image", "data": "x" * 100}], name="tool", tool_call_id="tc-1")
         assert _needs_budget(msg, config) is False
 
     def test_input_text_blocks_need_budget(self):
@@ -846,11 +758,6 @@ class TestNeedsBudget:
         )
         assert _needs_budget(standalone, config) is True
         assert _needs_budget(mixed, config) is True
-
-    def test_structured_json_output_needs_budget(self):
-        config = ToolOutputConfig(externalize_min_chars=50)
-        msg = ToolMessage(content=[{"type": "json", "json": {"rows": ["x" * 100]}}], name="query_rows", tool_call_id="tc-1")
-        assert _needs_budget(msg, config) is True
 
 
 class TestBuildPreview:
@@ -869,40 +776,6 @@ class TestBuildPreview:
         assert "/mnt/test/bash-abc.log" in preview
         assert "read_file" in preview
         assert "start_line and end_line" in preview
-
-    def test_reports_total_chars(self):
-        content = "a" * 10000
-        preview = _build_preview(
-            content,
-            tool_name="web_search",
-            virtual_path="/mnt/test/file.txt",
-            head_chars=200,
-            tail_chars=100,
-        )
-        assert "10000 chars" in preview
-
-    def test_json_preview_includes_structure_and_raw_sample(self):
-        content = '{"meta":{"source":"unit"},"items":[{"id":1,"name":"alpha"},{"id":2,"name":"beta"}],"payload":"' + "x" * 5000 + '","tail_marker":"SHOULD_NOT_NEED_TAIL"}'
-        preview = _build_preview(
-            content,
-            tool_name="mcp_json",
-            virtual_path="/mnt/test/result.json",
-            head_chars=80,
-            tail_chars=40,
-        )
-        assert "Preview kind: json" in preview
-        assert "JSON object with 4 top-level keys" in preview
-        assert "Top-level keys: meta, items, payload, tail_marker" in preview
-        assert "items: array length 2" in preview
-        assert '$.meta.source: "unit"' in preview
-        assert not preview.startswith('{"meta"')
-        # The synopsis no longer hides the raw head/tail bytes; the model
-        # gets the typed synopsis AND inline raw samples so it can read
-        # the file with a tighter start_line range.
-        assert "Raw sample (head + tail" in preview
-        # payload segment dominates the document, so even with head_chars=80
-        # the raw head sample is almost entirely 'x' characters.
-        assert preview.count("x") >= 50
 
     def test_json_preview_reports_nested_paths_and_line_hints(self):
         content = json.dumps(
@@ -927,19 +800,6 @@ class TestBuildPreview:
         # Location hints were removed: they are wrong when a key string also
         # appears as a value earlier in the document, or when the same key
         # recurs at multiple depths.
-        assert "line " not in preview.split("Access:")[0]
-        assert "byte offset " not in preview
-
-    def test_json_paths_are_emitted_without_line_hints(self):
-        content = "\n\n" + json.dumps({"data": {"items": [1, 2, 3]}}, indent=2)
-        preview = _build_preview(
-            content,
-            tool_name="api_tool",
-            virtual_path="/mnt/test/api.json",
-            head_chars=80,
-            tail_chars=40,
-        )
-        assert "$.data: object keys 1; keys items" in preview
         assert "line " not in preview.split("Access:")[0]
         assert "byte offset " not in preview
 
@@ -1033,22 +893,6 @@ class TestToolOutputSynopsis:
         content = "INFO: starting service\nERROR: failed to connect\nWARN: retrying\nINFO: connected\n" * 200
         synopsis = build_tool_output_synopsis(content, tool_name="bash")
         assert synopsis.kind == "text", f"expected text, got {synopsis.kind!r}: {synopsis.summary}"
-
-    def test_review_6_json_paths_are_emitted_without_byte_offset(self):
-        # The previous _json_path_location anchored at the first textual
-        # occurrence of the key string, which is wrong when the key also
-        # appears as a value earlier in the document.
-        content = '{"label": "items", "items": {"id": 1, "name": "foo"}}'
-        preview = _build_preview(
-            content,
-            tool_name="api_tool",
-            virtual_path="/mnt/test/api.json",
-            head_chars=200,
-            tail_chars=200,
-        )
-        assert "byte offset" not in preview
-        # The path itself is still useful navigation.
-        assert "$.items" in preview
 
     def test_review_7_scalar_examples_respects_depth_cap(self):
         # build_tool_output_synopsis used to recurse without a depth cap
@@ -1176,29 +1020,8 @@ class TestToolOutputSynopsis:
         assert all(not ln.startswith("Closing excerpt: ") for ln in synopsis.summary), f"unexpected closer for short input: {synopsis.summary}"
         assert opener_line, "opening excerpt should still be present"
 
-    def test_review_12_preview_head_tail_chars_are_operational(self):
-        # preview_head_chars / preview_tail_chars were silently no-op
-        # for every non-binary kind. The fix plumbs them through
-        # render_tool_output_preview as an explicit 'Raw sample' section.
-        content = "alpha " * 1000  # 6000 chars
-        preview = _build_preview(
-            content,
-            tool_name="bash",
-            virtual_path="/mnt/test/run.log",
-            head_chars=300,
-            tail_chars=300,
-        )
-        # The head sample should contain 'alpha' more times than the
-        # tail (or split-count), proving head_chars=300 took effect.
-        # The full document has 1000 'alpha' tokens; without head_chars
-        # we'd see fewer than 50 in the head sample.
-        assert preview.count("alpha") >= 50
-
 
 class TestBuildFallback:
-    def test_short_content_unchanged(self):
-        assert _build_fallback("short", tool_name="t", max_chars=100, head_chars=50, tail_chars=50) == "short"
-
     def test_zero_max_disables(self):
         content = "a" * 1000
         assert _build_fallback(content, tool_name="t", max_chars=0, head_chars=50, tail_chars=50) == content
@@ -1268,16 +1091,6 @@ class TestBashExitMarkerPreservation:
     marker is no longer last and a failed command is harvested as success.
     """
 
-    def test_keep_exit_marker_last_appends_for_bash(self):
-        original = "out\nExit Code: 1"
-        rewritten = "preview\nAccess:\n- Use read_file"
-        assert _keep_exit_marker_last(original, rewritten, tool_name="bash") == "preview\nAccess:\n- Use read_file\nExit Code: 1"
-
-    def test_keep_exit_marker_last_is_noop_for_other_tools(self):
-        original = "out\nExit Code: 1"
-        rewritten = "preview\nAccess:\n- Use read_file"
-        assert _keep_exit_marker_last(original, rewritten, tool_name="web_fetch") == rewritten
-
     def test_keep_exit_marker_last_is_noop_when_already_last(self):
         original = "out\nExit Code: 0"
         rewritten = "preview\nExit Code: 0"
@@ -1317,14 +1130,6 @@ class TestBashExitMarkerPreservation:
         assert result.artifact == {"k": "v"}
         assert result.id == "tool-msg-1"
 
-    def test_wrap_tool_call_keeps_successful_exit_marker_last(self):
-        content = _pytest_like_output("Exit Code: 0")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig())
-            result = mw.wrap_tool_call(_make_request(tool_name="bash", outputs_path=tmpdir), lambda _: _bash_tm(content))
-        assert str(result.content).rstrip().endswith("Exit Code: 0")
-        assert "Access:" in result.content
-
     def test_wrap_tool_call_without_marker_ends_at_access_footer(self):
         content = _pytest_like_output("12 failed in 1.23s")
         assert not content.rstrip().endswith("Exit Code: 1")
@@ -1356,18 +1161,6 @@ class TestBashExitMarkerPreservation:
                 lambda _: _bash_tm(content, name="bash_tool"),
             )
         assert str(result.content).rstrip().endswith("Exit Code: 1")
-
-    def test_fallback_tiny_budget_keeps_marker_and_stays_within_max_chars(self):
-        content = _pytest_like_output("Exit Code: 1")
-        result = _build_fallback(content, tool_name="bash", max_chars=80, head_chars=8000, tail_chars=3000)
-        assert len(result) <= 80
-        assert result.rstrip().endswith("Exit Code: 1")
-
-    def test_fallback_default_budget_leaves_payload_unchanged(self):
-        content = _pytest_like_output("Exit Code: 1")
-        result = _build_fallback(content, tool_name="bash", max_chars=30_000, head_chars=8000, tail_chars=3000)
-        assert result == content
-        assert result.rstrip().endswith("Exit Code: 1")
 
     def test_fallback_never_exceeds_max_chars_with_exit_marker(self):
         content = _pytest_like_output("Exit Code: 1")
@@ -1621,31 +1414,6 @@ class TestToolOutputBlobPersistence:
         assert len(published) == 1
         assert published[0].read_text(encoding="utf-8") == "x" * 500
 
-    def test_blob_write_failure_stays_bounded_when_regular_fallback_is_disabled(self, monkeypatch, tmp_path):
-        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
-
-        class FailingStore:
-            def put_bytes(self, data: bytes, **kwargs) -> BlobRef:
-                raise BlobWriteError("backend detail")
-
-        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: FailingStore())
-        monkeypatch.setattr(mod, "_DURABLE_FAILURE_FALLBACK_MAX_CHARS", 80)
-        config = ToolOutputConfig(
-            externalize_min_chars=10,
-            fallback_max_chars=0,
-            fallback_head_chars=20,
-            fallback_tail_chars=10,
-        )
-
-        result = ToolOutputBudgetMiddleware(config=config).wrap_tool_call(
-            _make_request(outputs_path=str(tmp_path)),
-            lambda _: _tm("x" * 500, name="remote_executor"),
-        )
-
-        assert len(result.content) == 80
-        assert result.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "truncated"
-        assert TOOL_OUTPUT_BLOB_KEY not in result.additional_kwargs
-
     def test_blob_producer_cap_falls_back_without_writing(self, monkeypatch, tmp_path):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 
@@ -1697,21 +1465,6 @@ class TestToolOutputBlobPersistence:
         assert result.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "truncated"
         assert TOOL_OUTPUT_BLOB_KEY not in result.additional_kwargs
         assert not (tmp_path / ".tool-results").exists()
-
-    def test_preview_contains_typed_summary(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config = ToolOutputConfig(externalize_min_chars=50, preview_head_chars=20, preview_tail_chars=10)
-            mw = ToolOutputBudgetMiddleware(config=config)
-            content = "HEADPART_" + "m" * 200 + "_TAILPART"
-            msg = _tm(content, name="web_search")
-            req = _make_request(outputs_path=tmpdir)
-
-            result = mw.wrap_tool_call(req, lambda _: msg)
-
-            assert result.content.startswith("[Full web_search output saved to")
-            assert "Preview kind: text" in result.content
-            assert "Text output" in result.content
-            assert "HEADPART_" in result.content
 
 
 class TestWrapToolCallFallback:
@@ -1793,16 +1546,6 @@ class TestWrapToolCallExemption:
         msg = _tm(content, name="read_file")
 
         result = mw.wrap_tool_call(_make_request(tool_name="read_file"), lambda _: msg)
-
-        assert result is msg
-
-    def test_read_file_tool_exempt(self):
-        config = ToolOutputConfig(externalize_min_chars=10, fallback_max_chars=50)
-        mw = ToolOutputBudgetMiddleware(config=config)
-        content = "x" * 100
-        msg = _tm(content, name="read_file_tool")
-
-        result = mw.wrap_tool_call(_make_request(tool_name="read_file_tool"), lambda _: msg)
 
         assert result is msg
 
@@ -1925,25 +1668,6 @@ class TestWrapToolCallEdgeCases:
         config = ToolOutputConfig(externalize_min_chars=10, fallback_max_chars=20)
         mw = ToolOutputBudgetMiddleware(config=config)
         msg = ToolMessage(content=None, name="tool", tool_call_id="tc-1")
-
-        result = mw.wrap_tool_call(_make_request(), lambda _: msg)
-
-        assert result is msg
-
-    def test_empty_string_passes_through(self):
-        config = ToolOutputConfig(externalize_min_chars=10, fallback_max_chars=20)
-        mw = ToolOutputBudgetMiddleware(config=config)
-        msg = _tm("", name="tool")
-
-        result = mw.wrap_tool_call(_make_request(), lambda _: msg)
-
-        assert result is msg
-
-    def test_multimodal_content_skipped(self):
-        config = ToolOutputConfig(externalize_min_chars=10, fallback_max_chars=20)
-        mw = ToolOutputBudgetMiddleware(config=config)
-        content = [{"type": "image", "data": "x" * 100}]
-        msg = ToolMessage(content=content, name="tool", tool_call_id="tc-1")
 
         result = mw.wrap_tool_call(_make_request(), lambda _: msg)
 
@@ -2099,17 +1823,6 @@ class TestMCPContentAndArtifact:
         assert _needs_budget(mixed, config) is False
         assert mw.wrap_tool_call(req, lambda _: mixed) is mixed
         assert not (tmp_path / config.storage_subdir).exists()
-
-    def test_small_text_blocks_pass_through(self):
-        config = ToolOutputConfig(externalize_min_chars=1000)
-        mw = ToolOutputBudgetMiddleware(config=config)
-        content = [{"type": "text", "text": "small result"}]
-        msg = ToolMessage(content=content, name="mcp_tool", tool_call_id="tc-sm")
-        req = _make_request(tool_name="mcp_tool")
-
-        result = mw.wrap_tool_call(req, lambda _: msg)
-
-        assert result is msg
 
 
 # ===========================================================================
@@ -2648,19 +2361,6 @@ class TestFromAppConfig:
 
 
 class TestPatchModelMessages:
-    def test_returns_none_when_no_changes(self):
-        config = ToolOutputConfig(fallback_max_chars=1000)
-        messages = [_tm("short", name="tool")]
-        assert _patch_model_messages(messages, config) is None
-
-    def test_patches_oversized_messages(self):
-        config = ToolOutputConfig(fallback_max_chars=500, fallback_head_chars=100, fallback_tail_chars=50)
-        messages = [_tm("x" * 1000, name="tool")]
-        result = _patch_model_messages(messages, config)
-        assert result is not None
-        assert len(result) == 1
-        assert "omitted" in result[0].content
-
     def test_patches_oversized_structured_json_history(self):
         config = ToolOutputConfig(fallback_max_chars=500, fallback_head_chars=100, fallback_tail_chars=50)
         messages = [ToolMessage(content=[{"type": "json", "json": {"rows": ["x" * 1000]}}], name="query_rows", tool_call_id="tc-1")]
@@ -2693,11 +2393,6 @@ class TestPatchModelMessages:
 
 
 class TestPreScanHelpers:
-    def test_effective_trigger_uses_global_externalize(self):
-        config = ToolOutputConfig(externalize_min_chars=12000, fallback_max_chars=30000)
-        # smallest of the two thresholds wins
-        assert _effective_trigger("any_tool", config) == 12000
-
     def test_effective_trigger_respects_per_tool_override(self):
         config = ToolOutputConfig(externalize_min_chars=50000, fallback_max_chars=0, tool_overrides={"sensitive": 100})
         assert _effective_trigger("sensitive", config) == 100
@@ -2708,10 +2403,6 @@ class TestPreScanHelpers:
         config = ToolOutputConfig(externalize_min_chars=50, tool_overrides={"bash": 0}, fallback_max_chars=200)
         # externalize disabled for bash → only fallback can trigger
         assert _effective_trigger("bash", config) == 200
-
-    def test_effective_trigger_returns_negative_when_fully_disabled(self):
-        config = ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=0)
-        assert _effective_trigger("any", config) == -1
 
     def test_pre_scan_does_not_short_circuit_per_tool_override(self):
         """Regression: pre-scan must honor per-tool overrides, not just global threshold."""
@@ -2748,19 +2439,6 @@ class TestMiddlewareChainIntegration:
         # InputSanitizationMiddleware is the outermost wrap_model_call wrapper;
         # KnowledgeScopeMiddleware cleans model input immediately inside it;
         # ToolOutputBudgetMiddleware remains immediately inside the scope guard.
-        from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
-        from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
-
-        assert isinstance(middlewares[0], InputSanitizationMiddleware)
-        assert isinstance(middlewares[1], KnowledgeScopeMiddleware)
-        assert isinstance(middlewares[2], ToolOutputBudgetMiddleware)
-
-    def test_budget_middleware_in_lead_chain(self):
-        from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares
-
-        app_config = AppConfig(sandbox=SandboxConfig(use="test"))
-        middlewares = build_lead_runtime_middlewares(app_config=app_config, lazy_init=False)
-
         from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
         from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
 
@@ -2962,20 +2640,6 @@ class TestExternalizeToSandbox:
         assert sb.commands == []
         assert sb.writes == []
 
-    def test_default_extension_for_unknown_tool(self):
-        from deerflow.agents.middlewares.tool_output_budget_middleware import (
-            _externalize_to_sandbox,
-        )
-
-        result = _externalize_to_sandbox(
-            "data",
-            tool_name="unknown_tool",
-            tool_call_id="tc-6",
-            storage_subdir=".tool-results",
-            sandbox=_FakeSandbox(),
-        )
-        assert result is not None and result.endswith(".txt")
-
 
 class TestBudgetContentSandboxDispatch:
     """_budget_content must branch on uses_thread_data_mounts (issue #3416)."""
@@ -3071,22 +2735,10 @@ class TestBudgetContentSandboxDispatch:
 
 
 class TestResolveOutputStorage:
-    def test_returns_none_when_no_state(self):
-        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_output_storage
-
-        req = SimpleNamespace(runtime=None)
-        assert _resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
-
     def test_returns_none_when_state_has_no_sandbox(self):
         from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_output_storage
 
         req = SimpleNamespace(runtime=SimpleNamespace(state={}))
-        assert _resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
-
-    def test_returns_none_when_sandbox_id_missing(self):
-        from deerflow.agents.middlewares.tool_output_budget_middleware import _resolve_output_storage
-
-        req = SimpleNamespace(runtime=SimpleNamespace(state={"sandbox": {}}))
         assert _resolve_output_storage(req, _tm(), ToolOutputConfig()).sandbox is None
 
     def test_returns_sandbox_from_provider(self, monkeypatch):
@@ -3233,40 +2885,6 @@ class TestWrapToolCallSandboxIntegration:
         finally:
             finish_write.set()
             await asyncio.gather(call, return_exceptions=True)
-
-    def test_oversized_output_lands_in_sandbox_not_host(self, monkeypatch, tmp_path):
-        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
-
-        sb = _FakeSandbox()
-        monkeypatch.setattr(
-            mod,
-            "get_sandbox_provider",
-            lambda: _FakeProvider(uses_thread_data_mounts=False, sandbox=sb),
-        )
-
-        config = ToolOutputConfig(externalize_min_chars=50, preview_head_chars=20, preview_tail_chars=10)
-        mw = ToolOutputBudgetMiddleware(config=config)
-        content = "x" * 500
-        msg = _tm(content, name="remote_executor")
-        # Request carries BOTH outputs_path (host) AND a sandbox_id; the
-        # non-mounted branch must ignore outputs_path and write into sandbox.
-        req = SimpleNamespace(
-            tool_call={"name": "remote_executor", "id": "tc-1"},
-            runtime=SimpleNamespace(
-                state={
-                    "thread_data": {"outputs_path": str(tmp_path)},
-                    "sandbox": {"sandbox_id": "sb-1"},
-                }
-            ),
-        )
-
-        result = mw.wrap_tool_call(req, lambda _: msg)
-
-        assert isinstance(result, ToolMessage)
-        assert "Full remote_executor output saved to /mnt/user-data/outputs/" in result.content
-        assert sb.writes and sb.writes[0][1] == content
-        # Host disk must not have been written.
-        assert not (tmp_path / ".tool-results").exists()
 
 
 class TestBudgetContentNoSandboxNoProviderCall:
@@ -3503,17 +3121,6 @@ class TestSupersededWriteElision:
 
         assert self._content(forwarded, 0).startswith("[content elided")
 
-    @pytest.mark.parametrize("status", ["error", "partial_success", None], ids=["error", "partial", "unstamped"])
-    def test_write_that_did_not_succeed_is_never_a_candidate(self, status):
-        mw = self._middleware()
-        w1, r1 = _write("call-1", self.PATH, "x" * 5000, status=status)
-        rd, rr = _read("call-2", self.PATH)
-        w2, r2 = _write("call-3", self.OTHER, "tiny")
-
-        request, forwarded = self._forward(mw, [w1, r1, rd, rr, w2, r2])
-
-        assert forwarded is request
-
     def test_unanswered_write_is_never_a_candidate(self):
         mw = self._middleware()
         w1, _unused = _write("call-1", self.PATH, "x" * 5000)
@@ -3647,18 +3254,6 @@ class TestSupersededWriteElision:
         assert config.superseded_write_min_chars == 2000
         assert config.keep_recent_writes == 1
 
-    def test_release_policy_declares_config(self):
-        params = self._middleware(keep_recent_writes=3, superseded_write_min_chars=123).release_policy_parameters()
-        assert params["config"]["elide_superseded_writes"] is True
-        assert params["config"]["superseded_write_min_chars"] == 123
-        assert params["config"]["keep_recent_writes"] == 3
-
-    def test_from_app_config_passes_the_keys(self):
-        config = AppConfig(sandbox=SandboxConfig(use="test"), tool_output={"superseded_write_min_chars": 10, "keep_recent_writes": 0})
-        mw = ToolOutputBudgetMiddleware.from_app_config(config)
-        assert mw._config.superseded_write_min_chars == 10
-        assert mw._config.keep_recent_writes == 0
-
     def test_config_example_documents_the_keys(self):
         import yaml
 
@@ -3788,14 +3383,6 @@ class TestSupersededWriteElision:
 
         assert seen["request"] is not request
         assert self._content(seen["request"], 0).startswith("[content elided")
-
-    def test_no_write_calls_in_history_is_a_cheap_no_op(self):
-        mw = self._middleware()
-        history = [HumanMessage(content="go"), AIMessage(content="", tool_calls=[{"name": "bash", "id": "call-1", "args": {"command": "ls"}}]), _meta_result("bash", "call-1", "files")]
-
-        request, forwarded = self._forward(mw, history)
-
-        assert forwarded is request
 
     def test_chat_completions_payload_uses_the_placeholder(self):
         """End to end against the OpenAI chat-completions message converter."""

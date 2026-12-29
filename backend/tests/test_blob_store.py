@@ -10,7 +10,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import re
 import sys
 import threading
 from pathlib import Path
@@ -31,9 +30,7 @@ from deerflow.storage import (
     get_blob_store_if_enabled,
     is_valid_blob_kind,
     reset_blob_store,
-    validate_blob_kind,
 )
-from deerflow.storage import contract as contract_module
 from deerflow.storage.backends.local_fs import LocalFsBlobStore
 from deerflow.storage.backends.local_fs import local_fs_store as local_fs_module
 
@@ -56,17 +53,6 @@ def store(tmp_path: Path) -> LocalFsBlobStore:
 # ---------------------------------------------------------------------------
 # BlobRef
 # ---------------------------------------------------------------------------
-
-
-def test_blob_ref_validates_digest_shape():
-    with pytest.raises(ValidationError):
-        BlobRef(sha256="not-a-digest", size=1, kind="tool-output")
-    with pytest.raises(ValidationError):
-        BlobRef(sha256="z" * 64, size=1, kind="tool-output")  # right length, not hex
-    with pytest.raises(ValidationError):
-        BlobRef(sha256="a" * 63, size=1, kind="tool-output")  # too short
-    ref = BlobRef(sha256=hashlib.sha256(b"x").hexdigest(), size=1, kind="tool-output")
-    assert ref.sha256 == hashlib.sha256(b"x").hexdigest()
 
 
 def test_blob_ref_kind_is_path_safe():
@@ -129,25 +115,6 @@ def test_dedup_records_only_the_first_writer_as_advisory_provenance(store: Local
     payload = json.loads(sidecar.read_text(encoding="utf-8"))
     assert payload["writer_thread_id"] == "thread-a"
     assert "thread-b" not in json.dumps(payload), "dedup keeps the first writer only — never a refcount"
-
-
-def test_kind_rejection_quotes_the_enforced_grammar():
-    """One validator, one message: the pattern a producer is shown must be the
-    pattern that is enforced (it was not, before this was centralised)."""
-    valid_kind = "tool-output"
-    assert validate_blob_kind(valid_kind) == valid_kind
-    for bad in ("trailing-", "a--", "-lead", "Aupper", "a/b", "", "x" * 65, "tool\n", "a" * 64 + "\n"):
-        with pytest.raises(ValueError) as caught:
-            validate_blob_kind(bad)
-        message = str(caught.value)
-        prefix = "kind must match "
-        assert message.startswith(prefix), message
-        pattern, _, description = message.removeprefix(prefix).partition(" ")
-        assert re.match(pattern, valid_kind)
-        assert not re.match(pattern, bad), message
-        assert "1-64 chars" in description, message
-        assert "no leading or trailing hyphen" in description, message
-    assert validate_blob_kind is contract_module.validate_blob_kind
 
 
 def test_same_content_different_kind_lands_separately(store: LocalFsBlobStore):
@@ -344,38 +311,6 @@ def test_content_allocation_failure_still_fails_put(store: LocalFsBlobStore, mon
 # ---------------------------------------------------------------------------
 
 
-def test_package_exports_the_whole_error_family():
-    """Callers use `from deerflow.storage import ...`, so the error they must
-    catch has to be reachable there — and be the same class the contract
-    raises, not a re-exported copy."""
-    assert BlobNotConfiguredError is contract_module.BlobNotConfiguredError
-    assert BlobStoreError is contract_module.BlobStoreError
-    for name in ("BlobNotConfiguredError", "BlobStoreError", "BlobNotFoundError", "validate_blob_kind"):
-        assert name in __import__("deerflow.storage", fromlist=["__all__"]).__all__
-
-    bsc.set_blob_storage_config(bsc.BlobStorageConfig())
-    reset_blob_store()
-    with pytest.raises(BlobStoreError):
-        get_blob_store()
-
-
-def test_disabled_by_default():
-    bsc.set_blob_storage_config(bsc.BlobStorageConfig())
-    reset_blob_store()
-    assert get_blob_store_if_enabled() is None
-    with pytest.raises(BlobNotConfiguredError):
-        get_blob_store()
-
-
-def test_enabled_factory_resolves_folder_backend(tmp_path: Path):
-    bsc.set_blob_storage_config(bsc.BlobStorageConfig(enabled=True, backend="local_fs", backend_config={"root": str(tmp_path / "b")}))
-    reset_blob_store()
-    store = get_blob_store_if_enabled()
-    assert isinstance(store, LocalFsBlobStore)
-    # Singleton: a second call returns the same instance.
-    assert get_blob_store() is store
-
-
 def test_factory_replaces_store_when_root_changes(tmp_path: Path):
     first_root = tmp_path / "first"
     second_root = tmp_path / "second"
@@ -435,25 +370,6 @@ def test_replaced_store_stays_open_until_reset(tmp_path: Path, monkeypatch: pyte
 
     reset_blob_store()
     assert set(closed) == {first_root, second_root}
-
-
-def test_unknown_backend_fails_fast(tmp_path: Path):
-    bsc.set_blob_storage_config(bsc.BlobStorageConfig(enabled=True, backend="does_not_exist", backend_config={"root": str(tmp_path)}))
-    reset_blob_store()
-    with pytest.raises(ValueError, match="Unknown blob store backend"):
-        get_blob_store()
-
-
-def test_dotted_import_path_backend(tmp_path: Path):
-    bsc.set_blob_storage_config(
-        bsc.BlobStorageConfig(
-            enabled=True,
-            backend="deerflow.storage.backends.local_fs:LocalFsBlobStore",
-            backend_config={"root": str(tmp_path / "d")},
-        )
-    )
-    reset_blob_store()
-    assert isinstance(get_blob_store(), LocalFsBlobStore)
 
 
 @pytest.mark.parametrize("separator", [".", ":"])

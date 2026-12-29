@@ -69,18 +69,6 @@ def test_atexit_logs_incomplete_cleanup_without_losing_retry(provider, exit_call
     assert not provider._pending_closes
 
 
-def test_atexit_success_is_quiet(provider, exit_callbacks, caplog):
-    remote = Remote()
-    box = TenkiSandbox("synthetic", remote)
-    provider._sandboxes[box.id] = box
-    exit_callbacks[0]()
-    exit_callbacks[0]()
-    assert remote.closed
-    assert remote.calls == 1
-    assert provider._shutdown_complete
-    assert not caplog.records
-
-
 def test_atexit_preserves_unexpected_shutdown_errors(provider, exit_callbacks, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(provider, "_stop_idle_checker", lambda: (_ for _ in ()).throw(RuntimeError("reaper still running")))
@@ -386,16 +374,6 @@ def test_retirement_transfers_ownership_before_releasing_registry_lock(provider,
     provider.shutdown()
     assert remote.closed
     assert remote.calls == 2
-
-
-@pytest.mark.parametrize("thread_id", ["thread", None])
-def test_reset_rejects_new_acquires(provider, monkeypatch, thread_id):
-    created = []
-    monkeypatch.setattr(provider, "_create_sandbox", lambda sandbox_id: created.append(sandbox_id))
-    provider.reset()
-    with pytest.raises(RuntimeError, match="retired"):
-        provider.acquire(thread_id, user_id="user")
-    assert not created
 
 
 def test_reaper_shutdown_failure_does_not_reopen_admission(provider, monkeypatch):

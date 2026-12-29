@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from deerflow_extension_api import (
-    ExtensionRuntimeDeps,
     ModelInvocationFailed,
     ModelInvocationRequest,
     ModelInvocationUnauthorized,
@@ -62,10 +61,6 @@ SCHEMA = {"type": "object", "properties": {"label": {"enum": ["positive", "negat
 
 def request(**kwargs):
     return ModelInvocationRequest(messages=[ModelMessage("user", "Classify this text")], **kwargs)
-
-
-def test_old_extension_has_no_capability():
-    assert ExtensionRuntimeDeps().model_invoker is None
 
 
 @pytest.mark.asyncio

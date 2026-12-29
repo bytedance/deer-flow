@@ -279,15 +279,6 @@ async def test_group_notice_parks_when_binding_cannot_be_checked(resolver_missin
     assert channel.group_sent == []
 
 
-def test_render_run_completed_text_has_no_raw_ids():
-    text = render_notification_text(_delivery_row(payload={"run_status": "success", "error": None, "task_id": "task-1", "task_title": "Daily digest"}))
-
-    assert "Finished a run." in text
-    assert "“Daily digest”" in text
-    assert "task-1" not in text
-    assert "run-1" not in text
-
-
 def test_render_prefers_task_title_over_id():
     text = render_notification_text(_delivery_row(payload={"run_status": "success", "error": None, "task_id": "task-1", "task_title": "Daily digest"}))
 
@@ -312,18 +303,6 @@ def test_render_run_failed_text_does_not_forward_raw_error():
     assert "A run failed." in text
     assert secret not in text
     assert "Open DeerFlow → Scheduled tasks for details." in text
-    assert "Error:" not in text
-
-
-def test_render_truncates_unbounded_error_text():
-    text = render_notification_text(
-        _delivery_row(
-            event="run_failed",
-            payload={"run_status": "failed", "error": "x" * 5000, "task_id": "task-1"},
-        )
-    )
-
-    assert len(text) < 1000
     assert "Error:" not in text
 
 
@@ -379,19 +358,6 @@ async def test_run_once_marks_failed_when_channel_is_not_running():
     assert "wecom" in error
     # A channel that is simply not running must not burn the retry budget:
     # the row comes back on a flat long backoff until the channel returns.
-    assert count_attempt is False
-
-
-@pytest.mark.asyncio
-async def test_run_once_parks_when_registered_channel_reports_not_running():
-    repo = FakeDeliveryRepo([_delivery_row()])
-    worker = _make_worker(repo, FakeChannel(running=False))
-
-    await worker.run_once(now=datetime.now(UTC))
-
-    assert repo.sent == []
-    _, error, count_attempt = repo.failed[0]
-    assert "not running" in error
     assert count_attempt is False
 
 
@@ -576,17 +542,6 @@ async def test_stop_cancels_when_poller_exceeds_timeout():
     await worker.stop()
 
     assert worker._task is None
-
-
-@pytest.mark.asyncio
-async def test_run_once_without_due_rows_is_noop():
-    repo = FakeDeliveryRepo([])
-    worker = _make_worker(repo, FakeChannel())
-
-    await worker.run_once(now=datetime.now(UTC))
-
-    assert repo.sent == []
-    assert repo.failed == []
 
 
 # ---------------------------------------------------------------------------

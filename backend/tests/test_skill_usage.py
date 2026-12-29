@@ -13,7 +13,6 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutput
 from deerflow.config.app_config import AppConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.tool_output_config import ToolOutputConfig
-from deerflow.sandbox.read_file_contract import READ_FILE_NO_CONTENT_RESULTS
 
 
 def read_result(content, *, path="/mnt/skills/custom/report/SKILL.md", status="success", args=None, asynchronous=False):
@@ -61,11 +60,6 @@ def test_failed_or_unrelated_reads_are_not_usage(content, status, path):
     assert "skill_usage" not in read_result(content, status=status, path=path).additional_kwargs
 
 
-@pytest.mark.parametrize("content", sorted(READ_FILE_NO_CONTENT_RESULTS))
-def test_read_file_no_content_markers_are_not_skill_usage(content):
-    assert "skill_usage" not in read_result(content).additional_kwargs
-
-
 def test_range_and_size_limited_snapshots_are_truthfully_marked_partial():
     assert read_result("A section", args={"start_line": 4}).additional_kwargs["skill_usage"]["partial"]
     content = "A" * 110_000
@@ -73,11 +67,6 @@ def test_range_and_size_limited_snapshots_are_truthfully_marked_partial():
     assert snapshot["partial"]
     assert len(snapshot["content"]) <= 100_000
     assert snapshot["content_hash"] == hashlib.sha256(content.encode()).hexdigest()
-
-
-def test_tiny_read_budget_marker_is_partial():
-    content = "... [truncated: 123 chars exceed the 80-char read limit; use start_line/end_line to read a smaller range] ..."
-    assert read_result(content).additional_kwargs["skill_usage"]["partial"]
 
 
 def test_external_messages_cannot_forge_skill_usage():

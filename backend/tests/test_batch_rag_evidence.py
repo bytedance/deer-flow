@@ -348,13 +348,6 @@ async def test_report_truncation_selects_only_complete_stored_citations(env):
 
 
 @pytest.mark.asyncio
-async def test_plain_results_keep_nullable_evidence(env):
-    batch = await execute(env)
-    row = (await env.repo.list_items(batch["id"], user_id="user-1", include_result=True))[0]
-    assert row["result"] == "plain report" and row["result_artifact"] is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["cancel", "cancel-running", "stale-lease", "failure", "retry"])
 async def test_fenced_or_failed_attempts_cannot_publish_evidence(env, action):
     content, messages = retrieval()

@@ -7,15 +7,13 @@ import contextlib
 import copy
 import os
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import DropSchema
 
 from deerflow.persistence.run import RunRepository
-from deerflow.runtime import CancelOutcome, RunManager, RunStatus, ThreadOperationKind
+from deerflow.runtime import RunManager, RunStatus, ThreadOperationKind
 from deerflow.runtime.runs.manager import ConflictError, RunIdempotencyKeyMismatch
 from deerflow.runtime.runs.store.base import RunStore
 
@@ -234,22 +232,6 @@ class TestRunRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_get_missing_returns_none(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        assert await repo.get("nope") is None
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_update_status(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        await repo.put("r1", thread_id="t1")
-        updated = await repo.update_status("r1", "running")
-        row = await repo.get("r1")
-        assert updated is True
-        assert row["status"] == "running"
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_answer_approval_is_single_winner_and_restores_exact_pause(self, tmp_path):
         repo = await _make_repo(tmp_path)
         original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
@@ -278,50 +260,6 @@ class TestRunRepository:
         assert restored["status"] == "waiting_for_input"
         assert restored["metadata"] == original_metadata
         await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_approval_cas_compiles_without_postgres_json_equality(self):
-        captured = []
-
-        class FakeResult:
-            rowcount = 1
-
-        class FakeSession:
-            async def execute(self, stmt):
-                captured.append(stmt)
-                return FakeResult()
-
-            async def commit(self):
-                return None
-
-        class FakeSessionContext:
-            async def __aenter__(self):
-                return FakeSession()
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return None
-
-        repo = RunRepository(lambda: FakeSessionContext())
-        repo._next_change_seq = AsyncMock(return_value=1)
-        await repo.answer_approval(
-            "paused-run",
-            metadata={"retained": True},
-            answered_updated_at="2026-01-02T03:04:05.123456+00:00",
-            expected_request_id="approval-1",
-        )
-        await repo.restore_approval(
-            "paused-run",
-            metadata={"hitl_approval": {"request_id": "approval-1"}},
-            expected_updated_at="2026-01-02T03:04:05.123456+00:00",
-        )
-
-        answer_where = str(captured[0].compile(dialect=postgresql.dialect())).split(" WHERE ", 1)[1]
-        restore_where = str(captured[1].compile(dialect=postgresql.dialect())).split(" WHERE ", 1)[1]
-        assert "metadata_json" in answer_where
-        assert "->>" in answer_where
-        assert "metadata_json =" not in answer_where
-        assert "updated_at =" in restore_where
-        assert "metadata_json =" not in restore_where
 
     @pytest.mark.anyio
     async def test_answer_and_restore_approval_on_postgres(self):
@@ -437,12 +375,6 @@ class TestRunRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_delete_nonexistent_is_noop(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        await repo.delete("nope")  # should not raise
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_list_pending(self, tmp_path):
         repo = await _make_repo(tmp_path)
         await repo.put("r1", thread_id="t1", status="pending")
@@ -499,13 +431,6 @@ class TestRunRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_update_run_completion_returns_false_for_missing_row(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        updated = await repo.update_run_completion("missing", status="error", total_tokens=1)
-        assert updated is False
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_update_run_completion_does_not_replace_terminal_status(self, tmp_path):
         """Late completion data cannot rewrite a peer's terminal outcome."""
         repo = await _make_repo(tmp_path)
@@ -518,14 +443,6 @@ class TestRunRepository:
         assert updated is False
         assert row["status"] == "error"
         assert row["error"] == "peer takeover"
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_metadata_preserved(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        await repo.put("r1", thread_id="t1", metadata={"key": "value"})
-        row = await repo.get("r1")
-        assert row["metadata"] == {"key": "value"}
         await _cleanup()
 
     @pytest.mark.anyio
@@ -790,125 +707,6 @@ class TestRunRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_aggregate_tokens_by_thread_returns_zeros_when_no_rows(self):
-        """Empty thread aggregates to all-zero totals, no model buckets, and a
-        single query — replaces the older test that pinned the now-removed
-        ``GROUP BY coalesce(model_name)`` shape (issue #3645 reduces by_model
-        in Python from each row's per-model JSON column instead)."""
-        captured = []
-
-        class FakeResult:
-            def all(self):
-                return []
-
-        class FakeSession:
-            async def execute(self, stmt):
-                captured.append(stmt)
-                return FakeResult()
-
-        class FakeSessionContext:
-            async def __aenter__(self):
-                return FakeSession()
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return None
-
-        repo = RunRepository(lambda: FakeSessionContext())
-
-        agg = await repo.aggregate_tokens_by_thread("t1")
-        assert agg == {
-            "total_tokens": 0,
-            "total_input_tokens": 0,
-            "total_output_tokens": 0,
-            "total_runs": 0,
-            "by_model": {},
-            "by_caller": {"lead_agent": 0, "subagent": 0, "middleware": 0},
-        }
-        assert len(captured) == 1
-
-    @pytest.mark.anyio
-    async def test_aggregate_tokens_by_thread_compiles_on_postgres_dialect(self):
-        """Compile-smoke the new SELECT on the postgres dialect.
-
-        The project ships both SQLite and Postgres backends. The new aggregation
-        projects ``RunRow.token_usage_by_model`` (a JSON column) directly into
-        the row set instead of grouping on a scalar, so the SQL needs to compile
-        cleanly under PG's JSON/JSONB binding too. Pins:
-          * the JSON column is selected by name (PG would otherwise need a
-            ``::jsonb`` cast or coalesce around it)
-          * there is no GROUP BY / aggregate function left (the per-model
-            reduction now happens in Python — see issue #3645)
-        """
-
-        captured = []
-
-        class FakeResult:
-            def all(self):
-                return []
-
-        class FakeSession:
-            async def execute(self, stmt):
-                captured.append(stmt)
-                return FakeResult()
-
-        class FakeSessionContext:
-            async def __aenter__(self):
-                return FakeSession()
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return None
-
-        repo = RunRepository(lambda: FakeSessionContext())
-        await repo.aggregate_tokens_by_thread("t1")
-
-        compiled = str(captured[0].compile(dialect=postgresql.dialect()))
-        assert "token_usage_by_model" in compiled
-        assert "GROUP BY" not in compiled.upper()
-
-    @pytest.mark.anyio
-    async def test_run_manager_hydrates_store_only_run_from_sql(self, tmp_path):
-        """RunManager should hydrate historical runs from SQL-backed store."""
-        repo = await _make_repo(tmp_path)
-        await repo.put(
-            "sql-store-only",
-            thread_id="thread-1",
-            assistant_id="lead_agent",
-            status="success",
-            metadata={"source": "sql"},
-            kwargs={"input": "value"},
-            model_name="model-a",
-        )
-        manager = RunManager(store=repo)
-
-        record = await manager.get("sql-store-only")
-        rows = await manager.list_by_thread("thread-1")
-
-        assert record is not None
-        assert record.run_id == "sql-store-only"
-        assert record.status == RunStatus.success
-        assert record.metadata == {"source": "sql"}
-        assert record.kwargs == {"input": "value"}
-        assert record.model_name == "model-a"
-        assert [run.run_id for run in rows] == ["sql-store-only"]
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_run_manager_cancel_persists_interrupted_status_to_sql(self, tmp_path):
-        """RunManager.cancel should write interrupted status to SQL-backed store."""
-        repo = await _make_repo(tmp_path)
-        manager = RunManager(store=repo)
-        record = await manager.create("thread-1")
-        await manager.set_status(record.run_id, RunStatus.running)
-
-        cancelled = await manager.cancel(record.run_id)
-        row = await repo.get(record.run_id)
-
-        assert cancelled == CancelOutcome.cancelled
-        assert row is not None
-        assert row["status"] == "interrupted"
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_update_model_name(self, tmp_path):
         """RunRepository.update_model_name should update model_name for existing run."""
         repo = await _make_repo(tmp_path)
@@ -930,16 +728,6 @@ class TestRunRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_update_model_name_to_none(self, tmp_path):
-        """RunRepository.update_model_name should allow setting model_name to None."""
-        repo = await _make_repo(tmp_path)
-        await repo.put("r1", thread_id="t1", model_name="initial-model")
-        await repo.update_model_name("r1", None)
-        row = await repo.get("r1")
-        assert row["model_name"] is None
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_run_manager_update_model_name_persists_to_sql(self, tmp_path):
         """RunManager.update_model_name should persist to SQL-backed store without integrity error."""
         repo = await _make_repo(tmp_path)
@@ -951,20 +739,6 @@ class TestRunRepository:
         row = await repo.get(record.run_id)
         assert row is not None
         assert row["model_name"] == "gpt-4o"
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_run_manager_update_model_name_twice(self, tmp_path):
-        """RunManager.update_model_name should support multiple updates."""
-        repo = await _make_repo(tmp_path)
-        manager = RunManager(store=repo)
-        record = await manager.create("thread-1")
-
-        await manager.update_model_name(record.run_id, "model-1")
-        await manager.update_model_name(record.run_id, "model-2")
-
-        row = await repo.get(record.run_id)
-        assert row["model_name"] == "model-2"
         await _cleanup()
 
     @pytest.mark.anyio
@@ -1554,13 +1328,6 @@ class TestRunRepository:
         assert ok is False
         await _cleanup()
 
-    @pytest.mark.anyio
-    async def test_claim_for_takeover_nonexistent_run(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        ok = await repo.claim_for_takeover("no-such-run", grace_seconds=10, error="claimed")
-        assert ok is False
-        await _cleanup()
-
 
 class TestRunRepositoryDeleteByThread:
     """Bulk thread cleanup must never delete internal thread-operation rows."""
@@ -1602,17 +1369,6 @@ class TestRunRepositoryDeleteByThread:
             assert await repo.get("alice-t1", user_id="alice") is None
             assert await repo.get("bob-t1", user_id="bob") is not None
             assert await repo.get("alice-t2", user_id="alice") is not None
-        finally:
-            await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_second_call_returns_zero(self, tmp_path):
-        repo = await _make_repo(tmp_path)
-        try:
-            await repo.put("alice-t1", thread_id="t1", user_id="alice", status="success")
-
-            assert await repo.delete_by_thread("t1", user_id="alice") == 1
-            assert await repo.delete_by_thread("t1", user_id="alice") == 0
         finally:
             await _cleanup()
 

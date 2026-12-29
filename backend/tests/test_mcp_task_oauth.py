@@ -413,22 +413,6 @@ async def test_task_runtime_restart_with_unchanged_seed_continues_the_stored_cha
 
 
 @pytest.mark.asyncio
-async def test_hot_reloaded_server_with_unchanged_seed_continues_the_stored_chain(task_config, rotating_server, shared_token_store):
-    _path, startup = task_config
-    other = startup.mcp_servers["reports"].model_copy(deep=True)
-    other.task_toolsets = []
-    startup.mcp_servers["other"] = other
-    set_mcp_task_config_snapshot(startup)
-    first = task_runtime.get_mcp_task_oauth_token_manager(startup)
-    assert await first.get_authorization_header("other") == "Bearer access-1"
-    _Clock.current = _Clock.current + timedelta(seconds=300)
-    # A tool-cache reset builds a fresh manager for non-task servers.
-    second = task_runtime.get_mcp_task_oauth_token_manager(startup.model_copy(deep=True))
-    assert await second.get_authorization_header("other") == "Bearer access-2"
-    assert rotating_server.refresh_requests == ["refresh-0", "refresh-1"]
-
-
-@pytest.mark.asyncio
 async def test_hot_reloadable_servers_do_not_reuse_task_oauth_state(task_config, rotating_server, token_persistence):
     _path, startup = task_config
     other = startup.mcp_servers["reports"].model_copy(deep=True)

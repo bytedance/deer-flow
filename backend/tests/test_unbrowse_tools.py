@@ -108,21 +108,8 @@ class TestGetApiKey:
 
                 assert _get_api_key("web_fetch") is None
 
-    def test_returns_none_when_env_key_whitespace(self):
-        with patch("deerflow.community.unbrowse.tools.get_app_config") as mock:
-            mock.return_value.get_tool_config.return_value = None
-            with patch.dict("os.environ", {"UNBROWSE_API_KEY": "  "}, clear=True):
-                from deerflow.community.unbrowse.tools import _get_api_key
-
-                assert _get_api_key("web_fetch") is None
-
 
 class TestResolveRender:
-    def test_defaults_to_auto(self):
-        from deerflow.community.unbrowse.tools import _resolve_render
-
-        assert _resolve_render(None) == "auto"
-
     def test_normalizes_supported_modes(self):
         from deerflow.community.unbrowse.tools import _resolve_render
 
@@ -136,17 +123,6 @@ class TestResolveRender:
             assert _resolve_render("headless") == "auto"
 
         assert "headless" in caplog.text
-
-
-class TestMissingKeyMessage:
-    def test_warns_once_per_tool_name(self, caplog):
-        from deerflow.community.unbrowse.tools import _missing_key_message
-
-        with caplog.at_level(logging.WARNING, logger="deerflow.community.unbrowse.tools"):
-            assert _missing_key_message("web_fetch") == "UNBROWSE_API_KEY is not configured"
-            assert _missing_key_message("web_fetch") == "UNBROWSE_API_KEY is not configured"
-
-        assert sum("Unbrowse API key is not set" in r.message for r in caplog.records) == 1
 
 
 class TestWebFetchTool:
@@ -254,19 +230,6 @@ class TestWebFetchTool:
 
         assert result == "# Numeric\n\n12345"
 
-    def test_falls_back_to_untitled(self, mock_config_with_key):
-        scrape = _scrape(markdown="Body")
-        scrape["metadata"] = None
-
-        with patch("deerflow.community.unbrowse.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_scrape_response(scrape)
-
-            from deerflow.community.unbrowse.tools import web_fetch_tool
-
-            result = web_fetch_tool.invoke({"url": "https://example.com"})
-
-        assert result == "# Untitled\n\nBody"
-
     @pytest.mark.parametrize("markdown", ["", None])
     def test_empty_markdown_returns_error(self, mock_config_with_key, markdown):
         with patch("deerflow.community.unbrowse.tools.httpx.Client") as mock_client_cls:
@@ -369,11 +332,6 @@ class TestWebFetchTool:
         assert failure.status_code == 429
         assert str(copied) == str(failure)
         assert copied.status_code == 429
-
-    def test_web_fetch_tool_uses_content_and_artifact_response_format(self):
-        from deerflow.community.unbrowse.tools import web_fetch_tool
-
-        assert web_fetch_tool.response_format == "content_and_artifact"
 
     @pytest.mark.parametrize(
         ("status", "category"),

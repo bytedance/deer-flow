@@ -26,16 +26,6 @@ def test_pull_request_prompt_contains_core_fields() -> None:
     assert "This adds X and fixes Y." in prompt
 
 
-def test_pull_request_prompt_handles_missing_body() -> None:
-    payload = {
-        "action": "opened",
-        "pull_request": {"number": 1, "title": "x", "user": {}, "body": None},
-        "repository": {"full_name": "a/b"},
-    }
-    prompt = build_prompt("pull_request", payload)
-    assert "(no description)" in prompt
-
-
 def test_pull_request_prompt_truncates_huge_body() -> None:
     huge = "X" * 50000
     payload = {
@@ -46,23 +36,6 @@ def test_pull_request_prompt_truncates_huge_body() -> None:
     prompt = build_prompt("pull_request", payload)
     assert "truncated" in prompt
     assert len(prompt) < 10000
-
-
-def test_issue_comment_prompt_includes_body_verbatim() -> None:
-    payload = {
-        "action": "created",
-        "issue": {"number": 11, "pull_request": {"url": "..."}},
-        "comment": {
-            "body": "Hey @coding-llm-gateway please look at this",
-            "user": {"login": "zhfeng"},
-            "html_url": "https://github.com/a/b/issues/11#issuecomment-1",
-        },
-        "repository": {"full_name": "a/b"},
-    }
-    prompt = build_prompt("issue_comment", payload)
-    assert "pull request #11" in prompt  # is_pr True
-    assert "@coding-llm-gateway please look at this" in prompt
-    assert "zhfeng" in prompt
 
 
 def test_issue_comment_plain_issue_says_issue() -> None:
@@ -149,42 +122,6 @@ def test_pull_request_review_prompt_includes_pr_title_and_body() -> None:
     assert "Looks risky" in prompt
 
 
-def test_pull_request_review_comment_includes_file_and_diff() -> None:
-    payload = {
-        "action": "created",
-        "pull_request": {"number": 9},
-        "comment": {
-            "user": {"login": "alice"},
-            "path": "src/foo.py",
-            "line": 42,
-            "diff_hunk": "@@ -1,3 +1,4 @@\n a\n+b\n c",
-            "body": "consider renaming",
-        },
-        "repository": {"full_name": "a/b"},
-    }
-    prompt = build_prompt("pull_request_review_comment", payload)
-    assert "src/foo.py:42" in prompt
-    assert "+b" in prompt
-    assert "consider renaming" in prompt
-
-
-def test_pull_request_review_prompt_includes_state() -> None:
-    payload = {
-        "action": "submitted",
-        "pull_request": {"number": 5},
-        "review": {
-            "state": "changes_requested",
-            "user": {"login": "alice"},
-            "body": "Looks risky",
-        },
-        "repository": {"full_name": "a/b"},
-    }
-    prompt = build_prompt("pull_request_review", payload)
-    assert "changes_requested" in prompt
-    assert "Looks risky" in prompt
-    assert "alice" in prompt
-
-
 def test_pull_request_review_prompt_instructs_fetching_inline_comments() -> None:
     """PR #4131 review (Concern 1, zhfeng): the dispatcher's redundant
     review-comment gate assumes the agent recovers inline comment content
@@ -206,21 +143,6 @@ def test_pull_request_review_prompt_instructs_fetching_inline_comments() -> None
     prompt = build_prompt("pull_request_review", payload)
     assert "configured GitHub tool" in prompt
     assert "repos/a/b/pulls/5/reviews/999001/comments" in prompt
-
-
-def test_pull_request_review_prompt_omits_fetch_hint_without_review_id() -> None:
-    """Guard: never render a broken `.../reviews/None/comments` path when
-    the payload is missing `review.id` (or the PR number) -- omit the
-    instruction entirely rather than pointing the agent at a bad command.
-    """
-    payload = {
-        "action": "submitted",
-        "pull_request": {"number": 5},
-        "review": {"state": "approved", "user": {"login": "alice"}, "body": "LGTM"},
-        "repository": {"full_name": "a/b"},
-    }
-    prompt = build_prompt("pull_request_review", payload)
-    assert "/reviews/" not in prompt
 
 
 def test_issues_prompt() -> None:

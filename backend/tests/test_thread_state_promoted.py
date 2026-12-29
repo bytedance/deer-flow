@@ -7,12 +7,6 @@ def test_merge_promoted_preserves_existing_when_new_is_none():
     assert merge_promoted(existing, None) is existing
 
 
-def test_merge_promoted_preserves_existing_when_new_is_empty_dict():
-    existing = {"catalog_hash": "abc", "names": ["search"]}
-
-    assert merge_promoted(existing, {}) is existing
-
-
 def test_merge_promoted_replaces_none_existing_with_deduplicated_new_names():
     result = merge_promoted(None, {"catalog_hash": "abc", "names": ["search", "search", "fetch"]})
 

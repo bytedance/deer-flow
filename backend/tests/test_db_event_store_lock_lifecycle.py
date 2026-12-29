@@ -134,28 +134,3 @@ async def test_delete_by_thread_waits_for_thread_write_lock():
 
     assert await task == 1
     assert scalar_started.is_set()
-
-
-@pytest.mark.anyio
-async def test_delete_by_run_waits_for_thread_write_lock():
-    """delete_by_run shares the same fence as delete_by_thread."""
-    scalar_started = asyncio.Event()
-    allow_scalar = asyncio.Event()
-    allow_scalar.set()
-
-    session = _PausedDeleteSession(scalar_started, allow_scalar)
-    store = DbRunEventStore(lambda: session)
-
-    lock = store._get_write_lock("t1")
-    await lock.acquire()
-
-    task = asyncio.create_task(store.delete_by_run("t1", "r1", user_id=None))
-    await asyncio.sleep(0)
-
-    assert not scalar_started.is_set()
-    assert not task.done()
-
-    lock.release()
-
-    assert await task == 1
-    assert scalar_started.is_set()

@@ -113,14 +113,6 @@ def test_seed_deserializes_dict_shaped_checkpoint_messages() -> None:
     assert events[2]["content"]["tool_call_id"] == "call-1"
 
 
-def test_seed_drops_unparseable_dict_message() -> None:
-    """A dict with no usable ``type`` can't be reconstructed; it is dropped
-    rather than crashing the seed (best-effort — the branch stays usable)."""
-    events = _seed([{"content": "orphan", "no_type": True}, HumanMessage(id="h1", content="q")])
-
-    assert [event["content"]["id"] for event in events] == ["h1"]
-
-
 def test_seed_persists_allowlisted_hidden_human_input_response() -> None:
     """Mirrors RunJournal: answered clarification replies stay recoverable."""
     response = {

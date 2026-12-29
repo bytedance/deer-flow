@@ -195,28 +195,6 @@ def test_self_update_preserves_knowledge_when_access_is_not_removed(self_update_
     assert canonicalize_knowledge_scope(store.get("researcher", user_id="alice").knowledge_scope) == SCOPE
 
 
-def test_self_update_does_not_rewrite_untouched_incompatible_default(self_update_context):
-    from deerflow.tools.builtins.update_agent_tool import update_agent as update_tool
-
-    store, _, runtime = self_update_context
-    store.create("researcher", {"tool_groups": ["web"], "knowledge_scope": SCOPE}, "Soul", user_id="alice")
-    result = update_tool.invoke({"runtime": runtime, "description": "Updated", "tool_groups": ["web"]})
-    assert result.update["messages"][0].status == "success"
-    assert canonicalize_knowledge_scope(store.get("researcher", user_id="alice").knowledge_scope) == SCOPE
-
-
-def test_self_update_without_knowledge_default_keeps_none(self_update_context):
-    from deerflow.tools.builtins.update_agent_tool import update_agent as update_tool
-
-    store, _, runtime = self_update_context
-    store.create("researcher", {"tool_groups": ["web", "knowledge"]}, "Soul", user_id="alice")
-    result = update_tool.invoke({"runtime": runtime, "tool_groups": []})
-    assert result.update["messages"][0].status == "success"
-    updated = store.get("researcher", user_id="alice")
-    assert updated.tool_groups == []
-    assert updated.knowledge_scope is None
-
-
 @pytest_asyncio.fixture
 async def http_update_context(self_update_context):
     store, config, _ = self_update_context

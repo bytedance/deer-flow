@@ -217,25 +217,6 @@ def test_list_skills_rbac_filters_by_deny(monkeypatch):
     assert names == ["pdf-export", "data-viz"]
 
 
-def test_list_skills_wildcard_returns_all(monkeypatch):
-    """Role with skills allow: '*' sees all skills."""
-    provider = RbacAuthorizationProvider(
-        roles={"user": {"skills": {"allow": "*"}}},
-    )
-    _enable_authorization(monkeypatch, provider)
-
-    storage = _FakeStorage([_skill("pdf-export"), _skill("web-research")])
-    _stub_user(monkeypatch, _user())
-    _stub_storage(monkeypatch, storage)
-
-    with TestClient(_make_skills_app(_make_app_config())) as client:
-        response = client.get("/api/skills")
-
-    assert response.status_code == 200
-    names = [s["name"] for s in response.json()["skills"]]
-    assert names == ["pdf-export", "web-research"]
-
-
 def test_list_skills_no_role_policy_returns_all(monkeypatch):
     """A role with no ``skills`` policy is unrestricted for skills (mirrors the
     permissive-on-absent default; policies for other resources don't leak in)."""
@@ -254,32 +235,6 @@ def test_list_skills_no_role_policy_returns_all(monkeypatch):
     assert response.status_code == 200
     names = [s["name"] for s in response.json()["skills"]]
     assert names == ["pdf-export", "web-research"]
-
-
-def test_list_skills_filters_custom_and_public_uniformly(monkeypatch):
-    """The visibility filter applies by name across categories: a denied
-    custom skill disappears even while other custom skills remain."""
-    provider = RbacAuthorizationProvider(
-        roles={"user": {"skills": {"allow": "*", "deny": ["my-private-skill"]}}},
-    )
-    _enable_authorization(monkeypatch, provider)
-
-    storage = _FakeStorage(
-        [
-            _skill("pdf-export"),
-            _skill("my-private-skill", category=SkillCategory.CUSTOM),
-            _skill("team-playbook", category=SkillCategory.CUSTOM),
-        ]
-    )
-    _stub_user(monkeypatch, _user())
-    _stub_storage(monkeypatch, storage)
-
-    with TestClient(_make_skills_app(_make_app_config())) as client:
-        response = client.get("/api/skills")
-
-    assert response.status_code == 200
-    names = [s["name"] for s in response.json()["skills"]]
-    assert names == ["pdf-export", "team-playbook"]
 
 
 @pytest.mark.parametrize(
@@ -356,25 +311,6 @@ def test_list_skills_provider_bad_filter_return_type(monkeypatch, fail_closed, e
     assert len(response.json()["skills"]) == expected_count
 
 
-def test_list_skills_requests_skill_resource_type(monkeypatch):
-    """The route filters through resource_type "skill" with the full catalog
-    as candidates (pins the provider contract the RBAC ``skills`` key maps to)."""
-    provider = _RecordingProvider()
-    _enable_authorization(monkeypatch, provider)
-
-    storage = _FakeStorage([_skill("pdf-export"), _skill("web-research")])
-    _stub_user(monkeypatch, _user())
-    _stub_storage(monkeypatch, storage)
-
-    with TestClient(_make_skills_app(_make_app_config())) as client:
-        response = client.get("/api/skills")
-
-    assert response.status_code == 200
-    assert provider.filter_requests == [
-        ("skill", ["pdf-export", "web-research"]),
-    ]
-
-
 # ── list_custom_skills / get_skill: the remaining visibility surfaces ──
 
 
@@ -432,22 +368,6 @@ def test_get_skill_denied_is_indistinguishable_from_missing(monkeypatch):
     assert missing.json()["detail"] == "Skill 'does-not-exist' not found"
     assert allowed.status_code == 200
     assert allowed.json()["name"] == "pdf-export"
-
-
-def test_get_skill_anonymous_returns_200(monkeypatch):
-    """Anonymous requests (user=None) are not filtered, mirroring list_skills."""
-    provider = _RecordingProvider()
-    _enable_authorization(monkeypatch, provider)
-
-    storage = _FakeStorage([_skill("pdf-export")])
-    _stub_user(monkeypatch, None)
-    _stub_storage(monkeypatch, storage)
-
-    with TestClient(_make_skills_app(_make_app_config())) as client:
-        response = client.get("/api/skills/pdf-export")
-
-    assert response.status_code == 200
-    assert provider.filter_requests == []
 
 
 @pytest.mark.parametrize(

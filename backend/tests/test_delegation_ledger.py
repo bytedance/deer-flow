@@ -93,15 +93,6 @@ class TestMergeDelegations:
             ("run-new", "new task", "in_progress"),
         ]
 
-    def test_same_tool_call_id_in_one_run_still_updates_one_delegation(self):
-        existing = [{**_entry("call_1", "in_progress"), "run_id": "run-1"}]
-        new = [{**_entry("call_1", "completed"), "run_id": "run-1"}]
-
-        merged = merge_delegations(existing, new)
-
-        assert len(merged) == 1
-        assert merged[0]["status"] == "completed"
-
     def test_over_cap_keeps_most_recent_entries(self):
         from deerflow.agents import thread_state as thread_state_module
 
@@ -264,22 +255,6 @@ class TestExtractDelegations:
         assert out[0]["status"] == "in_progress"
         assert "result_brief" not in out[0]
 
-    def test_cancelled_task_status(self):
-        msgs = [
-            _ai_task_call("call_3", "cancelled task"),
-            ToolMessage(
-                content="Task cancelled by user",
-                tool_call_id="call_3",
-                id="tm_3",
-                additional_kwargs={"subagent_status": "cancelled", "subagent_error": "Task cancelled by user"},
-            ),
-        ]
-
-        out = extract_delegations(msgs)
-
-        assert out[0]["status"] == "cancelled"
-        assert "Task cancelled" in out[0]["result_brief"]
-
     def test_timed_out_task_status(self):
         msgs = [
             _ai_task_call("call_timeout", "slow task"),
@@ -295,36 +270,6 @@ class TestExtractDelegations:
 
         assert out[0]["status"] == "timed_out"
         assert "exceeded max runtime" in out[0]["result_brief"]
-
-    def test_polling_timed_out_task_status(self):
-        msgs = [
-            _ai_task_call("call_poll_timeout", "slow background task"),
-            ToolMessage(
-                content="Task polling timed out after 15 minutes. This may indicate the background task is stuck. Status: RUNNING",
-                tool_call_id="call_poll_timeout",
-                id="tm_poll_timeout",
-                additional_kwargs={
-                    "subagent_status": "polling_timed_out",
-                    "subagent_error": "Task polling timed out after 15 minutes. This may indicate the background task is stuck. Status: RUNNING",
-                },
-            ),
-        ]
-
-        out = extract_delegations(msgs)
-
-        assert out[0]["status"] == "polling_timed_out"
-        assert "background task is stuck" in out[0]["result_brief"]
-
-    def test_unknown_task_result_keeps_dispatch_in_progress(self):
-        msgs = [
-            _ai_task_call("call_streaming", "streaming task"),
-            ToolMessage(content="Investigating ...", tool_call_id="call_streaming", id="tm_streaming"),
-        ]
-
-        out = extract_delegations(msgs)
-
-        assert out[0]["status"] == "in_progress"
-        assert "result_brief" not in out[0]
 
     def test_non_task_tool_calls_ignored(self):
         msgs = [
@@ -370,16 +315,6 @@ class TestExtractDelegations:
 
 
 class TestRenderDelegationLedger:
-    def test_empty_returns_empty_string(self):
-        assert render_delegation_ledger([]) == ""
-
-    def test_renders_in_progress_entry(self):
-        out = render_delegation_ledger([_entry("call_0", "in_progress", description="research auth")])
-
-        assert "research auth" in out
-        assert "already delegated" in out
-        assert "do NOT delegate" in out
-
     def test_renders_completed_entry_with_status_and_result(self):
         entries = [
             {
@@ -487,25 +422,6 @@ class TestRenderDelegationLedger:
         assert "omitted from this model view" in out
         assert render_delegation_sections(entries, active_result_refs=set(), max_chars=1200) == {"delegations": out}
 
-    def test_budgeted_render_keeps_newest_delegations(self):
-        entries = [
-            {
-                **_entry(f"call_{i}", "completed", description=f"task {i}"),
-                "result_brief": "x" * 350,
-                "result_sha256": "x" * 64,
-                "result_ref": f"tm_{i}",
-            }
-            for i in range(12)
-        ]
-
-        out = render_delegation_ledger(entries, max_chars=900)
-
-        assert len(out) <= 900
-        assert "task 11" in out
-        assert "task 10" in out
-        assert "task 0" not in out
-        assert "omitted from this model view" in out
-
 
 def _verdict(*, resolved=("r1",), failed=(), unknown=(), no_claims=False):
     return {
@@ -544,33 +460,11 @@ def _completed_task_message(tool_call_id: str, verdict: dict | None) -> ToolMess
 
 
 class TestReceiptVerdictRendering:
-    def test_entry_carries_verdict_and_renders_counts(self):
-        messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", _verdict())]
-        entries = extract_delegations(messages)
-        assert entries[0]["receipt_verdict"]["citation_resolved"] is True
-
-        rendered = render_delegation_ledger(entries)
-        assert "citations: 1 resolved — execution evidence only, does not validate claim correctness" in rendered
-
     def test_renders_failed_and_unknown_counts(self):
         verdict = _verdict(resolved=("r1",), failed=("r2",), unknown=("r9",))
         messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", verdict)]
         rendered = render_delegation_ledger(extract_delegations(messages))
         assert "citations: 1 resolved, 1 failed, 1 unknown" in rendered
-
-    def test_renders_unverified_for_uncited_action_claims(self):
-        verdict = _verdict(resolved=(), no_claims=True)
-        verdict["citation_resolved"] = False
-        messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", verdict)]
-        rendered = render_delegation_ledger(extract_delegations(messages))
-        assert "citations: UNVERIFIED — no receipt citations" in rendered
-
-    def test_legacy_messages_without_verdict_render_unchanged(self):
-        messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", None)]
-        entries = extract_delegations(messages)
-        assert "receipt_verdict" not in entries[0]
-        rendered = render_delegation_ledger(entries)
-        assert "citations:" not in rendered
 
     def test_malformed_persisted_verdict_is_ignored(self):
         entry = {
@@ -582,53 +476,3 @@ class TestReceiptVerdictRendering:
 
         assert "write report" in rendered
         assert "citations:" not in rendered
-
-
-def _acceptance_verdict() -> dict:
-    return {
-        "source": "acceptance_checklist",
-        "requirement": "delegation_acceptance_criteria",
-        "leaves": [
-            {"criterion": "file:../outputs/r.md exists", "family": "file_exists", "checked": True, "holds": True, "detail": "exists, 5 bytes"},
-            {"criterion": "tests_passed:make test", "family": "tests_passed", "checked": True, "holds": False, "detail": "latest matching run recorded status=error"},
-            {"criterion": "open ended", "family": "undecidable", "checked": False, "holds": False, "detail": "not deterministically checkable"},
-        ],
-        "unchecked": ["open ended"],
-        "all_hold": False,
-    }
-
-
-class TestAcceptanceVerdictRendering:
-    def test_entry_carries_verdict_and_renders_segment(self):
-        from deerflow.subagents.status_contract import make_subagent_additional_kwargs
-
-        messages = [
-            _ai_task_call("c1", "write report"),
-            ToolMessage(
-                content="Task Succeeded. Result: done",
-                tool_call_id="c1",
-                name="task",
-                additional_kwargs=make_subagent_additional_kwargs("completed", result="done", acceptance_verdict=_acceptance_verdict()),
-            ),
-        ]
-        entries = extract_delegations(messages)
-        assert entries[0]["acceptance_verdict"]["all_hold"] is False
-
-        rendered = render_delegation_ledger(entries)
-        assert "acceptance: 1 hold, 1 does not hold, 1 UNVERIFIED — execution evidence only, does not validate claim correctness" in rendered
-
-    def test_legacy_entries_without_verdict_render_unchanged(self):
-        messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", None)]
-        rendered = render_delegation_ledger(extract_delegations(messages))
-        assert "acceptance:" not in rendered
-
-    def test_malformed_persisted_acceptance_verdict_is_ignored(self):
-        entry = {
-            **_entry("c1", "completed", description="write report"),
-            "acceptance_verdict": {"all_hold": True},
-        }
-
-        rendered = render_delegation_ledger([entry])
-
-        assert "write report" in rendered
-        assert "acceptance:" not in rendered

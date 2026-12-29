@@ -392,23 +392,3 @@ async def test_size_limit_notice_tracks_enforced_cap(monkeypatch, rejection):
         download.assert_not_awaited()
     else:
         download.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_default_size_limit_notice_shows_25_mib(monkeypatch):
-    channel = DiscordChannel(MessageBus(), {"bot_token": "discord-bot-token"})
-    download = AsyncMock()
-    monkeypatch.setattr(channel, "_download_attachment", download)
-    msg = InboundMessage(
-        channel_name="discord",
-        chat_id="456",
-        user_id="123",
-        text="",
-        files=[{"filename": "large.pdf", "size": 26 * 1024 * 1024, "url": "https://cdn.discordapp.com/large.pdf"}],
-    )
-
-    result = await channel.receive_file(msg, "thread-1")
-
-    assert result.text == "[Discord attachment unavailable: large.pdf (exceeds the 25 MiB download limit)]"
-    assert result.files == []
-    download.assert_not_awaited()

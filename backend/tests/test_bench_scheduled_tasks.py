@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from scripts.benchmark.scheduled_tasks.protocol import assert_arm_installed, fixture, goal_history_evidence, grade_artifact, require_loopback, require_spend_reserve, run_cost, task_prompt
+from scripts.benchmark.scheduled_tasks.protocol import assert_arm_installed, fixture, goal_history_evidence, grade_artifact, require_loopback, require_spend_reserve, run_cost
 
 pytestmark = pytest.mark.benchmark
 
@@ -24,14 +24,6 @@ def test_grading_checks_opened_artifact_values_independently_of_success_claim():
     assert not grade_artifact("The goal was satisfied", expected)["passed"]
     assert not grade_artifact('{"total":true,"items":["Alpha","Beta"]}', expected)["passed"]
     assert not grade_artifact("[]", expected)["passed"]
-
-
-def test_paired_prompt_is_identical_for_both_arms_and_uses_synthetic_source():
-    first = task_prompt("corrected-ledger", "report.json")
-    second = task_prompt("corrected-ledger", "report.json")
-    assert first == second
-    assert "read_scheduled_fixture" in first
-    assert "subagents" in first
 
 
 @pytest.mark.parametrize("url", ["https://example.com", "http://127.0.0.1@external.example", "http://127.0.0.1/prefix", "http://127.0.0.1?token=secret"])

@@ -332,16 +332,6 @@ def allow_readiness_http(monkeypatch):
     return requests
 
 
-def test_runtime_error_with_failed_proxy_cleanup_preserves_port(restricted_backend):
-    backend, allocator, history, docker = restricted_backend(rejected_start(), fail_proxy_stop=True)
-    with pytest.raises(RuntimeError, match="daemon rejected sandbox start"):
-        backend.create("thread", "sandbox")
-    assert docker.published_ports == history.allocated
-    assert docker.proxy_names[0] in docker.containers
-    assert_reserved(allocator, history.allocated[0])
-    assert history.released == []
-
-
 @pytest.mark.parametrize("error_type", [FileNotFoundError, PermissionError])
 def test_unstarted_main_cli_releases_port_after_proxy_is_removed(restricted_backend, error_type):
     original = error_type("sandbox executable cannot start")

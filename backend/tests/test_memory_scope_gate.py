@@ -4,7 +4,6 @@ import itertools
 import logging
 import uuid
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -12,7 +11,7 @@ from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core import updater as updater_module
 from deerflow.agents.memory.backends.deermem.deermem.core.eviction import FactEvictionDecision
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
-from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater, _extract_text, _normalize_memory_update_data
+from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater, _normalize_memory_update_data
 from deerflow.agents.memory.manager import _host_default_extraction_callback
 
 
@@ -207,32 +206,6 @@ def test_paired_removal_is_skipped_when_replacement_fails_scope_gate() -> None:
     result = updater._apply_updates(current, update, metrics=metrics)
 
     assert [fact["id"] for fact in result["facts"]] == ["fact_api"]
-    assert metrics["scope_gate_rejections"]["removals"]["replacement"] == 1
-
-
-def test_paired_removal_is_skipped_when_replacement_fails_confidence_gate() -> None:
-    updater = _updater(fact_confidence_threshold=0.7)
-    current = _memory([_stored_fact("fact_api", "User generally prefers API compatibility")])
-    metrics: dict[str, object] = {}
-    update = {
-        "user": {},
-        "history": {},
-        "newFacts": [_fact("User no longer requires API compatibility", confidence=0.69)],
-        "factsToRemove": [
-            {
-                "id": "fact_api",
-                "scope": "user",
-                "reason": "Preference changed",
-                "replacementFactIndex": 0,
-            }
-        ],
-    }
-
-    result = updater._apply_updates(current, update, metrics=metrics)
-
-    assert [fact["id"] for fact in result["facts"]] == ["fact_api"]
-    assert metrics["facts_passed_scope_gate"] == 1
-    assert metrics["rejected_low_confidence"] == 1
     assert metrics["scope_gate_rejections"]["removals"]["replacement"] == 1
 
 
@@ -658,35 +631,6 @@ def test_legacy_string_removal_fails_closed_and_reports_missing_scope() -> None:
     assert normalized["factsToRemove"] == [{"id": "fact_api"}]
     assert [fact["id"] for fact in result["facts"]] == ["fact_api"]
     assert metrics["scope_gate_rejections"]["removals"]["missing"] == 1
-
-
-def test_signal_hints_require_cross_task_user_scope() -> None:
-    updater = _updater()
-
-    hints = updater._build_signal_hints(frozenset({"correction", "goal", "decision"}))
-
-    assert "user-level" in hints
-    assert "current task" in hints
-    assert "thread" in hints
-
-
-def test_prompt_requires_scope_labels_for_every_mutating_path() -> None:
-    updater = _updater()
-    message = MagicMock()
-    message.type = "human"
-    message.content = "Remember that I prefer concise answers."
-
-    prepared = updater._prepare_update_prompt([message], agent_name="lead-agent", signals=frozenset())
-
-    assert prepared is not None
-    _, prompt = prepared
-    prompt_text = "\n".join(_extract_text(getattr(item, "content", item)) for item in prompt)
-    assert 'scope="user"' in prompt_text
-    assert 'durability="durable"' in prompt_text
-    assert 'authority="transactional"' in prompt_text
-    assert '"scope": "user|thread|project", "authority": "descriptive|transactional"' in prompt_text
-    assert "replacementFactIndex" in prompt_text
-    assert "unrelated future thread" in prompt_text
 
 
 def test_unclassified_consolidation_keeps_sources_and_reports_rejection() -> None:

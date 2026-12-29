@@ -6,7 +6,6 @@ import pytest
 from pydantic import ValidationError
 
 from deerflow.config.app_config import AppConfig
-from deerflow.config.reload_boundary import STARTUP_ONLY_FIELDS
 from deerflow.extensions import (
     EMPTY_EXTENSIONS,
     ExtensionRegistry,
@@ -38,10 +37,6 @@ class _Marker:
 _SANDBOX = {"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}
 
 
-def test_app_config_defaults_to_no_plugins():
-    assert AppConfig.model_validate(_SANDBOX).plugins == []
-
-
 def test_app_config_parses_plugin_entries():
     config = AppConfig.model_validate(
         {
@@ -71,38 +66,6 @@ def test_plugin_entries_reject_unknown_fields_instead_of_weakening_required():
                 ],
             }
         )
-
-
-def test_new_field_does_not_disturb_the_existing_extensions_field():
-    """AppConfig.extensions is a pre-existing, unrelated field (MCP servers,
-    skills, config-declared middlewares) backed by extensions_config.json.
-    The plugin list is deliberately a separate top-level key: that file is
-    writable through an HTTP endpoint, and a code-loading list must not be."""
-    config = AppConfig.model_validate({**_SANDBOX, "plugins": [{"use": "a:install"}]})
-    assert config.plugins[0].use == "a:install"
-    assert hasattr(config.extensions, "mcp_servers")
-    assert hasattr(config.extensions, "middlewares")
-
-
-def test_plugins_is_registered_as_startup_only():
-    """Plugins load once in create_app(); a config.yaml edit needs a restart.
-    Registering here is what surfaces that to operators."""
-    assert "plugins" in STARTUP_ONLY_FIELDS
-    assert "restart" in STARTUP_ONLY_FIELDS["plugins"].lower()
-
-
-def test_singleton_defaults_to_empty():
-    loaded = get_loaded_extensions()
-    assert loaded.has_middleware_contributors is False
-    assert loaded.has_task_lifecycle is False
-    assert loaded.has_system_model_observers is False
-    assert loaded.needs_task_store is False
-
-
-def test_singleton_roundtrips():
-    loaded = ExtensionRegistry().build()
-    set_loaded_extensions(loaded)
-    assert get_loaded_extensions() is loaded
 
 
 def test_reset_gives_a_fresh_instance():

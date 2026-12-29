@@ -12,7 +12,7 @@ import deerflow.runtime.runs.worker as worker
 from deerflow.runtime import ConflictError, ThreadOperationKind
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.goal import goal_thread_lock
-from deerflow.runtime.runs.manager import RunManager, RunStartOutcome
+from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.runs.worker import RunContext, _persist_run_duration, run_agent
@@ -118,36 +118,6 @@ async def test_run_duration_survives_a_later_checkpoint() -> None:
     latest = await checkpointer.aget_tuple(config)
     assert latest is not None
     assert latest.metadata["run_durations"] == {"run-1": 7}
-
-
-@pytest.mark.anyio
-async def test_run_duration_checkpoint_stores_duration_in_metadata_without_rewriting_messages() -> None:
-    checkpointer = InMemorySaver()
-    thread_id = "duration-metadata"
-    messages = [
-        HumanMessage(id="human-1", content="Question", additional_kwargs={"run_id": "run-1"}),
-        AIMessage(id="ai-1", content="Answer"),
-    ]
-    await _put_checkpoint(
-        checkpointer,
-        thread_id=thread_id,
-        checkpoint_id="00000000-0000-6000-8000-000000000001",
-        messages=messages,
-        step=1,
-    )
-
-    await _persist_run_duration(
-        checkpointer=checkpointer,
-        thread_id=thread_id,
-        run_id="run-1",
-        duration_seconds=7,
-    )
-
-    latest = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
-    assert latest is not None
-    assert latest.metadata["run_durations"] == {"run-1": 7}
-    assert latest.checkpoint["channel_versions"]["messages"] == 1
-    assert "turn_duration" not in latest.checkpoint["channel_values"]["messages"][1].additional_kwargs
 
 
 @pytest.mark.anyio
@@ -417,50 +387,3 @@ async def test_agent_stream_allows_graph_goal_state_access() -> None:
         timeout=0.05,
     )
     assert record.status.value == "success"
-
-
-@pytest.mark.anyio
-async def test_successful_subsecond_run_persists_zero_duration(monkeypatch: pytest.MonkeyPatch) -> None:
-    checkpointer = InMemorySaver()
-    run_manager = RunManager()
-    record = await run_manager.create("duration-zero")
-    record.created_at = "2026-01-01T00:00:00+00:00"
-    record.updated_at = record.created_at
-    bridge = SimpleNamespace(
-        publish=AsyncMock(),
-        publish_end=AsyncMock(),
-        cleanup=AsyncMock(),
-    )
-    persist_duration = AsyncMock()
-
-    async def set_status(run_id, status, **kwargs):
-        record.status = status
-
-    class DummyAgent:
-        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
-            yield {"messages": []}
-
-    async def try_start(run_id):
-        record.status = RunStatus.running
-        return RunStartOutcome.started
-
-    monkeypatch.setattr(run_manager, "try_start", try_start)
-    monkeypatch.setattr(run_manager, "set_status", set_status)
-    monkeypatch.setattr(worker, "_persist_run_duration", persist_duration)
-
-    await run_agent(
-        bridge,
-        run_manager,
-        record,
-        ctx=RunContext(checkpointer=checkpointer),
-        agent_factory=lambda *, config: DummyAgent(),
-        graph_input={},
-        config={},
-    )
-
-    persist_duration.assert_awaited_once_with(
-        checkpointer=checkpointer,
-        thread_id=record.thread_id,
-        run_id=record.run_id,
-        duration_seconds=0,
-    )

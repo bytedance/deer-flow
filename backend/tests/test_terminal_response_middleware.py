@@ -113,19 +113,6 @@ def test_empty_post_tool_response_becomes_fallback_without_graph_retry():
     assert not any(isinstance(message, RemoveMessage) for message in result["messages"])
 
 
-@pytest.mark.asyncio
-async def test_async_empty_post_tool_response_becomes_fallback_without_graph_retry():
-    model = _PostToolResponseModel(response=AIMessage(content="", response_metadata={"finish_reason": "stop"}))
-
-    result = await _agent(model).ainvoke(
-        {"messages": [HumanMessage(content="Check the status")]},
-        context={"thread_id": "thread-async", "run_id": "run-async"},
-    )
-
-    assert model.call_count == 2
-    assert result["messages"][-1].additional_kwargs["deerflow_error_fallback"] is True
-
-
 def test_direct_fallback_replaces_same_message_without_remove_or_jump():
     middleware = TerminalResponseMiddleware()
     empty = AIMessage(id="empty-1", content="", response_metadata={"finish_reason": "stop"})

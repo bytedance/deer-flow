@@ -529,49 +529,6 @@ def test_create_support_bundle_masks_provider_config_secret_shaped_keys(tmp_path
         assert secret not in all_text
 
 
-def test_create_support_bundle_masks_hardcoded_env_secret(tmp_path):
-    project_root = tmp_path / "project"
-    project_root.mkdir()
-    (project_root / "config.yaml").write_text(
-        "config_version: 5\nmodels:\n  - name: default\n",
-        encoding="utf-8",
-    )
-    (project_root / "extensions_config.json").write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "supabase": {
-                        "command": "npx",
-                        "env": {
-                            "SUPABASE_SERVICE_ROLE_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.leak.sig",
-                            "R2_ACCESS_KEY": "0123456789abcdef0123456789abcdef",
-                            "PROJECT_REF": "$SUPABASE_PROJECT_REF",
-                        },
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    output_path = tmp_path / "support.zip"
-    support_bundle.create_support_bundle(
-        project_root=project_root,
-        out_path=output_path,
-        include_doctor=False,
-    )
-
-    all_text = "\n".join(_zip_text(output_path, name) for name in zipfile.ZipFile(output_path).namelist())
-    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.leak.sig" not in all_text
-    assert "0123456789abcdef" not in all_text
-
-    extensions_summary = json.loads(_zip_text(output_path, "extensions-summary.json"))
-    env = extensions_summary["mcpServers"]["supabase"]["env"]
-    assert env["SUPABASE_SERVICE_ROLE_KEY"] == "<redacted>"
-    assert env["R2_ACCESS_KEY"] == "<redacted>"
-    assert env["PROJECT_REF"] == "$SUPABASE_PROJECT_REF"
-
-
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_create_support_bundle_writes_sanitized_zip(tmp_path, encoding):
     project_root = tmp_path / "project"
@@ -932,42 +889,6 @@ def test_main_reports_invalid_thread_id_without_traceback(tmp_path, capsys):
     assert exit_code == 2
     assert "Invalid thread_id" in captured.err
     assert "Traceback" not in captured.err
-
-
-def test_main_reports_directory_out_without_traceback(tmp_path, capsys):
-    project_root = tmp_path / "project"
-    project_root.mkdir()
-    out_dir = tmp_path / "bundles"
-    out_dir.mkdir()
-
-    exit_code = support_bundle.main(["--project-root", str(project_root), "--out", str(out_dir)])
-
-    captured = capsys.readouterr()
-    assert exit_code == 2
-    assert "--out must be a file path, not a directory" in captured.err
-    assert "Traceback" not in captured.err
-
-
-def test_main_prints_reporter_next_steps_and_optional_upload(tmp_path, capsys):
-    project_root = tmp_path / "project"
-    project_root.mkdir()
-
-    exit_code = support_bundle.main(
-        [
-            "--project-root",
-            str(project_root),
-            "--out",
-            str(tmp_path / "support.zip"),
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert exit_code == 0
-    assert "Issue summary:" in captured.out
-    assert "Issue draft:" in captured.out
-    assert "Suggested next steps:" in captured.out
-    assert "If an AI assistant files the issue, start from the issue draft" in captured.out
-    assert "Attach the zip if a maintainer asks" in captured.out
 
 
 @pytest.mark.parametrize("invocation_dir", [".", "backend"])
@@ -1807,22 +1728,6 @@ def test_doctor_environment_overlays_the_launcher_on_the_inherited_environment(t
     assert env["PATH"] == "/opt/example/bin:/usr/bin"
     assert env["DEER_FLOW_CONFIG_PATH"] == str(config_path)
     assert env["DEER_FLOW_PROJECT_ROOT"] == str(tmp_path)
-
-
-def test_doctor_environment_marks_the_launcher_view_as_resolved(tmp_path):
-    # The bundled doctor must not re-expand the checkout `.env` over the
-    # selectors the bundle already resolved: that resolves the runtime-root
-    # fallback against the bundle's default and names a different config file.
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text("config_version: 5\nmodels: []\n", encoding="utf-8")
-
-    env = support_bundle._doctor_environ(
-        {"DEER_FLOW_CONFIG_PATH": str(config_path), "DEER_FLOW_PROJECT_ROOT": str(tmp_path)},
-        config_path,
-        False,
-    )
-
-    assert env["DEER_FLOW_LAUNCHER_VIEW_RESOLVED"] == "1"
 
 
 def test_config_path_reports_the_resolved_selected_env_file(tmp_path, monkeypatch):

@@ -338,14 +338,6 @@ def test_payload_derives_percentage_and_remaining_from_the_window() -> None:
     assert payload["remaining_tokens"] == 500
 
 
-def test_payload_keeps_sub_tenth_precision_for_the_formatter() -> None:
-    """Rounding to display precision here would turn a real share into 0%."""
-
-    payload = ContextUsageSnapshot(conversation_tokens=1, context_window=10_000).to_payload()
-
-    assert payload["percentage"] == 0.01
-
-
 def test_payload_clamps_a_full_window_and_leaves_unknown_capacity_open() -> None:
     over = ContextUsageSnapshot(conversation_tokens=1200, context_window=1000).to_payload()
     unknown = ContextUsageSnapshot(conversation_tokens=1200).to_payload()

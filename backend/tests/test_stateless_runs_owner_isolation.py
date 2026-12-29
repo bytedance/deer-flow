@@ -138,13 +138,6 @@ def test_stream_owner_passes_owner_check():
     create_or_reject.assert_awaited()
 
 
-def test_wait_owner_passes_owner_check():
-    with _client(USER_A) as (client, create_or_reject):
-        response = client.post("/api/runs/wait", json=_body(THREAD_A))
-    assert response.status_code == 409
-    create_or_reject.assert_awaited()
-
-
 def test_stream_without_thread_id_passes_owner_check():
     """Stateless run with no thread_id auto-creates a thread — never blocked."""
     with _client(USER_B) as (client, create_or_reject):

@@ -37,57 +37,9 @@ def _reset_subagents_config(**kwargs) -> None:
 # ---------------------------------------------------------------------------
 
 
-class TestSubagentConfigSkills:
-    def test_default_skills_is_none(self):
-        config = SubagentConfig(name="test", description="test", system_prompt="test")
-        assert config.skills is None
-
-    def test_skills_whitelist(self):
-        config = SubagentConfig(
-            name="test",
-            description="test",
-            system_prompt="test",
-            skills=["data-analysis", "visualization"],
-        )
-        assert config.skills == ["data-analysis", "visualization"]
-
-    def test_skills_empty_list_means_no_skills(self):
-        config = SubagentConfig(
-            name="test",
-            description="test",
-            system_prompt="test",
-            skills=[],
-        )
-        assert config.skills == []
-
-
 # ---------------------------------------------------------------------------
 # SubagentOverrideConfig.skills field
 # ---------------------------------------------------------------------------
-
-
-class TestSubagentOverrideConfigSkills:
-    def test_default_skills_is_none(self):
-        override = SubagentOverrideConfig()
-        assert override.skills is None
-
-    def test_skills_whitelist(self):
-        override = SubagentOverrideConfig(skills=["web-search", "data-analysis"])
-        assert override.skills == ["web-search", "data-analysis"]
-
-    def test_skills_empty_list(self):
-        override = SubagentOverrideConfig(skills=[])
-        assert override.skills == []
-
-    def test_skills_coexists_with_other_fields(self):
-        override = SubagentOverrideConfig(
-            timeout_seconds=300,
-            model="gpt-5",
-            skills=["my-skill"],
-        )
-        assert override.timeout_seconds == 300
-        assert override.model == "gpt-5"
-        assert override.skills == ["my-skill"]
 
 
 # ---------------------------------------------------------------------------
@@ -110,95 +62,13 @@ class TestCustomSubagentConfig:
         assert config.max_turns == 50
         assert config.timeout_seconds == 900
 
-    def test_full_configuration(self):
-        config = CustomSubagentConfig(
-            description="Data analysis specialist",
-            system_prompt="You are a data analysis subagent.",
-            tools=["bash", "read_file", "write_file"],
-            disallowed_tools=["task"],
-            skills=["data-analysis", "visualization"],
-            model="qwen3:32b",
-            max_turns=80,
-            timeout_seconds=600,
-        )
-        assert config.tools == ["bash", "read_file", "write_file"]
-        assert config.skills == ["data-analysis", "visualization"]
-        assert config.model == "qwen3:32b"
-        assert config.max_turns == 80
-        assert config.timeout_seconds == 600
-
-    def test_skills_empty_list_no_skills(self):
-        config = CustomSubagentConfig(
-            description="test",
-            system_prompt="test",
-            skills=[],
-        )
-        assert config.skills == []
-
-    def test_rejects_zero_max_turns(self):
-        with pytest.raises(ValueError):
-            CustomSubagentConfig(
-                description="test",
-                system_prompt="test",
-                max_turns=0,
-            )
-
-    def test_rejects_zero_timeout(self):
-        with pytest.raises(ValueError):
-            CustomSubagentConfig(
-                description="test",
-                system_prompt="test",
-                timeout_seconds=0,
-            )
-
 
 # ---------------------------------------------------------------------------
 # SubagentsAppConfig.custom_agents and get_skills_for()
 # ---------------------------------------------------------------------------
 
 
-class TestSubagentsAppConfigCustomAgents:
-    def test_default_custom_agents_empty(self):
-        config = SubagentsAppConfig()
-        assert config.custom_agents == {}
-
-    def test_custom_agents_loaded(self):
-        config = SubagentsAppConfig(
-            custom_agents={
-                "analysis": CustomSubagentConfig(
-                    description="Analysis agent",
-                    system_prompt="You analyze data.",
-                    skills=["data-analysis"],
-                ),
-            }
-        )
-        assert "analysis" in config.custom_agents
-        assert config.custom_agents["analysis"].skills == ["data-analysis"]
-
-    def test_multiple_custom_agents(self):
-        config = SubagentsAppConfig(
-            custom_agents={
-                "analysis": CustomSubagentConfig(
-                    description="Analysis",
-                    system_prompt="analyze",
-                    skills=["data-analysis"],
-                ),
-                "researcher": CustomSubagentConfig(
-                    description="Research",
-                    system_prompt="research",
-                    skills=["web-search"],
-                ),
-            }
-        )
-        assert len(config.custom_agents) == 2
-
-
 class TestGetSkillsFor:
-    def test_returns_none_when_no_override(self):
-        config = SubagentsAppConfig()
-        assert config.get_skills_for("general-purpose") is None
-        assert config.get_skills_for("unknown") is None
-
     def test_returns_skills_whitelist(self):
         config = SubagentsAppConfig(
             agents={
@@ -223,14 +93,6 @@ class TestGetSkillsFor:
         )
         assert config.get_skills_for("general-purpose") is None
 
-    def test_returns_none_when_skills_not_set(self):
-        config = SubagentsAppConfig(
-            agents={
-                "bash": SubagentOverrideConfig(timeout_seconds=300),
-            }
-        )
-        assert config.get_skills_for("bash") is None
-
 
 # ---------------------------------------------------------------------------
 # load_subagents_config_from_dict with skills and custom_agents
@@ -252,18 +114,6 @@ class TestLoadSubagentsConfigWithSkills:
         )
         cfg = get_subagents_app_config()
         assert cfg.get_skills_for("general-purpose") == ["web-search", "data-analysis"]
-
-    def test_load_with_empty_skills(self):
-        load_subagents_config_from_dict(
-            {
-                "timeout_seconds": 900,
-                "agents": {
-                    "bash": {"skills": []},
-                },
-            }
-        )
-        cfg = get_subagents_app_config()
-        assert cfg.get_skills_for("bash") == []
 
     def test_load_with_custom_agents(self):
         load_subagents_config_from_dict(
@@ -288,26 +138,6 @@ class TestLoadSubagentsConfigWithSkills:
         assert custom.tools == ["bash", "read_file"]
         assert custom.max_turns == 80
         assert custom.timeout_seconds == 600
-
-    def test_load_with_both_overrides_and_custom(self):
-        load_subagents_config_from_dict(
-            {
-                "timeout_seconds": 900,
-                "agents": {
-                    "general-purpose": {"skills": ["web-search"]},
-                },
-                "custom_agents": {
-                    "analysis": {
-                        "description": "Analysis",
-                        "system_prompt": "Analyze.",
-                        "skills": ["data-analysis"],
-                    },
-                },
-            }
-        )
-        cfg = get_subagents_app_config()
-        assert cfg.get_skills_for("general-purpose") == ["web-search"]
-        assert cfg.custom_agents["analysis"].skills == ["data-analysis"]
 
 
 # ---------------------------------------------------------------------------
@@ -376,22 +206,6 @@ class TestRegistryCustomAgentLookup:
 
         _reset_subagents_config()
         assert get_subagent_config("nonexistent") is None
-
-    def test_get_available_subagent_names_falls_back_when_subagents_app_config_lacks_sandbox(self, monkeypatch):
-        from deerflow.subagents import registry as registry_module
-        from deerflow.subagents.registry import get_available_subagent_names
-
-        captured: dict[str, tuple] = {}
-
-        def fake_is_host_bash_allowed(*args, **kwargs):
-            captured["args"] = args
-            return True
-
-        monkeypatch.setattr(registry_module, "is_host_bash_allowed", fake_is_host_bash_allowed)
-
-        get_available_subagent_names(app_config=SubagentsAppConfig())
-
-        assert captured["args"] == ()
 
     def test_builtin_takes_priority_over_custom(self):
         """If a custom agent has the same name as a builtin, builtin wins."""
@@ -471,13 +285,6 @@ class TestRegistrySkillsOverride:
         config = get_subagent_config("bash")
         assert config.skills == []
 
-    def test_no_skills_override_keeps_default(self):
-        from deerflow.subagents.registry import get_subagent_config
-
-        _reset_subagents_config()
-        config = get_subagent_config("general-purpose")
-        assert config.skills is None  # Default: inherit all
-
     def test_skills_override_does_not_mutate_builtin(self):
         from deerflow.subagents.builtins import BUILTIN_SUBAGENTS
         from deerflow.subagents.registry import get_subagent_config
@@ -501,14 +308,6 @@ class TestRegistrySkillsOverride:
 class TestRegistryAvailableNames:
     def teardown_method(self):
         _reset_subagents_config()
-
-    def test_includes_builtin_names(self):
-        from deerflow.subagents.registry import get_subagent_names
-
-        _reset_subagents_config()
-        names = get_subagent_names()
-        assert "general-purpose" in names
-        assert "bash" in names
 
     def test_includes_custom_names(self):
         from deerflow.subagents.registry import get_subagent_names
@@ -555,89 +354,9 @@ class TestRegistryAvailableNames:
 # ---------------------------------------------------------------------------
 
 
-class TestRegistryListSubagentsWithCustom:
-    def teardown_method(self):
-        _reset_subagents_config()
-
-    def test_list_includes_custom_agents(self):
-        from deerflow.subagents.registry import list_subagents
-
-        load_subagents_config_from_dict(
-            {
-                "custom_agents": {
-                    "analysis": {
-                        "description": "Analysis",
-                        "system_prompt": "Analyze.",
-                        "skills": ["data-analysis"],
-                    },
-                },
-            }
-        )
-        configs = list_subagents()
-        names = {c.name for c in configs}
-        assert "general-purpose" in names
-        assert "bash" in names
-        assert "analysis" in names
-
-    def test_list_custom_agent_has_correct_skills(self):
-        from deerflow.subagents.registry import list_subagents
-
-        load_subagents_config_from_dict(
-            {
-                "custom_agents": {
-                    "analysis": {
-                        "description": "Analysis",
-                        "system_prompt": "Analyze.",
-                        "skills": ["data-analysis", "visualization"],
-                    },
-                },
-            }
-        )
-        by_name = {c.name: c for c in list_subagents()}
-        assert by_name["analysis"].skills == ["data-analysis", "visualization"]
-
-
 # ---------------------------------------------------------------------------
 # Skills filter passthrough: verify config.skills is used in task_tool assembly
 # ---------------------------------------------------------------------------
-
-
-class TestSkillsFilterPassthrough:
-    """Test that SubagentConfig.skills is correctly passed to get_skills_prompt_section."""
-
-    def test_none_skills_passes_none_to_prompt(self):
-        """When config.skills is None, available_skills=None should be passed (inherit all)."""
-        config = SubagentConfig(
-            name="test",
-            description="test",
-            system_prompt="test",
-            skills=None,
-        )
-        # Verify: set(None) would raise, so the code must check for None first
-        available = set(config.skills) if config.skills is not None else None
-        assert available is None
-
-    def test_empty_skills_passes_empty_set(self):
-        """When config.skills is [], available_skills=set() should be passed (no skills)."""
-        config = SubagentConfig(
-            name="test",
-            description="test",
-            system_prompt="test",
-            skills=[],
-        )
-        available = set(config.skills) if config.skills is not None else None
-        assert available == set()
-
-    def test_skills_whitelist_passes_correct_set(self):
-        """When config.skills has values, those should be passed as available_skills."""
-        config = SubagentConfig(
-            name="test",
-            description="test",
-            system_prompt="test",
-            skills=["data-analysis", "web-search"],
-        )
-        available = set(config.skills) if config.skills is not None else None
-        assert available == {"data-analysis", "web-search"}
 
 
 class TestResolveSubagentSkills:

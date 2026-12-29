@@ -74,15 +74,6 @@ def test_catalog_without_document_capability_never_calls_documents():
     provider.documents.assert_not_awaited()
 
 
-def test_provider_opaque_ids_are_not_constrained_to_ragflow_uuid_syntax():
-    app, provider, _ = setup_provider({"search", "catalog", "documents", "dataset_filter", "document_filter"})
-    dataset_id = "tenant:private/kb with spaces"
-    with TestClient(app) as client:
-        response = client.get(f"/api/knowledge/retrieval-catalog/datasets/{quote(dataset_id, safe='')}/documents?agent_name=lead_agent")
-    assert response.status_code == 200
-    assert provider.documents.await_args.args == (dataset_id,)
-
-
 @pytest.mark.parametrize(("length", "status"), [(256, 200), (257, 422)])
 def test_document_route_preserves_bounded_opaque_id_or_rejects_it(length, status):
     app, provider, _ = setup_provider({"search", "catalog", "documents", "dataset_filter", "document_filter"})

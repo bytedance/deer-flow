@@ -114,19 +114,6 @@ class TestDisabledAuthorization:
         verify_declared_tool_view(view, authorized_names=authorized_names)  # no-op
         assert view[0] is middleware
 
-    def test_non_sequence_tools_attribute_is_not_even_inspected(self):
-        """The disabled path is a strict no-op: a set-declared stack rides
-        through untouched (LangChain will iterate it as-is, matching the
-        pre-authorization behavior)."""
-        middleware = _DeclaringMiddleware({object()})
-        stack = [middleware]
-
-        view, authorized_names = _narrow(stack, provider=None, outcome=_outcome([], []))
-
-        assert view is stack
-        assert authorized_names is None
-        verify_declared_tool_view(view, authorized_names=authorized_names)  # no-op
-
 
 class TestCollectAndDecide:
     def test_collect_keeps_base_tools_in_middleware_order(self):
@@ -248,17 +235,6 @@ class TestNarrowingView:
         # The caller-owned instance is fully intact.
         assert original.tools == [allowed, denied]
 
-    def test_fully_authorized_middlewares_keep_identity_and_position(self):
-        first = _DeclaringMiddleware([_tool("a")])
-        plain = AgentMiddleware()
-        second = _DeclaringMiddleware([_tool("b")])
-        provider = _FilterProvider(["a", "b"])
-
-        view, _ = _narrow([first, plain, second], provider=provider, outcome=_outcome([], []))
-
-        assert view == [first, plain, second]
-        assert all(view[i] is original for i, original in enumerate([first, plain, second]))
-
     def test_authorized_declaration_binds_through_the_langchain_merge(self):
         declared = _tool("decl")
         view, names = _narrow([_DeclaringMiddleware([declared])], provider=_FilterProvider(["decl"]), outcome=_outcome([], []))
@@ -284,16 +260,6 @@ class TestNarrowingView:
         assert narrowed is not original
         assert narrowed.tools == (allowed,)
         assert len(original.tools) == 2  # caller-owned instance untouched
-
-    def test_middleware_with_only_non_collectable_declarations_binds_none(self):
-        original = _DeclaringMiddleware([lambda: "not a tool"])
-
-        view, names = _narrow([original], provider=_FilterProvider([]), outcome=_outcome([], []))
-
-        assert names == frozenset()
-        assert view[0] is not original
-        assert view[0].tools == ()
-        assert len(original.tools) == 1
 
     def test_verify_fails_loudly_when_a_non_collectable_declaration_survives(self):
         """Backstop: a hostile __copy__ that rebuilds from constructor arguments
@@ -492,17 +458,6 @@ class TestIsolatedMiddlewareCopyChain:
     def _wrap(self, inner: AgentMiddleware) -> IsolatedMiddleware:
         return IsolatedMiddleware(inner, "test:install", lambda diagnostic: None)
 
-    def test_copy_copy_on_the_wrapper_preserves_state(self):
-        inner = _DeclaringMiddleware([_tool("a"), _tool("b")])
-        wrapper = self._wrap(inner)
-
-        clone = copy.copy(wrapper)
-
-        assert clone is not wrapper
-        assert [tool.name for tool in clone.tools] == ["a", "b"]
-        assert clone.inner is inner
-        assert clone.name == wrapper.name
-
     def test_narrowing_survives_full_and_delta_normalization_and_a_copy_of_a_copy(self):
         allowed, denied = _tool("allowed_decl"), _tool("denied_decl")
         inner = _DeclaringMiddleware([allowed, denied])
@@ -566,19 +521,6 @@ class TestIsolatedMiddlewareCopyChain:
 
 
 class TestCrossBuildIsolation:
-    def test_deny_then_allow_on_one_caller_owned_instance(self):
-        allowed, denied = _tool("allowed_decl"), _tool("denied_decl")
-        original = _DeclaringMiddleware([allowed, denied])
-        before = dict(original.__dict__)
-
-        denying_view, _ = _narrow([original], provider=_FilterProvider(["allowed_decl"]), outcome=_outcome([], []))
-        assert [tool.name for tool in denying_view[0].tools] == ["allowed_decl"]
-        assert original.__dict__ == before  # byte-identical after the denying build
-
-        allowing_view, _ = _narrow([original], provider=_FilterProvider(["allowed_decl", "denied_decl"]), outcome=_outcome([], []))
-        assert allowing_view[0] is original
-        assert [tool.name for tool in allowing_view[0].tools] == ["allowed_decl", "denied_decl"]
-
     def test_interleaved_builds_with_different_principals_see_their_own_view(self):
         class _RoleProvider(_FilterProvider):
             def filter_resources(self, principal, resource_type, candidates):

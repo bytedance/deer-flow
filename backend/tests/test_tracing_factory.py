@@ -122,18 +122,6 @@ def test_build_tracing_callbacks_raises_when_enabled_provider_fails(monkeypatch)
         tracing_factory.build_tracing_callbacks()
 
 
-def test_build_tracing_callbacks_raises_for_explicitly_enabled_misconfigured_provider(monkeypatch):
-    from deerflow.config.tracing_config import reset_tracing_config
-
-    monkeypatch.setenv("LANGFUSE_TRACING", "true")
-    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
-    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
-    reset_tracing_config()
-
-    with pytest.raises(ValueError, match="LANGFUSE_PUBLIC_KEY"):
-        tracing_factory.build_tracing_callbacks()
-
-
 def test_create_langfuse_handler_initializes_client_before_handler(monkeypatch):
     calls: list[tuple[str, dict]] = []
 

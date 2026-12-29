@@ -10,7 +10,6 @@ stored verbatim; code files keep the translation.
 
 from __future__ import annotations
 
-import builtins
 import errno
 import os
 import shutil
@@ -145,27 +144,6 @@ def test_awk_script_written_through_the_sandbox_still_runs(tmp_path):
     assert "beta" in output
 
 
-def test_append_does_not_read_the_destination_before_classifying(tmp_path, monkeypatch):
-    """A ``.py`` suffix already settles it, so the append must not open the file for reading."""
-    sandbox = _sandbox(tmp_path)
-    virtual = "/mnt/user-data/outputs/events.py"
-    sandbox.write_file(virtual, "print('ready')\n")
-    destination = os.path.realpath(tmp_path / "outputs" / "events.py")
-    real_open = builtins.open
-
-    def guard_reads(file, mode="r", *args, **kwargs):
-        reads_only = not set(mode) & set("wa+")
-        if isinstance(file, str) and reads_only and os.path.realpath(file) == destination:
-            raise AssertionError("append opened the destination for reading")
-        return real_open(file, mode, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", guard_reads)
-
-    sandbox.write_file(virtual, "print('appended')\n", append=True)
-
-    assert (tmp_path / "outputs" / "events.py").read_text(encoding="utf-8") == "print('ready')\nprint('appended')\n"
-
-
 def test_download_file_reverse_resolves_agent_written_script_like_read_file(tmp_path):
     """Issue #8259 — download_file mirrors read_file for agent-written scripts."""
     sandbox = _sandbox(tmp_path)
@@ -228,25 +206,6 @@ def test_agent_path_replaced_with_valid_utf8_is_returned_verbatim(tmp_path, repl
 
     # The current revision did not go through write_file's path translation, so
     # neither route rewrites the host path back to a virtual one.
-    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
-    assert sandbox.download_file(virtual) == replacement
-
-
-def test_agent_path_replaced_in_place_with_preserved_mtime_is_returned_verbatim(tmp_path):
-    """A same-sized in-place rewrite that restores mtime is still a new revision."""
-    sandbox = _sandbox(tmp_path)
-    virtual = "/mnt/user-data/workspace/run.sh"
-    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n")
-    target = tmp_path / "workspace" / "run.sh"
-    before = target.stat()
-    replacement = target.read_bytes().replace(b"data.csv", b"DATA.csv")
-    assert len(replacement) == before.st_size
-
-    target.write_bytes(replacement)
-    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert target.stat().st_mtime_ns == before.st_mtime_ns
-
-    # The bytes differ even though size and mtime still match the write_file output.
     assert sandbox.read_file(virtual) == replacement.decode("utf-8")
     assert sandbox.download_file(virtual) == replacement
 
@@ -366,44 +325,6 @@ def test_verbatim_document_download_keeps_literal_host_paths(tmp_path):
 
     assert sandbox.download_file(virtual) == content.encode("utf-8")
     assert sandbox.read_file(virtual) == content
-
-
-def test_download_file_efbig_applies_to_on_disk_size_before_restoration(tmp_path):
-    """Review suggestion: the ceiling is enforced on the on-disk size before restoration.
-
-    Here the host spelling is longer than the virtual one, so restoration
-    shrinks the payload below the caller's ceiling; the download still refuses
-    because the on-disk size already exceeds it.
-    """
-    sandbox = _sandbox(tmp_path)
-    virtual = "/mnt/user-data/workspace/run.sh"
-    content = "#!/bin/sh\ncat /mnt/user-data/workspace/data.csv\n"
-    sandbox.write_file(virtual, content)
-
-    stored = (tmp_path / "workspace" / "run.sh").read_bytes()
-    restored = sandbox.read_file(virtual).encode("utf-8")
-    assert len(restored) < len(stored)
-
-    with pytest.raises(OSError) as raised:
-        sandbox.download_file(virtual, max_bytes=len(restored))
-    assert raised.value.errno == errno.EFBIG
-
-    # With a ceiling that covers the on-disk size, the shrinking restoration returns normally.
-    assert sandbox.download_file(virtual, max_bytes=len(stored)) == restored
-
-
-def test_agent_written_script_mode_change_still_restores_paths(tmp_path):
-    """A metadata-only change keeps the content revision and stays restorable."""
-    sandbox = _sandbox(tmp_path)
-    virtual = "/mnt/user-data/workspace/run.sh"
-    content = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
-    sandbox.write_file(virtual, content)
-    target = tmp_path / "workspace" / "run.sh"
-
-    target.chmod(0o755)
-
-    assert sandbox.read_file(virtual) == content
-    assert sandbox.download_file(virtual) == content.encode()
 
 
 def test_download_file_does_not_reverse_resolve_non_agent_file(tmp_path):

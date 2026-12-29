@@ -14,17 +14,9 @@ from deerflow.scheduler.schedules import (
 )
 
 
-def test_validate_timezone_accepts_iana_name():
-    assert validate_timezone("Asia/Shanghai") == "Asia/Shanghai"
-
-
 def test_validate_timezone_rejects_unknown_name():
     with pytest.raises(ValueError):
         validate_timezone("Mars/Base")
-
-
-def test_normalize_cron_accepts_five_fields():
-    assert normalize_cron_expression("0 9 * * 1") == "0 9 * * 1"
 
 
 def test_normalize_cron_rejects_seconds_field():

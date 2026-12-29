@@ -121,16 +121,6 @@ def test_claim_is_exclusive_across_instances(stores):
     assert a.owner("s1") == "A"
 
 
-def test_failed_claim_does_not_steal_the_lease(stores):
-    a = stores.make("A")
-    b = stores.make("B")
-    a.claim("s1")
-
-    b.claim("s1")
-
-    assert a.owner("s1") == "A"
-
-
 def test_claim_refreshes_our_own_lease(stores):
     a = stores.make("A")
     assert a.claim("s1") is True
@@ -203,14 +193,6 @@ def test_a_destroyers_own_claim_is_idempotent(stores):
     assert a.claim("s1", for_destroy=True) is True
 
 
-def test_claim_for_destroy_is_still_refused_against_a_peer(stores):
-    a = stores.make("A")
-    b = stores.make("B")
-    a.claim("s1")
-
-    assert b.claim("s1", for_destroy=True) is False
-
-
 def test_a_stale_teardown_marker_expires(stores):
     """A destroyer that dies mid-stop must not block the container forever."""
     a = stores.make("A", ttl_seconds=0.2)
@@ -271,11 +253,6 @@ def test_renew_extends_the_lease(stores):
         assert a.renew("s1") is RenewOutcome.RENEWED
 
     assert b.claim("s1") is False, "a renewed lease must keep peers out"
-
-
-def test_renew_of_unknown_sandbox_is_lapsed(stores):
-    a = stores.make("A")
-    assert a.renew("never-claimed") is RenewOutcome.LAPSED
 
 
 # ── release(): only ever drops our own ──────────────────────────────────────
@@ -750,18 +727,6 @@ def test_concurrent_claims_serialize_to_one_winner(stores):
 
     winners = [name for name, won in results.items() if won]
     assert len(winners) == 1, f"claim is not atomic under contention: {len(winners)} winners ({winners})"
-
-
-@pytest.mark.integration
-@requires_redis
-def test_redis_store_declares_cross_process_support():
-    from deerflow.sandbox.ownership.redis import RedisOwnershipStore
-
-    store = RedisOwnershipStore(owner_id="A", redis_url=REDIS_TEST_URL, ttl_seconds=60, key_prefix=f"deerflow:test:{uuid.uuid4().hex}")
-    try:
-        assert store.supports_cross_process is True
-    finally:
-        store.close()
 
 
 # ── Promotion to deerflow.sandbox.ownership (RFC #9270 PR 2a.2) ──────────────

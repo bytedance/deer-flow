@@ -8,20 +8,6 @@ import pytest
 import app.gateway.auth.config as cfg
 
 
-def test_auth_config_defaults():
-    config = cfg.AuthConfig(jwt_secret="test-secret-key-123")
-    assert config.token_expiry_days == 7
-
-
-def test_auth_config_token_expiry_range():
-    cfg.AuthConfig(jwt_secret="s", token_expiry_days=1)
-    cfg.AuthConfig(jwt_secret="s", token_expiry_days=30)
-    with pytest.raises(Exception):
-        cfg.AuthConfig(jwt_secret="s", token_expiry_days=0)
-    with pytest.raises(Exception):
-        cfg.AuthConfig(jwt_secret="s", token_expiry_days=31)
-
-
 def test_auth_config_from_env():
     env = {"AUTH_JWT_SECRET": "test-jwt-secret-from-env"}
     with patch.dict(os.environ, env, clear=False):

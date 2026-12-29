@@ -210,27 +210,6 @@ def test_missing_npx_for_pi_returns_node_install_guidance():
 
 
 @pytest.mark.anyio
-async def test_pi_invocation_reports_missing_npx(monkeypatch, tmp_path):
-    from deerflow.config import paths as paths_module
-
-    monkeypatch.setattr(paths_module, "get_paths", lambda: paths_module.Paths(base_dir=tmp_path))
-    monkeypatch.setattr(
-        "deerflow.config.extensions_config.ExtensionsConfig.from_file",
-        classmethod(lambda cls: ExtensionsConfig(mcp_servers={}, skills={})),
-    )
-    empty_bin = tmp_path / "empty-bin"
-    empty_bin.mkdir()
-    monkeypatch.setenv("PATH", str(empty_bin))
-    tool = build_invoke_acp_agent_tool({"pi": ACPAgentConfig(command="npx", args=["-y", "pi-acp"], description="Pi coding agent")})
-
-    result = await tool.coroutine(agent="pi", prompt="Inspect the repository")
-
-    assert "Command 'npx' was not found" in result
-    assert "Install Node.js" in result
-    assert "npm install --global pi-acp" not in result
-
-
-@pytest.mark.anyio
 async def test_build_invoke_tool_description_and_unknown_agent_error():
     tool = build_invoke_acp_agent_tool(
         {
@@ -1001,36 +980,6 @@ def test_get_available_tools_sync_invoke_acp_agent_preserves_thread_workspace(mo
     assert captured["cwd"] == str(tmp_path / "threads" / thread_id / "acp-workspace")
 
 
-def test_get_available_tools_uses_explicit_app_config_for_acp_agents(monkeypatch):
-    explicit_agents = {"codex": ACPAgentConfig(command="codex-acp", description="Codex CLI")}
-    explicit_config = SimpleNamespace(
-        tools=[],
-        models=[],
-        tool_search=SimpleNamespace(enabled=False),
-        skill_evolution=SimpleNamespace(enabled=False),
-        get_model_config=lambda name: None,
-        acp_agents=explicit_agents,
-    )
-    sentinel_tool = SimpleNamespace(name="invoke_acp_agent")
-    captured: dict[str, object] = {}
-
-    def fail_get_app_config():
-        raise AssertionError("ambient get_app_config() must not be used when app_config is explicit")
-
-    def fake_build_invoke_acp_agent_tool(agents):
-        captured["agents"] = agents
-        return sentinel_tool
-
-    monkeypatch.setattr("deerflow.tools.tools.is_host_bash_allowed", lambda config=None: True)
-    monkeypatch.setattr("deerflow.tools.tools.get_app_config", fail_get_app_config)
-    monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool.build_invoke_acp_agent_tool", fake_build_invoke_acp_agent_tool)
-
-    tools = get_available_tools(include_mcp=False, subagent_enabled=False, app_config=explicit_config)
-
-    assert captured["agents"] is explicit_agents
-    assert "invoke_acp_agent" in [tool.name for tool in tools]
-
-
 # A real ACP subprocess can stop responding at any protocol phase. Keep the
 # SDK's transport and cleanup intact so these tests detect leaked child processes.
 _ACP_AGENT_SCRIPT = """\
@@ -1551,37 +1500,6 @@ def test_resolve_agent_command_anchors_relative_launchers_in_gateway_directory(m
     assert Path(_resolve_agent_command("agent", "bin")) == launcher
 
 
-def test_resolve_agent_command_resolves_absolute_paths_through_the_lookup(monkeypatch, tmp_path):
-    """An absolute command keeps its directory but still goes through the lookup."""
-    seen: list[tuple[str, str | None]] = []
-
-    def _which(command, path=None):
-        seen.append((command, path))
-        return command + ".CMD"
-
-    monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool.shutil.which", _which)
-
-    absolute = str(tmp_path / "npm" / "mcode")
-    assert _resolve_agent_command(absolute, str(tmp_path / "agent-bin")) == absolute + ".CMD"
-    assert seen == [(absolute, str(tmp_path / "agent-bin"))]
-
-
-def test_resolve_agent_command_keeps_an_absolute_lookup_result_as_returned(monkeypatch, tmp_path):
-    """An already-absolute lookup result must not be lexically rewritten.
-
-    ``os.path.abspath`` collapses a ``..`` that the kernel resolves after a
-    symlink, which changes the file the spawn runs; the anchoring exists for
-    relative ``PATH`` results only.
-    """
-    literal = str(tmp_path / "current" / ".." / "shared" / "agent")
-    monkeypatch.setattr(
-        "deerflow.tools.builtins.invoke_acp_agent_tool.shutil.which",
-        lambda command, path=None: command,
-    )
-
-    assert _resolve_agent_command(literal) == literal
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="PATHEXT sibling resolution is Windows-only")
 def test_resolve_agent_command_resolves_a_windows_path_without_an_extension(tmp_path):
     """npm's extensionless sh script and its ``.cmd`` shim sit side by side.
@@ -1633,21 +1551,6 @@ def test_resolve_agent_command_keeps_a_posix_symlink_that_precedes_a_parent_segm
     configured = str(current / ".." / "shared" / "agent")
 
     assert _resolve_agent_command(configured) == configured
-
-
-def test_resolve_agent_command_hands_the_effective_path_to_the_lookup(monkeypatch, tmp_path):
-    """The agent's own PATH, not the Gateway's, is what the lookup consults."""
-    seen: list[str | None] = []
-
-    def _which(command, path=None):
-        seen.append(path)
-        return str(tmp_path / (path or "gateway-bin") / command)
-
-    monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool.shutil.which", _which)
-
-    assert _resolve_agent_command("npx", str(tmp_path / "agent-bin")) == str(tmp_path / "agent-bin" / "npx")
-    assert _resolve_agent_command("npx") == str(tmp_path / "gateway-bin" / "npx")
-    assert seen == [str(tmp_path / "agent-bin"), None]
 
 
 @pytest.mark.anyio

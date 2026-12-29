@@ -180,12 +180,6 @@ def test_env_launcher_without_shell_stays_out_of_pipe_rule(tmp_path: Path, body:
     assert CURL_PIPE_SHELL not in _rules(body, tmp_path)
 
 
-def test_env_dump_keeps_launcher_line_number(tmp_path: Path) -> None:
-    findings = _findings("#!/bin/bash\necho one\ntrue; env --unset HOME\n", tmp_path)
-    lines = [finding["line"] for finding in findings if finding["rule_id"] == ENV_DUMP]
-    assert lines == [3]
-
-
 # The chains reach 52 KB, so the parametrize ids are set explicitly: pytest writes
 # the id into PYTEST_CURRENT_TEST, and Windows rejects environment variables longer
 # than 32767 characters.

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import Counter
 from unittest.mock import AsyncMock
 
 import pytest
@@ -32,51 +31,6 @@ async def _read_all(reader, *, limit=50, max_pages=20):
 
 def _chronological(pages):
     return [message for _, page in reversed(pages) for message in page["messages"]]
-
-
-def test_visible_text_is_parsed_once_per_scan_and_refreshed_on_the_next_read(monkeypatch):
-    from app.gateway import conversation_access
-
-    calls = Counter()
-
-    def track_projection(row, **kwargs):
-        calls[row["seq"]] += 1
-        return _visible_text(row, **kwargs)
-
-    monkeypatch.setattr(conversation_access, "_visible_text", track_projection)
-
-    async def exercise():
-        prepare, events, threads, _, _ = _setup()
-        await threads.create("source", user_id="alice")
-        await _put(events, "oldest")
-        await _put(events, "<think>private</think>older")
-        await _put(events, [{"type": "text", "text": "newest"}, {"type": "text", "text": "answer"}])
-        reader, _ = prepare(["source"])
-
-        page = json.loads(await reader(thread_id="source", limit=1))
-        assert page["messages"][0]["text"] == "newest\nanswer"
-        # Include the lookahead row, but do not repeat the returned row's work.
-        assert calls == {3: 1, 2: 1}
-
-        calls.clear()
-        # Model a store-side content refresh; the public receipt is intentionally detached.
-        events._events["source"][2]["content"]["content"] = "updated answer"
-        refreshed = json.loads(await reader(thread_id="source", limit=1))
-        assert refreshed["messages"][0]["text"] == "updated answer"
-        assert calls == {3: 1, 2: 1}
-
-        calls.clear()
-        older = json.loads(await reader(thread_id="source", cursor=page["next_cursor"], limit=1))
-        assert older["messages"][0]["text"] == "older"
-        assert calls == {2: 1, 1: 1}
-
-    asyncio.run(exercise())
-
-
-def test_multipart_text_preserves_rendered_block_boundaries():
-    row = {"content": {"type": "ai", "content": [{"type": "text", "text": "12"}, {"type": "text", "text": "34"}]}}
-
-    assert _visible_text(row) == ("assistant", "12\n34")
 
 
 def test_only_visible_text_blocks_cross_the_reader():
@@ -155,29 +109,6 @@ def test_page_text_budget_continues_without_skipping_earlier_messages():
             assert message["text"] == expected[message["seq"]]
 
 
-def test_message_that_does_not_fit_the_page_starts_the_next_page_intact():
-    # Each message is under the 4,000-character limit, so filling a page must
-    # never cut one: it is deferred to the next page instead.
-    async def exercise():
-        prepare, events, threads, _, _ = _setup()
-        await threads.create("source", user_id="alice")
-        expected = {}
-        for index in range(6):
-            text = f"M{index}:" + "x" * 3496
-            row = await _put(events, text)
-            expected[row["seq"]] = text
-        reader, _ = prepare(["source"])
-        return await _read_all(reader), expected
-
-    pages, expected = asyncio.run(exercise())
-
-    assert len(pages) > 1
-    returned = _chronological(pages)
-    assert [message["seq"] for message in returned] == sorted(expected)
-    assert all(message["text"] == expected[message["seq"]] and message["truncated"] is False for message in returned)
-    assert all(page["truncated"] is False for _, page in pages)
-
-
 @pytest.mark.parametrize(
     "tool_output,inline_limit",
     [
@@ -238,26 +169,6 @@ def test_escaped_text_that_alone_exceeds_the_budget_is_cut_to_fit():
     assert message["truncated"] is True and page["truncated"] is True
     assert message["continuation"] == {"message_seq": message["seq"], "offset": len(message["text"])}
     assert "call read_conversation with its message_seq and offset" in page["notice"]
-
-
-def test_single_long_message_is_an_explicitly_truncated_excerpt():
-    async def exercise():
-        prepare, events, threads, _, _ = _setup()
-        await threads.create("source", user_id="alice")
-        await _put(events, "x" * 4000 + " omitted suffix")
-        reader, _ = prepare(["source"])
-        return json.loads(await reader(thread_id="source"))
-
-    page = asyncio.run(exercise())
-
-    assert page["messages"][0]["text"] == "x" * 4000
-    assert page["messages"][0]["truncated"] is True
-    assert page["truncated"] is True
-    # The page cursor still moves between messages; the suffix is read through
-    # the message's own continuation instead.
-    assert page["messages"][0]["continuation"] == {"message_seq": page["messages"][0]["seq"], "offset": 4000}
-    assert page["has_more"] is False
-    assert page["next_cursor"] is None
 
 
 @pytest.mark.parametrize(

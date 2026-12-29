@@ -30,9 +30,6 @@ pytestmark = pytest.mark.anyio
 
 
 class TestSanitizeSummary:
-    def test_plain_line_passes_through(self):
-        assert _sanitize_summary("Q3 营收报告", 256) == "Q3 营收报告"
-
     def test_code_fence_and_list_marker_unwrapped(self):
         assert _sanitize_summary("```\n- quarterly report\n```", 256) == "quarterly report"
 

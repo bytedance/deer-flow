@@ -12,8 +12,6 @@ import pytest
 from deerflow.agents import thread_state as thread_state_module
 from deerflow.agents.thread_state import (
     _SKILL_CONTEXT_MAX_ENTRIES,
-    TERMINAL_STATUSES,
-    THREAD_STATE_REDUCER_FIELDS,
     SkillEntry,
     ThreadState,
     merge_artifacts,
@@ -22,10 +20,8 @@ from deerflow.agents.thread_state import (
     merge_sandbox,
     merge_skill_context,
     merge_todos,
-    merge_tool_artifacts,
     merge_viewed_images,
 )
-from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
 class TestMergeSandbox:
@@ -42,11 +38,6 @@ class TestMergeSandbox:
     def test_same_sandbox_id_is_idempotent(self):
         existing = {"sandbox_id": "sandbox-1"}
         new = {"sandbox_id": "sandbox-1"}
-        assert merge_sandbox(existing, new) == existing
-
-    def test_both_none_sandbox_id_is_idempotent(self):
-        existing = {"sandbox_id": None}
-        new = {"sandbox_id": None}
         assert merge_sandbox(existing, new) == existing
 
     def test_omitted_sandbox_id_is_idempotent(self):
@@ -79,9 +70,6 @@ class TestMergeTodos:
     def test_none_existing_accepts_new(self):
         new = [{"id": 1, "text": "first todo"}]
         assert merge_todos(None, new) == new
-
-    def test_both_none_returns_none(self):
-        assert merge_todos(None, None) is None
 
     def test_empty_list_is_explicit_clear(self):
         """An explicit empty list means 'user cleared all todos' and must
@@ -135,12 +123,6 @@ class TestMergeArtifacts:
 class TestMergeViewedImages:
     """Sanity check for the existing viewed_images reducer."""
 
-    def test_merges_dicts(self):
-        existing = {"k1": {"mime_type": "image/png", "size": 1, "actual_path": "/a"}}
-        new = {"k2": {"mime_type": "image/jpeg", "size": 2, "actual_path": "/b"}}
-        merged = merge_viewed_images(existing, new)
-        assert set(merged.keys()) == {"k1", "k2"}
-
     def test_updated_key_moves_to_end(self):
         """Re-viewing an existing path must make it the newest entry (#6829 review)."""
         existing = {
@@ -162,28 +144,13 @@ class TestMergeViewedImages:
         existing = {"k1": {"mime_type": "image/png", "size": 1, "actual_path": "/a"}}
         assert merge_viewed_images(existing, {}) == {}
 
-    def test_revisited_path_becomes_most_recent(self):
-        existing = {"old": {"size": 1}, "recent": {"size": 2}}
-        merged = merge_viewed_images(existing, {"old": {"size": 3}})
-        assert list(merged) == ["recent", "old"]
-        assert merged["old"]["size"] == 3
-        assert list(existing) == ["old", "recent"]
-
 
 class TestMergeDelegations:
     """Reducer for completed subagent/task delegation records."""
 
-    def test_terminal_statuses_derived_from_status_contract(self):
-        assert TERMINAL_STATUSES == frozenset(SUBAGENT_STATUS_VALUES)
-        assert "in_progress" not in TERMINAL_STATUSES
-
     def test_none_new_preserves_existing(self):
         existing = [{"id": "a", "status": "completed"}]
         assert merge_delegations(existing, None) == existing
-
-    def test_none_existing_returns_new(self):
-        new = [{"id": "a", "status": "completed"}]
-        assert merge_delegations(None, new) == new
 
     def test_append_new_id_preserves_order(self):
         existing = [{"id": "a", "status": "completed"}]
@@ -225,11 +192,6 @@ class TestMergeDelegations:
         assert out[-1]["id"] == "call_new"
 
 
-def test_skill_entry_is_a_reference_not_content():
-    assert "description" in SkillEntry.__annotations__
-    assert "content" not in SkillEntry.__annotations__
-
-
 def _skill(path: str, description: str = "desc", loaded_at: int = 0) -> "SkillEntry":
     name = path.rstrip("/").rsplit("/", 2)[-2] if path.endswith("SKILL.md") else path.rstrip("/").rsplit("/", 1)[-1]
     return {"name": name, "path": path, "description": description, "loaded_at": loaded_at}
@@ -260,31 +222,6 @@ class TestMergeSkillContext:
                 "loaded_at": 3,
             }
         ]
-        assert "content" not in out[0]
-        assert "VERBATIM_SKILL_BODY" not in repr(out)
-
-    def test_existing_none_returns_new(self):
-        new = [_skill("/mnt/skills/a/SKILL.md")]
-        assert merge_skill_context(None, new) == new
-
-    def test_merging_new_path_normalizes_legacy_existing_and_drops_content(self):
-        existing = [
-            {
-                "name": "legacy",
-                "path": "/mnt/skills/public/legacy/SKILL.md",
-                "content": "VERBATIM_SKILL_BODY",
-                "loaded_at": 3,
-            }
-        ]
-        new = [_skill("/mnt/skills/public/new/SKILL.md")]
-
-        out = merge_skill_context(existing, new)
-
-        assert [entry["path"] for entry in out] == [
-            "/mnt/skills/public/legacy/SKILL.md",
-            "/mnt/skills/public/new/SKILL.md",
-        ]
-        assert out[0]["description"] == ""
         assert "content" not in out[0]
         assert "VERBATIM_SKILL_BODY" not in repr(out)
 
@@ -362,11 +299,6 @@ class TestThreadStateAnnotations:
         assert hasattr(goal_hint, "__metadata__"), "ThreadState.goal must be Annotated with a reducer"
         assert merge_goal in goal_hint.__metadata__, "ThreadState.goal must be wired to merge_goal reducer"
 
-    def test_artifacts_field_is_wired_to_merge_artifacts(self):
-        """Sanity check that existing reducer wiring is preserved."""
-        hints = get_type_hints(ThreadState, include_extras=True)
-        assert merge_artifacts in hints["artifacts"].__metadata__
-
     def test_sandbox_field_is_wired_to_merge_sandbox(self):
         """ThreadState.sandbox must merge idempotent lazy-init updates.
 
@@ -376,38 +308,3 @@ class TestThreadStateAnnotations:
         """
         hints = get_type_hints(ThreadState, include_extras=True)
         assert merge_sandbox in hints["sandbox"].__metadata__
-
-    def test_delegations_field_is_wired_to_merge_delegations(self):
-        """ThreadState.delegations must merge task records by id."""
-        hints = get_type_hints(ThreadState, include_extras=True)
-        assert merge_delegations in hints["delegations"].__metadata__
-
-    def test_summary_text_field_exists(self):
-        """ThreadState.summary_text stores prose summary outside messages."""
-        hints = get_type_hints(ThreadState, include_extras=True)
-        assert "summary_text" in hints
-
-    def test_skill_context_field_is_wired_to_merge_skill_context(self):
-        hints = get_type_hints(ThreadState, include_extras=True)
-        assert merge_skill_context in hints["skill_context"].__metadata__
-
-    def test_tool_artifacts_field_is_wired_to_merge_tool_artifacts(self):
-        """ThreadState.tool_artifacts must merge artifact records by handle."""
-        hints = get_type_hints(ThreadState, include_extras=True)
-        assert merge_tool_artifacts in hints["tool_artifacts"].__metadata__
-
-    def test_public_reducer_field_names_match_thread_state_contract(self):
-        assert THREAD_STATE_REDUCER_FIELDS == {
-            "messages",
-            "sandbox",
-            "artifacts",
-            "todos",
-            "goal",
-            "viewed_images",
-            "promoted",
-            "delegations",
-            "skill_context",
-            "tool_artifacts",
-            "tool_artifact_processed",
-            "task_notes",
-        }

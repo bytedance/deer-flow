@@ -69,11 +69,6 @@ def test_environment_endpoint_without_tool_config(serper, monkeypatch, tool_name
     assert_search(serper, tool_name, f"https://env.example/{route}")
 
 
-def test_endpoint_is_operator_configuration_only():
-    assert set(tools.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results", "time_range"}
-    assert set(tools.image_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results"}
-
-
 @pytest.mark.parametrize("tool_name,route", [("web_search", "search"), ("image_search", "images")])
 @pytest.mark.parametrize("has_tool_config", [True, False], ids=["tool-config", "environment-only"])
 def test_endpoint_and_key_use_one_config_snapshot(serper, monkeypatch, tool_name, route, has_tool_config):

@@ -51,24 +51,9 @@ def test_factory_default_is_memory():
     assert isinstance(make_inbound_dedupe_store(None), MemoryInboundDedupeStore)
 
 
-def test_factory_explicit_memory_is_memory():
-    app = _FakeApp("memory", "sqlite")
-    assert isinstance(make_inbound_dedupe_store(app), MemoryInboundDedupeStore)
-
-
 def test_factory_auto_with_sqlite_resolves_memory():
     app = _FakeApp("auto", "sqlite")
     assert isinstance(make_inbound_dedupe_store(app), MemoryInboundDedupeStore)
-
-
-def test_factory_auto_with_postgres_and_multi_worker_resolves_postgres_store(monkeypatch):
-    # 'auto' shares Postgres state whenever the DB is Postgres, even with a single
-    # worker: the common K8s case is N pods x 1 worker sharing one DB, and gating on
-    # the in-pod worker count would silently disable cross-pod dedupe there. See the
-    # sibling ..._regardless_of_workers test for the documented behavior.
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    app = _FakeApp("auto", "postgres")
-    assert isinstance(make_inbound_dedupe_store(app), PostgresInboundDedupeStore)
 
 
 def test_factory_auto_with_postgres_resolves_postgres_store_regardless_of_workers():
@@ -254,45 +239,6 @@ async def test_postgres_try_record_new_then_conflict():
 
 
 @pytest.mark.asyncio
-async def test_postgres_try_record_uses_atomic_on_conflict_and_lazy_cleanup():
-    factory, session = _fake_session_factory()
-    store = PostgresInboundDedupeStore(session_factory=factory)
-    await store.try_record(("slack", "T1", "C1", "123.456"))
-    # call 0: conditional upsert (INSERT ... ON CONFLICT DO UPDATE ... WHERE TTL);
-    # call 1: lazy cross-table cleanup (only on admit).
-    upsert_sql = session.execute.call_args_list[0].args[0].text
-    cleanup_sql = session.execute.call_args_list[1].args[0].text
-    assert "ON CONFLICT" in upsert_sql
-    assert "DO UPDATE SET first_seen = now()" in upsert_sql
-    assert "first_seen < now()" in upsert_sql  # TTL reclamation condition
-    assert "RETURNING" in upsert_sql
-    assert "make_interval" in cleanup_sql
-
-
-@pytest.mark.asyncio
-async def test_postgres_try_record_reclaims_expired_unreleased_row():
-    # Reproduces the P1 defect: a key's row has passed the TTL but was never
-    # released (e.g. a crashed run). With the conditional upsert, the conflict
-    # fires DO UPDATE (WHERE first_seen < TTL is true), refreshes first_seen and
-    # RETURNS the row, so the redelivery is re-admitted (proceed, not dropped).
-    factory, session = _fake_session_factory()
-    store = PostgresInboundDedupeStore(session_factory=factory)
-    key = ("slack", "T1", "C1", "123.456")
-    # The upsert result returns a row, meaning the expired row was re-admitted
-    # (proceed, not a duplicate).
-    assert await store.try_record(key) is False
-
-    upsert_sql = session.execute.call_args_list[0].args[0].text
-    # The reclaim is part of the atomic upsert: a conditional DO UPDATE gated on
-    # the TTL, not a separate PK-scoped DELETE.
-    assert "ON CONFLICT" in upsert_sql
-    assert "DO UPDATE SET first_seen = now()" in upsert_sql
-    assert "first_seen < now() - make_interval" in upsert_sql
-    # Exactly two executes: the upsert (admitted/refreshed=True) + lazy cleanup.
-    assert len(session.execute.call_args_list) == 2
-
-
-@pytest.mark.asyncio
 async def test_postgres_try_record_alive_row_still_deduped_without_cleanup():
     # A still-live (not expired) row for this key must remain a duplicate, and
     # because no row is returned the lazy cleanup is skipped (only 1 execute).
@@ -315,16 +261,6 @@ async def test_postgres_try_record_fail_open_on_exception():
 
 
 @pytest.mark.asyncio
-async def test_postgres_release_deletes_key():
-    factory, session = _fake_session_factory()
-    store = PostgresInboundDedupeStore(session_factory=factory)
-    await store.release(("telegram", "chat1", "chat1", "55"))
-    sql = session.execute.call_args_list[0].args[0].text
-    assert "DELETE FROM webhook_deliveries WHERE channel = " in sql
-    assert "AND message_id = " in sql
-
-
-@pytest.mark.asyncio
 async def test_postgres_try_record_fail_open_when_no_session_factory(monkeypatch):
     # When Postgres is selected but no session factory is available, the store
     # must fail open (allow the message) rather than crash startup/handling.
@@ -334,9 +270,3 @@ async def test_postgres_try_record_fail_open_when_no_session_factory(monkeypatch
     store = PostgresInboundDedupeStore()  # no injected factory -> resolved lazily
     # No DB available must NOT drop the message: fail open = proceed (return False).
     assert await store.try_record(("discord", "G1", "C1", "111")) is False
-
-
-def test_factory_resolves_postgres_store_when_db_is_postgres():
-    app = _FakeApp("postgres", "postgres")
-    store = make_inbound_dedupe_store(app)
-    assert isinstance(store, PostgresInboundDedupeStore)

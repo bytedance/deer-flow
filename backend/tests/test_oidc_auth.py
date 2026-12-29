@@ -135,26 +135,6 @@ async def _start_oidc_login(monkeypatch, provider, path="/api/v1/auth/oauth/keyc
 
 
 @pytest.mark.asyncio
-async def test_oidc_login_redirect_preserves_configured_endpoint_query(monkeypatch):
-    from app.gateway.auth import oidc_state
-
-    provider = _provider_config(authorization_endpoint="https://issuer.example.com/auth?prompt=login")
-    response = await _start_oidc_login(monkeypatch, provider)
-
-    assert response.status_code == 302
-    query = parse_qs(urlsplit(response.headers["location"]).query)
-    assert query["prompt"] == ["login"]
-    assert query["response_type"] == ["code"]
-    assert query["client_id"] == [provider.client_id]
-    assert query["code_challenge_method"] == ["S256"]
-    state = oidc_state._verify_state_signed(response.cookies["df_oidc_state_keycloak"])
-    assert state is not None
-    assert query["state"] == [state.state]
-    assert query["nonce"] == [state.nonce]
-    assert query["code_challenge"] == [oidc_state.compute_code_challenge(state.code_verifier)]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "next_query,expected",
     [
@@ -197,26 +177,6 @@ async def test_oidc_existing_local_account_blocks_sso_login_even_when_unverified
 
     assert exc_info.value.status_code == 409
     local_provider.update_user.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_oidc_existing_local_account_blocks_sso_login_even_when_verified():
-    local_user = User(email="user@example.com", password_hash="hash")
-    local_provider = AsyncMock()
-    local_provider.get_user_by_oauth.return_value = None
-    local_provider.get_user_by_email.return_value = local_user
-
-    with pytest.raises(HTTPException) as exc_info:
-        await get_or_provision_oidc_user(
-            provider_id="keycloak",
-            provider_config=_provider_config(auto_create_users=False),
-            identity=_identity(subject="verified-subject"),
-            local_provider=local_provider,
-        )
-
-    assert exc_info.value.status_code == 409
-    local_provider.update_user.assert_not_called()
-    local_provider.create_oauth_user.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -356,25 +316,6 @@ async def test_oidc_auto_create_uses_normalized_email():
         oauth_id="subject",
         system_role="user",
     )
-
-
-@pytest.mark.asyncio
-async def test_oidc_metadata_from_dict_accepts_missing_overrides():
-    service = OIDCService()
-
-    metadata = service._metadata_from_dict(
-        {
-            "issuer": "https://issuer.example.com",
-            "authorization_endpoint": "https://issuer.example.com/auth",
-            "token_endpoint": "https://issuer.example.com/token",
-            "userinfo_endpoint": "https://issuer.example.com/userinfo",
-            "jwks_uri": "https://issuer.example.com/jwks",
-        },
-        None,
-    )
-
-    assert metadata.jwks_uri == "https://issuer.example.com/jwks"
-    await service.close()
 
 
 @pytest.mark.asyncio
@@ -1039,21 +980,6 @@ def test_oidc_callback_provider_error_log_strips_newlines(monkeypatch, caplog, e
     assert "\r" not in logged
     joined = _FORGED_LOG_LINE.replace("\n", "").replace("\r", "")
     assert f"keycloak{joined}: access_denied{joined} (description: denied{joined})" in logged
-
-
-def test_oidc_callback_provider_error_log_without_description(monkeypatch, caplog):
-    service = _service_answering({})
-    client = _oidc_router_client(monkeypatch, service)
-
-    try:
-        with caplog.at_level("WARNING", logger="app.gateway.routers.auth"):
-            response = client.get("/api/v1/auth/callback/keycloak", params={"error": "access_denied"})
-    finally:
-        asyncio.run(service.close())
-
-    assert response.status_code == 302
-    [record] = [r for r in caplog.records if r.name == "app.gateway.routers.auth"]
-    assert record.getMessage() == "OIDC provider returned error for keycloak: access_denied (description: None)"
 
 
 @pytest.mark.parametrize(

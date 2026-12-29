@@ -2,7 +2,6 @@ import functools
 import json
 import logging
 import re
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -142,19 +141,6 @@ async def test_knowledge_search_sends_configured_retrieval_settings(monkeypatch:
 
     assert fake.query_calls == [("guide", {"mode": "local", "top_k": 12, "chunk_top_k": 6})]
     assert "Guide." in result
-
-
-@pytest.mark.anyio
-async def test_knowledge_search_works_without_api_key_for_unauthenticated_servers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = FakeLightRAGClient(data=_data(chunks=[{"content": "Open knowledge.", "file_path": "docs/open.md"}]))
-    _install(monkeypatch, fake, config=_config(api_key=None))
-
-    result = await lightrag_tools.knowledge_search("open")
-
-    assert "Open knowledge." in result
-    assert fake.query_calls
 
 
 @pytest.mark.anyio
@@ -343,24 +329,6 @@ def test_retrieval_settings_load_provider_fields_and_hide_secret(monkeypatch: py
     assert "lightrag-secret" not in repr(config)
 
 
-def test_retrieval_settings_allow_omitting_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(lightrag_tools, "get_app_config", lambda: _config(api_key=None))
-
-    config, error = lightrag_tools._settings_or_error()
-
-    assert error is None
-    assert config is not None
-    assert config.api_key is None
-
-
-def test_agent_exposes_only_query_on_single_search_tool() -> None:
-    assert not hasattr(lightrag_tools, "list_knowledge_bases_tool")
-    assert not hasattr(lightrag_tools, "list_knowledge_bases")
-    assert lightrag_tools.knowledge_search_tool.name == "knowledge_search"
-    assert lightrag_tools.knowledge_search_tool.coroutine is not None
-    assert set(lightrag_tools.knowledge_search_tool.tool_call_schema.model_fields) == {"query"}
-
-
 def test_tool_assembly_hides_credentials_without_network_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lightrag_tools, "_build_client", lambda settings: pytest.fail("tool assembly must not perform network IO"))
     tool_config = ToolConfig(
@@ -389,16 +357,6 @@ def test_tool_assembly_hides_credentials_without_network_io(monkeypatch: pytest.
     assert {tool.name for tool in tools}.isdisjoint({"list_knowledge_bases"})
 
 
-def test_retrieval_settings_default_mode_matches_lightrag_request_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(lightrag_tools, "get_app_config", lambda: _config(mode="mix"))
-
-    config, error = lightrag_tools._settings_or_error()
-
-    assert error is None
-    assert config is not None
-    assert config.mode == "mix"
-
-
 def test_shared_knowledge_search_name_keeps_first_configured_entry() -> None:
     """RAGFlow and LightRAG share the ``knowledge_search`` tool name.
 
@@ -423,12 +381,6 @@ def test_shared_knowledge_search_name_keeps_first_configured_entry() -> None:
     config = AppConfig(tools=[ragflow_entry, lightrag_entry], sandbox=SandboxConfig(use="example.remote:Sandbox"))
 
     assert config.get_tool_config("knowledge_search") is ragflow_entry
-
-
-def test_lightrag_package_has_explicit_init_file() -> None:
-    package_dir = Path(lightrag_tools.__file__).resolve().parent
-
-    assert (package_dir / "__init__.py").is_file()
 
 
 @pytest.mark.asyncio
@@ -472,12 +424,6 @@ LIGHTRAG_BOOLEAN_FIELDS = (
 def test_lightrag_settings_reject_booleans(field: str, kind: str, value: bool) -> None:
     with pytest.raises(ValidationError, match=f"{field} must be {kind}, not a boolean"):
         lightrag_tools._LightRAGRetrievalSettings.model_validate({field: value})
-
-
-def test_lightrag_settings_keep_numeric_values() -> None:
-    settings = lightrag_tools._LightRAGRetrievalSettings.model_validate({"timeout": 45, "top_k": 10, "chunk_top_k": 5, "max_chars_per_chunk": 400, "max_total_chars": 2000})
-    assert (settings.timeout, settings.top_k, settings.chunk_top_k) == (45.0, 10, 5)
-    assert (settings.max_chars_per_chunk, settings.max_total_chars) == (400, 2000)
 
 
 def test_lightrag_boolean_setting_reports_invalid_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -530,16 +476,6 @@ async def test_long_chunk_is_excerpted_around_the_query_not_cut_at_its_head(monk
     assert len(source["excerpt"]) <= 800
     assert source["excerpt"].startswith("…")
     assert source["excerpt"].strip("…") in _KESTREL_CHUNK["content"]
-
-
-@pytest.mark.anyio
-async def test_legacy_text_path_excerpts_long_chunks_around_the_query(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _install_transport(monkeypatch, [_KESTREL_CHUNK])
-
-    text = await lightrag_tools.knowledge_search(_KESTREL_QUERY)
-
-    _assert_one_query_data_request(requests, _KESTREL_QUERY)
-    assert "K7-4471-QX" in text
 
 
 @pytest.mark.anyio

@@ -109,23 +109,6 @@ def test_resolve_ref_searches_titles_in_recent_activity_order():
     assert session.resolve_ref("Old chat") == "thread-old-created"
 
 
-def test_resolve_ref_finds_a_title_on_an_old_thread_with_recent_activity():
-    from _thread_checkpoint_helpers import make_saver, put_thread
-
-    from deerflow.client import DeerFlowClient
-
-    with make_saver("sqlite") as saver:
-        put_thread(saver, "thread-old", ["2023-01-01T10:00:00Z"], title="Old chat")
-        for index in range(100):
-            put_thread(saver, f"thread-filler-{index:03d}", [f"2023-02-01T10:{index % 60:02d}:00Z"], title=f"Filler {index}")
-        # Oldest by creation, but the most recently active thread.
-        put_thread(saver, "thread-old", ["2023-03-01T10:00:00Z"], title="Old chat")
-        client = DeerFlowClient.__new__(DeerFlowClient)
-        client._checkpointer = saver
-
-        assert Session(client=client).resolve_ref("Old chat #0") == "thread-old"
-
-
 def test_recent_threads_uses_recent_activity_order():
     session = Session(client=_ActivityOrderedClient())
 

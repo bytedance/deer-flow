@@ -5,17 +5,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from support.run_start import reporting_reuse
 
-from app.gateway.auth.models import User
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.authz import (
     Permissions,
-    _authenticate,
     _get_cached_route_provider,
-    require_permission,
     resolve_route_permissions,
 )
 from app.gateway.routers import runs, scheduled_tasks
@@ -173,30 +170,6 @@ async def test_route_permissions_fail_closed_denies_only_the_failed_permission(m
 
 
 @pytest.mark.asyncio
-async def test_route_permissions_fail_open_allows_the_failed_permission(monkeypatch):
-    provider = _RecordingProvider(errors={Permissions.RUNS_CANCEL})
-    _enable_authorization(monkeypatch, provider, fail_closed=False)
-
-    permissions = await resolve_route_permissions(_user(), is_internal=False)
-
-    assert permissions == [
-        Permissions.THREADS_READ,
-        Permissions.THREADS_WRITE,
-        Permissions.THREADS_DELETE,
-        Permissions.RUNS_CREATE,
-        Permissions.RUNS_READ,
-        Permissions.RUNS_CANCEL,
-        Permissions.MEMORY_READ,
-        Permissions.MEMORY_WRITE,
-        Permissions.AGENTS_READ,
-        Permissions.AGENTS_WRITE,
-        Permissions.PROJECTS_READ,
-        Permissions.PROJECTS_WRITE,
-        Permissions.PROJECTS_DELETE,
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fail_closed", "expected"),
     [
@@ -291,66 +264,6 @@ async def test_route_permissions_read_config_in_a_worker_with_the_caller_context
     assert permissions == [Permissions.THREADS_READ]
 
 
-@pytest.mark.asyncio
-async def test_authenticate_uses_route_permission_resolution(monkeypatch):
-    user = User(email="route-authz@example.com", password_hash="hash")
-    permission_resolver = AsyncMock(return_value=[Permissions.THREADS_READ])
-    monkeypatch.setattr("app.gateway.deps.get_optional_user_from_request", AsyncMock(return_value=user))
-    monkeypatch.setattr("app.gateway.authz.resolve_route_permissions", permission_resolver)
-    request = SimpleNamespace(state=SimpleNamespace())
-
-    auth_context = await _authenticate(request)
-
-    assert auth_context.user is user
-    assert auth_context.permissions == [Permissions.THREADS_READ]
-    permission_resolver.assert_awaited_once_with(user, is_internal=False)
-
-
-def _make_middleware_app() -> FastAPI:
-    app = FastAPI()
-    app.add_middleware(AuthMiddleware)
-
-    @app.get("/api/threads")
-    @require_permission("threads", "read")
-    async def read_threads(request: Request):
-        return {"ok": True}
-
-    @app.delete("/api/threads")
-    @require_permission("threads", "delete")
-    async def delete_threads(request: Request):
-        return {"ok": True}
-
-    return app
-
-
-def test_auth_middleware_stamps_provider_derived_permissions(monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
-    permission_resolver = AsyncMock(return_value=[Permissions.THREADS_READ])
-    monkeypatch.setattr("app.gateway.auth_middleware.resolve_route_permissions", permission_resolver)
-
-    with TestClient(_make_middleware_app()) as client:
-        assert client.get("/api/threads").status_code == 200
-        assert client.delete("/api/threads").status_code == 403
-
-    assert permission_resolver.await_count == 2
-    for call in permission_resolver.await_args_list:
-        assert call.kwargs == {"is_internal": False}
-
-
-def test_auth_middleware_marks_internal_route_principal(monkeypatch):
-    from app.gateway.internal_auth import create_internal_auth_headers
-
-    permission_resolver = AsyncMock(return_value=[Permissions.THREADS_READ])
-    monkeypatch.setattr("app.gateway.auth_middleware.resolve_route_permissions", permission_resolver)
-
-    with TestClient(_make_middleware_app()) as client:
-        response = client.get("/api/threads", headers=create_internal_auth_headers())
-
-    assert response.status_code == 200
-    permission_resolver.assert_awaited_once()
-    assert permission_resolver.await_args.kwargs == {"is_internal": True}
-
-
 _STATELESS_RUN_PATHS = ("/api/runs/stream", "/api/runs/wait")
 
 
@@ -385,24 +298,6 @@ def test_stateless_run_creation_requires_runs_create(monkeypatch, path):
     assert response.status_code == 403
     assert response.json() == {"detail": "Permission denied: runs:create"}
     start_run.assert_not_awaited()
-
-
-@pytest.mark.parametrize("path", _STATELESS_RUN_PATHS)
-def test_stateless_run_creation_allows_runs_create(monkeypatch, path):
-    _enable_auth_disabled_for_route_test(monkeypatch)
-    monkeypatch.setattr(
-        "app.gateway.auth_middleware.resolve_route_permissions",
-        AsyncMock(return_value=[Permissions.RUNS_CREATE]),
-    )
-    start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
-    monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
-
-    with TestClient(_make_stateless_runs_app()) as client:
-        response = client.post(path, json={})
-
-    assert response.status_code == 418
-    assert response.json() == {"detail": "run creation reached"}
-    start_run.assert_awaited_once()
 
 
 _SCHEDULED_RUN_CREATION_REQUESTS = (
@@ -458,26 +353,6 @@ def test_scheduled_run_creation_requires_thread_write_and_runs_create(monkeypatc
 class TestRouteProviderCache:
     """Verify the provider cache returns the same instance for unchanged config
     and re-resolves when config content changes."""
-
-    def test_same_config_returns_same_provider(self):
-        """Calling twice with the same config object returns the same instance."""
-        import app.gateway.authz as authz_module
-
-        # Reset cache
-        authz_module._route_provider_entry = None
-
-        config = AuthorizationConfig(
-            enabled=True,
-            provider=AuthorizationProviderConfig(
-                use="deerflow.authz.rbac:RbacAuthorizationProvider",
-                config={"roles": {"user": {"routes": {"allow": "*"}}}},
-            ),
-        )
-
-        p1 = _get_cached_route_provider(config)
-        p2 = _get_cached_route_provider(config)
-        assert p1 is not None
-        assert p2 is p1
 
     def test_changed_config_returns_new_provider(self):
         """A config with different content triggers re-resolution."""

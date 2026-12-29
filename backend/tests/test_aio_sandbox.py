@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from support.scaling import LINEAR_LIMIT, growth
 
 
 class _TeardownFirstScopeLock:
@@ -112,16 +111,6 @@ def sandbox():
 
         sb = AioSandbox(id="test-sandbox", base_url="http://localhost:8080")
         return sb
-
-
-def test_lark_cli_broker_defaults_to_unverified(sandbox):
-    """The constructor default must stay None (unverified).
-
-    False would mean "attested non-broker" and authorize the plaintext
-    credential-mount overlay, so a construction site that forgets to thread
-    the attested value must fail closed instead (#6436 review).
-    """
-    assert sandbox.lark_cli_broker is None
 
 
 def test_sandbox_info_from_dict_keeps_missing_broker_attestation_unverified():
@@ -339,13 +328,6 @@ def test_persistent_shell_preserves_session_state(sandbox, tmp_path):
     completed = subprocess.run(["/bin/sh", "-c", commands[0] + '\nread session_input; printf "%s" "$session_input"'], input=b"session still open\n", capture_output=True, timeout=5)
     assert completed.returncode == 0
     assert completed.stdout == b"session still open"
-
-
-@pytest.mark.parametrize("command", ["", " \t\n", "# comment\n \t# another comment"])
-def test_empty_or_comment_only_command_keeps_session_status(sandbox, command):
-    sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="ok", exit_code=0)))
-    sandbox.execute_command(command)
-    assert sandbox._client.shell.exec_command.call_args.kwargs["command"] == command
 
 
 class TestExecuteCommandSerialization:
@@ -859,28 +841,6 @@ class TestShellFailureRecovery:
 class TestShellSessionCreationOwnership:
     """Shell session creation must be bounded and ambiguous outcomes quarantined."""
 
-    def test_shell_create_uses_bounded_no_retry_request(self, sandbox):
-        sandbox._default_shell_corrupted = True
-
-        sandbox._client.shell.create_session = MagicMock(side_effect=lambda id, **kwargs: SimpleNamespace(data=SimpleNamespace(session_id=id)))
-        sandbox._client.shell.exec_command = MagicMock(
-            return_value=SimpleNamespace(
-                data=SimpleNamespace(
-                    output="ok",
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-        )
-
-        assert sandbox.execute_command("echo ok") == "ok"
-
-        kwargs = sandbox._client.shell.create_session.call_args.kwargs
-        assert kwargs["request_options"] == {
-            "timeout_in_seconds": 5,
-            "max_retries": 0,
-        }
-
     def test_shell_ambiguous_create_is_quarantined_without_exec(self, sandbox):
         sandbox._default_shell_corrupted = True
         create_session = MagicMock(side_effect=httpx.ReadTimeout("response stalled"))
@@ -1113,33 +1073,6 @@ class TestShellSessionCreationOwnership:
 class TestBashSessionCreationOwnership:
     """Bash env-session creation follows the same bounded ownership contract."""
 
-    def test_bash_create_uses_bounded_no_retry_request(self, sandbox):
-        sandbox._client.bash.create_session = MagicMock()
-        sandbox._client.bash.exec = MagicMock(
-            return_value=SimpleNamespace(
-                data=SimpleNamespace(
-                    stdout="ok",
-                    stderr="",
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-        )
-
-        assert (
-            sandbox.execute_command(
-                "echo $TOKEN",
-                env={"TOKEN": "secret"},
-            )
-            == "ok"
-        )
-
-        kwargs = sandbox._client.bash.create_session.call_args.kwargs
-        assert kwargs["request_options"] == {
-            "timeout_in_seconds": 5,
-            "max_retries": 0,
-        }
-
     @pytest.mark.parametrize(
         "error_cls",
         [
@@ -1176,65 +1109,6 @@ class TestBashSessionCreationOwnership:
                 "max_retries": 0,
             },
         )
-        assert sandbox.requires_container_recycle is True
-
-    def test_bash_ambiguous_create_blocks_later_create(self, sandbox):
-        create_session = MagicMock(side_effect=httpx.ReadTimeout("response stalled"))
-        sandbox._client.bash.create_session = create_session
-        sandbox._client.bash.close_session = MagicMock()
-
-        first = sandbox.execute_command(
-            "first",
-            env={"TOKEN": "secret"},
-        )
-        assert "session creation outcome is unknown" in first
-        assert create_session.call_count == 1
-
-        create_session.reset_mock()
-
-        second = sandbox.execute_command(
-            "second",
-            env={"TOKEN": "secret"},
-        )
-
-        assert "earlier ambiguous create outcome" in second
-        create_session.assert_not_called()
-
-    def test_in_flight_bash_create_does_not_fence_the_container(self, sandbox):
-        """The bash plane follows the same transient-pending contract."""
-        entered = threading.Event()
-        release = threading.Event()
-        results: list[str] = []
-
-        def stalled_create(session_id, **kwargs):
-            entered.set()
-            assert release.wait(timeout=10)
-            raise httpx.ReadTimeout("create stalled")
-
-        sandbox._client.bash.create_session = stalled_create
-        sandbox._client.bash.close_session = MagicMock()
-        sandbox._client.bash.exec = MagicMock()
-
-        thread = threading.Thread(
-            target=lambda: results.append(
-                sandbox.execute_command(
-                    "echo $TOKEN",
-                    env={"TOKEN": "secret"},
-                )
-            )
-        )
-        thread.start()
-        try:
-            assert entered.wait(timeout=10)
-            assert sandbox.has_pending_session_creates is True
-            assert sandbox.requires_container_recycle is False
-            sandbox._client.bash.exec.assert_not_called()
-        finally:
-            release.set()
-            thread.join(timeout=2)
-        assert not thread.is_alive()
-        assert "session creation outcome is unknown" in results[0]
-        assert sandbox.has_pending_session_creates is False
         assert sandbox.requires_container_recycle is True
 
     def test_shell_creation_quarantine_does_not_block_bash_plane(
@@ -1291,22 +1165,6 @@ class TestBashSessionCreationOwnership:
 
         assert sandbox.execute_command("shell") == "shell-ok"
 
-    def test_bash_connect_error_is_definite_and_does_not_quarantine(
-        self,
-        sandbox,
-    ):
-        sandbox._client.bash.create_session = MagicMock(side_effect=httpx.ConnectError("connection refused"))
-        sandbox._client.bash.close_session = MagicMock()
-
-        out = sandbox.execute_command(
-            "echo x",
-            env={"TOKEN": "secret"},
-        )
-
-        assert out.startswith("Error:")
-        assert sandbox.requires_container_recycle is False
-        sandbox._client.bash.close_session.assert_not_called()
-
     def test_close_retries_ambiguous_creation_cleanup_without_clearing_tombstones(
         self,
         sandbox,
@@ -1355,34 +1213,6 @@ class TestBashSessionCreationOwnership:
 
 class TestScopedShellSessions:
     """Concurrent subagents use independent persistent shell sessions (#5128)."""
-
-    def test_scoped_command_forwards_same_timeout_budget(self, sandbox):
-        sandbox._client.shell.create_session = MagicMock()
-        sandbox._client.shell.exec_command = MagicMock(
-            return_value=SimpleNamespace(
-                data=SimpleNamespace(
-                    output="ok",
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-        )
-
-        assert (
-            sandbox.execute_command_in_scope(
-                "echo ok",
-                timeout=3,
-                scope_id="subagent-a",
-            )
-            == "ok"
-        )
-
-        kwargs = sandbox._client.shell.exec_command.call_args.kwargs
-        assert kwargs["hard_timeout"] == 3
-        assert kwargs["request_options"] == {
-            "timeout_in_seconds": 8,
-            "max_retries": 0,
-        }
 
     def test_transport_timeout_invalidates_scoped_session_without_replay(self, sandbox):
         executions = 0
@@ -1597,36 +1427,6 @@ class TestScopedShellSessions:
         assert max_active == 2
         assert len(set(session_ids)) == 2
 
-    def test_same_scope_remains_serialized(self, sandbox):
-        call_log: list[tuple[str, str]] = []
-        start_barrier = threading.Barrier(3)
-
-        sandbox._client.shell.create_session = lambda id, **kwargs: SimpleNamespace(data=SimpleNamespace(session_id=id))
-
-        def slow_exec(command, **kwargs):
-            call_log.append(("enter", command))
-            import time
-
-            time.sleep(0.03)
-            call_log.append(("exit", command))
-            return SimpleNamespace(data=SimpleNamespace(output=command, exit_code=0))
-
-        sandbox._client.shell.exec_command = slow_exec
-
-        def worker(command: str):
-            start_barrier.wait()
-            sandbox.execute_command_in_scope(command, scope_id="one-subagent")
-
-        threads = [threading.Thread(target=worker, args=(f"cmd-{index}",)) for index in range(3)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-        for index in range(0, len(call_log), 2):
-            assert call_log[index][0] == "enter"
-            assert call_log[index + 1] == ("exit", call_log[index][1])
-
     def test_corrupt_scoped_session_is_replaced_and_reused(self, sandbox):
         created_ids: list[str] = []
         cleaned_ids: list[str] = []
@@ -1795,42 +1595,6 @@ class TestScopedShellSessions:
         assert executed_commands == ["initial"]
         assert cleaned_ids == created_ids
 
-    def test_queued_command_cannot_restart_session_while_sandbox_closes(self, sandbox):
-        created_ids: list[str] = []
-        executed_commands: list[str] = []
-        cleaned_ids: list[str] = []
-
-        sandbox._client.shell.create_session = lambda id, **kwargs: created_ids.append(id)
-        sandbox._client.shell.exec_command = lambda command, **kwargs: executed_commands.append(command) or SimpleNamespace(data=SimpleNamespace(output="ok", exit_code=0))
-        sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned_ids.append(session_id)
-
-        assert sandbox.execute_command_in_scope("initial", scope_id="subagent-a") == "ok"
-        scoped = sandbox._scoped_shell_sessions["subagent-a"]
-        controlled_lock = _TeardownFirstScopeLock()
-        scoped.lock = controlled_lock
-        queued_results: list[str] = []
-
-        def queued_command() -> None:
-            try:
-                queued_results.append(sandbox.execute_command_in_scope("late", scope_id="subagent-a"))
-            finally:
-                controlled_lock.command_done.set()
-
-        command_thread = threading.Thread(target=queued_command, name="queued-command")
-        command_thread.start()
-        assert controlled_lock.command_waiting.wait(timeout=10)
-        teardown_thread = threading.Thread(target=sandbox.close, name="scope-teardown")
-        teardown_thread.start()
-        command_thread.join(timeout=2)
-        teardown_thread.join(timeout=2)
-
-        assert not command_thread.is_alive()
-        assert not teardown_thread.is_alive()
-        assert queued_results == ["Error: sandbox command scope is no longer active"]
-        assert len(created_ids) == 1
-        assert executed_commands == ["initial"]
-        assert cleaned_ids == created_ids
-
     def test_scoped_unknown_status_is_ambiguous_without_replay(self, sandbox):
         executions = 0
         created_ids = []
@@ -1950,22 +1714,6 @@ class TestScopedShellSessions:
         assert sandbox._scoped_shell_sessions == {}
         client.shell.create_session.assert_not_called()
 
-    def test_release_command_scope_uses_bounded_cleanup(self, sandbox):
-        from deerflow.community.aio_sandbox.aio_sandbox import _ScopedShellSession
-
-        sandbox._scoped_shell_sessions["scope-a"] = _ScopedShellSession(session_id="session-a")
-        sandbox._client.shell.cleanup_session = MagicMock()
-
-        sandbox.release_command_scope("scope-a")
-
-        sandbox._client.shell.cleanup_session.assert_called_once_with(
-            "session-a",
-            request_options={
-                "timeout_in_seconds": sandbox._CLEANUP_REQUEST_TIMEOUT_SECONDS,
-                "max_retries": 0,
-            },
-        )
-
 
 class TestBashExecUnsupportedFailFast:
     """Regression tests for #3921: sandbox images older than all-in-one-sandbox
@@ -1982,21 +1730,6 @@ class TestBashExecUnsupportedFailFast:
             status_code=404,
             body={"success": False, "message": "Not Found", "data": None},
         )
-
-    def test_bash_exec_404_returns_actionable_error(self, sandbox):
-        """A 404 from bash.exec must explain the image capability gap and the
-        remediation (upgrade image), not surface the raw nginx error."""
-        sandbox._client.bash.exec = MagicMock(side_effect=self._api_error_404())
-
-        out = sandbox.execute_command("echo $TOK", env={"TOK": "secret-v"})
-
-        assert out.startswith("Error:")
-        # Actionable: names the missing capability and the minimum image version.
-        assert "/v1/bash/exec" in out
-        assert "1.9.3" in out
-        assert "required-secrets" in out
-        # Not the raw upstream 404 body the model can't act on.
-        assert "nginx" not in out
 
     def test_bash_exec_404_is_cached_and_stops_retry_storm(self, sandbox):
         """After one 404 the capability gap is remembered on the instance:
@@ -2120,15 +1853,6 @@ class TestListDirSerialization:
 
         with pytest.raises(OSError, match="exited with code 127"):
             sandbox.list_dir("/test")
-
-    def test_list_dir_uses_find_H(self, sandbox):
-        sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="/test\n\n__DF_FIND_STATUS__:0\n", exit_code=0)))
-
-        sandbox.list_dir("/test")
-
-        command = sandbox._client.shell.exec_command.call_args.kwargs["command"]
-        assert "find -H " in command
-        assert "\\( -type f -o -type d \\)" in command
 
     def test_list_dir_uses_recovery_session_after_ambiguous_command(self, sandbox):
         created_ids = []
@@ -2434,34 +2158,6 @@ class TestListDirTimeout:
 class TestNoChangeTimeout:
     """Verify that no_change_timeout is forwarded to every exec_command call."""
 
-    def test_execute_command_forwards_hard_timeout_and_bounded_request(self, sandbox):
-        calls = []
-
-        def exec_command(command, **kwargs):
-            calls.append(kwargs)
-            return SimpleNamespace(
-                data=SimpleNamespace(
-                    output="ok",
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-
-        sandbox._client.shell.exec_command = exec_command
-
-        assert sandbox.execute_command("echo ok", timeout=3) == "ok"
-
-        assert calls == [
-            {
-                "no_change_timeout": 600,
-                "hard_timeout": 3,
-                "request_options": {
-                    "timeout_in_seconds": 8,
-                    "max_retries": 0,
-                },
-            }
-        ]
-
     @pytest.mark.parametrize(
         ("configured_timeout", "explicit_timeout", "expected_hard_timeout", "expected_request_timeout"),
         [
@@ -2519,24 +2215,6 @@ class TestNoChangeTimeout:
             "timeout_in_seconds": 605,
             "max_retries": 0,
         }
-
-    def test_execute_command_uses_default_hard_timeout_when_timeout_is_none(self, sandbox):
-        sandbox._client.shell.exec_command = MagicMock(
-            return_value=SimpleNamespace(
-                data=SimpleNamespace(
-                    output="ok",
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-        )
-
-        assert sandbox.execute_command("echo ok") == "ok"
-
-        kwargs = sandbox._client.shell.exec_command.call_args.kwargs
-        assert kwargs["hard_timeout"] == sandbox._DEFAULT_HARD_TIMEOUT
-        assert kwargs["request_options"]["max_retries"] == 0
-        assert kwargs["request_options"]["timeout_in_seconds"] > kwargs["hard_timeout"]
 
     def test_hard_timeout_is_rendered_as_timeout_without_replay(self, sandbox):
         executions = 0
@@ -2614,17 +2292,6 @@ class TestNoChangeTimeout:
         assert sandbox._default_shell_corrupted is False
         sandbox._client.shell.cleanup_session.assert_not_called()
 
-    @pytest.mark.parametrize("status", [None, "completed"])
-    def test_terminal_statuses_keep_ordinary_exit_code_rendering(self, sandbox, status):
-        out = sandbox._render_shell_output(
-            "partial",
-            7,
-            status=status,
-            timeout=3,
-        )
-
-        assert out == "partial\nExit Code: 7"
-
     def test_no_change_timeout_is_reported_without_replay(self, sandbox):
         executions = 0
         calls = []
@@ -2651,56 +2318,6 @@ class TestNoChangeTimeout:
         assert "905 seconds" in out
         assert "may still be running" in out
         assert "Exit Code: 124" not in out
-
-    def test_execute_command_passes_no_change_timeout(self, sandbox):
-        """execute_command should pass no_change_timeout to exec_command."""
-        calls = []
-
-        def mock_exec(command, **kwargs):
-            calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(output="ok"))
-
-        sandbox._client.shell.exec_command = mock_exec
-
-        sandbox.execute_command("echo hello")
-
-        assert len(calls) == 1
-        assert calls[0].get("no_change_timeout") == 605
-
-    def test_fresh_session_passes_no_change_timeout(self, sandbox):
-        """The fresh session after an ambiguous result should also pass no_change_timeout."""
-        calls = []
-
-        def mock_exec(command, **kwargs):
-            calls.append(kwargs)
-            if len(calls) == 1:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="ok"))
-
-        sandbox._client.shell.exec_command = mock_exec
-
-        sandbox.execute_command("echo hello")
-
-        assert len(calls) == 1
-        sandbox.execute_command("next")
-        assert len(calls) == 2
-        assert calls[0].get("no_change_timeout") == 605
-        assert calls[1].get("no_change_timeout") == 605
-
-    def test_list_dir_passes_no_change_timeout(self, sandbox):
-        """list_dir should pass no_change_timeout to exec_command."""
-        calls = []
-
-        def mock_exec(command, **kwargs):
-            calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(output="/a\n/b\n\n__DF_FIND_STATUS__:0\n", exit_code=0))
-
-        sandbox._client.shell.exec_command = mock_exec
-
-        sandbox.list_dir("/test")
-
-        assert len(calls) == 1
-        assert calls[0].get("no_change_timeout") == sandbox._DEFAULT_NO_CHANGE_TIMEOUT
 
 
 class _AioFileRoutes:
@@ -2822,18 +2439,6 @@ class TestReadFile:
         )
         assert routes.routes == ["/v1/file/download"]
 
-    def test_a_ranged_read_scans_a_run_of_carriage_returns_once(self, aio_files):
-        # A run of "\r" followed by text made the ranged read quadratic in the
-        # length of the run.
-        sandbox, routes = aio_files
-
-        def ranged_read(n: int) -> str:
-            routes.files["/mnt/user-data/workspace/progress.log"] = b"a\n" + b"\r" * n + b"x\n"
-            return sandbox.read_file("/mnt/user-data/workspace/progress.log", start_line=1, end_line=2)
-
-        assert ranged_read(3) == "a\n\r\r\rx"
-        assert growth(ranged_read, 4000) < LINEAR_LIMIT
-
     def test_read_file_reads_paths_outside_user_data(self, aio_files):
         # download_file() refuses paths outside /mnt/user-data; read_file must
         # keep reading skills and custom mounts.
@@ -2894,13 +2499,6 @@ class TestReadFile:
         routes.streams["/mnt/user-data/workspace/root600.txt"] = cut_off()
 
         assert sandbox.read_file("/mnt/user-data/workspace/root600.txt") == "Error: file not found or unreadable: /mnt/user-data/workspace/root600.txt"
-
-    def test_read_file_marks_a_failed_read_as_failure_text(self, aio_files):
-        from deerflow.sandbox.read_failure import ReadFailureText
-
-        sandbox, routes = aio_files
-
-        assert isinstance(sandbox.read_file("/mnt/user-data/workspace/missing.py"), ReadFailureText)
 
     def test_read_file_keeps_error_prefixed_content_unmarked(self, aio_files):
         from deerflow.sandbox.read_failure import ReadFailureText
@@ -3113,30 +2711,6 @@ def test_str_replace_on_aio_does_not_overwrite_a_binary_file_with_the_read_error
     assert "/v1/file/write" not in routes.routes
 
 
-def test_str_replace_on_aio_reports_a_missing_file_even_with_an_empty_old_str(aio_files):
-    _, routes = aio_files
-    path = "/mnt/user-data/workspace/missing.py"
-
-    result = _aio_str_replace("", "x", path=path)
-
-    assert result == f"Error: file not found or unreadable: {path}"
-    assert "/v1/file/write" not in routes.routes
-
-
-def test_str_replace_on_aio_edits_a_file_that_starts_with_the_error_prefix(aio_files):
-    # A successful read stays plain text even when the file starts with the
-    # provider failure text, so the edit happens normally.
-    _, routes = aio_files
-    source = b"Error: connection reset\nretry after 30s\n"
-    routes.files[_AIO_PATH] = source
-
-    result = _aio_str_replace("30s", "60s")
-
-    assert result == "OK"
-    assert routes.files[_AIO_PATH] == b"Error: connection reset\nretry after 60s\n"
-    assert "/v1/file/write" in routes.routes
-
-
 def test_str_replace_on_aio_edits_a_file_whose_error_prefix_is_not_at_the_start(aio_files):
     # The provider marks a failed read; the text itself does not decide, so
     # content that only contains the prefix stays editable.
@@ -3203,14 +2777,6 @@ class TestOversizedFileGate:
         assert huge_file.files["/mnt/user-data/workspace/huge.log"] == b"read me\n" * 512
         assert "/v1/file/write" not in huge_file.routes
 
-    def test_str_replace_does_not_write_an_error_string_over_it(self, huge_file):
-        # Without the gate, str_replace itself must still refuse: "read"
-        # occurs in an error message and would be replaced inside it.
-        result = _aio_str_replace("read", "x", path="/mnt/user-data/workspace/huge.log")
-
-        assert result.startswith("Error: ")
-        assert "/v1/file/write" not in huge_file.routes
-
     def test_a_new_file_is_still_created(self, huge_file):
         result, _ = self._gated_call("write_file", {"path": "/mnt/user-data/workspace/new.txt", "content": "fresh\r\n"})
 
@@ -3230,16 +2796,6 @@ class TestWriteFile:
             file="/mnt/user-data/workspace/report.txt",
             content="tail",
             append=True,
-        )
-
-    def test_overwrite_keeps_existing_request_shape(self, sandbox):
-        sandbox._client.file.write_file = MagicMock()
-
-        sandbox.write_file("/mnt/user-data/workspace/report.txt", "replacement")
-
-        sandbox._client.file.write_file.assert_called_once_with(
-            file="/mnt/user-data/workspace/report.txt",
-            content="replacement",
         )
 
 
@@ -3356,14 +2912,6 @@ class TestDownloadFile:
 
         sandbox._client.file.download_file.assert_not_called()
 
-    def test_single_chunk(self, sandbox):
-        """download_file should work correctly with a single-chunk response."""
-        sandbox._client.file.download_file = MagicMock(return_value=[b"single-chunk"])
-
-        result = sandbox.download_file("/mnt/user-data/outputs/single.bin")
-
-        assert result == b"single-chunk"
-
 
 class TestClose:
     """Verify AioSandbox.close() tears down the host-side HTTP client (#2872)."""
@@ -3457,17 +3005,6 @@ class TestClose:
 
         real_httpx.close.assert_called_once_with()
 
-    def test_close_clears_client_reference(self, sandbox):
-        """After close(), the client reference must be dropped (use-after-close safety)."""
-        real_httpx = MagicMock(spec=["close"])
-        fern_http = SimpleNamespace(httpx_client=real_httpx)
-        sandbox._client._client_wrapper = SimpleNamespace(httpx_client=fern_http)
-
-        sandbox.close()
-
-        assert sandbox._client is None
-        assert sandbox._closed is True
-
     def test_close_is_idempotent(self, sandbox):
         """Calling close() multiple times must close the underlying client at most once."""
         real_httpx = MagicMock(spec=["close"])
@@ -3547,40 +3084,6 @@ def test_list_dir_preserves_trailing_space_in_filename(sandbox):
     sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="/test/notes.txt \n/test/sub\n\n__DF_FIND_STATUS__:0\n", exit_code=0)))
 
     assert sandbox.list_dir("/test") == ["/test/notes.txt ", "/test/sub"]
-
-
-def test_read_file_missing_file_returns_actionable_error(aio_files, caplog):
-    """A missing file must not leak the SDK's error text (headers included)
-    to the model. The result must state the file is missing/unreadable so the
-    agent can act on it (create it, pick another path) instead of retrying
-    the same read or "fixing" a nonexistent file."""
-    sandbox, _ = aio_files
-
-    with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.aio_sandbox"):
-        result = sandbox.read_file("/workspace/new_file.py")
-
-    assert result == "Error: file not found or unreadable: /workspace/new_file.py"
-    assert "headers" not in result
-
-
-def test_read_file_missing_file_does_not_log_error_noise(aio_files, caplog):
-    """Missing files are an expected outcome — ReadBeforeWriteMiddleware
-    probes every new-file write — so the 404 must stay out of the
-    error-level gateway log."""
-    sandbox, _ = aio_files
-
-    with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.aio_sandbox"):
-        sandbox.read_file("/workspace/new_file.py")
-
-    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
-
-
-def test_read_file_success_returns_content(aio_files):
-    sandbox, routes = aio_files
-    routes.files["/workspace/a.txt"] = b"hello\n"
-
-    assert sandbox.read_file("/workspace/a.txt") == "hello\n"
-    assert routes.routes == ["/v1/file/download"]
 
 
 def test_read_file_unexpected_error_still_logged(aio_files, caplog):

@@ -58,10 +58,6 @@ def test_override_keeps_unrelated_headers():
     assert merged == {"Accept": "application/json", "X-Tenant-Id": "acme"}
 
 
-def test_override_accepts_no_base():
-    assert apply_header_overrides(None, {"X-Tenant-Id": "acme"}) == {"X-Tenant-Id": "acme"}
-
-
 def test_override_does_not_mutate_the_base():
     base = {"Authorization": DISCOVERY}
     apply_header_overrides(base, {"authorization": "Bearer new"})
@@ -146,25 +142,6 @@ def test_validator_mirrors_the_mcp_http_client_encoding_boundary():
 # ---------------------------------------------------------------------------
 # Static header spelling validation
 # ---------------------------------------------------------------------------
-
-
-def test_static_headers_reject_case_insensitive_duplicates():
-    """Two spellings of one header in the static map must be rejected at config time."""
-    with pytest.raises(ValueError, match="two spellings"):
-        McpServerConfig(
-            type="http",
-            url="https://mcp.example.com/mcp",
-            headers={"Authorization": "Bearer a", "authorization": "Bearer b"},
-        )
-
-
-def test_static_headers_allow_distinct_names():
-    config = McpServerConfig(
-        type="http",
-        url="https://mcp.example.com/mcp",
-        headers={"X-Tenant": "acme", "X-Org": "engineering"},
-    )
-    assert config.headers == {"X-Tenant": "acme", "X-Org": "engineering"}
 
 
 def test_extensions_config_rejects_static_header_duplicates():

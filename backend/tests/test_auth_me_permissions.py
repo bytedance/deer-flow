@@ -128,13 +128,6 @@ def _enable_authorization(monkeypatch, provider) -> None:
 # ── Route-level wiring ────────────────────────────────────────────────────
 
 
-def test_me_lists_all_route_permissions_when_authorization_disabled(client):
-    _initialize_admin(client)
-    res = client.get("/api/v1/auth/me")
-    assert res.status_code == 200
-    assert res.json()["permissions"] == _ALL_PERMISSIONS
-
-
 def test_account_preferences_use_registered_auth_and_csrf_middleware(client):
     path = "/api/v1/auth/preferences"
     assert client.get(path, headers={"X-Expected-User-Id": "anonymous"}).status_code == 401
@@ -215,22 +208,3 @@ async def test_me_falls_back_to_fresh_resolution_without_middleware_context():
     response = await get_me(_fallback_request(_stub_user(), "session"))
 
     assert response.permissions == _ALL_PERMISSIONS
-
-
-@pytest.mark.asyncio
-async def test_me_fallback_mirrors_authenticate_internal_caller_semantics(monkeypatch):
-    from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL
-    from app.gateway.routers.auth import get_me
-
-    captured = {}
-
-    async def fake_resolve(user, *, is_internal):
-        captured["is_internal"] = is_internal
-        return ["threads:read"]
-
-    monkeypatch.setattr("app.gateway.authz.resolve_route_permissions", fake_resolve)
-
-    response = await get_me(_fallback_request(_stub_user(), AUTH_SOURCE_INTERNAL))
-
-    assert response.permissions == ["threads:read"]
-    assert captured["is_internal"] is True

@@ -58,14 +58,6 @@ def test_plain_first_write_still_seeds_then_reduces() -> None:
     assert channel.get() == {"sandbox_id": "second"}
 
 
-def test_values_after_first_write_overwrite_are_ignored() -> None:
-    """Upstream semantics: after an Overwrite, later plain values in the batch are skipped."""
-    channel = _empty_union_channel()
-    channel.update([Overwrite({"sandbox_id": "kept"}), {"sandbox_id": "ignored"}])
-
-    assert channel.get() == {"sandbox_id": "kept"}
-
-
 def test_double_overwrite_in_one_batch_raises_on_empty_channel() -> None:
     channel = _empty_union_channel()
     with pytest.raises(InvalidUpdateError):

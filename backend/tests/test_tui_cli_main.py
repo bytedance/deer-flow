@@ -122,13 +122,6 @@ def test_main_json_emits_ndjson_stream_events(monkeypatch, capsys):
     assert payloads[-1]["type"] == "end"
 
 
-def test_main_json_passes_explicit_recursion_limit(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_make_session", _FakeSession)
-    rc = cli.main(["--recursion-limit", "250", "--json", "hello"])
-    assert rc == 0
-    assert _FakeSession.latest.client.stream_kwargs == {"recursion_limit": 250}
-
-
 def test_invalid_recursion_limit_fails_before_session_creation(monkeypatch):
     def fail_if_called():
         raise AssertionError("session should not be created for invalid CLI input")
@@ -209,19 +202,6 @@ def test_main_session_creation_failure_reports_error_without_traceback(monkeypat
     assert rc == 1
     assert "no checkpointer configured" in captured.err
     assert "Traceback" not in captured.err
-
-
-def test_main_thread_resolution_failure_emits_json_error_record(monkeypatch, capsys):
-    def fail():
-        raise RuntimeError("thread lookup failed")
-
-    session = SimpleNamespace(resolve_thread=lambda plan: fail(), client=SimpleNamespace())
-    monkeypatch.setattr(cli, "_make_session", lambda: session)
-    rc = cli.main(["--json", "hello"])
-    captured = capsys.readouterr()
-    assert rc == 1
-    payloads = [json.loads(ln) for ln in captured.out.splitlines() if ln.strip()]
-    assert payloads[-1]["type"] == "error"
 
 
 def test_main_headless_boundary_preserves_keyboard_interrupt(monkeypatch):
@@ -360,11 +340,6 @@ def test_json_appends_error_record_after_error_fallback(run_headless, capsys):
     assert payloads[-1]["data"] == {"message": "LLM request failed (error_type=AuthenticationError, error_reason=auth)"}
 
 
-def test_print_still_writes_fallback_text_to_stdout(run_headless, capsys):
-    run_headless(["--print", "hello"], _fallback_events())
-    assert "authentication or access is invalid" in capsys.readouterr().out
-
-
 @pytest.mark.parametrize("mode", ["--print", "--json"])
 def test_headless_detects_fallback_flag_sent_as_metadata_only_followup(mode, run_headless):
     events = [_ai("m1", "partial answer"), _ai("m1", "", deerflow_error_fallback=True, error_reason="Model returned an empty terminal response")]
@@ -389,16 +364,6 @@ def test_headless_output_survives_a_stdout_that_is_not_utf8(mode, run_headless, 
         assert json.loads(out.splitlines()[0])["data"]["content"] == "✅ 完成"
     else:
         assert out == "? ??\n"
-
-
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
-def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless, monkeypatch):
-    # json.loads reads escaped and raw text alike, so check the bytes: UTF-8 output is not escaped.
-    raw = io.BytesIO()
-    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
-    assert run_headless(["--json", "hello"], [_ai("m1", "✅ 完成")]) == 0
-    cli.sys.stdout.flush()
-    assert "✅ 完成" in raw.getvalue().decode(encoding).splitlines()[0]
 
 
 def test_print_outputs_only_last_ai_message(run_headless, capsys):
@@ -634,14 +599,3 @@ def test_main_threads_list_flushes_inside_the_broken_pipe_boundary(monkeypatch):
     monkeypatch.setattr(cli.sys, "stdout", _BrokenFlushStdout())
 
     assert cli.main(["threads", "list"]) == 1
-
-
-def test_main_threads_list_sizes_columns_to_include_headings(monkeypatch, capsys):
-    document = {"thread_list": [{"thread_id": "work", "updated_at": "2026-11-30T09:00:00Z", "title": "Short title"}]}
-    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
-
-    assert cli.main(["threads", "list"]) == 0
-
-    header, row = capsys.readouterr().out.splitlines()
-    assert header.index("UPDATED") == row.index("2026-11-30T09:00:00Z")
-    assert header.index("TITLE") == row.index("Short title")

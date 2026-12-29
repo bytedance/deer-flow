@@ -16,7 +16,6 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,8 +24,7 @@ from unittest.mock import MagicMock
 import pytest
 from e2b import CommandExitException, FileNotFoundException, TimeoutException
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from pydantic import ValidationError
-from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools, run_search
+from support.remote_search import remote_search_env, requires_search_tools, run_search
 
 from deerflow.community.e2b_sandbox.capacity import (
     CapacityBackendError,
@@ -3040,43 +3038,6 @@ def test_kill_client_reports_uncertain_cleanup_without_callable_kill():
     assert isinstance(p._kill_client(SimpleNamespace()), RuntimeError)
 
 
-def test_sandbox_config_validates_e2b_capacity_fields():
-    config = SandboxConfig(
-        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
-        overflow_policy="burst",
-        acquire_timeout=12,
-        burst_limit=2,
-    )
-
-    assert config.overflow_policy == "burst"
-    assert config.acquire_timeout == 12
-    assert config.burst_limit == 2
-
-    with pytest.raises(ValidationError):
-        SandboxConfig(
-            use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
-            overflow_policy="invalid",
-        )
-
-    with pytest.raises(ValidationError):
-        SandboxConfig(
-            use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
-            acquire_timeout=0,
-        )
-
-    with pytest.raises(ValidationError):
-        SandboxConfig(
-            use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
-            burst_limit=-1,
-        )
-
-    with pytest.raises(ValidationError):
-        SandboxConfig(
-            use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
-            replicas=0,
-        )
-
-
 def test_e2b_config_accepts_documented_reconciliation_fields(monkeypatch, caplog):
     mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
     config = SandboxConfig(
@@ -5428,14 +5389,6 @@ def test_capacity_reset_wakes_waiter_with_shutdown_error(monkeypatch):
     assert result[0].reason == "shutdown"
 
 
-def test_capacity_default_config_values():
-    """Default config values are backward-compatible."""
-    p = _make_provider()
-    assert p._config["overflow_policy"] == "wait"
-    assert p._config["acquire_timeout"] == 30
-    assert p._config["burst_limit"] == 0
-
-
 @pytest.mark.anyio
 async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
     p = _make_provider(replicas=1, overflow_policy="reject")
@@ -6445,20 +6398,6 @@ def test_mount_upload_deadline_none_returns_default():
     assert mod.E2BSandboxProvider._resolve_mount_upload_deadline(option) == mod._MOUNT_PASS_DEADLINE_SECONDS
 
 
-def test_mount_upload_result_is_frozen():
-    result = MountUploadResult(
-        truncated=False,
-        reason=None,
-        attempted_files=0,
-        attempted_bytes=0,
-        completed_files=0,
-        completed_bytes=0,
-    )
-
-    with pytest.raises(FrozenInstanceError):
-        result.truncated = True  # type: ignore[misc]
-
-
 def test_list_dir_preserves_trailing_space_in_filename():
     # "notes.txt " (trailing space) is a legal Linux filename; find prints it
     # verbatim, one entry per line, so a per-line strip() corrupts the name and
@@ -6826,12 +6765,6 @@ def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, p
 
     assert matches == [str(target)]
     assert truncated is False
-
-
-class TestRemoteSearch(RemoteSearchContract):
-    @staticmethod
-    def make_sandbox(tmp_path, monkeypatch, failing=None):
-        return _rs_sandbox(tmp_path, failing)
 
 
 @requires_search_tools

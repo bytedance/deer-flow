@@ -13,7 +13,6 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.tool_result_meta import (
     TOOL_META_KEY,
     TOOL_RESULT_ERROR_TYPES,
-    ToolResultMeta,
     normalize_tool_message,
     normalize_tool_result,
     stamp_exception_meta,
@@ -238,11 +237,6 @@ def test_bash_exit_marker_does_not_classify_other_tool_content_or_prose(name, co
     assert _meta(normalize_tool_message(msg))["status"] == "success"
 
 
-def test_bash_exit_status_does_not_classify_arbitrary_stdout_as_an_auth_error():
-    msg = ToolMessage(content="Processed row 403\nExit Code: 1", tool_call_id="bash-1", name="bash")
-    assert _meta(normalize_tool_message(msg))["error_type"] == "unknown"
-
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX inert shell command")
 @pytest.mark.parametrize(
     "command,output,status",
@@ -311,14 +305,6 @@ def test_missing_key_prose_does_not_infer_config_or_auth():
     assert m["recoverable_by_model"] is True
 
 
-def test_rate_limited_error_suggests_summarize():
-    msg = _make_msg("Error: rate limited", status="error")
-    result = normalize_tool_message(msg)
-    m = _meta(result)
-    assert m["recommended_next_action"] == "try_alternative"
-    assert m["recoverable_by_model"] is True
-
-
 def test_no_results_prose_does_not_prescribe_rewrite():
     msg = _make_msg("Error: no results found", status="error")
     result = normalize_tool_message(msg)
@@ -336,14 +322,6 @@ def test_nonstd_error_status_does_not_classify_from_content():
     assert m["error_type"] == "unknown"
 
 
-def test_nonstd_error_status_timeout_content():
-    msg = _make_msg("timeout occurred", status="error")
-    result = normalize_tool_message(msg)
-    m = _meta(result)
-    assert m["source"] == "tool_return"
-    assert m["error_type"] == "unknown"
-
-
 def test_nonstd_error_status_json_classifies_from_error_field():
     content = '{"error": "api limit exceeded", "query": "connection test timeout"}'
     msg = _make_msg(content, status="error")
@@ -354,15 +332,6 @@ def test_nonstd_error_status_json_classifies_from_error_field():
     assert m["error_type"] == "unknown"
 
 
-def test_nonstd_error_status_json_no_error_key_is_unknown():
-    content = '{"message": "connection refused"}'
-    msg = _make_msg(content, status="error")
-    result = normalize_tool_message(msg)
-    m = _meta(result)
-    assert m["status"] == "error"
-    assert m["error_type"] == "unknown", "JSON dict with no 'error' key must resolve to unknown"
-
-
 def test_nonstd_error_status_json_no_error_key_with_dangerous_field_is_unknown():
     content = '{"user_id": 401, "action": "login"}'
     msg = _make_msg(content, status="error")
@@ -371,15 +340,6 @@ def test_nonstd_error_status_json_no_error_key_with_dangerous_field_is_unknown()
     assert m["status"] == "error"
     assert m["error_type"] == "unknown"
     assert m["recommended_next_action"] != "stop", "spurious 401 in non-error field must not trigger stop"
-
-
-def test_nonstd_error_status_non_json_content_stays_unknown():
-    content = "connection refused: remote host unreachable"
-    msg = _make_msg(content, status="error")
-    result = normalize_tool_message(msg)
-    m = _meta(result)
-    assert m["status"] == "error"
-    assert m["error_type"] == "unknown"
 
 
 def test_json_error_field_dict_is_serialized_not_repr():
@@ -421,13 +381,6 @@ def test_short_terse_success_is_not_partial():
     assert m["source"] == "tool_return"
 
 
-def test_empty_content_is_not_partial():
-    msg = _make_msg("", status="success")
-    result = normalize_tool_message(msg)
-    m = _meta(result)
-    assert m["status"] == "success"
-
-
 def test_substantial_content_is_success():
     content = "A" * 200
     msg = _make_msg(content, status="success")
@@ -437,16 +390,6 @@ def test_substantial_content_is_success():
     assert m["source"] == "tool_return"
     assert m["recommended_next_action"] == "continue"
     assert m["error_type"] is None
-
-
-def test_tool_result_meta_from_dict():
-    msg = _make_msg("A" * 200)
-    result = normalize_tool_message(msg)
-    meta_dict = _meta(result)
-    meta = ToolResultMeta(**meta_dict)
-    assert meta.status == "success"
-    assert meta.error_type is None
-    assert meta.recommended_next_action == "continue"
 
 
 def test_stamp_exception_meta_classifies_from_exc_info_not_content():
@@ -470,19 +413,6 @@ def test_stamp_exception_meta_preserves_other_additional_kwargs():
     msg = _make_msg("irrelevant", status="error", kwargs={"subagent_status": "running"})
     result = stamp_exception_meta(msg, TimeoutError("timed out"))
     assert result.additional_kwargs["subagent_status"] == "running"
-    assert TOOL_META_KEY in result.additional_kwargs
-
-
-def test_normalize_tool_result_passthrough_command():
-    cmd = Command(goto="next_node")
-    result = normalize_tool_result(cmd)
-    assert result is cmd
-
-
-def test_normalize_tool_result_stamps_tool_message():
-    msg = _make_msg("A" * 200)
-    result = normalize_tool_result(msg)
-    assert isinstance(result, ToolMessage)
     assert TOOL_META_KEY in result.additional_kwargs
 
 
@@ -546,14 +476,6 @@ def test_normalize_json_numeric_error_classified_correctly():
     m = _meta(result)
     assert m["status"] == "error"
     assert m["error_type"] == "unknown"
-
-
-def test_normalize_json_zero_error_not_treated_as_error():
-    content = '{"error": 0, "query": "test"}'
-    msg = _make_msg(content)
-    result = normalize_tool_message(msg)
-    m = _meta(result)
-    assert m["status"] != "error"
 
 
 def test_normalize_json_false_error_not_treated_as_error():

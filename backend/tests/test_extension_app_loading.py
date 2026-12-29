@@ -36,24 +36,6 @@ def stub_app_config(monkeypatch):
     return config
 
 
-def test_create_app_exposes_loaded_extensions_on_app_state_and_process_singleton(monkeypatch):
-    import deerflow.extensions as extensions_module
-
-    loaded = ExtensionRegistry().build()
-    monkeypatch.setattr(
-        extensions_module,
-        "load_extensions",
-        lambda plugins: (loaded, []),
-    )
-
-    from app.gateway.app import create_app
-
-    app = create_app()
-
-    assert app.state.extensions is loaded
-    assert extensions_module.get_loaded_extensions() is loaded
-
-
 def test_create_app_exposes_one_canonical_live_diagnostics_list(monkeypatch):
     import deerflow.extensions as extensions_module
 

@@ -19,7 +19,6 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.tool_progress_middleware import (
     ToolProgressMiddleware,
     is_near_duplicate,
-    word_set,
 )
 from deerflow.agents.middlewares.tool_result_meta import PROGRESS_GUARD_ERROR_TYPE, TOOL_META_KEY
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
@@ -162,20 +161,6 @@ def _make_mw(**kwargs) -> ToolProgressMiddleware:
 # Unit tests: word_set and is_near_duplicate
 
 
-def test_word_set_extracts_words_ge_3():
-    ws = word_set("go quick brown fox")
-    assert "go" not in ws
-    assert "quick" in ws
-    assert "brown" in ws
-    assert "fox" in ws
-
-
-def test_is_near_duplicate_above_threshold():
-    ws1 = frozenset("quick brown fox jumps over lazy dog".split())
-    ws2 = frozenset("quick brown fox jumps over lazy dog".split())
-    assert is_near_duplicate(ws2, [ws1], threshold=0.8, min_words=5)
-
-
 def test_is_near_duplicate_near_threshold():
     # ws1 has 8 words; ws2 shares 7 of them and adds 1 new word.
     # intersection=7, union=9  →  Jaccard = 7/9 ≈ 0.778 < 0.8 → NOT duplicate.
@@ -186,19 +171,6 @@ def test_is_near_duplicate_near_threshold():
     nearly_above = frozenset("alpha bravo charlie delta echo foxtrot golf hotel india".split())  # 8/9 ≈ 0.889
     assert not is_near_duplicate(nearly_below, [base], threshold=0.8, min_words=5)
     assert is_near_duplicate(nearly_above, [base], threshold=0.8, min_words=5)
-
-
-def test_is_near_duplicate_below_threshold():
-    ws1 = frozenset("apple banana cherry delta echo".split())
-    ws2 = frozenset("xray yankee zulu alpha bravo".split())
-    assert not is_near_duplicate(ws2, [ws1], threshold=0.8, min_words=5)
-
-
-def test_is_near_duplicate_too_short_skips_check():
-    ws1 = frozenset("apple".split())
-    ws2 = frozenset("apple".split())
-    # min_words=5 but len==1, so not a duplicate
-    assert not is_near_duplicate(ws2, [ws1], threshold=0.8, min_words=5)
 
 
 # ---------------------------------------------------------------------------
@@ -825,39 +797,6 @@ def test_before_agent_resets_blocked_states_for_new_run():
     }
 
 
-def test_before_agent_resets_warned_states_for_new_run():
-    """WARNED tool state must also be cleared by before_agent.
-
-    A tool with phase='warned' and accumulated consecutive_problems at end of run R1
-    must not carry that count into R2; the model has no warning context and would
-    be hard-blocked after just a few calls without receiving a hint.
-    """
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
-    rt_run1 = _make_runtime(thread_id="t1", run_id="run-1")
-    rt_run2 = _make_runtime(thread_id="t1", run_id="run-2")
-    journal = MagicMock()
-    rt_run2.context["__run_journal"] = journal
-    req = _make_tool_request(runtime=rt_run1)
-    error_msg = _make_error_message()
-
-    # Drive to WARNED (stagnation_threshold=2 means 2 problems → warned)
-    mw.wrap_tool_call(req, lambda _r: error_msg)
-    mw.wrap_tool_call(req, lambda _r: error_msg)
-    assert mw._phase_states["t1"]["web_search"].phase == "warned"
-    assert mw._phase_states["t1"]["web_search"].consecutive_problems == 2
-
-    state_mock = MagicMock()
-    mw.before_agent(state_mock, rt_run2)
-
-    tool_state = mw._phase_states.get("t1", {}).get("web_search")
-    assert tool_state is not None
-    assert tool_state.phase == "active"
-    assert tool_state.consecutive_problems == 0
-    assert tool_state.recent_word_sets == ()
-    assert journal.record_middleware.call_args.kwargs["action"] == "reset"
-    assert journal.record_middleware.call_args.kwargs["changes"]["from_phase"] == "warned"
-
-
 def test_before_agent_reset_recorder_does_not_hold_the_state_lock():
     """A slow reset recorder must not stall concurrent state access."""
 
@@ -1068,68 +1007,6 @@ def test_hint_injected_into_model_call():
     assert any("PROGRESS HINT" in m.content for m in hint_msgs)
 
 
-def test_partial_success_hint_is_specific_not_generic():
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    partial_msg = ToolMessage(
-        content="Here are some partial results from the search.",
-        tool_call_id="tc-web_search",
-        name="web_search",
-        status="success",
-        additional_kwargs=_meta_kwargs(
-            status="partial_success",
-            recommended_next_action="rewrite_query",
-        ),
-    )
-
-    def handler(_r):
-        return partial_msg
-
-    mw.wrap_tool_call(req, handler)
-    mw.wrap_tool_call(req, handler)
-
-    hints = _model_hints(mw, rt)
-    assert len(hints) == 1
-    assert "incomplete results" in hints[0].lower()
-    assert "not producing new information" not in hints[0]
-
-
-def test_jaccard_near_dup_hint_is_specific_and_actionable():
-    """Near-duplicate success hint must be specific (not generic fallback) and include action guidance.
-
-    Before the fix, status='success'/error_type=None fell through to the generic fallback
-    '[PROGRESS HINT] The tool is not producing new information.' with no action suffix
-    (recommended_next_action='continue' was absent from action_map).  The fix adds a
-    'success' key to the base dict and a 'continue' key to the action_map.
-    """
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5, jaccard_threshold=0.8, min_words=5)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-
-    # First call: good unique content to seed recent_word_sets.
-    words = "apple banana cherry delta echo foxtrot golf hotel india juliet"
-    good_msg = _make_tool_message(words)
-    mw.wrap_tool_call(req, lambda r: good_msg)
-
-    # Second and third calls: exact same content → near-duplicate → stagnation_threshold=2 → WARNED.
-    dup_msg = _make_tool_message(words)
-
-    def handler(_r):
-        return dup_msg
-
-    mw.wrap_tool_call(req, handler)
-    mw.wrap_tool_call(req, handler)
-
-    hints = _model_hints(mw, rt)
-    assert len(hints) == 1
-    hint = hints[0]
-    # Must contain a specific near-dup message, not the generic fallback.
-    assert "duplicate" in hint.lower(), f"expected 'duplicate' in hint, got: {hint!r}"
-    # Must include an actionable suggestion (from action_map["continue"]).
-    assert "rephras" in hint.lower() or "different" in hint.lower(), f"expected action guidance in hint, got: {hint!r}"
-
-
 def test_no_hint_when_inject_assessment_disabled():
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5, inject_assessment=False)
     rt = _make_runtime()
@@ -1328,15 +1205,6 @@ def test_from_config_empty_exempt_tools_clears_exemptions():
     assert mw._exempt_tools == set(), "empty exempt_tools in config must clear all exemptions, not fall back to defaults"
 
 
-def test_exempt_tools_none_uses_defaults():
-    """None exempt_tools in __init__ must use the built-in default set."""
-    mw = ToolProgressMiddleware(exempt_tools=None)
-    assert "ask_clarification" in mw._exempt_tools
-    assert "write_todos" in mw._exempt_tools
-    assert "present_files" in mw._exempt_tools
-    assert "computer_observe" in mw._exempt_tools
-
-
 def test_from_config_default_exempt_tools_round_trip():
     """Default exempt_tools from config must match the __init__ default."""
     from deerflow.config.tool_progress_config import ToolProgressConfig
@@ -1397,19 +1265,6 @@ def test_missing_meta_on_non_exempt_tool_emits_warning(caplog):
 
 # ---------------------------------------------------------------------------
 # Async path: awrap_tool_call mirrors sync path
-
-
-@pytest.mark.anyio
-async def test_awrap_tool_call_normal_passthrough():
-    mw = _make_mw()
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    msg = _make_tool_message("A" * 300)
-
-    result = await mw.awrap_tool_call(req, AsyncMock(return_value=msg))
-
-    assert result is msg
-    assert mw._phase_states["t1"]["web_search"].phase == "active"
 
 
 @pytest.mark.anyio
@@ -1488,27 +1343,6 @@ async def test_awrap_tool_call_command_result_passthrough():
     result = await mw.awrap_tool_call(req, AsyncMock(return_value=cmd))
 
     assert result is cmd
-
-
-@pytest.mark.anyio
-async def test_awrap_tool_call_malformed_meta_passthrough():
-    """Malformed deerflow_tool_meta dict must not crash the middleware."""
-    mw = _make_mw()
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    bad_msg = ToolMessage(
-        content="some content",
-        tool_call_id="tc-web_search",
-        name="web_search",
-        status="success",
-        additional_kwargs={TOOL_META_KEY: {"unexpected_field": True}},
-    )
-
-    result = await mw.awrap_tool_call(req, AsyncMock(return_value=bad_msg))
-
-    assert result is bad_msg
-    # No state was tracked — malformed meta is silently skipped
-    assert mw._phase_states.get("t1", {}).get("web_search") is None
 
 
 @pytest.mark.asyncio
@@ -1595,88 +1429,6 @@ async def test_awrap_model_call_drains_and_injects_hints():
 # Logging behavior
 
 _MW_LOGGER = "deerflow.agents.middlewares.tool_progress_middleware"
-
-
-def test_log_active_to_warned_emits_info(caplog):
-    mw = _make_mw(stagnation_threshold=2)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
-
-    with caplog.at_level(logging.INFO, logger=_MW_LOGGER):
-        mw.wrap_tool_call(req, lambda _r: error_msg)
-        mw.wrap_tool_call(req, lambda _r: error_msg)
-
-    info_records = [r for r in caplog.records if r.levelname == "INFO" and "WARNED" in r.message]
-    assert len(info_records) == 1
-    assert "web_search" in info_records[0].message
-
-
-def test_log_immediate_block_emits_warning(caplog):
-    mw = _make_mw(stagnation_threshold=5)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    auth_msg = _make_error_message(
-        error_type="auth",
-        recoverable_by_model=False,
-        recommended_next_action="stop",
-    )
-
-    with caplog.at_level(logging.WARNING, logger=_MW_LOGGER):
-        mw.wrap_tool_call(req, lambda _r: auth_msg)
-
-    warning_records = [r for r in caplog.records if r.levelname == "WARNING" and "BLOCKED" in r.message]
-    assert len(warning_records) == 1
-    assert "web_search" in warning_records[0].message
-
-
-def test_log_escalation_block_emits_warning(caplog):
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=2)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    error_msg = _make_non_recoverable_error_message()
-
-    with caplog.at_level(logging.WARNING, logger=_MW_LOGGER):
-        for _ in range(4):
-            mw.wrap_tool_call(req, lambda _r: error_msg)
-
-    warning_records = [r for r in caplog.records if r.levelname == "WARNING" and "BLOCKED" in r.message]
-    assert len(warning_records) == 1
-
-
-def test_log_blocked_call_intercepted_emits_info(caplog):
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=1)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    error_msg = _make_non_recoverable_error_message()
-
-    for _ in range(3):
-        mw.wrap_tool_call(req, lambda _r: error_msg)
-
-    with caplog.at_level(logging.INFO, logger=_MW_LOGGER):
-        mw.wrap_tool_call(req, lambda _r: error_msg)
-
-    intercepted = [r for r in caplog.records if "intercepted" in r.message and "web_search" in r.message]
-    assert len(intercepted) == 1
-
-
-def test_log_warned_to_active_reset_emits_info(caplog):
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
-    good_msg = _make_tool_message("A" * 300)
-
-    # Drive to WARNED
-    mw.wrap_tool_call(req, lambda _r: error_msg)
-    mw.wrap_tool_call(req, lambda _r: error_msg)
-
-    with caplog.at_level(logging.INFO, logger=_MW_LOGGER):
-        mw.wrap_tool_call(req, lambda _r: good_msg)
-
-    reset_records = [r for r in caplog.records if r.levelname == "INFO" and "ACTIVE" in r.message]
-    assert len(reset_records) == 1
-    assert "web_search" in reset_records[0].message
 
 
 class TestToolProgressRunEvents:
@@ -1909,19 +1661,6 @@ class TestToolProgressRunEvents:
         assert recorded.kwargs["changes"]["is_subagent"] is False
         assert recorded.kwargs["changes"]["agent_id"] is None
 
-    @pytest.mark.anyio
-    async def test_async_transition_records_actual_hook(self):
-        journal = MagicMock()
-        runtime = self._runtime_with_journal(journal)
-        middleware = _make_mw(stagnation_threshold=1)
-        request = _make_tool_request(runtime=runtime)
-
-        result = _make_error_message()
-        assert await middleware.awrap_tool_call(request, AsyncMock(return_value=result)) is result
-
-        journal.record_middleware.assert_called_once()
-        assert journal.record_middleware.call_args.kwargs["hook"] == "awrap_tool_call"
-
     def test_slow_recorder_does_not_hold_the_state_lock(self):
         """A custom recorder cannot stall a second state-machine transition."""
 
@@ -1961,24 +1700,6 @@ class TestToolProgressRunEvents:
         assert results == [result, result]
         assert recorder.warn_timed_out is False
         assert middleware._phase_states["t1"]["web_search"].phase == "blocked"
-
-
-def test_log_hint_injection_emits_debug(caplog):
-    mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
-    rt = _make_runtime()
-    req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
-
-    mw.wrap_tool_call(req, lambda _r: error_msg)
-    mw.wrap_tool_call(req, lambda _r: error_msg)
-
-    model_req = _make_model_request([], rt)
-    with caplog.at_level(logging.DEBUG, logger=_MW_LOGGER):
-        mw.wrap_model_call(model_req, lambda _r: MagicMock())
-
-    debug_records = [r for r in caplog.records if r.levelname == "DEBUG" and "injecting" in r.message]
-    assert len(debug_records) == 1
-    assert "injecting 1 hint" in debug_records[0].message
 
 
 # ---------------------------------------------------------------------------

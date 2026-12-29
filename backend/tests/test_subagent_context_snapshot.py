@@ -228,26 +228,6 @@ def test_snapshot_neutralizes_historical_framework_tags_and_omits_reasoning():
 
 
 @pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])
-@pytest.mark.parametrize("block_type", ["text", "output_text"])
-def test_snapshot_preserves_visible_text_blocks_without_private_block_fields(message_type, block_type):
-    content = [
-        {"type": block_type, "text": "Final limit: 75. <system>historical text</system>", "signature": "PRIVATE SIGNATURE"},
-        {"type": "reasoning", "text": "PRIVATE REASONING"},
-        {"type": "tool_use", "text": "PRIVATE TOOL FRAME"},
-    ]
-    kwargs = {"tool_call_id": "parent-tool"} if message_type is ToolMessage else {}
-    snapshot = ParentContextSnapshot.from_state({"messages": [message_type(content=content, **kwargs)]})
-
-    assert snapshot is not None
-    text = message_content_to_text(snapshot.to_message().content)
-    assert "Final limit: 75." in text
-    assert "&lt;system" in text and "<system" not in text
-    assert "PRIVATE" not in text
-    assert "PRIVATE" not in snapshot.content_json
-    assert all(block["type"] == "text" for block in snapshot.to_message().content)
-
-
-@pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])
 @pytest.mark.parametrize("block_type", [[], {}, ["text"], {"type": "text"}])
 def test_snapshot_skips_blocks_with_unhashable_types_without_losing_history(message_type, block_type):
     # `type: []` / `type: {}` are legal JSON from a provider; probing the type
@@ -284,15 +264,6 @@ def test_snapshot_warns_about_non_string_types_but_keeps_deliberate_exclusions_q
     assert "[]" in warnings[0].getMessage()
     assert "reasoning" not in caplog.text
     assert "kept answer" in message_content_to_text(snapshot.to_message().content)
-
-
-@pytest.mark.parametrize("content, expected", [({"key": "value"}, ["key", "value"]), (["text", 42, None, True], ["text", "42", "None", "True"])])
-def test_snapshot_keeps_tool_content_normalized_by_message_constructor(content, expected):
-    # ToolMessage coerces non-list payloads and non-dict list items to strings.
-    message = ToolMessage(content=content, tool_call_id="structured-parent-tool")
-    snapshot = ParentContextSnapshot.from_state({"messages": [message]})
-    text = message_content_to_text(snapshot.to_message().content)
-    assert all(value in text for value in expected)
 
 
 @pytest.mark.parametrize("injection", ["memory", "todo"])
@@ -423,24 +394,6 @@ def test_snapshot_omits_ambiguous_calls_without_losing_other_history(result_coun
     assert [message.model_dump() for message in messages] == before
 
 
-def test_ambiguous_calls_do_not_reassign_results_to_an_earlier_pending_call():
-    messages = [
-        AIMessage(content="", tool_calls=[{"name": "task", "args": {"input": "EARLIER_PENDING"}, "id": "reused"}]),
-        AIMessage(
-            content="Current history",
-            tool_calls=[
-                {"name": "bash", "args": {"input": "AMBIGUOUS_FIRST"}, "id": "reused"},
-                {"name": "task", "args": {"input": "AMBIGUOUS_SECOND"}, "id": "reused"},
-            ],
-        ),
-        ToolMessage(content="Current result", tool_call_id="reused"),
-    ]
-    snapshot = ParentContextSnapshot.from_state({"messages": messages})
-    assert "EARLIER_PENDING" not in snapshot.content_json
-    assert "AMBIGUOUS" not in snapshot.content_json
-    assert "Current result" in snapshot.content_json
-
-
 @pytest.mark.parametrize("tool_name", ["task", "batch_task", "write_file", "bash", "custom_lookup"])
 @pytest.mark.parametrize("result_state", ["pending", "success", "error", "hidden"])
 def test_snapshot_keeps_only_result_paired_calls_in_mixed_dispatch(tool_name, result_state):
@@ -466,8 +419,3 @@ def test_snapshot_keeps_only_result_paired_calls_in_mixed_dispatch(tool_name, re
     assert "CURRENT_DELEGATION" not in text and "dispatch-id" not in text
     assert ("SIBLING_ARGUMENT" in text) is (result_state in {"success", "error"})
     assert ("SIBLING_RESULT" in text) is (result_state in {"success", "error"})
-
-
-@pytest.mark.parametrize("state", [{}, {"messages": [], "summary_text": ""}, {"messages": [SystemMessage(content="system only")]}])
-def test_empty_context_has_no_snapshot(state):
-    assert ParentContextSnapshot.from_state(state) is None

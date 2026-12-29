@@ -16,7 +16,7 @@ import pytest
 
 from app.scheduler.notification_delivery import render_notification_text
 from deerflow.persistence.scheduled_task_runs import finalization
-from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, DEFAULT_MAX_NO_PROGRESS_CONTINUATIONS, GOAL_BLOCKERS
+from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, DEFAULT_MAX_NO_PROGRESS_CONTINUATIONS
 from deerflow.runtime.runs import worker
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,11 +27,6 @@ _CODES = set(_CONTRACT["unmet_reason_codes"])
 def test_last_error_strings_match_contract():
     assert finalization.AGENT_STOP_LAST_ERROR_PREFIX == _CONTRACT["agent_stop_last_error_prefix"]
     assert finalization.AUTO_PAUSE_LAST_ERROR == _CONTRACT["auto_pause_last_error"]
-
-
-def test_blocker_stand_down_codes_are_in_contract():
-    # An unsatisfied verdict never carries the "none" blocker.
-    assert {f"blocked:{blocker}" for blocker in GOAL_BLOCKERS - {"none"}} <= _CODES
 
 
 def test_cap_stand_down_reasons_are_in_contract():

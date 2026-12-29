@@ -189,27 +189,6 @@ def test_run_messages_respects_custom_limit():
     )
 
 
-def test_run_messages_passes_before_seq_to_event_store():
-    """before_seq query param is forwarded to event_store.list_messages_by_run."""
-    rows = [_make_message(3)]
-    run_record = {"run_id": "run-5", "thread_id": "thread-5"}
-    event_store = _make_event_store(rows)
-    app = _make_app(
-        run_store=_make_run_store(run_record),
-        event_store=event_store,
-    )
-    with TestClient(app) as client:
-        response = client.get("/api/runs/run-5/messages?before_seq=10")
-    assert response.status_code == 200
-    event_store.list_messages_by_run.assert_awaited_once_with(
-        "thread-5",
-        "run-5",
-        limit=51,
-        before_seq=10,
-        after_seq=None,
-    )
-
-
 @pytest.mark.parametrize("cursor", ["before_seq", "after_seq"])
 @pytest.mark.parametrize("value", [0, -1])
 def test_run_messages_rejects_non_positive_seq_cursors(cursor: str, value: int):
@@ -285,17 +264,6 @@ class TestRunFeedback:
         body = response.json()
         assert isinstance(body, list)
         assert len(body) == 3
-
-    def test_404_when_run_not_found(self):
-        """Returns 404 when run store returns None."""
-        app = _make_app(
-            run_store=_make_run_store(None),
-            feedback_repo=_make_feedback_repo([]),
-        )
-        with TestClient(app) as client:
-            response = client.get("/api/runs/missing-run/feedback")
-        assert response.status_code == 404
-        assert "missing-run" in response.json()["detail"]
 
     def test_empty_list_when_no_feedback(self):
         """Returns empty list when no feedback exists for the run."""

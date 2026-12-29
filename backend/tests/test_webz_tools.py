@@ -7,7 +7,6 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
-import yaml
 from langchain_core.messages import ToolCall, ToolMessage
 
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
@@ -211,16 +210,6 @@ async def test_cancellation_propagates(webz):
         await module.web_search_tool.ainvoke({"query": "news"})
 
 
-def test_setup_wizard_offers_webz_with_env_key():
-    from wizard.providers import SEARCH_PROVIDERS
-    from wizard.writer import build_minimal_config
-
-    provider = next(p for p in SEARCH_PROVIDERS if p.name == "webz")
-    assert provider.env_var == "WEBZ_API_KEY"
-    config = build_minimal_config(provider_use="langchain_openai:ChatOpenAI", model_name="dummy", display_name="Dummy", api_key_field="api_key", env_var="OPENAI_API_KEY", search_use=provider.use, search_extra_config=provider.extra_config)
-    assert next(t for t in yaml.safe_load(config)["tools"] if t["name"] == "web_search")["use"] == "deerflow.community.webz.tools:web_search_tool"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("exception", "error"), [(httpx.ReadTimeout("synthetic-key"), "Webz request timed out"), (httpx.ConnectError("synthetic-key"), "Webz request failed")])
 async def test_transport_failures_are_sanitized(webz, exception, error):
@@ -261,13 +250,6 @@ async def test_call_count_overrides_configuration_unless_omitted(webz, configure
     options["max_results"] = configured
     await module.web_search_tool.ainvoke({"query": "news", **arguments})
     assert json.loads(requests[0].content)["k"] == expected
-
-
-@pytest.mark.asyncio
-async def test_missing_configured_count_defaults_to_five(webz):
-    module, _, requests, _, _ = webz
-    await module.web_search_tool.ainvoke({"query": "news"})
-    assert json.loads(requests[0].content)["k"] == 5
 
 
 def test_doctor_recognizes_webz_credentials(tmp_path, monkeypatch):

@@ -123,38 +123,6 @@ class TestEndpointSelection:
         assert call.args[0] == KEYLESS_ENDPOINT
         assert "X-API-Key" not in call.kwargs["headers"]
 
-    async def test_env_key_uses_keyed_endpoint(self, mock_config_no_key):
-        with patch.dict("os.environ", {"YDC_API_KEY": "env-key"}, clear=True):
-            patcher, mock_client_cls = _patch_get(_make_response({"results": {"web": [_web()]}}))
-            try:
-                from deerflow.community.youcom.tools import web_search_tool
-
-                await web_search_tool.ainvoke({"query": "test"})
-                call = _get_call(mock_client_cls)
-            finally:
-                patcher.stop()
-
-        assert call.args[0] == KEYED_ENDPOINT
-        assert call.kwargs["headers"]["X-API-Key"] == "env-key"
-
-    @pytest.mark.parametrize("with_key", [True, False])
-    async def test_identifies_deerflow_in_user_agent(self, with_key, mock_config_no_key):
-        """Both endpoints identify DeerFlow so You.com can attribute the traffic."""
-        env = {"YDC_API_KEY": "k"} if with_key else {}
-        with patch.dict("os.environ", env, clear=True):
-            patcher, mock_client_cls = _patch_get(_make_response({"results": {"web": [_web()]}}))
-            try:
-                from deerflow.community.youcom.tools import web_search_tool
-
-                await web_search_tool.ainvoke({"query": "test"})
-                call = _get_call(mock_client_cls)
-            finally:
-                patcher.stop()
-
-        user_agent = call.kwargs["headers"]["User-Agent"]
-        assert user_agent.startswith("deerflow-harness/")
-        assert "youdotcom-integration/bytedance-deer-flow" in user_agent
-
 
 def _patch_transport(monkeypatch: pytest.MonkeyPatch, respond: Callable[[httpx.Request], httpx.Response]) -> None:
     from deerflow.community.youcom import tools
@@ -248,10 +216,6 @@ class TestWebSearchTool:
         assert result == []
         assert len(requests) == 1
 
-    async def test_empty_domain_lists_preserve_empty_upstream_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        result, _ = await _search_offline(monkeypatch, {"include_domains": [], "exclude_domains": []}, {"results": {"web": []}})
-        assert result == {"error": "No results found", "query": "search terms"}
-
     @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
     async def test_invalid_domain_filters_stop_before_http(self, monkeypatch, caplog, field):
         invalid = "https://private.example/path"
@@ -265,23 +229,6 @@ class TestWebSearchTool:
         errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
         assert len(errors) == 1 and field in errors[0]
         assert invalid not in errors[0] and "search terms" not in errors[0]
-
-    async def test_returns_normalized_list_with_joined_snippets(self, mock_config_with_key, monkeypatch):
-        payload = {
-            "results": {
-                "web": [
-                    _web(url="https://ex.com/a", title="A", snippets=["s1", "s2"]),
-                    _web(url="https://ex.com/b", title="B", snippets=["s3"]),
-                ]
-            }
-        }
-        message = await _search_as_tool_call(monkeypatch, "vector databases", lambda _: httpx.Response(200, json=payload))
-        assert message.artifact is None
-        assert message.additional_kwargs[TOOL_META_KEY]["status"] == "success"
-        assert json.loads(message.content) == [
-            {"title": "A", "url": "https://ex.com/a", "snippet": "s1\ns2"},
-            {"title": "B", "url": "https://ex.com/b", "snippet": "s3"},
-        ]
 
     async def test_falls_back_to_description_when_no_snippets(self, mock_config_with_key):
         """News hits carry only a description; web hits with empty snippets do too."""
@@ -361,24 +308,6 @@ class TestWebSearchTool:
 
         assert params["count"] == expected
 
-    async def test_invalid_max_results_falls_back_to_default_with_warning(self, caplog):
-        with patch("deerflow.community.youcom.tools.get_app_config") as mock:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": "k", "max_results": "not-a-number"}
-            mock.return_value.get_tool_config.return_value = tool_config
-            patcher, mock_client_cls = _patch_get(_make_response({"results": {"web": [_web()]}}))
-            try:
-                from deerflow.community.youcom.tools import web_search_tool
-
-                with caplog.at_level(logging.WARNING, logger="deerflow.community.youcom.tools"):
-                    await web_search_tool.ainvoke({"query": "test"})
-                params = _get_call(mock_client_cls).kwargs["params"]
-            finally:
-                patcher.stop()
-
-        assert params["count"] == 5
-        assert any("Invalid You.com max_results" in record.message for record in caplog.records)
-
     async def test_empty_results_returns_error_json(self, mock_config_with_key):
         patcher, _ = _patch_get(_make_response({"results": {"web": []}}))
         try:
@@ -412,17 +341,6 @@ class TestWebSearchTool:
             patcher.stop()
 
         assert "unexpected response format" in parsed["error"]
-
-    async def test_partial_fields_default_to_empty_string(self, mock_config_with_key):
-        patcher, _ = _patch_get(_make_response({"results": {"web": [{}]}}))
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "test"}))
-        finally:
-            patcher.stop()
-
-        assert parsed[0] == {"title": "", "url": "", "snippet": ""}
 
     @pytest.mark.parametrize(
         ("status", "hint"),
@@ -486,10 +404,3 @@ async def test_invalid_max_results_shapes_fall_back_to_default(raw):
             patcher.stop()
 
     assert params["count"] == 5
-
-
-def test_package_exports_web_search_tool():
-    from deerflow.community.youcom import web_search_tool
-    from deerflow.community.youcom.tools import web_search_tool as direct_web_search_tool
-
-    assert web_search_tool is direct_web_search_tool

@@ -18,11 +18,6 @@ pytestmark = pytest.mark.anyio
 POLICY = {"max_concurrent_requests": 1, "max_queue_size": 3, "max_wait_seconds": 5}
 
 
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
-
-
 @pytest.fixture(autouse=True)
 def isolated_policy(monkeypatch):
     monkeypatch.setattr(admission_module, "_admission", None)
@@ -682,50 +677,6 @@ async def test_admission_preserves_decoded_byte_cap(install_transport, limit):
     result = await crawl(max_response_bytes=limit)
     assert ("max_response_bytes" in result) if limit == 1 else result == "ok"
     assert stream.closed
-
-
-async def test_client_close_failure_returns_permit(monkeypatch):
-    original_client = httpx.AsyncClient
-    clients = []
-
-    class Client(original_client):
-        async def aclose(self):
-            await super().aclose()
-            if self is clients[0]:
-                raise RuntimeError("client close failed")
-
-    def client(**kwargs):
-        result = Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, text="ok")), trust_env=False)
-        clients.append(result)
-        return result
-
-    monkeypatch.setattr(httpx, "AsyncClient", client)
-    assert "client close failed" in await crawl()
-    assert await crawl() == "ok"
-
-
-@pytest.mark.parametrize("max_retries", [0, 1])
-async def test_admitted_redirect_keeps_post_and_strips_cross_host_key(monkeypatch, max_retries):
-    requests = []
-
-    def handle(request):
-        assert json.loads(request.read()) == {"url": "https://example.com/page"}
-        assert admission_module._admission._active == 1
-        requests.append(request)
-        if request.url.host == "r.jina.ai":
-            return httpx.Response(307, headers={"Location": "https://redirect.example/final"})
-        return httpx.Response(200, text="Fetched page")
-
-    original = httpx.AsyncClient
-    monkeypatch.setenv("JINA_API_KEY", "dummy-test-key")
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs))
-
-    assert await crawl(max_retries=max_retries, trust_env=False) == "Fetched page"
-    assert [request.url.host for request in requests] == ["r.jina.ai", "redirect.example"]
-    assert all(request.method == "POST" for request in requests)
-    assert requests[0].headers["Authorization"] == "Bearer dummy-test-key"
-    assert "Authorization" not in requests[1].headers
-    assert admission_module._admission._active == 0
 
 
 @pytest.mark.parametrize("exit_reason", ["cancel", "deadline"])

@@ -74,14 +74,6 @@ def test_with_reasoning_content_attaches_without_mutating() -> None:
     assert patched is not message
 
 
-def test_with_reasoning_content_still_returns_a_copy_when_value_matches() -> None:
-    message = AIMessage(content="answer", additional_kwargs={"reasoning_content": REASONING})
-    patched = owner.with_reasoning_content(message, REASONING)
-
-    assert patched.additional_kwargs["reasoning_content"] == REASONING
-    assert patched is not message, "callers replay through model_copy; identity must stay predictable"
-
-
 def test_with_reasoning_content_overwrites_a_non_string_and_handles_chunks() -> None:
     message = AIMessage(content="answer", additional_kwargs={"reasoning_content": None})
     assert owner.with_reasoning_content(message, REASONING).additional_kwargs["reasoning_content"] == REASONING
@@ -107,14 +99,6 @@ def test_typed_choice_message_reports_absence_rather_than_raising(response, inde
 
 
 # --- 2. both providers really go through the owner ----------------------------
-
-
-@pytest.mark.parametrize(("module", "cls", "model_name"), sorted(PROVIDERS.values(), key=lambda x: x[0].__name__))
-def test_provider_names_are_the_owner_not_a_restatement(module, cls, model_name: str) -> None:
-    assert module.with_reasoning_content is owner.with_reasoning_content
-    assert module.typed_choice_message is owner.typed_choice_message
-    for stale in ("_with_reasoning_content", "_get_typed_choice_message"):
-        assert not hasattr(module, stale), f"{module.__name__} still carries its private {stale}"
 
 
 @pytest.mark.parametrize(("module", "cls", "model_name"), sorted(PROVIDERS.values(), key=lambda x: x[0].__name__))

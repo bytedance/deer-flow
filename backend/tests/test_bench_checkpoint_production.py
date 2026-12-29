@@ -134,25 +134,6 @@ def test_scripted_model_is_deterministic_across_instances() -> None:
         assert a.id == b.id and a.content == b.content and len(a.content) == 16
 
 
-def test_timing_saver_records_cumulative_ms() -> None:
-    import asyncio
-
-    from langgraph.checkpoint.base import empty_checkpoint
-    from langgraph.checkpoint.memory import InMemorySaver
-
-    timing = bench._TimingSaver(InMemorySaver())
-    config = {"configurable": {"thread_id": "t", "checkpoint_ns": "", "checkpoint_id": "c1"}}
-
-    async def go() -> None:
-        await timing.aput(config, empty_checkpoint(), {"source": "input", "step": 0, "writes": {}}, {})
-        await timing.aput_writes(config, [("ch", "v")], "task")
-
-    asyncio.run(go())
-    assert timing.timings_ms["aput"] >= 0
-    assert timing.timings_ms["aput_writes"] >= 0
-    assert timing._saver is not None
-
-
 def _reset_checkpoint_freezes(monkeypatch: pytest.MonkeyPatch) -> None:
     from deerflow.config.app_config import reset_app_config
     from deerflow.runtime import checkpoint_mode

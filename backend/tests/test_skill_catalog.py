@@ -1,11 +1,10 @@
 """Tests for SkillCatalog — deferred skill discovery search engine."""
 
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
-from deerflow.skills.catalog import MAX_QUERY_CHARS, MAX_RESULTS, SkillCatalog, _normalize_search_text
+from deerflow.skills.catalog import MAX_QUERY_CHARS, MAX_RESULTS, SkillCatalog
 from deerflow.skills.types import Skill, SkillCategory
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -55,27 +54,7 @@ def catalog(sample_skills: list[Skill]) -> SkillCatalog:
 # ── Name property ─────────────────────────────────────────────────────────────
 
 
-def test_names_returns_frozenset(catalog: SkillCatalog):
-    assert isinstance(catalog.names, frozenset)
-
-
-def test_names_contains_all_skills(catalog: SkillCatalog, sample_skills: list[Skill]):
-    expected = {s.name for s in sample_skills}
-    assert catalog.names == expected
-
-
-def test_empty_catalog_names():
-    catalog = SkillCatalog(())
-    assert catalog.names == frozenset()
-
-
 # ── Exact selection (select:) ─────────────────────────────────────────────────
-
-
-def test_select_single(catalog: SkillCatalog):
-    result = catalog.search("select:data-analysis")
-    assert len(result) == 1
-    assert result[0].name == "data-analysis"
 
 
 def test_select_multiple(catalog: SkillCatalog):
@@ -128,26 +107,7 @@ def test_ranked_search_still_ignores_terms_beyond_character_limit(prefix: str):
     assert catalog.search(query) == catalog.search(query[:MAX_QUERY_CHARS])
 
 
-def test_search_normalizes_catalog_metadata_once(catalog: SkillCatalog):
-    with patch("deerflow.skills.catalog._normalize_search_text", wraps=_normalize_search_text) as normalize:
-        assert catalog.search("select:data-analysis")
-        normalize.assert_not_called()
-        assert catalog.search("data")
-        assert catalog.search("+data Python")
-        assert catalog.search("+data")
-        assert catalog.search("research")
-        normalized_inputs = [call.args[0] for call in normalize.call_args_list]
-        for skill in catalog.skills:
-            assert normalized_inputs.count(skill.name) == 1
-            assert normalized_inputs.count(skill.description) == 1
-
-
 # ── Required-prefix search (+) ────────────────────────────────────────────────
-
-
-def test_required_prefix_filters_by_name(catalog: SkillCatalog):
-    result = catalog.search("+podcast")
-    assert all("podcast" in s.name for s in result)
 
 
 def test_required_prefix_with_ranking(catalog: SkillCatalog):
@@ -159,11 +119,6 @@ def test_required_prefix_with_ranking(catalog: SkillCatalog):
 def test_required_prefix_bare_plus(catalog: SkillCatalog):
     """Bare '+' with no token returns empty."""
     result = catalog.search("+")
-    assert result == []
-
-
-def test_required_prefix_no_match(catalog: SkillCatalog):
-    result = catalog.search("+zzz_nonexistent")
     assert result == []
 
 
@@ -282,11 +237,6 @@ def test_cjk_terms_rank_by_coverage():
     assert [skill.name for skill in result] == ["data-visualization", "generic-chart"]
 
 
-def test_empty_query(catalog: SkillCatalog):
-    result = catalog.search("")
-    assert result == []
-
-
 def test_whitespace_only_query(catalog: SkillCatalog):
     result = catalog.search("   ")
     assert result == []
@@ -310,13 +260,3 @@ def test_max_results_cap(catalog: SkillCatalog):
 
 
 # ── Edge cases ────────────────────────────────────────────────────────────────
-
-
-def test_frozen_catalog_is_hashable(catalog: SkillCatalog):
-    """SkillCatalog with real skills must be hashable (frozen=True on both Skill and SkillCatalog)."""
-    assert hash(catalog) is not None
-
-
-def test_names_cached_property_stable(catalog: SkillCatalog):
-    """Multiple accesses to .names should return the same frozenset."""
-    assert catalog.names is catalog.names

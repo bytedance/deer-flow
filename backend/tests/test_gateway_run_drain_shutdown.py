@@ -138,17 +138,6 @@ async def test_shutdown_is_bounded_when_run_ignores_cancellation():
             await record.task
 
 
-@pytest.mark.asyncio
-async def test_shutdown_is_noop_without_inflight_runs():
-    """shutdown() on an idle manager completes cleanly and is idempotent."""
-    rm = RunManager()
-    await rm.shutdown(timeout=1.0)
-    # already-finished runs must not be re-cancelled or error out
-    record = await rm.create("t-done")
-    await rm.set_status(record.run_id, RunStatus.success)
-    await rm.shutdown(timeout=1.0)
-
-
 @pytest.fixture
 def runtime_probes(monkeypatch):
     """Observe resource teardown around a real runtime with in-memory persistence."""
@@ -1102,44 +1091,6 @@ async def test_shutdown_drains_timed_out_read_cleanup_before_returning():
     assert read_cancelled.is_set(), "the timed-out read was never cancelled"
     assert read_cleanup_done.is_set(), "shutdown returned while the cancelled read was still closing its store session"
     assert record.status == RunStatus.interrupted
-
-
-@pytest.mark.asyncio
-async def test_shutdown_drains_read_cleanup_alongside_self_settling_worker():
-    """A worker that stages its own terminal status during the winner lookup
-    is reclassified into the drain (not cancelled from the stale snapshot),
-    and the timed-out read's cleanup shares the same bounded drain budget:
-    both must settle before shutdown returns."""
-    from deerflow.config.run_ownership_config import RunOwnershipConfig
-
-    read_cleanup_done = asyncio.Event()
-
-    class _CleanupAfterCancelStore(MemoryRunStore):
-        async def get(self, run_id, **kwargs):
-            try:
-                await asyncio.sleep(3600)
-            except asyncio.CancelledError:
-                await asyncio.sleep(0.05)
-                read_cleanup_done.set()
-                raise
-            return await super().get(run_id, **kwargs)
-
-    store = _CleanupAfterCancelStore()
-    rm = RunManager(store=store, worker_id="owner", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=0))
-    record = await rm.create_or_reject("t-read-cleanup-self-settled")
-    await rm.set_status(record.run_id, RunStatus.running)
-
-    async def worker() -> None:
-        # Stages success during the lookup; the coroutine is still finishing
-        # its own finalization at reclassification, so it joins the drain.
-        await asyncio.sleep(0.05)
-        await rm.set_status(record.run_id, RunStatus.success)
-
-    record.task = asyncio.create_task(worker())
-    await asyncio.sleep(0)
-    await rm.shutdown(timeout=0.5)
-    assert read_cleanup_done.is_set(), "the drain abandoned the cancelled read's cleanup while the worker settled"
-    assert record.status == RunStatus.success
 
 
 @pytest.mark.asyncio

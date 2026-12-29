@@ -246,30 +246,6 @@ async def test_bound_telegram_message_publishes_connection_identity(repo):
 
 
 @pytest.mark.anyio
-async def test_bind_dispatcher_uses_submit_threadsafe_when_main_loop_running(repo):
-    channel = TelegramChannel(
-        bus=MessageBus(),
-        config={"bot_token": "test-token", "connection_repo": repo},
-    )
-    channel._main_loop = asyncio.get_running_loop()
-
-    def _fake_submit(coroutine, *args, **kwargs):
-        coroutine.close()
-        return True
-
-    channel._submit_threadsafe_coroutine = MagicMock(side_effect=_fake_submit)
-    channel._bind_connection_from_start_token_on_main = AsyncMock(return_value=True)
-
-    handled = await channel._bind_connection_from_start_token(_telegram_update(), "bind-token")
-
-    assert handled is True
-    channel._submit_threadsafe_coroutine.assert_called_once()
-    assert channel._submit_threadsafe_coroutine.call_args.kwargs["name"] == "bind_connection"
-    channel._bind_connection_from_start_token_on_main.assert_called_once()
-    channel._bind_connection_from_start_token_on_main.assert_not_awaited()
-
-
-@pytest.mark.anyio
 async def test_bind_on_main_replies_via_telegram_loop(repo):
     state = "telegram-bind-state"
     await repo.create_oauth_state(

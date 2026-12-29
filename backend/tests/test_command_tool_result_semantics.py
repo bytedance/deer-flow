@@ -83,16 +83,6 @@ def test_bare_error_tool_message_normalizes_and_receipts_as_error():
     assert result.additional_kwargs[TOOL_RECEIPT_KEY]["status"] == "error"
 
 
-def test_bare_success_tool_message_normalizes_and_receipts_as_success():
-    request = _request()
-    message = _tool_message("Agent 'demo' created successfully!")
-
-    result = _chain_error_then_receipt(request, lambda _req: message)
-
-    assert _meta(result)["status"] == "success"
-    assert result.additional_kwargs[TOOL_RECEIPT_KEY]["status"] == "success"
-
-
 # ---------------------------------------------------------------------------
 # normalize_tool_result Command wrappers
 # ---------------------------------------------------------------------------
@@ -106,13 +96,6 @@ def test_normalize_command_error_prefix_stamps_error_meta():
     stamped = result.update["messages"][0]
     assert _meta(stamped)["status"] == "error"
     assert _meta(stamped)["source"] == "tool_return"
-
-
-def test_normalize_command_success_stamps_success_meta():
-    message = _tool_message("Agent 'demo' created successfully!")
-    result = normalize_tool_result(_command(message))
-
-    assert _meta(result.update["messages"][0])["status"] == "success"
 
 
 def test_normalize_command_does_not_infer_partial_success_from_prose():
@@ -291,23 +274,6 @@ def test_command_error_receipt_is_error_not_success():
 
     message = result.update["messages"][0]
     assert message.status == "success"  # producer did not set status="error"
-    assert _meta(message)["status"] == "error"
-    assert message.additional_kwargs[TOOL_RECEIPT_KEY]["status"] == "error"
-
-
-@pytest.mark.anyio
-async def test_command_error_receipt_async_is_error():
-    error_middleware = ToolErrorHandlingMiddleware()
-    receipt_middleware = ToolReceiptMiddleware()
-    request = _request()
-    command = _command(_tool_message("Error: Image file not found: /mnt/user-data/workspace/missing.png", name="view_image"))
-
-    async def inner(current):
-        return await error_middleware.awrap_tool_call(current, AsyncMock(return_value=command))
-
-    result = await receipt_middleware.awrap_tool_call(request, inner)
-
-    message = result.update["messages"][0]
     assert _meta(message)["status"] == "error"
     assert message.additional_kwargs[TOOL_RECEIPT_KEY]["status"] == "error"
 

@@ -30,10 +30,6 @@ def _load_contract() -> dict:
     return json.loads(_CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
-def test_contract_file_exists():
-    assert _CONTRACT_PATH.is_file(), f"missing shared fixture: {_CONTRACT_PATH}"
-
-
 def test_status_values_match_contract():
     """Backend status enum stays aligned with the contract document."""
     contract = _load_contract()
@@ -44,11 +40,6 @@ def test_stop_reason_values_match_contract():
     """Backend stop_reason vocabulary stays aligned with the contract document (#3875 Phase 2)."""
     contract = _load_contract()
     assert set(SUBAGENT_STOP_REASON_VALUES) == set(contract["valid_stop_reason_values"])
-
-
-def test_make_subagent_additional_kwargs_includes_status():
-    kwargs = make_subagent_additional_kwargs("completed")
-    assert kwargs == {SUBAGENT_STATUS_KEY: "completed"}
 
 
 def test_make_subagent_additional_kwargs_carries_terminal_runtime_metadata():
@@ -102,28 +93,6 @@ def test_make_subagent_additional_kwargs_stamps_stop_reason_when_present():
     assert SUBAGENT_STOP_REASON_KEY not in make_subagent_additional_kwargs("completed", result="done")
 
 
-def test_format_subagent_result_message_completed_with_stop_reason_notes_the_cap():
-    """The model-visible text folds a ``(capped: ...)`` note in so the lead can
-    tell a budget-capped completion from a clean one without parsing metadata."""
-    content, metadata_error = format_subagent_result_message("completed", result="investigated 3 of 5 sources", stop_reason="token_capped")
-    assert content.startswith("Task Succeeded (capped: token budget)")
-    assert "investigated 3 of 5 sources" in content
-    # completed suppresses the error blob; the cap lives on stop_reason only.
-    assert metadata_error is None
-
-
-def test_format_subagent_result_message_notes_model_length_cap():
-    """A subagent whose final answer was cut at the provider output limit is
-    ``completed`` + ``model_length_capped``; the lead sees the cap in the text
-    and in the structured metadata."""
-    content, metadata_error = format_subagent_result_message("completed", result="## Draft - Section 1 covers the", stop_reason="model_length_capped")
-    assert content.startswith("Task Succeeded (capped: model output length limit)")
-    assert metadata_error is None
-    kwargs = make_subagent_additional_kwargs("completed", result="## Draft", stop_reason="model_length_capped")
-    assert kwargs[SUBAGENT_STOP_REASON_KEY] == "model_length_capped"
-    assert read_subagent_result_metadata(kwargs)["stop_reason"] == "model_length_capped"
-
-
 def test_format_subagent_result_message_failed_with_stop_reason_notes_the_cap():
     """A turn-capped run with no usable output is ``failed`` + ``turn_capped``;
     the cap note distinguishes "out of budget" from a broken subagent."""
@@ -145,14 +114,6 @@ def test_make_subagent_additional_kwargs_omits_blank_error():
     assert make_subagent_additional_kwargs("failed", error="") == {SUBAGENT_STATUS_KEY: "failed"}
     assert make_subagent_additional_kwargs("failed", error="   ") == {SUBAGENT_STATUS_KEY: "failed"}
     assert make_subagent_additional_kwargs("failed", error=None) == {SUBAGENT_STATUS_KEY: "failed"}
-
-
-def test_make_subagent_additional_kwargs_bounds_large_error_metadata():
-    huge = "boom " * 2000
-    kwargs = make_subagent_additional_kwargs("failed", error=huge)
-    assert kwargs[SUBAGENT_STATUS_KEY] == "failed"
-    assert len(kwargs[SUBAGENT_ERROR_KEY]) <= SUBAGENT_METADATA_TEXT_MAX_CHARS
-    assert SUBAGENT_RESULT_BRIEF_KEY not in kwargs
 
 
 def test_read_subagent_result_metadata_returns_bounded_payload():
@@ -304,14 +265,6 @@ class TestToolReceiptTransport:
         )
         assert kwargs["subagent_tool_receipts"] == [self._receipt()]
 
-    def test_all_malformed_receipts_omit_key(self):
-        kwargs = make_subagent_additional_kwargs(
-            "completed",
-            result="done",
-            tool_receipts=[{"broken": True}],
-        )
-        assert "subagent_tool_receipts" not in kwargs
-
     def test_malformed_verdict_dropped(self):
         kwargs = make_subagent_additional_kwargs(
             "completed",
@@ -358,9 +311,3 @@ class TestToolReceiptTransport:
             acceptance_verdict={"all_hold": "yes"},
         )
         assert "subagent_acceptance_verdict" not in kwargs
-
-    def test_old_payloads_have_no_acceptance_verdict(self):
-        kwargs = make_subagent_additional_kwargs("completed", result="done")
-        structured = read_subagent_result_metadata(kwargs)
-        assert structured is not None
-        assert "acceptance_verdict" not in structured

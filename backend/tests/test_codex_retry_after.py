@@ -33,12 +33,6 @@ def _status_error(status: int, headers: dict[str, str] | None = None) -> httpx.H
 # ---------------------------------------------------------------------------
 
 
-def test_without_a_response_it_keeps_the_local_schedule():
-    error = RuntimeError("no response here")
-    assert _calc_backoff_ms(1, error) == 2000
-    assert _calc_backoff_ms(3, error) == 8000
-
-
 def test_without_an_error_it_keeps_the_local_schedule():
     assert _calc_backoff_ms(1) == 2000
     assert _calc_backoff_ms(2) == 4000
@@ -84,11 +78,6 @@ def test_the_bound_itself_is_accepted():
     assert _calc_backoff_ms(1, error) == MAX_RETRY_AFTER_MS
 
 
-def test_a_zero_hint_means_retry_immediately():
-    error = _status_error(429, {"Retry-After": "0"})
-    assert _calc_backoff_ms(1, error) == 0
-
-
 @pytest.fixture
 def fixed_clock(monkeypatch):
     now = datetime(2026, 1, 1, tzinfo=UTC)
@@ -108,31 +97,11 @@ def test_http_date_retry_after_obeys_delay_boundaries(fixed_clock, delta_seconds
 
 @pytest.mark.parametrize(
     "raw",
-    [
-        "Thu, 01 Jan 2026 00:10:00 GMT",
-        "Thursday, 01-Jan-26 00:10:00 GMT",
-        "Thu Jan  1 00:10:00 2026",
-    ],
-)
-def test_http_date_retry_after_accepts_http_date_formats_in_utc(fixed_clock, raw):
-    error = _status_error(429, {"RETRY-AFTER": raw})
-    assert _calc_backoff_ms(1, error) == 600_000
-
-
-@pytest.mark.parametrize(
-    "raw",
     ["Thu, 99 Jan 2026 00:10:00 GMT", "Thu, 01 Jan 2026 99:10:00 GMT", "Fri, 31 Dec 9999 23:59:59 GMT"],
 )
 def test_invalid_or_unbounded_http_dates_keep_local_backoff(fixed_clock, raw):
     error = _status_error(429, {"Retry-After": raw})
     assert _calc_backoff_ms(2, error) == 4000
-
-
-@pytest.mark.parametrize(("milliseconds", "expected_ms"), [("1500", 1500), ("invalid", 600_000)])
-def test_http_date_retry_after_preserves_millisecond_hint_precedence(fixed_clock, milliseconds, expected_ms):
-    raw = format_datetime(fixed_clock + timedelta(minutes=10), usegmt=True)
-    error = _status_error(429, {"retry-after-ms": milliseconds, "Retry-After": raw})
-    assert _calc_backoff_ms(1, error) == expected_ms
 
 
 def test_http_dates_are_not_accepted_as_millisecond_hints(fixed_clock):

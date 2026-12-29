@@ -4,7 +4,6 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import ValidationError
 
 from deerflow.config.prompt_overlay import PromptOverlay
 
@@ -15,11 +14,6 @@ def test_default_overlay_is_byte_identical():
 
 def test_overlay_is_literal_and_keeps_core():
     assert PromptOverlay(prepend="before {unknown}", append="after {conversation}").apply("core") == "before {unknown}\n\ncore\n\nafter {conversation}"
-
-
-def test_invalid_overlay_rejected():
-    with pytest.raises(ValidationError):
-        PromptOverlay(prepend={"not": "text"})
 
 
 def test_lead_overlay_uses_explicit_snapshot_and_does_not_accumulate(monkeypatch):

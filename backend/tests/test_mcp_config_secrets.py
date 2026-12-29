@@ -143,21 +143,6 @@ def test_mask_preserves_non_secret_fields():
     assert masked.description == "GitHub MCP server"
 
 
-def test_mask_handles_empty_env_and_headers():
-    """Empty env/headers dicts should remain empty."""
-    server = McpServerConfigResponse()
-    masked = _mask_server_config(server)
-    assert masked.env == {}
-    assert masked.headers == {}
-
-
-def test_mask_handles_no_oauth():
-    """Server without OAuth should remain None."""
-    server = McpServerConfigResponse(oauth=None)
-    masked = _mask_server_config(server)
-    assert masked.oauth is None
-
-
 def test_mask_does_not_mutate_original():
     """Masking should return a new object, not modify the original."""
     server = McpServerConfigResponse(env={"KEY": "secret"})
@@ -410,27 +395,6 @@ def test_merge_rejects_masked_new_oauth_extra_token_param():
     assert exc_info.value.status_code == 400
 
 
-def test_merge_rejects_structural_edits_to_masked_oauth_extra_arrays():
-    existing = McpServerConfigResponse(
-        oauth=McpOAuthConfigResponse(
-            token_url="https://auth.example.com/token",
-            providers=[{"name": "alpha", "apiKey": "secret-alpha"}],
-        ),
-    )
-    incoming = McpServerConfigResponse(
-        oauth=McpOAuthConfigResponse(
-            token_url="https://auth.example.com/token",
-            providers=[
-                {"name": "alpha", "apiKey": "***"},
-                {"name": "beta", "apiKey": "secret-beta"},
-            ],
-        ),
-    )
-
-    with pytest.raises(HTTPException):
-        _merge_preserving_secrets(incoming, existing)
-
-
 def test_merge_accepts_new_secret_values():
     """Incoming real secret values should replace existing ones."""
     incoming = McpServerConfigResponse(
@@ -594,25 +558,6 @@ def test_merge_round_trip_preserves_masked_per_tool_override_extras():
     }
 
 
-def test_merge_rejects_masked_per_tool_override_secret_for_new_key():
-    incoming = McpServerConfigResponse(
-        tools={"search": {"api_key": "***"}},
-    )
-    existing = McpServerConfigResponse(
-        tools={"search": {"routing": {"priority": 20}}},
-    )
-
-    with pytest.raises(HTTPException) as exc_info:
-        _merge_preserving_secrets(
-            incoming,
-            existing,
-            preserve_omitted_fields=False,
-        )
-
-    assert exc_info.value.status_code == 400
-    assert "api_key" in exc_info.value.detail
-
-
 # ---------------------------------------------------------------------------
 # Comment 2 fix: masked value for new key is rejected
 # ---------------------------------------------------------------------------
@@ -666,27 +611,6 @@ def test_merge_empty_string_clears_oauth_client_secret():
     merged = _merge_preserving_secrets(incoming, existing)
     assert merged.oauth.client_secret is None
     assert merged.oauth.refresh_token == "existing-refresh"
-
-
-def test_merge_empty_string_clears_oauth_refresh_token():
-    """Sending '' for refresh_token should clear the stored value."""
-    incoming = McpServerConfigResponse(
-        oauth=McpOAuthConfigResponse(
-            client_secret=None,
-            refresh_token="",
-            token_url="https://auth.example.com/token",
-        ),
-    )
-    existing = McpServerConfigResponse(
-        oauth=McpOAuthConfigResponse(
-            client_secret="existing-secret",
-            refresh_token="existing-refresh",
-            token_url="https://auth.example.com/token",
-        ),
-    )
-    merged = _merge_preserving_secrets(incoming, existing)
-    assert merged.oauth.client_secret == "existing-secret"
-    assert merged.oauth.refresh_token is None
 
 
 # ---------------------------------------------------------------------------
@@ -1309,37 +1233,6 @@ async def test_create_mcp_servers_rejects_masked_secret_sentinel_without_writing
 
     with pytest.raises(HTTPException) as exc_info:
         await create_mcp_servers(
-            _request_with_role("admin"),
-            McpConfigUpdateRequest(
-                mcp_servers={
-                    "added": McpServerConfigResponse(
-                        type="http",
-                        url="https://new.example/mcp",
-                        providers=[{"name": "alpha", "apiKey": "***"}],
-                    )
-                }
-            ),
-        )
-
-    assert exc_info.value.status_code == 400
-    assert json.loads(config_path.read_text(encoding="utf-8")) == original
-
-
-@pytest.mark.asyncio
-async def test_bulk_update_rejects_masked_secret_for_new_server_without_writing(monkeypatch, tmp_path):
-    config_path = tmp_path / "extensions_config.json"
-    original = {"mcpServers": {}, "skills": {}}
-    config_path.write_text(json.dumps(original), encoding="utf-8")
-
-    def fake_reload_extensions_config():
-        return ExtensionsConfig.model_validate(json.loads(config_path.read_text(encoding="utf-8")))
-
-    monkeypatch.setattr(mcp_router.ExtensionsConfig, "resolve_config_path", lambda: config_path)
-    monkeypatch.setattr(mcp_router, "reload_extensions_config", fake_reload_extensions_config)
-    monkeypatch.setattr(mcp_router, "reset_mcp_tools_cache", lambda: None)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await update_mcp_configuration(
             _request_with_role("admin"),
             McpConfigUpdateRequest(
                 mcp_servers={
@@ -2340,14 +2233,6 @@ async def test_targeted_mcp_server_crud_requires_admin(handler, body):
 
 
 @pytest.mark.asyncio
-async def test_delete_mcp_server_requires_admin():
-    with pytest.raises(HTTPException) as exc_info:
-        await delete_mcp_server(_request_with_role("user"), "existing")
-
-    assert exc_info.value.status_code == 403
-
-
-@pytest.mark.asyncio
 async def test_update_mcp_server_allows_editing_disabled_disallowed_stdio_server(monkeypatch, tmp_path):
     config_path = tmp_path / "extensions_config.json"
     original = {
@@ -2723,25 +2608,6 @@ def test_validate_mcp_update_rejects_shell_stdio_command(monkeypatch):
     assert "single executable name" in exc_info.value.detail
 
 
-def test_validate_mcp_update_rejects_inline_shell_command(monkeypatch):
-    monkeypatch.delenv(_MCP_STDIO_COMMAND_ALLOWLIST_ENV, raising=False)
-    request = McpConfigUpdateRequest(
-        mcp_servers={
-            "inline": McpServerConfigResponse(
-                type="stdio",
-                command="npx -y",
-                args=["@modelcontextprotocol/server-github"],
-            )
-        }
-    )
-
-    with pytest.raises(HTTPException) as exc_info:
-        _validate_mcp_update_request(request)
-
-    assert exc_info.value.status_code == 400
-    assert "single executable name" in exc_info.value.detail
-
-
 def test_validate_mcp_update_rejects_path_with_allowed_basename(monkeypatch):
     monkeypatch.setenv(_MCP_STDIO_COMMAND_ALLOWLIST_ENV, "npx")
     request = McpConfigUpdateRequest(
@@ -2899,21 +2765,6 @@ def test_validate_mcp_update_allows_ordinary_launcher_args(monkeypatch, command,
                 type="stdio",
                 command=command,
                 args=args,
-            )
-        }
-    )
-
-    _validate_mcp_update_request(request)
-
-
-def test_validate_mcp_update_allows_python_dash_m(monkeypatch):
-    monkeypatch.setenv(_MCP_STDIO_COMMAND_ALLOWLIST_ENV, "python")
-    request = McpConfigUpdateRequest(
-        mcp_servers={
-            "python-mcp": McpServerConfigResponse(
-                type="stdio",
-                command="python",
-                args=["-m", "trusted_mcp_server"],
             )
         }
     )

@@ -69,17 +69,6 @@ def test_json_file_is_checked_explicitly(tmp_path):
     assert verdict["all_hold"] is True
 
 
-@pytest.mark.parametrize("content", [b"NaN", b"Infinity", b"-Infinity", b'{"value": NaN}'])
-def test_nonstandard_constants_do_not_hold(tmp_path, content):
-    (tmp_path / "report.json").write_bytes(content)
-    verdict = check_acceptance_criteria(
-        ["file:report.json json-valid"],
-        runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}),
-        thread_data={"workspace_path": str(tmp_path)},
-    )
-    assert (verdict["leaves"][0]["checked"], verdict["leaves"][0]["holds"]) == (True, False)
-
-
 @pytest.fixture
 def remote_sandbox(tmp_path, monkeypatch):
     if sys.platform != "linux":
@@ -175,15 +164,6 @@ def test_json_keys_and_csv_columns_keep_quoted_operator_tokens_literal(tmp_path)
     ]
 
 
-def test_json_keys_accepts_line_breaks_in_key_array(check_file):
-    payload = json.dumps(["summary", "expectations"], indent=2)
-    criterion = f"file:report.json json-keys:{payload}"
-
-    assert parse_file_criterion(criterion) == ("file_json_keys", "report.json")
-    leaf = check_file(b'{"summary":"ok","expectations":[]}', criterion=criterion)["leaves"][0]
-    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_json_keys", True, True)
-
-
 def test_json_keys_reports_sorted_missing_key_names_and_bounds_detail(check_file):
     criterion = 'file:report.json json-keys:["summary","expectations","present"]'
     leaf = check_file(b'{"present":true}', criterion=criterion)["leaves"][0]
@@ -215,11 +195,6 @@ def test_invalid_complete_json_does_not_hold(check_file, content):
 def test_byte_limit(check_file, size, checked, holds):
     verdict = check_file(b'"' + b"x" * (size - 2) + b'"')
     assert (verdict["leaves"][0]["checked"], verdict["leaves"][0]["holds"]) == (checked, holds)
-
-
-def test_multibyte_content_counts_bytes(check_file):
-    verdict = check_file(('"' + "中" * 16_667 + '"').encode())
-    assert verdict["leaves"][0]["checked"] is False
 
 
 def test_missing_file_is_negative(check_file):

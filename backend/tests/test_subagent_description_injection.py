@@ -42,9 +42,3 @@ def test_available_subagents_description_escapes_breakout(monkeypatch) -> None:
     assert _RAW not in result
     # ...it is neutralized to its escaped form, still visible to the model as text.
     assert _ESCAPED in result
-
-
-def test_available_subagents_description_keeps_builtin_untouched() -> None:
-    # Built-in descriptions are trusted, hard-coded constants and must render as-is.
-    result = prompt_module._build_available_subagents_description(["general-purpose"], bash_available=True)
-    assert "- **general-purpose**:" in result

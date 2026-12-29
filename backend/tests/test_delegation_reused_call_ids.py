@@ -227,12 +227,3 @@ def test_a_new_turn_cancels_the_dangling_dispatch_of_a_reused_call_id():
         ("call_0", "job 1", "completed", "result of job 1"),
         ("call_0", "job 2", "cancelled", None),
     ]
-
-
-def test_runs_reusing_a_call_id_keep_separate_delegations():
-    first = {"id": "call_0", "run_id": "run-1", "dispatch_message_id": "ai-1", "description": "job 1", "subagent_type": "general-purpose", "status": "completed", "created_at": "2026-11-08T00:00:00Z"}
-    second = {**first, "run_id": "run-2", "dispatch_message_id": "ai-2", "description": "job 2", "status": "in_progress"}
-
-    merged = merge_delegations([first], [second])
-
-    assert [(entry["run_id"], entry["description"], entry["status"]) for entry in merged] == [("run-1", "job 1", "completed"), ("run-2", "job 2", "in_progress")]

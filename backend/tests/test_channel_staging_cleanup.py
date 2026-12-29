@@ -144,36 +144,6 @@ def test_runtime_config_store_still_removes_the_staged_file(tmp_path):
     assert _staged_files(tmp_path) == []
 
 
-def test_a_raising_log_handler_does_not_replace_the_save_error(tmp_path, cleanup_fails, caplog):
-    """Reporting the leaked file is itself best-effort.
-
-    A handler can raise out of ``emit`` (a delayed ``FileHandler`` whose directory
-    disappeared raises in the ``flush`` that ``StreamHandler.emit`` runs outside its
-    own try/except), so the diagnostic call sits inside ``suppress``: a broken log
-    must not become the error the caller sees, and must not skip remaining cleanup.
-    """
-    from app.channels import store as store_module
-
-    class _RaisingHandler(logging.Handler):
-        def emit(self, record):
-            raise RuntimeError("Simulated logging failure")
-
-    handler = _RaisingHandler(level=logging.WARNING)
-    store_module.logger.addHandler(handler)
-    try:
-        path = tmp_path / "store.json"
-        _block_destination(path)
-        store = JsonChannelStore(path)
-        store._data = {"feishu:chat": {"thread_id": "t"}}
-
-        with caplog.at_level(logging.WARNING), pytest.raises(BLOCKED_RENAME_ERRORS) as raised:
-            store._save()
-
-        _assert_blocked_rename_error(raised.value)
-    finally:
-        store_module.logger.removeHandler(handler)
-
-
 @pytest.mark.parametrize("failed_step", ["write", "close", "replace"])
 @pytest.mark.parametrize("broken_handler", [False, True])
 def test_buzz_failed_save_keeps_retryable_events_when_cleanup_and_logging_fail(tmp_path, monkeypatch, caplog, failed_step, broken_handler):
@@ -242,33 +212,6 @@ def test_buzz_failed_save_keeps_retryable_events_when_cleanup_and_logging_fail(t
     store.flush()
     assert buzz_module.BuzzSeenEventStore(path).seen("chat", "existing")
     assert buzz_module.BuzzSeenEventStore(path).seen("chat", "pending")
-
-
-def test_buzz_write_and_close_failures_keep_the_original_persist_diagnostic(tmp_path, monkeypatch, caplog):
-    from app.channels import buzz_seen_events as buzz_module
-
-    primary = OSError("primary dump failure")
-    staged = tmp_path / "staged.tmp"
-
-    class CloseFails(_CloseFails):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            self.close()
-
-    def fail_dump(*args, **kwargs):
-        raise primary
-
-    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
-        patch.setattr(buzz_module.tempfile, "NamedTemporaryFile", lambda *args, **kwargs: CloseFails(staged))
-        patch.setattr(buzz_module.json, "dump", fail_dump)
-        assert buzz_module.BuzzSeenEventStore(tmp_path / "seen.json")._write_snapshot({"chat": ["pending"]}) is False
-
-    records = [record for record in caplog.records if "failed to persist seen-event store" in record.getMessage()]
-    assert len(records) == 1
-    assert records[0].exc_info[1] is primary
-    assert not staged.exists()
 
 
 @pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])

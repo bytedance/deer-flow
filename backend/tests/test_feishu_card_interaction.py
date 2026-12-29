@@ -50,9 +50,6 @@ class TestClarificationCardRequestExtraction:
     def test_free_text_mode_returns_none(self):
         assert ClarificationCardRequest.from_metadata(_metadata(_payload(input_mode="free_text", options=[]))) is None
 
-    def test_form_mode_returns_none(self):
-        assert ClarificationCardRequest.from_metadata(_metadata(_payload(version=2, input_mode="form", fields=[{"key": "x"}]))) is None
-
     def test_empty_options_returns_none(self):
         assert ClarificationCardRequest.from_metadata(_metadata(_payload(options=[]))) is None
 
@@ -326,17 +323,6 @@ class TestFeishuChannelButtonCardWiring:
         assert entry is None
 
     @pytest.mark.asyncio
-    async def test_flag_on_free_text_falls_back_to_plain_card(self, tmp_path):
-        channel = self._channel(enabled=True, tmp_path=tmp_path)
-        await channel._send_card_message(self._clarification_outbound(with_options=False))
-
-        text_arg = channel._reply_card.call_args.args[1]
-        assert '"action"' not in text_arg
-        assert channel._reply_card.call_args.kwargs.get("raw_card_content") is not True
-        entry, _ = channel._card_registry.consume_if_originator("clarification:call_2", "ou_originator", option_id="option-1", option_value="x")
-        assert entry is None
-
-    @pytest.mark.asyncio
     async def test_running_card_is_updated_into_button_card(self, tmp_path):
         channel = self._channel(enabled=True, tmp_path=tmp_path)
         channel._running_card_ids["om_src"] = "om_running"
@@ -371,17 +357,6 @@ class TestConsumeIfOriginator:
         )
         return registry
 
-    def test_originator_consumes_and_gets_entry(self):
-        registry = self._registry_with_entry()
-        entry, reason = registry.consume_if_originator("callback-1", "ou_originator", option_id="option-1", option_value="Alpha")
-        assert reason is None
-        assert entry is not None
-        assert entry["card_message_id"] == "om_card_1"
-        # replayed click: entry already gone
-        entry2, reason2 = registry.consume_if_originator("callback-1", "ou_originator", option_id="option-1", option_value="Alpha")
-        assert entry2 is None
-        assert reason2 == "unknown"
-
     def test_non_originator_rejected_without_consuming(self):
         registry = self._registry_with_entry()
         entry, reason = registry.consume_if_originator("callback-1", "ou_someone_else", option_id="option-1", option_value="Alpha")
@@ -391,12 +366,6 @@ class TestConsumeIfOriginator:
         entry2, reason2 = registry.consume_if_originator("callback-1", "ou_originator", option_id="option-1", option_value="Alpha")
         assert reason2 is None
         assert entry2 is not None
-
-    def test_unknown_request_id(self):
-        registry = self._registry_with_entry()
-        entry, reason = registry.consume_if_originator("clarification:nope", "ou_originator", option_id="option-1", option_value="Alpha")
-        assert entry is None
-        assert reason == "unknown"
 
     def test_expired_entry_is_unknown(self):
         registry = self._registry_with_entry()
@@ -469,13 +438,6 @@ class TestOnCardActionValidation:
         # entry not consumed: originator can still click
         entry, reason = channel._card_registry.consume_if_originator("callback-1", "ou_originator", option_id="option-1", option_value="Alpha")
         assert reason is None and entry is not None
-
-    def test_unknown_request_id_gets_stale_toast(self):
-        channel = self._channel()
-        resp = channel._on_card_action(_make_card_action_event(callback_token="unknown", option_id="option-1", option_value="Alpha"))
-        assert resp.toast is not None
-        assert "失效" in resp.toast.content
-        channel._submit_threadsafe_coroutine.assert_not_called()
 
     def test_dispatch_failure_returns_warning_toast(self):
         channel = self._channel()

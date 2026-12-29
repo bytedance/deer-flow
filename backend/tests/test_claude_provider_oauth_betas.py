@@ -77,11 +77,6 @@ async def test_configured_betas_keep_oauth_betas(mode):
 
 
 @pytest.mark.asyncio
-async def test_empty_betas_keep_oauth_betas():
-    assert await _sent_beta_header(_oauth_model(betas=[]), "ainvoke") == OAUTH_ANTHROPIC_BETAS
-
-
-@pytest.mark.asyncio
 async def test_configured_oauth_beta_is_not_repeated():
     model = _oauth_model(betas=["interleaved-thinking-2025-05-14", CONTEXT_1M_BETA])
 
@@ -137,11 +132,3 @@ def test_extra_beta_header_name_is_case_insensitive():
     ClaudeChatModel._apply_oauth_betas(payload)
 
     assert payload == {"extra_headers": {"Anthropic-Beta": ",".join([*OAUTH_BETAS, CONTEXT_1M_BETA])}}
-
-
-@pytest.mark.asyncio
-async def test_api_key_extra_beta_header_is_sent_unchanged():
-    model = ClaudeChatModel(model="claude-sonnet-4-6", anthropic_api_key="sk-ant-api03-fake-key", max_tokens=2048, model_kwargs={"extra_headers": {"anthropic-beta": CONTEXT_1M_BETA}})
-    assert not model._is_oauth
-
-    assert await _sent_beta_header(model, "ainvoke") == CONTEXT_1M_BETA

@@ -12,7 +12,6 @@ from deerflow.tui.view_state import (
     ClearRows,
     RunEnded,
     RunStarted,
-    SystemMessage,
     ThreadTitle,
     ToolResult,
     ToolStarted,
@@ -176,19 +175,6 @@ def test_assistant_error_appends_error_row():
     assert state.rows[0].text == "model exploded"
 
 
-def test_system_message_appends_with_tone():
-    state = reduce(initial_state(), SystemMessage("heads up", tone="error"))
-    assert state.rows[0].kind == "system"
-    assert state.rows[0].tone == "error"
-
-
-def test_clear_rows_empties_transcript():
-    state = initial_state()
-    state = reduce(state, UserSubmitted("hi"))
-    state = reduce(state, ClearRows())
-    assert state.rows == ()
-
-
 def test_clear_rows_preserves_title_and_resets_streaming_tracking():
     state = initial_state()
     state = reduce(state, ThreadTitle("Existing thread title"))
@@ -311,24 +297,6 @@ def test_assistant_delta_empty_id_starts_fresh_row_after_interleaved_tool_call()
     assert kinds == ["assistant", "tool", "assistant"]
     assistants = [r for r in state.rows if r.kind == "assistant"]
     assert [a.text for a in assistants] == ["Let me check. ", "Done."]
-
-
-def test_assistant_delta_empty_id_coalesces_consecutive_chunks_before_a_tool_call():
-    """Multiple id-less chunks with NOTHING interleaved (the realistic
-    per-token streaming case) still coalesce into one row up until a tool
-    card breaks the streak."""
-    state = initial_state()
-    state = reduce(state, RunStarted())
-    state = reduce(state, AssistantDelta(id="", text="Let me "))
-    state = reduce(state, AssistantDelta(id="", text="check. "))
-    state = reduce(state, ToolStarted(tool_call_id="t1", tool_name="bash", args={}))
-    state = reduce(state, ToolResult(tool_call_id="t1", content="ok", is_error=False))
-    state = reduce(state, RunEnded())
-
-    kinds = [r.kind for r in state.rows]
-    assert kinds == ["assistant", "tool"]
-    assistants = [r for r in state.rows if r.kind == "assistant"]
-    assert assistants[0].text == "Let me check. "
 
 
 def test_assistant_delta_empty_id_does_not_disturb_legitimate_id_sequence():

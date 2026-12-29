@@ -1654,36 +1654,6 @@ async def test_persist_goal_evaluation_does_not_regress_continuation_count_on_ra
 
 
 @pytest.mark.asyncio
-async def test_persist_goal_evaluation_no_race_uses_caller_count():
-    """When no racing continuation exists, the caller's continuation_count is used."""
-    checkpointer = InMemorySaver()
-    thread_id = "no-race-thread"
-    await _seed_goal_thread(checkpointer, thread_id=thread_id, goal_text="No race test")
-    existing_goal = await read_thread_goal(checkpointer, thread_id)
-    assert existing_goal is not None
-
-    bridge = _CollectingBridge()
-    result = await worker._persist_goal_evaluation(
-        bridge=bridge,
-        checkpointer=checkpointer,
-        thread_id=thread_id,
-        run_id="run-normal",
-        goal=existing_goal,
-        evaluation=GoalEvaluation(
-            satisfied=False,
-            blocker="goal_not_met_yet",
-            reason="More work.",
-            evidence_summary="Work.",
-        ),
-        no_progress_count=1,
-        continuation_count=1,  # 0 + 1 = 1
-    )
-
-    assert result is not None
-    assert result["continuation_count"] == 1
-
-
-@pytest.mark.asyncio
 async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypatch):
     class FakeAgent:
         def __init__(self) -> None:

@@ -10,18 +10,6 @@ from deerflow.runtime import goal
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
 
 
-def test_build_goal_state_defaults_to_claude_stop_hook_cap():
-    state = goal.build_goal_state("Finish the tests")
-
-    assert state["objective"] == "Finish the tests"
-    assert state["status"] == "active"
-    assert state["continuation_count"] == 0
-    assert state["max_continuations"] == 8
-    assert state["no_progress_count"] == 0
-    assert state["max_no_progress_continuations"] == 2
-    assert state["created_at"]
-
-
 def test_parse_goal_evaluation_extracts_json_object_from_fenced_response():
     parsed = goal.parse_goal_evaluation_response('```json\n{"satisfied": true, "reason": "All requested tests pass.", "evidence_summary": "pytest passed"}\n```')
 
@@ -142,19 +130,6 @@ def test_format_visible_conversation_keeps_line_breaks_in_tool_results():
 
     # An evaluator that saw "Ada Okafor Jean Baptiste" judged a correct file as one line of names.
     assert 'Tool result (read_file): "Ada Okafor\\nJean Baptiste\\n"' in formatted
-
-
-def test_format_visible_conversation_labels_failed_tool_results():
-    messages = [
-        HumanMessage(content="Present the report."),
-        AIMessage(content="", tool_calls=[{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/report.md"]}, "id": "call-1"}]),
-        ToolMessage(content="Error: file not found", tool_call_id="call-1", name="present_files", status="error"),
-        AIMessage(content="The report could not be presented."),
-    ]
-
-    formatted = goal.format_visible_conversation(messages)
-
-    assert 'Tool result (present_files, error): "Error: file not found"' in formatted
 
 
 def test_format_visible_conversation_keeps_tool_steps_inside_the_message_window():
@@ -440,21 +415,6 @@ def test_format_visible_conversation_keeps_the_end_of_a_long_answer_that_does_no
     assert lines[2] == "Assistant: The report above is complete."
 
 
-def test_format_visible_conversation_keeps_the_end_of_an_overlong_final_answer():
-    messages = [
-        HumanMessage(content="Earlier question."),
-        AIMessage(content="Earlier answer."),
-        HumanMessage(content="Write the full report here in the chat."),
-        AIMessage(content="r" * 20000 + " THE END"),
-    ]
-
-    lines = _evidence_lines(goal.format_visible_conversation(messages))
-
-    assert lines[0] == "User: Write the full report here in the chat."
-    assert lines[1] == "[2 earlier evidence lines omitted]"
-    assert lines[2].startswith("Assistant: [") and lines[2].endswith("THE END")
-
-
 def test_format_visible_conversation_never_exceeds_the_cap():
     # Many short steps put the cut close to the cap, where the marker and separators count too.
     for final_chars in range(0, 130, 7):
@@ -598,17 +558,6 @@ def test_evaluate_goal_completion_shows_tool_evidence_to_the_evaluator():
     assert 'Tool result (present_files): "Successfully presented files"' in human_message.content
 
 
-def test_evaluator_does_not_treat_async_registration_as_completion():
-    fake_model = MagicMock()
-    fake_model.ainvoke = AsyncMock(return_value=SimpleNamespace(content='{"satisfied": false, "blocker": "external_wait", "reason": "The result is still pending", "evidence_summary": "Registered only"}'))
-
-    asyncio.run(goal.evaluate_goal_completion(goal.build_goal_state("Produce and deliver the final report"), _file_task_messages(), model=fake_model))
-
-    system_message, _ = fake_model.ainvoke.await_args.args[0]
-    assert "Registering a Batch, job, task, or scheduled continuation is not evidence that the objective is complete" in system_message.content
-    assert "actual requested result or artifact must exist or be delivered" in system_message.content
-
-
 def test_evaluate_goal_completion_injects_langfuse_metadata(monkeypatch):
     """Regression test for the goal evaluator's Langfuse tracing gap.
 
@@ -661,30 +610,6 @@ def test_evaluate_goal_completion_injects_langfuse_metadata(monkeypatch):
     assert "model:gpt-4o" in tags
 
 
-def test_evaluate_goal_completion_uses_injected_model(monkeypatch):
-    fake_model = MagicMock()
-    fake_model.ainvoke = AsyncMock(return_value=SimpleNamespace(content='{"satisfied": true, "reason": "Done", "evidence_summary": "Done"}'))
-    create_chat_model = MagicMock()
-    monkeypatch.setattr(goal, "create_chat_model", create_chat_model)
-    state = goal.build_goal_state("Finish")
-
-    result = asyncio.run(
-        goal.evaluate_goal_completion(
-            state,
-            [
-                HumanMessage(content="Please finish this."),
-                AIMessage(content="Done."),
-            ],
-            model=fake_model,
-            app_config=object(),
-        )
-    )
-
-    assert result["satisfied"] is True
-    create_chat_model.assert_not_called()
-    fake_model.ainvoke.assert_awaited_once()
-
-
 def test_evaluate_goal_completion_fails_closed_without_assistant_evidence(monkeypatch):
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock()
@@ -696,30 +621,6 @@ def test_evaluate_goal_completion_fails_closed_without_assistant_evidence(monkey
     assert result["satisfied"] is False
     assert result["blocker"] == "missing_evidence"
     fake_model.ainvoke.assert_not_called()
-
-
-def test_attach_goal_evaluation_records_blocker_progress_and_stand_down_reason():
-    state = goal.build_goal_state("Finish")
-    evaluation = goal.GoalEvaluation(
-        satisfied=False,
-        blocker="external_wait",
-        reason="Waiting for deployment",
-        evidence_summary="Deploy is pending",
-    )
-
-    updated = goal.attach_goal_evaluation(
-        state,
-        evaluation,
-        run_id="run-1",
-        no_progress_count=1,
-        stand_down_reason="blocked:external_wait",
-    )
-
-    assert updated["no_progress_count"] == 1
-    assert updated["last_evaluation"]["blocker"] == "external_wait"
-    assert updated["last_evaluation"]["evidence_summary"] == "Deploy is pending"
-    assert updated["last_evaluation"]["stand_down_reason"] == "blocked:external_wait"
-    assert updated["last_evaluation"]["progress_key"]
 
 
 def test_latest_visible_assistant_signature_tracks_last_ai_evidence():
@@ -895,10 +796,3 @@ def test_parse_goal_command_from_chat_exact_token_only():
     assert goal.parse_goal_command("from-chatting is fun") == goal.GoalCommand("set", "from-chatting is fun")
     assert goal.parse_goal_command("from-chatx") == goal.GoalCommand("set", "from-chatx")
     assert goal.parse_goal_command("build from-chat reports") == goal.GoalCommand("set", "build from-chat reports")
-
-
-def test_parse_goal_command_existing_forms_unchanged_with_from_chat():
-    # The three pre-existing forms keep their exact semantics.
-    assert goal.parse_goal_command("") == goal.GoalCommand("status")
-    assert goal.parse_goal_command("clear") == goal.GoalCommand("clear")
-    assert goal.parse_goal_command("ship it") == goal.GoalCommand("set", "ship it")

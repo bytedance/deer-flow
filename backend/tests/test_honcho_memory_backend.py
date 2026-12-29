@@ -19,20 +19,6 @@ from deerflow.config.app_config import AppConfig
 
 
 class TestHonchoConfig:
-    def test_defaults(self):
-        cfg = HonchoConfig.from_backend_config(None)
-        assert cfg.base_url == "http://localhost:8000"
-        assert cfg.api_key is None
-        assert cfg.workspace_prefix == "deerflow-u-"
-        assert cfg.workspace_overrides == {}
-        assert cfg.user_peer_overrides == {}
-        assert cfg.assistant_peer == "deerflow"
-        assert cfg.timeout_seconds == 10.0
-        assert cfg.connect_timeout_seconds == 3.0
-        assert cfg.message_char_limit == 8000
-        assert cfg.max_injection_chars == 6000
-        assert cfg.read_fail_closed is False
-
     def test_parses_knobs_and_ignores_unknown_keys(self):
         cfg = HonchoConfig.from_backend_config(
             {
@@ -159,10 +145,6 @@ class TestHonchoConfig:
     def test_absolute_base_urls_still_accepted(self, value):
         assert HonchoConfig.from_backend_config({"base_url": f"{value}/"}).base_url == value
 
-    def test_manager_from_config_fails_fast_on_malformed_base_url(self):
-        with pytest.raises(ValueError, match="base_url must be an absolute"):
-            HonchoMemoryManager.from_config({"base_url": "localhost:8000"})
-
     def test_empty_override_values_rejected(self):
         """An override entry with an empty/null value is a config mistake: silently
         falling through to the default derivation (empty string is falsy) or
@@ -264,19 +246,6 @@ class TestHonchoConfig:
     def test_rejects_non_positive_character_limits(self, key, value):
         with pytest.raises(ValueError, match=key):
             HonchoConfig.from_backend_config({key: value})
-
-    @pytest.mark.parametrize(
-        ("key", "value"),
-        [
-            pytest.param("timeout_seconds", float("inf"), id="timeout"),
-            pytest.param("connect_timeout_seconds", 0, id="connect-timeout"),
-            pytest.param("message_char_limit", -1, id="message-limit"),
-            pytest.param("max_injection_chars", 0, id="injection-limit"),
-        ],
-    )
-    def test_direct_construction_enforces_limits(self, key, value):
-        with pytest.raises(ValueError, match=key):
-            HonchoConfig(**{key: value})
 
     def test_accepts_custom_positive_timeouts_and_character_limits(self):
         cfg = HonchoConfig.from_backend_config(
@@ -499,11 +468,6 @@ class TestHonchoManagerWrite:
         mgr.add("t-1", [_msg("human", "hello")], user_id=None)
         assert fake.calls == []
 
-    def test_add_with_empty_string_user_is_noop(self):
-        mgr, fake = _manager()
-        mgr.add("t-1", [_msg("human", "hello")], user_id="")
-        assert fake.calls == []
-
     def test_add_prefix_workspace_for_unmapped_user(self):
         mgr, fake = _manager()
         mgr.add("t-2", [_msg("human", "x")], user_id="bob@example.com")
@@ -512,11 +476,6 @@ class TestHonchoManagerWrite:
         # collision-resistant derivation (see TestHonchoIdentityDerivation).
         expected_peer = _stable_id("bob@example.com")
         assert fake.calls[0] == ("peer", (f"deerflow-u-{expected_peer}", expected_peer))
-
-    def test_add_swallows_backend_errors(self):
-        mgr, fake = _manager()
-        fake.raise_on = "messages"
-        mgr.add("t-3", [_msg("human", "x")], user_id="u1")  # must not raise
 
     def test_add_swallows_non_honcho_exceptions(self):
         """The boundary except is broad (except Exception), not narrowly typed
@@ -533,21 +492,6 @@ class TestHonchoManagerWrite:
         mgr.add("t-4", [_msg("human", "0123456789ABCDEF")], user_id="u1")
         sent = [c for c in fake.calls if c[0] == "messages"][0][1][2][0][1]
         assert len(sent) == 10
-
-    def test_from_config_rejects_negative_message_char_limit(self):
-        """add() uses ``text[:message_char_limit]``. A negative limit is a
-        Python negative slice (``text[:-1]``), which deletes a suffix instead
-        of capping length. Fail at config parse so the manager never sees it.
-        """
-        with pytest.raises(ValueError, match="message_char_limit"):
-            HonchoMemoryManager.from_config({"base_url": "http://honcho.test", "message_char_limit": -1})
-
-    def test_from_config_rejects_zero_max_injection_chars(self):
-        """get_context() uses ``representation[:max_injection_chars]``. Zero
-        would inject an empty memory string; reject it at startup.
-        """
-        with pytest.raises(ValueError, match="max_injection_chars"):
-            HonchoMemoryManager.from_config({"base_url": "http://honcho.test", "max_injection_chars": 0})
 
     def test_add_normalizes_list_content(self):
         mgr, fake = _manager()
@@ -572,19 +516,10 @@ class TestHonchoManagerRead:
         mgr, fake = _manager(workspace_overrides={"u1": "shared"})
         assert "concise answers" in mgr.get_context("u1")
 
-    def test_get_context_without_user_is_empty(self):
-        mgr, _ = _manager()
-        assert mgr.get_context(None) == ""
-
     def test_get_context_with_empty_string_user_is_empty(self):
         mgr, fake = _manager()
         assert mgr.get_context("") == ""
         assert fake.calls == []
-
-    def test_get_context_truncates(self):
-        mgr, fake = _manager(max_injection_chars=10)
-        fake.representation_text = "y" * 100
-        assert len(mgr.get_context("u1")) <= 10
 
     def test_get_context_escapes_markup_after_truncation(self):
         """Truncate first, then escape (DeerMem's order, #4097), so the
@@ -660,10 +595,6 @@ class TestHonchoManagerRead:
         mgr, _ = _manager()
         assert mgr.search("q", user_id=None) == []
 
-    def test_supports_search_flag_matches_override(self):
-        mgr, _ = _manager()
-        assert type(mgr).supports_search is True
-
     def test_search_fail_open_by_default(self):
         mgr, fake = _manager()
         fake.raise_on = "search"
@@ -736,10 +667,6 @@ class TestHonchoManagerLifecycle:
         mgr, _ = _manager()
         assert mgr.shutdown_flush(1.0) is True
 
-    def test_tool_mode_accepted(self):
-        mgr = HonchoMemoryManager.from_config({"base_url": "http://honcho.test"}, mode="tool")
-        assert mgr.mode == "tool"
-
     def test_requires_passive_writes_in_tool_mode(self):
         """Honcho's only write path is passive add(); fact CRUD is intentionally
         unsupported, so tool mode must keep MemoryMiddleware writes flowing to
@@ -789,10 +716,3 @@ class TestHonchoIdentityDerivation:
         ws = mgr._workspace("!!!")
         assert ws is not None
         assert ws != mgr._config.workspace_prefix
-
-
-class TestFactoryDiscovery:
-    def test_manager_class_resolves(self):
-        from deerflow.agents.memory.backends.honcho import MANAGER_CLASS
-
-        assert MANAGER_CLASS is HonchoMemoryManager

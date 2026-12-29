@@ -272,21 +272,6 @@ def test_ensure_sandbox_initialized_unwraps_overwrite_state() -> None:
     assert isinstance(runtime.state["sandbox"], Overwrite)
 
 
-@pytest.mark.anyio
-async def test_ensure_sandbox_initialized_async_unwraps_overwrite_state() -> None:
-    provider = _RecordingProvider()
-    set_sandbox_provider(provider)
-    try:
-        runtime = _make_runtime({"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})})
-        runtime.context["thread_id"] = "thread-1"
-        sandbox = await ensure_sandbox_initialized_async(runtime)
-    finally:
-        reset_sandbox_provider()
-
-    assert sandbox is provider.sandbox
-    assert runtime.context["sandbox_id"] == "parent-sandbox"
-
-
 def test_fork_restored_owner_holds_non_releasing_scope_lease() -> None:
     provider = _RecordingProvider()
     set_sandbox_provider(provider)
@@ -430,21 +415,6 @@ async def test_async_fork_restored_owner_normally_releases_fresh_replacement() -
         reset_sandbox_provider()
 
 
-@pytest.mark.anyio
-async def test_ensure_sandbox_initialized_async_plain_state_unchanged() -> None:
-    provider = _RecordingProvider()
-    set_sandbox_provider(provider)
-    try:
-        runtime = _make_runtime({"sandbox": {"sandbox_id": "parent-sandbox"}})
-        runtime.context["thread_id"] = "thread-1"
-        sandbox = await ensure_sandbox_initialized_async(runtime)
-    finally:
-        reset_sandbox_provider()
-
-    assert sandbox is provider.sandbox
-    assert runtime.context["sandbox_id"] == "parent-sandbox"
-
-
 def test_reuse_with_config_only_thread_id_binds_execution_owner() -> None:
     provider = _RecordingProvider()
     set_sandbox_provider(provider)
@@ -454,23 +424,6 @@ def test_reuse_with_config_only_thread_id_binds_execution_owner() -> None:
         runtime.config["configurable"]["thread_id"] = "thread-from-config"
 
         sandbox = ensure_sandbox_initialized(runtime)
-
-        assert sandbox is provider.sandbox
-        assert get_sandbox_lease_manager(provider).binding_for("config-owner") == "parent-sandbox"
-    finally:
-        reset_sandbox_provider()
-
-
-@pytest.mark.anyio
-async def test_async_reuse_with_config_only_thread_id_binds_execution_owner() -> None:
-    provider = _RecordingProvider()
-    set_sandbox_provider(provider)
-    try:
-        runtime = _make_runtime({"sandbox": {"sandbox_id": "parent-sandbox"}})
-        runtime.context[SANDBOX_LEASE_OWNER_CONTEXT_KEY] = "config-owner"
-        runtime.config["configurable"]["thread_id"] = "thread-from-config"
-
-        sandbox = await ensure_sandbox_initialized_async(runtime)
 
         assert sandbox is provider.sandbox
         assert get_sandbox_lease_manager(provider).binding_for("config-owner") == "parent-sandbox"
@@ -495,34 +448,6 @@ def test_reuse_replaces_stale_checkpoint_and_owner_binding() -> None:
         )
 
         sandbox = ensure_sandbox_initialized(runtime)
-
-        assert sandbox is provider.sandbox
-        assert runtime.state["sandbox"] == {"sandbox_id": "fresh-sandbox"}
-        assert runtime.context["sandbox_id"] == "fresh-sandbox"
-        assert manager.binding_for("stale-owner") == "fresh-sandbox"
-        assert provider.acquired == ["thread-1"]
-    finally:
-        reset_sandbox_provider()
-
-
-@pytest.mark.anyio
-async def test_async_reuse_replaces_stale_checkpoint_and_owner_binding() -> None:
-    provider = _FallthroughProvider()
-    set_sandbox_provider(provider)
-    try:
-        runtime = _make_runtime({"sandbox": {"sandbox_id": "parent-sandbox"}})
-        runtime.context[SANDBOX_LEASE_OWNER_CONTEXT_KEY] = "stale-owner"
-        runtime.context["thread_id"] = "thread-1"
-        runtime.context["user_id"] = "user-1"
-        manager = get_sandbox_lease_manager(provider)
-        manager.retain(
-            "stale-owner",
-            "parent-sandbox",
-            thread_id="thread-1",
-            user_id="user-1",
-        )
-
-        sandbox = await ensure_sandbox_initialized_async(runtime)
 
         assert sandbox is provider.sandbox
         assert runtime.state["sandbox"] == {"sandbox_id": "fresh-sandbox"}

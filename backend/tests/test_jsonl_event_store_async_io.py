@@ -34,14 +34,6 @@ def _make_store(base_dir: Path) -> JsonlRunEventStore:
 
 
 @pytest.mark.anyio
-async def test_get_write_lock_returns_asyncio_lock():
-    with tempfile.TemporaryDirectory() as tmp:
-        store = _make_store(Path(tmp))
-        lock = store._get_write_lock("t1")
-        assert isinstance(lock, asyncio.Lock)
-
-
-@pytest.mark.anyio
 async def test_get_write_lock_same_thread_reuses_lock():
     with tempfile.TemporaryDirectory() as tmp:
         store = _make_store(Path(tmp))
@@ -95,17 +87,6 @@ async def test_concurrent_puts_different_threads_independent_seqs():
 
 
 @pytest.mark.anyio
-async def test_put_batch_seqs_are_monotonic():
-    with tempfile.TemporaryDirectory() as tmp:
-        store = _make_store(Path(tmp))
-        events = [{"thread_id": "t1", "run_id": "r1", "event_type": "trace", "category": "trace", "content": str(i)} for i in range(5)]
-        results = await store.put_batch(events)
-    seqs = [r["seq"] for r in results]
-    assert seqs == sorted(seqs)
-    assert len(set(seqs)) == 5
-
-
-@pytest.mark.anyio
 async def test_put_batch_writes_mixed_run_ids_to_their_run_files():
     with tempfile.TemporaryDirectory() as tmp:
         store = _make_store(Path(tmp))
@@ -145,26 +126,6 @@ async def test_ensure_seq_loaded_recovers_from_disk():
 # ---------------------------------------------------------------------------
 # asyncio.to_thread regression guard
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.anyio
-async def test_put_offloads_write_via_to_thread():
-    """Regression guard: put() must call asyncio.to_thread for _write_record."""
-    original = asyncio.to_thread
-    calls: list[str] = []
-
-    async def spy(*args, **kwargs):
-        calls.append(args[0].__name__ if callable(args[0]) else repr(args[0]))
-        return await original(*args, **kwargs)
-
-    from unittest.mock import patch
-
-    with tempfile.TemporaryDirectory() as tmp:
-        store = _make_store(Path(tmp))
-        with patch("asyncio.to_thread", new=spy):
-            await store.put(thread_id="t1", run_id="r1", event_type="trace", category="trace", content="x")
-
-    assert "_write_record" in calls, f"Expected asyncio.to_thread(_write_record, ...) — got: {calls}"
 
 
 # ---------------------------------------------------------------------------

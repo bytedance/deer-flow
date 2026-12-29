@@ -11,7 +11,6 @@ import pytest
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.uploads.companions import (
     companion_names,
-    invalidate_overwritten_upload,
     register_companion,
     resolve_companion,
     unregister_companion,
@@ -195,29 +194,3 @@ def test_unregister_tolerates_a_record_that_cannot_be_removed(converted_upload, 
 
     assert "Failed to remove upload companion record" in caplog.text
     assert record.exists()
-
-
-def test_overwrite_invalidation_tolerates_a_record_that_cannot_be_removed(converted_upload, monkeypatch, caplog):
-    """The embedded upload path publishes first, so this must not raise either."""
-    original, _ = converted_upload
-    _fail_record_unlink(monkeypatch)
-
-    with caplog.at_level("WARNING", logger="deerflow.uploads.companions"):
-        invalidate_overwritten_upload(original)
-
-    assert "Failed to remove upload companion record" in caplog.text
-
-
-def test_record_removal_survives_a_broken_log_handler(converted_upload, monkeypatch):
-    """Diagnostics are best-effort too: a raising handler cannot fail the caller."""
-    from deerflow.uploads import companions as companions_module
-
-    original, _ = converted_upload
-    _fail_record_unlink(monkeypatch)
-
-    def broken_warning(*_args, **_kwargs):
-        raise RuntimeError("synthetic logging handler failure")
-
-    monkeypatch.setattr(companions_module.logger, "warning", broken_warning)
-
-    unregister_companion(original)

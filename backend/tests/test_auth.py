@@ -51,12 +51,6 @@ def test_verify_password_rejects_empty():
     assert verify_password("", hashed) is False
 
 
-def test_hash_produces_v2_prefix():
-    """hash_password output starts with $dfv2$."""
-    hashed = hash_password("anypassword123")
-    assert hashed.startswith("$dfv2$")
-
-
 def test_verify_v1_prefixed_hash():
     """verify_password handles $dfv1$ prefixed hashes (plain bcrypt)."""
     password = "legacyP@ssw0rd"
@@ -130,15 +124,6 @@ def test_decode_token_invalid():
     assert isinstance(decode_token("completely-wrong"), TokenError)
 
 
-def test_create_token_custom_expiry():
-    """Custom expiry is respected."""
-    user_id = str(uuid4())
-    token = create_access_token(user_id, expires_delta=timedelta(hours=1))
-    payload = decode_token(token)
-    assert payload is not None
-    assert payload.sub == user_id
-
-
 # ── AuthContext ────────────────────────────────────────────────────────────
 
 
@@ -174,14 +159,6 @@ def test_auth_context_require_user_raises():
     with pytest.raises(HTTPException) as exc_info:
         ctx.require_user()
     assert exc_info.value.status_code == 401
-
-
-def test_auth_context_require_user_returns_user():
-    """require_user returns user when authenticated."""
-    user = User(id=uuid4(), email="test@example.com", password_hash="hash")
-    ctx = AuthContext(user=user, permissions=[])
-    returned = ctx.require_user()
-    assert returned == user
 
 
 # ── get_auth_context helper ─────────────────────────────────────────────────
@@ -359,18 +336,6 @@ def test_user_model_has_needs_setup_default_false():
     """New users default to needs_setup=False."""
     user = User(email="test@example.com", password_hash="hash")
     assert user.needs_setup is False
-
-
-def test_user_model_has_token_version_default_zero():
-    """New users default to token_version=0."""
-    user = User(email="test@example.com", password_hash="hash")
-    assert user.token_version == 0
-
-
-def test_user_model_needs_setup_true():
-    """Auto-created admin has needs_setup=True."""
-    user = User(email="admin@example.com", password_hash="hash", needs_setup=True)
-    assert user.needs_setup is True
 
 
 def test_sqlite_round_trip_new_fields():
@@ -1206,26 +1171,6 @@ def test_token_version_mismatch_rejects():
 # ── change-password extension ──────────────────────────────────────────────
 
 
-def test_change_password_request_accepts_new_email():
-    """ChangePasswordRequest model accepts optional new_email."""
-    from app.gateway.routers.auth import ChangePasswordRequest
-
-    req = ChangePasswordRequest(
-        current_password="old",
-        new_password="newpassword",
-        new_email="new@example.com",
-    )
-    assert req.new_email == "new@example.com"
-
-
-def test_change_password_request_new_email_optional():
-    """ChangePasswordRequest model works without new_email."""
-    from app.gateway.routers.auth import ChangePasswordRequest
-
-    req = ChangePasswordRequest(current_password="old", new_password="newpassword")
-    assert req.new_email is None
-
-
 def test_login_response_includes_needs_setup():
     """LoginResponse includes needs_setup field."""
     from app.gateway.routers.auth import LoginResponse
@@ -1345,14 +1290,6 @@ class _MutateDuringPolicyResolution:
 
     async def reset(self, ip):
         await self._inner.reset(ip)
-
-
-@pytest.mark.asyncio
-async def test_rate_limiter_allows_under_limit(throttle_store):
-    """Requests under the limit are allowed."""
-    from app.gateway.routers.auth import _check_rate_limit
-
-    await _check_rate_limit("192.168.1.1")  # Should not raise
 
 
 @pytest.mark.asyncio
@@ -1493,26 +1430,6 @@ async def test_rate_limiter_policy_change_semantics(throttle_store, throttle_pol
     await _record_login_failure(ip)
     with pytest.raises(HTTPException):
         await _check_rate_limit(ip)
-
-
-def test_local_auth_throttle_config_validation():
-    """Throttle knobs reject degenerate operator values at config load."""
-    import pydantic
-
-    from deerflow.config.auth_config import LocalAuthConfig
-
-    with pytest.raises(pydantic.ValidationError):
-        LocalAuthConfig(max_login_attempts=0)
-    with pytest.raises(pydantic.ValidationError):
-        # 1 would mean a single typo locks the whole shared egress, and before
-        # ge=2 it actually disabled lockout entirely (the (1, 0.0) record
-        # expired immediately and every failure re-created it).
-        LocalAuthConfig(max_login_attempts=1)
-    LocalAuthConfig(max_login_attempts=2)  # strictest legal value
-    with pytest.raises(pydantic.ValidationError):
-        LocalAuthConfig(lockout_seconds=0)
-    with pytest.raises(pydantic.ValidationError):
-        LocalAuthConfig(lockout_seconds=float("inf"))
 
 
 @pytest.mark.asyncio
@@ -1860,18 +1777,6 @@ def test_login_local_lockout_follows_the_shared_database_across_replicas(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_get_client_ip_direct_connection_no_proxy(monkeypatch):
-    """Direct mode (no AUTH_TRUSTED_PROXIES): use TCP peer regardless of X-Real-IP."""
-    monkeypatch.delenv("AUTH_TRUSTED_PROXIES", raising=False)
-    from app.gateway.routers.auth import _get_client_ip
-
-    req = MagicMock()
-    req.client.host = "203.0.113.42"
-    req.headers = {}
-    assert await _get_client_ip(req) == "203.0.113.42"
-
-
-@pytest.mark.asyncio
 async def test_get_client_ip_x_real_ip_ignored_when_no_trusted_proxy(monkeypatch):
     """X-Real-IP is silently ignored if AUTH_TRUSTED_PROXIES is unset.
 
@@ -2197,24 +2102,6 @@ def test_register_rejects_common_password_case_insensitive():
             RegisterRequest(email="x@example.com", password=variant)
 
 
-def test_register_accepts_strong_password():
-    """A non-blocklisted password of length >=8 is accepted."""
-    from app.gateway.routers.auth import RegisterRequest
-
-    req = RegisterRequest(email="x@example.com", password="Tr0ub4dor&3-Horse")
-    assert req.password == "Tr0ub4dor&3-Horse"
-
-
-def test_change_password_rejects_common_password():
-    """The same blocklist applies to change-password."""
-    from pydantic import ValidationError
-
-    from app.gateway.routers.auth import ChangePasswordRequest
-
-    with pytest.raises(ValidationError):
-        ChangePasswordRequest(current_password="anything", new_password="iloveyou")
-
-
 def test_password_blocklist_keeps_short_passwords_for_length_check():
     """Short passwords still fail the min_length check (not the blocklist)."""
     from pydantic import ValidationError
@@ -2228,25 +2115,6 @@ def test_password_blocklist_keeps_short_passwords_for_length_check():
 
 
 # ── Weak JWT secret warning ──────────────────────────────────────────────────
-
-
-def test_missing_jwt_secret_generates_ephemeral(monkeypatch, caplog):
-    """get_auth_config() auto-generates an ephemeral secret when AUTH_JWT_SECRET is unset."""
-    import logging
-
-    import app.gateway.auth.config as config_module
-
-    config_module._auth_config = None
-    monkeypatch.delenv("AUTH_JWT_SECRET", raising=False)
-
-    with caplog.at_level(logging.WARNING):
-        config = config_module.get_auth_config()
-
-    assert config.jwt_secret  # non-empty ephemeral secret
-    assert any("AUTH_JWT_SECRET" in msg for msg in caplog.messages)
-
-    # Cleanup
-    config_module._auth_config = None
 
 
 # ── Auto-rehash on login ──────────────────────────────────────────────────

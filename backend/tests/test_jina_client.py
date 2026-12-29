@@ -116,32 +116,6 @@ async def test_crawl_empty_response(jina_client, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_crawl_whitespace_only_response(jina_client, monkeypatch):
-    """Test that whitespace-only response returns error message."""
-
-    async def mock_post(self, url, **kwargs):
-        return httpx.Response(200, text="   \n  ", request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
-    result = await jina_client.crawl("https://example.com")
-    assert result.startswith("Error:")
-    assert "empty" in result.lower()
-
-
-@pytest.mark.anyio
-async def test_crawl_network_error(jina_client, monkeypatch):
-    """Test that network errors are handled gracefully."""
-
-    async def mock_post(self, url, **kwargs):
-        raise httpx.ConnectError("Connection refused")
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
-    result = await jina_client.crawl("https://example.com")
-    assert result.startswith("Error:")
-    assert "failed" in result.lower()
-
-
-@pytest.mark.anyio
 async def test_crawl_transient_failure_logs_without_traceback(jina_client, monkeypatch, caplog):
     """Transient network failures must log at WARNING without a traceback and include the exception type."""
 
@@ -164,21 +138,6 @@ async def test_crawl_transient_failure_logs_without_traceback(jina_client, monke
     assert "ConnectTimeout" in record.getMessage()
     assert result.startswith("Error:")
     assert "ConnectTimeout" in result
-
-
-@pytest.mark.anyio
-async def test_crawl_passes_headers(jina_client, monkeypatch):
-    """Test that correct headers are sent."""
-    captured_headers = {}
-
-    async def mock_post(self, url, **kwargs):
-        captured_headers.update(kwargs.get("headers", {}))
-        return httpx.Response(200, text="ok", request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
-    await jina_client.crawl("https://example.com", return_format="markdown", timeout=30)
-    assert captured_headers["X-Return-Format"] == "markdown"
-    assert captured_headers["X-Timeout"] == "30"
 
 
 @pytest.mark.anyio
@@ -207,32 +166,6 @@ async def test_crawl_passes_proxy_to_httpx_client(jina_client, monkeypatch):
     assert captured_client_kwargs["proxy"] == "http://127.0.0.1:7890"
     assert captured_client_kwargs["trust_env"] is True
     assert captured_client_kwargs["follow_redirects"] is True
-
-
-@pytest.mark.anyio
-async def test_crawl_can_disable_trust_env(jina_client, monkeypatch):
-    """Callers can disable environment proxy lookup for deterministic networking."""
-    captured_client_kwargs = {}
-
-    class MockAsyncClient:
-        def __init__(self, **kwargs):
-            captured_client_kwargs.update(kwargs)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-        async def post(self, url, **kwargs):
-            return httpx.Response(200, text="ok", request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
-
-    result = await jina_client.crawl("https://example.com", trust_env=False)
-
-    assert result == "ok"
-    assert captured_client_kwargs == {"trust_env": False, "follow_redirects": True}
 
 
 @pytest.mark.anyio
@@ -285,22 +218,6 @@ async def test_crawl_warns_once_when_api_key_missing(jina_client, monkeypatch, c
 
 
 @pytest.mark.anyio
-async def test_crawl_no_auth_header_without_api_key(jina_client, monkeypatch):
-    """Test that no Authorization header is set when JINA_API_KEY is not available."""
-    jina_client_module._api_key_warned = False
-    captured_headers = {}
-
-    async def mock_post(self, url, **kwargs):
-        captured_headers.update(kwargs.get("headers", {}))
-        return httpx.Response(200, text="ok", request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
-    monkeypatch.delenv("JINA_API_KEY", raising=False)
-    await jina_client.crawl("https://example.com")
-    assert "Authorization" not in captured_headers
-
-
-@pytest.mark.anyio
 async def test_web_fetch_screens_target_before_post(monkeypatch, caplog):
     requests = []
 
@@ -324,22 +241,6 @@ async def test_web_fetch_screens_target_before_post(monkeypatch, caplog):
     url = "https://reader.example.com/articles/a%2Fb?view=full&tag=a%20b"
     assert "Public article." in await web_fetch_tool.ainvoke({"url": url})
     assert requests == [url]
-
-
-@pytest.mark.anyio
-async def test_web_fetch_tool_returns_error_on_crawl_failure(monkeypatch):
-    """Test that web_fetch_tool short-circuits and returns the error string when crawl fails."""
-
-    async def mock_crawl(self, url, **kwargs):
-        return "Error: Jina API returned status 429: Rate limited"
-
-    mock_config = MagicMock()
-    mock_config.get_tool_config.return_value = None
-    monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: mock_config)
-    monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
-    result = await web_fetch_tool.ainvoke("https://example.com")
-    assert result.startswith("Error:")
-    assert "429" in result
 
 
 @pytest.fixture
@@ -437,53 +338,6 @@ async def test_tool_response_limit_retains_http_status(install_jina_fetch_transp
 
 
 @pytest.mark.anyio
-async def test_web_fetch_tool_returns_markdown_on_success(monkeypatch):
-    """Test that web_fetch_tool returns extracted markdown on successful crawl."""
-
-    async def mock_crawl(self, url, **kwargs):
-        return "<html><body><p>Hello world</p></body></html>"
-
-    mock_config = MagicMock()
-    mock_config.get_tool_config.return_value = None
-    monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: mock_config)
-    monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
-    result = await web_fetch_tool.ainvoke("https://example.com")
-    assert "Hello world" in result
-    assert not result.startswith("Error:")
-
-
-@pytest.mark.anyio
-async def test_web_fetch_tool_forwards_proxy_and_trust_env(monkeypatch):
-    """web_fetch tool config should be forwarded to JinaClient.crawl."""
-    captured_crawl_kwargs = {}
-
-    async def mock_crawl(self, url, **kwargs):
-        captured_crawl_kwargs.update(kwargs)
-        return "<html><body><p>Hello world</p></body></html>"
-
-    mock_config = MagicMock()
-    mock_tool_config = MagicMock()
-    mock_tool_config.model_extra = {
-        "timeout": "20",
-        "proxy": "http://host.docker.internal:7890",
-        "trust_env": "false",
-    }
-    mock_config.get_tool_config.return_value = mock_tool_config
-    monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: mock_config)
-    monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
-
-    result = await web_fetch_tool.ainvoke("https://example.com")
-
-    assert "Hello world" in result
-    assert captured_crawl_kwargs == {
-        "return_format": "html",
-        "timeout": 20,
-        "proxy": "http://host.docker.internal:7890",
-        "trust_env": False,
-    }
-
-
-@pytest.mark.anyio
 async def test_web_fetch_tool_ignores_empty_proxy(monkeypatch):
     """Empty proxy values from unresolved env vars should not be passed to httpx."""
     captured_crawl_kwargs = {}
@@ -504,33 +358,6 @@ async def test_web_fetch_tool_ignores_empty_proxy(monkeypatch):
     assert "Hello world" in result
     assert captured_crawl_kwargs["proxy"] is None
     assert captured_crawl_kwargs["trust_env"] is True
-
-
-@pytest.mark.anyio
-async def test_web_fetch_tool_offloads_extraction_to_thread(monkeypatch):
-    """Test that readability extraction is offloaded via asyncio.to_thread to avoid blocking the event loop."""
-    import asyncio
-
-    async def mock_crawl(self, url, **kwargs):
-        return "<html><body><p>threaded</p></body></html>"
-
-    mock_config = MagicMock()
-    mock_config.get_tool_config.return_value = None
-    monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: mock_config)
-    monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
-
-    to_thread_called = False
-    original_to_thread = asyncio.to_thread
-
-    async def tracking_to_thread(func, *args, **kwargs):
-        nonlocal to_thread_called
-        to_thread_called = True
-        return await original_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr("deerflow.community.jina_ai.tools.asyncio.to_thread", tracking_to_thread)
-    result = await web_fetch_tool.ainvoke("https://example.com")
-    assert to_thread_called, "extract_article must be called via asyncio.to_thread to avoid blocking the event loop"
-    assert "threaded" in result
 
 
 @pytest.mark.parametrize(

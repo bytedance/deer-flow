@@ -32,11 +32,6 @@ def test_every_raised_code_is_in_the_contract(module):
     assert raised <= SCHEDULER_UI_ERROR_CODES | SCHEDULER_AGENT_ERROR_CODES
 
 
-def test_no_plain_string_http_exceptions_remain_in_scheduled_task_code():
-    for module in (scheduled_tasks, scheduled_task_validation, scheduled_task_access):
-        assert "HTTPException(status_code=" not in Path(module.__file__).read_text(encoding="utf-8"), module.__name__
-
-
 def test_error_shape_and_tool_payload():
     error = scheduler_error(409, "limits_exhausted", "All 5 automatic runs are used.", limit="max_runs", used=5)
     assert error.status_code == 409

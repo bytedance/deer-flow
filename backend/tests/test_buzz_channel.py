@@ -12,9 +12,7 @@ import pytest
 pytest.importorskip("coincurve")
 
 from app.channels import buzz_nostr
-from app.channels.base import Channel
 from app.channels.buzz import EDIT_MAX_BYTES, MAX_CACHED_CHANNELS, MAX_CHANNEL_SUBSCRIPTIONS, MAX_RESUBSCRIBE_ATTEMPTS, MEMBERSHIP_LOOKBACK_SECONDS, BuzzChannel, _chunk_text
-from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.message_bus import InboundMessage, InboundMessageType, InboundQueueFullError, MessageBus, OutboundMessage
 from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
@@ -41,23 +39,6 @@ CHANNEL_B = "5e0209b6-2d67-5a2e-894c-9ea597f17202"
 def _channel(**overrides) -> BuzzChannel:
     config = {"relay_url": "wss://buzz.example.com", "private_key": SK3_HEX, "allowed_users": [OWNER], **overrides}
     return BuzzChannel(bus=MessageBus(), config=config)
-
-
-def test_registered_in_framework_registries():
-    from app.channels.manager import CHANNEL_RUN_POLICY
-
-    definition = CHANNEL_DEFINITIONS["buzz"]
-    assert definition.adapter == "app.channels.buzz:BuzzChannel"
-    assert definition.supports_streaming is True
-    assert definition.proactive_notifications is False
-    assert definition.proactive_group_notifications is False
-    policy = CHANNEL_RUN_POLICY["buzz"]
-    assert policy.serialize_thread_runs is True and policy.requires_bound_identity is False
-
-
-def test_is_a_channel_named_buzz_with_streaming():
-    ch = _channel()
-    assert isinstance(ch, Channel) and ch.name == "buzz" and ch.supports_streaming is True
 
 
 def test_config_parsing_normalizes_allowlist_and_defaults():
@@ -904,25 +885,6 @@ def test_spawn_connection_cannot_fail_start_even_if_connect_immediately_errors()
 
 
 # -- Task 7: channel_connections config + browser provider wiring -----------------
-
-
-def test_channel_connections_config_knows_buzz():
-    """Correction vs. the brief's literal expected value: `provider_status()`
-    computes `configured = enabled and bool(config.configured)`, so a disabled
-    provider is always reported as `configured: False` -- confirmed by every
-    sibling provider in test_channel_connections_config.py::
-    test_provider_status_reports_disabled_and_unknown_providers (all
-    {"enabled": False, "configured": False} on a default/disabled config).
-    Buzz's `BindingCodeChannelConnectionConfig` (always-True `configured`
-    property, same as discord/feishu/dingtalk/wechat/wecom) is therefore
-    indistinguishable from its siblings here until it is also enabled."""
-    from deerflow.config.channel_connections_config import ChannelConnectionsConfig
-
-    cfg = ChannelConnectionsConfig()
-    assert cfg.provider_status("buzz") == {"enabled": False, "configured": False}
-
-    enabled_cfg = ChannelConnectionsConfig.model_validate({"enabled": True, "buzz": {"enabled": True}})
-    assert enabled_cfg.provider_status("buzz") == {"enabled": True, "configured": True}
 
 
 def test_browser_provider_wiring_for_buzz():

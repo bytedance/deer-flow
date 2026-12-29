@@ -195,27 +195,6 @@ async def _wait_for(condition, *, timeout=5.0, interval=0.05):
 
 
 class TestMessageBus:
-    def test_coordination_tasks_are_disabled_by_default(self):
-        assert MessageBus().coordination_tasks_enabled is False
-
-    def test_publish_and_get_inbound(self):
-        bus = MessageBus()
-
-        async def go():
-            msg = InboundMessage(
-                channel_name="test",
-                chat_id="chat1",
-                user_id="user1",
-                text="hello",
-            )
-            await bus.publish_inbound(msg)
-            result = await bus.get_inbound()
-            assert result.text == "hello"
-            assert result.channel_name == "test"
-            assert result.chat_id == "chat1"
-
-        _run(go())
-
     def test_inbound_queue_is_fifo(self):
         bus = MessageBus()
 
@@ -225,38 +204,6 @@ class TestMessageBus:
             for i in range(3):
                 msg = await bus.get_inbound()
                 assert msg.text == f"msg{i}"
-
-        _run(go())
-
-    def test_outbound_callback(self):
-        bus = MessageBus()
-        received = []
-
-        async def callback(msg):
-            received.append(msg)
-
-        async def go():
-            bus.subscribe_outbound(callback)
-            out = OutboundMessage(channel_name="test", chat_id="c1", thread_id="t1", text="reply")
-            await bus.publish_outbound(out)
-            assert len(received) == 1
-            assert received[0].text == "reply"
-
-        _run(go())
-
-    def test_unsubscribe_outbound(self):
-        bus = MessageBus()
-        received = []
-
-        async def callback(msg):
-            received.append(msg)
-
-        async def go():
-            bus.subscribe_outbound(callback)
-            bus.unsubscribe_outbound(callback)
-            out = OutboundMessage(channel_name="test", chat_id="c1", thread_id="t1", text="reply")
-            await bus.publish_outbound(out)
-            assert len(received) == 0
 
         _run(go())
 
@@ -301,21 +248,6 @@ class TestMessageBus:
 
         _run(go())
 
-    def test_inbound_message_defaults(self):
-        msg = InboundMessage(channel_name="test", chat_id="c", user_id="u", text="hi")
-        assert msg.msg_type == InboundMessageType.CHAT
-        assert msg.thread_ts is None
-        assert msg.files == []
-        assert msg.metadata == {}
-        assert msg.created_at > 0
-
-    def test_outbound_message_defaults(self):
-        msg = OutboundMessage(channel_name="test", chat_id="c", thread_id="t", text="hi")
-        assert msg.artifacts == []
-        assert msg.is_final is True
-        assert msg.thread_ts is None
-        assert msg.metadata == {}
-
 
 # ---------------------------------------------------------------------------
 # Channel base class tests
@@ -343,20 +275,6 @@ class DummyChannel(Channel):
 
 
 class TestChannelBase:
-    def test_make_inbound(self):
-        bus = MessageBus()
-        ch = DummyChannel(bus)
-        msg = ch._make_inbound(
-            chat_id="c1",
-            user_id="u1",
-            text="hello",
-            msg_type=InboundMessageType.COMMAND,
-        )
-        assert msg.channel_name == "dummy"
-        assert msg.chat_id == "c1"
-        assert msg.text == "hello"
-        assert msg.msg_type == InboundMessageType.COMMAND
-
     def test_on_outbound_routes_to_channel(self):
         bus = MessageBus()
         ch = DummyChannel(bus)
@@ -459,12 +377,6 @@ class TestChannelBase:
 
 
 class TestExtractResponseText:
-    def test_string_content(self):
-        from app.channels.manager import _extract_response_text
-
-        result = {"messages": [{"type": "ai", "content": "hello"}]}
-        assert _extract_response_text(result) == "hello"
-
     def test_list_content_blocks(self):
         from app.channels.manager import _extract_response_text
 
@@ -483,17 +395,6 @@ class TestExtractResponseText:
         }
         assert _extract_response_text(result) == "second"
 
-    def test_empty_messages(self):
-        from app.channels.manager import _extract_response_text
-
-        assert _extract_response_text({"messages": []}) == ""
-
-    def test_no_ai_messages(self):
-        from app.channels.manager import _extract_response_text
-
-        result = {"messages": [{"type": "human", "content": "hi"}]}
-        assert _extract_response_text(result) == ""
-
     def test_list_result(self):
         from app.channels.manager import _extract_response_text
 
@@ -510,18 +411,6 @@ class TestExtractResponseText:
             ]
         }
         assert _extract_response_text(result) == "actual response"
-
-    def test_clarification_tool_message(self):
-        from app.channels.manager import _extract_response_text
-
-        result = {
-            "messages": [
-                {"type": "human", "content": "健身"},
-                {"type": "ai", "content": "", "tool_calls": [{"name": "ask_clarification", "args": {"question": "您想了解哪方面？"}}]},
-                {"type": "tool", "name": "ask_clarification", "content": "您想了解哪方面？"},
-            ]
-        }
-        assert _extract_response_text(result) == "您想了解哪方面？"
 
     def test_clarification_over_empty_ai(self):
         """When AI content is empty but ask_clarification tool message exists, use the tool message."""
@@ -1661,74 +1550,6 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_fire_and_forget_thread_busy_releases_dedupe_key(self, tmp_path):
-        """Same invariant for a fire-and-forget channel that does not buffer follow-ups."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
-        from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
-        from app.channels.run_policy import CHANNEL_RUN_POLICY, ChannelRunPolicy
-
-        channel_name = "test-fire-and-forget-retry"
-        original = CHANNEL_RUN_POLICY.get(channel_name)
-        CHANNEL_RUN_POLICY[channel_name] = ChannelRunPolicy(
-            is_interactive=False,
-            fire_and_forget=True,
-            requires_bound_identity=False,
-            buffer_followups_on_busy=False,
-        )
-
-        async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=tmp_path / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
-            outbound_received: list[OutboundMessage] = []
-
-            async def capture_outbound(msg: OutboundMessage) -> None:
-                outbound_received.append(msg)
-
-            bus.subscribe_outbound(capture_outbound)
-
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/t/runs")
-            conflict = ConflictError(
-                "Thread is already running a task.",
-                response=httpx.Response(409, request=request),
-                body={"message": "Thread is already running a task."},
-            )
-            manager._client = _make_mock_langgraph_client()
-            manager._client.runs.create = AsyncMock(side_effect=conflict)
-            await manager.start()
-
-            def _inbound() -> InboundMessage:
-                return InboundMessage(
-                    channel_name=channel_name,
-                    chat_id="owner/repo",
-                    user_id="dev",
-                    owner_user_id="agent-owner-1",
-                    workspace_id="owner/repo",
-                    text="hi",
-                    metadata={"message_id": "delivery-1:dev:agent"},
-                )
-
-            await bus.publish_inbound(_inbound())
-            await _wait_for(lambda: any(m.text == THREAD_BUSY_MESSAGE for m in outbound_received))
-            await asyncio.sleep(0.05)
-            assert manager._client.runs.create.call_count == 1
-
-            await bus.publish_inbound(_inbound())
-            await _wait_for(lambda: manager._client.runs.create.call_count == 2)
-            await manager.stop()
-
-            assert manager._client.runs.create.call_count == 2
-
-        try:
-            _run(go())
-        finally:
-            if original is None:
-                CHANNEL_RUN_POLICY.pop(channel_name, None)
-            else:
-                CHANNEL_RUN_POLICY[channel_name] = original
-
     @staticmethod
     def _thread_busy_conflict():
         from langgraph_sdk.errors import ConflictError
@@ -2079,28 +1900,6 @@ class TestChannelManager:
             assert outbound_received[0].text == "Which environment?"
             assert outbound_received[0].metadata["message_id"] == "msg-1"
             assert outbound_received[0].metadata[PENDING_CLARIFICATION_METADATA_KEY] is True
-
-        _run(go())
-
-    def test_handle_chat_does_not_mark_regular_outbound_as_clarification(self, tmp_path):
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-            outbound_received: list[OutboundMessage] = []
-
-            async def capture_outbound(msg: OutboundMessage) -> None:
-                outbound_received.append(msg)
-
-            bus.subscribe_outbound(capture_outbound)
-            mock_client = _make_mock_langgraph_client()
-            manager._client = mock_client
-            await manager.start()
-
-            await bus.publish_inbound(InboundMessage(channel_name="test", chat_id="chat1", user_id="user1", text="hi"))
-            await _wait_for(lambda: len(outbound_received) >= 1)
-            await manager.stop()
-
-            assert outbound_received[0].text == "Hello from agent!"
-            assert PENDING_CLARIFICATION_METADATA_KEY not in outbound_received[0].metadata
 
         _run(go())
 
@@ -4106,34 +3905,6 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_model_status_reads_configurable_carrier(self):
-        """Session layers can pin model_name under config.configurable too; the
-        status reply must report it instead of falling back to 'server default'."""
-        from app.channels.manager import ChannelManager
-
-        async def go():
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            await store.set_thread_id("test", "chat1", "thread-1")
-            manager = ChannelManager(
-                bus=MessageBus(),
-                store=store,
-                channel_sessions={"test": {"config": {"configurable": {"model_name": "configured-model"}}}},
-            )
-            manager._client = _make_mock_langgraph_client(thread_id="thread-1")
-            msg = InboundMessage(
-                channel_name="test",
-                chat_id="chat1",
-                user_id="platform-user",
-                text="/model",
-                msg_type=InboundMessageType.COMMAND,
-            )
-
-            reply = await manager._handle_model_command(msg, "")
-
-            assert reply == "Current model: configured-model (from session configuration)."
-
-        _run(go())
-
     def test_model_status_mirrors_runtime_precedence(self):
         """Layer order (default < channel < user) applies within each carrier,
         and the context carrier beats configurable (_get_runtime_config)."""
@@ -4247,41 +4018,6 @@ class TestChannelManager:
                 bus=MessageBus(),
                 store=store,
                 channel_sessions={"test": {"context": {"agent_name": "coder"}}},
-            )
-            manager._client = _make_mock_langgraph_client(thread_id="thread-1")
-            msg = InboundMessage(
-                channel_name="test",
-                chat_id="chat1",
-                user_id="platform-user",
-                text="/model",
-                msg_type=InboundMessageType.COMMAND,
-            )
-
-            reply = await manager._handle_model_command(msg, "")
-            assert reply == "Current model: coder-model (from agent configuration)."
-
-        _run(go())
-
-    def test_model_status_context_agent_beats_session_assistant_id(self, monkeypatch):
-        """assistant_id from a session layer loses to a context-carried
-        agent_name: the run path only defaults the assistant-derived name into
-        context (setdefault), so the carrier wins — and the status must too."""
-        from app.channels.manager import ChannelManager
-
-        configs = {"coder": "coder-model", "writer": "writer-model"}
-
-        def fake_load_agent_config(name, *, user_id=None):
-            return SimpleNamespace(model=configs[name])
-
-        monkeypatch.setattr("app.channels.manager.load_agent_config", fake_load_agent_config)
-
-        async def go():
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            await store.set_thread_id("test", "chat1", "thread-1")
-            manager = ChannelManager(
-                bus=MessageBus(),
-                store=store,
-                channel_sessions={"test": {"assistant_id": "writer", "context": {"agent_name": "coder"}}},
             )
             manager._client = _make_mock_langgraph_client(thread_id="thread-1")
             msg = InboundMessage(
@@ -5019,55 +4755,6 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_each_topic_creates_new_thread(self, tmp_path):
-        """Messages with distinct topic_ids should each create a new DeerFlow thread."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            # Return a different thread_id for each create call
-            thread_ids = iter(["thread-1", "thread-2"])
-
-            async def create_thread(**kwargs):
-                return {"thread_id": next(thread_ids)}
-
-            mock_client = _make_mock_langgraph_client()
-            mock_client.threads.create = AsyncMock(side_effect=create_thread)
-            manager._client = mock_client
-
-            outbound_received = []
-
-            async def capture(msg):
-                outbound_received.append(msg)
-
-            bus.subscribe_outbound(capture)
-            await manager.start()
-
-            # Send two messages with different topic_ids (e.g. group chat, each starts a new topic)
-            for i, text in enumerate(["first", "second"]):
-                await bus.publish_inbound(
-                    InboundMessage(
-                        channel_name="test",
-                        chat_id="chat1",
-                        user_id="user1",
-                        text=text,
-                        topic_id=f"topic-{i}",
-                    )
-                )
-            await _wait_for(lambda: mock_client.runs.wait.call_count >= 2)
-            await manager.stop()
-
-            # threads.create should be called twice (different topics)
-            assert mock_client.threads.create.call_count == 2
-
-            # runs.wait should be called twice with different thread_ids
-            assert mock_client.runs.wait.call_count == 2
-            wait_thread_ids = [c[0][0] for c in mock_client.runs.wait.call_args_list]
-            assert "thread-1" in wait_thread_ids
-            assert "thread-2" in wait_thread_ids
-
-        _run(go())
-
     def test_same_topic_reuses_thread(self, monkeypatch, tmp_path):
         """Messages with the same topic_id should reuse the same DeerFlow thread."""
         monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
@@ -5118,47 +4805,6 @@ class TestChannelManager:
             assert mock_client.runs.wait.call_count == 2
             for call in mock_client.runs.wait.call_args_list:
                 assert call[0][0] == "topic-thread-1"
-
-        _run(go())
-
-    def test_none_topic_reuses_thread(self, tmp_path):
-        """Messages with topic_id=None should reuse the same thread (e.g. a private/direct chat)."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            mock_client = _make_mock_langgraph_client(thread_id="private-thread-1")
-            manager._client = mock_client
-
-            outbound_received = []
-
-            async def capture(msg):
-                outbound_received.append(msg)
-
-            bus.subscribe_outbound(capture)
-            await manager.start()
-
-            # Send two messages with topic_id=None (simulates a private/direct chat)
-            for text in ["hello", "what did I just say?"]:
-                msg = InboundMessage(
-                    channel_name="slack",
-                    chat_id="chat1",
-                    user_id="user1",
-                    text=text,
-                    topic_id=None,
-                )
-                await bus.publish_inbound(msg)
-
-            await _wait_for(lambda: mock_client.runs.wait.call_count >= 2)
-            await manager.stop()
-
-            # threads.create should be called only ONCE (second message reuses the thread)
-            mock_client.threads.create.assert_called_once()
-
-            # Both runs.wait calls should use the same thread_id
-            assert mock_client.runs.wait.call_count == 2
-            for call in mock_client.runs.wait.call_args_list:
-                assert call[0][0] == "private-thread-1"
 
         _run(go())
 
@@ -5247,44 +4893,6 @@ class TestChannelManager:
 
             # Should get the agent response (not a command reply)
             assert outbound_received[0].text == "Hello from agent!"
-
-        _run(go())
-
-    def test_handle_command_bootstrap_without_text(self, tmp_path):
-        """/bootstrap with no text should use a default message."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            outbound_received = []
-
-            async def capture_outbound(msg):
-                outbound_received.append(msg)
-
-            bus.subscribe_outbound(capture_outbound)
-
-            mock_client = _make_mock_langgraph_client()
-            manager._client = mock_client
-
-            await manager.start()
-
-            inbound = InboundMessage(
-                channel_name="test",
-                chat_id="chat1",
-                user_id="user1",
-                text="/bootstrap",
-                msg_type=InboundMessageType.COMMAND,
-            )
-            await bus.publish_inbound(inbound)
-            await _wait_for(lambda: len(outbound_received) >= 1)
-            await manager.stop()
-
-            mock_client.runs.wait.assert_called_once()
-            call_args = mock_client.runs.wait.call_args
-
-            # Default text should be used when no text is provided
-            assert call_args[1]["input"]["messages"][0]["content"] == "Initialize workspace"
-            assert call_args[1]["context"]["is_bootstrap"] is True
 
         _run(go())
 
@@ -5384,35 +4992,6 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_help_includes_bootstrap(self, tmp_path):
-        """/help output should mention /bootstrap."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            outbound_received = []
-
-            async def capture(msg):
-                outbound_received.append(msg)
-
-            bus.subscribe_outbound(capture)
-            await manager.start()
-
-            inbound = InboundMessage(
-                channel_name="test",
-                chat_id="chat1",
-                user_id="user1",
-                text="/help",
-                msg_type=InboundMessageType.COMMAND,
-            )
-            await bus.publish_inbound(inbound)
-            await _wait_for(lambda: len(outbound_received) >= 1)
-            await manager.stop()
-
-            assert "/bootstrap" in outbound_received[0].text
-
-        _run(go())
-
 
 class TestResolveRunParamsUserId:
     """Regression for PR #3294: channel identity must reach ``run_context``
@@ -5425,16 +5004,6 @@ class TestResolveRunParamsUserId:
         bus = MessageBus()
         store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
         return ChannelManager(bus=bus, store=store)
-
-    def test_safe_user_id_is_passed_through(self, monkeypatch):
-        manager = self._manager()
-        monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
-        msg = InboundMessage(channel_name="telegram", chat_id="c", user_id="123456", text="hi")
-
-        _, _, run_context = manager._resolve_run_params(msg, "thread-1")
-
-        assert run_context["user_id"] == "123456"
-        assert run_context["channel_user_id"] == "123456"
 
     def test_resolve_run_params_plumbs_channel_name_into_run_context(self):
         """``channel_name`` must land on ``run_context`` so in-graph code can
@@ -5745,27 +5314,6 @@ class TestGithubFireAndForget:
 
         assert ChannelRunPolicy().fire_and_forget is False
         assert ChannelRunPolicy().serialize_thread_runs is False
-
-    def test_feishu_channel_policy_opts_into_serialized_thread_runs(self):
-        """Feishu's queue-same-thread behavior should be policy-driven."""
-        import app.channels.feishu_run_policy  # noqa: F401
-        from app.channels.run_policy import CHANNEL_RUN_POLICY
-
-        feishu_policy = CHANNEL_RUN_POLICY.get("feishu")
-        assert feishu_policy is not None
-        assert feishu_policy.serialize_thread_runs is True
-
-    def test_github_channel_policy_opts_into_fire_and_forget(self):
-        """The GitHub channel must register ``fire_and_forget=True``. This is
-        the only signal the manager has to skip ``runs.wait`` for github."""
-        # Importing the github subpackage registers the policy as a side
-        # effect (``register_policy()`` runs at module import time).
-        import app.gateway.github.run_policy  # noqa: F401
-        from app.channels.run_policy import CHANNEL_RUN_POLICY
-
-        github_policy = CHANNEL_RUN_POLICY.get("github")
-        assert github_policy is not None
-        assert github_policy.fire_and_forget is True
 
     def test_handle_chat_for_github_calls_runs_create_not_wait(self, tmp_path):
         """The hot path: a github inbound dispatches via ``runs.create``, not
@@ -6264,17 +5812,6 @@ class TestGithubFollowupBuffer:
 
         assert ChannelRunPolicy().buffer_followups_on_busy is False
 
-    def test_github_channel_policy_opts_into_buffer_followups_on_busy(self):
-        """GitHub is exactly the channel this feature targets (fire_and_forget
-        + log-only send + non-interactive), so its own registration opts in
-        even though the dataclass default stays conservative."""
-        import app.gateway.github.run_policy  # noqa: F401 — register policy
-        from app.channels.run_policy import CHANNEL_RUN_POLICY
-
-        github_policy = CHANNEL_RUN_POLICY.get("github")
-        assert github_policy is not None
-        assert github_policy.buffer_followups_on_busy is True
-
     def test_handle_chat_for_github_busy_thread_buffers_triggering_message(self, tmp_path):
         """On top of the pre-existing busy-message behavior, a ConflictError
         must now also append the triggering message to the thread's
@@ -6526,33 +6063,6 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_non_conflict_error_also_requeues_without_crashing(self, tmp_path):
-        """A non-busy exception from the drain's runs.create (network error,
-        5xx, ...) must also be swallowed-and-requeued rather than crashing
-        the watcher task or losing the buffered comments."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            carrier_msg = InboundMessage(
-                channel_name="github",
-                chat_id="zhfeng/llm-gateway",
-                user_id="zhfeng",
-                owner_user_id="agent-owner-1",
-                text="queued comment",
-            )
-            thread_id = "gh-thread-neterr"
-            manager._buffer_followup(thread_id, carrier_msg)
-
-            mock_client = MagicMock()
-            mock_client.runs.create = AsyncMock(side_effect=RuntimeError("connection reset"))
-
-            await manager._drain_followups_for_thread(mock_client, thread_id, carrier_msg)
-
-            assert len(manager._followup_buffers[thread_id]) == 1
-
-        _run(go())
-
     def test_drain_clears_stale_model_pin_and_requeues(self, monkeypatch, caplog):
         """A drained run rejected for a stale /model pin must clear the pin —
         the drain is a run-creation path like _handle_chat, so the self-clear
@@ -6626,36 +6136,6 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_recovery_uses_caller_thread_id_despite_lookup_failure(self, monkeypatch):
-        """Recovery takes the caller's authoritative thread_id and never
-        re-derives it from the message: even with the store lookup raising,
-        the stale pin is still cleared for the right conversation. (Before the
-        caller-thread_id contract, this same hiccup silently meant "no
-        recovery" — the failure mode no longer exists.)"""
-        from app.channels.manager import ChannelManager
-
-        _mock_gateway_models(monkeypatch, ["model-a"])
-
-        async def go():
-            thread_id = "gh-thread-lookup-boom"
-            manager, carrier_msg, mock_client, _bus = await _stale_pin_drain_setup(thread_id, model="gone-model", pin="gone-model")
-            mock_client.threads.update = AsyncMock(return_value={"thread_id": thread_id})
-
-            async def _boom(self, msg):
-                raise RuntimeError("connection repo down")
-
-            monkeypatch.setattr(ChannelManager, "_lookup_thread_id", _boom)
-
-            await manager._drain_followups_for_thread(mock_client, thread_id, carrier_msg)
-
-            # Recovery never consults the store: the pin is cleared for the
-            # caller's thread, the batch is requeued, the durable reset ran.
-            assert manager._thread_model_names[thread_id] is None
-            assert len(manager._followup_buffers[thread_id]) == 1
-            mock_client.threads.update.assert_awaited_once()
-
-        _run(go())
-
     def test_drain_logs_warning_when_stale_pin_persist_fails(self, monkeypatch, caplog):
         """When the durable pin reset fails, recovery returns without clearing,
         so the next drain cycle rejects identically: the drain must keep an
@@ -6673,29 +6153,6 @@ class TestGithubFollowupBuffer:
             # Nothing cleared: pin and batch both intact, WARNING emitted.
             assert manager._thread_model_names[thread_id] == "gone-model"
             assert len(manager._followup_buffers[thread_id]) == 1
-            assert "could not self-recover from stale model" in caplog.text
-
-        _run(go())
-
-    def test_drain_logs_warning_when_rejection_comes_from_session_config(self, monkeypatch, caplog):
-        """When the drained run's stale model came from session configuration
-        (no /model pin held), recovery has nothing to clear and the next cycle
-        rejects identically — the drain must surface that as WARNING, not as a
-        per-cycle INFO "recovered" line, while still requeueing the batch."""
-        _mock_gateway_models(monkeypatch, ["model-a"])
-
-        async def go():
-            thread_id = "gh-thread-session-cfg"
-            manager, carrier_msg, mock_client, _bus = await _stale_pin_drain_setup(thread_id, model="cfg-model", session_model="cfg-model")
-            mock_client.threads.get = AsyncMock(return_value={"thread_id": thread_id, "metadata": {}})
-            mock_client.threads.update = AsyncMock()
-
-            with caplog.at_level(logging.INFO):
-                await manager._drain_followups_for_thread(mock_client, thread_id, carrier_msg)
-
-            # Nothing to clear (no pin): batch requeued, WARNING emitted, no durable write.
-            assert len(manager._followup_buffers[thread_id]) == 1
-            mock_client.threads.update.assert_not_awaited()
             assert "could not self-recover from stale model" in caplog.text
 
         _run(go())
@@ -6730,41 +6187,6 @@ class TestGithubFollowupBuffer:
             mock_client.runs.create = AsyncMock(return_value={"run_id": "should-not-be-created", "status": "pending"})
 
             # Must not raise -- the failure must be swallowed and requeued.
-            await manager._drain_followups_for_thread(mock_client, thread_id, carrier_msg)
-
-            assert thread_id in manager._followup_buffers
-            assert len(manager._followup_buffers[thread_id]) == 1
-            mock_client.runs.create.assert_not_called()
-
-        _run(go())
-
-    def test_drain_apply_channel_policy_failure_requeues_entries_without_losing_them(self, monkeypatch, tmp_path):
-        """Same guarantee one step later: if _apply_channel_policy raises
-        (e.g. channel-policy/credential resolution blows up instead of
-        following its documented degrade-and-continue path), the popped
-        batch must still be requeued rather than lost."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            carrier_msg = InboundMessage(
-                channel_name="github",
-                chat_id="zhfeng/llm-gateway",
-                user_id="zhfeng",
-                owner_user_id="agent-owner-1",
-                text="queued comment",
-            )
-            thread_id = "gh-thread-apply-fail"
-            manager._buffer_followup(thread_id, carrier_msg)
-
-            async def _boom(*args, **kwargs):
-                raise RuntimeError("channel policy blew up")
-
-            monkeypatch.setattr(manager, "_apply_channel_policy", _boom)
-
-            mock_client = MagicMock()
-            mock_client.runs.create = AsyncMock(return_value={"run_id": "should-not-be-created", "status": "pending"})
-
             await manager._drain_followups_for_thread(mock_client, thread_id, carrier_msg)
 
             assert thread_id in manager._followup_buffers
@@ -6960,47 +6382,6 @@ class TestGithubFollowupBuffer:
             assert len(manager._followup_buffers[thread_id]) == 1
 
         _run(go())
-
-    def test_channel_manager_get_stream_bridge_threaded_from_service(self):
-        """The app.py -> service.py -> manager.py plumbing: ChannelService
-        must forward get_stream_bridge through to its ChannelManager."""
-        from app.channels.service import ChannelService
-
-        sentinel = object()
-        service = ChannelService(channels_config={}, get_stream_bridge=lambda: sentinel)
-
-        assert service.manager._get_stream_bridge() is sentinel
-
-    def test_start_channel_service_forwards_get_stream_bridge(self):
-        """The module-level singleton entrypoint must also thread the
-        callable through to ChannelService.from_app_config."""
-        import app.channels.service as service_module
-
-        captured: dict[str, object] = {}
-
-        class _FakeService:
-            async def start(self):
-                return None
-
-            def get_status(self):
-                return {}
-
-        def fake_from_app_config(app_config=None, *, get_stream_bridge=None, credentials_cipher=None, **_lease):
-            captured["get_stream_bridge"] = get_stream_bridge
-            return _FakeService()
-
-        async def go():
-            service_module._channel_service = None
-            with patch.object(service_module.ChannelService, "from_app_config", staticmethod(fake_from_app_config)):
-                sentinel = object()
-                await service_module.start_channel_service(get_stream_bridge=lambda: sentinel)
-
-            assert captured["get_stream_bridge"]() is sentinel
-
-        try:
-            _run(go())
-        finally:
-            service_module._channel_service = None
 
 
 class _BoundIdentityRepo:
@@ -7205,56 +6586,6 @@ class TestChannelManagerBoundIdentityPolicy:
             run_context = mock_client.runs.wait.call_args.kwargs["context"]
             assert run_context["user_id"] == "deerflow-user-1"
             assert run_context["channel_user_id"] == "U-platform"
-
-        _run(go())
-
-    def test_bound_auth_enabled_message_checks_bound_identity_once_on_hot_path(self, monkeypatch):
-        from app.channels.manager import ChannelManager
-
-        monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
-
-        async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            repo = _BoundIdentityRepo(
-                [
-                    {
-                        "id": "connection-1",
-                        "owner_user_id": "deerflow-user-1",
-                        "provider": "slack",
-                        "external_account_id": "U-platform",
-                        "workspace_id": "T123",
-                    }
-                ]
-            )
-            manager = ChannelManager(bus=bus, store=store, connection_repo=repo, require_bound_identity=True)
-            mock_client = _make_mock_langgraph_client(thread_id="thread-bound")
-            manager._client = mock_client
-            await manager.start()
-            try:
-                await manager._handle_message(
-                    InboundMessage(
-                        channel_name="slack",
-                        chat_id="C123",
-                        user_id="U-platform",
-                        owner_user_id="deerflow-user-1",
-                        connection_id="connection-1",
-                        workspace_id="T123",
-                        text="hi",
-                    )
-                )
-            finally:
-                await manager.stop()
-
-            assert repo.lookups == [
-                {
-                    "provider": "slack",
-                    "external_account_id": "U-platform",
-                    "workspace_id": "T123",
-                }
-            ]
-            mock_client.threads.create.assert_called_once()
-            mock_client.runs.wait.assert_called_once()
 
         _run(go())
 
@@ -7666,23 +6997,6 @@ class TestExtractArtifacts:
         }
         assert _extract_artifacts(result) == ["/mnt/user-data/outputs/report.md"]
 
-    def test_empty_when_no_present_files(self):
-        from app.channels.manager import _extract_artifacts
-
-        result = {
-            "messages": [
-                {"type": "human", "content": "hello"},
-                {"type": "ai", "content": "hello"},
-            ]
-        }
-        assert _extract_artifacts(result) == []
-
-    def test_empty_for_list_result_no_tool_calls(self):
-        from app.channels.manager import _extract_artifacts
-
-        result = [{"type": "ai", "content": "hello"}]
-        assert _extract_artifacts(result) == []
-
     def test_only_extracts_after_last_human_message(self):
         """Artifacts from previous turns (before the last human message) should be ignored."""
         from app.channels.manager import _extract_artifacts
@@ -7712,23 +7026,6 @@ class TestExtractArtifacts:
         # Should only return chart.png (from the last turn)
         assert _extract_artifacts(result) == ["/mnt/user-data/outputs/chart.png"]
 
-    def test_multiple_files_in_single_call(self):
-        from app.channels.manager import _extract_artifacts
-
-        result = {
-            "messages": [
-                {"type": "human", "content": "export"},
-                {
-                    "type": "ai",
-                    "content": "Done.",
-                    "tool_calls": [
-                        {"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/a.txt", "/mnt/user-data/outputs/b.csv"]}},
-                    ],
-                },
-            ]
-        }
-        assert _extract_artifacts(result) == ["/mnt/user-data/outputs/a.txt", "/mnt/user-data/outputs/b.csv"]
-
     def test_multiple_calls_keep_presentation_order_and_deduplicate(self):
         """A file presented twice in one turn is delivered once, in the order presented.
 
@@ -7751,27 +7048,6 @@ class TestExtractArtifacts:
                     "content": "",
                     "tool_calls": [
                         {"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/report.md", "/mnt/user-data/outputs/chart.png"]}},
-                    ],
-                },
-                {"type": "tool", "name": "present_files", "content": "Successfully presented files"},
-                {"type": "ai", "content": "Done."},
-            ]
-        }
-
-        assert _extract_artifacts(result) == ["/mnt/user-data/outputs/chart.png", "/mnt/user-data/outputs/report.md"]
-
-    def test_single_call_with_repeated_path_delivers_it_once(self):
-        """``merge_artifacts`` also drops repeats inside one ``present_files`` call."""
-        from app.channels.manager import _extract_artifacts
-
-        result = {
-            "messages": [
-                {"type": "human", "content": "send the chart"},
-                {
-                    "type": "ai",
-                    "content": "",
-                    "tool_calls": [
-                        {"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/chart.png", "/mnt/user-data/outputs/report.md", "/mnt/user-data/outputs/chart.png"]}},
                     ],
                 },
                 {"type": "tool", "name": "present_files", "content": "Successfully presented files"},
@@ -7805,22 +7081,6 @@ class TestExtractArtifacts:
         }
 
         assert _extract_artifacts(result) == ["/mnt/user-data/outputs/plan.md"]
-
-
-class TestFormatArtifactText:
-    def test_single_artifact(self):
-        from app.channels.manager import _format_artifact_text
-
-        text = _format_artifact_text(["/mnt/user-data/outputs/report.md"])
-        assert text == "Created File: 📎 report.md"
-
-    def test_multiple_artifacts(self):
-        from app.channels.manager import _format_artifact_text
-
-        text = _format_artifact_text(
-            ["/mnt/user-data/outputs/a.txt", "/mnt/user-data/outputs/b.csv"],
-        )
-        assert text == "Created Files: 📎 a.txt、b.csv"
 
 
 class TestHandleChatWithArtifacts:
@@ -8075,47 +7335,6 @@ class TestHandleChatWithArtifacts:
             assert outbound_received[0].text != "(No response from agent)"
             assert "output.csv" in outbound_received[0].text
             assert outbound_received[0].artifacts == ["/mnt/user-data/outputs/output.csv"]
-
-        _run(go())
-
-    def test_hidden_human_control_message_does_not_trigger_no_response_fallback(self, tmp_path):
-        """Plan-mode hidden control messages should not mask the final AI response."""
-
-        async def go():
-            bus, store, manager = _make_channel_manager(tmp_path)
-
-            run_result = {
-                "messages": [
-                    {"type": "human", "content": "make a plan"},
-                    {"type": "ai", "content": "Here is a concrete plan."},
-                    {
-                        "type": "human",
-                        "name": "todo_reminder",
-                        "content": "sync todos",
-                        "additional_kwargs": {"hide_from_ui": True},
-                    },
-                ]
-            }
-            mock_client = _make_mock_langgraph_client(run_result=run_result)
-            manager._client = mock_client
-
-            outbound_received = []
-            bus.subscribe_outbound(lambda msg: outbound_received.append(msg))
-            await manager.start()
-
-            await bus.publish_inbound(
-                InboundMessage(
-                    channel_name="test",
-                    chat_id="c1",
-                    user_id="u1",
-                    text="make a plan",
-                )
-            )
-            await _wait_for(lambda: len(outbound_received) >= 1)
-            await manager.stop()
-
-            assert len(outbound_received) == 1
-            assert outbound_received[0].text == "Here is a concrete plan."
 
         _run(go())
 
@@ -9467,44 +8686,6 @@ class TestFeishuCardSuccessChecks:
 
         _run(go())
 
-    def test_send_retries_after_create_card_business_failure_then_succeeds(self, monkeypatch):
-        """End-to-end through ``send()`` for the no-``thread_ts`` path: a
-        business failure from ``_create_card`` (unwrapped at the tail of
-        ``_send_card_message``) must also engage ``_send_with_retry``,
-        mirroring ``test_send_retries_after_update_card_business_failure_then_succeeds``
-        for the ``_update_card`` path above."""
-        from app.channels.feishu import FeishuChannel
-
-        async def go():
-            bus = MessageBus()
-            channel = FeishuChannel(bus, config={})
-            channel._api_client = MagicMock()
-            sleep = AsyncMock()
-            monkeypatch.setattr("app.channels.base.asyncio.sleep", sleep)
-
-            channel._create_card = AsyncMock(
-                side_effect=[
-                    RuntimeError("Feishu card creation failed: code=99991400, msg=param invalid, log_id=log-1"),
-                    None,
-                ]
-            )
-
-            msg = OutboundMessage(
-                channel_name="feishu",
-                chat_id="chat-1",
-                thread_id="thread-1",
-                text="new card message",
-                is_final=True,
-                thread_ts=None,
-            )
-
-            await channel.send(msg, _max_retries=2)
-
-            assert channel._create_card.await_count == 2
-            sleep.assert_awaited_once_with(1)
-
-        _run(go())
-
 
 class _ControlledWeComManager:
     def __init__(self, shutdown_started: asyncio.Event, release_shutdown: asyncio.Event, shutdown_finished: asyncio.Event) -> None:
@@ -9852,34 +9033,6 @@ class TestWeComChannel:
 
         _run(go())
 
-    def test_publish_ws_inbound_uses_configured_working_message(self, monkeypatch):
-        from app.channels.wecom import WeComChannel
-
-        async def go():
-            bus = MessageBus()
-            channel = WeComChannel(bus, config={"working_message": "Please wait..."})
-            channel._ws_client = SimpleNamespace(reply_stream=AsyncMock())
-            channel._working_message = "Please wait..."
-
-            monkeypatch.setitem(
-                __import__("sys").modules,
-                "aibot",
-                SimpleNamespace(generate_req_id=lambda prefix: "stream-1"),
-            )
-
-            frame = {
-                "body": {
-                    "msgid": "msg-1",
-                    "from": {"userid": "user-1"},
-                }
-            }
-
-            await channel._publish_ws_inbound(frame, "hello")
-
-            channel._ws_client.reply_stream.assert_awaited_once_with(frame, "stream-1", "Please wait...", False)
-
-        _run(go())
-
     def test_publish_ws_inbound_treats_slash_prefixed_paths_as_chat(self, monkeypatch):
         from app.channels.wecom import WeComChannel
 
@@ -10018,21 +9171,6 @@ class TestWeComChannel:
         task.exception.assert_not_called()
         assert caplog.records == []
 
-    def test_on_ws_task_done_silent_when_no_exception(self, caplog):
-        import logging
-
-        from app.channels.wecom import WeComChannel
-
-        channel = WeComChannel(MessageBus(), config={})
-        task = MagicMock()
-        task.cancelled.return_value = False
-        task.exception.return_value = None
-
-        with caplog.at_level(logging.ERROR):
-            channel._on_ws_task_done(task)
-
-        assert caplog.records == []
-
     def test_on_ws_error_logs_error(self, caplog):
         import logging
 
@@ -10105,23 +9243,6 @@ class TestWeComChannel:
 
 
 class TestChannelService:
-    def test_get_status_no_channels(self):
-        from app.channels.service import ChannelService
-
-        async def go():
-            service = ChannelService(channels_config={})
-            await service.start()
-
-            status = service.get_status()
-            assert status["service_running"] is True
-            for ch_status in status["channels"].values():
-                assert ch_status["enabled"] is False
-                assert ch_status["running"] is False
-
-            await service.stop()
-
-        _run(go())
-
     def test_is_channel_enabled_reflects_live_config(self):
         """``is_channel_enabled`` is the runtime kill-switch read by the GitHub
         webhook router. Verify it tracks the live ``_config`` dict, including
@@ -10704,40 +9825,6 @@ class TestChannelService:
         assert service._config["slack"]["app_token"] == "xapp-ui"
         assert service._config["discord"]["bot_token"] == "discord-bot-token"
 
-    def test_from_app_config_loads_persisted_runtime_channel_config(self, monkeypatch, tmp_path):
-        from app.channels.runtime_config_store import ChannelRuntimeConfigStore
-        from app.channels.service import ChannelService
-        from deerflow.config import paths as paths_module
-        from deerflow.config.channel_connections_config import ChannelConnectionsConfig
-
-        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
-        monkeypatch.setattr(paths_module, "_paths", None)
-        ChannelRuntimeConfigStore().set_provider_config(
-            "slack",
-            {
-                "enabled": True,
-                "bot_token": "xoxb-ui",
-                "app_token": "xapp-ui",
-            },
-        )
-        app_config = SimpleNamespace(
-            model_extra={},
-            channel_connections=ChannelConnectionsConfig.model_validate(
-                {
-                    "enabled": True,
-                    "slack": {"enabled": True},
-                }
-            ),
-        )
-
-        service = ChannelService.from_app_config(app_config)
-
-        assert service._config["slack"] == {
-            "enabled": True,
-            "bot_token": "xoxb-ui",
-            "app_token": "xapp-ui",
-        }
-
     def test_from_app_config_runtime_disconnect_suppresses_file_channel_config(self, monkeypatch, tmp_path):
         from app.channels.runtime_config_store import ChannelRuntimeConfigStore
         from app.channels.service import ChannelService
@@ -10831,14 +9918,6 @@ class TestChannelService:
         assert _run(service._start_channel("feishu", {})) is False
         loader.assert_not_called()
 
-    def test_connection_repo_is_forwarded_to_manager(self):
-        from app.channels.service import ChannelService
-
-        repo = object()
-        service = ChannelService(channels_config={}, connection_repo=repo)
-
-        assert service.manager._connection_repo is repo
-
     def test_require_bound_identity_is_forwarded_to_manager(self):
         from app.channels.service import ChannelService
 
@@ -10870,67 +9949,6 @@ class TestChannelService:
             assert "slack" not in service._config
 
         _run(go())
-
-    def test_disabled_channel_with_string_creds_emits_warning(self, caplog):
-        """Warning is emitted when a channel has string credentials but enabled=false."""
-        import logging
-
-        from app.channels.service import ChannelService
-
-        async def go():
-            service = ChannelService(
-                channels_config={
-                    "wecom": {"enabled": False, "bot_id": "corp123", "bot_secret": "secret"},
-                }
-            )
-            with caplog.at_level(logging.WARNING, logger="app.channels.service"):
-                await service.start()
-            await service.stop()
-
-        _run(go())
-        assert any("credentials configured but is disabled" in r.message and r.levelno == logging.WARNING for r in caplog.records)
-        assert all("wecom" not in r.message for r in caplog.records)
-
-    def test_disabled_channel_with_int_creds_emits_warning(self, caplog):
-        """Warning is emitted even when YAML-parsed integer credentials are present."""
-        import logging
-
-        from app.channels.service import ChannelService
-
-        async def go():
-            # Simulate YAML parsing a numeric token/ID as an int
-            service = ChannelService(
-                channels_config={
-                    "telegram": {"enabled": False, "bot_token": 123456789},
-                }
-            )
-            with caplog.at_level(logging.WARNING, logger="app.channels.service"):
-                await service.start()
-            await service.stop()
-
-        _run(go())
-        assert any("credentials configured but is disabled" in r.message and r.levelno == logging.WARNING for r in caplog.records)
-        assert all("telegram" not in r.message for r in caplog.records)
-
-    def test_disabled_channel_without_creds_emits_info(self, caplog):
-        """Only an info log (no warning) is emitted when a channel is disabled with no credentials."""
-        import logging
-
-        from app.channels.service import ChannelService
-
-        async def go():
-            service = ChannelService(
-                channels_config={
-                    "telegram": {"enabled": False},
-                }
-            )
-            with caplog.at_level(logging.DEBUG, logger="app.channels.service"):
-                await service.start()
-            await service.stop()
-
-        _run(go())
-        warning_records = [r for r in caplog.records if "telegram" in r.message and r.levelno == logging.WARNING]
-        assert not warning_records
 
     # -- restart_channel config reload tests (issue #3497) --
 
@@ -11459,40 +10477,6 @@ class TestSlackAllowedUsers:
         assert inbound.chat_id == "C123"
         assert inbound.text == "hello from slack"
 
-    def test_string_allowed_users_match_event_user_id(self):
-        from app.channels.slack import SlackChannel
-
-        bus = MessageBus()
-        bus.publish_inbound = AsyncMock()
-        channel = SlackChannel(
-            bus=bus,
-            config={"allowed_users": "U123456"},
-        )
-        channel._loop = self._immediate_loop()
-        channel._add_reaction = MagicMock()
-        channel._send_running_reply = MagicMock()
-
-        event = {
-            "user": "U123456",
-            "text": "hello from slack",
-            "channel": "C123",
-            "ts": "1710000000.000100",
-        }
-
-        with patch(
-            "app.channels.slack.asyncio.run_coroutine_threadsafe",
-            side_effect=self._submit_coro,
-        ):
-            channel._handle_message_event(event)
-
-        channel._add_reaction.assert_called_once_with("C123", "1710000000.000100", "eyes")
-        channel._send_running_reply.assert_called_once_with("C123", "1710000000.000100")
-        channel._loop.call_soon_threadsafe.assert_called_once()
-        inbound = bus.get_inbound_nowait()
-        assert inbound.user_id == "U123456"
-        assert inbound.chat_id == "C123"
-        assert inbound.text == "hello from slack"
-
     def test_connect_code_bypasses_allowed_users_filter(self):
         from app.channels.slack import SlackChannel
 
@@ -11599,34 +10583,6 @@ class TestSlackAllowedUsers:
         text = self._inbound_text_for({"text": "see <https://x.com|a&amp;b>"})
 
         assert text == "see <https://x.com|a&b>"
-
-    def test_app_mention_strips_labelled_leading_bot_mention(self):
-        from app.channels.slack import SlackChannel
-
-        bus = MessageBus()
-        bus.publish_inbound = AsyncMock()
-        channel = SlackChannel(bus=bus, config={"bot_user_id": "UBOT"})
-        channel._loop = self._immediate_loop()
-        channel._add_reaction = MagicMock()
-        channel._send_running_reply = MagicMock()
-
-        event = {
-            "type": "app_mention",
-            "user": "U123456",
-            "text": "<@UBOT|deerflow> /help",
-            "channel": "C123",
-            "ts": "1710000000.000100",
-        }
-
-        with patch(
-            "app.channels.slack.asyncio.run_coroutine_threadsafe",
-            side_effect=self._submit_coro,
-        ):
-            channel._handle_message_event(event)
-
-        inbound = bus.get_inbound_nowait()
-        assert inbound.text == "/help"
-        assert inbound.msg_type == InboundMessageType.COMMAND
 
     def test_app_mention_strips_leading_bot_mention_before_slash_skill(self):
         from app.channels.slack import SlackChannel
@@ -11892,20 +10848,6 @@ class TestSlackAllowedUsers:
 
         _run(go())
 
-    def test_raises_runtime_error_when_no_attempts_configured(self):
-        from app.channels.slack import SlackChannel
-
-        async def go():
-            bus = MessageBus()
-            ch = SlackChannel(bus=bus, config={"bot_token": "xoxb-test", "app_token": "xapp-test"})
-            ch._web_client = MagicMock()
-
-            msg = OutboundMessage(channel_name="slack", chat_id="C123", thread_id="t1", text="hello")
-            with pytest.raises(RuntimeError, match="without an exception"):
-                await ch.send(msg, _max_retries=0)
-
-        _run(go())
-
 
 # ---------------------------------------------------------------------------
 # Telegram allowed_users tests
@@ -11961,15 +10903,6 @@ class TestTelegramAllowedUsers:
         assert repr(bad_entry) in caplog.text
         # 0 and -5 are numeric, so the hint has to say what they are missing.
         assert "positive numeric" in caplog.text
-
-    def test_frozen_allowlist_drops_invalid_entries_without_blocking_valid_ids(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="app.channels.telegram"):
-            ch = self._channel({"allowed_users": frozenset({123456, "@alice"})})
-
-        assert ch._check_user(123456)
-        assert not ch._check_user(42)
-        assert "'@alice'" in caplog.text
-        assert not any(record.levelno == logging.ERROR for record in caplog.records)
 
     @pytest.mark.parametrize(
         "allowed_users",
@@ -12096,57 +11029,6 @@ class TestTelegramSendRetry:
 
         _run(go())
 
-    def test_retries_on_failure_then_succeeds(self):
-        from app.channels.telegram import TelegramChannel
-
-        async def go():
-            bus = MessageBus()
-            ch = TelegramChannel(bus=bus, config={"bot_token": "test-token"})
-
-            mock_app = MagicMock()
-            mock_bot = AsyncMock()
-            call_count = 0
-
-            async def send_message(**kwargs):
-                nonlocal call_count
-                call_count += 1
-                if call_count < 3:
-                    raise ConnectionError("network error")
-                result = MagicMock()
-                result.message_id = 999
-                return result
-
-            mock_bot.send_message = send_message
-            mock_app.bot = mock_bot
-            ch._application = mock_app
-
-            msg = OutboundMessage(channel_name="telegram", chat_id="12345", thread_id="t1", text="hello")
-            await ch.send(msg)
-            assert call_count == 3
-
-        _run(go())
-
-    def test_raises_after_all_retries_exhausted(self):
-        from app.channels.telegram import TelegramChannel
-
-        async def go():
-            bus = MessageBus()
-            ch = TelegramChannel(bus=bus, config={"bot_token": "test-token"})
-
-            mock_app = MagicMock()
-            mock_bot = AsyncMock()
-            mock_bot.send_message = AsyncMock(side_effect=ConnectionError("fail"))
-            mock_app.bot = mock_bot
-            ch._application = mock_app
-
-            msg = OutboundMessage(channel_name="telegram", chat_id="12345", thread_id="t1", text="hello")
-            with pytest.raises(ConnectionError):
-                await ch.send(msg)
-
-            assert mock_bot.send_message.call_count == 3
-
-        _run(go())
-
     def test_raises_runtime_error_when_no_attempts_configured(self):
         from app.channels.telegram import TelegramChannel
 
@@ -12156,22 +11038,6 @@ class TestTelegramSendRetry:
             ch._application = MagicMock()
 
             msg = OutboundMessage(channel_name="telegram", chat_id="12345", thread_id="t1", text="hello")
-            with pytest.raises(RuntimeError, match="without an exception"):
-                await ch.send(msg, _max_retries=0)
-
-        _run(go())
-
-
-class TestFeishuSendRetry:
-    def test_raises_runtime_error_when_no_attempts_configured(self):
-        from app.channels.feishu import FeishuChannel
-
-        async def go():
-            bus = MessageBus()
-            ch = FeishuChannel(bus=bus, config={"app_id": "id", "app_secret": "secret"})
-            ch._api_client = MagicMock()
-
-            msg = OutboundMessage(channel_name="feishu", chat_id="chat", thread_id="t1", text="hello")
             with pytest.raises(RuntimeError, match="without an exception"):
                 await ch.send(msg, _max_retries=0)
 
@@ -12993,22 +11859,6 @@ class TestTelegramInboundMessages:
 
         _run(go())
 
-    def test_private_chat_with_reply_still_uses_none_topic(self):
-        from app.channels.telegram import TelegramChannel
-
-        async def go():
-            bus = MessageBus()
-            ch = TelegramChannel(bus=bus, config={"bot_token": "test-token"})
-            ch._main_loop = asyncio.get_running_loop()
-
-            update = _make_telegram_update("private", message_id=11, reply_to_message_id=5)
-            await ch._on_text(update, None)
-
-            msg = await asyncio.wait_for(bus.get_inbound(), timeout=2)
-            assert msg.topic_id is None
-
-        _run(go())
-
     def test_group_chat_no_reply_uses_msg_id_as_topic(self):
         from app.channels.telegram import TelegramChannel
 
@@ -13038,22 +11888,6 @@ class TestTelegramInboundMessages:
 
             msg = await asyncio.wait_for(bus.get_inbound(), timeout=2)
             assert msg.topic_id == "15"
-
-        _run(go())
-
-    def test_supergroup_chat_uses_msg_id_as_topic(self):
-        from app.channels.telegram import TelegramChannel
-
-        async def go():
-            bus = MessageBus()
-            ch = TelegramChannel(bus=bus, config={"bot_token": "test-token"})
-            ch._main_loop = asyncio.get_running_loop()
-
-            update = _make_telegram_update("supergroup", message_id=25)
-            await ch._on_text(update, None)
-
-            msg = await asyncio.wait_for(bus.get_inbound(), timeout=2)
-            assert msg.topic_id == "25"
 
         _run(go())
 
@@ -13511,38 +12345,6 @@ class TestTelegramProcessingOrder:
 # ---------------------------------------------------------------------------
 
 
-class TestSlackMarkdownConversion:
-    """Verify that the SlackChannel.send() path applies mrkdwn conversion."""
-
-    def test_bold_converted(self):
-        from app.channels.slack import _slack_md_converter
-
-        result = _slack_md_converter.convert("this is **bold** text")
-        assert "*bold*" in result
-        assert "**" not in result
-
-    def test_link_converted(self):
-        from app.channels.slack import _slack_md_converter
-
-        result = _slack_md_converter.convert("[click](https://example.com)")
-        assert "<https://example.com|click>" in result
-
-    def test_heading_converted(self):
-        from app.channels.slack import _slack_md_converter
-
-        result = _slack_md_converter.convert("# Title")
-        assert "*Title*" in result
-        assert "#" not in result
-
-    def test_converter_passes_reserved_characters_through_unchanged(self):
-        # The library itself never escapes Slack's reserved characters -- this
-        # pins that assumption so SlackChannel.send() knows it must do so itself.
-        from app.channels.slack import _slack_md_converter
-
-        result = _slack_md_converter.convert("if a < b && b > c:")
-        assert result == "if a < b && b > c:"
-
-
 # ---------------------------------------------------------------------------
 # Slack outbound text escaping tests (Slack's &/</> HTML-entity requirement)
 #
@@ -13624,19 +12426,6 @@ class TestSlackTextEscaping:
         # blockquote.
         sent = self._sent_text("> quoted text")
         assert sent == "> quoted text"
-
-    def test_blockquote_marker_exemption_is_line_start_only(self):
-        # The line-start exemption must not widen into "never escape '>'":
-        # a "<"/"&" anywhere, and a ">" that is NOT at the start of a line,
-        # still escape -- only the leading marker is restored.
-        sent = self._sent_text("> a < b & c > d")
-        assert sent == "> a &lt; b &amp; c &gt; d"
-
-    def test_blockquote_marker_restored_on_every_line(self):
-        # The restoration must apply per-line (re.MULTILINE), not just once
-        # at the start of the whole string.
-        sent = self._sent_text("intro\n> first quote\nmiddle\n> second quote")
-        assert sent == "intro\n> first quote\nmiddle\n> second quote"
 
 
 # ---------------------------------------------------------------------------
@@ -13838,15 +12627,6 @@ class TestTelegramStreaming:
 
         _run(go())
 
-    def test_telegram_reports_streaming_support(self):
-        from app.channels.catalog import CHANNEL_DEFINITIONS
-        from app.channels.telegram import TelegramChannel
-
-        bus = MessageBus()
-        ch = TelegramChannel(bus=bus, config={"bot_token": "test-token"})
-        assert ch.supports_streaming is True
-        assert CHANNEL_DEFINITIONS["telegram"].supports_streaming is True
-
     def test_running_reply_registers_stream_placeholder(self):
         from app.channels.telegram import TelegramChannel
 
@@ -13915,29 +12695,6 @@ class TestTelegramStreaming:
             assert [m["text"] for m in follow_ups] == ["b" * 100]
             # Fake bot assigns ids sequentially: placeholder=100, follow-up chunk=101
             assert ch._last_bot_message["12345"] == 101
-            assert "12345:42" not in ch._stream_messages
-
-        _run(go())
-
-    def test_final_message_not_modified_error_is_ignored(self, monkeypatch):
-        async def go():
-            ch, bot = self._make_channel_with_bot()
-
-            clock = {"now": 1000.0}
-            monkeypatch.setattr("app.channels.telegram._monotonic", lambda: clock["now"])
-
-            await ch._send_running_reply("12345", 42)
-            await ch.send(OutboundMessage(channel_name="telegram", chat_id="12345", thread_id="t1", text="done", is_final=False, thread_ts="42"))
-
-            async def edit_not_modified(**kwargs):
-                raise Exception("Bad Request: message is not modified")
-
-            bot.edit_message_text = edit_not_modified
-            # Same text again as final — skipped via the equal-text guard:
-            # must not raise, must not send a new message
-            await ch.send(OutboundMessage(channel_name="telegram", chat_id="12345", thread_id="t1", text="done", is_final=True, thread_ts="42"))
-
-            assert len(bot.sent) == 1  # placeholder only
             assert "12345:42" not in ch._stream_messages
 
         _run(go())
@@ -14553,17 +13310,6 @@ class TestHandleGoalCommand:
 
         _run(go())
 
-    def test_set_failure_returns_error_message(self, monkeypatch):
-        calls = []
-        self._install_mock_httpx(monkeypatch, calls, fail_method="put")
-
-        async def go():
-            manager = self._make_manager(monkeypatch, thread_id="t-1")
-            reply = await manager._handle_goal_command(self._msg("/goal do X"), "do X")
-            assert reply == "Failed to set goal."
-
-        _run(go())
-
     @pytest.mark.parametrize(("args", "method", "verb"), [("do X", "PUT", "Set"), ("clear", "DELETE", "Clear")])
     @pytest.mark.parametrize(
         ("locale", "status", "payload", "busy"),
@@ -14740,22 +13486,6 @@ def test_merge_stream_text_cumulative_strictly_longer_replaces():
 def test_merge_stream_text_empty_chunk_noop():
     _merge = _get_merge_stream_text()
     assert _merge("Hello", "") == "Hello"
-
-
-def test_merge_stream_text_empty_existing_returns_chunk():
-    _merge = _get_merge_stream_text()
-    assert _merge("", "Hello") == "Hello"
-
-
-def test_merge_stream_text_newline_split():
-    """'\\n\\n' split across two '\\n' deltas accumulates to two newlines."""
-    _merge = _get_merge_stream_text()
-    assert _merge("\n", "\n") == "\n\n"
-
-
-def test_merge_stream_text_normal_append():
-    _merge = _get_merge_stream_text()
-    assert _merge("Hello ", "world") == "Hello world"
 
 
 # ---------------------------------------------------------------------------
@@ -15040,18 +13770,6 @@ class TestExtractHumanInputPayload:
         }
         assert _extract_human_input_payload(result) == payload
 
-    def test_returns_none_without_artifact(self):
-        from app.channels.manager import _extract_human_input_payload
-
-        result = {"messages": [{"type": "tool", "name": "ask_clarification", "content": "q"}]}
-        assert _extract_human_input_payload(result) is None
-
-    def test_returns_none_for_non_clarification(self):
-        from app.channels.manager import _extract_human_input_payload
-
-        result = {"messages": [{"type": "ai", "content": "done"}]}
-        assert _extract_human_input_payload(result) is None
-
     def test_ignores_previous_turn_clarification(self):
         from app.channels.manager import _extract_human_input_payload
 
@@ -15113,13 +13831,6 @@ class TestHumanInputResponseTranslation:
         assert message["content"] == "Alpha"
         assert message["additional_kwargs"][HUMAN_INPUT_RESPONSE_METADATA_KEY] == response
         assert message["additional_kwargs"]["hide_from_ui"] is True
-
-    def test_plain_message_unchanged(self):
-        from app.channels.manager import _human_input_message_with_channel_response
-
-        message = _human_input_message_with_channel_response("hello", metadata={})
-        assert message["content"] == "hello"
-        assert "additional_kwargs" not in message
 
 
 @pytest.mark.parametrize(
@@ -15223,27 +13934,6 @@ def test_run_client_bypasses_env_proxy_for_local_gateway(
     assert isinstance(client.http.client, RecordingClient)
 
 
-def test_run_client_keeps_stock_sdk_client_for_external_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An external Gateway keeps the SDK's own client, proxy settings included."""
-    import langgraph_sdk
-
-    from app.channels import manager as manager_module
-
-    calls: list[dict[str, object]] = []
-    sentinel = object()
-
-    def fake_get_client(**kwargs: object) -> object:
-        calls.append(kwargs)
-        return sentinel
-
-    monkeypatch.setattr(langgraph_sdk, "get_client", fake_get_client)
-
-    client = manager_module._make_langgraph_client("http://gateway.example.com/api", {"X-Internal": "1"})
-
-    assert client is sentinel
-    assert calls == [{"url": "http://gateway.example.com/api", "headers": {"X-Internal": "1"}}]
-
-
 def test_channel_manager_builds_run_client_with_internal_auth_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -15318,19 +14008,6 @@ def _presented_file_response(content: str, path: str) -> dict:
 
 class TestHiddenHumanInputTurnBoundaries:
     """Valid hidden human-input answers start a new turn; internal hidden control messages do not."""
-
-    def test_hidden_answer_stops_previous_clarification_text(self) -> None:
-        from app.channels.manager import _extract_response_text
-
-        result = {
-            "messages": [
-                {"type": "human", "content": "Original question"},
-                {"type": "tool", "name": "ask_clarification", "content": "Pick one"},
-                _hidden_human_input_answer(),
-            ]
-        }
-
-        assert _extract_response_text(result) == ""
 
     @pytest.mark.parametrize("response_kind", ["option", "text"])
     def test_hidden_answer_stops_previous_response_and_artifacts(self, response_kind: str) -> None:

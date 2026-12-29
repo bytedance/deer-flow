@@ -2,7 +2,6 @@ import asyncio
 import contextvars
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolArg, StructuredTool
@@ -205,22 +204,6 @@ def test_sync_wrapper_preserves_regular_config_argument():
     sync_func = make_sync_tool_wrapper(mock_coro, "test_tool")
 
     assert sync_func(config="user-config") == "user-config"
-
-
-def test_mcp_tool_sync_wrapper_exception_logging():
-    """Test the shared sync wrapper's error logging."""
-
-    async def error_coro():
-        raise ValueError("Tool failure")
-
-    sync_func = make_sync_tool_wrapper(error_coro, "error_tool")
-
-    with patch("deerflow.tools.sync.logger.error") as mock_log_error:
-        with pytest.raises(ValueError, match="Tool failure"):
-            sync_func()
-        mock_log_error.assert_called_once()
-        # Verify the tool name is in the log message
-        assert mock_log_error.call_args[0][1] == "error_tool"
 
 
 def test_func_patched_mcp_tool_keeps_toolnode_runtime_injection(tmp_path):

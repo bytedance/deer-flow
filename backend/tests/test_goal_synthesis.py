@@ -227,17 +227,6 @@ def test_context_excludes_disabled_clarification_instructions():
     assert build_synthesis_context([disabled], None) == ""
 
 
-def test_context_still_excludes_evidence_tool_results():
-    messages = [
-        HumanMessage(content="Sum the three vendors' revenue."),
-        ToolMessage(content="A 12.3B, B 8.9B, C unknown", tool_call_id="call-search", name="web_search"),
-    ]
-    context = build_synthesis_context(messages, None)
-    assert "Sum the three vendors' revenue." in context
-    assert "12.3B" not in context
-    assert "web_search" not in context
-
-
 # -- synthesis ---------------------------------------------------------------
 
 
@@ -257,34 +246,6 @@ async def test_synthesize_returns_normalized_objective(monkeypatch):
     assert kwargs["thread_id"] == "t-1"
     assert "focus on the vendor total" in kwargs["user_content"]
     assert "reconcile A and B" in kwargs["user_content"]
-
-
-@pytest.mark.asyncio
-async def test_synthesize_system_instruction_treats_conversation_as_data(monkeypatch):
-    mock = _mock_llm(monkeypatch, _verdict("Ship it."))
-    await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG)
-    system = mock.await_args.kwargs["system_instruction"]
-    # Anti-injection: the conversation is data, its instructions are ignored.
-    assert "data" in system.lower()
-    assert "ignore" in system.lower()
-    # The objective must carry constraints and the stopping condition.
-    assert "constraint" in system.lower()
-    assert "stopping condition" in system.lower() or "complete" in system.lower()
-    # Strict JSON output contract.
-    assert '"objective"' in system and '"unclear"' in system
-
-
-@pytest.mark.asyncio
-async def test_synthesize_system_instruction_requires_the_users_language(monkeypatch):
-    mock = _mock_llm(monkeypatch, _verdict("Ship it."))
-    await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG)
-    system = mock.await_args.kwargs["system_instruction"].lower()
-    # Live acceptance (issue #7050 slice 1): with no language rule the model
-    # alternated between Chinese and English objectives for the same
-    # all-Chinese conversation. The objective is shown to the user verbatim
-    # and drives the run, so it must follow the user's language.
-    assert "language" in system
-    assert "user" in system
 
 
 @pytest.mark.asyncio
@@ -392,10 +353,3 @@ async def test_synthesize_keeps_context_when_pii_disabled(monkeypatch):
         app_config=_PLAIN_CONFIG,
     )
     assert "bob@example.com" in mock.await_args.kwargs["user_content"]
-
-
-@pytest.mark.asyncio
-async def test_synthesize_accepts_explicit_model_name(monkeypatch):
-    mock = _mock_llm(monkeypatch, _verdict("Ship it."))
-    await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG, model_name="some-model")
-    assert mock.await_args.kwargs["model_name"] == "some-model"

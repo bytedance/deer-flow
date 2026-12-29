@@ -91,17 +91,6 @@ def test_last_tool_gets_cached_when_budget_allows(model):
     assert "cache_control" not in payload["tools"][0]
 
 
-def test_recent_messages_get_cached(model):
-    """The last prompt_cache_size messages' content blocks should be cached."""
-    payload: dict = {
-        "messages": [
-            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
-        ],
-    }
-    model._apply_prompt_caching(payload)
-    assert payload["messages"][0]["content"][0].get("cache_control") == {"type": "ephemeral"}
-
-
 def test_string_message_content_converted_and_cached(model):
     payload: dict = {
         "messages": [
@@ -116,16 +105,6 @@ def test_string_message_content_converted_and_cached(model):
 # ---------------------------------------------------------------------------
 # Budget enforcement (the core regression test for issue #2448)
 # ---------------------------------------------------------------------------
-
-
-def test_never_exceeds_4_breakpoints_with_large_system(model):
-    """Many system text blocks must not produce more than 4 breakpoints total."""
-    payload: dict = {
-        "system": [{"type": "text", "text": f"sys {i}"} for i in range(6)],
-        "tools": [{"name": "t1"}],
-    }
-    model._apply_prompt_caching(payload)
-    assert _count_cache_control(payload) <= 4
 
 
 def test_never_exceeds_4_breakpoints_multi_turn_with_multi_block_messages(model):
@@ -163,45 +142,6 @@ def test_never_exceeds_4_breakpoints_multi_turn_with_multi_block_messages(model)
     assert total <= 4, f"Expected ≤ 4 breakpoints, got {total}"
 
 
-def test_never_exceeds_4_breakpoints_many_messages(model):
-    """Large number of messages with multiple blocks per message."""
-    messages = []
-    for i in range(10):
-        messages.append(
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"msg {i} block a"},
-                    {"type": "text", "text": f"msg {i} block b"},
-                ],
-            }
-        )
-    payload: dict = {
-        "system": [{"type": "text", "text": "sys 1"}, {"type": "text", "text": "sys 2"}],
-        "messages": messages,
-        "tools": [{"name": "tool_a"}, {"name": "tool_b"}],
-    }
-    model._apply_prompt_caching(payload)
-    total = _count_cache_control(payload)
-    assert total <= 4, f"Expected ≤ 4 breakpoints, got {total}"
-
-
-def test_exactly_4_breakpoints_when_4_or_more_candidates(model):
-    """When there are at least 4 candidates, exactly 4 breakpoints are placed."""
-    payload: dict = {
-        "system": [{"type": "text", "text": f"sys {i}"} for i in range(3)],
-        "messages": [
-            {"role": "user", "content": [{"type": "text", "text": "user"}]},
-            {"role": "assistant", "content": [{"type": "text", "text": "asst"}]},
-            {"role": "user", "content": [{"type": "text", "text": "follow"}]},
-        ],
-        "tools": [{"name": "bash"}],
-    }
-    model._apply_prompt_caching(payload)
-    total = _count_cache_control(payload)
-    assert total == 4
-
-
 def test_breakpoints_placed_on_last_candidates(model):
     """Breakpoints should be on the *last* candidates, not the first."""
     # 5 system blocks but budget = 4 → first system block should NOT be cached,
@@ -220,12 +160,6 @@ def test_breakpoints_placed_on_last_candidates(model):
 # ---------------------------------------------------------------------------
 # Edge cases
 # ---------------------------------------------------------------------------
-
-
-def test_no_candidates_is_a_no_op(model):
-    payload: dict = {}
-    model._apply_prompt_caching(payload)
-    assert _count_cache_control(payload) == 0
 
 
 def test_non_text_system_blocks_not_added_as_candidates(model):

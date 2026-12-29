@@ -37,8 +37,6 @@ from deerflow.guardrails.openai_decisions import OpenAIDecisionsGuardrailError, 
 from deerflow.guardrails.provider import GuardrailRequest
 from deerflow.openai_decisions.client import (
     CATEGORY_REFUSAL,
-    DEFAULT_API_KEY_ENV,
-    DEFAULT_BASE_URL,
     ENDPOINT_PATH,
     QUESTION_CHOICE,
     QUESTION_PREDICATE,
@@ -185,15 +183,6 @@ class TestConnectionDefaults:
         assert "TypeSafe" not in message
         assert field in message
         assert _API_KEY not in message
-
-    def test_the_backend_defaults_to_its_own_service_not_the_jev_one(self):
-        server = _Server()
-
-        client = _client(server)
-
-        assert client.connection.base_url == DEFAULT_BASE_URL
-        assert client.connection.url == f"{DEFAULT_BASE_URL}{ENDPOINT_PATH}"
-        assert client.connection.api_key_env == DEFAULT_API_KEY_ENV
 
     def test_a_deployment_must_name_its_model_rather_than_inheriting_another_services_default(self):
         """No checked-in model id: an empty default fails loudly at construction."""

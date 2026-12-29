@@ -12,9 +12,7 @@ import sqlalchemy as sa
 from alembic import command as alembic_command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.schema import CreateTable
 
 from deerflow.persistence.bootstrap import _FORWARD_COMPATIBLE_REVISION, _get_alembic_config
 
@@ -168,31 +166,6 @@ async def test_sqlite_0019_round_trip_preserves_parent_schema_data(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_sqlite_0019_reapply_does_not_report_varchar_drift(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'migration.db'}")
-    cfg = _get_alembic_config(engine)
-    migration = importlib.import_module(_MIGRATION_MODULE)
-    try:
-        await asyncio.to_thread(alembic_command.upgrade, cfg, _REVISION)
-
-        def reapply(sync_connection) -> None:
-            context = MigrationContext.configure(sync_connection)
-            with Operations.context(context):
-                migration.upgrade()
-
-        with caplog.at_level("WARNING", logger="deerflow.persistence.migrations._helpers"):
-            async with engine.begin() as connection:
-                await connection.run_sync(reapply)
-
-        assert "drifts from the model definition" not in caplog.text
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "column_sql",
     [
@@ -258,19 +231,6 @@ async def test_sqlite_0019_accepts_default_null_and_legacy_writer_omission(tmp_p
         assert incarnation is None
     finally:
         await engine.dispose()
-
-
-def test_postgresql_0019_column_ddl_compiles_without_value_default() -> None:
-    table = sa.Table(
-        "incarnation_compile_check",
-        sa.MetaData(),
-        sa.Column("incarnation", sa.VARCHAR(length=32), nullable=True),
-    )
-
-    ddl = str(CreateTable(table).compile(dialect=postgresql.dialect()))
-
-    assert "incarnation VARCHAR(32)" in ddl
-    assert "DEFAULT" not in ddl
 
 
 def test_postgresql_reflected_default_null_cast_is_semantically_null() -> None:

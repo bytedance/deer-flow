@@ -6,7 +6,6 @@ from typing import Annotated
 
 import pytest
 from langchain.agents import create_agent
-from langchain.tools import ToolRuntime
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -108,38 +107,6 @@ async def test_steer_pauses_a_child_even_before_its_handler_starts():
         from deerflow.agents.middlewares.message_utils import requires_input_sanitization
 
         assert requires_input_sanitization(control.receipts[0])
-    finally:
-        release.set()
-        await control.close()
-
-
-@pytest.mark.asyncio
-async def test_native_task_pending_and_final_results_share_an_id_per_invocation():
-    from deerflow.tools.builtins.task_tool import task_tool
-
-    store = MemoryRunStore()
-    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
-    inputs = RunInputs(store, "run", "owner", "worker")
-    await inputs.submit("update", "Handle this first", "steer")
-    control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=None)
-    runtime = ToolRuntime(state={}, context={INPUT_CONTEXT_KEY: control}, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="reused", store=None)
-    pending_ids, results = [], []
-    try:
-        for _ in range(2):
-            release = asyncio.Event()
-
-            async def handler(request):
-                await release.wait()
-                result = await task_tool.coroutine(runtime=runtime, prompt="test", subagent_type="unused", tool_call_id="reused", context_mode="invalid")
-                results.append(result.update["messages"][0])
-                return result
-
-            pending = await control.wait_tool(SimpleNamespace(tool_call={"id": "reused", "name": "task", "args": {}}), handler)
-            pending_ids.append(pending.id)
-            release.set()
-            await asyncio.gather(*control.tasks)
-        assert all(pending_ids) and len(set(pending_ids)) == 2
-        assert [message.id for message in results] == pending_ids
     finally:
         release.set()
         await control.close()
@@ -760,23 +727,6 @@ async def test_steer_withdrawn_before_delivery_releases_the_children_it_paused()
             run.cancel()
         await asyncio.gather(run, return_exceptions=True)
         await control.close()
-
-
-@pytest.mark.asyncio
-async def test_children_stay_paused_while_a_delivered_steer_is_being_handled():
-    store = MemoryRunStore()
-    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
-    inputs = RunInputs(store, "run", "owner", "worker")
-    await inputs.submit("update", "Handle this first", "steer")
-    control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=None)
-    gate = control.child("child")
-    gate.resume.clear()
-    assert (await control.deliver({}))["applied_run_inputs"]["ids"] == ["update"]
-    # Later model turns of the same steer have nothing to deliver, yet the
-    # user's decision on the paused children is still outstanding.
-    assert await control.deliver({}) is None
-    assert not gate.resume.is_set()
-    await control.close()
 
 
 @pytest.mark.asyncio

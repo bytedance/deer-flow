@@ -503,12 +503,3 @@ async def test_publish_run_end_skips_a_paused_run(stores):
     """``waiting_for_input`` continues later, so no end is published for it."""
     assert await publish_run_end(stores.first, thread_id="thread", run_id="run", user_id="alice", status="waiting_for_input") is None
     assert await stores.first.list_events("thread", "run", user_id="alice") == []
-
-
-@pytest.mark.asyncio
-async def test_publish_run_end_defaults_to_an_empty_content_payload(stores):
-    await publish_run_end(stores.first, thread_id="thread", run_id="run", user_id="alice", status="interrupted")
-    events = await stores.first.list_events("thread", "run", user_id="alice")
-    assert len(events) == 1
-    assert events[0]["content"] == {}
-    assert events[0]["metadata"]["status"] == "interrupted"

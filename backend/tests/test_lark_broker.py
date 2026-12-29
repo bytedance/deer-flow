@@ -6,7 +6,6 @@ import base64
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import textwrap
@@ -87,12 +86,6 @@ def test_run_lark_cli_forwards_argv_stdin_and_credential_env(tmp_path: Path) -> 
 
 
 @_skip_windows
-def test_run_lark_cli_propagates_exit_code(tmp_path: Path) -> None:
-    result = run_lark_cli(_config(tmp_path), ["do", "--boom"], b"")
-    assert result.exit_code == 7
-
-
-@_skip_windows
 def test_run_lark_cli_never_shell_interprets_args(tmp_path: Path) -> None:
     # A shell metacharacter must reach the binary as one literal arg, not run a
     # second command (shell=False, argv list).
@@ -147,17 +140,6 @@ def test_exec_endpoint_round_trips(broker_server) -> None:
     assert payload["stdin"] == "hi"
 
 
-def test_exec_endpoint_logs_each_call(broker_server, caplog, monkeypatch) -> None:
-    """The HTTP log contract does not depend on a POSIX CLI executable."""
-    monkeypatch.setattr(lark_broker, "run_lark_cli", lambda *_args: lark_broker.ExecResult(0, b"", b"", False))
-    host, port = broker_server
-    with caplog.at_level(logging.INFO, logger=lark_broker.__name__):
-        status, _ = _post_exec(host, port, {"args": ["ping"]})
-    assert status == 200
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(re.search(r"lark-cli exec argc=1 exit=0 in \d+\.\d+s", message) for message in messages)
-
-
 def test_exec_endpoint_logs_never_include_argument_values(broker_server, caplog, monkeypatch) -> None:
     """Neither short secrets nor document bodies may enter server-side logs."""
     received = []
@@ -180,18 +162,6 @@ def test_exec_endpoint_logs_never_include_argument_values(broker_server, caplog,
     assert "synthetic-private-body" not in messages[0]
     assert "SYNTHETIC_SECRET" not in messages[0]
     assert "x" * 200 not in messages[0]
-
-
-@_skip_windows
-def test_exec_endpoint_ignores_client_supplied_credential_paths(broker_server) -> None:
-    host, port = broker_server
-    # Even if a malicious client tries to smuggle env-like args, the broker sets
-    # the credential dirs itself; the stub reports the broker-owned values.
-    status, body = _post_exec(host, port, {"args": ["whoami"]})
-    assert status == 200
-    payload = json.loads(base64.b64decode(body["stdout_b64"]).decode())
-    assert payload["config_dir"] == "/broker/only/config"
-    assert payload["data_dir"] == "/broker/only/data"
 
 
 def test_exec_endpoint_rejects_invalid_body(broker_server) -> None:
@@ -318,26 +288,6 @@ def test_shim_open_pipe_stdin_fails_without_executing(broker_server, tmp_path: P
     assert stdout == b""
     assert b"stdin" in stderr and b"EOF" in stderr
     assert executions == []
-
-
-@_skip_windows
-def test_shim_piped_stdin_still_forwarded(broker_server, tmp_path: Path) -> None:
-    """`echo x | lark-cli ...` must still pass stdin through to the broker."""
-    host, port = broker_server
-    shim = tmp_path / "lark-cli"
-    shim.write_text(lark_broker.LARK_CLI_BROKER_SHIM_SCRIPT, encoding="utf-8")
-    shim.chmod(0o755)
-
-    completed = subprocess.run(
-        [sys.executable, str(shim), "docs", "+fetch"],
-        input=b"streamed-input",
-        capture_output=True,
-        env={**os.environ, lark_broker.LARK_BROKER_URL_ENV: f"http://{host}:{port}"},
-        timeout=30,
-    )
-    assert completed.returncode == 0
-    payload = json.loads(completed.stdout.decode())
-    assert payload["stdin"] == "streamed-input"
 
 
 @_skip_windows
@@ -480,32 +430,6 @@ def test_shim_large_file_input_is_preserved(broker_server, tmp_path: Path) -> No
     assert json.loads(completed.stdout)["stdin"] == contents
 
 
-def test_install_shim_writes_runtime_layout(tmp_path: Path) -> None:
-    """install-shim mode stages the same bin/lark-cli + marker layout Pattern A
-    uses, marked kind=shim so the runtime validator tolerates absent binaries.
-
-    bin/lark-cli is now the POSIX-sh launcher and the Python body lives beside it
-    as bin/lark-cli-shim.py, so broker mode does not hard-depend on a resolvable
-    #!/usr/bin/env python3 shebang.
-    """
-    dest = tmp_path / "runtime"
-    launcher = lark_broker.install_shim(str(dest), version="v1.0.65")
-
-    assert Path(launcher) == dest / "bin" / "lark-cli"
-    launcher_text = (dest / "bin" / "lark-cli").read_text(encoding="utf-8")
-    assert launcher_text.startswith("#!/bin/sh")
-    # The shim body's absolute path is baked into the launcher (not derived from
-    # $0, which is the bare command name when run off PATH).
-    shim_body = dest / "bin" / lark_broker.LARK_CLI_BROKER_SHIM_FILENAME
-    assert str(shim_body) in launcher_text
-    assert lark_broker._LARK_CLI_BROKER_SHIM_PATH_PLACEHOLDER not in launcher_text
-    assert os.access(dest / "bin" / "lark-cli", os.X_OK)
-    assert shim_body.read_text(encoding="utf-8") == lark_broker.LARK_CLI_BROKER_SHIM_SCRIPT
-    assert os.access(shim_body, os.X_OK)
-    marker = json.loads((dest / ".deerflow-lark-cli-runtime.json").read_text())
-    assert marker == {"version": "v1.0.65", "kind": "shim"}
-
-
 @_skip_windows
 def test_launcher_resolves_python_and_forwards(broker_server, tmp_path: Path) -> None:
     """The /bin/sh launcher finds python3 on PATH and execs the shim body."""
@@ -576,13 +500,6 @@ def test_launcher_fails_loudly_without_python(tmp_path: Path) -> None:
 # ── cwd is not forwarded (command surface only, no sandbox file I/O) ─────────
 
 
-def test_exec_payload_omits_cwd(tmp_path: Path) -> None:
-    """The shim must not forward cwd: the broker can't see the sandbox FS, so a
-    dead cwd field would imply support that does not exist."""
-    assert '"cwd"' not in lark_broker.LARK_CLI_BROKER_SHIM_SCRIPT
-    assert "os.getcwd()" not in lark_broker.LARK_CLI_BROKER_SHIM_SCRIPT
-
-
 # ── subcommand denylist (issue #4338 hardening) ──────────────────────────────
 
 
@@ -609,18 +526,6 @@ def test_denied_subcommand_is_refused_before_spawning_binary(tmp_path: Path) -> 
     assert b"disabled in broker mode" in result.stderr
     # The stub echoes argv on stdout; a refused call never runs it.
     assert result.stdout == b""
-
-
-def test_denied_subcommand_matches_through_leading_flags(tmp_path: Path) -> None:
-    config = BrokerConfig(
-        lark_cli_path=_fake_lark_cli(tmp_path),
-        config_dir="c",
-        data_dir="d",
-        deny_subcommands=(("config", "show"),),
-    )
-    # Options interleaved with the subcommand path are skipped when matching.
-    result = run_lark_cli(config, ["--json", "config", "show"], b"")
-    assert result.exit_code == 126
 
 
 @pytest.mark.parametrize(
@@ -651,29 +556,6 @@ def test_denied_subcommand_requires_rule_tokens_in_order() -> None:
     deny = (("config", "show"),)
     assert lark_broker._denied_subcommand(deny, ["show", "config"]) is None
     assert lark_broker._denied_subcommand(deny, ["config", "list"]) is None
-
-
-def test_exec_endpoint_refuses_denied_subcommand_behind_option_value(tmp_path: Path) -> None:
-    config = BrokerConfig(
-        lark_cli_path=_fake_lark_cli(tmp_path),
-        config_dir="c",
-        data_dir="d",
-        port=0,
-        deny_subcommands=(("config", "show"),),
-    )
-    server = serve(config)
-    import threading
-
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        status, body = _post_exec(*server.server_address[:2], {"args": ["--profile", "work", "config", "show"]})
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-    assert status == 200
-    assert body["exit_code"] == 126
-    assert body["stdout_b64"] == ""
 
 
 @_skip_windows

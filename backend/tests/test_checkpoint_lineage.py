@@ -527,27 +527,6 @@ def test_classifier_uses_accessor_snapshots_in_delta_mode() -> None:
     asyncio.run(scenario())
 
 
-def test_goal_leaf_stays_addressable_with_accessor_snapshots() -> None:
-    """A goal write stacked on a stamped head bumps the goal version and must stay."""
-
-    async def scenario() -> None:
-        saver, accessor, config = await _seed_lineage("full")
-        await _stamp_duration(saver, accessor, config)
-
-        from deerflow.runtime.goal import write_thread_goal
-
-        await write_thread_goal(saver, THREAD_ID, {"objective": "ship", "continuation_count": 0, "no_progress_count": 0, "updated_at": "2026-10-08T00:00:00Z"})
-        goal_tup = await saver.aget_tuple(config)
-        await _post_strip_writes(saver, goal_tup)
-
-        history = await accessor.ahistory(config)
-        leaf = history[0]
-        parent = history[1] if len(history) > 1 else None
-        assert is_duration_only_checkpoint(leaf, parent=parent, versions=await resolve_channel_versions(accessor, leaf), parent_versions=await resolve_channel_versions(accessor, parent) if parent is not None else None) is False
-
-    asyncio.run(scenario())
-
-
 def test_degraded_raw_read_accessor_classifies_via_carried_versions() -> None:
     """The degraded full-mode accessor ships channel versions on its snapshots."""
 

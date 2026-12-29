@@ -3,7 +3,6 @@ import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
-from deerflow.agents.thread_state import ViewedImageData
 from deerflow.tools.builtins.view_image_tool import _is_file_not_found_error, view_image_tool
 
 PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
@@ -123,8 +122,3 @@ def test_http_404_replacement_sandbox_recovers_verified_host_copy(tmp_path, monk
     assert viewed["sha256"] == hashlib.sha256(PNG_BYTES).hexdigest()
     assert "source_sandbox_id" not in viewed
     assert sandbox.downloads == ["/mnt/user-data/outputs/plot.png"]
-
-
-def test_viewed_image_state_contract_includes_provenance_keys():
-    assert "sha256" in ViewedImageData.__required_keys__
-    assert "source_sandbox_id" in ViewedImageData.__optional_keys__

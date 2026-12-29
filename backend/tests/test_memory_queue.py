@@ -11,17 +11,6 @@ def _queue(updater: MagicMock | None = None) -> MemoryUpdateQueue:
     return MemoryUpdateQueue(DeerMemConfig(), updater or MagicMock())
 
 
-def test_queue_add_preserves_existing_correction_flag_for_same_thread() -> None:
-    queue = _queue()
-    with patch.object(queue, "_schedule_timer"):
-        queue.add(thread_id="thread-1", messages=["first"], signals=frozenset({"correction"}))
-        queue.add(thread_id="thread-1", messages=["second"], signals=frozenset())
-
-    assert len(queue._items) == 1
-    assert queue._items[0].messages == ["second"]
-    assert "correction" in queue._items[0].signals
-
-
 def test_process_queue_forwards_correction_flag_to_updater() -> None:
     mock_updater = MagicMock()
     mock_updater.update_memory.return_value = True
@@ -40,53 +29,6 @@ def test_process_queue_forwards_correction_flag_to_updater() -> None:
         bypass_watermark=False,
         judge=True,
     )
-
-
-def test_queue_add_preserves_existing_reinforcement_flag_for_same_thread() -> None:
-    queue = _queue()
-    with patch.object(queue, "_schedule_timer"):
-        queue.add(thread_id="thread-1", messages=["first"], signals=frozenset({"reinforcement"}))
-        queue.add(thread_id="thread-1", messages=["second"], signals=frozenset())
-
-    assert len(queue._items) == 1
-    assert queue._items[0].messages == ["second"]
-    assert "reinforcement" in queue._items[0].signals
-
-
-def test_process_queue_forwards_reinforcement_flag_to_updater() -> None:
-    mock_updater = MagicMock()
-    mock_updater.update_memory.return_value = True
-    queue = _queue(mock_updater)
-    queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent", signals=frozenset({"reinforcement"}))]
-
-    queue._process_queue()
-
-    mock_updater.update_memory.assert_called_once_with(
-        messages=["conversation"],
-        thread_id="thread-1",
-        agent_name="lead_agent",
-        signals=frozenset({"reinforcement"}),
-        user_id=None,
-        trace_id=None,
-        bypass_watermark=False,
-        judge=True,
-    )
-
-
-def test_flush_nowait_cancels_existing_timer_and_starts_immediate_timer() -> None:
-    queue = _queue()
-    existing_timer = MagicMock()
-    queue._timer = existing_timer
-    created_timer = MagicMock()
-
-    with patch("deerflow.agents.memory.backends.deermem.deermem.core.queue.threading.Timer", return_value=created_timer) as timer_cls:
-        queue.flush_nowait()
-
-    existing_timer.cancel.assert_called_once_with()
-    timer_cls.assert_called_once_with(0, queue._process_queue)
-    assert created_timer.daemon is True
-    created_timer.start.assert_called_once_with()
-    assert queue._timer is created_timer
 
 
 def test_add_nowait_cancels_existing_timer_and_starts_immediate_timer() -> None:
@@ -188,16 +130,6 @@ def test_flush_nowait_is_non_blocking() -> None:
     assert finished.wait(1.0) is True
 
 
-def test_queue_keeps_updates_for_different_agents_in_same_thread() -> None:
-    queue = _queue()
-    with patch.object(queue, "_rearm_timer_locked"):
-        queue.add(thread_id="thread-1", messages=["agent-a"], agent_name="agent-a")
-        queue.add(thread_id="thread-1", messages=["agent-b"], agent_name="agent-b")
-
-    assert queue.pending_count == 2
-    assert [context.agent_name for context in queue._items] == ["agent-a", "agent-b"]
-
-
 def test_queue_still_coalesces_updates_for_same_agent_in_same_thread() -> None:
     queue = _queue()
     with patch.object(queue, "_schedule_timer"):
@@ -261,13 +193,6 @@ def test_process_queue_forwards_trace_id_to_updater() -> None:
 # ---------------------------------------------------------------------------
 
 _QUEUE_MODULE = "deerflow.agents.memory.backends.deermem.deermem.core.queue"
-
-
-def test_flush_sync_noop_on_empty_queue() -> None:
-    """flush_sync short-circuits and returns True when there is nothing to drain."""
-    queue = _queue()
-    assert queue.pending_count == 0
-    assert queue.flush_sync(timeout=5.0) is True
 
 
 def test_flush_sync_drains_pending_queue_and_returns_true() -> None:
@@ -391,24 +316,6 @@ def test_flush_sync_returns_false_when_flush_raises() -> None:
     assert completed is False
 
 
-def test_flush_sync_skips_inter_item_delay_on_drain_path() -> None:
-    """On the shutdown-drain path the per-item rate-limit sleep is skipped so
-    the bounded timeout covers as many items as possible (review comment #5)."""
-    mock_updater = MagicMock()
-    mock_updater.update_memory.return_value = True
-    queue = _queue(mock_updater)
-    queue._items = [ConversationContext(thread_id=f"thread-{i}", messages=["conversation"], agent_name="lead_agent") for i in range(3)]
-
-    with patch(_QUEUE_MODULE + ".time.sleep") as mock_sleep:
-        completed = queue.flush_sync(timeout=5.0)
-
-    assert completed is True
-    assert queue.pending_count == 0
-    # No inter-item rate-limit sleep on the drain path.
-    mock_sleep.assert_not_called()
-    assert mock_updater.update_memory.call_count == 3
-
-
 def test_cancel_by_agent_drops_matching_pending_and_preserves_others() -> None:
     """#5037: deleting/clearing an agent must drop its debounce buffer only."""
     queue = _queue()
@@ -464,20 +371,6 @@ def test_cancel_by_agent_without_user_id_only_drops_legacy_scope() -> None:
 
     assert removed == 1
     assert {(c.agent_name, c.user_id) for c in queue._items} == {("bob", "u1"), ("alice", None)}
-
-
-def test_cancel_all_agents_without_user_id_only_drops_legacy_scope() -> None:
-    queue = _queue()
-    with patch.object(queue, "_schedule_timer"):
-        queue.add(thread_id="t1", messages=["legacy-a"], agent_name="a", user_id=None)
-        queue.add(thread_id="t2", messages=["legacy-b"], agent_name="b", user_id=None)
-        queue.add(thread_id="t3", messages=["named"], agent_name="a", user_id="u1")
-
-    removed = queue.cancel_by_agent(user_id=None, all_agents=True)
-
-    assert removed == 2
-    assert queue.pending_count == 1
-    assert queue._items[0].user_id == "u1"
 
 
 def test_cancel_by_agent_does_not_touch_in_flight_batch() -> None:

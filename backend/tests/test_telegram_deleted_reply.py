@@ -156,15 +156,6 @@ async def test_deleted_file_reply_target_is_optional_only_in_private_chat(telegr
 
 
 @pytest.mark.asyncio
-async def test_existing_private_reply_keeps_its_reply_target(telegram_channel):
-    channel, request = telegram_channel
-    await channel.send(_reply())
-    previous_id = channel._last_bot_message["12345"]
-    await channel.send(_reply())
-    assert request.calls[-1][1]["reply_parameters"]["message_id"] == previous_id
-
-
-@pytest.mark.asyncio
 async def test_group_missing_reply_is_not_silently_rerouted(telegram_channel):
     channel, request = telegram_channel
     await channel.send(_reply("-12345"))

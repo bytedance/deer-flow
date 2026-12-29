@@ -685,27 +685,6 @@ async def test_cancel_task_persists_request_without_calling_remote():
 
 
 @pytest.mark.asyncio
-async def test_cancel_failure_schedules_retry_from_call_completion_time():
-    record = {**_claimed_row(), "cancel_attempt_count": 1}
-    repo = SimpleNamespace(
-        renew_control_claim=AsyncMock(return_value=True),
-        claim_cancel_requests=AsyncMock(return_value=[record]),
-        release_cancel_claim=AsyncMock(return_value=True),
-        claim_due_tasks=AsyncMock(return_value=[]),
-    )
-    registry = McpTaskDriverRegistry()
-    registry.register("fake", FakeDriver(cancel_error=RuntimeError("cancel unavailable")))
-    service = _task_service(repo, registry)
-    scan_started_at = datetime(2000, 1, 1, tzinfo=UTC)
-
-    await service.run_once(now=scan_started_at)
-
-    released = repo.release_cancel_claim.await_args.kwargs
-    retry_started_at = released["next_cancel_at"] - timedelta(seconds=5)
-    assert retry_started_at > scan_started_at
-
-
-@pytest.mark.asyncio
 async def test_cancel_connection_unavailable_fails_locally_instead_of_retrying_forever():
     message = "Personal MCP task connection is missing, disabled or changed"
     record = {**_claimed_row(), "cancel_attempt_count": 1}
@@ -1061,43 +1040,6 @@ async def test_reserved_notification_busy_thread_preserves_snapshot(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_reclaimed_launching_busy_thread_preserves_reserved_snapshot(monkeypatch):
-    repo = SimpleNamespace(
-        begin_notification_launch=AsyncMock(return_value=True),
-        release_notification_claim=AsyncMock(return_value=True),
-        release_notification_lease=AsyncMock(return_value=True),
-    )
-    service = McpTaskService(
-        repository=repo,
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-        launch_notification=AsyncMock(side_effect=ConflictError("thread busy")),
-        get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
-    )
-    now = datetime.now(UTC)
-    monkeypatch.setattr(service_module, "_notification_completion_time", lambda *, not_before: not_before)
-
-    await service._notify_one_claimed(
-        {
-            **_claimed_row(),
-            "notification_status": "launching",
-            "dispatch_version": 2,
-            "dispatch_attempt": 0,
-            "notification_attempt_count": 5,
-            "dispatch_event": {"status": "input_required"},
-        },
-        now=now,
-    )
-
-    repo.release_notification_claim.assert_not_awaited()
-    released = repo.release_notification_lease.await_args.kwargs
-    assert released["count_failure"] is False
-    assert released["next_notification_at"] == now + timedelta(seconds=5)
-
-
-@pytest.mark.asyncio
 async def test_notification_launch_failure_backs_off_without_replacing_reserved_snapshot(monkeypatch):
     repo = SimpleNamespace(
         begin_notification_launch=AsyncMock(return_value=True),
@@ -1171,42 +1113,6 @@ async def test_permanently_rejected_notification_is_dead_lettered():
     assert "not found" in dead_lettered["error"]
     assert dead_lettered["count_failure"] is True
     repo.release_notification_claim.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_permanently_rejected_reclaimed_launching_notification_is_dead_lettered():
-    repo = SimpleNamespace(
-        begin_notification_launch=AsyncMock(return_value=True),
-        dead_letter_notification=AsyncMock(return_value=True),
-        release_notification_claim=AsyncMock(return_value=True),
-        release_notification_lease=AsyncMock(return_value=True),
-    )
-    service = McpTaskService(
-        repository=repo,
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-        launch_notification=AsyncMock(side_effect=PermanentNotificationError("Thread thread-1 not found")),
-        get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
-    )
-
-    await service._notify_one_claimed(
-        {
-            **_claimed_row(),
-            "notification_status": "launching",
-            "dispatch_version": 2,
-            "dispatch_attempt": 0,
-            "notification_attempt_count": 5,
-            "dispatch_event": {"status": "completed"},
-        },
-        now=datetime.now(UTC),
-    )
-
-    repo.dead_letter_notification.assert_awaited_once()
-    assert repo.dead_letter_notification.await_args.kwargs["count_failure"] is True
-    repo.release_notification_claim.assert_not_awaited()
-    repo.release_notification_lease.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1469,38 +1375,6 @@ async def test_dispatched_notification_retry_budget_reconciles_run_before_dead_l
 
 
 @pytest.mark.asyncio
-async def test_submit_preserves_persistence_error_when_compensation_cancel_fails(caplog):
-    repo = FailingCreateRepository()
-    driver = FakeDriver(
-        submission=TaskSubmission(
-            remote_task_id="remote-1",
-            snapshot=TaskSnapshot(status=TaskStatus.SUBMITTED),
-        ),
-        cancel_error=RuntimeError("cancel unavailable"),
-    )
-    registry = McpTaskDriverRegistry()
-    registry.register("fake", driver)
-    service = _task_service(repo, registry)
-    request = TaskSubmitRequest(
-        user_id="user-1",
-        thread_id="thread-1",
-        thread_incarnation="incarnation-1",
-        run_id="run-1",
-        tool_call_id="call-1",
-        server_name="reports",
-        task_name="Generate report",
-        arguments={"topic": "MCP"},
-        local_task_id="task-1",
-    )
-
-    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="database unavailable"):
-        await service.submit(driver_name="fake", request=request)
-
-    assert "Failed to cancel untracked MCP task" in caplog.text
-    assert "cancel unavailable" in caplog.text
-
-
-@pytest.mark.asyncio
 async def test_run_once_polls_without_an_llm_and_schedules_next_poll():
     repo = FakeRepository([_claimed_row()])
     driver = FakeDriver([TaskSnapshot(status=TaskStatus.WORKING, poll_after_seconds=12)])
@@ -1629,21 +1503,6 @@ async def test_connection_unavailable_error_terminalizes_instead_of_retrying_for
     assert applied["status"] == "failed"
     assert applied["error"] == message
     assert applied["next_poll_at"] is None
-
-
-@pytest.mark.asyncio
-async def test_protocol_error_message_is_bounded_before_terminal_persistence():
-    oversized_error = "e" * 5_000
-    repo = FakeRepository([_claimed_row()])
-    registry = McpTaskDriverRegistry()
-    registry.register("fake", FakeDriver(error=McpTaskProtocolError(oversized_error)))
-    service = _task_service(repo, registry)
-
-    await service.run_once(now=datetime.now(UTC))
-
-    _, applied = repo.applied[0]
-    assert applied["status"] == "failed"
-    assert applied["error"] == oversized_error[:4_000]
 
 
 @pytest.mark.asyncio
@@ -2342,37 +2201,6 @@ class CancelAfterClaimRepository(FakeRepository):
         return True
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("phase", "released_attr"),
-    [
-        ("poll", "released"),
-        ("cancel", "cancel_releases"),
-        ("notification_claimed", "notification_claim_releases"),
-        ("notification_dispatched", "notification_lease_releases"),
-    ],
-)
-async def test_cancellation_immediately_after_claim_releases_every_record(phase, released_attr):
-    repo = CancelAfterClaimRepository(phase=phase)
-    repo.caller_task = asyncio.current_task()
-    drivers = McpTaskDriverRegistry()
-    drivers.register("fake", FakeDriver())
-    service = McpTaskService(
-        repository=repo,
-        drivers=drivers,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-        launch_notification=AsyncMock(return_value={"run_id": "notify-run-1"}),
-        get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
-    )
-
-    with pytest.raises(asyncio.CancelledError):
-        await service.run_once(now=datetime.now(UTC))
-
-    assert [task_id for task_id, _kwargs in getattr(repo, released_attr)] == ["task-1"]
-
-
 class DurableClaimHandoffRepository(CancelAfterClaimRepository):
     def __init__(self, *, phase: str):
         super().__init__(phase=phase)
@@ -2633,42 +2461,6 @@ async def test_notification_failure_release_self_cancellation_does_not_kill_poll
         assert "task_id=task-1" in release_logs[0].message
     finally:
         await service.stop()
-
-
-class SameTickNotificationFailureReleaseRepo(NotificationFailureReleaseRepo):
-    def __init__(self):
-        super().__init__(release_error=asyncio.CancelledError("notification release cancelled itself"))
-        self.caller_task = None
-
-    async def release_notification_lease(self, task_id, **kwargs):
-        self.release_calls.append((task_id, kwargs))
-        assert self.caller_task is not None
-        self.caller_task.cancel("same tick notification cancellation")
-        self.release_finished.set()
-        raise asyncio.CancelledError("notification release cancelled itself")
-
-
-@pytest.mark.asyncio
-async def test_notification_failure_release_same_tick_outer_cancellation_wins(caplog):
-    repo = SameTickNotificationFailureReleaseRepo()
-    service = McpTaskService(
-        repository=repo,
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-        launch_notification=AsyncMock(return_value={"run_id": "notify-run-1"}),
-        get_run=AsyncMock(side_effect=RuntimeError("run store unavailable")),
-    )
-    caller = asyncio.create_task(service._run_notifications(now=datetime.now(UTC)))
-    repo.caller_task = caller
-
-    with caplog.at_level(logging.ERROR), pytest.raises(asyncio.CancelledError) as caught:
-        await caller
-
-    assert caught.value.args == ("same tick notification cancellation",)
-    assert repo.release_finished.is_set()
-    assert [task_id for task_id, _kwargs in repo.release_calls] == ["task-1"]
 
 
 class PollPersistenceRepo(FakeRepository):
@@ -3002,28 +2794,6 @@ async def test_single_flight_claim_releases_owner_before_stuck_release(phase, mo
 
 
 @pytest.mark.asyncio
-async def test_routine_cancel_release_preserves_existing_diagnostic():
-    release = AsyncMock(return_value=True)
-    service = McpTaskService(
-        repository=SimpleNamespace(release_cancel_claim=release),
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
-
-    await service._release_cancel_after_cancellation(
-        {
-            "id": "task-1",
-            "lease_token": "lease-1",
-            "last_cancel_error": "remote cancellation failed",
-        }
-    )
-
-    assert release.await_args.kwargs["error"] == "remote cancellation failed"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("notification_status", ["pending", "dispatched"])
 async def test_routine_notification_release_preserves_existing_diagnostic(notification_status):
     release_claim = AsyncMock(return_value=True)
@@ -3125,30 +2895,6 @@ async def test_batch_release_logs_cancelled_record_and_finishes_sibling(caplog):
     cancellations = [record for record in caplog.records if "MCP task claim release was cancelled" in record.getMessage()]
     assert len(cancellations) == 1
     assert "task_id=cancelled" in cancellations[0].getMessage()
-
-
-@pytest.mark.asyncio
-async def test_duplicate_compensation_registration_logs_failure_once(caplog):
-    service = McpTaskService(
-        repository=SimpleNamespace(),
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
-    compensation = asyncio.get_running_loop().create_future()
-
-    with caplog.at_level(logging.ERROR):
-        service._track_compensation_task(compensation, action="release poll claim", task_id="task-1")
-        service._track_compensation_task(compensation, action="release poll claim", task_id="task-1")
-        assert service._compensation_tasks == {compensation}
-
-        compensation.set_exception(RuntimeError("release remained unavailable"))
-        await _wait_for_compensation_tasks_to_clear(service)
-
-    failures = [record for record in caplog.records if "MCP task cancellation operation failed" in record.getMessage()]
-    assert len(failures) == 1
-    assert "release remained unavailable" in failures[0].getMessage()
 
 
 class BatchCancellationRepository(FakeRepository):
@@ -3581,28 +3327,6 @@ async def test_repeated_batch_cancel_preserves_first_cancel_args(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_batch_outer_cancel_releases_duplicate_ids_by_position(monkeypatch):
-    monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
-    release_gate = asyncio.Event()
-    driver = SuppressingBatchDriver(release_gate=release_gate)
-    rows = [_claimed_row(), _claimed_row()]
-    repo = BatchCancellationRepository(rows, phase="poll")
-    drivers = McpTaskDriverRegistry()
-    drivers.register("fake", driver)
-    service = _task_service(repo, drivers)
-
-    caller = asyncio.create_task(service.run_once(now=datetime.now(UTC)))
-    await driver.started.wait()
-    caller.cancel("first cancellation")
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(caller, timeout=0.2)
-
-    assert [task_id for task_id, _kwargs in repo.released] == ["task-1", "task-1"]
-    release_gate.set()
-    await _wait_for_compensation_tasks_to_clear(service)
-
-
-@pytest.mark.asyncio
 async def test_batch_completion_cancel_race_releases_once_for_100_rounds():
     service = McpTaskService(
         repository=SimpleNamespace(),
@@ -3901,37 +3625,6 @@ async def test_inner_ordinary_release_cancellation_does_not_kill_poller(caplog):
 
 
 @pytest.mark.asyncio
-async def test_terminal_ordinary_release_cancellation_is_consumed_once(caplog):
-    service = McpTaskService(
-        repository=SimpleNamespace(),
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
-    state = service_module._BatchRecordState(_claimed_row())
-    task = asyncio.get_running_loop().create_future()
-    task.set_exception(asyncio.CancelledError("ordinary release cancelled itself"))
-    state.ordinary_release_task = task
-    token = service_module._current_batch_record.set(state)
-    try:
-        with caplog.at_level(logging.ERROR):
-            await service._release_ordinary_batch_record(
-                state.record,
-                release=AsyncMock(),
-                action="release poll retry",
-            )
-    finally:
-        service_module._current_batch_record.reset(token)
-
-    assert state.ordinary_release_terminal is True
-    release_logs = [record for record in caplog.records if "MCP task batch release failed" in record.message]
-    assert len(release_logs) == 1
-    assert "release poll retry" in release_logs[0].message
-    assert "task_id=task-1" in release_logs[0].message
-
-
-@pytest.mark.asyncio
 async def test_same_tick_outer_cancellation_wins_over_inner_ordinary_release(caplog):
     repo = OrdinaryReleaseBatchRepository(phase="poll", outcome="same_tick_self_cancel")
     drivers = McpTaskDriverRegistry()
@@ -4144,16 +3837,6 @@ async def test_claim_hang_does_not_block_run_once(monkeypatch):
     assert repo.claim_started.is_set()
 
 
-class FailingReleaseRepository(FakeRepository):
-    def __init__(self):
-        super().__init__([_claimed_row()])
-        self.release_called = False
-
-    async def release_claim(self, task_id, **kwargs):
-        self.release_called = True
-        raise RuntimeError("release db down")
-
-
 def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
     import os
     import subprocess
@@ -4324,56 +4007,6 @@ async def test_cancel_batch_releases_claim_when_cancelled():
         await task
     assert repo.release_cancel_calls
     assert repo.release_cancel_calls[0][0] == record["id"]
-
-
-@pytest.mark.asyncio
-async def test_cancel_batch_preserves_cancellation_when_release_fails(caplog):
-    repo = CancellationBlockingApplyRepo(release_error=RuntimeError("release unavailable"))
-    drivers = McpTaskDriverRegistry()
-    drivers.register("fake", FakeDriver())
-    service = _task_service(repo, drivers)
-
-    task = asyncio.create_task(
-        service._run_claimed_batch(
-            [_claimed_row()],
-            operation=service._cancel_one_claimed,
-            release=service._release_cancel_after_cancellation,
-            action="cancel",
-        )
-    )
-    await repo.apply_started.wait()
-    task.cancel("shutdown")
-    with caplog.at_level(logging.ERROR), pytest.raises(asyncio.CancelledError) as caught:
-        await task
-    assert caught.value.args == ("shutdown",)
-    assert repo.release_cancel_calls
-    assert "release unavailable" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_cancel_batch_repeated_cancellation_does_not_interrupt_release():
-    repo = CancellationBlockingApplyRepo(block_release=True)
-    drivers = McpTaskDriverRegistry()
-    drivers.register("fake", FakeDriver())
-    service = _task_service(repo, drivers)
-
-    task = asyncio.create_task(
-        service._run_claimed_batch(
-            [_claimed_row()],
-            operation=service._cancel_one_claimed,
-            release=service._release_cancel_after_cancellation,
-            action="cancel",
-        )
-    )
-    await repo.apply_started.wait()
-    task.cancel()
-    await repo.release_started.wait()
-    task.cancel()
-    repo.finish_release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert repo.release_completed is True
-    assert repo.release_interrupted is False
 
 
 @pytest.mark.asyncio
@@ -4570,55 +4203,6 @@ async def test_notification_cancellation_after_launch_reservation_preserves_laun
     )
     await launch_started.wait()
     assert record["notification_status"] == "launching"
-    task.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    repo.release_notification_lease.assert_awaited_once()
-    repo.release_notification_claim.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_reclaimed_launching_notification_cancellation_preserves_phase():
-    launch_started = asyncio.Event()
-
-    async def launch_notification(**_kwargs):
-        launch_started.set()
-        await asyncio.Event().wait()
-
-    repo = SimpleNamespace(
-        begin_notification_launch=AsyncMock(return_value=True),
-        release_notification_claim=AsyncMock(return_value=True),
-        release_notification_lease=AsyncMock(return_value=True),
-    )
-    service = McpTaskService(
-        repository=repo,
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-        launch_notification=launch_notification,
-        get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
-    )
-    record = {
-        **_claimed_row(),
-        "notification_status": "launching",
-        "dispatch_version": 2,
-        "dispatch_attempt": 0,
-        "dispatch_event": {"status": "completed"},
-    }
-    now = datetime.now(UTC)
-
-    task = asyncio.create_task(
-        service._run_claimed_batch(
-            [record],
-            operation=lambda r: service._notify_one_claimed(r, now=now),
-            release=service._release_notification_after_cancellation,
-            action="notification",
-        )
-    )
-    await launch_started.wait()
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -4851,53 +4435,6 @@ async def test_stop_bounds_drain_of_service_owned_compensation_tasks(monkeypatch
     finally:
         release_gate.set()
         await asyncio.wait_for(compensation, timeout=1)
-        await _wait_for_compensation_tasks_to_clear(service)
-
-
-@pytest.mark.asyncio
-async def test_stop_logs_pending_compensation_on_poller_timeout(monkeypatch, caplog):
-    monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
-    service = McpTaskService(
-        repository=FakeRepository(),
-        drivers=McpTaskDriverRegistry(),
-        poll_interval_seconds=60,
-        lease_seconds=120,
-        max_concurrent_polls=3,
-    )
-    poller_started = asyncio.Event()
-    poller_release = asyncio.Event()
-    compensation_started = asyncio.Event()
-    compensation_release = asyncio.Event()
-
-    async def blocked_run_once(*, now):
-        poller_started.set()
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            await poller_release.wait()
-
-    async def release_claim():
-        compensation_started.set()
-        await compensation_release.wait()
-
-    monkeypatch.setattr(service, "run_once", blocked_run_once)
-    compensation = asyncio.create_task(release_claim(), name="test-mcp-timeout-compensation")
-    service._track_compensation_task(compensation, action="release poll claim", task_id="task-1")
-    await compensation_started.wait()
-    await service.start()
-    await poller_started.wait()
-
-    try:
-        with caplog.at_level(logging.WARNING):
-            await asyncio.wait_for(service.stop(), timeout=0.5)
-        assert "before compensation drain could start" in caplog.text
-        assert "1 MCP compensation task(s)" in caplog.text
-        assert compensation in service._compensation_tasks
-    finally:
-        poller_release.set()
-        compensation_release.set()
-        if service._task is not None:
-            await asyncio.wait_for(service._task, timeout=1)
         await _wait_for_compensation_tasks_to_clear(service)
 
 

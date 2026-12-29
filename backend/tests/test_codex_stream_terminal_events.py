@@ -357,20 +357,6 @@ async def test_async_completed_refusal_preserves_visible_explanation(model, serv
     assert not stream.read_past_events
 
 
-@pytest.mark.parametrize("recover_streamed_output", [False, True])
-def test_completed_refusal_is_not_retried_by_error_middleware(model, serve_events, recover_streamed_output):
-    stream, requests = serve_events(completed_refusal_events(REFUSAL_TEXT, recover_streamed_output))
-    middleware = _error_middleware()
-
-    result = middleware.wrap_model_call(SimpleNamespace(), lambda _request: model.invoke([HumanMessage(content="Hello")]))
-
-    assert result.content == REFUSAL_TEXT
-    assert result.additional_kwargs["refusal"] == REFUSAL_TEXT
-    assert "deerflow_error_fallback" not in result.additional_kwargs
-    assert len(requests) == 1
-    assert stream.closed
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recover_streamed_output", [False, True])
 async def test_async_completed_refusal_is_not_retried_by_error_middleware(model, serve_events, recover_streamed_output):

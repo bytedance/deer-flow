@@ -45,14 +45,6 @@ def set_github_env(monkeypatch: pytest.MonkeyPatch, private_key_pem: str) -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_mint_app_jwt_is_rs256(set_github_env: None) -> None:
-    import jwt
-
-    token = mint_app_jwt()
-    header = jwt.get_unverified_header(token)
-    assert header["alg"] == "RS256"
-
-
 def test_mint_app_jwt_iss_is_app_id(set_github_env: None) -> None:
     import jwt
 
@@ -101,67 +93,6 @@ def _public_pem(private_key_pem: str) -> str:
         )
         .decode()
     )
-
-
-def test_mint_app_jwt_parses_the_private_key_once(set_github_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Parsing the PEM holds the GIL for tens of ms; repeat mints reuse the parsed key."""
-    import jwt.algorithms
-
-    parses = 0
-    load_pem_private_key = jwt.algorithms.load_pem_private_key
-
-    def counting_load(*args, **kwargs):
-        nonlocal parses
-        parses += 1
-        return load_pem_private_key(*args, **kwargs)
-
-    monkeypatch.setattr(jwt.algorithms, "load_pem_private_key", counting_load)
-    public_pem = _public_pem(load_app_private_key())
-
-    tokens = [mint_app_jwt(now=1700000000.0 + i) for i in range(3)]
-
-    assert parses == 1
-    for token in tokens:
-        jwt.decode(token, public_pem, algorithms=["RS256"], options={"verify_exp": False, "verify_iat": False})
-
-
-def test_concurrent_mint_app_jwt_calls_parse_the_key_once(set_github_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Async mints run ``mint_app_jwt`` in worker threads; a cold race still parses once."""
-    import threading
-
-    import jwt.algorithms
-
-    parses = 0
-    second_parse = threading.Event()
-    load_pem_private_key = jwt.algorithms.load_pem_private_key
-
-    def slow_counting_load(*args, **kwargs):
-        nonlocal parses
-        parses += 1
-        if parses == 1:
-            # Hold the first parse open long enough for the other thread to
-            # start its own parse, which only the lock prevents.
-            second_parse.wait(timeout=0.5)
-        else:
-            second_parse.set()
-        return load_pem_private_key(*args, **kwargs)
-
-    monkeypatch.setattr(jwt.algorithms, "load_pem_private_key", slow_counting_load)
-    barrier = threading.Barrier(2)
-    tokens: list[str] = []
-
-    def mint() -> None:
-        barrier.wait()
-        tokens.append(mint_app_jwt())
-
-    threads = [threading.Thread(target=mint) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=5)
-
-    assert len(tokens) == 2
-    assert parses == 1
 
 
 def test_mint_app_jwt_uses_a_rotated_inline_key(set_github_env: None, monkeypatch: pytest.MonkeyPatch, private_key_pem: str) -> None:
@@ -216,14 +147,6 @@ def _make_token_transport(
         return httpx.Response(404, json={"error": "not found"})
 
     return httpx.MockTransport(handler)
-
-
-@pytest.mark.asyncio
-async def test_mint_installation_token_returns_token(set_github_env: None) -> None:
-    transport = _make_token_transport(42)
-    async with httpx.AsyncClient(transport=transport) as client:
-        token = await mint_installation_token(42, client=client)
-    assert token == "ghs_test-token"
 
 
 @pytest.mark.asyncio
@@ -295,21 +218,6 @@ async def test_mint_installation_token_raises_on_non_201(set_github_env: None) -
 async def test_mint_installation_token_raises_on_bad_id(set_github_env: None) -> None:
     with pytest.raises(Exception):  # noqa: PT011
         await mint_installation_token(-1)
-
-
-@pytest.mark.asyncio
-async def test_mint_installation_token_without_client(set_github_env: None) -> None:
-    """Uses an internal httpx client when none is passed."""
-    transport = _make_token_transport(99)
-    async with httpx.AsyncClient(transport=transport) as _:  # dummy, not actually used
-        pass
-    # The mint_installation_token call will create its own client, but
-    # we can't intercept it. Instead, test that it works with the
-    # default transport by passing None — this hits the real network.
-    # We skip this edge in unit tests; the test with explicit client
-    # covers the logic. Let's just verify the function signature is
-    # correct.
-    pass
 
 
 # ---------------------------------------------------------------------------

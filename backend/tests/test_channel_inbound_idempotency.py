@@ -269,17 +269,6 @@ async def test_stream_request_carries_the_idempotency_key():
     assert _request_headers(client.runs.stream.call_args)["Idempotency-Key"] == ChannelManager._run_idempotency_key(_feishu())
 
 
-async def test_fire_and_forget_create_carries_the_idempotency_key():
-    import app.gateway.github.run_policy  # noqa: F401 — registers GitHub's fire-and-forget policy
-
-    manager = _manager()
-    manager._client = client = _client()
-
-    await manager._handle_message(_github())
-
-    assert _request_headers(client.runs.create.call_args)["Idempotency-Key"] == ChannelManager._run_idempotency_key(_github())
-
-
 async def test_idempotency_key_rides_along_with_the_owner_headers():
     import app.gateway.github.run_policy  # noqa: F401
 

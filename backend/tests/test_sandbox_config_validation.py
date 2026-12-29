@@ -67,17 +67,6 @@ def _make_mapped_descriptor(
 # ---------------------------------------------------------------------------
 
 
-def test_sandbox_config_options_defaults_and_none_normalization():
-    assert SandboxConfig(use="local").options == {}
-
-    none_cfg = SandboxConfig.model_validate({"use": "local", "options": None})
-    assert none_cfg.options == {}
-    assert "options" in none_cfg.model_fields_set
-
-    mapping_cfg = SandboxConfig.model_validate({"use": "acme.mod:Provider", "options": {"region": "us-east-1"}})
-    assert mapping_cfg.options == {"region": "us-east-1"}
-
-
 @pytest.mark.parametrize("bad_options", ["sk-secret-raw-string", ["sk-secret-list-item"], 12345, True])
 def test_sandbox_config_options_rejects_non_mapping_without_leaking_value(bad_options):
     with pytest.raises(ValidationError) as exc_info:

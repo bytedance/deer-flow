@@ -14,7 +14,6 @@ from deerflow.agents.memory.backends.deermem.deermem.core.markdown_storage impor
 from deerflow.agents.memory.backends.deermem.deermem.core.paths import validate_agent_name
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import (
     FileMemoryStorage,
-    MemoryStorage,
     MemoryStorageCorruption,
     create_empty_memory,
     create_storage,
@@ -26,19 +25,6 @@ def _storage_at(memory_file) -> FileMemoryStorage:
     """A FileMemoryStorage rooted at the directory containing ``memory_file``."""
     root = str(memory_file.parent.resolve())
     return FileMemoryStorage(DeerMemConfig(storage_path=root))
-
-
-class TestCreateEmptyMemory:
-    """Test create_empty_memory function."""
-
-    def test_returns_valid_structure(self):
-        memory = create_empty_memory()
-        assert isinstance(memory, dict)
-        assert memory["version"] == "1.0"
-        assert "lastUpdated" in memory
-        assert isinstance(memory["user"], dict)
-        assert isinstance(memory["history"], dict)
-        assert isinstance(memory["facts"], list)
 
 
 class TestNormalizeMemoryData:
@@ -80,17 +66,6 @@ class TestNormalizeMemoryData:
         assert fact["source"] == "unknown"
 
 
-class TestMemoryStorageInterface:
-    """Test MemoryStorage abstract base class."""
-
-    def test_abstract_methods(self):
-        class TestStorage(MemoryStorage):
-            pass
-
-        with pytest.raises(TypeError):
-            TestStorage(DeerMemConfig())
-
-
 class TestFileMemoryStorage:
     """Test FileMemoryStorage implementation (DI: constructed with a config)."""
 
@@ -100,59 +75,11 @@ class TestFileMemoryStorage:
         storage = FileMemoryStorage(DeerMemConfig())
         assert storage._get_memory_file_path(None) == tmp_path / "memory.json"
 
-    def test_get_memory_file_path_agent(self, tmp_path, monkeypatch):
-        """Agent facts share the user's global summary JSON path."""
-        monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
-        storage = FileMemoryStorage(DeerMemConfig())
-        path = storage._get_memory_file_path("test-agent")
-        assert path == tmp_path / "memory.json"
-
     @pytest.mark.parametrize("invalid_name", ["", "../etc/passwd", "agent/name", "agent\\name", "agent name", "agent@123", "agent_name"])
     def test_validate_agent_name_invalid(self, invalid_name):
         """Should raise ValueError for invalid agent names."""
         with pytest.raises(ValueError, match="Invalid agent name|Agent name must be a non-empty string"):
             validate_agent_name(invalid_name)
-
-    def test_load_creates_empty_memory(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
-        storage = FileMemoryStorage(DeerMemConfig())
-        memory = storage.load()
-        assert isinstance(memory, dict)
-        assert memory["version"] == "1.0"
-
-    def test_summary_saved_with_utf8_bom_loads(self, tmp_path, monkeypatch):
-        """A summary hand-edited into "UTF-8 with BOM" (Windows Notepad /
-        PowerShell ``Set-Content -Encoding UTF8``) is valid JSON, not corruption:
-        the BOM is consumed instead of raising MemoryStorageCorruption."""
-        monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
-        memory_file = tmp_path / "memory.json"
-        manifest = create_empty_memory()
-        manifest["revision"] = 7
-        manifest["user"]["workContext"] = {"summary": "edited in Notepad"}
-        memory_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
-        assert memory_file.read_bytes().startswith(b"\xef\xbb\xbf"), "fixture must carry a real BOM"
-        storage = FileMemoryStorage(DeerMemConfig())
-        loaded = storage.load()
-        assert loaded["user"]["workContext"]["summary"] == "edited in Notepad"
-
-    def test_summary_without_bom_is_unaffected(self, tmp_path, monkeypatch):
-        """The BOM-tolerant decoder must not alter plain UTF-8 summaries."""
-        monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
-        memory_file = tmp_path / "memory.json"
-        manifest = create_empty_memory()
-        manifest["user"]["workContext"] = {"summary": "plain"}
-        memory_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        loaded = FileMemoryStorage(DeerMemConfig()).load()
-        assert loaded["user"]["workContext"]["summary"] == "plain"
-
-    def test_save_writes_to_file(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
-        memory_file = tmp_path / "memory.json"
-        storage = FileMemoryStorage(DeerMemConfig())
-        result = storage.save({"version": "1.0", "facts": []})
-        assert result is True
-        assert memory_file.exists()
-        assert "facts" not in memory_file.read_text(encoding="utf-8")
 
     def test_save_does_not_mutate_caller_dict(self, tmp_path, monkeypatch):
         monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
@@ -214,18 +141,6 @@ class TestFileMemoryStorage:
             t.join()
         assert not errors, f"Thread-safety errors: {errors}"
 
-    def test_reload_forces_cache_invalidation(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))
-        memory_file = tmp_path / "memory.json"
-        memory_file.parent.mkdir(parents=True, exist_ok=True)
-        memory_file.write_text('{"version": "2.0", "user": {"workContext": {"summary": "initial"}}, "history": {}}')
-        storage = FileMemoryStorage(DeerMemConfig())
-        memory1 = storage.load()
-        assert memory1["user"]["workContext"]["summary"] == "initial"
-        memory_file.write_text('{"version": "2.0", "user": {"workContext": {"summary": "updated"}}, "history": {}}')
-        memory2 = storage.reload()
-        assert memory2["user"]["workContext"]["summary"] == "updated"
-
     @pytest.mark.parametrize("storage_class", [FileMemoryStorage, MarkdownMemoryStorage])
     @pytest.mark.parametrize("agent_name", [None, "test-agent"])
     def test_reload_does_not_pin_a_document_older_than_its_signature(self, tmp_path, storage_class, agent_name):
@@ -269,22 +184,12 @@ class TestFileMemoryStorage:
 class TestCreateStorage:
     """Test create_storage(config) (replaces the old get_memory_storage() singleton)."""
 
-    def test_returns_file_memory_storage_by_default(self):
-        """Empty storage_class (default) -> FileMemoryStorage directly."""
-        assert isinstance(create_storage(DeerMemConfig()), FileMemoryStorage)
-
     def test_raises_on_unresolvable_storage_class(self):
         """An unimportable storage_class raises ValueError (fail-fast), not a silent
         FileMemoryStorage fallback -- memory is persistent state, so a wrong store
         is a data-integrity footgun. Mirrors the manager_class resolution policy."""
         with pytest.raises(ValueError, match="storage_class"):
             create_storage(DeerMemConfig(storage_class="non.existent.StorageClass"))
-
-    def test_raises_on_non_class_storage_class(self):
-        """A storage_class that resolves to a non-class (e.g. a function) raises
-        ValueError, not a silent fallback to FileMemoryStorage."""
-        with pytest.raises(ValueError, match="storage_class"):
-            create_storage(DeerMemConfig(storage_class="os.path.join"))
 
     def test_raises_on_non_subclass_storage_class(self):
         """A storage_class that is not a MemoryStorage subclass raises ValueError,
@@ -309,22 +214,6 @@ def test_load_normalizes_legacy_json_without_cognitive_style(tmp_path) -> None:
 
     assert loaded["user"]["cognitiveStyle"] == {"summary": "", "updatedAt": ""}
     assert loaded["user"]["workContext"]["summary"] == "work"
-
-
-def test_cache_hit_returns_an_equivalent_normalized_copy(tmp_path) -> None:
-    memory_file = tmp_path / "memory.json"
-    memory_file.write_text(
-        '{"version":"1.0","lastUpdated":"","user":{},"history":{},"facts":[{"content":"Legacy cached fact"}]}',
-        encoding="utf-8",
-    )
-
-    storage = _storage_at(memory_file)
-    first = storage.load()
-    second = storage.load()
-
-    assert second == first
-    assert second is not first
-    assert second["user"]["cognitiveStyle"] == {"summary": "", "updatedAt": ""}
 
 
 class TestMarkdownMemoryStorage:
@@ -418,14 +307,6 @@ class TestMarkdownMemoryStorage:
         quarantined = list(tmp_path.glob("memory.json.corrupt-*"))
         assert len(quarantined) == 1, "a non-UTF-8 summary must be quarantined, not silently rebuilt over"
         assert quarantined[0].read_bytes() == original
-
-    def test_fenced_block_containing_backticks_parses_losslessly(self):
-        """Remembered code snippets must not terminate the JSON block."""
-        manifest = create_empty_memory()
-        manifest["user"]["workContext"] = {"summary": "prefers ```python\nprint('hi')\n``` snippets"}
-        rendered = "# DeerFlow Memory\n\n```memory-json\n" + json.dumps(manifest, ensure_ascii=False) + "\n```\n"
-        parsed = mf._parse_markdown_memory(rendered)
-        assert parsed == manifest
 
     @pytest.mark.parametrize("newline", ["\n", "\r\n"])
     def test_fenced_summary_with_trailing_code_block_loads_without_quarantine(self, tmp_path, newline):

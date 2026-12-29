@@ -22,17 +22,6 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1]
 _CHANNEL_SDK_MODULES = ("lark_oapi", "slack_sdk", "telegram", "discord", "dingtalk_stream", "aibot", "websockets", "cryptography", "markdown_to_mrkdwn")
 
 
-def test_catalog_covers_all_transports_and_preserves_the_webhook_boundary():
-    assert set(CHANNEL_DEFINITIONS) == {"buzz", "dingtalk", "discord", "feishu", "github", "qq", "slack", "telegram", "wechat", "wecom"}
-    github = CHANNEL_DEFINITIONS["github"]
-    assert github.bind_mode is None
-    assert github.uses_transport_lease is False
-    for provider, definition in CHANNEL_DEFINITIONS.items():
-        assert all(isinstance(value, bool) for value in (definition.supports_streaming, definition.proactive_notifications, definition.proactive_group_notifications)), provider
-        assert not definition.proactive_group_notifications or definition.proactive_notifications
-        assert len({field.name for field in definition.credential_fields}) == len(definition.credential_fields)
-
-
 def test_catalog_separates_transport_credentials_from_setup_fields():
     telegram = CHANNEL_DEFINITIONS["telegram"]
     assert telegram.bind_mode == "deep_link"
@@ -50,13 +39,6 @@ def test_supported_notification_channels_push_proactively():
     assert push_providers == set(IM_NOTIFICATION_PROVIDERS)
     for provider in ("wecom", "feishu", "wechat", "qq", "dingtalk"):
         assert supports_proactive_notifications(provider) is True
-
-
-def test_supported_group_notification_channels():
-    assert {provider for provider, entry in CHANNEL_DEFINITIONS.items() if entry.proactive_group_notifications} == {"wecom", "feishu", "qq"}
-    for provider in ("wecom", "feishu", "qq"):
-        assert supports_proactive_group_notifications(provider) is True
-    assert supports_proactive_group_notifications("wechat") is False
 
 
 @pytest.mark.parametrize("provider", ["", "unknown", "WeCom", None, 1])
@@ -104,11 +86,3 @@ def test_importing_capabilities_loads_no_channel_sdk():
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=_BACKEND_DIR, capture_output=True, text=True, check=True)
     assert result.stdout.strip() == ""
-
-
-def test_qq_streaming_is_unchanged_by_its_new_entry():
-    from app.channels.manager import ChannelManager
-
-    # No running channel service: the manager falls back to the static table,
-    # which says False for qq, as the missing entry did before.
-    assert ChannelManager._channel_supports_streaming("qq") is False

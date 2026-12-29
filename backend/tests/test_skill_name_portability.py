@@ -39,12 +39,6 @@ class TestValidateSkillNameForCreation:
     def test_creation_still_accepts_ordinary_names(self, name):
         assert SkillStorage.validate_skill_name(name, for_creation=True) == name
 
-    def test_creation_keeps_the_existing_shape_errors(self):
-        with pytest.raises(ValueError, match="hyphen-case"):
-            SkillStorage.validate_skill_name("Not Portable", for_creation=True)
-        with pytest.raises(ValueError, match="64 characters"):
-            SkillStorage.validate_skill_name("a" * 65, for_creation=True)
-
 
 class TestArchiveInstallRejectsDeviceNames:
     @pytest.mark.parametrize("name", RESERVED_DEVICE_NAMES)

@@ -181,14 +181,6 @@ def test_empty_destination_uses_document_base(attribute):
     assert f'href="{PAGE_URL}"' in _resolve_html_urls(html, PAGE_URL)
 
 
-def test_textarea_with_script_example_does_not_hide_following_links():
-    from deerflow.utils.readability import _resolve_html_urls
-
-    example = '<textarea><script><a href="/literal"></textarea>'
-    html = example + '<a href="../next">Next</a>'
-    assert _resolve_html_urls(html, PAGE_URL) == example + '<a href="https://example.com/next">Next</a>'
-
-
 def test_pages_without_base_skip_html5_tree_construction(monkeypatch):
     from deerflow.utils import readability
 

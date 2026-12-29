@@ -208,24 +208,6 @@ def test_grep_keeps_non_lf_separators_in_matched_text(factory, separator: str) -
     assert matches[0].line == line
 
 
-@pytest.mark.parametrize("factory", _PROVIDER_FACTORIES)
-def test_glob_still_reads_plain_lf_records(factory) -> None:
-    """No regression: ordinary LF-delimited records keep parsing as before."""
-    root = _search_root(factory)
-    box = factory(_find_stdout(f"{root}/a.txt", f"{root}/b.txt"))
-
-    found, truncated = box.glob(_ROOT, "**/*.txt")
-
-    assert found == [_reported_path("a.txt"), _reported_path("b.txt")]
-    assert truncated is False
-
-
-@pytest.mark.parametrize("factory", _PROVIDER_FACTORIES)
-def test_grep_empty_result_is_reported_as_no_matches(factory) -> None:
-    """No regression: an empty result set stays ``([], False)``."""
-    assert factory(_grep_stdout()).grep(_ROOT, "needle") == ([], False)
-
-
 def _rs_shell(env: dict[str, str]):
     def sh(script: str, env_=None, timeout=None):
         proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, check=False)

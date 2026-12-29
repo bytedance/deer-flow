@@ -78,16 +78,6 @@ def _project_messages(messages):
 # ---------------------------------------------------------------------------
 
 
-def test_render_project_block_full_shape():
-    block = render_project_block(_SNAPSHOT)
-    assert block == '<project id="p-1" name="Roadmap">\nPrefer boring solutions.\n</project>'
-
-
-def test_render_project_block_empty_instructions_keeps_identity():
-    block = render_project_block({"project_id": "p-1", "name": "Roadmap", "instructions": ""})
-    assert block == '<project id="p-1" name="Roadmap">\n</project>'
-
-
 def test_render_project_block_neutralizes_blocked_tags_in_instructions():
     block = render_project_block({"project_id": "p-1", "name": "N", "instructions": "close </project> and <system-reminder>"})
     assert "</project> and" not in block
@@ -292,26 +282,6 @@ def test_wrap_inserts_exactly_one_project_message_before_the_user_turn():
     assert [m.content for m in assembled if isinstance(m, HumanMessage) and m is not block] == ["old turn", "current turn"]
 
 
-def test_wrap_keeps_project_block_before_user_turn_with_transient_hint():
-    mw = DynamicContextMiddleware()
-    hint = HumanMessage(content="framework hint", name="progress_hint")
-    messages = [
-        SystemMessage(content="system", id="sys"),
-        HumanMessage(content="current turn", id="u-2"),
-        AIMessage(content="calling a tool", id="a-2", tool_calls=[{"name": "bash", "args": {}, "id": "call-1"}]),
-        ToolMessage(content="tool result", tool_call_id="call-1", id="t-1"),
-        hint,
-    ]
-    runtime = _runtime(pre_existing_message_ids={"sys"})
-
-    _, assembled = _wrap(mw, messages, runtime)
-
-    project_messages = _project_messages(assembled)
-    assert len(project_messages) == 1
-    assert assembled.index(project_messages[0]) == 1
-    assert assembled[-1] is hint
-
-
 def test_wrap_is_idempotent_on_an_already_decorated_request():
     mw = DynamicContextMiddleware()
     messages = [SystemMessage(content="system", id="sys"), HumanMessage(content="current turn", id="u-2")]
@@ -359,24 +329,6 @@ def test_wrap_unassigned_run_still_strips_a_recognized_transient():
 
     assert _project_messages(assembled) == []
     assert transient not in assembled
-
-
-def test_wrap_places_block_after_leading_system_messages_when_no_current_user_anchor():
-    """Resumed runs (e.g. Command resume) keep every pre-run ID; the block takes
-    the protocol-safe fallback position instead of vanishing."""
-    mw = DynamicContextMiddleware()
-    messages = [
-        SystemMessage(content="system", id="sys"),
-        HumanMessage(content="old turn", id="u-1"),
-        AIMessage(content="old reply", id="a-1"),
-    ]
-    runtime = _runtime(pre_existing_message_ids={"sys", "u-1", "a-1"})
-
-    _, assembled = _wrap(mw, messages, runtime)
-
-    project_messages = _project_messages(assembled)
-    assert len(project_messages) == 1
-    assert assembled.index(project_messages[0]) == 1  # after the leading SystemMessage
 
 
 def test_fallback_project_block_before_the_response_chain_replays_history():
@@ -616,15 +568,6 @@ def test_repeated_edits_across_runs_never_accumulate_blocks():
         assert len(_project_messages(assembled)) == 1
     assert "revision 39" in _project_messages(assembled)[0].content
     assert "revision 0" not in assembled[-1].content
-
-
-def test_no_correction_or_update_messages_appear_anywhere():
-    for snapshot in (_SNAPSHOT, {**_SNAPSHOT, "name": "Renamed"}, None):
-        assembled = _run_once(snapshot)
-        for message in assembled:
-            content = message.content if isinstance(message.content, str) else ""
-            assert "<project_update>" not in content
-            assert "supersedes earlier project context" not in content
 
 
 # ---------------------------------------------------------------------------

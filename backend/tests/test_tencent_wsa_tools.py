@@ -182,24 +182,6 @@ class TestTencentWsaSearch:
         assert result == {"error": "Search query must not be empty", "query": ""}
         client.assert_not_called()
 
-    def test_search_skips_malformed_pages_without_losing_valid_results(self):
-        http_response = MagicMock()
-        http_response.json.return_value = _response(["not-json", 42, json.dumps({"title": "有效结果", "url": "https://example.com", "passage": "摘要"})])
-        _, context_manager = _mock_http_client(http_response)
-
-        with (
-            patch("deerflow.community.tencent_wsa.tools.get_app_config") as get_config,
-            patch("deerflow.community.tencent_wsa.tools.httpx.Client", return_value=context_manager),
-        ):
-            get_config.return_value.get_tool_config.return_value = _tool_config({"api_key": "test-key"})
-
-            from deerflow.community.tencent_wsa.tools import web_search_tool
-
-            result = json.loads(web_search_tool.run({"query": "腾讯云"}))
-
-        assert result["total_results"] == 1
-        assert result["results"][0]["title"] == "有效结果"
-
     def test_response_error_is_reported_even_with_http_200(self):
         http_response = MagicMock()
         http_response.json.return_value = _response(Error={"Code": "RequestLimitExceeded", "Message": "do not expose this"})

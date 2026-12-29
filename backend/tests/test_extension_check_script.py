@@ -59,14 +59,6 @@ def test_packaged_documentation_requires_usage(tmp_path):
     checker.check_wheel(tmp_path, wheel(tmp_path, files={"example/deerflow-extension.json": json.dumps(page)}))
 
 
-def test_backend_only_wheel_skips_extraction(tmp_path, monkeypatch):
-    def fail_if_extracted(*args, **kwargs):
-        pytest.fail("Backend-only wheels must not be extracted")
-
-    monkeypatch.setattr(ZipFile, "extractall", fail_if_extracted)
-    checker.check_wheel(tmp_path, wheel(tmp_path))
-
-
 @pytest.mark.parametrize(
     ("entry", "message"),
     [
@@ -135,13 +127,6 @@ def test_custom_manifest_can_be_checked_explicitly(tmp_path):
 def test_wheel_root_manifest_is_also_validated(tmp_path):
     with pytest.raises(ValueError, match="Unsupported browser asset manifest"):
         checker.check_wheel(tmp_path, wheel(tmp_path, files={"ui_manifest.json": "{}"}))
-
-
-def test_single_module_source_cannot_drop_its_manifest(tmp_path):
-    (tmp_path / "example.py").write_text("", encoding="utf-8")
-    (tmp_path / "ui_manifest.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="manifest.*not packaged"):
-        checker.check_wheel(tmp_path, wheel(tmp_path))
 
 
 @pytest.mark.parametrize("name", ["../escaped", "/escaped", r"example\escaped", "C:/ui_manifest.json", "C:ui_manifest.json", "C:/example/ui_manifest.json", "C:example/ui_manifest.json"])

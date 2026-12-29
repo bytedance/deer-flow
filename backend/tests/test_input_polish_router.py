@@ -215,25 +215,6 @@ def test_polish_input_returns_503_on_model_error(monkeypatch):
     assert exc_info.value.status_code == 503
 
 
-def test_polish_input_rejects_whitespace_only_draft(monkeypatch):
-    # A padded draft that is empty after normalization is rejected as empty,
-    # matching the normalized view used for the model input.
-    fake_model = MagicMock()
-    monkeypatch.setattr(oneshot_llm, "create_chat_model", fake_model)
-
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(
-            input_polish.polish_input.__wrapped__(
-                input_polish.InputPolishRequest(text="   \n\t  "),
-                request=None,
-                config=_config(),
-            ),
-        )
-
-    assert exc_info.value.status_code == 400
-    fake_model.assert_not_called()
-
-
 def test_polish_input_validates_and_sends_normalized_text(monkeypatch):
     # The length boundary and the model input must agree on one normalized view:
     # a draft whose raw length exceeds max_chars only due to padding is accepted

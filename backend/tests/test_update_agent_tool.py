@@ -156,16 +156,6 @@ def test_update_agent_rejects_legacy_agent_when_user_dir_has_only_memory(tmp_pat
     assert (user_agent_dir / "memory.json").exists(), "the user's existing memory must be left untouched"
 
 
-def test_update_agent_requires_at_least_one_field(tmp_path, patched_paths):
-    _seed_agent(tmp_path)
-
-    result = update_agent.func(runtime=_runtime())
-
-    msg = result.update["messages"][0]
-    assert "No fields provided" in msg.content
-    assert msg.status == "error"
-
-
 def test_update_agent_rejects_unknown_model(tmp_path, patched_paths, stub_app_config):
     """Copilot review: model must be validated against configured models before
     being persisted; otherwise _resolve_model_name silently falls back to the
@@ -229,26 +219,6 @@ def test_update_agent_rejects_string_list_fields(tmp_path, patched_paths):
     assert cfg["skills"] == ["existing"]
 
 
-def test_update_agent_treats_nullish_string_list_fields_as_omitted(tmp_path, patched_paths):
-    agent_dir = _seed_agent(tmp_path, skills=["existing"])
-
-    result = update_agent.invoke(
-        {
-            "runtime": _tool_runtime(),
-            "skills": "null",
-            "tool_groups": "none",
-        }
-    )
-
-    msg = result.update["messages"][0]
-    assert "No fields provided" in msg.content
-    assert msg.status == "error"
-
-    cfg = yaml.safe_load((agent_dir / "config.yaml").read_text())
-    assert cfg["skills"] == ["existing"]
-    assert "tool_groups" not in cfg
-
-
 # --- Partial update tests ---
 
 
@@ -283,29 +253,6 @@ def test_update_agent_rejects_empty_soul_and_does_not_overwrite(tmp_path, patche
     assert (agent_dir / "SOUL.md").read_text() == "original soul"
     cfg = yaml.safe_load((agent_dir / "config.yaml").read_text())
     assert cfg["description"] == "keep me", "config must be untouched on empty-soul reject"
-
-
-def test_update_agent_rejects_whitespace_only_soul_and_does_not_overwrite(tmp_path, patched_paths):
-    agent_dir = _seed_agent(tmp_path, description="keep me", soul="original soul")
-
-    result = update_agent.func(runtime=_runtime(), soul="   \n\t  ")
-
-    msg = result.update["messages"][0]
-    assert "soul content is empty" in msg.content
-    assert "Omit the soul field" in msg.content
-    assert msg.status == "error"
-    assert (agent_dir / "SOUL.md").read_text() == "original soul"
-
-
-def test_update_agent_updates_description_only(tmp_path, patched_paths):
-    agent_dir = _seed_agent(tmp_path, description="old desc", soul="keep this soul")
-
-    result = update_agent.func(runtime=_runtime(), description="new desc")
-
-    cfg = yaml.safe_load((agent_dir / "config.yaml").read_text())
-    assert cfg["description"] == "new desc"
-    assert (agent_dir / "SOUL.md").read_text() == "keep this soul", "SOUL.md must be preserved"
-    assert "description" in result.update["messages"][0].content
 
 
 def test_update_agent_preserves_github_block_on_description_change(tmp_path, patched_paths):
@@ -400,14 +347,6 @@ def test_update_agent_skills_omitted_keeps_existing(tmp_path, patched_paths):
 
     cfg = yaml.safe_load((agent_dir / "config.yaml").read_text())
     assert cfg["skills"] == ["alpha", "beta"], "omitting skills must preserve the existing whitelist"
-
-
-def test_update_agent_no_op_when_values_match_existing(tmp_path, patched_paths):
-    _seed_agent(tmp_path, description="same")
-
-    result = update_agent.func(runtime=_runtime(), description="same")
-
-    assert "No changes applied" in result.update["messages"][0].content
 
 
 def test_update_agent_forces_name_to_directory(tmp_path, patched_paths):

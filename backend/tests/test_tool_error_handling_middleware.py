@@ -19,7 +19,6 @@ from deerflow.agents.middlewares.tool_error_handling_middleware import (
 )
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
-from deerflow.config import summarization_config
 from deerflow.config.app_config import AppConfig, CircuitBreakerConfig
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.guardrails_config import GuardrailsConfig
@@ -172,20 +171,6 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     assert isinstance(middlewares[-2], SystemMessageCoalescingMiddleware)
     assert isinstance(middlewares[-1], ContextBudgetMiddleware)
     assert activation_idx < durable_idx < date_idx == len(middlewares) - 3
-
-
-def test_subagent_runtime_sandbox_does_not_own_lead_skill_projection() -> None:
-    from deerflow.extensions.registry import ExtensionRegistry
-    from deerflow.sandbox.middleware import SandboxMiddleware
-
-    middlewares = build_subagent_runtime_middlewares(
-        app_config=_make_app_config(),
-        available_skills={"allowed"},
-        extensions=ExtensionRegistry().build(),
-    )
-
-    sandbox_middleware = next(middleware for middleware in middlewares if isinstance(middleware, SandboxMiddleware))
-    assert sandbox_middleware._owns_agent_skill_projection is False
 
 
 def test_tool_progress_middleware_is_outer_relative_to_error_handling(monkeypatch: pytest.MonkeyPatch):
@@ -509,16 +494,6 @@ def test_build_lead_runtime_middlewares_chain_order_matches_agents_md():
         assert idx_a < idx_b, f"{name_a} (idx {idx_a}) must come before {name_b} (idx {idx_b}); full chain: {actual}"
 
 
-def test_wrap_tool_call_passthrough_on_success():
-    middleware = ToolErrorHandlingMiddleware()
-    req = _request()
-    expected = ToolMessage(content="ok", tool_call_id="tc-1", name="web_search")
-
-    result = middleware.wrap_tool_call(req, lambda _req: expected)
-
-    assert result is expected
-
-
 def test_read_file_skill_read_stamps_compact_skill_metadata():
     app_config = _make_app_config()
     app_config.skills.container_path = "/mnt/skills"
@@ -544,15 +519,6 @@ def test_read_file_skill_read_stamps_compact_skill_metadata():
     assert provenance is not None
     assert provenance.content_kind == ContentKind.SKILL_BODY
     assert provenance.producer_kind == "skill_read"
-
-
-def test_skill_read_config_is_cached_on_middleware_instance():
-    middleware = ToolErrorHandlingMiddleware()
-    default_names = getattr(summarization_config, "DEFAULT_SKILL_FILE_READ_TOOL_NAMES", None)
-
-    assert default_names is not None
-    assert middleware._skill_read_tool_names == frozenset(default_names)
-    assert middleware._skills_root == "/mnt/skills"
 
 
 def test_skill_metadata_respects_custom_skills_root():

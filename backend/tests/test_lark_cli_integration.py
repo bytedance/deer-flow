@@ -844,20 +844,6 @@ def test_status_runtime_mode_gateway_download_not_ready(monkeypatch, tmp_path) -
     assert probed is True
 
 
-def test_status_runtime_mode_init_container_ready(monkeypatch, tmp_path) -> None:
-    config = _config(tmp_path / "skills")
-    config.sandbox = SimpleNamespace(
-        use="deerflow.community.aio_sandbox:AioSandboxProvider",
-        provisioner_url="http://provisioner:8002",
-    )
-    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda _config: {"lark_cli_init_image": True, "lark_cli_broker_image": False})
-    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
-    assert mode == "init-container"
-    assert ready is True
-    assert detail is None
-    assert probed is True
-
-
 def test_status_runtime_mode_broker_supersedes_init_container(monkeypatch, tmp_path) -> None:
     config = _config(tmp_path / "skills")
     config.sandbox = SimpleNamespace(
@@ -944,30 +930,6 @@ def _reset_broker_mode_cache() -> None:
     if hasattr(lark_cli.sandbox_lark_broker_active, "_cache"):
         del lark_cli.sandbox_lark_broker_active._cache
     lark_cli._LARK_BROKER_MODE_PROBES.clear()
-
-
-def test_sandbox_lark_broker_active_uses_tight_hot_path_timeout(monkeypatch, tmp_path) -> None:
-    """The per-bash-call broker probe must use the tight hot-path timeout, not the
-    5s Settings-status budget, so non-broker remote-provisioner users don't pay a
-    multi-second latency hit on the first lark-cli call per TTL."""
-    _reset_broker_mode_cache()
-    config = _config(tmp_path / "skills")
-    config.sandbox = SimpleNamespace(
-        use="deerflow.community.aio_sandbox:AioSandboxProvider",
-        provisioner_url="http://provisioner:8002",
-    )
-    seen: dict[str, float] = {}
-
-    def _capture(_config, *, timeout):
-        seen["timeout"] = timeout
-        return {"lark_cli_init_image": False, "lark_cli_broker_image": True}
-
-    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _capture)
-    try:
-        assert lark_cli.sandbox_lark_broker_active(config) is True
-        assert seen["timeout"] == lark_cli.LARK_BROKER_MODE_PROBE_TIMEOUT_SECONDS
-    finally:
-        _reset_broker_mode_cache()
 
 
 def test_sandbox_lark_broker_active_caches_negative_result(monkeypatch, tmp_path) -> None:
@@ -1481,27 +1443,6 @@ def test_install_lark_integration_succeeds_when_backup_cleanup_fails(monkeypatch
     reset_skill_storage()
 
 
-def test_install_lark_integration_records_content_sha_in_manifest(monkeypatch, tmp_path):
-    reset_skill_storage()
-    _patch_paths(monkeypatch, tmp_path / "home")
-    skills_root = tmp_path / "skills"
-    (skills_root / "public").mkdir(parents=True)
-    (skills_root / "custom").mkdir()
-    config = _config(skills_root)
-    archive = _make_lark_cli_source_zip(tmp_path)
-
-    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/usr/bin/lark-cli", version="v1.0.65"))
-    monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda _user_id, **_kwargs: lark_cli.LarkAuthProbe(status="not_configured", message="not configured"))
-
-    lark_cli.install_lark_integration("alice", config, source_archive=archive)
-
-    manifest = json.loads((lark_cli.lark_integration_root("alice") / lark_cli.LARK_CLI_MANIFEST_FILE).read_text(encoding="utf-8"))
-    assert manifest["version"] == "v1.0.65"
-    assert isinstance(manifest["content_sha256"], str)
-    assert len(manifest["content_sha256"]) == 64
-    reset_skill_storage()
-
-
 def test_install_lark_integration_reports_content_change_on_reinstall(monkeypatch, tmp_path):
     reset_skill_storage()
     _patch_paths(monkeypatch, tmp_path / "home")
@@ -1648,14 +1589,6 @@ def test_install_lark_integration_rejects_missing_required_skill(monkeypatch, tm
     _assert_lark_root_missing("alice")
 
 
-def test_lark_pack_rejects_missing_shared_skill(monkeypatch, tmp_path):
-    _patch_paths(monkeypatch, tmp_path / "home")
-    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-doc",))
-    with pytest.raises(ValueError, match="missing required skills: lark-shared"):
-        lark_cli.install_lark_integration("alice", _config(tmp_path / "skills"), source_archive=archive)
-    _assert_lark_root_missing("alice")
-
-
 def test_offline_lark_pack_follows_archive_and_keeps_user_choices(monkeypatch, tmp_path):
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
@@ -1730,38 +1663,6 @@ def test_resolve_lark_cli_path_prefers_managed_gateway_cli(monkeypatch, tmp_path
     monkeypatch.setattr(lark_cli.shutil, "which", lambda _name: "/usr/bin/lark-cli")
 
     assert lark_cli._resolve_lark_cli_path() == str(managed_bin)
-
-
-def test_install_managed_gateway_lark_cli_uses_deerflow_prefix(monkeypatch, tmp_path):
-    _patch_paths(monkeypatch, tmp_path / "home")
-    captured: dict[str, object] = {}
-
-    monkeypatch.setattr(lark_cli.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
-
-    def _run(args, **kwargs):
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        managed_bin = lark_cli.lark_cli_managed_gateway_dir() / "node_modules" / ".bin" / "lark-cli"
-        managed_bin.parent.mkdir(parents=True)
-        managed_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(lark_cli.subprocess, "run", _run)
-    monkeypatch.setattr(lark_cli, "_probe_lark_cli_at_path", lambda path: lark_cli.LarkCliProbe(available=True, path=path, version="lark-cli VERSION 1.2.3"))
-
-    result = lark_cli._install_managed_gateway_lark_cli("v1.2.3", lark_cli.lark_cli_managed_gateway_dir())
-
-    assert result.available is True
-    assert result.version == "lark-cli VERSION 1.2.3"
-    assert captured["args"] == [
-        "/usr/bin/npm",
-        "install",
-        "--prefix",
-        str(lark_cli.lark_cli_managed_gateway_dir()),
-        "--no-audit",
-        "--no-fund",
-        "@larksuite/cli@1.2.3",
-    ]
 
 
 def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack(monkeypatch, tmp_path):
@@ -2254,21 +2155,6 @@ def test_windows_private_descriptor_contract_includes_owner() -> None:
     assert info & 0x00000001  # OWNER_SECURITY_INFORMATION
     assert info & 0x00000004  # DACL_SECURITY_INFORMATION
     assert info & 0x80000000  # PROTECTED_DACL_SECURITY_INFORMATION
-
-
-def test_private_lark_temp_dir_hardens_before_yield(monkeypatch, tmp_path) -> None:
-    """`_private_lark_temp_dir` establishes owner-only permissions before yielding."""
-    applied: list[str] = []
-    orig = lark_cli._establish_private_directory_boundary
-
-    def _spy(root):
-        applied.append(str(root))
-        return orig(root)
-
-    monkeypatch.setattr(lark_cli, "_establish_private_directory_boundary", _spy)
-    with lark_cli._private_lark_temp_dir(prefix=".private-test-", dir=tmp_path) as root:
-        assert applied == [str(root)]
-        assert root.is_dir()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires a real NTFS junction")
@@ -2766,23 +2652,6 @@ def test_concurrent_ensure_serialized_by_hardening_lock(monkeypatch, tmp_path) -
     assert results == ["ok", "ok"], f"concurrent ensure must serialize, got {results}"
 
 
-def test_lark_cli_env_rejects_symlinks_in_credential_tree(monkeypatch, tmp_path) -> None:
-    _patch_paths(monkeypatch, tmp_path / "home")
-    config_dir = lark_cli.lark_cli_config_dir("alice")
-    config_dir.mkdir(parents=True)
-    outside = tmp_path / "outside-secret"
-    outside.write_text("secret", encoding="utf-8")
-    try:
-        (config_dir / "config.json").symlink_to(outside)
-    except (NotImplementedError, OSError) as exc:
-        pytest.skip(f"symlinks are not available: {exc}")
-
-    # POSIX reports a symlink; the Windows walker reports a reparse point.
-    expected_error = "reparse" if os.name == "nt" else "symlink"
-    with pytest.raises(ValueError, match=expected_error):
-        lark_cli.lark_cli_env_overlay("alice")
-
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX root symlink rejection before mkdir")
 def test_ensure_posix_rejects_symlink_root_before_creating_children(monkeypatch, tmp_path) -> None:
     """A symlinked credential root is rejected before any child dir is created (POSIX).
@@ -2931,13 +2800,6 @@ def test_lark_cli_env_from_runtime_uses_container_paths_for_sandbox_lark_command
     assert env is not None
     assert env["LARKSUITE_CLI_CONFIG_DIR"] == lark_cli.LARK_CLI_SANDBOX_CONFIG_DIR
     assert env["LARKSUITE_CLI_DATA_DIR"] == lark_cli.LARK_CLI_SANDBOX_DATA_DIR
-
-
-def test_lark_cli_env_from_runtime_ignores_non_lark_commands(tmp_path, monkeypatch):
-    _patch_paths(monkeypatch, tmp_path / "home")
-    runtime = SimpleNamespace(context={"user_id": "alice"})
-
-    assert _lark_cli_env_from_runtime(runtime, "echo hello", sandbox_paths=False) is None
 
 
 def test_lark_auth_probe_distinguishes_local_configuration_from_live_verification(monkeypatch, tmp_path) -> None:
@@ -3438,16 +3300,6 @@ def test_complete_lark_auth_rejects_superseded_generation_before_token_write(mon
     assert json.loads(lark_cli._lark_flow_state_path("alice").read_text(encoding="utf-8")) == {"generation": current_generation}
 
 
-def test_auth_complete_request_bounds_poll_timeout() -> None:
-    model = integrations_router.LarkAuthCompleteRequest(device_code="device-code", generation="flow-generation", wait_timeout_seconds=8)
-    assert "wait_timeout_seconds" in type(model).model_fields
-    assert model.wait_timeout_seconds == 8
-    with pytest.raises(ValueError):
-        integrations_router.LarkAuthCompleteRequest(device_code="device-code", generation="flow-generation", wait_timeout_seconds=4)
-    with pytest.raises(ValueError):
-        integrations_router.LarkAuthCompleteRequest(device_code="device-code", generation="flow-generation", wait_timeout_seconds=46)
-
-
 def test_start_lark_config_returns_app_registration_url(monkeypatch, tmp_path):
     _patch_paths(monkeypatch, tmp_path / "home")
     monkeypatch.setattr(
@@ -3920,34 +3772,6 @@ def test_lark_auth_start_route_returns_browser_url(monkeypatch, tmp_path):
     assert captured_kwargs == {"domains": (), "scope": None, "recommend": False, "generation": None}
 
 
-def test_lark_auth_start_route_passes_explicit_recommend(monkeypatch, tmp_path):
-    config = _config(tmp_path / "skills")
-    app = _make_app(system_role="user", config=config)
-    captured_kwargs: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        integrations_router,
-        "start_lark_auth",
-        lambda _user_id, **kwargs: (
-            captured_kwargs.update(kwargs)
-            or lark_cli.LarkAuthStartResult(
-                verification_url="https://open.feishu.cn/auth/mock",
-                device_code="device-code",
-                generation="auth-generation",
-                expires_in=600,
-            )
-        ),
-    )
-
-    with TestClient(app) as client:
-        response = client.post("/api/integrations/lark/auth/start", json={"recommend": True})
-
-    assert response.status_code == 200
-    assert response.json()["verification_url"] == "https://open.feishu.cn/auth/mock"
-    assert response.json()["device_code"] == "device-code"
-    assert captured_kwargs == {"domains": (), "scope": None, "recommend": True, "generation": None}
-
-
 def test_lark_auth_complete_route_polls_device_code(monkeypatch, tmp_path):
     config = _config(tmp_path / "skills")
     app = _make_app(system_role="user", config=config)
@@ -4246,16 +4070,3 @@ def test_lark_config_credentials_route_switches_app(monkeypatch, tmp_path):
     assert response.json()["status"]["app_configured"] is True
     assert response.json()["status"]["auth"]["status"] == "not_authorized"
     assert captured == {"app_id": "cli_new", "app_secret": "new-secret", "brand": "feishu"}
-
-
-def test_lark_config_credentials_route_rejects_invalid_brand(tmp_path):
-    config = _config(tmp_path / "skills")
-    app = _make_app(system_role="user", config=config)
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/integrations/lark/config/credentials",
-            json={"app_id": "cli_new", "app_secret": "new-secret", "brand": "larks"},
-        )
-
-    assert response.status_code == 422

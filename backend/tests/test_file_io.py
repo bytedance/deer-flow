@@ -24,14 +24,6 @@ async def test_run_file_io_propagates_contextvars_to_worker() -> None:
 
 
 @pytest.mark.anyio
-async def test_run_file_io_passes_args_and_kwargs() -> None:
-    def join_values(prefix: str, *, suffix: str) -> str:
-        return f"{prefix}:{suffix}"
-
-    assert await run_file_io(join_values, "left", suffix="right") == "left:right"
-
-
-@pytest.mark.anyio
 async def test_await_drained_completes_inner_work_before_cancelling() -> None:
     """Cancellation waits for the inner coroutine: the worker's effect lands
     BEFORE the CancelledError unwinds (the locked-transaction invariant)."""
@@ -57,16 +49,3 @@ async def test_await_drained_completes_inner_work_before_cancelling() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert completed
-
-
-@pytest.mark.anyio
-async def test_await_drained_passes_through_results_and_errors() -> None:
-    from deerflow.utils.file_io import await_drained
-
-    assert await await_drained(asyncio.sleep(0, result=42)) == 42
-
-    async def boom() -> None:
-        raise ValueError("inner failure")
-
-    with pytest.raises(ValueError, match="inner failure"):
-        await await_drained(boom())

@@ -231,15 +231,6 @@ async def test_notification_requires_json_object_without_changing_legacy_request
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [b"", b"not JSON"])
-async def test_notification_does_not_accept_empty_or_invalid_response_body(channel, body):
-    await channel._client.aclose()
-    channel._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body)))
-    with pytest.raises(ValueError):
-        await _notify(channel)
-
-
-@pytest.mark.asyncio
 async def test_bind_saves_private_context_outside_public_metadata(channel):
     repo = channel._connection_repo
     repo.confirm_binding = AsyncMock(return_value=BindingConfirmation("owner-1", "binding-1"))

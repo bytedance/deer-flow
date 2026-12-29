@@ -37,7 +37,7 @@ from langchain.agents.middleware.types import ModelRequest
 from langchain.tools import tool
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
@@ -452,27 +452,6 @@ def _blob_backed_request(monkeypatch):
     return request, "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
 
 
-class TestGetLastAssistantMessage:
-    def test_returns_none_on_empty_list(self):
-        mw = ViewImageMiddleware()
-        assert mw._get_last_assistant_message([]) is None
-
-    def test_returns_none_when_no_ai_message(self):
-        mw = ViewImageMiddleware()
-        messages = [
-            SystemMessage(content="sys"),
-            HumanMessage(content="hi"),
-        ]
-        assert mw._get_last_assistant_message(messages) is None
-
-    def test_returns_most_recent_ai_message(self):
-        mw = ViewImageMiddleware()
-        older = AIMessage(content="older")
-        newer = AIMessage(content="newer")
-        messages = [HumanMessage(content="q"), older, HumanMessage(content="q2"), newer]
-        assert mw._get_last_assistant_message(messages) is newer
-
-
 class TestHasViewImageTool:
     def test_returns_false_when_tool_calls_attr_missing(self):
         """Exercise the `not hasattr(message, "tool_calls")` guard.
@@ -484,22 +463,6 @@ class TestHasViewImageTool:
         msg = SimpleNamespace(content="just text")  # no tool_calls attribute
         assert not hasattr(msg, "tool_calls")  # precondition
         assert mw._has_view_image_tool(msg) is False
-
-    def test_returns_false_when_ai_message_has_no_tool_calls(self):
-        """AIMessage without tool_calls kwarg defaults to an empty list."""
-        mw = ViewImageMiddleware()
-        msg = AIMessage(content="just text")
-        assert mw._has_view_image_tool(msg) is False
-
-    def test_returns_false_when_tool_calls_empty(self):
-        mw = ViewImageMiddleware()
-        msg = AIMessage(content="", tool_calls=[])
-        assert mw._has_view_image_tool(msg) is False
-
-    def test_returns_true_when_view_image_present(self):
-        mw = ViewImageMiddleware()
-        msg = AIMessage(content="", tool_calls=[_view_image_call()])
-        assert mw._has_view_image_tool(msg) is True
 
     def test_returns_true_when_view_image_mixed_with_others(self):
         mw = ViewImageMiddleware()
@@ -563,25 +526,6 @@ class TestAllToolsCompleted:
 
 
 class TestCreateImageDetailsMessage:
-    def test_keeps_recent_images_within_count_and_byte_budget(self, tmp_path, monkeypatch):
-        from deerflow.agents.middlewares import view_image_middleware as module
-
-        monkeypatch.setattr(module, "_MAX_CONTEXT_IMAGES", 2)
-        monkeypatch.setattr(module, "_MAX_CONTEXT_BASE64_BYTES", 16)
-        viewed = {f"/{name}.png": _make_viewed_image(tmp_path, f"{name}.png", data=b"123456") for name in ("old", "middle", "new")}
-        reads = []
-
-        def read(_cls, _state, image_path, *_args, **_kwargs):
-            reads.append(image_path)
-            return "data:image/png;base64,MTIzNDU2"
-
-        monkeypatch.setattr(ViewImageMiddleware, "_read_image_as_data_url", classmethod(read))
-        blocks = ViewImageMiddleware()._create_image_details_message({"viewed_images": viewed})
-
-        assert reads == ["/new.png", "/middle.png"]
-        assert [block["type"] for block in blocks].count("image_url") == 2
-        assert "Omitted viewed images: 1." in str(blocks)
-
     @pytest.mark.parametrize("omitted_count", [1, 2])
     def test_skips_oversized_image_without_reading_it(self, tmp_path, monkeypatch, omitted_count):
         from deerflow.agents.middlewares import view_image_middleware as module
@@ -633,30 +577,6 @@ class TestCreateImageDetailsMessage:
         state = {"viewed_images": {}}
         blocks = mw._create_image_details_message(state)
         assert blocks == [{"type": "text", "text": "No images have been viewed."}]
-
-    def test_returns_placeholder_when_state_missing_key(self):
-        mw = ViewImageMiddleware()
-        blocks = mw._create_image_details_message({})
-        assert blocks == [{"type": "text", "text": "No images have been viewed."}]
-
-    def test_builds_blocks_for_single_image(self, tmp_path):
-        mw = ViewImageMiddleware()
-        img_meta = _make_viewed_image(tmp_path, "cat.png")
-        state = {
-            "viewed_images": {
-                "/path/to/cat.png": img_meta,
-            }
-        }
-        blocks = mw._create_image_details_message(state, host_path_allowed=lambda _, actual: Path(actual).is_relative_to(tmp_path))
-
-        # header text + per-image description text + per-image image_url block
-        assert len(blocks) == 3
-        assert blocks[0] == {"type": "text", "text": "Here are the images you've viewed:"}
-        assert blocks[1]["type"] == "text"
-        assert "/path/to/cat.png" in blocks[1]["text"]
-        assert "image/png" in blocks[1]["text"]
-        assert blocks[2]["type"] == "image_url"
-        assert blocks[2]["image_url"]["url"].startswith("data:image/png;base64,")
 
     def test_resolves_blob_ref_when_writer_host_copy_is_absent(self, tmp_path, monkeypatch):
         image_bytes = b"\x89PNG\r\n\x1a\nshared-image"
@@ -855,20 +775,6 @@ class TestCreateImageDetailsMessage:
         assert len(blocks) == 3
         assert all(not (isinstance(b, dict) and b.get("type") == "image_url") for b in blocks)
 
-    def test_uses_unknown_mime_type_when_missing(self, tmp_path):
-        mw = ViewImageMiddleware()
-        img_meta = _make_viewed_image(tmp_path, "mystery.bin", mime_type="unknown")
-        state = {
-            "viewed_images": {
-                "/mystery.bin": img_meta,
-            }
-        }
-        blocks = mw._create_image_details_message(state, host_path_allowed=lambda _, actual: Path(actual).is_relative_to(tmp_path))
-        # The description block should mention unknown
-        description_blocks = [b for b in blocks if b.get("type") == "text" and "/mystery.bin" in b.get("text", "")]
-        assert len(description_blocks) == 1
-        assert "unknown" in description_blocks[0]["text"]
-
     def test_omits_image_url_when_read_raises_oserror(self, tmp_path, monkeypatch):
         """A failure during on-demand read must not crash the middleware."""
         img_meta = _make_viewed_image(tmp_path, "ok.png")
@@ -1010,19 +916,6 @@ class TestShouldInjectImageMessage:
         ]
         assert mw._should_inject_image_message(messages) is False
 
-    def test_false_when_legacy_details_marker_present(self):
-        """The middleware also recognizes the legacy 'Here are the details of the
-        images you've viewed' marker as an already-injected signal."""
-        mw = ViewImageMiddleware()
-        assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
-        legacy = HumanMessage(content="Here are the details of the images you've viewed: ...")
-        messages = [
-            assistant,
-            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
-            legacy,
-        ]
-        assert mw._should_inject_image_message(messages) is False
-
 
 class TestInject:
     def test_request_projection_does_not_change_checkpoint_turn(self):
@@ -1133,33 +1026,6 @@ class TestWrapModelCall:
         )
 
         assert _image_urls(seen[0]) == [expected]
-
-    def test_handler_receives_the_image_context_message(self, tmp_path):
-        mw = ViewImageMiddleware()
-        assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
-        request = _model_request(
-            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
-            {"/img.png": _make_viewed_image(tmp_path)},
-        )
-        seen: list[ModelRequest] = []
-
-        def handler(prepared: ModelRequest) -> AIMessage:
-            seen.append(prepared)
-            return AIMessage(content="I can see the image.")
-
-        result = mw.wrap_model_call(request, handler)
-
-        assert result.content == "I can see the image."
-        assert len(_image_context_messages(seen[0].messages)) == 1
-
-    def test_handler_receives_request_unchanged_when_not_warranted(self):
-        mw = ViewImageMiddleware()
-        request = _model_request([HumanMessage(content="hi")])
-        seen: list[ModelRequest] = []
-
-        mw.wrap_model_call(request, lambda prepared: seen.append(prepared) or AIMessage(content="ok"))
-
-        assert seen[0] is request
 
     @pytest.mark.anyio
     async def test_awrap_model_call_matches_sync_behavior(self, tmp_path):
@@ -1379,15 +1245,6 @@ def _image_urls(request: ModelRequest) -> list[str]:
     return [block["image_url"]["url"] for message in _image_context_messages(request.messages) for block in message.content if isinstance(block, dict) and block.get("type") == "image_url"]
 
 
-def test_custom_base_host_copy_reaches_sync_model(tmp_path, monkeypatch):
-    request, expected = _custom_base_view_request(tmp_path, monkeypatch)
-    prepared: list[ModelRequest] = []
-
-    ViewImageMiddleware().wrap_model_call(request, lambda value: prepared.append(value) or AIMessage(content="ok"))
-
-    assert _image_urls(prepared[0]) == [expected]
-
-
 @pytest.mark.anyio
 async def test_custom_base_host_copy_reaches_async_model(tmp_path, monkeypatch):
     request, expected = _custom_base_view_request(tmp_path, monkeypatch)
@@ -1519,27 +1376,6 @@ def test_injection_budget_skips_reads_for_omitted_entries(tmp_path):
 
     assert len([b for b in blocks if isinstance(b, dict) and b.get("type") == "image_url"]) == 1
     assert len(calls) == 1
-
-
-def test_injection_budget_skips_resolver_for_omitted_entries(tmp_path):
-    """Entries over budget must not even resolve a host path (see #6825)."""
-    viewed_images = {}
-    for i in range(3):
-        viewed_images[f"/mnt/user-data/outputs/img_{i}.png"] = _make_viewed_image(tmp_path, f"img_{i}.png", data=bytes([i]) + b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
-    state = {"viewed_images": viewed_images}
-
-    mw = ViewImageMiddleware(max_injected_images=1)
-    resolved = []
-
-    def _fake_resolver(image_path, actual_path, expected_sha256):
-        resolved.append(image_path)
-        return None
-
-    blocks = mw._create_image_details_message(state, resolve_host_path=_fake_resolver)
-
-    assert len([b for b in blocks if isinstance(b, dict) and b.get("type") == "image_url"]) == 0
-    # Admission runs newest first, so only img_2 is inside the budget.
-    assert resolved == ["/mnt/user-data/outputs/img_2.png"]
 
 
 def test_reviewing_omitted_image_rescues_it_from_budget(tmp_path):

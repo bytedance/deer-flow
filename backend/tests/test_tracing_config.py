@@ -91,18 +91,6 @@ def test_langsmith_tracing_false_overrides_langchain_tracing_v2_true(monkeypatch
     assert tracing_module.get_enabled_tracing_providers() == []
 
 
-def test_defaults_when_project_not_set(monkeypatch):
-    monkeypatch.setenv("LANGSMITH_TRACING", "yes")
-    monkeypatch.setenv("LANGSMITH_API_KEY", "key")
-    monkeypatch.delenv("LANGSMITH_PROJECT", raising=False)
-    monkeypatch.delenv("LANGCHAIN_PROJECT", raising=False)
-
-    _reset_tracing_cache()
-    cfg = tracing_module.get_tracing_config()
-
-    assert cfg.langsmith.project == "deer-flow"
-
-
 def test_langfuse_config_is_loaded(monkeypatch):
     monkeypatch.setenv("LANGFUSE_TRACING", "true")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")

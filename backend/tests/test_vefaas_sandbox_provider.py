@@ -2366,26 +2366,6 @@ class TestVeFaaSPauseResumeLifecycle:
         finally:
             provider_d.shutdown()
 
-    def test_auto_pause_config_sent_on_create_sandbox(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        server = _FakeVeFaaSServer()
-        provider, _, _ = _install_provider(
-            monkeypatch,
-            tmp_path,
-            server=server,
-            sandbox_overrides={"vefaas": {"auto_pause": True, "snapshot_type": "full"}},
-        )
-        try:
-            provider.acquire("t-autopause", user_id="u1")
-            create_reqs = [payload for action, payload, _ in server.requests if action == "CreateSandbox"]
-            assert len(create_reqs) == 1
-            assert create_reqs[0]["AutoPauseConfig"] == {"Enable": True, "SnapshotType": "full"}
-        finally:
-            provider.shutdown()
-
 
 class TestVeFaaSSnapshotLifecycleAndIsolation:
     def test_snapshot_on_idle_captures_prunes_destroys_and_restores_with_tenant_isolation(

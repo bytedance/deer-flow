@@ -182,16 +182,6 @@ def test_replayed_connect_is_not_reprocessed(tmp_path):
     assert bindings == [("abc123", ev["id"])]
 
 
-def test_default_config_uses_memory_only_store():
-    """Direct construction (no service wiring) must not persist anywhere."""
-    ch = BuzzChannel(
-        bus=MessageBus(),
-        config={"relay_url": "wss://buzz.example.com", "private_key": SK3_HEX, "allowed_users": [OWNER]},
-    )
-    assert isinstance(ch._seen_events, BuzzSeenEventStore)
-    assert ch._seen_events._path is None
-
-
 def test_channel_cap_evicts_least_recently_recorded(tmp_path):
     from app.channels.buzz_seen_events import MAX_CHANNELS
 

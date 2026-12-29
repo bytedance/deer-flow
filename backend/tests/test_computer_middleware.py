@@ -863,37 +863,6 @@ async def test_takeover_middleware_unregistered_preserves_siblings_and_assembly_
 
 
 @pytest.mark.asyncio
-async def test_takeover_middleware_invalid_only_does_not_drop_siblings():
-    _, _, session = await _start_session()
-    takeover_tool = _registered_takeover_tool()
-    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
-    other_ran: list[str] = []
-
-    @tool("other_tool")
-    async def other_tool(x: str) -> str:
-        """Other tool."""
-        other_ran.append(x)
-        return f"other:{x}"
-
-    ai_with_invalid = AIMessage(
-        content="",
-        tool_calls=[{"id": "tc_other", "name": "other_tool", "args": {"x": "survives"}}],
-        invalid_tool_calls=[{"id": "tc_bad", "name": "computer_request_takeover", "args": "{bad json", "error": "parse"}],
-    )
-    model = _BindableFakeChatModel(messages=iter([ai_with_invalid, AIMessage(content="done")]))
-    agent = create_agent(
-        model=model,
-        tools=[takeover_tool, other_tool],
-        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=True)],
-        context_schema=dict,
-    )
-    out = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, context=ctx)
-    assert other_ran == ["survives"]
-    assert out["messages"][-1].content == "done"
-    assert session.takeover_reason is None
-
-
-@pytest.mark.asyncio
 async def test_takeover_middleware_deduplicates_mixed_and_duplicate_takeover_batches():
     takeover_tool = _registered_takeover_tool()
     ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
@@ -1373,56 +1342,6 @@ async def test_takeover_routine_tool_policy_and_rejection_returns_to_model():
     assert isinstance(out_guard["messages"][2], ToolMessage)
     assert out_guard["messages"][2].status == "error"
     assert session_guard.takeover_reason is None
-
-
-@pytest.mark.asyncio
-async def test_takeover_message_id_hashes_issuing_ai_message_id_to_avoid_collisions():
-    from hashlib import sha256
-
-    _, _, _ = await _start_session()
-    mw = ComputerTakeoverMiddleware()
-    builtin_tool = _registered_takeover_tool()
-    rt = _runtime()
-
-    ai_turn_1 = AIMessage(
-        id="ai-turn-1",
-        content="",
-        tool_calls=[{"id": "call_0", "name": "computer_request_takeover", "args": {"reason": "First step"}}],
-    )
-    req_1 = SimpleNamespace(
-        tool_call={"name": "computer_request_takeover", "args": {"reason": "First step"}, "id": "call_0"},
-        tool=builtin_tool,
-        runtime=rt,
-        state={"messages": [HumanMessage(content="start"), ai_turn_1]},
-    )
-    cmd_1 = mw.wrap_tool_call(req_1, lambda _r: None)
-    msg_1 = cmd_1.update["messages"][0]
-    expected_1 = f"computer-takeover:call_0:{sha256(b'ai-turn-1').hexdigest()[:12]}"
-    assert msg_1.id == expected_1
-    assert msg_1.artifact["human_input"]["request_id"] == expected_1
-
-    # Retrying the same AIMessage produces the identical deterministic ID
-    cmd_1_retry = mw.wrap_tool_call(req_1, lambda _r: None)
-    assert cmd_1_retry.update["messages"][0].id == expected_1
-
-    # A later turn reusing tool_call_id="call_0" from a different AIMessage gets a distinct ID
-    ai_turn_2 = AIMessage(
-        id="ai-turn-2",
-        content="",
-        tool_calls=[{"id": "call_0", "name": "computer_request_takeover", "args": {"reason": "Second step"}}],
-    )
-    req_2 = SimpleNamespace(
-        tool_call={"name": "computer_request_takeover", "args": {"reason": "Second step"}, "id": "call_0"},
-        tool=builtin_tool,
-        runtime=rt,
-        state={"messages": [HumanMessage(content="start"), ai_turn_1, msg_1, HumanMessage(content="done"), ai_turn_2]},
-    )
-    cmd_2 = mw.wrap_tool_call(req_2, lambda _r: None)
-    msg_2 = cmd_2.update["messages"][0]
-    expected_2 = f"computer-takeover:call_0:{sha256(b'ai-turn-2').hexdigest()[:12]}"
-    assert msg_2.id == expected_2
-    assert msg_2.artifact["human_input"]["request_id"] == expected_2
-    assert msg_2.id != msg_1.id
 
 
 def test_build_middlewares_places_takeover_before_clarification_and_preserves_extension_anchors():

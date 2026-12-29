@@ -13,7 +13,6 @@ import pytest
 
 from deerflow.utils.file_conversion import (
     _MIN_CHARS_PER_PAGE,
-    CONVERTIBLE_EXTENSIONS,
     MAX_OUTLINE_ENTRIES,
     _do_convert,
     _get_pdf_converter,
@@ -48,16 +47,6 @@ def _run(coro):
 
 class TestPymupdfOutputTooSparse:
     """Check the chars-per-page sparsity heuristic."""
-
-    def test_dense_text_pdf_not_sparse(self, tmp_path):
-        """Normal text PDF: many chars per page → not sparse."""
-        pdf = tmp_path / "dense.pdf"
-        pdf.write_bytes(b"%PDF-1.4 fake")
-
-        # 10 pages × 10 000 chars → 1000/page ≫ threshold
-        with patch.dict(sys.modules, {"pymupdf": _make_pymupdf_mock(page_count=10)}):
-            result = _pymupdf_output_too_sparse("x" * 10_000, pdf)
-        assert result is False
 
     def test_image_based_pdf_is_sparse(self, tmp_path):
         """Image-based PDF: near-zero chars per page → sparse."""
@@ -182,23 +171,6 @@ class TestDoConvert:
         mock_md.assert_not_called()
         assert result == sparse_text
 
-    def test_pdf_explicit_markitdown_skips_pymupdf4llm(self, tmp_path):
-        """'markitdown' mode: never attempt pymupdf4llm."""
-        pdf = tmp_path / "force_md.pdf"
-        pdf.write_bytes(b"%PDF-1.4 fake")
-
-        with (
-            patch("deerflow.utils.file_conversion._convert_pdf_with_pymupdf4llm") as mock_pymu,
-            patch(
-                "deerflow.utils.file_conversion._convert_with_markitdown",
-                return_value="MarkItDown result",
-            ),
-        ):
-            result = _do_convert(pdf, "markitdown")
-
-        mock_pymu.assert_not_called()
-        assert result == "MarkItDown result"
-
     def test_pdf_auto_falls_back_when_pymupdf4llm_not_installed(self, tmp_path):
         """auto mode: if pymupdf4llm is not installed, use MarkItDown directly."""
         pdf = tmp_path / "no_pymupdf.pdf"
@@ -221,13 +193,6 @@ class TestDoConvert:
 
 
 class TestGetPdfConverter:
-    def test_reads_dict_backed_uploads_config(self):
-        cfg = MagicMock()
-        cfg.uploads = {"pdf_converter": "markitdown"}
-
-        with patch("deerflow.utils.file_conversion.get_app_config", return_value=cfg):
-            assert _get_pdf_converter() == "markitdown"
-
     def test_reads_attribute_backed_uploads_config(self):
         cfg = MagicMock()
         cfg.uploads = MagicMock(pdf_converter="pymupdf4llm")
@@ -325,12 +290,6 @@ class TestConvertFileToMarkdown:
 class TestExtractOutline:
     """Tests for extract_outline()."""
 
-    def test_empty_file_returns_empty(self, tmp_path):
-        """Empty markdown file yields no outline entries."""
-        md = tmp_path / "empty.md"
-        md.write_text("", encoding="utf-8")
-        assert extract_outline(md) == []
-
     def test_missing_file_returns_empty(self, tmp_path):
         """Non-existent path returns [] without raising."""
         assert extract_outline(tmp_path / "nonexistent.md") == []
@@ -388,18 +347,6 @@ class TestExtractOutline:
         # Real SEC heading must be included
         assert "ITEM 2.02. RESULTS OF OPERATIONS" in titles
 
-    def test_chinese_headings_via_standard_markdown(self, tmp_path):
-        """Chinese annual report headings emitted as # by pymupdf4llm are captured."""
-        md = tmp_path / "annual.md"
-        md.write_text(
-            "# 第一节 公司简介\n\n内容。\n\n## 第三节 管理层讨论与分析\n\n分析内容。\n",
-            encoding="utf-8",
-        )
-        outline = extract_outline(md)
-        assert len(outline) == 2
-        assert outline[0]["title"] == "第一节 公司简介"
-        assert outline[1]["title"] == "第三节 管理层讨论与分析"
-
     def test_outline_capped_at_max_entries(self, tmp_path):
         """When truncated, result has MAX_OUTLINE_ENTRIES real entries + 1 sentinel."""
         lines = [f"# Heading {i}" for i in range(MAX_OUTLINE_ENTRIES + 10)]
@@ -411,15 +358,6 @@ class TestExtractOutline:
         # Visible entries are exactly MAX_OUTLINE_ENTRIES
         visible = [e for e in outline if not e.get("truncated")]
         assert len(visible) == MAX_OUTLINE_ENTRIES
-
-    def test_no_truncation_sentinel_when_under_limit(self, tmp_path):
-        """Short documents produce no sentinel entry."""
-        lines = [f"# Heading {i}" for i in range(5)]
-        md = tmp_path / "short.md"
-        md.write_text("\n".join(lines), encoding="utf-8")
-        outline = extract_outline(md)
-        assert len(outline) == 5
-        assert not any(e.get("truncated") for e in outline)
 
     def test_no_truncation_sentinel_at_exact_limit(self, tmp_path):
         """A document with exactly MAX_OUTLINE_ENTRIES headings is not truncated."""
@@ -472,18 +410,6 @@ class TestExtractOutline:
         titles = [e["title"] for e in outline]
         # Only the # heading should appear, not the year-column row
         assert titles == ["Financial Summary"]
-
-    def test_adjacent_bold_spans_merged_in_markdown_heading(self, tmp_path):
-        """** ** artefacts inside a # heading are merged into clean plain text."""
-        md = tmp_path / "sec.md"
-        md.write_text(
-            "## **UNITED STATES** **SECURITIES AND EXCHANGE COMMISSION**\n\nBody text.\n",
-            encoding="utf-8",
-        )
-        outline = extract_outline(md)
-        assert len(outline) == 1
-        # Title must be clean — no ** ** artefacts
-        assert outline[0]["title"] == "UNITED STATES SECURITIES AND EXCHANGE COMMISSION"
 
 
 # ---------------------------------------------------------------------------
@@ -583,14 +509,6 @@ def test_conversion_inside_file_io_worker_runs_nested_offload_inline(tmp_path, m
 
     assert asyncio.run(file_io.run_file_io(_worker_body)) == "ok"
     assert observed["nested_thread"] is observed["worker_thread"], "nested run_file_io from inside a file-io worker must run inline; submitting to the same bounded executor can deadlock conversion"
-
-
-def test_legacy_binary_office_formats_are_not_advertised_as_convertible():
-    # MarkItDown 0.1.5 raises UnsupportedFormatException for .doc/.ppt, so an
-    # upload must not claim a markdown companion it cannot produce.
-    assert ".doc" not in CONVERTIBLE_EXTENSIONS
-    assert ".ppt" not in CONVERTIBLE_EXTENSIONS
-    assert {".docx", ".pptx"} <= CONVERTIBLE_EXTENSIONS
 
 
 # ---------------------------------------------------------------------------

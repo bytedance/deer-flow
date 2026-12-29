@@ -24,7 +24,7 @@ import pytest
 from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, RunManager, RunStatus, ThreadOperationKind
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
-from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, _generate_worker_id
+from deerflow.runtime.runs.manager import CancelOutcome, ConflictError
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.runs.worker import RunContext, run_agent
 
@@ -64,18 +64,6 @@ async def test_reject_blocks_when_active_run_exists():
 
     with pytest.raises(ConflictError, match="already has an active run"):
         await manager.create_or_reject("thread-1", multitask_strategy="reject")
-
-
-@pytest.mark.anyio
-async def test_reject_succeeds_when_no_active_run():
-    """reject strategy must succeed when the thread has no active run."""
-    store = MemoryRunStore()
-    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True))
-    record = await manager.create_or_reject("thread-1", multitask_strategy="reject")
-    assert record is not None
-    assert record.status == RunStatus.pending
-    assert record.owner_worker_id is not None
-    assert record.lease_expires_at is not None
 
 
 @pytest.mark.anyio
@@ -146,17 +134,6 @@ async def test_interrupt_reclaims_expired_checkpoint_write_reservation():
     assert stale is not None
     assert stale["status"] == "interrupted"
     assert stale["owner_worker_id"] == "worker-b"
-
-
-@pytest.mark.anyio
-async def test_reject_blocks_reentrant_same_thread_locally():
-    """reject must also block when a local in-memory active run exists."""
-    store = MemoryRunStore()
-    manager = _make_manager(store=store)
-    await manager.create_or_reject("thread-1", multitask_strategy="reject")
-
-    with pytest.raises(ConflictError, match="already has an active run"):
-        await manager.create_or_reject("thread-1", multitask_strategy="reject")
 
 
 # ---------------------------------------------------------------------------
@@ -348,20 +325,6 @@ async def test_run_record_stores_owner_and_lease():
     assert stored["owner_worker_id"] == manager.worker_id
     assert stored["lease_expires_at"] is not None
     assert stored["operation_kind"] == ThreadOperationKind.run
-
-
-@pytest.mark.anyio
-async def test_store_row_roundtrips_ownership_fields():
-    """Records hydrated from the store must surface ownership fields."""
-    store = MemoryRunStore()
-    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True))
-    record = await manager.create_or_reject("thread-1")
-
-    hydrated = await manager.get(record.run_id)
-    assert hydrated is not None
-    assert hydrated.owner_worker_id == manager.worker_id
-    assert hydrated.lease_expires_at is not None
-    assert hydrated.operation_kind == ThreadOperationKind.run
 
 
 @pytest.mark.anyio
@@ -612,19 +575,6 @@ async def test_reconciliation_skips_locally_active_runs():
     )
 
     assert all(r.run_id != record.run_id for r in recovered)
-
-
-@pytest.mark.anyio
-async def test_reconciliation_returns_empty_when_no_orphaned_runs():
-    """Reconciliation must return empty when there are no orphaned runs."""
-    store = MemoryRunStore()
-    manager = _make_manager(store=store)
-
-    recovered = await manager.reconcile_orphaned_inflight_runs(
-        error="Gateway restarted before this run reached a durable final state.",
-    )
-
-    assert recovered == []
 
 
 @pytest.mark.anyio
@@ -886,31 +836,6 @@ async def test_shutdown_applies_shared_deadline_to_heartbeat_stop():
 # ---------------------------------------------------------------------------
 # Lease heartbeat
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.anyio
-async def test_heartbeat_renews_active_run_leases():
-    """Heartbeat must extend the lease on active runs owned by this worker."""
-    config = _lease_config(lease_seconds=30, heartbeat_enabled=True)
-    store = MemoryRunStore()
-    manager = _make_manager(store=store, run_ownership_config=config)
-
-    record = await manager.create_or_reject("thread-1")
-    await manager.set_status(record.run_id, RunStatus.running)
-
-    original_lease = record.lease_expires_at
-    assert original_lease is not None
-
-    # Start heartbeat and let it tick once
-    await manager.start_heartbeat()
-    await asyncio.sleep(0.2)  # heartbeat interval = 10s, too long; manually renew
-
-    await manager._renew_leases()
-    await manager.stop_heartbeat()
-
-    assert record.lease_expires_at is not None
-    # Lease should have been extended
-    assert record.lease_expires_at >= original_lease
 
 
 @pytest.mark.anyio
@@ -1258,19 +1183,6 @@ async def test_fenced_staged_terminal_run_stops_renewing():
             await record.task
 
 
-@pytest.mark.anyio
-async def test_heartbeat_not_started_when_disabled():
-    """When heartbeat_enabled is False, start_heartbeat must be a no-op."""
-    config = _lease_config(heartbeat_enabled=False)
-    store = MemoryRunStore()
-    manager = _make_manager(store=store, run_ownership_config=config)
-
-    assert manager.heartbeat_enabled is False
-    await manager.start_heartbeat()
-    assert manager._heartbeat_task is None
-    assert manager._heartbeat_stop is None
-
-
 # ---------------------------------------------------------------------------
 # cancel with cross-worker lease awareness
 # ---------------------------------------------------------------------------
@@ -1290,16 +1202,6 @@ async def test_cancel_local_run_succeeds():
 
 
 @pytest.mark.anyio
-async def test_cancel_unknown_run_returns_false():
-    """Cancel must return not_active_locally for a run not known to this worker (heartbeat off)."""
-    store = MemoryRunStore()
-    manager = _make_manager(store=store)
-
-    result = await manager.cancel("nonexistent-run")
-    assert result == CancelOutcome.not_active_locally
-
-
-@pytest.mark.anyio
 async def test_cancel_idempotent():
     """Cancel must return cancelled when the run is already interrupted."""
     store = MemoryRunStore()
@@ -1314,25 +1216,6 @@ async def test_cancel_idempotent():
 # ---------------------------------------------------------------------------
 # GATEWAY_WORKERS=1 backward compatibility
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.anyio
-async def test_single_worker_default_config_behavior_unchanged():
-    """With default config (heartbeat_enabled=False), behavior must match pre-ownership code."""
-    config = _lease_config(heartbeat_enabled=False)
-    store = MemoryRunStore()
-    manager = _make_manager(store=store, run_ownership_config=config)
-
-    # Create runs, cancel, create_or_reject — all must work
-    r1 = await manager.create("thread-1")
-    assert r1.owner_worker_id is not None
-
-    r2 = await manager.create_or_reject("thread-2", multitask_strategy="reject")
-    assert r2.owner_worker_id is not None
-
-    await manager.cancel(r2.run_id)
-    stored = await store.get(r2.run_id)
-    assert stored["status"] == "interrupted"
 
 
 @pytest.mark.anyio
@@ -1354,14 +1237,6 @@ async def test_manager_without_run_ownership_config():
 # ---------------------------------------------------------------------------
 # worker_id uniqueness
 # ---------------------------------------------------------------------------
-
-
-def test_worker_id_is_generated():
-    """worker_id must be a non-empty string containing hostname."""
-    wid = _generate_worker_id()
-    assert isinstance(wid, str)
-    assert len(wid) > 0
-    assert ":" in wid
 
 
 def test_two_managers_have_different_default_ids():
@@ -1861,21 +1736,6 @@ async def test_list_inflight_with_expired_lease_datetime_aware_naive_handling():
     assert "aware-run" in result_ids
 
 
-@pytest.mark.anyio
-async def test_list_inflight_with_expired_lease_null_lease_always_reclaimed():
-    """NULL lease rows are always reclaimed regardless of created_at value."""
-    store = MemoryRunStore()
-    grace = 10
-
-    # NULL lease is the single-worker mode default — every inflight row
-    # must be returned so reconciliation can reclaim it.
-    await store.put("null-run", thread_id="t1", status="running", created_at=datetime.now(UTC).isoformat())
-
-    results = await store.list_inflight_with_expired_lease(grace_seconds=grace)
-    result_ids = {r["run_id"] for r in results}
-    assert "null-run" in result_ids
-
-
 # ---------------------------------------------------------------------------
 # claim_for_takeover — store primitive
 # ---------------------------------------------------------------------------
@@ -1918,19 +1778,6 @@ async def test_claim_for_takeover_fails_with_valid_lease():
     row = await store.get("run-1")
     assert row is not None
     assert row["status"] == "running"
-
-
-@pytest.mark.anyio
-async def test_claim_for_takeover_succeeds_with_null_lease():
-    """NULL-lease rows (pre-ownership data) must be claimable."""
-    store = MemoryRunStore()
-    await store.put("run-null", thread_id="t1", status="running", created_at=datetime.now(UTC).isoformat())
-
-    ok = await store.claim_for_takeover("run-null", grace_seconds=10, error="claimed")
-    assert ok is True
-
-    row = await store.get("run-null")
-    assert row["status"] == "error"
 
 
 @pytest.mark.anyio

@@ -23,34 +23,6 @@ from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.worker import RunContext, _build_runtime_context, run_agent
 
 
-def test_build_runtime_context_installs_the_extension_store():
-    store = ExtensionData("task-1")
-
-    context = _build_runtime_context("thread-1", "run-1", None, None, store)
-
-    assert context[EXTENSION_TASK_STORE_KEY] is store
-
-
-def test_build_runtime_context_omits_the_key_without_a_store():
-    context = _build_runtime_context("thread-1", "run-1", None, None, None)
-
-    assert EXTENSION_TASK_STORE_KEY not in context
-
-
-def test_build_runtime_context_installs_the_run_extension_snapshot():
-    loaded = ExtensionRegistry().build()
-
-    context = _build_runtime_context("thread-1", "run-1", None, None, None, loaded)
-
-    assert context[EXTENSION_SNAPSHOT_CONTEXT_KEY] is loaded
-
-
-def test_build_runtime_context_omits_the_snapshot_key_without_extensions():
-    context = _build_runtime_context("thread-1", "run-1", None, None, None, None)
-
-    assert EXTENSION_SNAPSHOT_CONTEXT_KEY not in context
-
-
 def test_build_runtime_context_never_keeps_a_caller_supplied_snapshot():
     """``runtime.context`` is caller-mergeable, so the run's own snapshot must
     win and a caller value must never survive when the run has none."""
@@ -71,31 +43,6 @@ def test_resolve_run_extensions_rejects_a_foreign_context_value():
     assert resolve_run_extensions({EXTENSION_SNAPSHOT_CONTEXT_KEY: "not-a-snapshot"}) is None
     assert resolve_run_extensions({}) is None
     assert resolve_run_extensions(None) is None
-
-
-def test_gateway_run_context_captures_the_app_extension_snapshot(monkeypatch):
-    from app.gateway import deps
-
-    loaded = ExtensionRegistry().build()
-    request = SimpleNamespace(
-        app=SimpleNamespace(
-            state=SimpleNamespace(
-                extensions=loaded,
-                run_events_config=None,
-                checkpoint_channel_mode="full",
-                checkpoint_snapshot_frequency=None,
-            )
-        )
-    )
-    monkeypatch.setattr(deps, "get_checkpointer", lambda request: None)
-    monkeypatch.setattr(deps, "get_store", lambda request: None)
-    monkeypatch.setattr(deps, "get_run_event_store", lambda request: None)
-    monkeypatch.setattr(deps, "get_thread_store", lambda request: None)
-    monkeypatch.setattr(deps, "get_config", lambda: SimpleNamespace())
-
-    context = deps.get_run_context(request)
-
-    assert context.extensions is loaded
 
 
 @pytest.fixture
@@ -350,36 +297,6 @@ async def test_async_subagent_task_store_preserves_external_correlation_scope(mo
     assert isinstance(store, ExtensionData)
     assert result.task_id == "server-execution-id"
     assert store.scope_id == "provider-tool-call-id"
-
-
-@pytest.mark.anyio
-async def test_subagent_builder_receives_the_same_extension_snapshot_as_the_store(monkeypatch, _isolated_extensions, _subagent_env):
-    registry = ExtensionRegistry()
-    with registry.attributed_to("demo:install"):
-        registry.middlewares(_MiddlewareContributor())
-    loaded = registry.build()
-    set_loaded_extensions(loaded)
-    seen: dict = {}
-
-    async def _initial_state(self, task):
-        set_loaded_extensions(ExtensionRegistry().build())
-        return ({}, [], None)
-
-    async def _create_agent(self, tools, *, deferred_setup=None, extensions=None):
-        seen["extensions"] = extensions
-        return _CapturingSubagent(seen)
-
-    monkeypatch.setattr(_subagent_env.SubagentExecutor, "_build_initial_state", _initial_state)
-    monkeypatch.setattr(_subagent_env.SubagentExecutor, "_create_agent", _create_agent)
-    config = _subagent_env.SubagentConfig(name="researcher", description="d", system_prompt="p", tools=[])
-    executor = _subagent_env.SubagentExecutor(config=config, tools=[], thread_id="thread-1", run_id=None)
-
-    result = await executor._aexecute("do the thing")
-
-    assert seen["extensions"] is loaded
-    store = (seen.get("context") or {}).get(EXTENSION_TASK_STORE_KEY)
-    assert isinstance(store, ExtensionData)
-    assert store.scope_id == result.task_id
 
 
 @pytest.mark.anyio

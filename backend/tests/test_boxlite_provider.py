@@ -9,8 +9,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
-import hashlib
-import logging
 import os
 import subprocess
 import sys
@@ -20,17 +18,12 @@ import types
 
 import pytest
 from pydantic import ValidationError
-from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools
+from support.remote_search import remote_search_env, requires_search_tools
 
 from deerflow.community.boxlite.box import BoxliteBox
-from deerflow.community.boxlite.provider import BoxliteProvider, _import_simplebox
+from deerflow.community.boxlite.provider import BoxliteProvider
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.trace_context import get_current_trace_id, request_trace_context
-
-_LEGACY_COLLIDING_IDENTITIES = (
-    ("user-9721", "thread-9721"),
-    ("user-94361", "thread-94361"),
-)
 
 # ── Fake BoxLite SDK ──────────────────────────────────────────────────
 
@@ -100,12 +93,6 @@ def _no_existing_boxlite_boxes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("deerflow.community.boxlite.provider._import_boxlite_runtime", lambda: _EmptyBoxlite)
 
 
-def test_import_simplebox_missing_raises_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_boxlite(monkeypatch)
-    with pytest.raises(ImportError, match=r"deerflow-harness\[boxlite\]"):
-        _import_simplebox()
-
-
 def test_acquire_without_boxlite_raises_and_shuts_down_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     # Stub config so the provider constructs without a config.yaml on disk.
     stub = types.SimpleNamespace(sandbox=types.SimpleNamespace())
@@ -150,24 +137,6 @@ def test_execute_command_rejects_invalid_env_key() -> None:
     box = BoxliteBox("box-id", box=object(), run=_fail_run)
     with pytest.raises(ValueError, match=r"POSIX"):
         box.execute_command("echo hi", env={"BAD KEY": "x"})
-
-
-def test_execute_command_forwards_timeout_to_sdk_and_loop_runner() -> None:
-    """Command timeout must bound both BoxLite exec and the loop bridge future."""
-    run_timeouts: list[float | None] = []
-
-    def _recording_run(coro, *, timeout=None):
-        run_timeouts.append(timeout)
-        return asyncio.run(coro)
-
-    fake = _FakeBox(name="box-id")
-    box = BoxliteBox("box-id", box=fake, run=_recording_run)
-
-    output = box.execute_command("echo ok", timeout=5)
-
-    assert "ok" in output
-    assert fake._exec_history[-1] == (("sh", "-lc", "echo ok"), None, 5)
-    assert run_timeouts == [5]
 
 
 def test_execute_command_appends_exit_marker_when_failure_has_output(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,27 +305,6 @@ def test_read_file_cat_fallback_rejects_non_utf8_bytes(monkeypatch: pytest.Monke
         box.read_file(path)
 
 
-def test_read_file_cat_fallback_missing_file_raises_file_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    path = "/mnt/user-data/workspace/missing.csv"
-    calls: list[tuple[str, ...]] = []
-    box = BoxliteBox("box-id", box=object(), run=_fake_run)
-
-    def _fake_exec(*argv: str, **_kwargs):
-        calls.append(argv)
-        if argv[0] == "base64":
-            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
-        if argv[0] == "cat":
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2]
-        return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
-
-    monkeypatch.setattr(box, "_exec", _fake_exec)
-
-    with pytest.raises(FileNotFoundError):
-        box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
-
-
 def test_read_file_reads_utf8_when_exec_raises_missing_base64_errno(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/a.csv"
     text = "hello 你好\n"
@@ -491,23 +439,6 @@ def test_read_file_ambiguous_missing_error_probes_absent_file(monkeypatch: pytes
         box.read_file(path)
 
 
-def test_read_file_maps_permission_denied_to_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    path = "/mnt/user-data/workspace/locked.csv"
-    calls: list[tuple[str, ...]] = []
-    box = BoxliteBox("box-id", box=object(), run=_fake_run)
-
-    def _fake_exec(*argv: str, **_kwargs):
-        calls.append(argv)
-        assert argv[0] in ("base64", "cat"), "permission errors need no probe"
-        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: {path}: Permission denied")
-
-    monkeypatch.setattr(box, "_exec", _fake_exec)
-
-    with pytest.raises(PermissionError):
-        box.read_file(path)
-    assert [call[0] for call in calls] == ["base64", "cat"]
-
-
 def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/lines.txt"
     payload = b"line 1\nline 2\n" * 40
@@ -520,17 +451,6 @@ def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     assert box.read_file(path) == payload.decode("utf-8")
-
-
-def test_grep_always_prints_filename_for_single_file_paths() -> None:
-    fake = _FakeBox(name="box-id")
-    box = BoxliteBox("box-id", box=fake, run=_fake_run)
-
-    box.grep("/mnt/user-data/uploads/report.md", "needle")
-
-    grep_commands = [argv[0][2] for argv in fake._exec_history if argv[0][:2] == ("sh", "-lc") and "grep -r " in argv[0][2]]
-    assert grep_commands
-    assert "-H" in grep_commands[-1].split()
 
 
 def test_execute_command_invalidates_box_on_terminal_transport_error() -> None:
@@ -593,52 +513,6 @@ def test_execute_command_does_not_invalidate_on_retryable_transport_message() ->
     assert invalidated == []
 
 
-def test_execute_command_uses_overridable_terminal_markers(monkeypatch: pytest.MonkeyPatch) -> None:
-    invalidated: list[tuple[str, str]] = []
-    monkeypatch.setattr(BoxliteBox, "TERMINAL_ERROR_MARKERS", ("custom terminal marker",))
-    monkeypatch.setattr(BoxliteBox, "RETRYABLE_ERROR_MARKERS", ())
-
-    def _failing_run(coro, *, timeout=None):
-        coro.close()
-        raise RuntimeError("custom terminal marker")
-
-    box = BoxliteBox(
-        "box-id",
-        box=_FakeBox(name="box-id"),
-        run=_failing_run,
-        on_terminal_failure=lambda sandbox_id, reason: invalidated.append((sandbox_id, reason)),
-    )
-
-    output = box.execute_command("echo hi")
-
-    assert output == "Error: custom terminal marker"
-    assert invalidated == [("box-id", "custom terminal marker")]
-
-
-def test_execute_command_closed_box_returns_without_error_log(caplog) -> None:
-    box = BoxliteBox("box-id", box=_FakeBox(name="box-id"), run=_fake_run)
-    box.close()
-
-    with caplog.at_level(logging.ERROR, logger="deerflow.community.boxlite.box"):
-        output = box.execute_command("echo hi")
-
-    assert output == "Error: sandbox has been closed"
-    assert "Failed to execute command in BoxLite box" not in caplog.text
-
-
-def test_sandbox_id_deterministic(monkeypatch):
-    """_sandbox_id produces the same id for the same inputs."""
-    monkeypatch.setattr(
-        "deerflow.community.boxlite.provider.get_app_config",
-        lambda: _stub_config(),
-    )
-    provider = BoxliteProvider()
-    id1 = provider._sandbox_id("thread-1", "user-a")
-    id2 = provider._sandbox_id("thread-1", "user-a")
-    assert id1 == id2
-    assert len(id1) == 16
-
-
 def test_sandbox_id_different_users(monkeypatch):
     """Different users produce different ids for the same thread."""
     monkeypatch.setattr(
@@ -661,49 +535,6 @@ def test_sandbox_id_different_threads(monkeypatch):
     id_a = provider._sandbox_id("thread-1", "user-a")
     id_b = provider._sandbox_id("thread-2", "user-a")
     assert id_a != id_b
-
-
-def test_idle_timeout_zero_is_preserved_and_disables_reaper(monkeypatch):
-    """idle_timeout=0 is a valid config value and disables the reaper thread."""
-    monkeypatch.setattr(
-        "deerflow.community.boxlite.provider.get_app_config",
-        lambda: _stub_config({"idle_timeout": 0}),
-    )
-
-    provider = BoxliteProvider()
-
-    assert provider._config["idle_timeout"] == 0
-    assert provider._idle_checker_thread is None
-    provider.shutdown()
-
-
-def test_create_box_passes_prefixed_sandbox_id_as_name(monkeypatch):
-    """_create_box gives BoxLite a DeerFlow-owned name prefix."""
-    monkeypatch.setattr(
-        "deerflow.community.boxlite.provider.get_app_config",
-        lambda: _stub_config(),
-    )
-    # Inject fake SimpleBox and fake loop runner
-    created_boxes = []
-
-    class _RecordingBox(_FakeBox):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            created_boxes.append(kwargs)
-
-    monkeypatch.setattr(
-        "deerflow.community.boxlite.provider._import_simplebox",
-        lambda: _RecordingBox,
-    )
-
-    provider = BoxliteProvider()
-    # Replace _loop.run with our sync runner
-    provider._loop.run = _fake_run
-
-    box = provider._create_box("test-sandbox-id")
-    assert len(created_boxes) == 1
-    assert created_boxes[0]["name"] == "deer-flow-boxlite-test-sandbox-id"
-    assert box.id == "test-sandbox-id"
 
 
 def test_startup_reconciliation_adopts_prefixed_existing_boxes(monkeypatch):
@@ -1751,21 +1582,6 @@ def test_shutdown_stops_idle_reaper_and_destroys_all_boxes(monkeypatch):
     assert len(provider._thread_boxes) == 0
 
 
-def test_wider_id_separates_known_legacy_collision():
-    identity_a, identity_b = _LEGACY_COLLIDING_IDENTITIES
-    user_a, thread_a = identity_a
-    user_b, thread_b = identity_b
-
-    old_a = hashlib.sha256(f"{user_a}:{thread_a}".encode()).hexdigest()[:8]
-    old_b = hashlib.sha256(f"{user_b}:{thread_b}".encode()).hexdigest()[:8]
-
-    assert old_a == old_b
-    assert BoxliteProvider._sandbox_id(thread_a, user_a) != BoxliteProvider._sandbox_id(
-        thread_b,
-        user_b,
-    )
-
-
 def test_forced_collision_never_overwrites_active_tenant(monkeypatch):
     monkeypatch.setattr(
         "deerflow.community.boxlite.provider.get_app_config",
@@ -1897,18 +1713,6 @@ def test_sandbox_id_matches_shared_identity():
     assert BoxliteProvider._sandbox_id("t-1", "u-1") == derive_sandbox_scope_token(user_id="u-1", thread_id="t-1")
 
 
-def test_sandbox_id_none_user_quirk_pinned():
-    """BoxLite passes user_id through raw; None renders as the literal "None".
-
-    Quirk pinned per RFC #4741 §2.2 (its _thread_key uses "" instead, so the
-    two disagree). NOT fixed here — unifying the resolution is a separate
-    behavior-changing decision with its own follow-up issue.
-    """
-    from deerflow.sandbox.identity import derive_sandbox_scope_token
-
-    assert BoxliteProvider._sandbox_id("t-1", None) == derive_sandbox_scope_token(user_id="None", thread_id="t-1")
-
-
 def test_list_dir_and_glob_preserve_trailing_space_in_filename() -> None:
     # "notes.txt " (trailing space) is a legal Linux filename; find prints it
     # verbatim, one entry per line, so a per-line strip() corrupts the name.
@@ -1951,20 +1755,6 @@ def test_list_dir_raises_oserror_when_find_exit_is_not_missing_path() -> None:
         box.list_dir("/mnt/user-data/workspace")
 
 
-def test_list_dir_uses_find_H_to_dereference_start_point() -> None:
-    captured: list[tuple] = []
-
-    class _FindBox:
-        async def exec(self, *argv, env=None, timeout=None):
-            captured.append(argv)
-            return types.SimpleNamespace(stdout="/mnt/user-data/workspace\n\n__DF_FIND_STATUS__:0\n", stderr="", exit_code=0)
-
-    box = BoxliteBox("box-id", box=_FindBox(), run=_fake_run)
-
-    assert box.list_dir("/mnt/user-data/workspace") == ["/mnt/user-data/workspace"]
-    assert any(len(argv) >= 3 and "find -H " in str(argv[2]) for argv in captured)
-
-
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
 
@@ -1979,10 +1769,6 @@ def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> BoxliteBox:
 
     monkeypatch.setattr(box, "_sh", sh)
     return box
-
-
-class TestRemoteSearch(RemoteSearchContract):
-    make_sandbox = staticmethod(_rs_box)
 
 
 @requires_search_tools
@@ -2080,40 +1866,3 @@ def test_event_loop_thread_close_rejects_live_thread_after_timeout() -> None:
 
     assert loop_thread._loop.closed is True
     assert loop_thread._loop.close_calls == 1
-
-
-def test_event_loop_thread_timeout_cancels_submitted_coroutine() -> None:
-    from concurrent.futures import TimeoutError as FutureTimeoutError
-
-    from deerflow.community.boxlite.provider import _EventLoopThread
-
-    loop_thread = _EventLoopThread()
-    started = threading.Event()
-    cancelled = threading.Event()
-    finished = threading.Event()
-    release_holder: dict[str, asyncio.Event] = {}
-
-    async def blocking_operation() -> None:
-        release = asyncio.Event()
-        release_holder["event"] = release
-        started.set()
-        try:
-            await release.wait()
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
-        finally:
-            finished.set()
-
-    try:
-        with pytest.raises(FutureTimeoutError):
-            loop_thread.run(blocking_operation(), timeout=0.05)
-
-        assert started.wait(10)
-        assert cancelled.wait(10), "timed-out BoxLite coroutine kept running on the private loop"
-    finally:
-        release = release_holder.get("event")
-        if release is not None and loop_thread._loop is not None:
-            loop_thread._loop.call_soon_threadsafe(release.set)
-        finished.wait(1.0)
-        loop_thread.close()

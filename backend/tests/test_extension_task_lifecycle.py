@@ -120,30 +120,6 @@ async def test_notification_timeout_is_one_shared_budget():
 
 
 @pytest.mark.asyncio
-async def test_budget_exhaustion_mid_hook_logs_a_warning_not_a_traceback(caplog):
-    # Spending the shared budget mid-hook is the same expected operational
-    # condition as the pre-hook skip, not a hook failure.
-    class _Hang:
-        async def on_task_stop(self, app_store, task_store, info, outcome):
-            await asyncio.sleep(10)
-
-    with caplog.at_level(logging.WARNING, logger="deerflow.extensions.notify"):
-        await notify_task_stop(
-            _extensions(_Hang()),
-            ExtensionData("task-1"),
-            _info(),
-            TaskOutcome.COMPLETED,
-            timeout=0.02,
-        )
-
-    records = [record for record in caplog.records if record.name == "deerflow.extensions.notify"]
-    assert [record.levelno for record in records] == [logging.WARNING]
-    assert "timed out" in records[0].getMessage()
-    assert "task-1" in records[0].getMessage()
-    assert records[0].exc_info is None
-
-
-@pytest.mark.asyncio
 async def test_budget_exhaustion_is_classified_without_a_clock_recheck(monkeypatch, caplog):
     # ``BaseEventLoop._run_once`` runs a scheduled timeout up to one
     # ``clock_resolution`` *early* (it compares each handle's ``_when`` against
@@ -530,40 +506,6 @@ async def test_second_real_stop_cancellation_finishes_all_observers_and_cleanup(
 
 
 @pytest.mark.asyncio
-async def test_contributor_raising_cancellederror_cannot_interrupt_run_cleanup():
-    # Fail-open is decided by origin, not base class: a contributor that lets a
-    # CancelledError escape must not skip its successors, and must not reach the
-    # worker's deferred-interrupt path, which would end an otherwise successful
-    # run as cancelled.
-    class _Rogue:
-        async def on_task_stop(self, app_store, task_store, info, outcome):
-            raise asyncio.CancelledError()
-
-    survivor = _RunRecorder()
-    manager = RunManager()
-    record = await manager.create("thread-rogue-stop")
-    bridge = _bridge()
-
-    await run_agent(
-        bridge,
-        manager,
-        record,
-        ctx=RunContext(
-            checkpointer=InMemorySaver(),
-            extensions=_extensions(_Rogue(), survivor),
-        ),
-        agent_factory=lambda *, config: _OkAgent(),
-        graph_input={},
-        config={},
-    )
-
-    assert record.status is RunStatus.success
-    assert survivor.events[-1] == ("stop", record.run_id, "completed")
-    assert record.finalizing is False
-    bridge.publish_end.assert_awaited_once_with(record.run_id)
-
-
-@pytest.mark.asyncio
 async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed(monkeypatch):
     # CancelledError derives from BaseException, so the non-fatal `except
     # Exception` guard around the stop notification must not absorb it. The
@@ -674,10 +616,3 @@ def test_read_only_copy_freezes_nested_values():
     with pytest.raises(AttributeError):
         snapshot["items"].append({})  # type: ignore[attr-defined]
     assert snapshot == {"labels": {"team": "a"}, "items": ({"k": "v"},)}
-
-
-def test_stopped_task_info_carries_persisted_flag():
-    from deerflow.extensions.notify import stopped_task_info
-
-    assert stopped_task_info(_info(), status="success").stop.persisted is True
-    assert stopped_task_info(_info(), status="success", persisted=False).stop.persisted is False

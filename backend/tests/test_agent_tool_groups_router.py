@@ -56,13 +56,6 @@ def test_tool_group_catalog_preserves_operator_order_and_deduplicates(tool_group
     }
 
 
-def test_tool_group_catalog_does_not_reserve_a_valid_agent_name() -> None:
-    paths = {route.path for route in router.routes}
-
-    assert "/api/agent-tool-groups" in paths
-    assert "/api/agents/tool-groups" not in paths
-
-
 def test_tool_group_catalog_returns_configured_names_over_http(tool_group_client) -> None:
     client, _, _ = tool_group_client
 

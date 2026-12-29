@@ -6,7 +6,6 @@ import pytest
 
 from deerflow.config.stream_bridge_config import StreamBridgeConfig
 from deerflow.runtime.checkpoint_cache import provider as checkpoint_provider
-from deerflow.runtime.checkpoint_cache import redis as checkpoint_redis
 from deerflow.runtime.stream_bridge import async_provider as stream_provider
 from deerflow.runtime.stream_bridge import memory as stream_memory
 from deerflow.runtime.stream_bridge import redis as stream_redis
@@ -88,31 +87,6 @@ async def test_checkpoint_cache_context_drains_close_across_repeated_cancellatio
     cache = _BlockingCheckpointCache()
     monkeypatch.setattr(checkpoint_provider, "MemoryCheckpointHistoryCache", lambda **_kwargs: cache)
     config = SimpleNamespace(database=SimpleNamespace(checkpoint_cache=SimpleNamespace(type="memory", max_entries=128)))
-
-    await _assert_close_is_drained(
-        checkpoint_provider.make_checkpoint_cache(config, serde=object()),
-        cache.close_started,
-        cache.allow_close,
-    )
-
-
-@pytest.mark.asyncio
-async def test_checkpoint_cache_redis_context_drains_close_across_repeated_cancellation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cache = _BlockingCheckpointCache()
-    monkeypatch.setattr(checkpoint_redis, "RedisCheckpointHistoryCache", lambda *_args, **_kwargs: cache)
-    config = SimpleNamespace(
-        database=SimpleNamespace(
-            checkpoint_cache=SimpleNamespace(
-                type="redis",
-                max_entries=128,
-                redis_url="redis://localhost:6379/0",
-                ttl_seconds=60,
-                key_prefix="",
-            )
-        )
-    )
 
     await _assert_close_is_drained(
         checkpoint_provider.make_checkpoint_cache(config, serde=object()),

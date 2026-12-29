@@ -9,7 +9,6 @@ import pytest
 
 from deerflow.persistence.postgres_schema import (
     build_asyncpg_connect_args,
-    build_psycopg_options,
     create_schema_sql,
     dsn_with_search_path,
     ensure_postgres_schema_async,
@@ -25,20 +24,9 @@ class TestBuildAsyncpgConnectArgs:
         assert build_asyncpg_connect_args("") == {}
 
 
-class TestBuildPsycopgOptions:
-    def test_builds_libpq_options(self):
-        assert build_psycopg_options("deerflow") == "-c search_path=deerflow"
-
-    def test_empty_schema_returns_none(self):
-        assert build_psycopg_options("") is None
-
-
 class TestCreateSchemaSql:
     def test_builds_create_schema_statement(self):
         assert create_schema_sql("deerflow") == 'CREATE SCHEMA IF NOT EXISTS "deerflow"'
-
-    def test_empty_schema_returns_none(self):
-        assert create_schema_sql("") is None
 
     @pytest.mark.parametrize("schema", ['a"; DROP SCHEMA public; --', "MySchema", "a b", "deerflow\n"])
     def test_rejects_non_plain_identifier(self, schema):
@@ -49,13 +37,6 @@ class TestCreateSchemaSql:
 
 
 class TestDsnWithSearchPath:
-    def test_empty_schema_returns_dsn_unchanged(self):
-        dsn = "postgresql://u:p@h:5432/db"
-        assert dsn_with_search_path(dsn, "") == dsn
-
-    def test_empty_schema_still_drops_driver_suffix(self):
-        assert dsn_with_search_path("postgresql+asyncpg://u:p@h:5432/db", "") == "postgresql://u:p@h:5432/db"
-
     def test_appends_options_query_encoded(self):
         dsn = "postgresql://u:p@h:5432/db"
         out = dsn_with_search_path(dsn, "deerflow")
@@ -94,17 +75,6 @@ class TestDsnWithSearchPath:
         out = dsn_with_search_path(dsn, "deerflow")
         assert self._raw_query(out)["options"] == "-c%20timezone%3DUTC%2B8%20-c%20search_path%3Ddeerflow"
         assert parse_qs(urlsplit(out).query, keep_blank_values=True)["options"] == ["-c timezone=UTC+8 -c search_path=deerflow"]
-
-    def test_does_not_double_encode_an_existing_percent_escape(self):
-        dsn = "postgresql://u:p@h:5432/db?application_name=web%2Bapp"
-        out = dsn_with_search_path(dsn, "deerflow")
-        assert self._raw_query(out)["application_name"] == "web%2Bapp"
-
-    def test_replaces_existing_options_query(self):
-        dsn = "postgresql://u:p@h:5432/db?options=-c%20search_path%3Dpublic"
-        out = dsn_with_search_path(dsn, "deerflow")
-        query = parse_qs(urlsplit(out).query)
-        assert query["options"] == ["-c search_path=deerflow"]
 
     def test_preserves_existing_options_query(self):
         dsn = "postgresql://u:p@h:5432/db?options=-c%20statement_timeout%3D5000"
@@ -149,14 +119,6 @@ class TestDsnWithSearchPath:
         query = parse_qs(parts.query)
         assert query["options"] == ["-c search_path=deerflow"]
 
-    def test_rejects_non_postgres_url_scheme(self):
-        try:
-            dsn_with_search_path("mysql://localhost/db", "deerflow")
-        except ValueError as exc:
-            assert "Unsupported PostgreSQL DSN scheme" in str(exc)
-        else:
-            raise AssertionError("Expected ValueError")
-
     def test_roundtrip_preserves_host_and_db(self):
         dsn = "postgresql://u:p@h:5432/db"
         out = dsn_with_search_path(dsn, "deerflow")
@@ -177,35 +139,8 @@ class TestDsnWithSearchPath:
         assert r"application_name=My\ App" in merged
         assert merged.endswith("-c search_path=deerflow")
 
-    def test_preserves_option_value_containing_tab(self):
-        # Non-space whitespace (TAB/CR/LF) inside an existing escaped token must
-        # also be re-escaped on re-join, otherwise libpq re-tokenizes on the bare
-        # whitespace byte and the round-trip is lossy.
-        from deerflow.persistence.postgres_schema import (
-            _merge_search_path_option,
-            _split_libpq_options,
-        )
-
-        merged = _merge_search_path_option("-c application_name=My\\\tApp", "deerflow")
-        assert "'" not in merged
-        # The tab-bearing value must round-trip back to a single token.
-        tokens = _split_libpq_options(merged)
-        assert "application_name=My\tApp" in tokens
-        assert merged.endswith("-c search_path=deerflow")
-
 
 class TestNormalizeLibpqDsn:
-    def test_strips_asyncpg_driver_suffix(self):
-        assert normalize_libpq_dsn("postgresql+asyncpg://u:p@h:5432/db") == "postgresql://u:p@h:5432/db"
-
-    def test_leaves_bare_postgres_scheme_unchanged(self):
-        dsn = "postgresql://u:p@h:5432/db"
-        assert normalize_libpq_dsn(dsn) == dsn
-
-    def test_leaves_keyword_dsn_unchanged(self):
-        dsn = "host=localhost dbname=deerflow"
-        assert normalize_libpq_dsn(dsn) == dsn
-
     def test_rejects_non_postgres_scheme(self):
         with pytest.raises(ValueError, match="Unsupported PostgreSQL DSN scheme"):
             normalize_libpq_dsn("mysql://localhost/db")

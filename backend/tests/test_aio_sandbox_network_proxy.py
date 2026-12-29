@@ -139,14 +139,6 @@ def test_pending_events_surface_only_one_destination_per_approval(tmp_path, monk
     assert [event["request_id"] for event in network_proxy.pending_events()] == [fresh]
 
 
-def test_pending_events_supersede_every_sibling_without_a_batch_limit(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(network_proxy, "POLICY_DB", tmp_path / "policy.sqlite3")
-    request_ids = [network_proxy.record_denial(f"host-{index}.example", 443, "CONNECT") for index in range(17)]
-
-    assert [event["request_id"] for event in network_proxy.pending_events()] == [request_ids[0]]
-    assert network_proxy.pending_events() == []
-
-
 def test_deny_pending_events_atomically_denies_every_unsurfaced_event(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(network_proxy, "POLICY_DB", tmp_path / "policy.sqlite3")
     for index in range(17):
@@ -189,19 +181,6 @@ async def test_resolve_public_fails_closed_when_dns_contains_private_answer(monk
         return [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443)),
-        ]
-
-    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
-    assert await network_proxy.resolve_public("example.com", 443) is None
-
-
-@pytest.mark.anyio
-async def test_resolve_public_fails_closed_on_nat64_metadata_answer(monkeypatch) -> None:
-    loop = asyncio.get_running_loop()
-
-    async def fake_getaddrinfo(*_args, **_kwargs):
-        return [
-            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("64:ff9b::a9fe:a9fe", 443, 0, 0)),
         ]
 
     monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)

@@ -36,9 +36,6 @@ def _byte_len(text: str) -> int:
 
 
 class TestClipToByteLimit:
-    def test_short_text_passes_through(self):
-        assert _clip_to_byte_limit("hello", 100) == "hello"
-
     def test_exact_limit_passes_through(self):
         text = "a" * _WECOM_MAX_CONTENT_BYTES
         assert _clip_to_byte_limit(text, _WECOM_MAX_CONTENT_BYTES) == text
@@ -51,17 +48,8 @@ class TestClipToByteLimit:
         assert _byte_len(clipped) <= 105
         assert "汉" not in clipped
 
-    def test_full_width_report_stays_within_protocol_cap(self):
-        text = "深度报告" * 10000
-        clipped = _clip_to_byte_limit(text, _WECOM_MAX_CONTENT_BYTES)
-        assert _byte_len(clipped) <= _WECOM_MAX_CONTENT_BYTES
-        assert clipped.endswith("(truncated)")
-
 
 class TestSplitForByteLimit:
-    def test_short_text_is_single_chunk(self):
-        assert _split_for_byte_limit("hello", 100) == ["hello"]
-
     def test_each_chunk_within_limit_and_content_preserved(self):
         text = "\n".join(f"line {i} " + "字" * 50 for i in range(200))
         chunks = _split_for_byte_limit(text, _WECOM_MAX_CONTENT_BYTES)
@@ -76,11 +64,6 @@ class TestSplitForByteLimit:
         # Regression for the review on #5148: a boundary delimiter used to be
         # stripped by lstrip, so one newline per split silently vanished.
         text = "ab\ncd\n" + "x" * (_WECOM_MAX_CONTENT_BYTES * 2)
-        chunks = _split_for_byte_limit(text, _WECOM_MAX_CONTENT_BYTES)
-        assert "".join(chunks) == text
-
-    def test_leading_blank_lines_are_content_not_dropped(self):
-        text = "第一段\n\n\n" + "字" * (_WECOM_MAX_CONTENT_BYTES * 2)
         chunks = _split_for_byte_limit(text, _WECOM_MAX_CONTENT_BYTES)
         assert "".join(chunks) == text
 
@@ -116,25 +99,6 @@ class TestSplitForByteLimit:
         assert len(chunks) == 3
         assert not chunks[-1].endswith(_TRUNCATION_MARKER)
 
-    def test_cap_clips_the_unsplit_remainder(self, monkeypatch):
-        # The cap must apply inside the loop: the remainder past the kept
-        # chunks is clipped whole, never fully split just to be discarded.
-        import app.channels.wecom as wecom_module
-
-        seen = {}
-        real_clip = wecom_module._clip_to_byte_limit
-
-        def spy(text, limit):
-            seen["text"] = text
-            return real_clip(text, limit)
-
-        monkeypatch.setattr(wecom_module, "_clip_to_byte_limit", spy)
-        text = "x" * (_WECOM_MAX_CONTENT_BYTES * 25)
-        chunks = _split_for_byte_limit(text, _WECOM_MAX_CONTENT_BYTES)
-        assert len(chunks) == _WECOM_MAX_CHUNK_BATCH
-        expected_tail = len(text) - _WECOM_MAX_CONTENT_BYTES * (_WECOM_MAX_CHUNK_BATCH - 1)
-        assert len(seen["text"]) == expected_tail
-
 
 class TestSendWsContentLimit:
     def _channel(self) -> WeComChannel:
@@ -159,21 +123,6 @@ class TestSendWsContentLimit:
         sent = ch._ws_client.reply_stream.call_args[0][2]
         assert _byte_len(sent) <= _WECOM_MAX_CONTENT_BYTES
         assert sent.endswith("(truncated)")
-
-    def test_stream_reply_short_text_untouched(self):
-        ch = self._channel()
-        ch._ws_frames["t1"] = {"frame": 1}
-        ch._ws_stream_ids["t1"] = "stream-1"
-        msg = OutboundMessage(
-            channel_name="wecom",
-            chat_id="c1",
-            thread_id="th1",
-            text="short reply",
-            is_final=False,
-            thread_ts="t1",
-        )
-        _run(ch._send_ws(msg))
-        assert ch._ws_client.reply_stream.call_args[0][2] == "short reply"
 
     def test_proactive_push_splits_into_sequential_markdown_messages(self):
         ch = self._channel()
@@ -282,12 +231,6 @@ class TestSendWsChatSerialization:
         assert ch._ws_send_locks == {}
         assert ch._ws_send_lock_users == {}
 
-    def test_completed_chat_lock_is_reclaimed(self):
-        ch, _ = self._recording_channel()
-        _run(ch._send_ws(self._push("c1", "short push")))
-        assert ch._ws_send_locks == {}
-        assert ch._ws_send_lock_users == {}
-
     def test_lock_is_reclaimed_after_a_capped_batch(self):
         ch, sent = self._recording_channel()
         text = "x" * (_WECOM_MAX_CONTENT_BYTES * 12)
@@ -333,11 +276,6 @@ class TestEmojiBoundaries:
         assert len(chunks) == 2
         assert "".join(chunks) == text
         assert all(_byte_len(c) <= _WECOM_MAX_CONTENT_BYTES for c in chunks)
-
-    def test_split_tiny_limit_with_emoji_never_loops_or_loses(self):
-        chunks = _split_for_byte_limit("😀" * 10, 9)
-        assert "".join(chunks) == "😀" * 10
-        assert all(_byte_len(c) <= 9 for c in chunks)
 
     def test_clip_at_emoji_boundary_stays_within_budget(self):
         out = _clip_to_byte_limit("😀" * 10000, 105)

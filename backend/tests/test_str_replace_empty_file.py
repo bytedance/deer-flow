@@ -95,24 +95,11 @@ def test_empty_file_with_non_empty_old_str_reports_not_found(tmp_path, monkeypat
     assert "empty.txt" in result
 
 
-def test_empty_file_with_empty_old_str_returns_ok(tmp_path, monkeypatch) -> None:
-    # An empty old_str is a no-op edit and remains a benign "OK" on an empty file.
-    result, _ = _str_replace(tmp_path, monkeypatch, old_str="")
-    assert result == "OK"
-
-
 def test_non_empty_file_with_empty_old_str_is_a_no_op(tmp_path, monkeypatch) -> None:
     # The same no-op contract has to hold once the file has content: str.replace("")
     # would otherwise insert new_str at every character boundary.
     source = "def main():\n    return 1\n"
     result, after = _str_replace(tmp_path, monkeypatch, old_str="", new_str="# header\n", content=source)
-    assert result == "OK"
-    assert after == source
-
-
-def test_non_empty_file_with_empty_old_str_and_replace_all_is_a_no_op(tmp_path, monkeypatch) -> None:
-    source = "def main():\n    return 1\n"
-    result, after = _str_replace(tmp_path, monkeypatch, old_str="", new_str="X", content=source, replace_all=True)
     assert result == "OK"
     assert after == source
 

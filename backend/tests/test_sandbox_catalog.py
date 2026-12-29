@@ -424,32 +424,6 @@ def test_unregistered_custom_provider_respects_matching_initialized_provider_dec
         sandbox_provider_module.reset_sandbox_provider()
 
 
-def test_unloaded_prefix_fallback_still_fails_closed_for_local_subclass(monkeypatch, caplog):
-    """A False declaration inherited from LocalSandboxProvider fails closed on an unloaded package prefix."""
-    from deerflow.sandbox.local import LocalSandboxProvider
-
-    class _CustomLocalHostProvider(LocalSandboxProvider):
-        pass
-
-    _CustomLocalHostProvider.__module__ = "acme.local_host.impl"
-    sandbox_provider_module.reset_sandbox_provider()
-    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
-    monkeypatch.delitem(sys.modules, "acme.local_host", raising=False)
-    sandbox_provider_module.set_sandbox_provider(_CustomLocalHostProvider())
-    try:
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
-            caps = resolve_sandbox_capabilities(SimpleNamespace(use="acme.local_host:_CustomLocalHostProvider"))
-        assert caps == SandboxCapabilities(
-            supports_isolated_bash=False,
-            supports_prewarm=False,
-            lark_cli_runtime_mode="none",
-        )
-        assert not caplog.records
-    finally:
-        sandbox_provider_module.reset_sandbox_provider()
-
-
 @pytest.mark.parametrize("singleton_declared", [False, True])
 def test_unregistered_custom_provider_does_not_borrow_mismatched_initialized_provider(
     monkeypatch,

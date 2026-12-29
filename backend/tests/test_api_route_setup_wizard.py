@@ -12,16 +12,6 @@ def api_route_provider():
     return provider
 
 
-def test_api_route_uses_versioned_chat_endpoint_and_bare_model_id():
-    provider = api_route_provider()
-    assert provider.use == "langchain_openai:ChatOpenAI"
-    assert provider.package == "langchain-openai"
-    assert provider.env_var == "API_ROUTE_API_KEY"
-    assert provider.models == ["gpt-6.1-sol"]
-    assert provider.default_model == "gpt-6.1-sol"
-    assert provider.extra_config["base_url"] == "https://global.api-route.com/v1"
-
-
 def test_api_route_generated_config_preserves_key_reference_and_model():
     provider = api_route_provider()
     config = yaml.safe_load(

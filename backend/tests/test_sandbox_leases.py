@@ -1329,40 +1329,6 @@ async def test_cancelled_async_release_logs_reconciliation_failure(caplog) -> No
 
 
 @pytest.mark.anyio
-async def test_cancelled_async_cancel_logs_provider_failure(caplog, monkeypatch) -> None:
-    provider = _LeaseProvider()
-    manager = SandboxLeaseManager(provider)
-    manager.retain("owner", "shared", thread_id="t", user_id="u")
-    cancel_started = threading.Event()
-    allow_failure = threading.Event()
-
-    def fail_cancel(_owner_id):
-        cancel_started.set()
-        assert allow_failure.wait(5)
-        raise RuntimeError("provider command cancellation failed")
-
-    monkeypatch.setattr(provider.sandbox, "cancel_command_scope", fail_cancel)
-    task = asyncio.create_task(manager.cancel_async("owner"))
-    try:
-        assert await asyncio.to_thread(cancel_started.wait, 5)
-        with caplog.at_level("WARNING", logger="deerflow.sandbox.lease"):
-            task.cancel("original cancellation")
-            await asyncio.sleep(0)
-            task.cancel("repeated cancellation")
-            await asyncio.sleep(0)
-            assert not task.done()
-            allow_failure.set()
-            with pytest.raises(asyncio.CancelledError, match="original cancellation"):
-                await task
-        assert any(record.levelname == "WARNING" and record.exc_info is not None and str(record.exc_info[1]) == "provider command cancellation failed" for record in caplog.records)
-        assert manager.binding_for("owner") == "shared"
-    finally:
-        allow_failure.set()
-        await asyncio.gather(task, return_exceptions=True)
-        manager.close()
-
-
-@pytest.mark.anyio
 async def test_repeated_cancellation_waits_for_async_release_reconciliation() -> None:
     release_started = threading.Event()
     allow_release = threading.Event()

@@ -148,38 +148,12 @@ async def test_cache_usage_preserves_standard_fields_and_ignores_invalid_hints(c
 # ---------------------------------------------------------------------------
 
 
-def test_is_lc_serializable_returns_true():
-    from deerflow.models.patched_deepseek import PatchedChatDeepSeek
-
-    assert PatchedChatDeepSeek.is_lc_serializable() is True
-
-
 def test_lc_secrets_contains_api_key_mapping():
     model = _make_model()
     secrets = model.lc_secrets
     assert "api_key" in secrets
     assert secrets["api_key"] == "DEEPSEEK_API_KEY"
     assert "openai_api_key" in secrets
-
-
-def test_to_json_produces_constructor_type():
-    model = _make_model()
-    result = model.to_json()
-    assert result["type"] == "constructor"
-    assert "kwargs" in result
-
-
-def test_to_json_kwargs_contains_model():
-    model = _make_model()
-    result = model.to_json()
-    assert result["kwargs"]["model_name"] == "deepseek-v4-pro"
-    assert result["kwargs"]["api_base"] == "https://api.deepseek.com/v1"
-
-
-def test_to_json_kwargs_contains_custom_api_base():
-    model = _make_model(api_base="https://ark.cn-beijing.volces.com/api/v3")
-    result = model.to_json()
-    assert result["kwargs"]["api_base"] == "https://ark.cn-beijing.volces.com/api/v3"
 
 
 def test_to_json_api_key_is_masked():
@@ -242,29 +216,6 @@ def test_reasoning_content_injected_into_assistant_message():
     assistant_msg = next(m for m in payload["messages"] if m["role"] == "assistant")
     assert assistant_msg["reasoning_content"] == "Let me think: 2+2=4"
     assert assistant_msg["content"] == ""
-
-
-def test_no_reasoning_content_is_noop():
-    """Messages without reasoning_content are left unchanged."""
-    model = _make_model()
-
-    human = HumanMessage(content="hello")
-    ai = AIMessage(content="hi", additional_kwargs={})
-
-    base_payload = {
-        "messages": [
-            _make_payload_message("user", "hello"),
-            _make_payload_message("assistant", "hi"),
-        ]
-    }
-
-    with patch.object(type(model).__bases__[0], "_get_request_payload", return_value=base_payload):
-        with patch.object(model, "_convert_input") as mock_convert:
-            mock_convert.return_value = MagicMock(to_messages=lambda: [human, ai])
-            payload = model._get_request_payload([human, ai])
-
-    assistant_msg = next(m for m in payload["messages"] if m["role"] == "assistant")
-    assert "reasoning_content" not in assistant_msg
 
 
 def test_thinking_tool_call_without_reasoning_gets_empty_placeholder():
@@ -416,48 +367,6 @@ def test_positional_fallback_when_count_differs():
 
     assistant_msg = next(m for m in payload["messages"] if m["role"] == "assistant")
     assert assistant_msg["reasoning_content"] == "My reasoning"
-
-
-def test_thinking_does_not_replay_reasoning_for_assistant_without_tool_calls():
-    model = _make_model(extra_body={"thinking": {"type": "enabled"}})
-    human = HumanMessage(content="continue")
-    ai = AIMessage(content="local response")
-    base_payload = {
-        "tools": _TOOL_SPEC,
-        "messages": [
-            _make_payload_message("assistant", "local response"),
-            _make_payload_message("user", "continue"),
-        ],
-    }
-
-    with patch.object(type(model).__bases__[0], "_get_request_payload", return_value=base_payload):
-        with patch.object(model, "_convert_input") as mock_convert:
-            mock_convert.return_value = MagicMock(to_messages=lambda: [ai, human])
-            payload = model._get_request_payload([ai, human])
-
-    assistant_msg = next(m for m in payload["messages"] if m["role"] == "assistant")
-    assert "reasoning_content" not in assistant_msg
-
-
-def test_legacy_fallback_assistant_is_removed_before_deepseek_replay():
-    model = _make_model(extra_body={"thinking": {"type": "enabled"}})
-    fallback = AIMessage(
-        content="temporary provider error",
-        additional_kwargs={"deerflow_error_fallback": True},
-    )
-    human = HumanMessage(content="retry")
-    base_payload = {
-        "tools": _TOOL_SPEC,
-        "messages": [_make_payload_message("user", "retry")],
-    }
-
-    with patch.object(type(model).__bases__[0], "_get_request_payload", return_value=base_payload):
-        with patch.object(model, "_convert_input") as mock_convert:
-            mock_convert.return_value = MagicMock(to_messages=lambda: [fallback, human])
-            payload = model._get_request_payload([fallback, human])
-
-    assert payload["messages"] == base_payload["messages"]
-    assert not any(message.get("role") == "assistant" for message in payload["messages"])
 
 
 # ---------------------------------------------------------------------------

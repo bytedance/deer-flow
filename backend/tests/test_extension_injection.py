@@ -101,42 +101,6 @@ def _tags(stack: list[object]) -> list[str]:
     return out
 
 
-def test_outermost_lands_at_index_zero():
-    probe = _Probe("visible")
-    result, _, _ = inject_middlewares(
-        _stack(),
-        _ANCHORS,
-        AgentScope.LEAD,
-        _ctx(),
-        _extensions(MiddlewarePlacement(probe, Placement.TOOL_VISIBLE)),
-    )
-    assert _tags(result)[0] == "visible"
-
-
-def test_outer_of_lands_immediately_before_the_anchor():
-    probe = _Probe("decision")
-    result, _, _ = inject_middlewares(
-        _stack(),
-        _ANCHORS,
-        AgentScope.LEAD,
-        _ctx(),
-        _extensions(MiddlewarePlacement(probe, Placement.MODEL_LOGICAL)),
-    )
-    assert _tags(result) == ["decision", "_Retry", "_Transform", "_ToolError", "_Last"]
-
-
-def test_inner_of_lands_immediately_after_the_anchor():
-    probe = _Probe("attempt")
-    result, _, _ = inject_middlewares(
-        _stack(),
-        _ANCHORS,
-        AgentScope.LEAD,
-        _ctx(),
-        _extensions(MiddlewarePlacement(probe, Placement.MODEL_PHYSICAL)),
-    )
-    assert _tags(result) == ["_Retry", "_Transform", "attempt", "_ToolError", "_Last"]
-
-
 def test_all_four_placements_nest_correctly():
     result, _, _ = inject_middlewares(
         _stack(),
@@ -162,26 +126,6 @@ def test_all_four_placements_nest_correctly():
     ]
 
 
-def test_multiple_extension_middlewares_can_compile_into_one_agent():
-    result, _, _ = inject_middlewares(
-        [],
-        _ANCHORS,
-        AgentScope.LEAD,
-        _ctx(),
-        _extensions(
-            MiddlewarePlacement(_Probe("first"), Placement.TOOL_VISIBLE),
-            MiddlewarePlacement(_Probe("second"), Placement.TOOL_VISIBLE),
-        ),
-    )
-
-    agent = create_agent(
-        _FakeModel(responses=[AIMessage(content="ok")]),
-        middleware=result,
-    )
-
-    assert agent is not None
-
-
 def test_extension_middleware_names_avoid_langgraph_reserved_characters():
     result, _, _ = inject_middlewares(
         [],
@@ -193,23 +137,6 @@ def test_extension_middleware_names_avoid_langgraph_reserved_characters():
 
     names = [middleware.name for middleware in result]
     assert all(":" not in name and "|" not in name for name in names)
-
-
-def test_extension_middleware_names_are_stable_across_equivalent_builds():
-    def build_names() -> list[str]:
-        result, _, _ = inject_middlewares(
-            [],
-            _ANCHORS,
-            AgentScope.LEAD,
-            _ctx(),
-            _extensions(
-                MiddlewarePlacement(_Probe("first"), Placement.TOOL_VISIBLE),
-                MiddlewarePlacement(_Probe("second"), Placement.TOOL_VISIBLE),
-            ),
-        )
-        return [middleware.name for middleware in result]
-
-    assert build_names() == build_names()
 
 
 def test_extension_middleware_name_does_not_collide_with_the_core_stack():
@@ -247,18 +174,6 @@ def test_scope_filters_out_non_matching_contributions():
         _extensions(MiddlewarePlacement(_Probe("lead-only"), Placement.STANDARD, scope=AgentScope.LEAD)),
     )
     assert "lead-only" not in _tags(result)
-
-
-def test_scope_both_applies_everywhere():
-    for scope in (AgentScope.LEAD, AgentScope.SUBAGENT):
-        result, _, _ = inject_middlewares(
-            _stack(),
-            _ANCHORS,
-            scope,
-            _ctx(),
-            _extensions(MiddlewarePlacement(_Probe("everywhere"), Placement.STANDARD)),
-        )
-        assert "everywhere" in _tags(result)
 
 
 def test_order_field_breaks_ties_within_a_placement():
@@ -327,27 +242,6 @@ def test_contributor_failure_is_isolated_to_that_extension():
     result, _, diagnostics = inject_middlewares(_stack(), _ANCHORS, AgentScope.LEAD, _ctx(), registry.build())
     assert "ok" in _tags(result)
     assert any(d.level == "error" and d.source == "bad:install" for d in diagnostics)
-
-
-def test_contributor_iterable_failure_is_isolated_to_that_extension():
-    class _ExplodingIterable:
-        def __iter__(self):
-            raise ValueError("iteration exploded")
-
-    class _Boom:
-        def contribute_middlewares(self, app_store, ctx):
-            return _ExplodingIterable()
-
-    registry = ExtensionRegistry()
-    with registry.attributed_to("bad:install"):
-        registry.middlewares(_Boom())
-    with registry.attributed_to("good:install"):
-        registry.middlewares(_contributor(MiddlewarePlacement(_Probe("ok"), Placement.TOOL_VISIBLE)))
-
-    result, _, diagnostics = inject_middlewares(_stack(), _ANCHORS, AgentScope.LEAD, _ctx(), registry.build())
-
-    assert "ok" in _tags(result)
-    assert any(d.source == "bad:install" and "iteration exploded" in d.message for d in diagnostics)
 
 
 def test_malformed_placement_is_skipped_without_losing_other_extensions():

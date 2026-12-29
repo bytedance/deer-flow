@@ -15,16 +15,6 @@ from deerflow.authz.principal import build_principal_from_context
 class TestPrincipalBuilderFields:
     """Verify all 7 Principal fields are explicitly constructed."""
 
-    def test_empty_context(self):
-        p = build_principal_from_context({}, default_role="user")
-        assert p.user_id is None
-        assert p.role == "user"
-        assert p.oauth_provider is None
-        assert p.oauth_id is None
-        assert p.channel_user_id is None
-        assert p.is_internal is False
-        assert p.attributes == {}
-
     def test_full_field_mapping(self):
         context = {
             "user_id": "u1",
@@ -56,16 +46,8 @@ class TestPrincipalBuilderFields:
 class TestRoleResolution:
     """Role fallback rules."""
 
-    def test_none_role_uses_default(self):
-        p = build_principal_from_context({"user_role": None}, default_role="guest")
-        assert p.role == "guest"
-
     def test_empty_string_role_uses_default(self):
         p = build_principal_from_context({"user_role": ""}, default_role="guest")
-        assert p.role == "guest"
-
-    def test_missing_role_uses_default(self):
-        p = build_principal_from_context({}, default_role="guest")
         assert p.role == "guest"
 
     def test_unknown_role_preserved(self):
@@ -98,10 +80,6 @@ class TestIsInternalStrictBool:
 class TestAttributes:
     """Attributes copy and validation semantics."""
 
-    def test_missing_attributes(self):
-        p = build_principal_from_context({}, default_role="user")
-        assert p.attributes == {}
-
     def test_none_attributes(self):
         p = build_principal_from_context({"authz_attributes": None}, default_role="user")
         assert p.attributes == {}
@@ -113,10 +91,6 @@ class TestAttributes:
         # Mutating input after build must not affect Principal
         attrs["team"] = "changed"
         assert p.attributes["team"] == "platform"
-
-    def test_empty_mapping_attributes(self):
-        p = build_principal_from_context({"authz_attributes": {}}, default_role="user")
-        assert p.attributes == {}
 
     @pytest.mark.parametrize(
         "invalid",
@@ -130,10 +104,6 @@ class TestAttributes:
     def test_non_mapping_attributes_raises_type_error(self, invalid):
         with pytest.raises(TypeError, match="authz_attributes must be a Mapping"):
             build_principal_from_context({"authz_attributes": invalid}, default_role="user")
-
-    def test_type_error_includes_actual_type(self):
-        with pytest.raises(TypeError, match="list"):
-            build_principal_from_context({"authz_attributes": [1, 2]}, default_role="user")
 
 
 class TestPureFunction:

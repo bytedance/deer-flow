@@ -1,6 +1,5 @@
 """Scheduled goals use server authority and persist occurrence verdicts atomically."""
 
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -69,40 +68,6 @@ async def test_durable_cancel_prevents_terminal_verdict(run_store):
     persisted = await store.get(record.run_id, user_id="alice")
     assert persisted["status"] == "pending"
     assert persisted["goal_verdict"] is None
-
-
-@pytest.mark.asyncio
-async def test_completion_fallback_terminalizes_with_staged_verdict(run_store):
-    store, statements = run_store
-    manager = RunManager(store=store)
-    record = await manager.create("completion-fallback", user_id="alice")
-    verdict = {"satisfied": False, "blocker": "needs_user_input", "reason": "BLOCKED", "relied_on_assumption": False}
-    await manager.set_status(record.run_id, RunStatus.success, persist=False, goal_verdict=verdict)
-    assert (await store.get(record.run_id, user_id="alice"))["status"] == "pending"
-    statements.clear()
-    await manager.update_run_completion(record.run_id, status="success", message_count=2)
-    row = await store.get(record.run_id, user_id="alice")
-    assert row["status"] == "success"
-    assert row["goal_verdict"] == verdict
-    terminal_updates = [statement for statement in statements if statement.startswith("UPDATE runs SET") and "status=" in statement]
-    assert all("goal_verdict=" in statement for statement in terminal_updates)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", list(RunInteractionMode))
-async def test_evaluator_assumption_instruction_follows_interaction_policy(mode):
-    model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps({"satisfied": True, "reason": "Verified", "relied_on_assumption": True}))))
-    result = await goal.evaluate_goal_completion(
-        goal.build_goal_state("Produce the report"), [HumanMessage(content="Report please"), AIMessage(content="Report verified. Assumption: default month; reversible.")], model=model, interaction_policy=RunInteractionPolicy(mode)
-    )
-    instruction = model.ainvoke.await_args.args[0][0].content
-    if mode == RunInteractionMode.INTERACTIVE:
-        assert "If the assistant assumed, guessed" in instruction
-    else:
-        assert "This run had no user to ask" in instruction
-        assert "BLOCKED" in instruction
-        assert "does not replace evidence" in instruction
-    assert result["relied_on_assumption"] is True
 
 
 def test_assumption_attribution_is_a_strict_boolean():

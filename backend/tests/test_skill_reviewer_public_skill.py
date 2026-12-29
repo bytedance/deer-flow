@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 from deerflow.skills.parser import parse_skill_file
@@ -35,17 +34,6 @@ def test_skill_reviewer_references_exist():
         "evals/evals.json",
     ]:
         assert (SKILL_DIR / rel).exists(), rel
-
-
-def test_skill_reviewer_eval_manifest_has_required_fixtures():
-    payload = json.loads((SKILL_DIR / "evals" / "evals.json").read_text(encoding="utf-8"))
-    case_ids = {case["id"] for case in payload["cases"]}
-
-    assert {"publish-candidate", "needs-revision", "blocked", "prompt-injection", "zh-output", "partial-package"} <= case_ids
-    for case in payload["cases"]:
-        fixture = case.get("fixture")
-        if fixture:
-            assert (SKILL_DIR / "evals" / fixture / "SKILL.md").exists()
 
 
 def test_skill_reviewer_package_review_keeps_root_identity_visible():

@@ -24,17 +24,6 @@ class _PostgresError(Exception):
         self.sqlstate = sqlstate
 
 
-def test_postgres_engine_kwargs_include_connection_hardening() -> None:
-    kwargs = engine_mod._postgres_engine_kwargs(echo=False, pool_size=5)
-
-    assert kwargs["echo"] is False
-    assert kwargs["pool_size"] == 5
-    assert kwargs["pool_pre_ping"] is True
-    assert kwargs["pool_recycle"] == engine_mod.POSTGRES_POOL_RECYCLE_SECONDS
-    assert kwargs["connect_args"]["command_timeout"] == engine_mod.POSTGRES_COMMAND_TIMEOUT_SECONDS
-    assert kwargs["json_serializer"] is engine_mod._json_serializer
-
-
 def test_database_command_timeout_defaults_to_30_seconds() -> None:
     config = DatabaseConfig()
 

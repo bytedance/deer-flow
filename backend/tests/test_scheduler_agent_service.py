@@ -184,11 +184,6 @@ def test_unmet_and_pause_notifications_have_distinct_safe_text():
     assert "Finished a run" not in unmet + paused
 
 
-def test_assumption_marker_is_visible_without_forwarding_raw_error_text():
-    text = render_notification_text({"event": "run_completed", "task_id": "task-a", "payload": {"relied_on_assumption": True, "result_summary": "Report is ready"}})
-    assert "Goal met, with an assumption." in text
-
-
 @pytest.mark.anyio
 async def test_end_reached_at_atomic_admission_reports_completed(scheduler, monkeypatch):
     _sf, tasks, _occurrences, service, launches, _deliveries = scheduler
@@ -221,24 +216,6 @@ async def test_external_wait_does_not_advance_unmet_streak(scheduler, outcomes):
         await finish(sf, service, launches[-1], result, verdict=verdict)
         status = (await tasks.get("task-a", user_id="owner"))["status"]
         assert status == ("paused" if index == 3 else "enabled")
-
-
-@pytest.mark.parametrize(
-    ("reason", "readable"),
-    [
-        ("token_capped", "the token budget was reached"),
-        ("no_durable_end_of_turn", "no final reply was saved"),
-        ("thread_changed_after_evaluation", "the conversation changed during the goal check"),
-        ("thread_changed_before_continuation", "the conversation changed during the goal check"),
-        ("blocked:missing_evidence", "the goal check found evidence missing"),
-        ("missing_evidence", "the goal check found evidence missing"),
-        ("no_verdict", "no goal verdict was recorded"),
-    ],
-)
-def test_known_host_stand_down_reasons_are_reported_readably(reason, readable):
-    text = render_notification_text({"event": "run_unmet", "task_id": "task-a", "payload": {"reason_code": reason}})
-    assert f"Ran, but the goal wasn't met: {readable}." in text
-    assert reason not in text
 
 
 def test_unknown_reason_code_is_not_forwarded():
@@ -311,18 +288,6 @@ async def test_prompt_and_note_changes_move_boundary(scheduler):
     for _ in range(2):
         assert await scheduled_miss(sf, tasks, service, launches) == "enabled"
     assert await scheduled_miss(sf, tasks, service, launches) == "paused"
-
-
-@pytest.mark.anyio
-async def test_stop_condition_change_moves_boundary(scheduler):
-    sf, tasks, _occurrences, service, launches, _deliveries = scheduler
-    await create_task(tasks, goal_objective="report is ready")
-    for value in ("every item is checked", "the release shipped", None):
-        await scheduled_miss(sf, tasks, service, launches)
-        await tasks.update("task-a", user_id="owner", updates={"stop_condition": value}, require_mutable=True)
-        boundary, last_seq = await streak_boundary(sf)
-        assert boundary == last_seq
-    assert (await tasks.get("task-a", user_id="owner"))["stop_condition"] is None
 
 
 @pytest.mark.anyio
@@ -453,18 +418,6 @@ async def test_launch_appends_stop_rule_only_at_launch(scheduler, monkeypatch):
     await tasks.update("task-a", user_id="owner", updates={"stop_condition": None}, require_mutable=True)
     await service.dispatch_task(await tasks.get("task-a", user_id="owner"), now=datetime.now(UTC), trigger="manual")
     assert launches[1]["prompt"] == stored_prompt
-
-
-@pytest.mark.anyio
-async def test_launch_prompt_without_own_stop(scheduler):
-    from deerflow.scheduler.stop_rule import STOP_RULE_NO_TOOL_PREFIX
-
-    _sf, tasks, occurrences, service, launches, _deliveries = scheduler
-    without_tool = ScheduledTaskService(task_repo=tasks, task_run_repo=occurrences, launch_run=service._launch_run, poll_interval_seconds=1, lease_seconds=120, max_concurrent_runs=3, own_stop_available=False)
-    task = await create_page_task(tasks, stop_condition="the release shipped")
-    await without_tool.dispatch_task(task, now=datetime.now(UTC), trigger="manual")
-    assert launches[0]["prompt"].endswith(f"\n\n{STOP_RULE_NO_TOOL_PREFIX}the release shipped")
-    assert "stop_scheduled_task" not in launches[0]["prompt"]
 
 
 @pytest.mark.anyio

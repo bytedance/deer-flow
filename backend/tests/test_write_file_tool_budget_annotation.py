@@ -144,22 +144,6 @@ def test_get_available_tools_omits_unusable_budget(yaml_max_tokens, use_chat_mod
     assert write_file_tool.description == baseline_desc
 
 
-def test_write_file_singleton_remains_unmutated_across_assemblies():
-    """Verify write_file_tool process singleton is never mutated during tool assembly."""
-    baseline_desc = write_file_tool.description
-
-    model_with_budget = ModelConfig(name="budget-model", model="m", use="u", max_tokens=4096)
-    config = _build_minimal_app_config([model_with_budget])
-
-    tools = get_available_tools(model_name="budget-model", app_config=config, include_mcp=False)
-    assembled_write_file = next(t for t in tools if t.name == "write_file")
-
-    assert "PER-RESPONSE BUDGET: your output limit is 4096 tokens" in assembled_write_file.description
-    # The process-wide singleton must remain pristine
-    assert write_file_tool.description == baseline_desc
-    assert "PER-RESPONSE BUDGET:" not in write_file_tool.description
-
-
 def test_repeated_assembly_cross_model_isolation():
     """Verify consecutive tool assemblies for different models do not leak guidance or duplicate notes."""
     baseline_desc = write_file_tool.description

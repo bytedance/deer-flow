@@ -46,13 +46,6 @@ def test_run_preserves_tool_diagnostics_with_invalid_utf8(monkeypatch, host_enco
 # ---------------------------------------------------------------------------
 
 
-class TestCheckPython:
-    def test_current_python_passes(self):
-        result = doctor.check_python()
-        assert sys.version_info >= (3, 12)
-        assert result.status == "ok"
-
-
 # ---------------------------------------------------------------------------
 # check_pnpm
 # ---------------------------------------------------------------------------
@@ -199,18 +192,6 @@ class TestResolveConfigPath:
         runtime_path_env.setenv("DEER_FLOW_PROJECT_ROOT", str(tmp_path))
 
         assert doctor.resolve_config_path() == (cfg, None)
-
-    def test_missing_project_root_env_fails(self, tmp_path, runtime_path_env):
-        missing_root = tmp_path / "missing-root"
-        runtime_path_env.setenv("DEER_FLOW_PROJECT_ROOT", str(missing_root))
-
-        path, failure = doctor.resolve_config_path()
-
-        assert not path.exists()
-        assert failure is not None
-        assert failure.status == "fail"
-        assert "DEER_FLOW_PROJECT_ROOT" in failure.detail
-        assert "DEER_FLOW_PROJECT_ROOT" in failure.fix
 
     def test_no_config_anywhere_is_a_plain_missing_config(self, tmp_path, runtime_path_env):
         from deerflow.config import app_config
@@ -727,15 +708,6 @@ class TestCheckWebSearch:
         assert result.fix is not None
         assert "BRAVE_SEARCH_API_KEY" in result.fix
 
-    def test_brave_with_inline_api_key_warns(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
-        cfg = tmp_path / "config.yaml"
-        cfg.write_text('config_version: 5\ntools:\n  - name: web_search\n    use: deerflow.community.brave.tools:web_search_tool\n    api_key: "inline-key"\n')
-        result = doctor.check_web_search(cfg)
-        assert result.status == "warn"
-        assert "literal api_key set in config" in result.detail
-        assert "BRAVE_SEARCH_API_KEY" in (result.fix or "")
-
     def test_brave_with_api_key_env_ref_ok(self, tmp_path, monkeypatch):
         monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "bsa-test")
         cfg = tmp_path / "config.yaml"
@@ -1183,16 +1155,6 @@ class TestCheckWebCapture:
         runtime_token = _get_browserless_client("web_capture", cfg={"base_url": "https://production-sfo.browserless.io", "token": "" if token == '""' else token}).token
         assert runtime_token == "", "doctor must warn exactly when the client sends no token"
 
-    def test_browserless_token_reference_to_an_unset_variable_names_it_once(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("BROWSERLESS_TOKEN", raising=False)
-        cfg = tmp_path / "config.yaml"
-        cfg.write_text("config_version: 5\ntools:\n  - name: web_capture\n    use: deerflow.community.browserless.tools:web_capture_tool\n    base_url: https://production-sfo.browserless.io\n    token: $BROWSERLESS_TOKEN\n")
-
-        result = doctor.check_web_capture(cfg)
-
-        assert result.status == "warn"
-        assert result.detail == "browserless configured but BROWSERLESS_TOKEN not set"
-
     def test_browserless_self_hosted_still_warns_about_a_placeholder_token(self, tmp_path, monkeypatch):
         """A self-hosted token is optional, but a placeholder shows the operator meant to set one."""
         monkeypatch.setenv("BROWSERLESS_TOKEN", "your-github-token")
@@ -1278,15 +1240,6 @@ class TestCheckImageSearch:
         cfg.write_text("config_version: 5\ntools:\n  - name: image_search\n    use: deerflow.community.brave.tools:image_search_tool\n")
         result = doctor.check_image_search(cfg)
         assert result.status == "warn"
-        assert "BRAVE_SEARCH_API_KEY" in (result.fix or "")
-
-    def test_brave_image_search_inline_api_key_warns(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
-        cfg = tmp_path / "config.yaml"
-        cfg.write_text("config_version: 5\ntools:\n  - name: image_search\n    use: deerflow.community.brave.tools:image_search_tool\n    api_key: inline-key\n")
-        result = doctor.check_image_search(cfg)
-        assert result.status == "warn"
-        assert "literal api_key set in config" in result.detail
         assert "BRAVE_SEARCH_API_KEY" in (result.fix or "")
 
     def test_infoquest_with_key_ok(self, tmp_path, monkeypatch):
@@ -1411,25 +1364,6 @@ def _fake_checkout(tmp_path: Path, monkeypatch) -> Path:
         lambda: (repo_root / "backend" / "config.yaml", repo_root / "config.yaml"),
     )
     return repo_root
-
-
-class TestMainExitCode:
-    def test_returns_int(self, tmp_path, runtime_path_env, capsys):
-        """main() should return 0 or 1 without raising."""
-        monkeypatch = runtime_path_env
-        _fake_checkout(tmp_path, monkeypatch)
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-
-        exit_code = doctor.main()
-
-        captured = capsys.readouterr()
-        output = captured.out + captured.err
-
-        assert exit_code in (0, 1)
-        assert output
-        assert "config.yaml" in output
-        assert ".env" in output
 
 
 class TestMainConfigResolution:

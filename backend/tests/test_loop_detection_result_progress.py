@@ -519,29 +519,6 @@ async def test_repeated_result_cycle_still_stops():
 
 
 @pytest.mark.asyncio
-async def test_changing_results_are_not_stopped_by_tool_frequency_metrics():
-    executions = []
-
-    @tool
-    def inspect_job(job: str) -> str:
-        """Observe a job that always returns a new state."""
-        executions.append(len(executions))
-        return str(executions[-1])
-
-    model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[_call("inspect_job", {"job": "demo"})]) for _ in range(8)] + [AIMessage(content="Done.")])
-    loop = LoopDetectionMiddleware(tool_freq_warn=4, tool_freq_hard_limit=6)
-    graph = create_agent(model=model, tools=[inspect_job], middleware=[loop])
-    context = {"thread_id": "budget", "run_id": "budget"}
-
-    result = await _invoke(graph, True, context)
-
-    assert len(executions) == 8
-    assert result["messages"][-1].content == "Done."
-    assert not _warnings(model)
-    assert context.get("stop_reason") is None
-
-
-@pytest.mark.asyncio
 async def test_noop_writes_still_hit_the_loop_limit(tmp_path):
     report = tmp_path / "report.md"
     report.write_text("unchanged", encoding="utf-8", newline="\n")

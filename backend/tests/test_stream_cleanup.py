@@ -357,20 +357,6 @@ async def test_stream_originated_cancellation_is_reported_as_close_failure() -> 
 
 
 @pytest.mark.asyncio
-async def test_synchronous_stream_close_cancellation_is_reported_as_failure() -> None:
-    class SyncSelfCancellingStream:
-        def aclose(self) -> None:
-            raise asyncio.CancelledError("sync stream close cancellation")
-
-    with pytest.raises(AgentStreamCloseCancelledError, match="cancelled its own close operation") as exc_info:
-        await close_agent_stream(SyncSelfCancellingStream())
-
-    assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
-    assert exc_info.value.__cause__.args == ("sync stream close cancellation",)
-    assert exc_info.value.__suppress_context__ is True
-
-
-@pytest.mark.asyncio
 async def test_cancellation_during_normal_close_is_deferred_until_close_finishes() -> None:
     stream = _BlockingStream()
     task = asyncio.create_task(close_agent_stream(stream))

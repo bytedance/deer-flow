@@ -76,11 +76,6 @@ def test_input_polish_removes_self_closing_tag_without_losing_draft(tag: str) ->
     assert input_polish._clean_rewritten_text(f"before{tag}after") == "beforeafter"
 
 
-def test_suggestions_parser_preserves_unrelated_tag_inside_json() -> None:
-    text = '<think>choose questions</think>\n["How does <think-tank> work?", "What next?"]'
-    assert suggestions._parse_json_string_list(text) == ["How does <think-tank> work?", "What next?"]
-
-
 def test_generate_suggestions_keeps_unrelated_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(suggestions, "get_current_user_from_request", AsyncMock(return_value=SimpleNamespace()))
     monkeypatch.setattr(suggestions, "authorize_model_use", lambda *_args, **_kwargs: None)

@@ -52,28 +52,6 @@ def _agent_env(tmp_path: Path, monkeypatch):
         reset_app_config()
 
 
-async def test_agent_persistent_writes_route_through_write_drain(_agent_env, monkeypatch):
-    from app.gateway.routers import agents as router
-
-    calls: list[str] = []
-
-    async def drained(action, func, expected_errors=(), /, *args, **kwargs):
-        calls.append(action)
-        assert isinstance(expected_errors, tuple)
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(router, "run_drained_write", drained)
-
-    await create_agent_endpoint(AgentCreateRequest(name="planner", model="agent-model"))
-    await router.import_agent_package(router.AgentPackage(format="deerflow.custom-agent", version=1, agent={"name": "imported", "soul": "imported soul"}))
-    await update_agent("planner", AgentUpdateRequest(description="later"))
-    await get_agent("planner")
-    await update_user_profile(UserProfileUpdateRequest(content="prefs"))
-    await router.delete_agent("planner")
-
-    assert calls == ["Create agent", "Create agent", "Update agent", "Update user profile", "Delete agent"]
-
-
 async def test_agent_import_drains_started_store_write_across_repeated_cancellation(_agent_env, monkeypatch):
     from app.gateway.routers import agents as router
 

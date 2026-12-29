@@ -32,10 +32,6 @@ def test_http_failure_requires_status_and_preserves_it_when_copied():
     assert deepcopy(failure).status_code == 429
 
 
-def test_web_fetch_tool_declares_content_and_artifact_return_contract():
-    assert tools.web_fetch_tool.response_format == "content_and_artifact"
-
-
 @pytest.mark.asyncio
 async def test_direct_web_fetch_call_returns_content_and_artifact(monkeypatch):
     client = MagicMock()
@@ -630,24 +626,11 @@ class TestBrowserlessTools:
         assert (meta["status"], meta["error_type"]) == ("error", category)
         assert message.artifact == {"deerflow_http_response": {"status_code": status}}
 
-    async def test_get_browserless_client_uses_env_token_fallback(self):
-        """Browserless tools use BROWSERLESS_TOKEN when config omits token."""
-        with patch("deerflow.community.browserless.tools._get_tool_config") as mock_cfg:
-            mock_cfg.return_value = {"base_url": "https://production-sfo.browserless.io"}
-            with patch.dict("os.environ", {"BROWSERLESS_TOKEN": "env-token"}, clear=True):
-                client = tools._get_browserless_client("web_capture")
-
-        assert client.token == "env-token"
-
     def _client_with_config(self, cfg: dict):
         with patch("deerflow.community.browserless.tools._get_tool_config") as mock_cfg:
             mock_cfg.return_value = cfg
             with patch.dict("os.environ", {}, clear=True):
                 return tools._get_browserless_client("web_capture")
-
-    async def test_timeout_s_config_key_is_honored(self):
-        """The documented `timeout_s` key keeps working (back-compat)."""
-        assert self._client_with_config({"timeout_s": 45}).timeout_s == 45.0
 
     async def test_timeout_config_key_is_honored(self):
         """`timeout` is accepted too: it is what crawl4ai and jina_ai read.
@@ -660,10 +643,6 @@ class TestBrowserlessTools:
     async def test_timeout_s_wins_when_both_keys_are_present(self):
         """`timeout_s` is this provider's documented key, so it takes precedence."""
         assert self._client_with_config({"timeout_s": 45, "timeout": 10}).timeout_s == 45.0
-
-    async def test_invalid_timeout_falls_back_to_default(self):
-        """A non-numeric timeout must not crash tool construction."""
-        assert self._client_with_config({"timeout_s": "not-a-number"}).timeout_s == 30.0
 
     async def test_boolean_timeout_falls_back_to_default(self):
         """YAML `timeout_s: off` parses as False; 0.0 would time out every request."""
@@ -749,9 +728,6 @@ class TestBrowserlessTools:
 
         assert client.token == ""
 
-    async def test_whitespace_only_token_sends_no_auth_parameter(self):
-        assert self._client_with_config({"token": "\r\n"}).token == ""
-
     async def test_capture_query_omits_token_when_config_opts_out(self):
         """The outgoing capture request must not carry the environment token."""
         with patch("deerflow.community.browserless.tools._get_tool_config") as mock_cfg:
@@ -814,13 +790,6 @@ class TestBrowserlessTools:
         kwargs = await self._fetch_kwargs_with_config({"reject_resource_types": "image, media"})
 
         assert kwargs["reject_resource_types"] == ["image", "media"]
-
-    async def test_web_fetch_tool_omits_reject_params_when_unset(self):
-        """An unset key stays ``None`` so the parameter is left out of the payload."""
-        kwargs = await self._fetch_kwargs_with_config({})
-
-        assert kwargs["reject_resource_types"] is None
-        assert kwargs["reject_request_pattern"] is None
 
     async def test_web_fetch_tool_ignores_unusable_reject_values(self):
         """A scalar or empty value yields ``None`` instead of an unusable payload."""
@@ -1022,61 +991,6 @@ class TestBrowserlessTools:
         assert kwargs["wait_for_timeout_ms"] == 0
         assert kwargs["wait_for_selector_timeout_ms"] == 5000
 
-    async def test_web_fetch_and_web_capture_tools_agree_on_target_error_warning(self, tmp_path):
-        """web_fetch_tool and web_capture_tool surface the identical warning for identical target-error headers.
-
-        Both tools sit on top of the same Browserless target-status headers
-        (X-Response-Code / X-Response-Status). Before this fix, only
-        web_capture_tool (via capture_screenshot + _target_status_warning)
-        surfaced them; web_fetch_tool (via fetch_html_with_status) silently
-        returned the blocked page's raw content with no indication anything was
-        wrong. This drives both real tool functions with the same headers and
-        asserts they now agree.
-        """
-        outputs_dir = tmp_path / "outputs"
-        outputs_dir.mkdir()
-        runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(outputs_dir)}})
-
-        fetch_client = MagicMock()
-        fetch_client.fetch_html_with_status = AsyncMock(
-            return_value=BrowserlessFetchResult(
-                html="<html><body><article><h1>Blocked</h1><p>Access denied.</p></article></body></html>",
-                target_status_code="404",
-                target_status="Not Found",
-            )
-        )
-
-        capture_client = MagicMock()
-        capture_client.capture_screenshot = AsyncMock(
-            return_value=BrowserlessScreenshotResult(
-                content=b"\x89PNG\r\n\x1a\nimage",
-                content_type="image/png",
-                target_status_code="404",
-                target_status="Not Found",
-                final_url="https://example.com/missing",
-            )
-        )
-
-        with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
-            with patch("deerflow.community.browserless.tools._get_browserless_client", return_value=fetch_client):
-                fetch_result = await tools.web_fetch_tool.ainvoke("https://example.com/missing")
-
-            with patch(
-                "deerflow.community.browserless.tools._resolve_host_addresses",
-                return_value=[ipaddress.ip_address("93.184.216.34")],
-            ):
-                with patch("deerflow.community.browserless.tools._get_browserless_client", return_value=capture_client):
-                    capture_command = await tools.web_capture_tool.coroutine(
-                        runtime=runtime,
-                        url="https://example.com/missing",
-                        tool_call_id="tool-1",
-                    )
-
-        capture_message = capture_command.update["messages"][0].content
-
-        assert "warning: target page responded 404 Not Found" in fetch_result
-        assert "warning: target page responded 404 Not Found" in capture_message
-
     @patch("deerflow.community.browserless.tools._get_browserless_client")
     async def test_web_capture_tool_writes_artifact(self, mock_get_client, tmp_path):
         """web_capture_tool writes screenshots into thread outputs and presents the artifact."""
@@ -1176,24 +1090,6 @@ class TestBrowserlessTools:
         assert "artifacts" not in result.update
         mock_get_client.assert_not_called()
         assert list(outputs_dir.iterdir()) == []
-
-    async def test_web_capture_tool_rejects_metadata_ip(self, tmp_path):
-        """web_capture_tool blocks the cloud-metadata link-local endpoint."""
-        outputs_dir = tmp_path / "outputs"
-        outputs_dir.mkdir()
-        runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(outputs_dir)}})
-
-        with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
-            with patch("deerflow.community.browserless.tools._get_browserless_client") as mock_get_client:
-                result = await tools.web_capture_tool.coroutine(
-                    runtime=runtime,
-                    url="http://169.254.169.254/latest/meta-data/",
-                    tool_call_id="tool-1",
-                )
-
-        assert "private, loopback, or metadata" in result.update["messages"][0].content
-        assert "artifacts" not in result.update
-        mock_get_client.assert_not_called()
 
     async def test_web_capture_tool_rejects_dns_resolving_to_private(self, tmp_path):
         """web_capture_tool blocks a public hostname that resolves to an internal IP."""

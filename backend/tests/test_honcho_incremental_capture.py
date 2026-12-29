@@ -120,21 +120,6 @@ def test_same_text_in_distinct_turns_is_preserved_once_per_turn(capture, asynchr
     assert store.contents().count("Please continue") == 3
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_first_turn_control(capture, asynchronous):
-    _, store = capture
-    run_turns(asynchronous=asynchronous, turns=1)
-    assert [len(batch) for batch in store.batches] == [2]
-
-
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_independent_threads_control(capture, asynchronous):
-    _, store = capture
-    run_turns(asynchronous=asynchronous, separate_threads=True, repeat_text=True)
-    assert [len(batch) for batch in store.batches] == [2, 2, 2]
-    assert len(store.messages) == 3
-
-
 def test_restart_and_compacted_overlap_use_remote_identity(capture):
     create, store = capture
     messages = [HumanMessage("question", id="h1"), AIMessage("answer", id="a1"), HumanMessage("next", id="h2")]

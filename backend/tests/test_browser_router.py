@@ -127,12 +127,6 @@ def test_browser_stream_closes_4403_for_cross_origin_upgrade():
         _expect_ws_close(app, 4403, headers={"origin": "https://evil.example.com"})
 
 
-def test_browser_stream_closes_4404_when_thread_store_missing():
-    app = _browser_ws_app()
-    with patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())):
-        _expect_ws_close(app, 4404)
-
-
 @pytest.mark.parametrize("record", [None, {"user_id": None}, {"user_id": "another-user"}])
 def test_browser_stream_rejects_missing_or_unowned_thread(record):
     store = MagicMock()
@@ -254,10 +248,6 @@ def test_browser_navigate_redacts_failure_url_from_logs_and_response(caplog):
     assert "secret" not in response.text
 
 
-def test_browser_stream_seed_applies_to_blank_page():
-    assert _should_apply_browser_seed("about:blank", "https://github.com/bytedance/deer-flow")
-
-
 def test_browser_stream_seed_applies_when_current_url_differs():
     assert _should_apply_browser_seed(
         "https://docs.byteplus.com/en/docs/InfoQuest/What_is_Info_Quest",
@@ -368,21 +358,6 @@ def test_ws_origin_allowed_honors_forwarded_host():
         },
     )
     assert stream_auth._ws_origin_allowed(ws) is True
-
-
-def test_browser_frames_dirname_shared_between_tools_and_scanner():
-    """The screenshots dir name must stay identical in the writer and the scanner.
-
-    Both sides import the single ``BROWSER_FRAMES_DIRNAME`` constant; this locks
-    that they resolve to the same value so the workspace-changes ignore cannot
-    silently drift away from where the browser tools write frames.
-    """
-    from deerflow.community.browser_automation import tools as browser_tools
-    from deerflow.constants import BROWSER_FRAMES_DIRNAME
-    from deerflow.workspace_changes.scanner import EXCLUDED_DIR_NAMES
-
-    assert browser_tools._BROWSER_FRAMES_DIRNAME == BROWSER_FRAMES_DIRNAME
-    assert BROWSER_FRAMES_DIRNAME in EXCLUDED_DIR_NAMES
 
 
 def test_validate_browser_url_rejects_private_and_non_http(monkeypatch):

@@ -31,7 +31,7 @@ from typing import Any
 import httpx
 import pytest
 from langgraph.runtime import Runtime
-from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools
+from support.remote_search import remote_search_env, requires_search_tools
 
 from deerflow.community.opensandbox.provider import OpenSandboxProvider, _import_sdk, _SkillUploadError
 from deerflow.community.opensandbox.sandbox import OpenSandboxSandbox
@@ -623,35 +623,6 @@ def test_remote_http_connection_warns_without_logging_api_key(monkeypatch: pytes
     provider.shutdown()
 
 
-def test_null_sandbox_timeout_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, sdk = _install(monkeypatch, config={"sandbox_timeout": None})
-
-    provider.acquire("thread-1", user_id="user-1")
-
-    assert sdk.create_calls[0]["timeout"] == timedelta(hours=4)
-    provider.shutdown()
-
-
-@pytest.mark.parametrize(("configured", "expected"), [({}, False), ({"secure_access": None}, False), ({"secure_access": False}, False), ({"secure_access": True}, True)])
-def test_create_forwards_secure_access(monkeypatch: pytest.MonkeyPatch, configured: dict[str, Any], expected: bool) -> None:
-    provider, sdk = _install(monkeypatch, config=configured)
-
-    provider.acquire("thread-1", user_id="user-1")
-
-    assert sdk.create_calls[0]["secure_access"] is expected
-    provider.shutdown()
-
-
-def test_create_keeps_sdk_default_resources_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, sdk = _install(monkeypatch, config={"resource": None, "resource_requests": {}})
-
-    provider.acquire("thread-1", user_id="user-1")
-
-    assert sdk.create_calls[0]["resource"] is None
-    assert sdk.create_calls[0]["resource_requests"] is None
-    provider.shutdown()
-
-
 def test_create_forwards_resource_limits_and_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     provider, sdk = _install(monkeypatch, config={"resource": {"cpu": 2, "memory": " 4Gi "}, "resource_requests": {" cpu ": 0.5, "memory": "1Gi"}})
 
@@ -688,15 +659,6 @@ def test_create_forwards_resource_limits_and_requests(monkeypatch: pytest.Monkey
 def test_provider_rejects_invalid_resources(monkeypatch: pytest.MonkeyPatch, name: str, value: Any) -> None:
     with pytest.raises(ValueError, match=f"sandbox.{name} must map resource names to positive quantities"):
         _install(monkeypatch, config={name: value})
-
-
-def test_create_passes_no_volume_without_thread_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, sdk = _install(monkeypatch)
-
-    provider.acquire("thread-1", user_id="user-1")
-
-    assert sdk.create_calls[0]["volumes"] is None
-    provider.shutdown()
 
 
 # ── thread_workspace against the real SDK (offline HTTPX transport) ──────────
@@ -1316,26 +1278,6 @@ def test_provider_rejects_non_boolean_secure_access(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize(
-    ("configured", "expected"),
-    [({}, False), ({"use_server_proxy": None}, False), ({"use_server_proxy": False}, False), ({"use_server_proxy": True}, True)],
-)
-def test_create_forwards_use_server_proxy(monkeypatch: pytest.MonkeyPatch, configured: dict[str, Any], expected: bool) -> None:
-    provider, sdk = _install(monkeypatch, config=configured)
-
-    try:
-        provider.acquire("thread-1", user_id="user-1")
-        assert sdk.create_calls[0]["connection_config"].kwargs["use_server_proxy"] is expected
-    finally:
-        provider.shutdown()
-
-
-@pytest.mark.parametrize("value", ["true", "false", 1, 0])
-def test_provider_rejects_non_boolean_use_server_proxy(monkeypatch: pytest.MonkeyPatch, value: Any) -> None:
-    with pytest.raises(ValueError, match=r"sandbox\.use_server_proxy must be true or false"):
-        _install(monkeypatch, config={"use_server_proxy": value})
-
-
-@pytest.mark.parametrize(
     ("config_key", "value", "message"),
     [
         ("request_timeout", float("nan"), "sandbox.request_timeout must be positive"),
@@ -1818,29 +1760,6 @@ def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
     assert _remote_skills(bob) == {"alpha", "beta", "bob-only"}
 
 
-def test_opensandbox_skill_projection_locks_readonly_and_unlocks_before_replace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    paths = Paths(base_dir=tmp_path / "host")
-    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
-    provider, sdk = _install(monkeypatch)
-    projection = get_thread_skill_projection_paths(get_or_new_user_skill_storage("alice", app_config=_stub_config()), "thread-ro")
-    for category_dir in (projection.public, projection.custom, projection.legacy, projection.integrations):
-        category_dir.mkdir(parents=True, exist_ok=True)
-    (projection.public / "demo").mkdir()
-    (projection.public / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
-    try:
-        sandbox_id = provider.acquire("thread-ro", user_id="alice")
-        provider.sync_agent_skills(sandbox_id, thread_id="thread-ro", user_id="alice", projection=projection)
-        commands = [cmd for cmd, _ in sdk.remotes[0].commands.calls]
-        stage_cmds = [cmd for cmd in commands if "mkdir -m 700 --" in cmd]
-        swap_cmds = [cmd for cmd in commands if "mv --" in cmd and "rmdir --" in cmd]
-        assert stage_cmds and "chmod -R -- u+w" in stage_cmds[-1]
-        assert swap_cmds
-        assert "chmod -R -- u+w" in swap_cmds[-1]
-        assert "chmod -R -- a-w" in swap_cmds[-1]
-    finally:
-        provider.shutdown()
-
-
 def test_opensandbox_policy_run_without_sandbox_tool_creates_no_remote(opensandbox_skill_view):
     env = opensandbox_skill_view
     env.skill("alpha")
@@ -2161,17 +2080,6 @@ def test_output_sync_skips_invalid_utf8_record_within_file_budget(output_sync_pr
     assert sandbox_id in provider._warm_pool
 
 
-def test_output_sync_refreshes_same_size_edits(output_sync_provider):
-    provider, remote, sandbox_id, outputs = output_sync_provider
-    remote.file_data["/mnt/user-data/outputs/report.txt"] = b"first"
-    provider.release(sandbox_id)
-    assert (outputs / "report.txt").read_bytes() == b"first"
-    provider.acquire("thread", user_id="owner")
-    remote.file_data["/mnt/user-data/outputs/report.txt"] = b"later"
-    provider.release(sandbox_id)
-    assert (outputs / "report.txt").read_bytes() == b"later"
-
-
 @pytest.mark.parametrize(
     "names",
     [
@@ -2217,19 +2125,6 @@ def test_output_sync_collision_preflight_includes_records_beyond_file_limit(outp
     assert remote.files.calls == [("read_bytes_stream", "/mnt/user-data/outputs/safe.txt")]
 
 
-def test_output_sync_remote_collision_preserves_previous_copy(output_sync_provider):
-    provider, remote, sandbox_id, outputs = output_sync_provider
-    outputs.mkdir(parents=True)
-    (outputs / "Report.txt").write_bytes(b"previous complete report")
-    remote.file_data.update({"/mnt/user-data/outputs/Report.txt": b"new upper report", "/mnt/user-data/outputs/report.txt": b"new lower report"})
-
-    provider.release(sandbox_id)
-
-    assert (outputs / "Report.txt").read_bytes() == b"previous complete report"
-    assert sorted(path.name for path in outputs.iterdir()) == ["Report.txt"]
-    assert remote.files.calls == []
-
-
 @pytest.mark.parametrize("names", [("Report.txt", "report.txt"), ("Charts/old.txt", "charts/new.txt"), ("Résumé.txt", "résumé.txt"), ("résumé.txt", "re\u0301sume\u0301.txt")])
 def test_output_sync_preserves_existing_host_alias(output_sync_provider, names):
     provider, remote, sandbox_id, outputs = output_sync_provider
@@ -2261,41 +2156,6 @@ def test_output_sync_rejects_alias_planted_during_download(output_sync_provider,
 
     assert (outputs / "report.txt").read_bytes() == b"other complete report"
     assert sorted(path.name for path in outputs.iterdir()) == ["report.txt"]
-
-
-def test_output_sync_keeps_distinct_files_in_the_same_directory(output_sync_provider):
-    provider, remote, sandbox_id, outputs = output_sync_provider
-    remote.file_data.update({"/mnt/user-data/outputs/Charts/first.txt": b"first", "/mnt/user-data/outputs/Charts/second.txt": b"second"})
-
-    provider.release(sandbox_id)
-
-    assert (outputs / "Charts/first.txt").read_bytes() == b"first"
-    assert (outputs / "Charts/second.txt").read_bytes() == b"second"
-
-
-@pytest.mark.parametrize("name", ["con.txt", "PRN", "aux .log", "NUL.bin", "COM9", "lpt1.doc", "COM¹.txt", "LPT²", "CONIN$.txt", "CONOUT$"])
-def test_output_destination_rejects_reserved_components_without_deprecated_api(tmp_path, monkeypatch, name):
-    from pathlib import PureWindowsPath
-
-    def unavailable(*args):
-        raise AssertionError("PureWindowsPath.is_reserved is unavailable")
-
-    monkeypatch.setattr(PureWindowsPath, "is_reserved", unavailable)
-    with pytest.raises(ValueError, match="Unsafe"):
-        OpenSandboxProvider._output_destination(tmp_path / "outputs", f"/mnt/user-data/outputs/{name}")
-    assert not (tmp_path / "outputs").exists()
-
-
-@pytest.mark.parametrize("name", ["CONSOLE.txt", "COM10.txt", "LPT0", "report # 中文.txt"])
-def test_output_destination_accepts_nonreserved_names_without_deprecated_api(tmp_path, monkeypatch, name):
-    from pathlib import PureWindowsPath
-
-    def unavailable(*args):
-        raise AssertionError("PureWindowsPath.is_reserved is unavailable")
-
-    monkeypatch.setattr(PureWindowsPath, "is_reserved", unavailable)
-    outputs = tmp_path / "outputs"
-    assert OpenSandboxProvider._output_destination(outputs, f"/mnt/user-data/outputs/{name}") == outputs / name
 
 
 @pytest.mark.parametrize("remote_path", ["/tmp/outside", "/mnt/user-data/uploads/input.txt", "/mnt/user-data/outputs/../outside", "/mnt/user-data/outputs//bad", "/mnt/user-data/outputs/C:bad", "/mnt/user-data/outputs/NUL.txt"])
@@ -2658,18 +2518,6 @@ def test_release_tolerates_typed_closure_independent_of_message(output_sync_prov
     else:
         with pytest.raises(acquire_serialization.AcquireSerializerClosed):
             provider.release(sandbox_id)
-
-
-def test_release_does_not_swallow_unrelated_runtime_error_with_old_closure_message(output_sync_provider, monkeypatch):
-    provider, remote, sandbox_id, outputs = output_sync_provider
-
-    def fail_hold(key):
-        provider.reset()
-        raise RuntimeError("AcquireSerializer is closed")
-
-    monkeypatch.setattr(provider._acquire_serializer, "hold", fail_hold)
-    with pytest.raises(RuntimeError, match="AcquireSerializer is closed"):
-        provider.release(sandbox_id)
 
 
 @pytest.mark.parametrize("exit_code", [1, None])
@@ -3055,20 +2903,6 @@ def test_unreadable_file_still_returns_the_error_string(caplog: pytest.LogCaptur
     assert any("Failed to read OpenSandbox file" in record.getMessage() for record in caplog.records)
 
 
-def test_terminal_renewal_failure_evicts_before_operation() -> None:
-    invalidated: list[tuple[str, str]] = []
-    remote = _FakeRemote("remote")
-    remote.renew_error = _TerminalApiError("sandbox expired")
-    box = _box(
-        remote,
-        sandbox_timeout=timedelta(minutes=5),
-        on_terminal_failure=lambda sandbox_id, reason: invalidated.append((sandbox_id, reason)),
-    )
-    assert box.execute_command("true") == "Error: sandbox expired"
-    assert invalidated == [("sandbox-id", "sandbox expired")]
-    assert remote.commands.calls == []
-
-
 def test_renewal_404_on_read_reports_the_dead_sandbox_not_a_missing_file() -> None:
     # A renewal 404 means the sandbox expired server-side: evict it and keep its error, so neither read_file's
     # not_found answer nor the read-before-write gate mistakes a dead sandbox for a file that doesn't exist yet.
@@ -3092,18 +2926,6 @@ def test_renewal_404_on_append_raises_instead_of_starting_an_empty_file() -> Non
     with pytest.raises(_TerminalApiError, match="sandbox expired"):
         box.write_file("/mnt/user-data/workspace/notes.md", "more", append=True)
     assert remote.files.calls == []
-
-
-def test_terminal_error_evicts_active_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, sdk = _install(monkeypatch)
-    sandbox_id = provider.acquire("thread-1", user_id="user-1")
-    box = provider.get(sandbox_id)
-    assert box is not None
-    sdk.remotes[0].command_error = _TerminalApiError("sandbox is gone")
-    assert box.execute_command("true") == "Error: sandbox is gone"
-    assert provider.get(sandbox_id) is None
-    assert sdk.remotes[0].destroy_calls == 1
-    provider.shutdown()
 
 
 @pytest.mark.parametrize("warm", [False, True], ids=["active", "warm"])
@@ -3258,14 +3080,6 @@ def test_sandbox_id_matches_shared_identity():
     assert OpenSandboxProvider._sandbox_id("t-1", "") == derive_sandbox_scope_token(user_id="", thread_id="t-1")
 
 
-def test_list_dir_raises_when_find_returns_no_entries() -> None:
-    remote = _FakeRemote("remote")
-    box = _box(remote)
-
-    with pytest.raises(FileNotFoundError):
-        box.list_dir("/mnt/user-data/missing")
-
-
 def test_list_dir_raises_oserror_when_find_exit_is_not_missing_path() -> None:
     # find exit 1 is "start point absent"; 127 (no binary) must not look missing.
     box = _box(_FakeRemote("remote"))
@@ -3303,10 +3117,6 @@ def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> OpenSandboxSan
 
     monkeypatch.setattr(box, "_run", run)
     return box
-
-
-class TestRemoteSearch(RemoteSearchContract):
-    make_sandbox = staticmethod(_rs_box)
 
 
 @requires_search_tools

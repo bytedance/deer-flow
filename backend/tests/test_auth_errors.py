@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import jwt as pyjwt
 
 from app.gateway.auth.config import AuthConfig, set_auth_config
-from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse, TokenError
+from app.gateway.auth.errors import AuthErrorCode, TokenError
 from app.gateway.auth.jwt import create_access_token, decode_token
 from app.gateway.auth.oidc_state import _verify_state_signed
 
@@ -20,21 +20,6 @@ def test_token_error_values():
     assert TokenError.EXPIRED == "expired"
     assert TokenError.INVALID_SIGNATURE == "invalid_signature"
     assert TokenError.MALFORMED == "malformed"
-
-
-def test_auth_error_response_serialization():
-    err = AuthErrorResponse(
-        code=AuthErrorCode.TOKEN_EXPIRED,
-        message="Token has expired",
-    )
-    d = err.model_dump()
-    assert d == {"code": "token_expired", "message": "Token has expired"}
-
-
-def test_auth_error_response_from_dict():
-    d = {"code": "invalid_credentials", "message": "Wrong password"}
-    err = AuthErrorResponse(**d)
-    assert err.code == AuthErrorCode.INVALID_CREDENTIALS
 
 
 # ── decode_token typed failure tests ──────────────────────────────

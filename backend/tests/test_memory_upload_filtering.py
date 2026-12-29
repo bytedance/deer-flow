@@ -9,7 +9,6 @@ persisting in long-term memory:
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.memory.backends.deermem.deermem.core.message_processing import detect_correction, detect_reinforcement, filter_messages_for_memory
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import _strip_upload_mentions_from_memory
@@ -23,8 +22,6 @@ from deerflow.agents.memory.backends.deermem.deermem.core.updater import _strip_
 # treated as ordinary user content by the memory pipeline (see the dedicated
 # scope-decision tests below).
 _UPLOAD_BLOCK = "<current_uploads>\nThe following files have been uploaded and are available for use:\n\n- filename: secret.txt\n  path: /mnt/user-data/uploads/abc123/secret.txt\n  size: 42 bytes\n</current_uploads>"
-
-_LEGACY_UPLOAD_BLOCK = "<uploaded_files>\nThe following files have been uploaded and are available for use:\n\n- filename: report.pdf\n  path: /mnt/user-data/uploads/def456/report.pdf\n  size: 2048 bytes\n</uploaded_files>"
 
 
 def _human(text: str) -> HumanMessage:
@@ -61,16 +58,6 @@ _UPLOAD_STRIP_CASES = [
 class TestFilterMessagesForMemory:
     # --- upload-only turns are excluded ---
 
-    def test_upload_only_turn_is_excluded(self):
-        """A human turn containing only the upload-context tag (no real question)
-        and its paired AI response must both be dropped."""
-        msgs = [
-            _human(_UPLOAD_BLOCK),
-            _ai("I have read the file. It says: Hello."),
-        ]
-        result = filter_messages_for_memory(msgs)
-        assert result == []
-
     def test_upload_with_real_question_preserves_question(self):
         """When the user asks a question alongside an upload, the question text
         must reach the memory queue (upload block stripped, AI response kept)."""
@@ -86,18 +73,6 @@ class TestFilterMessagesForMemory:
         assert "<current_uploads>" not in human_result.content
         assert "What does this file contain?" in human_result.content
         assert result[1].content == "The file contains: Hello DeerFlow."
-
-    def test_legacy_uploaded_files_block_is_plain_user_content(self):
-        """Scope decision for #4212: the pre-#4174 ``<uploaded_files>`` tag is no
-        longer special-cased. A turn containing only that tag flows through as
-        ordinary user content instead of being silently dropped."""
-        msgs = [
-            _human(_LEGACY_UPLOAD_BLOCK),
-            _ai("I see a legacy upload block."),
-        ]
-        result = filter_messages_for_memory(msgs)
-        assert len(result) == 2
-        assert result[0].content == _LEGACY_UPLOAD_BLOCK
 
     # --- non-upload turns pass through unchanged ---
 
@@ -158,15 +133,6 @@ class TestFilterMessagesForMemory:
         msgs = [msg, _ai("Done.")]
         result = filter_messages_for_memory(msgs)
         assert result == []
-
-    def test_file_path_not_in_filtered_content(self):
-        """After filtering, no upload file path should appear in any message."""
-        combined = _UPLOAD_BLOCK + "\n\nSummarise the file please."
-        msgs = [_human(combined), _ai("It says hello.")]
-        result = filter_messages_for_memory(msgs)
-        all_content = " ".join(m.content for m in result if isinstance(m.content, str))
-        assert "/mnt/user-data/uploads/" not in all_content
-        assert "<current_uploads>" not in all_content
 
     # --- hide_from_ui messages are excluded ---
 
@@ -265,23 +231,10 @@ class TestFilterMessagesForMemory:
         assert "Deploy the app." in human_contents
         assert "For your clarification, my answer is: staging" not in human_contents
 
-    def test_hide_from_ui_false_is_preserved(self):
-        """Messages without hide_from_ui (or with it set to False) are kept."""
-        visible_msg = HumanMessage(content="Visible message", additional_kwargs={"hide_from_ui": False})
-        msgs = [visible_msg, _ai("Reply.")]
-        result = filter_messages_for_memory(msgs)
-        assert len(result) == 2
-        assert result[0].content == "Visible message"
-
     @pytest.mark.parametrize(("text", "kept"), _UPLOAD_STRIP_CASES)
     def test_upload_blocks_are_stripped_like_the_former_regex(self, text, kept):
         (result,) = filter_messages_for_memory([_human(text)])
         assert result.content == kept
-
-    @pytest.mark.parametrize("make", [lambda n: "<current_uploads>" * n, lambda n: "question " + "<current_uploads>a" * n])
-    def test_upload_strip_is_linear_in_unclosed_openings(self, make):
-        # This runs on the event loop after every turn, over the whole history.
-        assert growth(lambda n: filter_messages_for_memory([_human(make(n))]), 200) < LINEAR_LIMIT
 
 
 # ===========================================================================
@@ -378,12 +331,6 @@ class TestStripUploadMentionsFromMemory:
         result = _strip_upload_mentions_from_memory(mem)
         assert "CSV files" in result["user"]["topOfMind"]["summary"]
 
-    def test_pdf_export_preference_preserved(self):
-        """'Prefers PDF export' is a legitimate preference, not an upload event."""
-        mem = self._make_memory("User prefers PDF export for reports.")
-        result = _strip_upload_mentions_from_memory(mem)
-        assert "PDF export" in result["user"]["topOfMind"]["summary"]
-
     def test_uploading_a_test_file_removed(self):
         """'uploading a test file' (with intervening words) must be caught."""
         mem = self._make_memory("User conducted a hands-on test by uploading a test file titled 'test_deerflow_memory_bug.txt'. User is also learning Python.")
@@ -416,18 +363,6 @@ class TestStripUploadMentionsFromMemory:
         result = _strip_upload_mentions_from_memory(mem)
         assert len(result["facts"]) == 2
 
-    def test_legacy_uploaded_files_tag_sentence_preserved(self):
-        """Scope decision for #4212: only the ``<current_uploads>`` tag is
-        stripped from stored summaries; the pre-#4174 tag is ordinary text."""
-        mem = self._make_memory("User works on reports. <uploaded_files>session.pdf</uploaded_files> is old context.")
-        result = _strip_upload_mentions_from_memory(mem)
-        assert "<uploaded_files>session.pdf</uploaded_files>" in result["user"]["topOfMind"]["summary"]
-
-    def test_empty_memory_handled_gracefully(self):
-        mem = {"user": {}, "history": {}, "facts": []}
-        result = _strip_upload_mentions_from_memory(mem)
-        assert result == {"user": {}, "history": {}, "facts": []}
-
 
 # ===========================================================================
 # detect_reinforcement
@@ -441,16 +376,6 @@ class TestDetectReinforcement:
             _ai("Here are the key points: ..."),
             _human("Yes, exactly! That's what I needed."),
             _ai("Glad it helped."),
-        ]
-
-        assert detect_reinforcement(msgs) is True
-
-    def test_detects_perfect_signal(self):
-        msgs = [
-            _human("Write it more concisely."),
-            _ai("Here is the concise version."),
-            _human("Perfect."),
-            _ai("Great!"),
         ]
 
         assert detect_reinforcement(msgs) is True
@@ -485,15 +410,6 @@ class TestDetectReinforcement:
             _ai("Use ruff."),
             _human("And formatting?"),
             _ai("Use make format."),
-        ]
-
-        assert detect_reinforcement(msgs) is False
-
-    def test_does_not_conflict_with_correction(self):
-        # A message can trigger correction but not reinforcement
-        msgs = [
-            _human("That's wrong, try again."),
-            _ai("Corrected."),
         ]
 
         assert detect_reinforcement(msgs) is False

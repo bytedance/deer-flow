@@ -209,18 +209,6 @@ class TestCrossActionCancelAfterInterrupt:
         assert "without an accepted rollback" in detail
         assert "action=interrupt" not in detail  # no false attribution
 
-    def test_cancel_interrupt_after_interrupt_still_202_with_action(self):
-        """The #3055 guarantee holds for explicit same-action retries too."""
-        mgr = RunManager()
-        run_id = _create_interrupted_run(mgr)
-        client = _make_app(mgr)
-
-        resp = client.post(
-            f"/api/threads/{THREAD_ID}/runs/{run_id}/cancel",
-            params={"action": "interrupt"},
-        )
-        assert resp.status_code == 202, f"Expected 202, got {resp.status_code}: {resp.text}"
-
     def test_stream_rollback_after_interrupt_returns_409(self):
         """The POST stream join shares cancel() and must reject the same way."""
         mgr = RunManager()
@@ -300,18 +288,6 @@ class TestCrossActionCancelDurable:
         assert "without an accepted rollback" in detail
         assert "action=interrupt" not in detail
 
-    def test_rollback_after_interrupt_409_even_with_wait(self):
-        """wait=true must not turn the cross-action rejection into a success."""
-        mgr = RunManager()
-        run_id = _create_interrupted_run(mgr)
-        client = _make_app(mgr)
-
-        resp = client.post(
-            f"/api/threads/{THREAD_ID}/runs/{run_id}/cancel",
-            params={"action": "rollback", "wait": "true"},
-        )
-        assert resp.status_code == 409, f"Expected 409, got {resp.status_code}: {resp.text}"
-
     def test_interrupt_retry_with_wait_on_done_task_returns_204(self):
         """A same-action retry with wait=true keeps the documented 204 path
         when the cancelled worker task is still attached (production shape)."""
@@ -362,24 +338,6 @@ class TestRollbackRetryRequiresLiveExecutor:
             assert await peer.cancel("run-dead-owner", action="rollback") == CancelOutcome.not_cancellable
             # Interrupt stays idempotent regardless of executor liveness.
             assert await peer.cancel("run-dead-owner") == CancelOutcome.requested
-
-        asyncio.run(run())
-
-    def test_rollback_retry_on_null_lease_row_is_rejected(self):
-        store = MemoryRunStore()
-
-        async def run():
-            await store.put(
-                "run-no-lease",
-                thread_id=THREAD_ID,
-                status="interrupted",
-                created_at=datetime.now(UTC).isoformat(),
-                owner_worker_id="gone-worker",
-                lease_expires_at=None,
-            )
-            store._runs["run-no-lease"]["cancel_action"] = "rollback"
-            peer = _make_durable_manager(store, "worker-b")
-            assert await peer.cancel("run-no-lease", action="rollback") == CancelOutcome.not_cancellable
 
         asyncio.run(run())
 

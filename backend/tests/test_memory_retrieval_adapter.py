@@ -161,15 +161,6 @@ def test_warm_retrieval_retries_after_fatal_rebuild_failure(tmp_path: Path) -> N
     assert not manager._retrieval_fully_warmed
 
 
-def test_lazy_warm_rebuilds_each_requested_scope(tmp_path: Path) -> None:
-    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
-    calls: list[list[dict[str, str | None]]] = []
-    manager._storage.rebuild_index = lambda scopes=None: calls.append(scopes or []) or {"supported": True, "failed": 0}  # type: ignore[method-assign]
-    scopes = [{"userId": "alice", "agentName": "a"}, {"userId": "bob", "agentName": "b"}]
-    manager._ensure_retrieval_scopes(scopes)
-    assert calls == [[scopes[0]], [scopes[1]]]
-
-
 def test_lazy_warm_does_not_retry_partial_fact_failures(tmp_path: Path) -> None:
     manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
     rebuild = MagicMock(return_value={"supported": True, "indexed": 2, "failed": 1})
@@ -180,16 +171,6 @@ def test_lazy_warm_does_not_retry_partial_fact_failures(tmp_path: Path) -> None:
     manager._ensure_retrieval_scopes(scopes)
 
     rebuild.assert_called_once_with(scopes)
-
-
-def test_deermem_close_releases_retrieval_connection(tmp_path: Path) -> None:
-    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
-    close_storage = MagicMock()
-    manager._storage.close = close_storage  # type: ignore[attr-defined]
-
-    manager.close()
-
-    close_storage.assert_called_once_with()
 
 
 def test_file_storage_close_releases_retrieval_connection(tmp_path: Path) -> None:

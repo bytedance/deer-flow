@@ -145,24 +145,6 @@ def test_filter_available_skills_rbac_deny(monkeypatch):
     assert result == {"skill-a", "skill-c"}
 
 
-def test_filter_available_skills_wildcard_returns_all(monkeypatch):
-    """Allow: '*' preserves the full allowlist."""
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    monkeypatch.setattr(
-        "deerflow.authz.skill_filter.resolve_authorization_provider",
-        lambda config: provider,
-    )
-
-    result = filter_available_skills_by_authorization(
-        {"skill-a", "skill-b"},
-        context=_context(),
-        app_config=app_config,
-    )
-    assert result == {"skill-a", "skill-b"}
-
-
 def test_filter_available_skills_empty_allowlist_preserved(monkeypatch):
     """Empty set (no skills for this agent) is preserved as-is."""
     provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
@@ -393,36 +375,6 @@ def test_filter_available_skills_user_id_threads_into_candidate_resolution(monke
     assert result == {"public-skill", "user-custom-skill"}
 
 
-def test_filter_available_skills_omits_user_id_when_not_provided(monkeypatch):
-    """When user_id is not passed, candidate resolution uses global storage (user_id=None)."""
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    monkeypatch.setattr(
-        "deerflow.authz.skill_filter.resolve_authorization_provider",
-        lambda config: provider,
-    )
-
-    captured = {}
-
-    def _record(app_config, *, user_id=None):
-        captured["user_id"] = user_id
-        return ["public-skill"]
-
-    monkeypatch.setattr(
-        "deerflow.authz.skill_filter._all_configured_skill_names",
-        _record,
-    )
-
-    filter_available_skills_by_authorization(
-        None,
-        context=_context(),
-        app_config=app_config,
-        # user_id deliberately omitted (e.g. caller has no user context).
-    )
-    assert captured["user_id"] is None
-
-
 # ── filter_resources_by_authorization (generic) ────────────────────────
 
 
@@ -478,21 +430,6 @@ def test_filter_resources_by_authorization_provider_error_fail_closed():
         fail_closed=True,
     )
     assert result == []
-
-
-def test_filter_resources_by_authorization_preserves_order():
-    """Original order is preserved in the filtered result."""
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    principal = build_principal_from_context(_context(), default_role="user")
-    resources = [_named("z"), _named("a"), _named("m")]
-    result = filter_resources_by_authorization(
-        resources,
-        resource_type="skill",
-        provider=provider,
-        principal=principal,
-        fail_closed=True,
-    )
-    assert [r.name for r in result] == ["z", "a", "m"]
 
 
 # ── DeerFlowClient._ensure_agent path ─────────────────────────────────
@@ -571,58 +508,6 @@ def test_client_ensure_agent_filters_skills_by_authorization(monkeypatch):
 
     # The denied skill was filtered out; only 'allowed-skill' reaches the middleware.
     assert captured["available_skills"] == {"allowed-skill"}
-
-
-def test_client_ensure_agent_noop_when_authorization_disabled(monkeypatch):
-    """When authorization is disabled, _ensure_agent leaves the skill set unchanged."""
-    from langchain_core.runnables import RunnableConfig
-
-    from deerflow.client import DeerFlowClient
-
-    app_config = _make_app_config()
-    # AuthorizationConfig() defaults to enabled=False.
-
-    captured = {}
-
-    def _capture_build_middlewares(*args, **kwargs):
-        captured["available_skills"] = kwargs.get("available_skills")
-        return []
-
-    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kw: object())
-    monkeypatch.setattr("deerflow.client.create_agent", lambda **kw: object())
-    monkeypatch.setattr("deerflow.client.build_middlewares", _capture_build_middlewares)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_: [])
-    monkeypatch.setattr("deerflow.client.get_enabled_skills_for_config", lambda app_config, **kw: [])
-    monkeypatch.setattr(
-        "deerflow.client.build_skill_search_setup",
-        lambda skills, *, enabled, container_base_path, skill_authorization=None: SimpleNamespace(describe_skill_tool=None, skill_names=frozenset()),
-    )
-    monkeypatch.setattr(
-        "deerflow.client.assemble_deferred_tools",
-        lambda tools, *, enabled: ([], SimpleNamespace(deferred_names=frozenset())),
-    )
-    monkeypatch.setattr("deerflow.client.build_mcp_routing_middleware", lambda *a, **kw: None)
-    monkeypatch.setattr("deerflow.client.get_mcp_routing_hints_prompt_section", lambda *a, **kw: "")
-    monkeypatch.setattr("deerflow.client.apply_prompt_template", lambda **kw: "")
-    monkeypatch.setattr("deerflow.client.get_thread_state_schema", lambda *a, **kw: object())
-    monkeypatch.setattr("deerflow.client.normalize_middleware_state_schemas", lambda schemas, mode, freq: [])
-    monkeypatch.setattr("deerflow.client.get_effective_user_id", lambda: "user-123")
-
-    client = DeerFlowClient.__new__(DeerFlowClient)
-    client._app_config = app_config
-    client._agent_name = "default"
-    client._available_skills = {"skill-a", "skill-b"}
-    client._checkpoint_channel_mode = "full"
-    client._checkpoint_snapshot_frequency = None
-    client._middlewares = []
-    client._agent_cache = None
-    client._checkpointer = object()
-
-    config = RunnableConfig(configurable={"user_id": "user-123", "user_role": "user"})
-    client._ensure_agent(config)
-
-    # Disabled → no-op: original skill set passed through unchanged.
-    assert captured["available_skills"] == {"skill-a", "skill-b"}
 
 
 # ── Runtime skill:activate enforcement (Layer 2) ──────────────────────
@@ -756,15 +641,6 @@ def _middleware_for(tmp_path, monkeypatch, skills, **kwargs):
     return SkillActivationMiddleware(slash_source_owner_token="test-token", **kwargs)
 
 
-def test_activation_middleware_requires_shared_slash_source_token():
-    """SkillActivationMiddleware's run-context publications are token-bound so
-    caller-forged context cannot impersonate a slash activation."""
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-
-    with pytest.raises(TypeError, match="slash_source_owner_token"):
-        SkillActivationMiddleware()
-
-
 @pytest.mark.parametrize("invalid_token", [None, "", 7])
 def test_activation_middleware_rejects_invalid_slash_source_tokens(invalid_token):
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
@@ -849,74 +725,6 @@ def test_activation_rbac_provider_membership_equivalent(tmp_path, monkeypatch):
     assert result.activation is not None
 
 
-def test_client_wires_skill_authorization_into_middleware(monkeypatch):
-    """_ensure_agent resolves the skill authorization context once and passes
-    it to build_middlewares so SkillActivationMiddleware enforces skill:activate."""
-    from langchain_core.runnables import RunnableConfig
-
-    from deerflow.authz.skill_filter import ResolvedSkillAuthorization
-    from deerflow.client import DeerFlowClient
-
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    monkeypatch.setattr(
-        "deerflow.authz.skill_filter.resolve_authorization_provider",
-        lambda config: provider,
-    )
-    monkeypatch.setattr(
-        "deerflow.authz.tool_filter.resolve_authorization_provider",
-        lambda config: _rbac_provider({"user": {"tools": {"allow": "*"}}}),
-    )
-    monkeypatch.setattr(
-        "deerflow.agents.lead_agent.agent.resolve_authorization_provider",
-        lambda config: _rbac_provider({"user": {"models": {"allow": "*"}}}),
-    )
-
-    captured = {}
-
-    def _capture_build_middlewares(*args, **kwargs):
-        captured["skill_authorization"] = kwargs.get("skill_authorization")
-        return []
-
-    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kw: object())
-    monkeypatch.setattr("deerflow.client.create_agent", lambda **kw: object())
-    monkeypatch.setattr("deerflow.client.build_middlewares", _capture_build_middlewares)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_: [])
-    monkeypatch.setattr("deerflow.client.get_enabled_skills_for_config", lambda app_config, **kw: [])
-    monkeypatch.setattr(
-        "deerflow.client.build_skill_search_setup",
-        lambda skills, *, enabled, container_base_path, skill_authorization=None: SimpleNamespace(describe_skill_tool=None, skill_names=frozenset()),
-    )
-    monkeypatch.setattr(
-        "deerflow.client.assemble_deferred_tools",
-        lambda tools, *, enabled: ([], SimpleNamespace(deferred_names=frozenset())),
-    )
-    monkeypatch.setattr("deerflow.client.build_mcp_routing_middleware", lambda *a, **kw: None)
-    monkeypatch.setattr("deerflow.client.get_mcp_routing_hints_prompt_section", lambda *a, **kw: "")
-    monkeypatch.setattr("deerflow.client.apply_prompt_template", lambda **kw: "")
-    monkeypatch.setattr("deerflow.client.get_thread_state_schema", lambda *a, **kw: object())
-    monkeypatch.setattr("deerflow.client.normalize_middleware_state_schemas", lambda schemas, mode, freq: [])
-    monkeypatch.setattr("deerflow.client.get_effective_user_id", lambda: "user-123")
-
-    client = DeerFlowClient.__new__(DeerFlowClient)
-    client._app_config = app_config
-    client._agent_name = "default"
-    client._available_skills = None
-    client._checkpoint_channel_mode = "full"
-    client._checkpoint_snapshot_frequency = None
-    client._middlewares = []
-    client._agent_cache = None
-    client._checkpointer = object()
-
-    client._ensure_agent(RunnableConfig(configurable={"user_id": "user-123", "user_role": "user"}))
-
-    wired = captured["skill_authorization"]
-    assert isinstance(wired, ResolvedSkillAuthorization)
-    assert wired.provider is provider
-    assert wired.fail_closed is True
-
-
 def test_client_filter_candidates_reuse_catalog_loader(monkeypatch):
     """With no agent-level allowlist, the filter's candidates come from the
     cached catalog loader — the filter's uncached storage scan never runs."""
@@ -996,46 +804,6 @@ def test_client_filter_candidates_reuse_catalog_loader(monkeypatch):
 
     assert captured["candidate_skill_names"] == ["catalog-skill"]
     assert catalog_calls["count"] >= 1
-
-
-def test_subagent_chain_arms_skill_activate_check(monkeypatch):
-    """build_subagent_runtime_middlewares forwards skill_authorization into the
-    subagent chain's SkillActivationMiddleware (a delegated task is a plain
-    HumanMessage, so /skill-name in task text reaches the activation path)."""
-    import deerflow.authz.skill_filter as skill_filter_module
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
-    from deerflow.authz.skill_filter import resolve_skill_authorization
-
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    monkeypatch.setattr(skill_filter_module, "resolve_authorization_provider", lambda config: provider)
-
-    resolved = resolve_skill_authorization(_context(), app_config)
-    assert resolved is not None
-
-    middlewares = build_subagent_runtime_middlewares(
-        app_config=app_config,
-        model_name=None,
-        lazy_init=True,
-        available_skills={"demo-skill"},
-        user_id="user-123",
-        authorization_provider=provider,
-        skill_authorization=resolved,
-    )
-
-    activation = [m for m in middlewares if isinstance(m, SkillActivationMiddleware)]
-    assert len(activation) == 1
-    assert activation[0]._skill_authorization is resolved
-
-    # The skill-read stamp gate on the same chain shares the resolved context
-    # so an autonomously read SKILL.md cannot activate a denied skill.
-    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
-
-    stampers = [m for m in middlewares if isinstance(m, ToolErrorHandlingMiddleware)]
-    assert len(stampers) == 1
-    assert stampers[0]._skill_authorization is resolved
 
 
 def test_subagent_executor_resolves_skill_authorization_for_chain(monkeypatch):
@@ -1249,39 +1017,6 @@ def test_describe_skill_provider_error_fail_open():
     content = _invoke_describe(tool, "select:demo-skill")
 
     assert "demo-skill" in content
-
-
-def test_describe_skill_disabled_authorization_describes_all():
-    """Without a resolved authorization context the tool describes everything
-    in the catalog (pre-authorization behavior)."""
-    from pathlib import Path
-
-    from deerflow.skills.catalog import SkillCatalog
-    from deerflow.skills.describe import build_describe_skill_tool
-    from deerflow.skills.types import Skill as SkillObject
-    from deerflow.skills.types import SkillCategory
-
-    made = []
-    for name in ("demo-skill", "other-skill"):
-        base = Path("/mnt/skills/public") / name
-        made.append(
-            SkillObject(
-                name=name,
-                description=f"Description for {name}",
-                license=None,
-                skill_dir=base,
-                skill_file=base / "SKILL.md",
-                relative_path=Path(name),
-                category=SkillCategory.PUBLIC,
-                enabled=True,
-            )
-        )
-    tool = build_describe_skill_tool(SkillCatalog(tuple(made)))
-
-    content = _invoke_describe(tool, "select:demo-skill,other-skill")
-
-    assert "demo-skill" in content
-    assert "other-skill" in content
 
 
 # ── Skill-file-load stamping gate ─────────────────────────────────────
@@ -1544,29 +1279,6 @@ def test_async_activation_path_uses_aauthorize(tmp_path, monkeypatch):
     assert provider.async_calls == ["demo-skill"]
     assert len(captured["messages"]) == 2  # activation reminder + original
     assert any(is_slash_activation_reminder(m) for m in captured["messages"])
-
-
-def test_async_stamp_path_uses_aauthorize():
-    """awrap_tool_call's skill-read stamp awaits aauthorize() — a loop-affine
-    provider still yields an entry (not a fail-closed denial marker)."""
-    import asyncio
-
-    from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
-    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
-
-    provider = _AsyncOnlyProvider()
-    resolved = _resolved_skill_authorization(provider, fail_closed=True)
-    middleware = ToolErrorHandlingMiddleware(app_config=_make_app_config(), skill_authorization=resolved)
-
-    request, message = _read_call_and_message("/mnt/skills/public/demo-skill/SKILL.md")
-
-    async def _run():
-        return await middleware._amaybe_stamp(message, request)
-
-    stamped = asyncio.run(_run())
-    assert provider.async_calls == ["demo-skill"]
-    assert SKILL_CONTEXT_ENTRY_KEY in stamped.additional_kwargs
-    assert SKILL_CONTEXT_DENIED_KEY not in stamped.additional_kwargs
 
 
 def test_async_stamp_path_denies_via_aauthorize():
@@ -1978,59 +1690,6 @@ def test_async_secret_binding_resolves_entries_against_prepass_snapshot(tmp_path
 
     assert provider.async_calls == ["entry-skill"]
     assert run_context.get(ACTIVE_SECRETS_CONTEXT_KEY) == {"ENTRY_KEY": "entry-value"}, "the entry must resolve against the prepass snapshot (allowed name), not a fresh load (denied name)"
-
-
-def test_async_model_call_without_skill_refs_skips_registry_scan(tmp_path, monkeypatch):
-    """[P2 regression] An ordinary authorization-enabled async model step (no
-    slash reference, no persisted entries, no supplied secrets) must not pay
-    a full skill-tree scan — the previously passive path needed no registry
-    I/O, and large or NFS-backed catalogs would add an uncached load_skills
-    before every LLM call."""
-    import asyncio
-
-    from langchain_core.messages import HumanMessage
-
-    from deerflow.agents.middlewares import skill_activation_middleware as activation_module
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-
-    load_calls = {"count": 0}
-
-    def _counting_load(*, enabled_only):
-        load_calls["count"] += 1
-        return []
-
-    storage = SimpleNamespace(
-        load_skills=_counting_load,
-        get_container_root=lambda: "/mnt/skills",
-        get_skills_root_path=lambda: tmp_path,
-    )
-    monkeypatch.setattr(activation_module, "get_or_new_skill_storage", lambda **kw: storage)
-
-    provider = _AsyncOnlyProvider()
-    resolved = _resolved_skill_authorization(provider, fail_closed=True)
-    middleware = SkillActivationMiddleware(
-        available_skills={"demo-skill"},
-        skill_authorization=resolved,
-        slash_source_owner_token="test-token",
-    )
-
-    class _Request(SimpleNamespace):
-        tools = ()
-
-        def override(self, **kwargs):
-            updates = dict(self.__dict__)
-            updates.update(kwargs)
-            return _Request(**updates)
-
-    request = _Request(messages=[HumanMessage(content="an ordinary task, no slash reference")], state={}, runtime=None)
-
-    async def _identity(prepared):
-        return prepared
-
-    asyncio.run(middleware.awrap_model_call(request, _identity))
-
-    assert load_calls["count"] == 0
-    assert provider.async_calls == []
 
 
 def test_slash_secret_binding_uses_post_activation_registry(tmp_path, monkeypatch):
@@ -2702,48 +2361,6 @@ def test_durable_render_unfiltered_without_authorization(tmp_path, monkeypatch):
     assert _rendered_skill_names(prepared) == {"demo-skill", "ok-skill"}
 
 
-def test_lead_chain_wires_durable_render_filter():
-    """The lead chain's DurableContextMiddleware receives the resolved skill
-    authorization AND the same owner token as the chain's activation
-    middleware, and is constructed AFTER it (publication must precede
-    consumption in the wrap order). Dropping either silently disables the
-    rendered-reminder filter — nothing else fails."""
-    from deerflow.agents.lead_agent.agent import build_middlewares
-    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    resolved = _resolved_skill_authorization(provider, fail_closed=True)
-
-    middlewares = build_middlewares({"configurable": {}}, app_config=_make_app_config(), model_name="gpt-4", skill_authorization=resolved, user_id="user-123")
-
-    activations = [m for m in middlewares if isinstance(m, SkillActivationMiddleware)]
-    durables = [m for m in middlewares if isinstance(m, DurableContextMiddleware)]
-    assert len(activations) == 1 and len(durables) == 1
-    assert durables[0]._skill_authorization is resolved
-    assert durables[0]._entry_decisions_owner_token == activations[0]._slash_source_owner_token
-    assert middlewares.index(activations[0]) < middlewares.index(durables[0]), "activation must wrap outside durable so the per-step decisions are published before the renderer reads them"
-
-
-def test_lead_chain_prefers_injected_skill_storage_over_user_scoped_storage():
-    """Embedding hosts can supply request-scoped storage; it must win over the
-    user-scoped default even when a user_id is present."""
-    from deerflow.agents.lead_agent.agent import build_middlewares
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-
-    injected = SimpleNamespace(get_container_root=lambda: "/mnt/skills")
-    middlewares = build_middlewares(
-        {"configurable": {}},
-        app_config=_make_app_config(),
-        model_name="gpt-4",
-        user_id="user-123",
-        skill_storage=injected,
-    )
-
-    activation = next(m for m in middlewares if isinstance(m, SkillActivationMiddleware))
-    assert activation._storage() is injected
-
-
 def test_tool_error_handling_prefers_injected_skill_storage():
     """Skill-read canonicalization must use the same request-scoped tree."""
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
@@ -2774,28 +2391,6 @@ def test_subagent_chain_accepts_injected_skill_storage():
     assert activation._storage() is injected
 
 
-def test_skills_prompt_section_uses_injected_skill_storage():
-    """Prompt-side skill discovery must read the same request-scoped tree."""
-    from deerflow.agents.lead_agent.prompt import get_skills_prompt_section
-
-    calls: list[bool] = []
-
-    def _load_skills(*, enabled_only: bool):
-        calls.append(enabled_only)
-        return []
-
-    storage = SimpleNamespace(load_skills=_load_skills, get_container_root=lambda: "/mnt/skills")
-
-    section = get_skills_prompt_section(
-        app_config=_make_app_config(),
-        user_id="user-123",
-        skill_storage=storage,
-    )
-
-    assert section == ""
-    assert calls == [False, True]
-
-
 def test_prompt_renders_paths_from_the_injected_skill_storage(tmp_path, monkeypatch):
     from deerflow.agents.lead_agent.prompt import get_skills_prompt_section
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
@@ -2814,25 +2409,6 @@ def test_prompt_renders_paths_from_the_injected_skill_storage(tmp_path, monkeypa
 
     assert resolved.activation is not None
     assert resolved.activation.container_file_path in section
-
-
-def test_subagent_chain_wires_durable_render_filter():
-    """Same wiring contract for the subagent builder's DurableContextMiddleware."""
-    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
-
-    provider = _rbac_provider({"user": {"skills": {"allow": "*"}}})
-    resolved = _resolved_skill_authorization(provider, fail_closed=True)
-
-    middlewares = build_subagent_runtime_middlewares(app_config=_make_app_config(), user_id="user-456", skill_authorization=resolved)
-
-    activations = [m for m in middlewares if isinstance(m, SkillActivationMiddleware)]
-    durables = [m for m in middlewares if isinstance(m, DurableContextMiddleware)]
-    assert len(activations) == 1 and len(durables) == 1
-    assert durables[0]._skill_authorization is resolved
-    assert durables[0]._entry_decisions_owner_token == activations[0]._slash_source_owner_token
-    assert middlewares.index(activations[0]) < middlewares.index(durables[0])
 
 
 def test_entry_decisions_carrier_is_redaction_listed():

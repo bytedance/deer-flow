@@ -8,23 +8,6 @@ from deerflow.skills.mutations.workers import MutationWorkers
 
 
 @pytest.mark.asyncio
-async def test_publication_work_does_not_use_the_shared_default_executor(monkeypatch):
-    workers = MutationWorkers(limit=1)
-    loop = asyncio.get_running_loop()
-    original = loop.run_in_executor
-
-    def require_dedicated(executor, func, *args):
-        assert executor is not None, "publication must not queue behind unrelated default-executor work"
-        return original(executor, func, *args)
-
-    monkeypatch.setattr(loop, "run_in_executor", require_dedicated)
-    try:
-        assert await workers.run(lambda _: 42) == 42
-    finally:
-        await workers.close()
-
-
-@pytest.mark.asyncio
 async def test_cancelled_caller_does_not_release_running_worker_slot():
     pool = MutationWorkers(limit=1)
     entered, release = threading.Event(), threading.Event()

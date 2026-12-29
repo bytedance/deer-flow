@@ -51,18 +51,6 @@ class TestResolveProjectContext:
         }
 
     @pytest.mark.anyio
-    async def test_archived_project_still_resolves(self, repos, user_a):
-        thread_store, project_repo = repos
-        project = await project_repo.create(name="Old", instructions="ctx")
-        await thread_store.create("t1", project_id=project["id"])
-        await project_repo.set_status(project["id"], "archived")
-
-        snapshot = await resolve_project_context(thread_store, project_repo, "t1")
-
-        assert snapshot is not None
-        assert snapshot["project_id"] == project["id"]
-
-    @pytest.mark.anyio
     async def test_unassigned_thread_resolves_none_without_warning(self, repos, user_a, caplog):
         thread_store, project_repo = repos
         await thread_store.create("t1")

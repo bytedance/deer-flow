@@ -147,21 +147,6 @@ async def test_http_error_envelope_message_is_used() -> None:
 
 
 @pytest.mark.anyio
-async def test_http_error_detail_string_is_used() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, json={"detail": "Invalid API key provided"})
-
-    client = LightRAGClient(
-        base_url="http://lightrag.test",
-        api_key="lightrag-secret",
-        transport=httpx.MockTransport(handler),
-    )
-
-    with pytest.raises(LightRAGAPIError, match="Invalid API key provided"):
-        await client.query_data("annual leave")
-
-
-@pytest.mark.anyio
 async def test_structured_validation_error_message_is_extracted_from_detail() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

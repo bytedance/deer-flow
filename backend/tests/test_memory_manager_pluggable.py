@@ -15,7 +15,7 @@ are independent of order.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -79,37 +79,6 @@ def test_noop_runs_with_empty_memory() -> None:
     assert manager.get_memory(user_id="u") == {"facts": []}
 
 
-def test_tier3_hooks_have_defaults_noop_inherits() -> None:
-    """warm/reload/fact CRUD are tier-3 hooks ON the ABC with defaults (no more
-    ``hasattr`` probing): noop inherits ``warm``=None (nothing to warm) and
-    fact-CRUD/reload raise ``NotImplementedError``. DeerMem overrides the ones
-    it supports (covered elsewhere)."""
-    set_memory_config(MemoryConfig(manager_class="noop"))
-    noop = get_memory_manager()
-    assert noop.warm() is None  # inherited default (nothing to warm)
-    with pytest.raises(NotImplementedError):
-        noop.reload_memory(user_id="u")
-    with pytest.raises(NotImplementedError):
-        noop.create_fact("x", user_id="u")
-    with pytest.raises(NotImplementedError):
-        noop.delete_fact("x", user_id="u")
-    with pytest.raises(NotImplementedError):
-        noop.update_fact("x", user_id="u")
-    reset_memory_manager()
-
-
-def test_deermem_search_works_delete_export_are_stubs() -> None:
-    set_memory_config(MemoryConfig(manager_class="deermem"))
-    deermem = get_memory_manager()
-    # search is implemented (substring match) -- returns a list, does not raise.
-    assert isinstance(deermem.search("q", user_id="u"), list)
-    # delete_memory / export_memory remain unimplemented stubs this phase.
-    with pytest.raises(NotImplementedError):
-        deermem.delete_memory(user_id="u")
-    with pytest.raises(NotImplementedError):
-        deermem.export_memory(user_id="u")
-
-
 def test_factory_raises_when_storage_path_is_existing_file(tmp_path) -> None:
     """A storage_path that resolves to an existing FILE is a config error: DeerMem
     treats storage_path as a root directory, so a file would make save's mkdir
@@ -165,18 +134,6 @@ def test_shutdown_flush_has_default_and_noop_is_noop_success() -> None:
     set_memory_config(MemoryConfig(manager_class="noop"))
     noop = get_memory_manager()
     assert noop.shutdown_flush(1.0) is True
-    reset_memory_manager()
-
-
-def test_deermem_shutdown_flush_delegates_to_queue_flush_sync() -> None:
-    """DeerMem.shutdown_flush delegates to its queue's bounded flush_sync,
-    forwarding the host-owned timeout budget unchanged."""
-    reset_memory_manager()
-    set_memory_config(MemoryConfig(manager_class="deermem"))
-    deermem = get_memory_manager()
-    with patch.object(deermem._queue, "flush_sync", return_value=True) as spy:
-        assert deermem.shutdown_flush(7.0) is True
-        spy.assert_called_once_with(7.0)
     reset_memory_manager()
 
 

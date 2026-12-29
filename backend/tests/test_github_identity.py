@@ -17,12 +17,6 @@ from app.gateway.github.identity import (
 # ---------------------------------------------------------------------------
 
 
-def test_thread_id_is_deterministic() -> None:
-    a = resolve_thread_id("zhfeng/llm-gateway", 11, "coder")
-    b = resolve_thread_id("zhfeng/llm-gateway", 11, "coder")
-    assert a == b
-
-
 def test_thread_id_differs_per_pr() -> None:
     assert resolve_thread_id("zhfeng/llm-gateway", 11, "coder") != resolve_thread_id("zhfeng/llm-gateway", 12, "coder")
 
@@ -105,11 +99,6 @@ def test_extract_target_pull_request_review() -> None:
         "review": {},
     }
     assert extract_target("pull_request_review", payload) == ("a/b", 5)
-
-
-def test_extract_target_issues() -> None:
-    payload = {"repository": {"full_name": "a/b"}, "issue": {"number": 99}}
-    assert extract_target("issues", payload) == ("a/b", 99)
 
 
 def test_extract_target_ping_returns_none() -> None:

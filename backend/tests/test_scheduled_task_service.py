@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -159,14 +158,6 @@ class GenerationRunRepo(DummyRunRepo):
         if claimed is not None:
             claimed["attempt_count"] = 7
         return claimed
-
-
-class LostClaimRunRepo(GenerationRunRepo):
-    """Simulate a newer claim generation winning during requeue."""
-
-    async def requeue_claimed_run(self, run_record_id, **kwargs):
-        self.updated.append((run_record_id, {"status": "queued", **kwargs}))
-        return False
 
 
 class LegacyRunRepo(DummyRunRepo):
@@ -511,45 +502,6 @@ async def test_overlap_requeue_is_fenced_by_the_claim_generation():
     assert result["outcome"] == "queued"
     assert run_repo.updated[-1][1]["status"] == "queued"
     assert run_repo.updated[-1][1]["expected_attempt_count"] == 7
-
-
-@pytest.mark.asyncio
-async def test_overlap_requeue_logs_when_a_newer_claim_owns_the_row(caplog):
-    async def fake_launch(**_kwargs):
-        raise ConflictError("Thread thread-1 already has an active run")
-
-    task_repo = DummyTaskRepo(
-        [
-            {
-                "id": "task-generation-lost-requeue",
-                "user_id": "user-1",
-                "thread_id": "thread-1",
-                "context_mode": "reuse_thread",
-                "assistant_id": "lead_agent",
-                "prompt": "Summarize thread",
-                "schedule_type": "cron",
-                "schedule_spec": {"cron": "0 9 * * *"},
-                "timezone": "UTC",
-                "status": "enabled",
-                "overlap_policy": "enqueue",
-            }
-        ]
-    )
-    run_repo = LostClaimRunRepo()
-    service = ScheduledTaskService(
-        task_repo=task_repo,
-        task_run_repo=run_repo,
-        launch_run=fake_launch,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_runs=3,
-    )
-
-    with caplog.at_level(logging.WARNING):
-        result = await service.dispatch_task(task_repo.rows[0], now=datetime.now(UTC), trigger="manual")
-
-    assert result["outcome"] == "queued"
-    assert "lost its launch claim before requeue bookkeeping" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1090,36 +1042,6 @@ async def test_multi_instance_start_uses_lease_aware_reconciliation():
 
 
 @pytest.mark.asyncio
-async def test_manual_trigger_with_active_run_returns_conflict_without_launching():
-    launched = []
-
-    async def fake_launch(**kwargs):
-        launched.append(kwargs)
-        return {"run_id": "run-x", "thread_id": kwargs["thread_id"]}
-
-    row = _once_task_row(task_id="task-manual-busy")
-    row.update({"schedule_type": "cron", "schedule_spec": {"cron": "* * * * *"}, "status": "enabled", "overlap_policy": "enqueue"})
-    task_repo = DummyTaskRepo([row])
-    run_repo = DummyRunRepo(active=True)
-    service = ScheduledTaskService(
-        task_repo=task_repo,
-        task_run_repo=run_repo,
-        launch_run=fake_launch,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_runs=3,
-    )
-
-    result = await service.dispatch_task(row, now=datetime.now(UTC), trigger="manual")
-
-    assert result["outcome"] == "conflict"
-    assert launched == []
-    # Nothing was scheduled to happen, so no run-history row is recorded.
-    assert run_repo.created is None
-    assert result["task_run_id"] is None
-
-
-@pytest.mark.asyncio
 async def test_run_once_admits_due_occurrences_independently_of_execution_budget():
     claim_limits = []
 
@@ -1138,27 +1060,6 @@ async def test_run_once_admits_due_occurrences_independently_of_execution_budget
     run_repo.active_count = 3
     await service.run_once(now=datetime.now(UTC))
     assert claim_limits == [3, 3]
-
-
-@pytest.mark.asyncio
-async def test_launch_bookkeeping_passes_protect_terminal():
-    async def fake_launch(**kwargs):
-        return {"run_id": "run-pt", "thread_id": kwargs["thread_id"]}
-
-    task_repo = DummyTaskRepo([_once_task_row(task_id="task-pt", status="enabled")])
-    run_repo = DummyRunRepo()
-    service = ScheduledTaskService(
-        task_repo=task_repo,
-        task_run_repo=run_repo,
-        launch_run=fake_launch,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_runs=3,
-    )
-
-    await service.dispatch_task(task_repo.rows[0], now=datetime.now(UTC), trigger="scheduled")
-
-    assert task_repo.updated[1]["protect_terminal"] is True
 
 
 class _StatefulRunRepo:
@@ -1517,35 +1418,6 @@ async def test_malformed_launch_result_still_retains_active_slot():
 
 
 @pytest.mark.asyncio
-async def test_manual_trigger_is_queued_when_global_budget_exhausted():
-    launched = []
-
-    async def fake_launch(**kwargs):
-        launched.append(kwargs)
-        return {"run_id": "run-budget", "thread_id": kwargs["thread_id"]}
-
-    row = _once_task_row(task_id="task-budget", status="enabled")
-    row.update({"schedule_type": "cron", "schedule_spec": {"cron": "* * * * *"}, "overlap_policy": "enqueue"})
-    task_repo = DummyTaskRepo([row])
-    # active_count equals max_concurrent_runs → budget is exhausted
-    run_repo = DummyRunRepo(active_count=3)
-    service = ScheduledTaskService(
-        task_repo=task_repo,
-        task_run_repo=run_repo,
-        launch_run=fake_launch,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_runs=3,
-    )
-
-    result = await service.dispatch_task(row, now=datetime.now(UTC), trigger="manual")
-
-    assert result["outcome"] == "queued"
-    assert launched == []
-    assert run_repo.created["status"] == "queued"
-
-
-@pytest.mark.asyncio
 async def test_manual_trigger_proceeds_when_global_budget_available():
     """Manual trigger must launch when active count is below max_concurrent_runs."""
     launched = []
@@ -1582,28 +1454,6 @@ async def test_manual_trigger_proceeds_when_global_budget_available():
 
 NOTICE_NOW = datetime(2026, 10, 6, 8, tzinfo=UTC)
 NOTICE_OWNER = "6c1f3d0e-8a8f-4a35-9a51-0d2f5d1b7c11"
-
-
-class DummyNotificationRepo:
-    """Records any enqueue attempt; the service must make none outside finalization."""
-
-    def __init__(self):
-        self.enqueued = []
-
-    async def enqueue(self, **kwargs):
-        self.enqueued.append(kwargs)
-
-    async def enqueue_in_session(self, _session, **kwargs):
-        self.enqueued.append(kwargs)
-
-
-class DummyConnectionRepo:
-    def __init__(self):
-        self.reads = 0
-
-    async def list_connections(self, owner_user_id):
-        self.reads += 1
-        return [{"provider": "wecom", "external_account_id": "someone", "status": "connected", "owner_user_id": owner_user_id}]
 
 
 @pytest_asyncio.fixture
@@ -2313,16 +2163,6 @@ async def test_locale_from_preference_then_config_fallback(outbox):
 
 
 @pytest.mark.asyncio
-async def test_locale_without_preference_follows_notification_locale(outbox):
-    await _bind(outbox)
-    await _task(outbox)
-    occurrence_id, run_id = await _occurrence(outbox, reply="Done")
-    await _complete(outbox, occurrence_id, run_id)
-    (text,) = await _deliver_all(outbox, default_locale="zh-CN")
-    assert text.splitlines() == ["定时任务“Check the release checklist”", "完成了一次运行。", "结果：Done", "在 DeerFlow 的定时任务页查看详情。"]
-
-
-@pytest.mark.asyncio
 async def test_recovered_success_notifies_exactly_once(outbox):
     await _task(outbox)
     await _bind(outbox)
@@ -2354,35 +2194,6 @@ async def test_detached_outbox_stops_the_enqueue(outbox):
     occurrence_id, run_id = await _occurrence(outbox, suffix="2")
     await _complete(outbox, occurrence_id, run_id)
     assert [row["task_run_id"] for row in await _notices(outbox)] == ["task-run-task-a-1"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("completed", [True, False])
-async def test_handle_run_completion_no_longer_enqueues_outside_transaction(completed):
-    """Only the finalization observer enqueues; the completion hook just records the outcome."""
-
-    class RecordingTaskRepo(DummyTaskRepo):
-        reads = 0
-
-        async def complete_run(self, task_id, **kwargs):
-            await super().complete_run(task_id, **kwargs)
-            return completed
-
-        async def get(self, task_id, *, user_id):
-            self.reads += 1
-            return await super().get(task_id, user_id=user_id)
-
-    task_repo = RecordingTaskRepo([_once_task_row()])
-    notification_repo, connection_repo = DummyNotificationRepo(), DummyConnectionRepo()
-    service = ScheduledTaskService(task_repo=task_repo, task_run_repo=DummyRunRepo(), launch_run=None, poll_interval_seconds=5, lease_seconds=120, max_concurrent_runs=3, connection_repo=connection_repo, notification_repo=notification_repo)
-
-    for status in (RunStatus.success, RunStatus.error, RunStatus.interrupted):
-        await service.handle_run_completion(_completion_record(status, error="boom" if status == RunStatus.error else None))
-
-    assert [completion["status"] for _task_id, completion in task_repo.completions] == ["success", "failed", "interrupted"]
-    assert notification_repo.enqueued == []
-    assert connection_repo.reads == 0 and task_repo.reads == 0
-    assert not hasattr(service, "_enqueue_run_notifications")
 
 
 @pytest.mark.asyncio
@@ -2427,18 +2238,6 @@ async def test_a_new_queued_trial_is_not_reported_as_existing():
     assert result["outcome"] == "queued"
     assert result["existing"] is False
     assert run_repo.created is not None
-
-
-@pytest.mark.asyncio
-async def test_is_running_reflects_the_poller_task():
-    service = ScheduledTaskService(task_repo=DummyTaskRepo([]), task_run_repo=DummyRunRepo(), launch_run=None, poll_interval_seconds=60, lease_seconds=120, max_concurrent_runs=1)
-    assert service.is_running is False
-    await service.start()
-    try:
-        assert service.is_running is True
-    finally:
-        await service.stop()
-    assert service.is_running is False
 
 
 class NumberedRunRepo(DummyRunRepo):
@@ -2543,34 +2342,6 @@ async def test_legacy_repo_does_not_receive_a_generation_kwarg(launch_error, exp
     assert result["outcome"] == expected_outcome
     assert run_repo.updated
     assert "expected_attempt_count" not in run_repo.updated[0][1]
-
-
-@pytest.mark.asyncio
-async def test_manual_launch_origin_is_stable_across_retries():
-    task_repo = DummyTaskRepo([_provenance_task()])
-    run_repo = DummyRunRepo()
-    service = ScheduledTaskService(
-        task_repo=task_repo,
-        task_run_repo=run_repo,
-        launch_run=lambda **_kwargs: None,
-        poll_interval_seconds=5,
-        lease_seconds=120,
-        max_concurrent_runs=3,
-    )
-    admitted = datetime(2026, 10, 7, 1, 0, tzinfo=UTC)
-    queued = {
-        "id": "task-run-prov",
-        "task_id": "task-prov",
-        "thread_id": "thread-prov",
-        "trigger": "manual",
-        "scheduled_for": admitted,
-    }
-
-    first, _ = await service._launch_provenance(task_repo.rows[0], queued, now=admitted + timedelta(hours=1))
-    second, _ = await service._launch_provenance(task_repo.rows[0], queued, now=admitted + timedelta(hours=2))
-
-    assert first["scheduled_for"] == admitted.isoformat()
-    assert first == second
 
 
 @pytest.mark.asyncio

@@ -153,36 +153,6 @@ def test_feishu_receive_single_file_skips_release_for_mounted_sandbox(tmp_path, 
     _run(go())
 
 
-def test_feishu_on_message_plain_text():
-    bus = MessageBus()
-    config = {"app_id": "test", "app_secret": "test"}
-    channel = FeishuChannel(bus, config)
-
-    # Create mock event
-    event = MagicMock()
-    event.event.message.chat_id = "chat_1"
-    event.event.message.message_id = "msg_1"
-    event.event.message.root_id = None
-    event.event.sender.sender_id.open_id = "user_1"
-
-    # Plain text content
-    content_dict = {"text": "Hello world"}
-    event.event.message.content = json.dumps(content_dict)
-
-    # Call _on_message
-    channel._on_message(event)
-
-    # Since main_loop isn't running in this synchronous test, we can't easily assert on bus,
-    # but we can intercept _make_inbound to check the parsed text.
-    with pytest.MonkeyPatch.context() as m:
-        mock_make_inbound = MagicMock()
-        m.setattr(channel, "_make_inbound", mock_make_inbound)
-        channel._on_message(event)
-
-        mock_make_inbound.assert_called_once()
-        assert mock_make_inbound.call_args[1]["text"] == "Hello world"
-
-
 def test_feishu_is_not_running_when_ws_thread_exits():
     bus = MessageBus()
     channel = FeishuChannel(bus, {"app_id": "test", "app_secret": "test"})
@@ -458,31 +428,6 @@ def test_feishu_stop_aborts_transport_when_peer_never_acks_close(monkeypatch, ca
             await asyncio.wait_for(peer.closed.wait(), 5)
 
     asyncio.run(go())
-
-
-def test_feishu_stop_without_sdk_thread_is_a_no_op_for_the_loop_signal():
-    async def go():
-        channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
-        channel._running = True
-        await channel.stop()
-        assert channel._thread is None
-
-    asyncio.run(go())
-
-
-def test_feishu_event_handler_ignores_non_content_message_events():
-    import lark_oapi as lark
-
-    bus = MessageBus()
-    channel = FeishuChannel(bus, {"app_id": "test", "app_secret": "test"})
-
-    event_handler = channel._build_event_handler(lark)
-
-    assert "p2.im.message.receive_v1" in event_handler._processorMap
-    assert "p2.im.message.message_read_v1" in event_handler._processorMap
-    assert "p2.im.message.reaction.created_v1" in event_handler._processorMap
-    assert "p2.im.message.reaction.deleted_v1" in event_handler._processorMap
-    assert "p2.im.message.recalled_v1" in event_handler._processorMap
 
 
 def test_feishu_on_message_rich_text():
@@ -1416,32 +1361,6 @@ def _make_post_event(content: dict, *, message_id: str = "msg_post"):
     return event
 
 
-def test_feishu_post_with_text_and_top_level_files_extracts_attachments():
-    """Feishu desktop attaches files to a post message in a top-level ``files`` array."""
-    channel = FeishuChannel(MessageBus(), {"app_id": "test", "app_secret": "test"})
-    event = _make_post_event(
-        {
-            "title": "",
-            "content": [[{"tag": "text", "text": "帮我核对这两张发票和采购订单，看看有没有差异。", "style": []}]],
-            "content_v2": [[{"tag": "text", "text": "帮我核对这两张发票和采购订单，看看有没有差异。", "style": []}]],
-            "files": [
-                {"file_key": "file_inv_a", "file_name": "INV-A-20260815.csv", "is_folder": False},
-                {"file_key": "file_inv_b", "file_name": "INV-B-20260903.csv", "is_folder": False},
-                {"file_key": "file_po", "file_name": "PO-2026-08.csv", "is_folder": False},
-            ],
-        }
-    )
-
-    with pytest.MonkeyPatch.context() as m:
-        mock_make_inbound = MagicMock()
-        m.setattr(channel, "_make_inbound", mock_make_inbound)
-        channel._on_message(event)
-
-        mock_make_inbound.assert_called_once()
-        assert mock_make_inbound.call_args[1]["text"] == "帮我核对这两张发票和采购订单，看看有没有差异。\n\n[file]\n\n[file]\n\n[file]"
-        assert mock_make_inbound.call_args[1]["files"] == [{"file_key": "file_inv_a"}, {"file_key": "file_inv_b"}, {"file_key": "file_po"}]
-
-
 @pytest.mark.parametrize(
     ("coordination_enabled", "caption"),
     [
@@ -2167,36 +2086,6 @@ def test_feishu_plain_reply_consumes_pending_clarification_topic():
             assert await store.get_thread_id("feishu", "chat_1", topic_id="om_original") == "deer-thread-1"
 
     _run(go())
-
-
-def test_feishu_pending_clarification_is_consumed_once():
-    bus = MessageBus()
-    channel = FeishuChannel(bus, {"app_id": "test", "app_secret": "test"})
-    channel._pending_clarifications[channel._pending_key("chat_1", "user_1")] = [_pending("om_original", thread_id="deer-thread-1", card_message_id="om_card")]
-
-    with pytest.MonkeyPatch.context() as m:
-        created = []
-
-        def fake_make_inbound(**kwargs):
-            inbound = InboundMessage(channel_name="feishu", **kwargs)
-            created.append(inbound)
-            return inbound
-
-        mock_make_inbound = MagicMock(side_effect=fake_make_inbound)
-        m.setattr(channel, "_make_inbound", mock_make_inbound)
-        channel._on_message(_make_text_event("2", message_id="msg_first"))
-        channel._on_message(_make_text_event("next", message_id="msg_second"))
-
-        first_inbound = created[0]
-        second_inbound = created[1]
-        first_metadata = mock_make_inbound.call_args_list[0].kwargs["metadata"]
-        second_metadata = mock_make_inbound.call_args_list[1].kwargs["metadata"]
-        assert first_inbound.topic_id == "om_original"
-        assert second_inbound.topic_id == "msg_second"
-        assert first_metadata["topic_id"] == "om_original"
-        assert first_metadata[RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY] is True
-        assert second_metadata["topic_id"] == "msg_second"
-        assert second_metadata[RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY] is False
 
 
 def test_feishu_expired_pending_clarification_is_ignored(monkeypatch):

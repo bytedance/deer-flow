@@ -162,17 +162,6 @@ def test_file_signature_detects_same_size_update_with_unchanged_mtime(
     assert file_store.signature() != before
 
 
-def test_file_signature_hashes_without_parsing_catalog(file_store, monkeypatch):
-    file_store.create(_definition())
-    monkeypatch.setattr(
-        ManagedSubagentDefinition,
-        "model_validate_json",
-        lambda *_args, **_kwargs: pytest.fail("signature must not parse definitions"),
-    )
-
-    assert file_store.signature()
-
-
 def test_registry_does_not_mix_file_snapshot_with_a_concurrent_edit(
     file_store,
     tmp_path,
@@ -222,53 +211,6 @@ def test_registry_does_not_mix_file_snapshot_with_a_concurrent_edit(
     resolved = registry.get_subagent_config(initial.name, app_config=config)
     assert resolved is not None
     assert resolved.description == initial.description
-
-
-def test_registry_ttl_rechecks_sql_signature_without_reloading_catalog(
-    sql_store,
-    monkeypatch,
-):
-    definition = _definition()
-    sql_store.create(definition)
-    signature_calls = 0
-    snapshot_calls = 0
-    original_signature = sql_store.signature
-    original_snapshot = sql_store.snapshot
-
-    def signature():
-        nonlocal signature_calls
-        signature_calls += 1
-        return original_signature()
-
-    def snapshot():
-        nonlocal snapshot_calls
-        snapshot_calls += 1
-        return original_snapshot()
-
-    monkeypatch.setattr(sql_store, "signature", signature)
-    monkeypatch.setattr(sql_store, "snapshot", snapshot)
-    monkeypatch.setattr(registry, "get_managed_subagent_store", lambda _config=None: sql_store)
-    monkeypatch.setattr(registry, "_managed_definitions_cache", {})
-    registry_clock = SimpleNamespace(monotonic=lambda: 0.0)
-    monkeypatch.setattr(registry, "time", registry_clock)
-    config = SubagentsAppConfig()
-
-    assert registry.get_subagent_config(definition.name, app_config=config).description == definition.description
-    assert signature_calls == 0
-    assert snapshot_calls == 1
-
-    registry_clock.monotonic = lambda: registry._MANAGED_SIGNATURE_TTL_SECONDS
-    assert registry.get_subagent_config(definition.name, app_config=config).description == definition.description
-    assert signature_calls == 1
-    assert snapshot_calls == 1
-
-    updated = definition.model_copy(update={"description": "Updated description"})
-    sql_store.update(updated)
-    registry_clock.monotonic = lambda: 2 * registry._MANAGED_SIGNATURE_TTL_SECONDS
-
-    assert registry.get_subagent_config(definition.name, app_config=config).description == updated.description
-    assert signature_calls == 2
-    assert snapshot_calls == 2
 
 
 def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkeypatch):
@@ -425,11 +367,6 @@ def test_normalize_managed_subagent_name_rejects_windows_reserved_names(name: st
 @pytest.mark.parametrize("name", ["nul", "con", "com1"])
 def test_normalize_managed_subagent_name_allows_reserved_names_on_read(name: str):
     assert normalize_managed_subagent_name(name) == name.lower()
-
-
-@pytest.mark.parametrize("name", ["planner", "code-reviewer-2", "researcher"])
-def test_normalize_managed_subagent_name_accepts_valid_names(name: str):
-    assert normalize_managed_subagent_name(name, for_creation=True) == name
 
 
 @pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])

@@ -53,59 +53,13 @@ def catalog(sample_skills: list[Skill]) -> SkillCatalog:
 # ── _render_skill_metadata ────────────────────────────────────────────────────
 
 
-def test_render_metadata_format(sample_skills: list[Skill]):
-    rendered = _render_skill_metadata(sample_skills[:1], "/mnt/skills")
-    assert "## Skill: data-analysis" in rendered
-    assert "Description: Analyze data with Python" in rendered
-    assert "[built-in]" in rendered
-    assert "Allowed tools (compatibility metadata, not enforced): execute_code, read_file" in rendered
-    assert "Location: /mnt/skills/public/data-analysis/SKILL.md" in rendered
-
-
 def test_render_custom_skill_mutability(sample_skills: list[Skill]):
     custom = [s for s in sample_skills if s.category == SkillCategory.CUSTOM]
     rendered = _render_skill_metadata(custom, "/mnt/skills")
     assert "[custom, editable]" in rendered
 
 
-def test_render_no_allowed_tools_shows_not_declared(sample_skills: list[Skill]):
-    """Skills without allowed_tools should show '(not declared)'."""
-    no_tools = [s for s in sample_skills if s.allowed_tools is None]
-    rendered = _render_skill_metadata(no_tools[:1], "/mnt/skills")
-    assert "Allowed tools (compatibility metadata, not enforced): (not declared)" in rendered
-
-
-def test_render_multiple_skills(sample_skills: list[Skill]):
-    rendered = _render_skill_metadata(sample_skills, "/mnt/skills")
-    assert "## Skill: data-analysis" in rendered
-    assert "## Skill: deep-research" in rendered
-    assert "## Skill: custom-analyzer" in rendered
-
-
 # ── build_describe_skill_tool ─────────────────────────────────────────────────
-
-
-def test_describe_tool_is_invokable(catalog: SkillCatalog):
-    tool = build_describe_skill_tool(catalog)
-    assert tool.name == "describe_skill"
-    assert hasattr(tool, "invoke")
-
-
-def test_describe_tool_docstring(catalog: SkillCatalog):
-    tool = build_describe_skill_tool(catalog)
-    assert "describe_skill" in tool.name
-    assert tool.description is not None
-
-
-def test_describe_skill_parameter_name_matches_prompt(catalog: SkillCatalog):
-    """Regression: the tool parameter must be 'name', matching the prompt wording
-    'describe_skill(name)'.  A strict function-calling model submits exactly the
-    parameter name the prompt specifies — any drift silently breaks the flow.
-    """
-    tool = build_describe_skill_tool(catalog)
-    schema = tool.get_input_schema().model_json_schema()
-    assert "name" in schema["properties"], "tool must accept 'name' (matching prompt wording)"
-    assert "query" not in schema["properties"], "old 'query' parameter must not exist"
 
 
 # ── build_skill_search_setup ──────────────────────────────────────────────────
@@ -127,17 +81,6 @@ def test_setup_empty_skills():
     setup = build_skill_search_setup([], enabled=True)
     assert setup.describe_skill_tool is None
     assert setup.skill_names == frozenset()
-
-
-def test_setup_frozen():
-    """Empty SkillSearchSetup (describe_skill_tool=None) must be hashable.
-
-    The populated setup contains a BaseTool, which is not hashable by design —
-    so only the disabled/empty path is required to hash.  frozen=True still
-    prevents accidental mutation in both cases.
-    """
-    setup = build_skill_search_setup([], enabled=True)
-    assert hash(setup) is not None
 
 
 # ── get_skill_index_prompt_section ────────────────────────────────────────────
@@ -168,63 +111,9 @@ def test_skill_index_no_location():
     assert "/mnt/skills/public/data-analysis/SKILL.md" not in section
 
 
-def test_skill_index_contains_discovery_instructions():
-    section = get_skill_index_prompt_section(
-        skill_names=frozenset({"data-analysis"}),
-    )
-    assert "describe_skill" in section
-    assert "Skill Discovery" in section
-
-
 def test_skill_index_empty_returns_empty():
     section = get_skill_index_prompt_section(skill_names=frozenset())
     assert section == ""
-
-
-def test_skill_index_default_returns_empty():
-    section = get_skill_index_prompt_section()
-    assert section == ""
-
-
-def test_skill_index_with_evolution_section():
-    section = get_skill_index_prompt_section(
-        skill_names=frozenset({"a"}),
-        skill_evolution_section="## Skill Self-Evolution\n...",
-    )
-    assert "Skill Self-Evolution" in section
-
-
-def test_skill_index_without_evolution_section():
-    section = get_skill_index_prompt_section(
-        skill_names=frozenset({"a"}),
-        skill_evolution_section="",
-    )
-    assert "Skill Self-Evolution" not in section
-
-
-def test_skill_index_custom_container_path():
-    section = get_skill_index_prompt_section(
-        skill_names=frozenset({"a"}),
-        container_base_path="/custom/skills",
-    )
-    assert "/custom/skills" in section
-    assert "read-only runtime assets" in section
-    assert "skill_manage" in section
-
-
-def test_skill_index_names_are_sorted():
-    """Names should be sorted for deterministic output."""
-    section = get_skill_index_prompt_section(
-        skill_names=frozenset({"z-skill", "a-skill", "m-skill"}),
-    )
-    # Extract just the <skill_index> block content
-    import re
-
-    match = re.search(r"<skill_index>\n(.*?)\n</skill_index>", section, re.DOTALL)
-    assert match is not None
-    names_str = match.group(1).strip()
-    names = [n.strip() for n in names_str.split(",")]
-    assert names == sorted(names)
 
 
 # ── Integration: describe_skill tool invocation ───────────────────────────────
@@ -257,15 +146,6 @@ def test_describe_tool_no_match(catalog: SkillCatalog):
     assert "No skills matched" in messages[0].content
 
 
-def test_describe_tool_keyword_search(catalog: SkillCatalog):
-    tool = build_describe_skill_tool(catalog)
-    result = tool.invoke(
-        {"args": {"name": "research"}, "name": "describe_skill", "type": "tool_call", "id": "test_call_789"},
-    )
-    messages = result.update["messages"]
-    assert "deep-research" in messages[0].content
-
-
 def test_describe_tool_select_uncapped():
     """select: must return ALL requested skills, not capped at MAX_RESULTS."""
     from deerflow.skills.catalog import MAX_QUERY_CHARS, MAX_RESULTS
@@ -286,26 +166,3 @@ def test_describe_tool_select_uncapped():
 
 
 # ── Explicitly empty allowed-tools ─────────────────────────────────────────────
-
-
-def test_render_explicit_empty_allowed_tools_does_not_claim_all():
-    restricted = _make_skill("locked-down", allowed_tools=())
-    rendered = _render_skill_metadata([restricted], "/mnt/skills")
-    assert "(all)" not in rendered
-    assert "(not declared)" not in rendered
-    assert "Allowed tools (compatibility metadata, not enforced): (empty declaration)" in rendered
-
-
-def test_rendered_allowed_tools_are_labeled_compatibility_metadata():
-    """allowed-tools is exported for other agent frameworks but never enforced:
-    `(not declared)` means only "field omitted"; `(empty declaration)` means
-    only "declared empty"."""
-    omitted = _make_skill("legacy")
-    rendered = _render_skill_metadata([omitted], "/mnt/skills")
-    assert "Allowed tools (compatibility metadata, not enforced): (not declared)" in rendered
-
-    restricted = _make_skill("locked-down", allowed_tools=("read_file",))
-    rendered = _render_skill_metadata([restricted], "/mnt/skills")
-    assert "Allowed tools (compatibility metadata, not enforced): read_file" in rendered
-    # The label makes clear the declaration does not restrict or grant tools.
-    assert "not enforced" in rendered

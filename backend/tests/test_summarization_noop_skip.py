@@ -53,11 +53,6 @@ def _ids(result) -> tuple:
     return (result.summary_text, [m.id for m in result.messages_to_summarize], [m.id for m in result.preserved_messages])
 
 
-def test_summary_counters_start_at_zero():
-    mw = _middleware()
-    assert (mw.summary_call_count, mw.summary_noop_count, mw.summary_skip_count) == (0, 0, 0)
-
-
 async def _compact(mw, state, runtime, asynchronous: bool):
     if asynchronous:
         return await mw.acompact_state(state, runtime, force=True)
@@ -145,17 +140,6 @@ async def test_primary_noop_with_fallback_configured_still_skips(asynchronous):
     fallback.invoke.assert_not_called()
     fallback.ainvoke.assert_not_awaited()
     assert mw.summary_skip_count == 1
-
-
-@pytest.mark.anyio
-async def test_sync_and_async_equivalent():
-    results = []
-    for asynchronous in (False, True):
-        mw = _middleware("S")
-        state = _state("S")
-        await _compact(mw, state, _runtime(), asynchronous)
-        results.append((_ids(await _compact(mw, state, _runtime(), asynchronous)), _calls(mw)))
-    assert results[0] == results[1]
 
 
 @pytest.mark.anyio

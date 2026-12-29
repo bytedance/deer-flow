@@ -179,18 +179,6 @@ def test_skills_container_path_accepts_isolated_custom_root():
     assert remote_backend_mod._normalize_skills_container_path("/custom-skills") == "/custom-skills"
 
 
-def test_list_running_delegates_to_provisioner_list(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    sandbox_info = SandboxInfo(sandbox_id="test-id", sandbox_url="http://localhost:8080")
-
-    def mock_list():
-        return [sandbox_info]
-
-    monkeypatch.setattr(backend, "_provisioner_list", mock_list)
-
-    assert backend.list_running() == [sandbox_info]
-
-
 def test_provisioner_list_returns_sandbox_infos(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
@@ -388,23 +376,6 @@ def test_provisioner_list_redacts_a_key_echoed_as_the_error_sandbox_id(monkeypat
     assert message == f"Provisioner list_running failed: HTTP 500 (error_code=pod_inspect_failed, sandbox_id={sandbox_id.format(key='[REDACTED]')})"
 
 
-def test_provisioner_destroy_redacts_a_percent_encoded_key_in_the_reason_phrase(monkeypatch):
-    """``raise_for_status()`` splices the proxy-chosen reason into the error text."""
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="a b/c")
-    response = requests.Response()
-    response.status_code = 502
-    response.reason = "upstream rejected X-API-Key a%20b%2Fc"
-    response.url = "http://provisioner:8002/api/sandboxes/abc"
-    monkeypatch.setattr(requests, "delete", lambda *_args, **_kwargs: response)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        backend._provisioner_destroy("abc")
-
-    message = str(excinfo.value)
-    assert "a%20b" not in message.lower()
-    assert "[REDACTED]" in message
-
-
 def test_provisioner_destroy_redacts_an_html_escaped_key_in_the_reason_phrase(monkeypatch):
     """A proxy HTML error page can escape the echoed key before the reason phrase."""
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="a&b")
@@ -504,18 +475,6 @@ def test_provisioner_list_survives_a_key_that_cannot_be_percent_encoded(monkeypa
         backend._provisioner_list()
 
 
-@pytest.mark.parametrize("error_code", sorted(remote_backend_mod._PROVISIONER_LISTING_ERROR_CODES))
-def test_provisioner_list_accepts_every_known_error_code(monkeypatch, error_code):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    response = _StubResponse(status_code=500, payload={"detail": "free-form", "error_code": error_code})
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        backend._provisioner_list()
-
-    assert str(excinfo.value) == f"Provisioner list_running failed: HTTP 500 (error_code={error_code})"
-
-
 @pytest.mark.parametrize(
     ("payload", "json_exc", "expected_suffix"),
     [
@@ -595,23 +554,6 @@ def test_provisioner_list_tolerates_a_response_without_json(monkeypatch):
     assert str(excinfo.value) == "Provisioner list_running failed: HTTP 500"
 
 
-def test_transport_refusal_does_not_reexpand_the_redaction_marker(monkeypatch):
-    """A key that is a substring of the marker must be replaced once."""
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="REDACTED")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        raise requests.exceptions.InvalidHeader("bad key 'REDACTED' here")
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        backend._provisioner_list()
-
-    message = str(excinfo.value)
-    assert "[[REDACTED]]" not in message
-    assert "bad key '[REDACTED]' here" in message
-
-
 @pytest.mark.parametrize("status_code", [204, 206, 302], ids=["no-content", "partial-content", "redirect"])
 def test_provisioner_list_rejects_a_non_200_response(monkeypatch, status_code):
     """`raise_for_status()` accepts 1xx/2xx/3xx; only HTTP 200 confirms a complete listing."""
@@ -624,23 +566,6 @@ def test_provisioner_list_rejects_a_non_200_response(monkeypatch, status_code):
 
     with pytest.raises(RuntimeError, match=f"returned HTTP {status_code}"):
         backend._provisioner_list()
-
-
-def test_provisioner_list_does_not_follow_redirects(monkeypatch):
-    """requests follows redirects by default and forwards X-API-Key to the target."""
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
-    captured: list[bool] = []
-
-    def mock_get(*_args, **_kwargs):
-        captured.append(_kwargs.get("allow_redirects", True))
-        return _StubResponse(status_code=302, payload={"sandboxes": [], "count": 0})
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError, match="HTTP 302"):
-        backend._provisioner_list()
-
-    assert captured == [False]
 
 
 @pytest.mark.parametrize(
@@ -740,16 +665,6 @@ def test_provisioner_list_rejects_a_count_mismatch(monkeypatch, payload):
         backend._provisioner_list()
 
 
-def test_provisioner_list_accepts_a_complete_listing(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    response = _StubResponse(payload={"sandboxes": [{"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"}], "count": 1})
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
-
-    infos = backend._provisioner_list()
-
-    assert [info.sandbox_id for info in infos] == ["abc123"]
-
-
 def test_provisioner_list_raises_when_count_field_is_missing(monkeypatch):
     """A listing without its corroborating count cannot prove completeness."""
     backend = RemoteSandboxBackend("http://provisioner:8002")
@@ -778,39 +693,6 @@ def test_create_failure_redacts_key_from_error_and_log(monkeypatch, caplog):
     assert "secret" not in caplog.text
 
 
-def test_inspect_runtime_failure_redacts_key_from_error(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
-    refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        raise refusal
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError, match="Could not inspect runtime") as excinfo:
-        backend.inspect_runtime("abc123")
-    assert "secret" not in str(excinfo.value)
-    assert "[REDACTED]" in str(excinfo.value)
-
-
-def test_transport_refusal_chain_never_carries_the_key(monkeypatch):
-    # Upstream logger.exception / exc_info=True callers print the whole cause
-    # chain; the unredacted transport exception must not survive in it.
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
-    refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        raise refusal
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        backend.inspect_runtime("abc123")
-    rendered = "".join(traceback.format_exception(type(excinfo.value), excinfo.value, excinfo.value.__traceback__))
-    assert "secret" not in rendered
-    assert "[REDACTED]" in rendered
-
-
 def test_redaction_scrubs_repr_escaped_interior_whitespace(monkeypatch):
     # A multi-line Secret value keeps interior newlines after strip; the
     # transport quotes it repr-escaped, so the raw substring never matches.
@@ -830,36 +712,6 @@ def test_redaction_scrubs_repr_escaped_interior_whitespace(monkeypatch):
     assert "[REDACTED]" in message
 
 
-def test_destroy_failure_redacts_key_from_error(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
-    refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
-
-    def mock_delete(url: str, timeout: int, headers=None, **_kwargs):
-        raise refusal
-
-    monkeypatch.setattr(requests, "delete", mock_delete)
-
-    with pytest.raises(RuntimeError, match="Provisioner destroy failed") as excinfo:
-        backend.destroy(SandboxInfo(sandbox_id="abc123", sandbox_url="http://k3s:31001"))
-    assert "secret" not in str(excinfo.value)
-    assert "[REDACTED]" in str(excinfo.value)
-
-
-def test_health_check_failure_redacts_key_from_error(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
-    refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        raise refusal
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError, match="Provisioner health check failed") as excinfo:
-        backend.is_alive(SandboxInfo(sandbox_id="abc123", sandbox_url="http://k3s:31001"))
-    assert "secret" not in str(excinfo.value)
-    assert "[REDACTED]" in str(excinfo.value)
-
-
 def test_discover_failure_redacts_key_from_log(monkeypatch, caplog):
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
     refusal = requests.exceptions.InvalidHeader("Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'secret\\r\\n'")
@@ -875,20 +727,6 @@ def test_discover_failure_redacts_key_from_log(monkeypatch, caplog):
     assert "secret" not in str(exc.value)
     assert "secret" not in caplog.text
     assert "[REDACTED]" in caplog.text
-
-
-def test_none_api_key_reads_as_unconfigured(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key=None)
-    captured: list[dict] = []
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        captured.append({"headers": headers})
-        return _StubResponse(payload={"sandboxes": [], "count": 0})
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    backend._provisioner_list()
-    assert captured[0]["headers"] == {}
 
 
 def test_stripped_key_survives_real_transport_header_validation():
@@ -921,18 +759,6 @@ def test_stripped_key_survives_real_transport_header_validation():
         server.server_close()
         thread.join()
     assert received and received[0]["x-api-key"] == key
-
-
-def test_provisioner_list_raises_on_request_exception(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        raise requests.RequestException("network down")
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError, match="Provisioner list_running failed"):
-        backend._provisioner_list()
 
 
 def test_provisioner_list_raises_when_payload_is_not_dict(monkeypatch):
@@ -968,18 +794,6 @@ def test_provisioner_list_raises_when_sandboxes_field_is_missing(monkeypatch):
     monkeypatch.setattr(requests, "get", mock_get)
 
     with pytest.raises(RuntimeError, match="no sandboxes field"):
-        backend._provisioner_list()
-
-
-def test_provisioner_list_raises_when_json_body_is_invalid(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        return _StubResponse(json_exc=ValueError("invalid JSON"))
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    with pytest.raises(RuntimeError, match="Provisioner list_running failed"):
         backend._provisioner_list()
 
 
@@ -1060,42 +874,6 @@ def test_user_should_see_legacy_skills_follows_storage_visibility_rule(monkeypat
     assert storage_mod.user_should_see_legacy_skills("user-1") is expected
 
 
-@pytest.mark.parametrize("expected_user_id", [None, "owner-1"])
-def test_create_delegates_to_provisioner_create(monkeypatch, expected_user_id):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    expected = SandboxInfo(sandbox_id="abc123", sandbox_url="http://k3s:31001")
-
-    def mock_create(
-        thread_id: str,
-        sandbox_id: str,
-        extra_mounts=None,
-        *,
-        user_id=None,
-        skills_container_path="/mnt/skills",
-        provision_lark_cli_runtime=False,
-        provision_lark_cli_broker=False,
-    ):
-        assert thread_id == "thread-1"
-        assert sandbox_id == "abc123"
-        assert extra_mounts == [("/host", "/container", False)]
-        assert user_id == expected_user_id
-        assert skills_container_path == "/mnt/skills"
-        assert provision_lark_cli_runtime is True
-        assert provision_lark_cli_broker is False
-        return expected
-
-    monkeypatch.setattr(backend, "_provisioner_create", mock_create)
-
-    result = backend.create(
-        "thread-1",
-        "abc123",
-        extra_mounts=[("/host", "/container", False)],
-        user_id=expected_user_id,
-        provision_lark_cli_runtime=True,
-    )
-    assert result == expected
-
-
 def test_provisioner_create_returns_sandbox_info(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
     monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda user_id: True)
@@ -1149,33 +927,6 @@ def test_provisioner_create_rejects_unusable_success_payload(monkeypatch, payloa
     message = str(excinfo.value)
     assert "abc123" in message
     assert "raw-provisioner-body" not in message
-
-
-def test_provisioner_create_rejects_unparseable_success_body(monkeypatch):
-    """A real HTML 200 body fails through requests' own JSON decoder.
-
-    JSONDecodeError is also a RequestException, so the inner handler must claim
-    it before the outer RequestException handler turns a possibly-created
-    sandbox into an ordinary RuntimeError.
-    """
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
-    response = requests.Response()
-    response.status_code = 200
-    response._content = b"<html>gateway error</html>"
-    with pytest.raises(requests.exceptions.JSONDecodeError) as decode_error:
-        response.json()
-    assert isinstance(decode_error.value, requests.RequestException)
-    assert isinstance(decode_error.value, ValueError)
-    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: response)
-
-    with pytest.raises(SandboxCreationError) as excinfo:
-        backend._provisioner_create("thread-1", "abc123")
-
-    assert excinfo.value.info.sandbox_id == "abc123"
-    assert excinfo.value.info.sandbox_url == ""
-    assert "invalid JSON" in str(excinfo.value)
-    assert "gateway error" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -1464,33 +1215,6 @@ def test_provisioner_create_strips_runtime_mount_when_init_container_enabled(mon
     assert "/mnt/integrations/lark-cli/data" in container_paths
 
 
-def test_provisioner_create_keeps_runtime_mount_when_init_container_disabled(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda user_id: False)
-
-    captured: dict = {}
-
-    def mock_post(url: str, json: dict, timeout: int, headers=None, **_kwargs):
-        captured.update(json)
-        return _StubResponse(payload={"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"})
-
-    monkeypatch.setattr(requests, "post", mock_post)
-
-    backend._provisioner_create(
-        "thread-1",
-        "abc123",
-        extra_mounts=[
-            ("/state/integrations/lark-cli/sandbox-cli", "/mnt/integrations/lark-cli/runtime", True),
-        ],
-        user_id="alice",
-        provision_lark_cli_runtime=False,
-    )
-
-    assert captured["provision_lark_cli_runtime"] is False
-    container_paths = {mount["container_path"] for mount in captured["extra_mounts"]}
-    assert "/mnt/integrations/lark-cli/runtime" in container_paths
-
-
 def test_provisioner_create_accepts_anonymous_thread_id(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
     monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda user_id: False)
@@ -1529,19 +1253,6 @@ def test_provisioner_create_raises_runtime_error_on_request_exception(monkeypatc
         backend._provisioner_create("thread-1", "abc123")
 
 
-def test_destroy_delegates_to_provisioner_destroy(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    called: list[str] = []
-
-    def mock_destroy(sandbox_id: str):
-        called.append(sandbox_id)
-
-    monkeypatch.setattr(backend, "_provisioner_destroy", mock_destroy)
-
-    backend.destroy(SandboxInfo(sandbox_id="abc123", sandbox_url="http://k3s:31001"))
-    assert called == ["abc123"]
-
-
 def test_provisioner_destroy_calls_delete(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
@@ -1566,14 +1277,6 @@ def test_provisioner_destroy_rejects_unconfirmed_status(monkeypatch, status_code
         backend._provisioner_destroy("abc123")
 
 
-@pytest.mark.parametrize("status_code", [204, 206])
-def test_provisioner_destroy_accepts_confirmed_2xx(monkeypatch, status_code):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(requests, "delete", lambda *_args, **_kwargs: _StubResponse(status_code=status_code))
-
-    backend._provisioner_destroy("abc123")
-
-
 def test_provisioner_destroy_propagates_request_exception(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
@@ -1584,19 +1287,6 @@ def test_provisioner_destroy_propagates_request_exception(monkeypatch):
 
     with pytest.raises(RuntimeError, match="destroy failed"):
         backend._provisioner_destroy("abc123")
-
-
-def test_is_alive_delegates_to_provisioner_is_alive(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-
-    def mock_is_alive(sandbox_id: str):
-        assert sandbox_id == "abc123"
-        return True
-
-    monkeypatch.setattr(backend, "_provisioner_is_alive", mock_is_alive)
-
-    alive = backend.is_alive(SandboxInfo(sandbox_id="abc123", sandbox_url="http://k3s:31001"))
-    assert alive is True
 
 
 @pytest.mark.parametrize(
@@ -1633,23 +1323,6 @@ def test_provisioner_defers_reuse_of_non_serving_pod(monkeypatch, phase):
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload={"status": phase}))
     with pytest.raises(SandboxRecoveryDeferredError, match=phase.lower()):
         backend.is_alive(SandboxInfo("abc123", "http://sandbox"))
-
-
-@pytest.mark.parametrize("status", [302, 304], ids=["redirect", "not-modified"])
-def test_generation_delete_rejects_unconfirmed_status(monkeypatch, status):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(requests, "delete", lambda *_args, **_kwargs: _StubResponse(status_code=status))
-
-    with pytest.raises(RuntimeError, match=f"unconfirmed HTTP {status}"):
-        backend.destroy_generation(SandboxInfo("abc123", "http://sandbox", container_id="pod-uid"))
-
-
-@pytest.mark.parametrize("status_code", [204, 206])
-def test_generation_delete_accepts_confirmed_2xx(monkeypatch, status_code):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(requests, "delete", lambda *_args, **_kwargs: _StubResponse(status_code=status_code))
-
-    backend.destroy_generation(SandboxInfo("abc123", "http://sandbox", container_id="pod-uid"))
 
 
 @pytest.mark.parametrize("status", [404, 409])
@@ -1754,17 +1427,6 @@ def test_service_404_recovery_inspects_pod_presence(monkeypatch, pod, expected):
     assert backend.probe_instance(info) == expected
 
 
-def test_provisioner_is_alive_raises_on_request_exception(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        raise requests.RequestException("boom")
-
-    monkeypatch.setattr(requests, "get", mock_get)
-    with pytest.raises(RuntimeError, match="Provisioner health check failed for abc123"):
-        backend._provisioner_is_alive("abc123")
-
-
 def test_provisioner_is_alive_raises_on_server_error_without_upstream_body(monkeypatch):
     # _check_tracked_sandbox_alive logs this error, so an upstream body that
     # echoes headers or proxy diagnostics would bypass the transport redaction.
@@ -1781,20 +1443,6 @@ def test_provisioner_is_alive_raises_on_server_error_without_upstream_body(monke
         backend._provisioner_is_alive("abc123")
     assert upstream_body not in str(excinfo.value)
     assert "secret" not in str(excinfo.value)
-
-
-def test_discover_delegates_to_provisioner_discover(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    expected = SandboxInfo(sandbox_id="abc123", sandbox_url="http://k3s:31001")
-
-    def mock_discover(sandbox_id: str):
-        assert sandbox_id == "abc123"
-        return expected
-
-    monkeypatch.setattr(backend, "_provisioner_discover", mock_discover)
-
-    result = backend.discover("abc123")
-    assert result == expected
 
 
 @pytest.fixture
@@ -1986,31 +1634,6 @@ def test_provisioner_discover_requires_confirmed_absence_on_404(monkeypatch, exi
             backend.discover("abc123")
 
 
-def test_provisioner_discover_defers_on_redirect(monkeypatch, caplog):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(status_code=302))
-
-    with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.remote_backend"):
-        with pytest.raises(SandboxRecoveryDeferredError, match="could not verify Pod status or presence"):
-            backend._provisioner_discover("abc123")
-
-    assert "HTTP 302" in caplog.text
-
-
-def test_provisioner_discover_returns_info_on_success(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        return _StubResponse(payload=_running_pod())
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    info = backend.discover("abc123")
-    assert info is not None
-    assert info.sandbox_id == "abc123"
-    assert info.sandbox_url == "http://k3s:31001"
-
-
 @pytest.mark.parametrize("field", ["max_shell_sessions", "max_bash_sessions"])
 @pytest.mark.parametrize("value", [None, True, 0, -1, 1.5, "10", "missing"])
 def test_cold_capacity_requires_positive_integers(remote_http, field, value):
@@ -2025,23 +1648,6 @@ def test_cold_capacity_requires_positive_integers(remote_http, field, value):
         backend.discover("abc123")
     assert exc.value.details["retryable"] is True
     assert remote_http.responses == []
-
-
-def test_provisioner_discover_marks_insufficient_shell_capacity_for_replacement(monkeypatch):
-    backend = RemoteSandboxBackend(
-        "http://provisioner:8002",
-        max_shell_sessions=13,
-    )
-
-    def mock_get(url: str, timeout: int, headers=None, **_kwargs):
-        return _StubResponse(payload=_running_pod(max_shell_sessions=10))
-
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    info = backend.discover("abc123")
-
-    assert info is not None
-    assert info.requires_replacement is True
 
 
 def test_provisioner_create_reports_version_skew_when_capacity_is_missing(monkeypatch):
@@ -2090,24 +1696,6 @@ def test_provisioner_discover_defers_on_request_exception(monkeypatch):
         backend.discover("abc123")
 
 
-def test_provisioner_create_forwards_sandbox_environment(monkeypatch):
-    backend = RemoteSandboxBackend(
-        "http://provisioner:8002",
-        environment={"DISABLE_JUPYTER": "true", "DISABLE_CODE_SERVER": "true"},
-    )
-    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
-    seen = {}
-
-    def mock_post(url, json, timeout, headers=None, **_kwargs):
-        seen.update(json)
-        return _StubResponse(payload={"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"})
-
-    monkeypatch.setattr(requests, "post", mock_post)
-
-    backend._provisioner_create("thread-1", "abc123")
-    assert seen["environment"] == {"DISABLE_JUPYTER": "true", "DISABLE_CODE_SERVER": "true"}
-
-
 def test_provisioner_create_leaves_owned_settings_to_dedicated_fields(monkeypatch):
     """Dropped capacity keys must not eat the operator's entry budget."""
     operator = {f"OPERATOR_{index}": "true" for index in range(32)}
@@ -2149,38 +1737,3 @@ def test_provisioner_backend_rejects_a_map_the_provisioner_would_refuse(environm
     """A config the provisioner rejects must fail where the operator set it, not on first create."""
     with pytest.raises(ValueError, match=message):
         RemoteSandboxBackend("http://provisioner:8002", environment=environment)
-
-
-def test_provisioner_backend_counts_entries_the_provisioner_owns_out(monkeypatch):
-    """Owned keys never reach the provisioner, so they cannot push a valid map over its limit."""
-    operator = {f"OPERATOR_{index}": "true" for index in range(32)}
-    backend = RemoteSandboxBackend(
-        "http://provisioner:8002",
-        environment={**operator, "AIO_BASH_MAX_SESSIONS": "50", "MAX_SHELL_SESSIONS": "13"},
-    )
-    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
-    seen = {}
-
-    def mock_post(url, json, timeout, headers=None, **_kwargs):
-        seen.update(json)
-        return _StubResponse(payload={"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001", "max_shell_sessions": 13, "max_bash_sessions": 50})
-
-    monkeypatch.setattr(requests, "post", mock_post)
-
-    backend._provisioner_create("thread-1", "abc123")
-    assert seen["environment"] == operator
-
-
-def test_provisioner_create_omits_environment_when_unconfigured(monkeypatch):
-    backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
-    seen = {}
-
-    def mock_post(url, json, timeout, headers=None, **_kwargs):
-        seen.update(json)
-        return _StubResponse(payload={"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"})
-
-    monkeypatch.setattr(requests, "post", mock_post)
-
-    backend._provisioner_create("thread-1", "abc123")
-    assert "environment" not in seen

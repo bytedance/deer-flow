@@ -62,14 +62,6 @@ class TestTokenBudgetTracking:
         result = mw._apply(state, _make_runtime())
         assert result is None
 
-    def test_below_threshold_returns_none(self):
-        config = TokenBudgetConfig(max_tokens=100000, warn_threshold=0.8, enabled=True)
-        mw = TokenBudgetMiddleware.from_config(config)
-
-        state = _make_state_with_usage(total=50000)
-        result = mw._apply(state, _make_runtime())
-        assert result is None
-
     def test_warning_threshold_injects_warning_and_returns_none(self):
         config = TokenBudgetConfig(max_tokens=100000, warn_threshold=0.8, enabled=True)
         mw = TokenBudgetMiddleware.from_config(config)

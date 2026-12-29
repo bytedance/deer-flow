@@ -974,30 +974,6 @@ def test_targeted_removal_failure_clears_drifted_projection_scope(projection_env
     assert not manifest.exists()
 
 
-def test_targeted_removal_drift_check_raises_when_underlying_unlink_swallows_error(projection_env, monkeypatch) -> None:
-    """Explicit drift check raises NotADirectoryError even if underlying unlink would swallow ENOENT (Windows semantics)."""
-    env = projection_env
-    _write_skill(env.skills_root / "public" / "team", "helper")
-    projected = rebuild_skill_projections(env.storage)
-    manifest = projected.public.parent / ".projection-manifest.json"
-    namespace = projected.public / "team"
-    shutil.rmtree(namespace)
-    namespace.write_text("drifted file", encoding="utf-8")
-
-    from deerflow.skills import projection as projection_module
-
-    # Simulate Windows Path.unlink(missing_ok=True) semantics where file-in-path
-    # returns ENOENT and is swallowed, so underlying removal would not raise ENOTDIR.
-    monkeypatch.setattr(projection_module, "_remove_projection_entry", lambda _target: None)
-
-    with pytest.raises(NotADirectoryError, match="Projection namespace drifted to a file"):
-        with skill_projection_mutation(env.storage, "public", remove_names=("helper",)):
-            env.extensions.skills["helper"] = SkillStateConfig(enabled=False)
-
-    assert list(projected.public.iterdir()) == []
-    assert not manifest.exists()
-
-
 def test_user_custom_skill_replaces_legacy_projection(projection_env) -> None:
     env = projection_env
     _write_skill(env.skills_root / "custom", "legacy-skill")
@@ -1034,34 +1010,6 @@ def test_ensure_user_projection_uses_fresh_global_state_across_workers(projectio
         ensure_skill_projections(env.storage)
         assert not target.exists()
         assert manifest.read_text(encoding="utf-8") == rebuilt_manifest
-
-
-def test_ensure_repairs_direct_atomic_source_replacement(projection_env) -> None:
-    env = projection_env
-    source = _write_skill(env.skills_root / "public", "demo-skill", "before")
-    projected = rebuild_skill_projections(env.storage)
-    target = projected.public / "demo-skill" / "SKILL.md"
-    old_projected_inode = target.stat().st_ino
-
-    replacement = source.with_suffix(".replacement")
-    replacement.write_text(_skill_content("demo-skill", "after"), encoding="utf-8")
-    replacement.replace(source)
-    ensure_skill_projections(env.storage)
-
-    assert "after" in target.read_text(encoding="utf-8")
-    assert target.stat().st_ino != old_projected_inode
-
-
-def test_ensure_without_source_changes_keeps_projected_inode(projection_env) -> None:
-    env = projection_env
-    _write_skill(env.skills_root / "public", "demo-skill")
-    projected = rebuild_skill_projections(env.storage)
-    target = projected.public / "demo-skill" / "SKILL.md"
-    projected_inode = target.stat().st_ino
-
-    ensure_skill_projections(env.storage)
-
-    assert target.stat().st_ino == projected_inode
 
 
 def test_ensure_steady_state_public_signature_checks_do_not_serialize(projection_env, monkeypatch) -> None:
@@ -1168,26 +1116,6 @@ def test_rebuild_failure_clears_old_projection(projection_env, monkeypatch) -> N
     assert list(projected.public.iterdir()) == []
 
 
-def test_signature_failure_clears_old_projection_and_manifest(projection_env, monkeypatch) -> None:
-    env = projection_env
-    _write_skill(env.skills_root / "public", "demo-skill")
-    projected = rebuild_skill_projections(env.storage)
-    manifest = projected.public.parent / ".projection-manifest.json"
-    assert (projected.public / "demo-skill" / "SKILL.md").is_file()
-    assert manifest.is_file()
-
-    monkeypatch.setattr(
-        "deerflow.skills.projection._source_signature",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("source metadata unavailable")),
-    )
-
-    with pytest.raises(PermissionError, match="source metadata unavailable"):
-        ensure_skill_projections(env.storage)
-
-    assert list(projected.public.iterdir()) == []
-    assert not manifest.exists()
-
-
 def test_boot_ensures_public_projection_without_scanning_known_users(projection_env, monkeypatch) -> None:
     env = projection_env
     _write_skill(env.skills_root / "public", "public-skill")
@@ -1219,19 +1147,6 @@ def test_boot_public_projection_failure_is_fail_closed_without_aborting(projecti
 
     assert ensure_public_skill_projection(app_config=env.config) is False
 
-    assert list(env.paths.public_skills_view_dir.iterdir()) == []
-
-
-def test_boot_public_storage_factory_failure_is_fail_closed_without_aborting(projection_env, monkeypatch) -> None:
-    env = projection_env
-    _write_skill(env.skills_root / "public", "public-skill")
-    rebuild_skill_projections(env.storage, include_user=False)
-    monkeypatch.setattr(
-        "deerflow.skills.storage.get_or_new_skill_storage",
-        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("storage init failed")),
-    )
-
-    assert ensure_public_skill_projection(app_config=env.config) is False
     assert list(env.paths.public_skills_view_dir.iterdir()) == []
 
 

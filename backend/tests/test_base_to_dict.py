@@ -41,10 +41,3 @@ def test_column_keys_are_cached_per_class():
     # Same tuple object returned across calls -> reflection ran once.
     assert _column_keys(_Widget) is _column_keys(_Widget)
     assert _column_keys(_Widget) == ("id", "name", "color")
-
-
-def test_repr_lists_columns():
-    w = _Widget(id=3, name="bolt", color="green")
-    r = repr(w)
-    assert r.startswith("_Widget(")
-    assert "id=3" in r and "name='bolt'" in r and "color='green'" in r

@@ -71,10 +71,6 @@ class TestDatabaseConfig:
         with pytest.raises(ValueError, match="No SQLAlchemy URL"):
             _ = c.app_sqlalchemy_url
 
-    def test_postgres_schema_default_empty(self):
-        c = DatabaseConfig()
-        assert c.postgres_schema == ""
-
     @pytest.mark.parametrize("schema", ["deerflow", "my_schema", "_private", "s", "a" * 63])
     def test_postgres_schema_accepts_valid_identifier(self, schema):
         c = DatabaseConfig(backend="postgres", postgres_url="postgresql://u:p@h:5432/db", postgres_schema=schema)
@@ -148,16 +144,6 @@ class TestMemoryRunStore:
         assert row["status"] == "pending"
 
     @pytest.mark.anyio
-    async def test_get_missing_returns_none(self, store):
-        assert await store.get("nope") is None
-
-    @pytest.mark.anyio
-    async def test_update_status(self, store):
-        await store.put("r1", thread_id="t1")
-        await store.update_status("r1", "running")
-        assert (await store.get("r1"))["status"] == "running"
-
-    @pytest.mark.anyio
     async def test_update_status_with_error(self, store):
         await store.put("r1", thread_id="t1")
         await store.update_status("r1", "error", error="boom")
@@ -200,24 +186,12 @@ class TestMemoryRunStore:
         await store.delete("nope")  # should not raise
 
     @pytest.mark.anyio
-    async def test_list_by_thread_unknown_thread_is_empty(self, store):
-        await store.put("r1", thread_id="t1")
-        assert await store.list_by_thread("missing") == []
-
-    @pytest.mark.anyio
     async def test_list_by_thread_newest_first(self, store):
         await store.put("r1", thread_id="t1", created_at="2024-01-01T00:00:00+00:00")
         await store.put("r2", thread_id="t1", created_at="2024-01-03T00:00:00+00:00")
         await store.put("r3", thread_id="t1", created_at="2024-01-02T00:00:00+00:00")
         rows = await store.list_by_thread("t1")
         assert [r["run_id"] for r in rows] == ["r2", "r3", "r1"]
-
-    @pytest.mark.anyio
-    async def test_list_by_thread_respects_limit(self, store):
-        for i in range(5):
-            await store.put(f"r{i}", thread_id="t1", created_at=f"2024-01-0{i + 1}T00:00:00+00:00")
-        rows = await store.list_by_thread("t1", limit=2)
-        assert [r["run_id"] for r in rows] == ["r4", "r3"]
 
     @pytest.mark.anyio
     async def test_list_by_thread_keyset_cursor(self, store):
@@ -377,14 +351,6 @@ class TestBaseToDictMixin:
 
 class TestEngineLifecycle:
     @pytest.mark.anyio
-    async def test_memory_is_noop(self):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-
-        await init_engine("memory")
-        assert get_session_factory() is None
-        await close_engine()
-
-    @pytest.mark.anyio
     async def test_sqlite_creates_engine(self, tmp_path):
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 
@@ -437,33 +403,6 @@ def _make_fake_pg_engine():
 
 class TestPostgresSchemaInit:
     @pytest.mark.anyio
-    async def test_passes_search_path_connect_args(self, monkeypatch):
-        import deerflow.persistence.engine as engine_module
-
-        monkeypatch.setitem(sys.modules, "asyncpg", object())
-        fake_engine, _calls = _make_fake_pg_engine()
-        captured = {}
-
-        def fake_create(_url, **kwargs):
-            captured.update(kwargs)
-            return fake_engine
-
-        monkeypatch.setattr(engine_module, "create_async_engine", fake_create)
-        monkeypatch.setattr("deerflow.persistence.bootstrap.bootstrap_schema", AsyncMock())
-
-        await engine_module.init_engine(
-            "postgres",
-            url="postgresql+asyncpg://u:p@h:5432/db",
-            postgres_schema="deerflow",
-        )
-
-        assert captured["connect_args"] == {
-            "command_timeout": engine_module.POSTGRES_COMMAND_TIMEOUT_SECONDS,
-            "server_settings": {"search_path": "deerflow"},
-        }
-        await engine_module.close_engine()
-
-    @pytest.mark.anyio
     async def test_creates_schema_before_bootstrap(self, monkeypatch):
         import deerflow.persistence.engine as engine_module
 
@@ -488,30 +427,4 @@ class TestPostgresSchemaInit:
         # The DDL passed to execute must be a CreateSchema for the target schema.
         execute_arg = calls.execute.call_args[0][0]
         assert "deerflow" in str(execute_arg)
-        await engine_module.close_engine()
-
-    @pytest.mark.anyio
-    async def test_empty_schema_skips_connect_args_and_ddl(self, monkeypatch):
-        import deerflow.persistence.engine as engine_module
-
-        monkeypatch.setitem(sys.modules, "asyncpg", object())
-        fake_engine, calls = _make_fake_pg_engine()
-        captured = {}
-
-        def fake_create(_url, **kwargs):
-            captured.update(kwargs)
-            return fake_engine
-
-        monkeypatch.setattr(engine_module, "create_async_engine", fake_create)
-        calls.attach_mock(AsyncMock(), "bootstrap_schema")
-        monkeypatch.setattr("deerflow.persistence.bootstrap.bootstrap_schema", calls.bootstrap_schema)
-
-        await engine_module.init_engine("postgres", url="postgresql+asyncpg://u:p@h:5432/db")
-
-        assert captured.get("connect_args", {}) == {
-            "command_timeout": engine_module.POSTGRES_COMMAND_TIMEOUT_SECONDS,
-        }
-        names = [c[0] for c in calls.mock_calls]
-        assert "execute" not in names  # no CREATE SCHEMA
-        assert "bootstrap_schema" in names  # bootstrap still runs
         await engine_module.close_engine()

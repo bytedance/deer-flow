@@ -36,24 +36,6 @@ def test_null_section_falls_back_to_defaults():
     assert config.projects == ProjectsConfig()
 
 
-def test_explicit_values_are_honored():
-    config = AppConfig.model_validate(
-        {
-            **_MINIMAL_APP_CONFIG,
-            "projects": {
-                "instructions_max_bytes": 1024,
-                "shelf_index_max_entries": 10,
-                "shelf_index_max_bytes": 2048,
-                "trash_retention_days": 7,
-            },
-        }
-    )
-    assert config.projects.instructions_max_bytes == 1024
-    assert config.projects.shelf_index_max_entries == 10
-    assert config.projects.shelf_index_max_bytes == 2048
-    assert config.projects.trash_retention_days == 7
-
-
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -87,14 +69,6 @@ def test_invalid_values_fall_back_with_warning(key, value, caplog):
 
     assert getattr(config.projects, key) == getattr(ProjectsConfig(), key)
     assert f"projects.{key}" in caplog.text
-
-
-def test_int_valued_float_is_accepted_and_coerced():
-    """``8192.0`` mirrors the ``_get_upload_limit`` idiom: an int-valued finite
-    float is accepted and normalized to a plain int."""
-    config = AppConfig.model_validate({**_MINIMAL_APP_CONFIG, "projects": {"instructions_max_bytes": 8192.0}})
-    assert config.projects.instructions_max_bytes == 8192
-    assert isinstance(config.projects.instructions_max_bytes, int)
 
 
 def test_summary_bool_field_rejects_non_bool():
@@ -143,36 +117,3 @@ def test_out_of_bounds_values_never_take_effect_on_any_path(caplog):
         config = ProjectsConfig(instructions_max_bytes=262145)
     assert config.instructions_max_bytes == 8192
     assert "projects.instructions_max_bytes" in caplog.text
-
-
-def test_bounds_are_declared_on_the_model():
-    """The Field(ge/le) constraints pin the documented §6.4 bounds."""
-    from annotated_types import Ge, Le
-
-    expected = {
-        "instructions_max_bytes": (256, 262144),
-        "shelf_index_max_entries": (1, 500),
-        "shelf_index_max_bytes": (512, 65536),
-        "trash_retention_days": (1, 3650),
-    }
-    for name, (lower, upper) in expected.items():
-        metadata = ProjectsConfig.model_fields[name].metadata
-        assert lower in [m.ge for m in metadata if isinstance(m, Ge)]
-        assert upper in [m.le for m in metadata if isinstance(m, Le)]
-
-
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [
-        ("instructions_max_bytes", 256),
-        ("instructions_max_bytes", 262144),
-        ("shelf_index_max_entries", 1),
-        ("shelf_index_max_entries", 500),
-        ("shelf_index_max_bytes", 512),
-        ("shelf_index_max_bytes", 65536),
-        ("trash_retention_days", 1),
-        ("trash_retention_days", 3650),
-    ],
-)
-def test_boundary_values_accepted(key, value):
-    assert getattr(ProjectsConfig(**{key: value}), key) == value

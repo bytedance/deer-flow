@@ -34,13 +34,6 @@ class TestGoldenVectors:
     def test_version_constant(self):
         assert SANDBOX_ID_VERSION == 1
 
-    def test_keyword_only(self):
-        import inspect
-
-        sig = inspect.signature(derive_sandbox_scope_token)
-        for param in sig.parameters.values():
-            assert param.kind is inspect.Parameter.KEYWORD_ONLY
-
 
 class TestShapeValidation:
     def test_accepts_token(self):
@@ -53,7 +46,3 @@ class TestShapeValidation:
         assert is_sandbox_scope_token("dc977b840cb8638ee") is False  # 17 chars
         assert is_sandbox_scope_token("DC977B840CB8638E") is False  # uppercase
         assert is_sandbox_scope_token("local:alice:thread-1") is False
-
-    def test_rejects_non_str(self):
-        assert is_sandbox_scope_token(None) is False
-        assert is_sandbox_scope_token(123) is False

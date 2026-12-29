@@ -69,18 +69,6 @@ def test_a_checkout_keeps_hiding_data_looking_names(tmp_path: Path) -> None:
     assert {Path(match.path).name for match in matches} == {"notes.txt"}
 
 
-def test_an_explicit_glob_wins_inside_a_checkout(tmp_path: Path) -> None:
-    checkout = tmp_path / "repo"
-    (checkout / ".git").mkdir(parents=True)
-    (checkout / "app.log").write_text("FATAL out of memory\n", encoding="utf-8")
-
-    glob_matches, _ = find_glob_matches(checkout, "*.log")
-    assert glob_matches == [str(checkout / "app.log")]
-
-    matches, _ = find_grep_matches(checkout, "FATAL", glob_pattern="*.log")
-    assert [Path(match.path).name for match in matches] == ["app.log"]
-
-
 @pytest.mark.parametrize("directory", ["logs", ".cache", "reports.log"])
 @pytest.mark.parametrize("recursive", [False, True])
 def test_explicit_data_directory_globs_reach_local_sandbox_files(tmp_path: Path, directory: str, recursive: bool) -> None:

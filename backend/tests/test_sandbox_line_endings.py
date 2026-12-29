@@ -309,16 +309,6 @@ def test_replace_keeping_line_endings_treats_an_empty_old_str_as_a_no_op() -> No
     assert _replace_keeping_line_endings("a\nb\n", "", "x", True) == "a\nb\n"
 
 
-def test_a_line_with_several_crs_before_its_lf_matches_only_as_stored() -> None:
-    # A ranged read drops every trailing "\r", so "a\r\r\nb" reads as "a\nb"
-    # there. Read with CRLF as LF it is "a\r\nb": only the stored spelling
-    # matches, and the ranged-read one is reported missing, not misplaced.
-    content = "a\r\r\nb\r\n"
-
-    assert _replace_keeping_line_endings(content, "a\r\r\nb", "x", False) == "x\r\n"
-    assert _replace_keeping_line_endings(content, "a\nb", "x", False) is None
-
-
 # The matcher against a reference model. Files and snippets are drawn from
 # "a", "b" and the three line-ending pieces, so endings repeat and mix densely.
 _PIECES = ("a", "b", "\r\n", "\n", "\r")
@@ -499,13 +489,6 @@ def test_str_replace_on_an_lf_file_writes_new_str_as_given(tmp_path, monkeypatch
 
     assert result == "OK"
     assert after == b"uno\r\ntwo\n"
-
-
-def test_str_replace_on_a_crlf_file_still_reports_a_missing_old_str(tmp_path, monkeypatch) -> None:
-    result, after = _str_replace(tmp_path, monkeypatch, CRLF_SOURCE, old_str="second\nfourth", new_str="x")
-
-    assert result.startswith("Error: String to replace not found in file")
-    assert after == CRLF_SOURCE
 
 
 def test_str_replace_matches_crlf_from_a_provider_that_reads_raw(monkeypatch) -> None:

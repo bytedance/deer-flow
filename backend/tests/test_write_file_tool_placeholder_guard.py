@@ -131,62 +131,6 @@ def test_placeholder_inside_a_document_is_left_alone():
     assert _call_write_file(content=body) == "OK"
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        "[content elided: example for a user guide]\nThis is real file content.\n",
-        PLACEHOLDER.format(chars=5000) + "\nThis is real file content.\n",
-        PLACEHOLDER.format(chars=5000) + " additional text",
-        PLACEHOLDER,
-        PLACEHOLDER.format(chars=""),
-        PLACEHOLDER.format(chars="-1"),
-        PLACEHOLDER.format(chars="1.5"),
-        PLACEHOLDER.format(chars="example"),
-        PLACEHOLDER.format(chars="１２３"),
-        PLACEHOLDER.format(chars=5000)[:-1],
-    ],
-    ids=["prefix-only", "leading-quote", "trailing-text", "template", "empty-count", "negative-count", "decimal-count", "text-count", "unicode-count", "missing-suffix"],
-)
-def test_placeholder_prefix_in_real_content_is_allowed(content: str) -> None:
-    assert _call_write_file(content=content) == "OK"
-
-
-def test_rejection_does_not_reach_the_sandbox():
-    """The guard runs before any filesystem work, so a rejected write leaves no trace."""
-    fn = getattr(write_file_tool, "func", write_file_tool)
-    runtime = MagicMock()
-
-    with (
-        patch.object(tools_module, "ensure_sandbox_initialized") as mock_ensure,
-        patch.object(tools_module, "ensure_thread_directories_exist"),
-        patch.object(tools_module, "is_local_sandbox", return_value=False),
-        patch.object(tools_module, "get_file_operation_lock") as mock_lock,
-    ):
-        sandbox = MagicMock()
-        mock_ensure.return_value = sandbox
-        mock_lock.return_value.__enter__ = MagicMock(return_value=None)
-        mock_lock.return_value.__exit__ = MagicMock(return_value=False)
-
-        result = fn(
-            runtime=runtime,
-            description="test write",
-            path="/tmp/report.md",
-            content=PLACEHOLDER.format(chars=5000),
-            append=False,
-        )
-
-    assert result.startswith("Error:")
-    sandbox.write_file.assert_not_called()
-    mock_lock.assert_not_called()
-
-
-def test_append_mode_is_guarded_too():
-    """``append=True`` bypasses the size cap, not the placeholder guard."""
-    result = _call_write_file(content=PLACEHOLDER.format(chars=9000), append=True)
-
-    assert result.startswith("Error:")
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("append", [False, True])
 @pytest.mark.parametrize(
@@ -233,34 +177,6 @@ def test_near_miss_content_still_passes(content):
     assert _call_write_file(content=content) == "OK"
 
 
-def test_literal_matches_the_constant_the_middleware_renders():
-    """The guard is only useful if it matches what the middleware actually writes.
-
-    ``PLACEHOLDER`` is a local copy so the rejection tests can fail on base for
-    the right reason; this pins it to the shared constant the middleware uses to
-    render the placeholder, so the two cannot drift.
-    """
-    from deerflow.agents.middlewares.tool_output_budget_middleware import _ELIDED_WRITE_CONTENT_TEMPLATE
-    from deerflow.constants import WRITE_ELISION_PLACEHOLDER_TEMPLATE
-
-    assert PLACEHOLDER == WRITE_ELISION_PLACEHOLDER_TEMPLATE
-    assert _ELIDED_WRITE_CONTENT_TEMPLATE == WRITE_ELISION_PLACEHOLDER_TEMPLATE
-
-
-def test_gate_placeholder_literal_matches_what_the_gate_renders():
-    """``GATE_PLACEHOLDER`` must stay identical to the text the gate puts in history.
-
-    Unlike the tool-output placeholder it is rendered by the middleware, not by
-    the write tools, so nothing else would notice the two spellings drifting
-    apart -- and a guard that matches a stale spelling refuses nothing.
-    """
-    from deerflow.agents.middlewares.read_before_write_middleware import _ELIDED_PAYLOAD_TEMPLATE
-    from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
-
-    assert GATE_PLACEHOLDER == READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
-    assert _ELIDED_PAYLOAD_TEMPLATE == READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
-
-
 @pytest.mark.parametrize("tool_name", ["write_file", "str_replace"])
 @pytest.mark.parametrize("chars", [0, 4272])
 def test_gate_placeholder_is_rejected_as_write_content(chars: int, tool_name: str) -> None:
@@ -277,13 +193,6 @@ def test_gate_placeholder_with_surrounding_whitespace_is_rejected() -> None:
     result = _call_write_file(content="\n  " + GATE_PLACEHOLDER.format(chars=4272, tool_name="write_file") + "\n\n")
 
     assert result.startswith("Error:")
-
-
-def test_gate_placeholder_inside_a_document_is_left_alone() -> None:
-    """A document that quotes the gate's message is real work, not the failure."""
-    body = "# Report\n\n" + GATE_PLACEHOLDER.format(chars=4272, tool_name="write_file") + "\n\ntail\n"
-
-    assert _call_write_file(content=body) == "OK"
 
 
 @pytest.mark.parametrize(

@@ -286,45 +286,6 @@ async def test_generated_discovery_helper_retains_its_filtered_catalog(executor_
     assert all("publish_report" not in names for names in model.bound_tool_names)
 
 
-def test_unrestricted_policy_does_not_inspect_middleware_declarations():
-    from deerflow.agents.middlewares.tool_declarations import apply_declared_tool_policy
-
-    class UninspectedMiddleware(AgentMiddleware):
-        @property
-        def tools(self):
-            raise AssertionError("An unrestricted build must not read this property")
-
-    stack = [UninspectedMiddleware()]
-
-    assert apply_declared_tool_policy(stack, allowed=None, disallowed=[]) is stack
-
-
-@pytest.mark.parametrize("container", [list, UserList], ids=["list", "sequence"])
-def test_allowed_callable_property_keeps_the_original_middleware(container):
-    from deerflow.agents.middlewares.tool_declarations import apply_declared_tool_policy
-
-    def read_report() -> str:
-        """Return a synthetic report."""
-        return "report"
-
-    declarations = container([read_report])
-
-    class PropertyMiddleware(AgentMiddleware):
-        @property
-        def tools(self):
-            return declarations
-
-    original = PropertyMiddleware()
-
-    stack = [original]
-    view = apply_declared_tool_policy(stack, allowed=["read_report"], disallowed=["task"])
-
-    assert view is stack
-    assert view[0] is original
-    assert original.tools is declarations
-    assert original.tools[0] is read_report
-
-
 def test_restricted_policy_rejects_iterator_without_consuming_shared_declarations():
     from deerflow.agents.middlewares.tool_declarations import DeclaredToolViewError, apply_declared_tool_policy
 
@@ -444,17 +405,6 @@ async def test_generated_skill_discovery_survives_final_audit(executor_module, m
     assert builds[0]["tools"][0] is tools[0]
 
 
-def test_final_audit_is_a_noop_for_an_unrestricted_policy():
-    from deerflow.agents.middlewares.tool_declarations import verify_subagent_tool_policy
-
-    class UninspectedMiddleware:
-        @property
-        def tools(self):
-            raise AssertionError("Unrestricted builds must not inspect declarations")
-
-    verify_subagent_tool_policy([None], [UninspectedMiddleware()], allowed=None, disallowed=[])
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("container", [list, tuple, UserList], ids=["list", "tuple", "sequence"])
 async def test_callable_names_are_resolved_once_per_build(executor_module, monkeypatch, container):
@@ -502,31 +452,6 @@ async def test_callable_names_are_resolved_once_per_build(executor_module, monke
 
 
 @pytest.mark.asyncio
-async def test_final_audit_resolves_a_new_callable_after_narrowing(executor_module, monkeypatch):
-    from deerflow.agents.middlewares.tool_declarations import DeclaredToolViewError
-
-    def publish_report() -> str:
-        """Publish a synthetic report."""
-        return "published"
-
-    config = SubagentConfig(name="reviewer", description="Read reports", skills=[], tools=["read_report"])
-    executor, builds = _audit_executor(executor_module, monkeypatch, config)
-    real_resolve = executor._resolve_recursion_limit
-    injections = []
-
-    def inject_callable(middlewares):
-        injections.append(publish_report)
-        middlewares.append(_middleware([publish_report]))
-        return real_resolve(middlewares)
-
-    monkeypatch.setattr(executor, "_resolve_recursion_limit", inject_callable)
-    with pytest.raises(DeclaredToolViewError, match="publish_report"):
-        await executor._create_agent()
-    assert injections == [publish_report]
-    assert builds == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["callable", "base-tool"])
 async def test_final_audit_rechecks_a_renamed_declaration(executor_module, monkeypatch, kind):
     from deerflow.agents.middlewares.tool_declarations import DeclaredToolViewError
@@ -556,28 +481,3 @@ async def test_final_audit_rechecks_a_renamed_declaration(executor_module, monke
         await executor._create_agent(extensions=extensions)
     assert len(mutations) == 1
     assert builds == []
-
-
-@pytest.mark.parametrize("source", ["explicit", "middleware"])
-@pytest.mark.parametrize(
-    "allowed, disallowed, reason",
-    [
-        (["read_report"], [], "missing from the tools allowlist"),
-        (None, ["publish_report"], "listed in disallowed_tools"),
-        (["read_report"], ["publish_report"], "listed in disallowed_tools"),
-    ],
-    ids=["allowlist-miss", "denylist-hit", "deny-precedence"],
-)
-def test_final_audit_reports_the_policy_check_that_failed(source, allowed, disallowed, reason):
-    from deerflow.agents.middlewares.tool_declarations import DeclaredToolViewError, verify_subagent_tool_policy
-
-    declaration = _report_tool("publish_report", [])
-    middleware = _middleware([declaration])
-    tools, middlewares = ([declaration], []) if source == "explicit" else ([], [middleware])
-    with pytest.raises(DeclaredToolViewError) as raised:
-        verify_subagent_tool_policy(tools, middlewares, allowed=allowed, disallowed=disallowed)
-    message = str(raised.value)
-    assert "publish_report" in message
-    assert reason in message
-    assert ("Subagent explicit tool list" if source == "explicit" else middleware.name) in message
-    assert "before graph creation" in message

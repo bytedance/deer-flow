@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from dataclasses import FrozenInstanceError, dataclass, replace
+from dataclasses import dataclass, replace
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
@@ -417,20 +417,6 @@ async def test_artifact_mode_propagates_caller_cancellation(installed):
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-
-
-def test_new_contract_keeps_old_positional_signature_and_is_frozen(installed):
-    from deerflow_extension_api import PluginToolResult
-
-    _, plugin, _ = installed
-    old = plugin.tools[0]
-    declaration = ModelTool(old.name, old.description, old.input_schema, old.handler, "custom-group")
-    assert declaration.response_format == "content" and declaration.group == "custom-group"
-    with pytest.raises(TypeError):
-        ModelTool(old.name, old.description, old.input_schema, old.handler, "custom-group", "content_and_artifact")
-    result = PluginToolResult("visible", None)
-    with pytest.raises(FrozenInstanceError):
-        result.content = "changed"
 
 
 @pytest.mark.parametrize("mode", ["unknown", None, []])

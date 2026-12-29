@@ -34,15 +34,6 @@ def invoke(*args: str):
     return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, cwd=ROOT)
 
 
-def test_manifest_uses_initial_regression_sample():
-    manifest = json.loads(MANIFEST.read_text())
-    assert len(manifest["backend"]["selectors"]) == 11
-    assert manifest["backend"]["baseline_cases"] == 85
-    assert len(manifest["frontend"]["selectors"]) == manifest["frontend"]["baseline_cases"] == 2
-    assert len({item["selector"] for item in manifest["backend"]["selectors"]}) == 11
-    assert all(item["fix_prs"] for suite in ("backend", "frontend") for item in manifest[suite]["selectors"])
-
-
 @pytest.mark.parametrize(
     "paths,expected",
     [

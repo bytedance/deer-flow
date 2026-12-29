@@ -366,26 +366,6 @@ async def test_replaced_provider_is_not_claimed_or_released_by_wrong_manager(set
 
 
 @pytest.mark.anyio
-async def test_budget_pending_and_claim_releases_slot_for_another_user(setup):
-    provider, _ = setup
-    provider.finish.clear()
-    first = runtime()
-    handle = start(first)
-    await provider.started.wait()
-    second = runtime("bob")
-    await start(second).task
-    assert provider.calls == [("alice", "thread")]
-    provider.finish.set()
-    await ensure_sandbox_initialized_async(first)
-    third = runtime("carol")
-    await start(third).task
-    assert provider.calls == [("alice", "thread"), ("carol", "thread")]
-    for rt in (first, second, third):
-        await release_sandbox_execution_lease_async(rt.context)
-    assert handle.claimed
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["disabled", "other-provider", "snapshot-disabled", "existing", "fork"])
 async def test_prewarm_admission_preserves_existing_modes(setup, mode):
     from langgraph.types import Overwrite

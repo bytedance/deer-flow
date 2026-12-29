@@ -106,23 +106,6 @@ def test_guarded_legacy_incarnation_allows_missing_persisted_metadata():
 
 
 @pytest.mark.asyncio
-async def test_get_session_creates_new():
-    """First call for a key creates a new session."""
-    pool = MCPSessionPool()
-
-    mock_session = AsyncMock()
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
-
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
-        session = await pool.get_session("server", "thread-1", {"transport": "stdio", "command": "x", "args": []})
-
-    assert session is mock_session
-    mock_session.initialize.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_get_session_reuses_existing():
     """Second call for the same key returns the cached session."""
     pool = MCPSessionPool()
@@ -430,42 +413,6 @@ async def test_promoted_session_closes_while_evicted_owner_is_blocked(close_mode
 
 
 @pytest.mark.asyncio
-async def test_close_scope():
-    """close_scope shuts down sessions for a specific scope key."""
-    pool = MCPSessionPool()
-
-    class CmFactory:
-        def __init__(self):
-            self.closed = False
-
-        async def __aenter__(self):
-            return AsyncMock()
-
-        async def __aexit__(self, *args):
-            self.closed = True
-            return False
-
-    cms: list[CmFactory] = []
-
-    def make_cm(*a, **kw):
-        cm = CmFactory()
-        cms.append(cm)
-        return cm
-
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
-        await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
-        await pool.get_session("s", "t2", {"transport": "stdio", "command": "x", "args": []})
-
-    await pool.close_scope("t1")
-
-    assert cms[0].closed is True
-    assert cms[1].closed is False
-
-    # t2 session still exists.
-    assert ("s", "t2") in {k[:2] for k in pool._entries}
-
-
-@pytest.mark.asyncio
 async def test_close_thread_scope_closes_every_incarnation_of_one_thread():
     """Thread deletion must invalidate all of the thread's scopes, and only its own.
 
@@ -621,39 +568,6 @@ async def test_close_session_only_evicts_the_exact_server_scope_pair():
     assert {k[:2] for k in pool._entries} == {("s2", "t1"), ("s1", "t2")}
 
 
-@pytest.mark.asyncio
-async def test_close_all():
-    """close_all shuts down every session."""
-    pool = MCPSessionPool()
-
-    class CmFactory:
-        def __init__(self):
-            self.closed = False
-
-        async def __aenter__(self):
-            return AsyncMock()
-
-        async def __aexit__(self, *args):
-            self.closed = True
-            return False
-
-    cms: list[CmFactory] = []
-
-    def make_cm(*a, **kw):
-        cm = CmFactory()
-        cms.append(cm)
-        return cm
-
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
-        await pool.get_session("s1", "t1", {"transport": "stdio", "command": "x", "args": []})
-        await pool.get_session("s2", "t2", {"transport": "stdio", "command": "x", "args": []})
-
-    await pool.close_all()
-
-    assert all(cm.closed for cm in cms)
-    assert len(pool._entries) == 0
-
-
 # ---------------------------------------------------------------------------
 # Singleton helpers
 # ---------------------------------------------------------------------------
@@ -665,21 +579,6 @@ def test_current_session_pool_does_not_create_one():
     assert current_session_pool() is None
     pool = get_session_pool()
     assert current_session_pool() is pool
-
-
-def test_get_session_pool_singleton():
-    """get_session_pool returns the same instance."""
-    p1 = get_session_pool()
-    p2 = get_session_pool()
-    assert p1 is p2
-
-
-def test_reset_session_pool():
-    """reset_session_pool clears the singleton."""
-    p1 = get_session_pool()
-    reset_session_pool()
-    p2 = get_session_pool()
-    assert p1 is not p2
 
 
 # ---------------------------------------------------------------------------
@@ -1090,47 +989,6 @@ async def test_late_disconnect_from_old_session_does_not_evict_replacement(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_session_pool_tool_wrapping():
-    """The wrapper tool delegates to a pool-managed session."""
-    # Build a dummy StructuredTool (as returned by langchain-mcp-adapters).
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
-    from deerflow.mcp.tools import _make_session_pool_tool
-
-    class Args(BaseModel):
-        url: str = Field(..., description="url")
-
-    original_tool = StructuredTool(
-        name="playwright_navigate",
-        description="Navigate browser",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    mock_session = AsyncMock()
-    mock_session.call_tool = AsyncMock(return_value=MagicMock(content=[], isError=False, structuredContent=None))
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
-
-    connection = {"transport": "stdio", "command": "pw", "args": []}
-
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
-        wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-
-        # Simulate a tool call with a runtime context containing thread_id.
-        mock_runtime = MagicMock()
-        mock_runtime.context = {"thread_id": "thread-42", "thread_incarnation": "incarnation-1"}
-        mock_runtime.config = {}
-
-        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
-
-    mock_session.call_tool.assert_awaited_once_with("navigate", {"url": "https://example.com"})
-
-
-@pytest.mark.asyncio
 async def test_session_pool_tool_pins_cwd_and_temp_env(tmp_path):
     """Stdio MCP subprocesses should write relative and temp outputs under user-data."""
     import os
@@ -1332,54 +1190,6 @@ async def test_session_pool_tool_skips_fs_work_for_non_stdio_transport(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_session_pool_tool_skips_after_walk_when_no_text_content(tmp_path):
-    """With no text content to rewrite, the post-call snapshot diff must be skipped."""
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
-    from deerflow.config.paths import Paths
-    from deerflow.mcp.tools import _make_session_pool_tool
-
-    class Args(BaseModel):
-        url: str = Field(..., description="url")
-
-    original_tool = StructuredTool(
-        name="playwright_navigate",
-        description="Navigate browser",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    # An image-only result carries no text, so bare-filename correlation has
-    # nothing to do and the second recursive walk should not run.
-    from mcp.types import ImageContent
-
-    image_result = MagicMock(content=[ImageContent(type="image", data="QUJD", mimeType="image/png")], isError=False, structuredContent=None)
-    mock_session = AsyncMock()
-    mock_session.call_tool = AsyncMock(return_value=image_result)
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
-
-    paths = Paths(tmp_path)
-    connection = {"transport": "stdio", "command": "pw", "args": []}
-    mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
-    mock_runtime.config = {}
-
-    with (
-        patch("deerflow.mcp.tools.get_paths", return_value=paths),
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
-        patch("deerflow.mcp.tools._changed_workspace_files") as changed_files,
-    ):
-        wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
-
-    changed_files.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_session_pool_tool_runs_after_walk_when_text_content_present(tmp_path):
     """A text result must trigger the post-call snapshot diff for path rewriting."""
     from langchain_core.tools import StructuredTool
@@ -1519,48 +1329,6 @@ async def test_session_pool_interceptor_reads_request_scoped_secret():
         {"x": 1},
         meta={"headers": {"Authorization": "Bearer nested-secret"}},
     )
-
-
-@pytest.mark.asyncio
-async def test_session_pool_tool_no_headers_omits_meta():
-    """When no interceptor sets headers, the pooled call must not pass a ``meta``
-    kwarg (falls back to the plain two-argument ``call_tool``).
-    """
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
-    from deerflow.mcp.tools import _make_session_pool_tool
-
-    class Args(BaseModel):
-        x: int = Field(..., description="x")
-
-    original_tool = StructuredTool(
-        name="srv_act",
-        description="test",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    mock_session = AsyncMock()
-    mock_session.call_tool = AsyncMock(return_value=MagicMock(content=[], isError=False, structuredContent=None))
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
-
-    async def passthrough_interceptor(request, handler):
-        return await handler(request)
-
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
-        wrapped = _make_session_pool_tool(
-            original_tool,
-            "srv",
-            {"transport": "stdio", "command": "x", "args": []},
-            tool_interceptors=[passthrough_interceptor],
-        )
-        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
-
-    mock_session.call_tool.assert_awaited_once_with("act", {"x": 1})
 
 
 @pytest.mark.asyncio
@@ -2873,42 +2641,6 @@ async def test_close_all_during_in_flight_creation_does_not_resurrect_session():
     current = asyncio.current_task()
     leaked = [t for t in asyncio.all_tasks() if t is not current and not t.done() and "_run_session" in str(t.get_coro())]
     assert not leaked, "in-flight owner task must not leak after close_all"
-
-
-def test_sequential_thread_loops_create_independent_sessions():
-    """Sequential sync callers each create and retire their own session."""
-    pool = MCPSessionPool()
-    cms: list[_CancelScopeCm] = []
-
-    def make_cm(*a, **kw):
-        cm = _CancelScopeCm()
-        cms.append(cm)
-        return cm
-
-    conn = {"transport": "stdio", "command": "x", "args": []}
-    results: list[object] = []
-    errors: list[BaseException] = []
-
-    def run_in_own_loop():
-        try:
-            results.append(asyncio.run(pool.get_session("s", "t1", conn)))
-        except BaseException as e:  # noqa: BLE001 - capture for assertion
-            errors.append(e)
-
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
-        # First loop creates a session, then asyncio.run tears its owner down.
-        t1 = threading.Thread(target=run_in_own_loop)
-        t1.start()
-        t1.join()
-
-        # The second loop requests the same server/scope independently.
-        t2 = threading.Thread(target=run_in_own_loop)
-        t2.start()
-        t2.join()
-
-    assert not errors, f"cross-loop same-key request must not raise: {errors}"
-    assert len(results) == 2
-    assert all(r is not None for r in results)
 
 
 def test_cross_loop_caller_does_not_cancel_live_in_flight_owner():

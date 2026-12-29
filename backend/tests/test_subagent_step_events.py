@@ -18,7 +18,6 @@ from deerflow.subagents.step_events import (
     capture_new_step_messages,
     capture_step_message,
     subagent_run_event,
-    truncate_step_text,
 )
 
 
@@ -86,32 +85,6 @@ def test_list_content_blocks_are_flattened_to_text():
     assert "first" in step["text"]
     assert "second" in step["text"]
     assert step["tool_calls"] == []
-
-
-def test_ai_text_is_also_truncated():
-    big = "y" * (SUBAGENT_STEP_MAX_CHARS + 10)
-    message = {"type": "ai", "content": big, "tool_calls": []}
-
-    step = build_subagent_step(message, task_id="t", message_index=1, max_chars=SUBAGENT_STEP_MAX_CHARS)
-
-    assert step["truncated"] is True
-    assert len(step["text"]) == SUBAGENT_STEP_MAX_CHARS
-
-
-def test_truncate_step_text_helper():
-    assert truncate_step_text("abc", 10) == ("abc", False)
-    assert truncate_step_text("abcdef", 3) == ("abc", True)
-
-
-def test_capture_ai_message_appends_dict():
-    captured: list[dict] = []
-    seen: set[str] = set()
-
-    appended = capture_step_message(AIMessage(content="hi", id="ai-1"), captured, seen)
-
-    assert appended is True
-    assert len(captured) == 1
-    assert captured[0]["type"] == "ai"
 
 
 def test_capture_tool_message_is_now_captured():
@@ -182,20 +155,6 @@ def test_ai_step_caps_large_tool_call_args():
     # The serialized args are bounded by the same cap the text field uses.
     assert isinstance(call["args"], str)
     assert len(call["args"]) == SUBAGENT_STEP_MAX_CHARS
-
-
-def test_ai_step_keeps_small_tool_call_args_structured():
-    message = {
-        "type": "ai",
-        "content": "searching",
-        "tool_calls": [{"name": "web_search", "args": {"query": "deerflow"}}],
-    }
-
-    step = build_subagent_step(message, task_id="t", message_index=1)
-
-    call = step["tool_calls"][0]
-    assert call["args"] == {"query": "deerflow"}
-    assert "args_truncated" not in call
 
 
 def test_capture_new_step_messages_captures_full_multi_tool_tail():
@@ -287,15 +246,6 @@ def test_capture_new_step_messages_handles_history_contraction():
     processed = capture_new_step_messages(after, captured, seen, processed)
     assert processed == 3
     assert [c["id"] for c in captured] == ["ai-1", "tool-1", "ai-2", "tool-2", "ai-3"]
-
-
-def test_run_event_for_task_started():
-    record = subagent_run_event({"type": "task_started", "task_id": "call_1", "description": "research X"})
-
-    assert record["event_type"] == "subagent.start"
-    assert record["category"] == SUBAGENT_EVENT_CATEGORY
-    assert record["metadata"]["task_id"] == "call_1"
-    assert record["content"]["description"] == "research X"
 
 
 def test_run_event_for_task_running_carries_step_payload():

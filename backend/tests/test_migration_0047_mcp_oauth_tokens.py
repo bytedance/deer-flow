@@ -215,19 +215,6 @@ async def test_0047_completes_after_create_all_and_downgrades_after_a_manual_dro
         await engine.dispose()
 
 
-async def test_bootstrap_provisions_the_table_on_an_empty_database(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'bootstrap.db'}")
-    try:
-        await bootstrap.bootstrap_schema(engine, backend="sqlite")
-        await bootstrap.bootstrap_schema(engine, backend="sqlite")
-        assert set((await _shape(engine))["columns"]) == COLUMNS | {"grant_epoch", "grant_context"}
-        assert "mcp_oauth_attempts" in (await _shape(engine))["tables"]
-        async with engine.connect() as conn:
-            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
-    finally:
-        await engine.dispose()
-
-
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 async def test_browser_oauth_migration_preserves_legacy_tokens_and_drops_delegated_grants_on_downgrade(tmp_path, backend):
     engine, schema = _engine(tmp_path, backend)

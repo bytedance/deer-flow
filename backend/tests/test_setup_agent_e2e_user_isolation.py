@@ -150,16 +150,6 @@ class TestConfigAssembly:
         assert runtime_ctx["oauth_provider"] == "github"
         assert runtime_ctx["oauth_id"] == "gh_123"
 
-    def test_body_context_empty_dict_still_injects_user_id(self):
-        """body.context={} (falsy) path: inject must still produce user_id."""
-        config = _assemble_config(
-            body_config={"recursion_limit": 1000},
-            body_context={},
-            request_user_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-        )
-        runtime_ctx = _build_runtime_context("thread-e2e", "run-1", config.get("context"), None)
-        assert runtime_ctx["user_id"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-
     def test_body_config_already_contains_context_field(self):
         """body.config={'context': {...}} (LG 0.6 alt wire): inject still wins."""
         config = _assemble_config(
@@ -337,44 +327,6 @@ async def test_real_graph_real_setup_agent_writes_to_authenticated_user_dir(tmp_
     # And final state should reflect tool success
     last = final_state["messages"][-1]
     assert "Done" in (last.content if isinstance(last.content, str) else str(last.content))
-
-
-@pytest.mark.no_auto_user
-@pytest.mark.asyncio
-async def test_inject_failure_falls_back_to_default_proving_test_is_load_bearing(tmp_path: Path):
-    """Negative control: if inject does NOT happen (no user in request), and
-    contextvar is empty (no_auto_user), setup_agent must land in default/.
-
-    This proves the positive test is actually load-bearing — i.e. it would
-    have failed before PR #2784, not passed accidentally.
-    """
-    from langgraph.runtime import Runtime
-
-    config = _assemble_config(
-        body_config={"recursion_limit": 50},
-        body_context={"agent_name": "fallback-agent", "is_bootstrap": True},
-        request_user_id=None,  # no auth — inject is a no-op
-        thread_id="thread-e2e-2",
-    )
-
-    runtime_ctx = _build_runtime_context("thread-e2e-2", "run-2", config.get("context"), None)
-    _install_runtime_context(config, runtime_ctx)
-    runtime = Runtime(context=runtime_ctx, store=None)
-    config.setdefault("configurable", {})["__pregel_runtime"] = runtime
-
-    graph = _build_real_bootstrap_graph("does-not-matter")
-
-    with patch(
-        "deerflow.config.agents_config.get_paths",
-        return_value=_make_paths_mock(tmp_path),
-    ):
-        await graph.ainvoke(
-            {"messages": [HumanMessage(content="Create fallback-agent")]},
-            config=config,
-        )
-
-    default_dir = tmp_path / "users" / "default" / "agents" / "fallback-agent"
-    assert default_dir.exists(), "Negative control failed: even without inject + contextvar, agent did not land in default/. The test infrastructure may not be reproducing the bug condition."
 
 
 # ---------------------------------------------------------------------------

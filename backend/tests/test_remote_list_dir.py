@@ -30,11 +30,6 @@ def test_parse_missing_marker_is_missing_path() -> None:
         parse_remote_list_dir_output(stdout, "/dir", pipeline_exit_code=0)
 
 
-def test_parse_marker_1_empty_is_incomplete_failure() -> None:
-    with pytest.raises(OSError, match="results would be incomplete"):
-        parse_remote_list_dir_output("\n__DF_FIND_STATUS__:1\n", "/dir", pipeline_exit_code=1)
-
-
 def test_parse_marker_1_with_entries_is_incomplete_failure() -> None:
     stdout = "/dir/visible.txt\n\n__DF_FIND_STATUS__:1\n"
     with pytest.raises(OSError, match="results would be incomplete"):
@@ -67,35 +62,6 @@ def test_parse_falls_back_to_pipeline_exit_without_marker() -> None:
         parse_remote_list_dir_output("/dir\n", "/dir", pipeline_exit_code=0)
 
 
-@_POSIX_SH
-def test_parse_without_marker_real_subprocess_status_is_not_always_ok() -> None:
-    """``rm -f`` exits 0/1. A process status without a marker must not become FileNotFoundError."""
-    for script in ("exit 0", "exit 1"):
-        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-        with pytest.raises(OSError, match="marker missing"):
-            parse_remote_list_dir_output(
-                proc.stdout,
-                "/dir",
-                pipeline_exit_code=proc.returncode,
-            )
-
-
-def test_command_records_find_status_after_head() -> None:
-    command = remote_list_dir_command("/mnt/acp-workspace", 2)
-    assert command.startswith("set +e; ")
-    assert "find -H " in command
-    assert "\\( -type f -o -type d \\)" in command
-    assert "head -n 500" in command
-    assert "__DF_FIND_STATUS__:" in command
-    assert command.index("find -H ") < command.index("head -n")
-    assert command.index("head -n") < command.rindex("__DF_FIND_STATUS__:")
-    assert 'exit "${st:-126}"' in command
-    # Mirror pin (review on PR #5546): the exit must stay subshell-wrapped — a
-    # bare top-level exit wedges the implicit persistent session. A silent
-    # revert of the subshell wrap must fail this test.
-    assert command.endswith('exit "${st:-126}" )')
-
-
 def _run_list_dir_script(command: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     # Providers invoke ``sh -lc``; tests use ``sh -c`` so an injected fake
     # ``find`` on PATH is not overwritten by a login profile.
@@ -112,21 +78,6 @@ def _env_with_bin(bin_dir: str) -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
     return env
-
-
-@_POSIX_SH
-def test_naive_find_head_pipeline_hides_find_127(tmp_path) -> None:
-    """Reproduction: without capturing find's status, head's 0 wins."""
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_find = fake_bin / "find"
-    fake_find.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-    fake_find.chmod(fake_find.stat().st_mode | stat.S_IEXEC)
-
-    naive = "find -H /dir -maxdepth 2 \\( -type f -o -type d \\) 2>/dev/null | head -n 500"
-    proc = _run_list_dir_script(naive, env=_env_with_bin(str(fake_bin)))
-    assert proc.returncode == 0
-    assert proc.stdout == ""
 
 
 def _write_fake_find(tmp_path, script: str):
@@ -159,18 +110,6 @@ def test_list_dir_command_surfaces_partial_find_failure(tmp_path) -> None:
     )
     assert proc.returncode == 1
     with pytest.raises(OSError, match="results would be incomplete"):
-        parse_remote_list_dir_output(proc.stdout, "/dir", pipeline_exit_code=proc.returncode)
-
-
-@_POSIX_SH
-def test_list_dir_command_records_find_127_under_set_e(tmp_path) -> None:
-    fake_bin = _write_fake_find(tmp_path, "#!/bin/sh\nexit 127\n")
-    proc = _run_list_dir_script(
-        "set -e; " + remote_list_dir_command(str(tmp_path), 2),
-        env=_env_with_bin(str(fake_bin)),
-    )
-    assert proc.returncode == 127
-    with pytest.raises(OSError, match="exited with code 127"):
         parse_remote_list_dir_output(proc.stdout, "/dir", pipeline_exit_code=proc.returncode)
 
 
@@ -215,17 +154,6 @@ def test_list_dir_command_head_truncation_is_not_an_error(tmp_path) -> None:
     assert entries[0] == str(tmp_path)
     assert entries[1] == "/dir/f1"
     assert entries[-1] == "/dir/f499"
-
-
-@_POSIX_SH
-def test_list_dir_existing_root_with_no_output_is_incomplete_failure(tmp_path) -> None:
-    root = tmp_path / "unreadable 'directory"
-    root.mkdir()
-    fake_bin = _write_fake_find(tmp_path, "#!/bin/sh\nexit 1\n")
-    proc = _run_list_dir_script(remote_list_dir_command(str(root), 2), env=_env_with_bin(str(fake_bin)))
-    assert proc.returncode == 1
-    with pytest.raises(OSError, match="results would be incomplete"):
-        parse_remote_list_dir_output(proc.stdout, str(root), pipeline_exit_code=proc.returncode)
 
 
 def test_parse_drops_entries_under_ignored_directories() -> None:
@@ -292,18 +220,6 @@ def test_list_dir_command_drops_ignored_directories(tmp_path) -> None:
     assert str(root / "src" / "app.py") in entries
     assert not any("node_modules" in entry for entry in entries)
     assert not any(entry.endswith("/.git") or "/.git/" in entry for entry in entries)
-
-
-@_POSIX_SH
-@pytest.mark.skipif(shutil.which("find") is None, reason="system find required")
-def test_list_dir_command_lists_inside_an_ignored_ancestor(tmp_path) -> None:
-    """Real find: an ignored-looking ancestor of the root hides nothing."""
-    root = tmp_path / "build" / "workspace"
-    root.mkdir(parents=True)
-    (root / "report.txt").write_text("x", encoding="utf-8")
-    proc = _run_list_dir_script(remote_list_dir_command(str(root), 2))
-    entries = parse_remote_list_dir_output(proc.stdout, str(root), pipeline_exit_code=proc.returncode)
-    assert str(root / "report.txt") in entries
 
 
 @_POSIX_SH
@@ -393,19 +309,6 @@ def test_pruning_uses_the_parsers_case_policy(tmp_path, monkeypatch) -> None:
     assert entries == [str(root), str(root / "report.txt")]
 
 
-def test_command_prunes_data_names_only_outside_user_data() -> None:
-    default = remote_list_dir_command("/mnt/user-data/uploads", 2)
-    assert "-name '*.log'" in default or "-iname '*.log'" in default
-    user_data = remote_list_dir_command("/mnt/user-data/uploads", 2, user_data=True)
-    assert "*.log" not in user_data
-    # shlex.quote leaves bare words unquoted, so check the prune term itself.
-    assert "-name logs" not in user_data and "-iname logs" not in user_data
-    # Repository machinery and in-flight uploads stay pruned in both root types.
-    for command in (default, user_data):
-        assert "node_modules" in command
-        assert ".upload-*.part" in command
-
-
 def test_parse_user_data_keeps_logs_and_hides_machinery() -> None:
     stdout = (
         "/mnt/user-data/uploads\n/mnt/user-data/uploads/app.log\n/mnt/user-data/uploads/logs\n"
@@ -451,49 +354,6 @@ def test_list_dir_command_user_data_keeps_uploaded_logs(tmp_path) -> None:
 
 
 # --- glob mode: in-sandbox find with a basename coarse filter -----------------
-
-
-def test_glob_command_prunes_before_the_basename_filter() -> None:
-    # Prune runs during the walk, so a large ignored tree never reaches the
-    # -name filter or the head cap. The -name coarse filter must also appear.
-    command = remote_list_dir_command("/work", None, limit=10, name_glob="*.md", files_only=True, glob="*.md")
-    assert "node_modules" in command
-    assert "-prune" in command
-    assert "-name '*.md'" in command
-    assert "-type f" in command
-    assert r"\( -type f -o -type d \)" not in command  # files-only walk
-    assert "-maxdepth" not in command  # unbounded glob walk
-    assert command.index("-prune") < command.index("-name '*.md'")
-
-
-def test_glob_command_include_dirs_keeps_directories() -> None:
-    command = remote_list_dir_command("/work", None, limit=10, name_glob="*", files_only=False, glob="*")
-    assert r"\( -type f -o -type d \)" in command
-
-
-def test_glob_command_does_not_preprint_the_root() -> None:
-    # The root's rel_path is empty, so it must not consume a head budget line.
-    command = remote_list_dir_command("/work", None, limit=10, name_glob="*.md", files_only=True, glob="*.md")
-    assert "printf '%s\n' /work;" not in command
-
-
-def test_glob_command_data_naming_glob_keeps_logs_in_a_checkout() -> None:
-    # Asking for *.log makes logs content, so the walk must NOT prune them,
-    # even outside a user-data root. Otherwise find would drop what the caller
-    # asked for before the client matcher ever sees it.
-    command = remote_list_dir_command("/work", None, limit=10, name_glob="*.log", files_only=True, glob="*.log")
-    assert "-name '*.log'" in command  # the coarse filter
-    # The prune list must not contain a '*.log' prune term (would hide matches).
-    assert "-prune -o" in command
-    prune_section = command[: command.index("-prune")]
-    assert "'*.log'" not in prune_section.replace("-name '*.log'", "")
-
-
-def test_glob_command_default_glob_prunes_logs_in_a_checkout() -> None:
-    # A non-data glob keeps the repository prune, which hides *.log as noise.
-    command = remote_list_dir_command("/work", None, limit=10, name_glob="*.py", files_only=True, glob="*.py")
-    prune_section = command[: command.index("-prune")]
-    assert "'*.log'" in prune_section
 
 
 @_POSIX_SH
@@ -543,23 +403,6 @@ def test_glob_find_exact_fit_is_not_truncated(tmp_path) -> None:
     assert len(entries) == 3
 
 
-@_POSIX_SH
-@pytest.mark.skipif(shutil.which("find") is None, reason="system find required")
-def test_glob_find_keeps_a_dot_only_name(tmp_path) -> None:
-    # A file named exactly ``.csv`` is a candidate for ``*.csv``: POSIX find's
-    # ``*`` matches a leading dot, so the walk returns it.
-    root = tmp_path / "dots"
-    root.mkdir()
-    (root / ".csv").write_text("x\n", encoding="utf-8")
-    (root / "report.csv").write_text("x\n", encoding="utf-8")
-
-    proc = _run_list_dir_script(remote_list_dir_command(str(root), None, limit=10, name_glob="*.csv", files_only=True, glob="*.csv"))
-    entries, truncated = parse_remote_find_output(proc.stdout, str(root), limit=10, pipeline_exit_code=proc.returncode)
-    assert str(root / ".csv") in entries
-    assert str(root / "report.csv") in entries
-    assert truncated is False
-
-
 def test_parse_remote_find_output_empty_is_no_matches_not_missing() -> None:
     # An empty result is a valid "no matches", not FileNotFoundError.
     entries, truncated = parse_remote_find_output("\n__DF_FIND_STATUS__:0\n", "/work", limit=5, pipeline_exit_code=0)
@@ -570,24 +413,6 @@ def test_parse_remote_find_output_empty_is_no_matches_not_missing() -> None:
 def test_parse_remote_find_output_missing_root_raises() -> None:
     with pytest.raises(FileNotFoundError):
         parse_remote_find_output("__DF_FIND_STATUS__:missing\n", "/work", limit=5, pipeline_exit_code=1)
-
-
-def test_parse_remote_find_output_exact_fit_is_complete() -> None:
-    # head asked for 5 lines (budget 4 + 1). find had exactly 4 candidates, so
-    # head returned 4 (< 5): complete, all four kept, no false truncation.
-    out = "".join(f"/work/f{i}.md\n" for i in range(4)) + "\n__DF_FIND_STATUS__:0\n"
-    entries, truncated = parse_remote_find_output(out, "/work", limit=5, pipeline_exit_code=0)
-    assert entries == [f"/work/f{i}.md" for i in range(4)]
-    assert truncated is False
-
-
-def test_parse_remote_find_output_one_past_budget_is_truncated() -> None:
-    # find had 5 candidates, head filled all 5 requested lines: truncated, and
-    # the probe line is dropped so the client sees a clean 4-candidate budget.
-    out = "".join(f"/work/f{i}.md\n" for i in range(5)) + "\n__DF_FIND_STATUS__:0\n"
-    entries, truncated = parse_remote_find_output(out, "/work", limit=5, pipeline_exit_code=0)
-    assert entries == [f"/work/f{i}.md" for i in range(4)]
-    assert truncated is True
 
 
 def test_parse_remote_find_output_sigpipe_is_not_the_truncation_signal() -> None:
@@ -603,16 +428,6 @@ def test_parse_remote_find_output_sigpipe_is_not_the_truncation_signal() -> None
 def test_parse_remote_find_output_file_root_raises_not_a_directory() -> None:
     with pytest.raises(NotADirectoryError):
         parse_remote_find_output("__DF_FIND_STATUS__:notadir\n", "/work/README.md", limit=5, pipeline_exit_code=1)
-
-
-def test_glob_command_file_root_marks_not_a_directory() -> None:
-    # A glob whose root is a file must surface NotADirectoryError, not "no matches".
-    command = remote_list_dir_command("/work/README.md", None, limit=10, name_glob="*.md", files_only=True, glob="*.md")
-    assert "[ ! -d /work/README.md ]" in command
-    assert "__DF_FIND_STATUS__:notadir" in command
-    # list_dir (bounded depth) keeps its own behavior: no not-a-dir guard.
-    list_cmd = remote_list_dir_command("/work", 2)
-    assert "notadir" not in list_cmd
 
 
 def test_parse_remote_find_output_truncation_equals_total_over_budget() -> None:

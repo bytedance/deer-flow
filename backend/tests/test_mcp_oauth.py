@@ -865,17 +865,6 @@ def test_illegal_oauth_token_is_denied_without_leaking(monkeypatch, payload, sec
     assert "secure-http" in message
 
 
-def test_oauth_token_kept_legal_by_the_space_after_token_type_is_accepted(monkeypatch):
-    # The rendered value is the boundary, not the two fields on their own: this
-    # access_token carries leading whitespace, which the transport tolerates
-    # once it follows "Bearer ". Denying it would refuse a token the server
-    # would have accepted.
-    _token_endpoint_returns(monkeypatch, {"access_token": " leading-space-token", "token_type": "Bearer", "expires_in": 3600})
-    manager = OAuthTokenManager.from_extensions_config(_oauth_server_config())
-
-    assert asyncio.run(manager.get_authorization_header("secure-http")) == "Bearer  leading-space-token"
-
-
 def test_oauth_interceptor_denies_illegal_token_without_calling_the_handler(monkeypatch):
     _token_endpoint_returns(monkeypatch, {"access_token": "oauth-secret-abc\n", "token_type": "Bearer", "expires_in": 3600})
     config = _oauth_server_config()

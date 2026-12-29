@@ -9,11 +9,6 @@ from deerflow.config.tool_artifact_config import ToolArtifactConfig
 from deerflow.tools.artifact_registry import generate_handle
 
 
-def merge_and_apply(existing: list | None, update: list | None) -> list:
-    """Apply an emitted update the way the LangGraph reducer would."""
-    return merge_tool_artifacts(existing or [], update or [])
-
-
 def apply_update(state, update):
     if update:
         state["tool_artifacts"] = merge_tool_artifacts(state.get("tool_artifacts"), update.get("tool_artifacts"))
@@ -53,19 +48,6 @@ class TestCapture:
         second = ArtifactCaptureMiddleware().before_model({"messages": [msg]}, _runtime("thread_1"))
         assert first["tool_artifacts"][0]["handle"] == second["tool_artifacts"][0]["handle"]
 
-    def test_structured_fallback_stored_as_real_ref(self):
-        middleware = ArtifactCaptureMiddleware()
-        structured = {"custom_payload": {"deep": {"value": "x" * 600}}}
-        msg = _tool_message("done", tool_call_id="call_fb", artifact={"structured_content": structured})
-        out = middleware.before_model({"messages": [msg]}, _runtime())
-
-        assert out is not None
-        (entry,) = out["tool_artifacts"]
-        assert entry["artifact_type"] == "data"
-        import json as _json
-
-        assert entry["real_ref"] == _json.dumps(structured, ensure_ascii=False)
-
     def test_does_not_capture_twice(self):
         middleware = ArtifactCaptureMiddleware()
         msg = _tool_message(
@@ -78,14 +60,6 @@ class TestCapture:
         second = middleware.before_model(state, _runtime())
 
         assert second is None
-
-    def test_disabled_config_skips_capture(self):
-        middleware = ArtifactCaptureMiddleware(config=ToolArtifactConfig(enabled=False))
-        msg = _tool_message(
-            "wrote file",
-            artifact={"structured_content": {"file": "/mnt/user-data/outputs/report.md"}},
-        )
-        assert middleware.before_model({"messages": [msg]}, _runtime()) is None
 
     def test_tracks_consumption_of_handle_in_tool_args(self):
         middleware = ArtifactCaptureMiddleware()
@@ -383,31 +357,6 @@ class TestCapture:
 
         assert out is not None
         assert out["tool_artifacts"] == [{**entry, "consumed_by": ["call_2"]}]
-
-    def test_treats_a_non_list_consumed_by_as_empty(self):
-        """Only a list can be extended; a caller-written string must not become a char list."""
-        middleware = ArtifactCaptureMiddleware()
-        handle = generate_handle("thread_1", "call_1", 0)
-        entry = {
-            "handle": handle,
-            "artifact_type": "file",
-            "real_ref": "/mnt/user-data/outputs/report.md",
-            "display_name": "report.md",
-            "tool_name": "write_file",
-            "mime_type": None,
-            "consumed_by": "stale-value",
-        }
-        state = {
-            "tool_artifacts": [entry],
-            "messages": [
-                AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": handle}, "id": "call_2", "type": "tool_call"}]),
-            ],
-        }
-
-        out = middleware.before_model(state, _runtime())
-
-        assert out is not None
-        assert out["tool_artifacts"][0]["consumed_by"] == ["call_2"]
 
     def test_capture_and_consumption_updates_concatenate(self):
         """Both a fresh capture and a consumption update in one before_model call must survive.

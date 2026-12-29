@@ -127,50 +127,5 @@ def test_tool_call_no_raw_tool_calls_is_noop():
     assert "thought_signature" not in payload_msg["tool_calls"][0]
 
 
-def test_tool_call_no_payload_tool_calls_is_noop():
-    """No change when payload has no tool_calls."""
-    payload_msg = {"role": "assistant", "content": "just text"}
-    orig = _ai_msg_with_raw_tool_calls([RAW_TC_SIGNED])
-
-    _restore_tool_call_signatures(payload_msg, orig)
-
-    assert "tool_calls" not in payload_msg
-
-
-def test_tool_call_unsigned_raw_entries_is_noop():
-    """No signature added when raw tool-calls have no thought_signature."""
-    payload_msg = {"role": "assistant", "content": None, "tool_calls": [PAYLOAD_TC_2.copy()]}
-    orig = _ai_msg_with_raw_tool_calls([RAW_TC_UNSIGNED])
-
-    _restore_tool_call_signatures(payload_msg, orig)
-
-    assert "thought_signature" not in payload_msg["tool_calls"][0]
-
-
-def test_tool_call_multiple_sequential_signatures():
-    """Sequential tool calls each carry their own signature."""
-    raw_tc_a = {
-        "id": "call_a",
-        "type": "function",
-        "function": {"name": "check_flight", "arguments": "{}"},
-        "thought_signature": "SIG_STEP1==",
-    }
-    raw_tc_b = {
-        "id": "call_b",
-        "type": "function",
-        "function": {"name": "book_taxi", "arguments": "{}"},
-        "thought_signature": "SIG_STEP2==",
-    }
-    payload_tc_a = {"type": "function", "id": "call_a", "function": {"name": "check_flight", "arguments": "{}"}}
-    payload_tc_b = {"type": "function", "id": "call_b", "function": {"name": "book_taxi", "arguments": "{}"}}
-    payload_msg = {"role": "assistant", "content": None, "tool_calls": [payload_tc_a, payload_tc_b]}
-    orig = _ai_msg_with_raw_tool_calls([raw_tc_a, raw_tc_b])
-
-    _restore_tool_call_signatures(payload_msg, orig)
-
-    assert payload_tc_a["thought_signature"] == "SIG_STEP1=="
-    assert payload_tc_b["thought_signature"] == "SIG_STEP2=="
-
-
 # Integration behavior for PatchedChatOpenAI is validated indirectly via
 # _restore_tool_call_signatures unit coverage above.

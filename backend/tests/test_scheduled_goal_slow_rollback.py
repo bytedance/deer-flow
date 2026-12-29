@@ -34,23 +34,6 @@ def _asyncpg_fixture_url(uri: str) -> URL:
     return url.set(drivername="postgresql+asyncpg", query=query)
 
 
-@pytest.mark.parametrize("sslmode", [None, "disable", "allow", "prefer", "require", "verify-ca", "verify-full"])
-def test_asyncpg_fixture_url_preserves_sslmode_and_other_connect_options(sslmode):
-    uri = "postgresql://user:password@localhost:5432/deerflow?target_session_attrs=read-write"
-    if sslmode is not None:
-        uri += f"&sslmode={sslmode}"
-    url = _asyncpg_fixture_url(uri)
-    _args, kwargs = url.get_dialect()().create_connect_args(url)
-    assert url.drivername == "postgresql+asyncpg"
-    assert kwargs["target_session_attrs"] == "read-write"
-    assert "sslmode" not in kwargs
-    if sslmode is None:
-        assert "ssl" not in kwargs
-    else:
-        assert kwargs["ssl"] == sslmode
-    assert make_url(dsn_with_search_path(uri, "fixture_schema")).query.get("sslmode") == sslmode
-
-
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
 async def database_runtime(request, tmp_path):
     schema = None

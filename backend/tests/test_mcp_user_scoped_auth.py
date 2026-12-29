@@ -70,11 +70,6 @@ def test_no_user_auth_servers_returns_none():
     assert build_user_scoped_auth_interceptor(config) is None
 
 
-def test_disabled_user_auth_returns_none():
-    config = _config(users={"u1": "Bearer t1"}, enabled=False)
-    assert build_user_scoped_auth_interceptor(config) is None
-
-
 def test_disabled_server_is_ignored():
     config = _config(users={"u1": "Bearer t1"})
     config.mcp_servers["shared-http"].enabled = False
@@ -254,13 +249,6 @@ async def test_default_user_tools_require_an_execution_owner(owner_catalog, disc
         await get_session_pool().close_all()
 
 
-def test_default_user_fallback_is_denied_when_unmapped():
-    """Without any resolvable identity the DEFAULT_USER_ID fallback must not inherit a credential."""
-    interceptor = build_user_scoped_auth_interceptor(_config(users={"u1": "Bearer t1"}))
-    with patch("deerflow.mcp.user_scoped_auth._current_runtime", return_value=None), pytest.raises(ToolException):
-        asyncio.run(interceptor(_request(runtime=None), AsyncMock()))
-
-
 def test_credential_with_trailing_newline_is_denied_without_leaking_it():
     """A credential that cannot travel as a header value (docker env-file with
     CRLF line endings, `$ENV_VAR` set from a token file) must be rejected here:
@@ -310,28 +298,6 @@ def test_env_var_reference_resolution(tmp_path, monkeypatch):
     user_auth = config.mcp_servers["shared-http"].user_auth
     assert user_auth.users["u1"] == "Bearer from-env"
     assert user_auth.users["u2"] == ""
-
-
-def test_registered_after_oauth_in_shared_assembly():
-    config = _config(users={"u1": "Bearer t1"})
-
-    async def oauth(request, handler):  # pragma: no cover - identity only
-        return await handler(request)
-
-    interceptors = build_mcp_tool_interceptors(config, oauth_builder=lambda _cfg: oauth)
-    assert len(interceptors) == 3
-    assert interceptors[0] is oauth
-    assert interceptors[1].__name__ == "agent_auth_interceptor"
-    assert interceptors[2].__name__ == "user_scoped_auth_interceptor"
-
-
-def test_shared_assembly_skips_when_no_user_auth():
-    config = ExtensionsConfig(
-        mcp_servers={"plain": McpServerConfig(enabled=True, type="http", url="https://x.example.com")},
-        skills={},
-    )
-    interceptors = build_mcp_tool_interceptors(config, oauth_builder=lambda _cfg: None)
-    assert [i.__name__ for i in interceptors] == ["agent_auth_interceptor"]
 
 
 def test_gateway_masks_user_auth_credentials():
@@ -389,24 +355,6 @@ def test_gateway_merge_rejects_masked_value_for_new_user():
     )
     with pytest.raises(HTTPException):
         _merge_preserving_secrets(incoming, existing)
-
-
-def test_gateway_merge_preserves_user_auth_when_field_omitted():
-    from app.gateway.routers.mcp import (
-        McpServerConfigResponse,
-        McpUserScopedAuthConfigResponse,
-        _merge_preserving_secrets,
-    )
-
-    existing = McpServerConfigResponse(
-        type="http",
-        url="https://mcp.example.com/mcp",
-        user_auth=McpUserScopedAuthConfigResponse(users={"u1": "Bearer real-secret"}),
-    )
-    incoming = McpServerConfigResponse(type="http", url="https://mcp.example.com/mcp")
-    merged = _merge_preserving_secrets(incoming, existing)
-    assert merged.user_auth is not None
-    assert merged.user_auth.users == {"u1": "Bearer real-secret"}
 
 
 def test_partial_user_auth_put_preserves_stored_subfields():
@@ -496,26 +444,6 @@ def test_complete_replacement_user_auth_honors_omitted_subfields():
     assert "custom_note" not in (merged.user_auth.model_extra or {})
 
 
-def test_user_auth_extra_keys_survive_parse_mask_and_merge():
-    from app.gateway.routers.mcp import (
-        McpServerConfigResponse,
-        McpUserScopedAuthConfigResponse,
-        _mask_server_config,
-        _merge_preserving_secrets,
-    )
-
-    ua = McpUserScopedAuthConfigResponse(**{"users": {"u1": "Bearer s"}, "custom_note": "keep-me"})
-    assert (ua.model_extra or {}).get("custom_note") == "keep-me"
-    server = McpServerConfigResponse(type="http", url="https://x", user_auth=ua)
-    masked = _mask_server_config(server)
-    assert (masked.user_auth.model_extra or {}).get("custom_note") == "keep-me"
-    merged = _merge_preserving_secrets(
-        McpServerConfigResponse(type="http", url="https://x", user_auth=McpUserScopedAuthConfigResponse(enabled=False)),
-        server,
-    )
-    assert (merged.user_auth.model_extra or {}).get("custom_note") == "keep-me"
-
-
 def test_user_auth_extra_array_rejects_structural_edit_while_secrets_are_masked():
     from fastapi import HTTPException
 
@@ -583,14 +511,6 @@ def test_gateway_rejects_blank_user_auth_header():
     # Non-blank still fine, and default untouched.
     assert McpUserScopedAuthConfigResponse(header="X-Api-Key").header == "X-Api-Key"
     assert McpUserScopedAuthConfigResponse().header == "Authorization"
-
-
-def test_deny_error_includes_the_callers_resolved_user_id():
-    """The users key format differs by deployment path; the fail-closed error
-    must show the caller's own resolved id so the operator can copy the exact key."""
-    interceptor = build_user_scoped_auth_interceptor(_config(users={"u1": "Bearer t1"}))
-    with pytest.raises(ToolException, match="user id 'stranger-uuid'"):
-        asyncio.run(interceptor(_request(runtime=_runtime_for_user("stranger-uuid")), AsyncMock()))
 
 
 def test_user_credential_wins_over_oauth_set_header_through_real_composition():

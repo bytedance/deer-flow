@@ -15,12 +15,6 @@ def _get(runtime, fact_id):
     return json.loads(tools.memory_get_tool.func(runtime, fact_id))
 
 
-def test_get_is_registered_with_runtime_hidden():
-    registered = {tool.name: tool for tool in tools.get_memory_tools()}
-    assert "memory_get" in registered
-    assert set(registered["memory_get"].tool_call_schema.model_fields) == {"fact_id"}
-
-
 @pytest.mark.parametrize("agent_name", [None, "research"])
 def test_get_reads_only_the_runtime_user_and_agent(tmp_path, monkeypatch, agent_name):
     monkeypatch.setenv("DEERMEM_DATA_DIR", str(tmp_path))

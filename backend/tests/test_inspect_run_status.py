@@ -95,13 +95,6 @@ def test_subagent_attribution_does_not_masquerade_as_context_fill():
     assert snapshot["context_fill"] is None
 
 
-def test_bound_tool_has_no_model_supplied_arguments():
-    tool = build_inspect_run_status_tool(context_window=4096)
-
-    assert tool.name == "inspect_run_status"
-    assert tool.args == {}
-
-
 @pytest.mark.parametrize(
     "todo",
     [{"content": "private task"}, {"content": "private task", "status": None}, {"content": "private task", "status": "pending"}],

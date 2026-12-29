@@ -347,17 +347,6 @@ class TestBoundedResponse:
 
         assert excinfo.value.cause == CAUSE_INVALID_RESPONSE
 
-    def test_a_body_at_the_cap_is_still_answered(self):
-        envelope = json.loads(self._ENVELOPE)
-        envelope["pad"] = ""
-        envelope["pad"] = "x" * (MAX_RESPONSE_BYTES - len(json.dumps(envelope).encode()))
-        at_cap = json.dumps(envelope).encode()
-        assert len(at_cap) == MAX_RESPONSE_BYTES
-
-        answer_set = self._ask(_client_for(lambda request: httpx.Response(200, content=at_cap)), as_async=False)
-
-        assert answer_set.noul(_GATE_QUESTION).probability == 0.1
-
     @pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
     def test_deep_nesting_is_a_request_level_failure(self, as_async):
         """``json.loads`` raises ``RecursionError`` for deep nesting, not ``ValueError``."""

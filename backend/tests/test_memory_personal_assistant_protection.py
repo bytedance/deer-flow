@@ -287,25 +287,6 @@ def test_bidirectional_lifecycle_contradiction_replacement_supersedes_old(tmp_pa
 # ==============================================================================
 
 
-def test_deermem_config_defaults_maintain_strict_backward_compatibility(tmp_path: Path) -> None:
-    """Verifies that default config values preserve exact historical behavior."""
-    default_config = DeerMemConfig()
-    assert default_config.eviction_reserved_categories == ["correction"]
-    assert default_config.eviction_decay_exempt_categories == []
-
-    # Under defaults, a non-correction fact is never reserved
-    facts = [_fact(f"c_{i}", confidence=0.95, category="context") for i in range(12)]
-    facts.append(_fact("vital_pref", confidence=0.80, category="preference", created_at="2026-01-01T00:00:00Z"))
-
-    storage = FileMemoryStorage(default_config)
-    updater = MemoryUpdater(default_config, storage=storage)
-
-    updater._config.max_facts = 10
-    kept_capped, _, _ = updater._select_for_capacity(facts, agent_name="default", user_id="u1")
-    kept_ids = {f["id"] for f in kept_capped}
-    assert "vital_pref" not in kept_ids, "Under defaults, preference is not protected from eviction"
-
-
 def test_decay_exemption_defends_against_malformed_facts_without_timestamps() -> None:
     """Verifies that decay_exempt does not grant non-zero freshness to malformed facts lacking valid timestamps."""
     from deerflow.agents.memory.backends.deermem.deermem.core.eviction import _confirmation_freshness

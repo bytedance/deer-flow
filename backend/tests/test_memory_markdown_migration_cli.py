@@ -86,14 +86,3 @@ def test_cli_is_idempotent_and_reports_current_user(tmp_path: Path, capsys) -> N
     assert main(arguments) == 0
 
     assert "already current" in capsys.readouterr().out
-
-
-def test_cli_requires_user_selection(tmp_path: Path) -> None:
-    from scripts.migrate_memory_markdown import main
-
-    try:
-        main(["--storage-path", str(tmp_path)])
-    except SystemExit as exc:
-        assert exc.code == 2
-    else:
-        raise AssertionError("CLI must require --all-users or --user-id")

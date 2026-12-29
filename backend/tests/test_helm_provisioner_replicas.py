@@ -126,17 +126,6 @@ def _module_level_mutations(tree: ast.Module) -> list[str]:
     return findings
 
 
-def test_default_values_keep_one_provisioner_replica_with_a_rollout_budget() -> None:
-    provisioner = _values()["provisioner"]
-    assert provisioner["enabled"] is True
-    assert provisioner["replicas"] == 1, "the conservative default is unchanged; operators opt into more"
-    assert provisioner["strategy"]["type"] == "RollingUpdate"
-    assert provisioner["strategy"]["rollingUpdate"]["maxSurge"] == 1
-    assert provisioner["strategy"]["rollingUpdate"]["maxUnavailable"] == 0, "surge-then-drain keeps one Pod answering sandbox calls through a rollout"
-    assert provisioner["podDisruptionBudget"]["enabled"] is True
-    assert provisioner["podDisruptionBudget"]["minAvailable"] == 1
-
-
 def test_deployment_template_takes_replicas_and_strategy_from_values() -> None:
     template = DEPLOYMENT_TEMPLATE.read_text(encoding="utf-8")
     assert "replicas: {{ .Values.provisioner.replicas }}" in template

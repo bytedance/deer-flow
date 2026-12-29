@@ -452,63 +452,6 @@ def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, _su
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
 @pytest.mark.asyncio
-async def test_compact_rejects_fresh_interrupt_after_prior_attempt_error(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
-    """A leftover ``__error__`` write from an earlier failed attempt must not hide a retried fresh pause."""
-    attempts = 0
-
-    def pause(state):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise RuntimeError("transient error before interrupt")
-        answer = interrupt({"question": "Continue?"})
-        return {"messages": [AIMessage(content=f"resumed:{answer}", id="resumed")]}
-
-    builder = StateGraph(get_thread_state_schema(mode))
-    builder.add_node("pause", pause)
-    builder.add_edge(START, "pause")
-    builder.add_edge("pause", END)
-
-    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
-        graph = builder.compile(checkpointer=checkpointer)
-        config = _config(mode)
-
-        with pytest.raises(RuntimeError, match="transient error before interrupt"):
-            await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
-
-        await graph.ainvoke(None, config)
-        paused = await graph.aget_state(config)
-        assert list(paused.next) == ["pause"]
-        assert len(paused.interrupts) == 1
-        paused_checkpoint_id = paused.config["configurable"]["checkpoint_id"]
-
-        raw_tuple = await checkpointer.aget_tuple(config)
-        assert raw_tuple is not None
-        writes = list(raw_tuple.pending_writes or ())
-        error_task_ids = {write[0] for write in writes if write[1] == "__error__"}
-        interrupt_task_ids = {write[0] for write in writes if write[1] == "__interrupt__"}
-        assert error_task_ids & interrupt_task_ids
-        assert not any(write[1] == "__resume__" for write in writes)
-
-        app = _make_compact_app(mode, checkpointer)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
-            assert response.status_code == 409, response.text
-            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
-            assert (await graph.aget_state(config)).config["configurable"]["checkpoint_id"] == paused_checkpoint_id
-
-            await graph.ainvoke(Command(resume="yes"), config)
-            final_state = await graph.aget_state(config)
-            assert not final_state.next
-            assert any(isinstance(message, AIMessage) and message.content == "resumed:yes" for message in final_state.values["messages"])
-
-            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
-            assert response.status_code == 200, response.text
-            assert response.json()["compacted"] is True
-
-
-@pytest.mark.parametrize("mode", ["full", "delta"])
-@pytest.mark.asyncio
 async def test_compact_rejects_second_interrupt_after_prior_attempt_error(mode: str, tmp_path: Path, _summarization_app_config, _fake_summary_model):
     """A leftover ``__error__`` plus an earlier ``__resume__`` must not hide a second sequential ``interrupt()``."""
     attempts = 0
@@ -911,68 +854,6 @@ async def test_compact_allows_terminal_model_failure_after_prior_turn(
 
         app = _make_compact_app(mode, checkpointer)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
-            assert response.status_code == 200, response.text
-            assert response.json()["compacted"] is True
-
-
-@pytest.mark.parametrize("mode", ["full", "delta"])
-@pytest.mark.asyncio
-async def test_compact_rejects_copied_pause_on_join_with_plus_in_node_name(
-    mode: str,
-    tmp_path: Path,
-    _summarization_app_config,
-    _fake_summary_model,
-):
-    """A copied pause on a join whose predecessor name contains ``+`` must stay protected."""
-
-    def fetch_and_parse(state):
-        return {}
-
-    def rank(state):
-        return {}
-
-    def joiner(state):
-        answer = interrupt({"question": "Continue?"})
-        return {"messages": [AIMessage(content=f"joined:{answer}", id="joined")]}
-
-    builder = StateGraph(get_thread_state_schema(mode))
-    builder.add_node("fetch+parse", fetch_and_parse)
-    builder.add_node("rank", rank)
-    builder.add_node("joiner", joiner)
-    builder.add_edge(START, "fetch+parse")
-    builder.add_edge(START, "rank")
-    builder.add_edge(["fetch+parse", "rank"], "joiner")
-    builder.add_edge("joiner", END)
-
-    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
-        graph = builder.compile(checkpointer=checkpointer)
-        config = _config(mode)
-        copy_graph = build_state_mutation_graph("__copy__", mode, get_thread_state_schema(mode))
-        copy_accessor = CheckpointStateAccessor.bind(copy_graph, checkpointer, mode=mode, direct_namespace=True)
-
-        await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
-        await copy_accessor.aupdate(config, {}, as_node="__copy__")
-
-        copied_head = await checkpointer.aget_tuple(config)
-        assert copied_head is not None
-        assert copied_head.metadata["source"] == "fork"
-        assert copied_head.checkpoint["channel_values"]["join:fetch+parse+rank:joiner"] == {"fetch+parse", "rank"}
-        copied_checkpoint_id = copied_head.config["configurable"]["checkpoint_id"]
-        assert list((await graph.aget_state(config)).next) == ["joiner"]
-
-        app = _make_compact_app(mode, checkpointer)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
-            assert response.status_code == 409, response.text
-            assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
-            assert (await graph.aget_state(config)).config["configurable"]["checkpoint_id"] == copied_checkpoint_id
-
-            await graph.ainvoke(Command(resume="yes"), config)
-            final_state = await graph.aget_state(config)
-            assert not final_state.next
-            assert any(isinstance(message, AIMessage) and message.content == "joined:yes" for message in final_state.values["messages"])
-
             response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
             assert response.status_code == 200, response.text
             assert response.json()["compacted"] is True

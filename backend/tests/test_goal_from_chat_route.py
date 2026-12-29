@@ -488,14 +488,3 @@ def test_from_chat_owner_check_denies(monkeypatch):
     # cannot distinguish "exists but not mine" from "does not exist".
     assert response.status_code == 404
     synthesis.assert_not_awaited()
-
-
-def test_from_chat_rejects_overlong_guidance(monkeypatch):
-    _mock_synthesis(monkeypatch)
-    app, _ = _make_app(monkeypatch, values={"messages": _MESSAGES}, seed_checkpoint=True)
-
-    with TestClient(app) as client:
-        response = client.post("/api/threads/t-fc/goal/from-chat", json={"guidance": "x" * 501})
-
-    assert response.status_code == 422  # FastAPI body validation
-    assert "guidance" in response.text

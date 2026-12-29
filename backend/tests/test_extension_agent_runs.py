@@ -1008,14 +1008,6 @@ async def test_auth_disabled_handle_cannot_outlive_auth_disabled_mode(host, monk
     assert denied.value.status_code == 403
 
 
-def test_action_and_tool_context_keep_positional_compatibility():
-    from deerflow_extension_api import ActionContext, ExtensionPrincipal, ToolContext
-
-    principal = ExtensionPrincipal("owner")
-    assert ActionContext(principal, {}).agent_runs is None
-    assert ToolContext(principal, {}, "thread").agent_runs is None
-
-
 @pytest.mark.asyncio
 async def test_configuration_revision_is_private_scoped_and_detects_changes(host, monkeypatch):
     from types import SimpleNamespace

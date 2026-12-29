@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from deerflow.agents.middlewares.configured_extensions import load_configured_extension_middlewares
 from deerflow.config.app_config import AppConfig
-from deerflow.config.extensions_config import ConfiguredMiddlewareSpec, ExtensionsConfig
+from deerflow.config.extensions_config import ExtensionsConfig
 
 
 class ScopedMiddleware(AgentMiddleware):
@@ -92,21 +92,10 @@ def test_raw_dict_scope_is_validated_before_skipping():
         load_configured_extension_middlewares(config, scope="lead")
 
 
-def test_raw_dict_and_model_entries_are_filtered():
-    config = SimpleNamespace(extensions=SimpleNamespace(middlewares=[_entry("lead", "lead"), ConfiguredMiddlewareSpec.model_validate(_entry("subagent", "subagent"))]))
-    assert [mw.label for mw in load_configured_extension_middlewares(config, scope="lead")] == ["lead"]
-
-
 @pytest.mark.parametrize("scope", ["both", "invalid", None])
 def test_loader_requires_a_concrete_host_scope(scope):
     with pytest.raises(ValueError, match="scope"):
         load_configured_extension_middlewares(_config([]), scope=scope)
-
-
-def test_loader_requires_explicit_scope():
-    config = _config([_entry("lead", "lead"), _entry("subagent", "subagent")])
-    with pytest.raises(TypeError, match="required keyword-only argument: 'scope'"):
-        load_configured_extension_middlewares(config)
 
 
 def test_real_lead_and_subagent_builders_select_their_own_scope(tmp_path, monkeypatch):

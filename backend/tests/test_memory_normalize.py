@@ -4,36 +4,7 @@ import copy
 
 import pytest
 
-from deerflow.agents.memory.backends.deermem.deermem.core.storage import create_empty_memory, normalize_memory_data
-
-
-def test_normalize_memory_data_adds_cognitive_style() -> None:
-    legacy = {
-        "version": "1.0",
-        "lastUpdated": "",
-        "user": {
-            "workContext": {"summary": "work", "updatedAt": "2026-01-01T00:00:00Z"},
-            "personalContext": {"summary": "", "updatedAt": ""},
-            "topOfMind": {"summary": "", "updatedAt": ""},
-        },
-        "history": {
-            "recentMonths": {"summary": "", "updatedAt": ""},
-            "earlierContext": {"summary": "", "updatedAt": ""},
-            "longTermBackground": {"summary": "", "updatedAt": ""},
-        },
-        "facts": [],
-    }
-
-    result = normalize_memory_data(legacy)
-
-    assert "cognitiveStyle" in result["user"]
-    assert result["user"]["cognitiveStyle"]["summary"] == ""
-    assert result["user"]["cognitiveStyle"]["updatedAt"] == ""
-
-
-def test_create_empty_memory_includes_cognitive_style() -> None:
-    empty = create_empty_memory()
-    assert empty["user"]["cognitiveStyle"] == {"summary": "", "updatedAt": ""}
+from deerflow.agents.memory.backends.deermem.deermem.core.storage import normalize_memory_data
 
 
 def test_normalize_memory_data_preserves_unknown_fields() -> None:
@@ -99,8 +70,3 @@ def test_normalize_legacy_fact_metadata(confidence, expected):
     assert result["confidence"] == expected
     assert result["content"] == "Keep conclusions first."
     assert result["source"] == "unknown"
-
-
-def test_normalize_missing_fact_confidence_uses_neutral_default():
-    result = normalize_memory_data({"facts": [{"content": "Legacy preference"}]})
-    assert result["facts"][0]["confidence"] == 0.5

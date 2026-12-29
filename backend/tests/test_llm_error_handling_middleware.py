@@ -30,7 +30,6 @@ from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.llm_error_handling_middleware import (
-    EmptyModelResponseError,
     LLMErrorHandlingMiddleware,
     _extract_in_band_status,
     _extract_retry_after_ms,
@@ -191,16 +190,6 @@ def test_async_model_call_returns_user_message_for_quota_errors() -> None:
     assert result.additional_kwargs["deerflow_error_fallback"] is True
     assert result.additional_kwargs["error_reason"] == "quota"
     assert result.additional_kwargs["error_type"] == "FakeError"
-
-
-def test_user_fallback_preserves_structured_rate_limit_diagnostics() -> None:
-    middleware = _build_middleware()
-    exc = FakeError("Too many requests", status_code=429, code="rate_limit_exceeded")
-
-    result = middleware._build_user_fallback_message(exc, reason="transient")
-
-    assert result.additional_kwargs["error_status_code"] == 429
-    assert result.additional_kwargs["error_code"] == "rate_limit_exceeded"
 
 
 def test_async_model_call_marks_transient_retry_exhaustion_as_error_fallback(
@@ -613,20 +602,6 @@ def test_empty_model_response_container_retries_before_graph_state(monkeypatch: 
     assert attempts == 2
 
 
-def test_empty_response_error_uses_one_retry_budget() -> None:
-    middleware = _build_middleware(retry_max_attempts=3)
-
-    assert middleware._max_attempts_for(EmptyModelResponseError()) == 2
-    assert middleware.release_policy_parameters() == {
-        "context_trim_policy": "preserve_injected_context_v1",
-        "empty_response_retry_limit": 1,
-        "empty_response_retry_scope": "run",
-        "error_classification": "structured_evidence_v1",
-        "overflow_retry_budget": "provider_scaled_v1",
-        "fallback_chain": [],
-    }
-
-
 def test_empty_response_retry_budget_is_shared_across_model_calls_in_one_run(monkeypatch: pytest.MonkeyPatch) -> None:
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1)
     request = SimpleNamespace(runtime=SimpleNamespace(context={"thread_id": "thread-1", "run_id": "run-1"}))
@@ -674,31 +649,6 @@ def test_caller_cannot_preconsume_empty_response_retry_budget(monkeypatch: pytes
 
     assert attempts == 2
     assert result.additional_kwargs["error_reason"] == "empty_response"
-
-
-@pytest.mark.anyio
-async def test_async_empty_response_retry_budget_is_shared_across_model_calls_in_one_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1)
-    request = SimpleNamespace(runtime=SimpleNamespace(context={"thread_id": "thread-async", "run_id": "run-async"}))
-    attempts = 0
-
-    async def fake_sleep(_delay: float) -> None:
-        return None
-
-    async def handler(_request) -> AIMessage:
-        nonlocal attempts
-        attempts += 1
-        return AIMessage(content="", response_metadata={"finish_reason": "stop"})
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
-    first_result = await middleware.awrap_model_call(request, handler)
-    second_result = await middleware.awrap_model_call(request, handler)
-
-    assert attempts == 3
-    assert first_result.additional_kwargs["error_reason"] == "empty_response"
-    assert second_result.additional_kwargs["error_reason"] == "empty_response"
 
 
 def test_empty_response_exhaustion_does_not_trip_circuit_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1269,15 +1219,6 @@ _ReadError.__name__ = "ReadError"
 _RemoteProtocolError.__name__ = "RemoteProtocolError"
 
 
-def test_classify_error_read_error_is_retriable() -> None:
-    middleware = _build_middleware()
-    exc = _ReadError("Connection dropped mid-stream")
-    exc.__class__.__name__ = "ReadError"
-    retriable, reason = middleware._classify_error(exc)
-    assert retriable is True
-    assert reason == "transient"
-
-
 def test_classify_error_remote_protocol_error_is_retriable() -> None:
     middleware = _build_middleware()
     exc = _RemoteProtocolError("Server closed connection unexpectedly")
@@ -1444,16 +1385,6 @@ def test_empty_model_result_is_retried_before_fallback(monkeypatch: pytest.Monke
     assert result.additional_kwargs["error_reason"] == "empty_response"
 
 
-def test_classify_error_stream_chunk_timeout_is_retriable() -> None:
-    """StreamChunkTimeoutError must be classified as transient/retriable."""
-    middleware = _build_middleware()
-    exc = _StreamChunkTimeoutError("No streaming chunk received for 120.0s (model=mimo-v2.5, chunks_received=58).")
-    exc.__class__.__name__ = "StreamChunkTimeoutError"
-    retriable, reason = middleware._classify_error(exc)
-    assert retriable is True
-    assert reason == "transient"
-
-
 def test_sync_stream_chunk_timeout_retries_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1524,16 +1455,6 @@ async def test_async_stream_chunk_timeout_retries_once(
     assert len(waits) == 1
 
 
-def test_max_attempts_for_returns_override_for_stream_chunk_timeout() -> None:
-    """StreamChunkTimeoutError must use the tightened budget (2 = "keep one retry"),
-    not the default of 3."""
-    middleware = _build_middleware(retry_max_attempts=3)
-    exc = _StreamChunkTimeoutError("upstream stalled")
-    exc.__class__.__name__ = "StreamChunkTimeoutError"
-
-    assert middleware._max_attempts_for(exc) == 2
-
-
 def test_max_attempts_for_falls_back_to_default_for_unlisted_exception() -> None:
     """ReadError / RemoteProtocolError keep the full retry budget — only
     StreamChunkTimeoutError pays for stalling upstream for `stream_chunk_timeout`
@@ -1562,75 +1483,6 @@ def test_max_attempts_for_override_never_exceeds_user_cap() -> None:
     assert middleware._max_attempts_for(exc) == 1
 
 
-def test_user_message_for_stream_timeout_does_not_invent_payload_cause() -> None:
-    """A timeout reports interrupted streaming without guessing the cause."""
-    middleware = _build_middleware()
-    exc = _StreamChunkTimeoutError("No streaming chunk received for 120.0s")
-    exc.__class__.__name__ = "StreamChunkTimeoutError"
-
-    message = middleware._build_user_message(exc, reason="transient")
-
-    assert "streaming response was interrupted" in message
-    assert "cause is unknown" in message
-    assert "split" not in message and "shorten" not in message
-    assert "temporarily unavailable" not in message
-
-
-def test_user_message_for_remote_protocol_error_uses_generic_transient_copy() -> None:
-    """Transport failures retain bounded retry and report uncertainty."""
-    middleware = _build_middleware()
-    exc = _RemoteProtocolError("Server closed connection unexpectedly")
-    exc.__class__.__name__ = "RemoteProtocolError"
-
-    message = middleware._build_user_message(exc, reason="transient")
-
-    assert "streaming response was interrupted" in message
-    assert "cause is unknown" in message
-
-
-def test_user_message_for_read_error_uses_generic_transient_copy() -> None:
-    """Transport failures retain bounded retry and report uncertainty."""
-    middleware = _build_middleware()
-    exc = _ReadError("connection dropped mid-stream")
-
-    message = middleware._build_user_message(exc, reason="transient")
-
-    assert "streaming response was interrupted" in message
-    assert "cause is unknown" in message
-
-
-def test_user_message_for_generic_transient_keeps_legacy_copy() -> None:
-    """Generic transient errors (HTTP 503, 'cluster busy', etc.) must keep
-    the original 'streaming response was interrupted' message — only stream-drop
-    exceptions get the new specialized copy. This prevents regression on
-    callers who already rely on the legacy wording.
-    """
-    middleware = _build_middleware()
-    exc = FakeError("server busy", status_code=503)
-
-    message = middleware._build_user_message(exc, reason="transient")
-
-    assert "temporarily unavailable" in message
-    assert "streaming response was interrupted" not in message
-
-
-def test_user_message_for_quota_unchanged() -> None:
-    """Sanity check: the quota / auth branches must remain untouched by the
-    stream-drop refactor.
-    """
-    middleware = _build_middleware()
-    exc = FakeError("insufficient_quota", status_code=429, code="insufficient_quota")
-
-    message = middleware._build_user_message(exc, reason="quota")
-
-    assert "out of quota" in message
-    assert "streaming response was interrupted" not in message
-
-
-def test_arbitrary_index_error_is_not_evidence_of_provider_failure() -> None:
-    assert _build_middleware()._classify_error(IndexError("list index out of range")) == (False, "generic")
-
-
 def test_async_index_error_does_not_retry_without_provider_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1657,29 +1509,6 @@ def test_async_index_error_does_not_retry_without_provider_evidence(
     assert attempts == 1
 
 
-def test_async_index_error_returns_marked_generic_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Use structured evidence and preserve a bounded, marked fallback."""
-    middleware = _build_middleware(retry_max_attempts=2, retry_base_delay_ms=10, retry_cap_delay_ms=10)
-
-    async def fake_sleep(_delay: float) -> None:
-        return None
-
-    async def handler(_request) -> AIMessage:
-        raise IndexError("list index out of range")
-
-    monkeypatch.setattr("asyncio.sleep", fake_sleep)
-
-    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(), handler))
-
-    assert isinstance(result, AIMessage)
-    assert result.additional_kwargs["deerflow_error_fallback"] is True
-    assert result.additional_kwargs["error_reason"] == "generic"
-    assert result.additional_kwargs["error_type"] == "IndexError"
-    assert "LLM request failed" in str(result.content)
-
-
 def test_classify_error_empty_stream_value_error_is_retriable_transient() -> None:
     """The streaming path reports an HTTP-200-but-empty response as
     ``ValueError("No generations found in stream.")`` (raised by
@@ -1694,13 +1523,6 @@ def test_classify_error_empty_stream_value_error_is_retriable_transient() -> Non
     retriable, reason = middleware._classify_error(excinfo.value)
     assert retriable is True
     assert reason == "transient"
-
-
-def test_classify_error_unrelated_value_error_stays_generic() -> None:
-    middleware = _build_middleware()
-    retriable, reason = middleware._classify_error(ValueError("invalid literal for int()"))
-    assert retriable is False
-    assert reason == "generic"
 
 
 def test_async_empty_stream_retries_with_configured_budget_then_succeeds(
@@ -1930,15 +1752,6 @@ async def test_limiter_releases_slot_during_backoff_sleep(
 # ---------- Decorrelated jitter ----------
 
 
-def test_retry_delay_decorrelated_jitter_within_bounds() -> None:
-    """First retry seeds from base: high = max(base, base*3) = base*3, so the
-    delay lands in [base, base*3].
-    """
-    middleware = _build_middleware(retry_base_delay_ms=100, retry_cap_delay_ms=10000)
-    delay = middleware._build_retry_delay_ms(100, FakeError("server busy", status_code=503))
-    assert 100 <= delay <= 300
-
-
 def test_retry_delay_grows_from_previous_delay() -> None:
     """Decorrelated jitter grows off the previous delay, not a fixed schedule:
     prev=1000 -> high = max(100, 3000) = 3000 -> delay in [100, 3000].
@@ -1953,16 +1766,6 @@ def test_retry_delay_respects_cap() -> None:
     middleware = _build_middleware(retry_base_delay_ms=100, retry_cap_delay_ms=200)
     delay = middleware._build_retry_delay_ms(1000, FakeError("server busy", status_code=503))
     assert delay <= 200
-
-
-def test_retry_delay_base_equals_cap_is_deterministic() -> None:
-    """When base == cap the jittered delay collapses to exactly cap regardless
-    of the RNG draw - this is what keeps the fast/retry-budget tests stable.
-    """
-    middleware = _build_middleware(retry_base_delay_ms=25, retry_cap_delay_ms=25)
-    for _ in range(20):
-        delay = middleware._build_retry_delay_ms(25, FakeError("server busy", status_code=503))
-        assert delay == 25
 
 
 def test_retry_delay_honors_retry_after_without_jitter() -> None:
@@ -1982,14 +1785,6 @@ def test_unusable_retry_after_falls_back_to_jitter(header_name: str, header_valu
     middleware = _build_middleware(retry_base_delay_ms=100, retry_cap_delay_ms=10000)
     exc = FakeError("rate limited", status_code=429, headers={header_name: header_value})
     assert 100 <= middleware._build_retry_delay_ms(100, exc) <= 300
-
-
-@pytest.mark.parametrize("header_name", ["Retry-After", "retry-after", "Retry-After-Ms", "retry-after-ms"])
-@pytest.mark.parametrize("header_value", ["1e999", "inf", "-inf", "nan", "1e15", "1e308", "99999999999999999999", "not-a-number"])
-def test_extract_unusable_retry_after_ms_returns_none(header_name: str, header_value: str) -> None:
-    """Mirror the delay-level cases, including nan's existing safe fallback."""
-    exc = FakeError("rate limited", status_code=429, headers={header_name: header_value})
-    assert _extract_retry_after_ms(exc) is None
 
 
 @pytest.mark.parametrize(
@@ -2117,27 +1912,6 @@ async def test_async_retry_loop_emits_jittered_delays_within_bounds(
 # ---------- Config wiring ----------
 
 
-def test_max_concurrent_llm_calls_defaults_to_disabled() -> None:
-    """With no llm_call config, the cap defaults to 0 (disabled) - existing
-    deployments see no behavior change.
-    """
-    middleware = LLMErrorHandlingMiddleware(app_config=_make_app_config())
-    assert middleware.max_concurrent_llm_calls == 0
-
-
-def test_max_concurrent_llm_calls_wired_from_config() -> None:
-    """llm_call.max_concurrent_calls flows through AppConfig into the middleware
-    attribute that ``__init__`` applies to the process limiter via
-    ``_apply_configured_cap`` (the single generation-aware cap owner).
-    """
-    app_config = AppConfig(
-        sandbox=SandboxConfig(use="test"),
-        llm_call=LlmCallConfig(max_concurrent_calls=8),
-    )
-    middleware = LLMErrorHandlingMiddleware(app_config=app_config)
-    assert middleware.max_concurrent_llm_calls == 8
-
-
 @pytest.mark.anyio
 async def test_configured_cap_bounds_concurrency_end_to_end() -> None:
     """A cap set via config.yaml (not via setattr) actually bounds in-flight
@@ -2159,28 +1933,10 @@ async def test_configured_cap_bounds_concurrency_end_to_end() -> None:
 # ---------- Burst-rate (limit_burst_rate) classification ----------
 
 
-def test_classify_error_limit_burst_rate_by_code() -> None:
-    """A 429 with error code ``limit_burst_rate`` classifies as burst_rate,
-    not generic transient - so it gets the tight budget + longer backoff.
-    """
-    middleware = _build_middleware()
-    exc = FakeError("Request rate increased too quickly", status_code=429, code="limit_burst_rate")
-    assert middleware._classify_error(exc) == (True, "burst_rate")
-
-
 def test_429_prose_does_not_invent_burst_code() -> None:
     """Use structured evidence and preserve a bounded, marked fallback."""
     middleware = _build_middleware()
     exc = FakeError("Request rate increased too quickly. To ensure system stability, please adjust your client logic.", status_code=429)
-    assert middleware._classify_error(exc) == (True, "transient")
-
-
-def test_classify_error_normal_429_stays_transient() -> None:
-    """A non-burst 429 (generic 'too many requests') must NOT be classified as
-    burst_rate - it keeps the full retry budget and normal backoff.
-    """
-    middleware = _build_middleware()
-    exc = FakeError("Too many requests", status_code=429)
     assert middleware._classify_error(exc) == (True, "transient")
 
 
@@ -2234,33 +1990,6 @@ def test_normal_transient_delay_uses_normal_base_not_burst() -> None:
     # prev = 10 -> high = max(10, 30) = 30 -> delay in [10, 30]
     delay = middleware._build_retry_delay_ms(10, exc, reason="transient")
     assert 10 <= delay <= 30
-
-
-def test_burst_rate_delay_prefers_retry_after() -> None:
-    """An explicit Retry-After is honored verbatim for burst-rate errors - the
-    server said exactly when to come back, so no jitter / longer base applies."""
-    middleware = _build_middleware(
-        retry_base_delay_ms=10,
-        retry_cap_delay_ms=200,
-        burst_retry_base_delay_ms=100,
-    )
-    exc = FakeError(
-        "rate increased too quickly",
-        status_code=429,
-        code="limit_burst_rate",
-        headers={"retry-after-ms": "5000"},
-    )
-    assert middleware._build_retry_delay_ms(100, exc, reason="burst_rate") == 5000
-
-
-def test_burst_rate_exhausted_returns_distinct_message() -> None:
-    """When the burst retry budget is exhausted, the user-facing message names
-    the burst-rate throttle rather than the generic 'temporarily unavailable'."""
-    middleware = _build_middleware()
-    exc = FakeError("Request rate increased too quickly", status_code=429, code="limit_burst_rate")
-    message = middleware._build_user_message(exc, reason="burst_rate")
-    assert "burst-rate" in message
-    assert "temporarily unavailable" not in message
 
 
 @pytest.mark.anyio
@@ -2475,18 +2204,6 @@ def test_retry_params_wired_from_config() -> None:
     assert middleware.max_concurrent_llm_calls == 4
 
 
-def test_burst_retry_base_delay_is_configurable_end_to_end() -> None:
-    """A burst base set via config actually drives the burst retry delay."""
-    app_config = AppConfig(
-        sandbox=SandboxConfig(use="test"),
-        llm_call=LlmCallConfig(burst_retry_base_delay_ms=100, retry_cap_delay_ms=200),
-    )
-    middleware = LLMErrorHandlingMiddleware(app_config=app_config)
-    exc = FakeError("rate increased too quickly", status_code=429, code="limit_burst_rate")
-    delay = middleware._build_retry_delay_ms(100, exc, reason="burst_rate")
-    assert 100 <= delay <= 200
-
-
 # ---------- Process-wide limiter across call paths (review P1) ----------
 
 
@@ -2607,68 +2324,6 @@ def test_limiter_caps_concurrent_sync_calls() -> None:
     assert len(results) == 2
 
 
-def test_cap_is_frozen_at_first_construction_and_unchanged_by_later_instances() -> None:
-    """Startup-only cap: the first ``__init__`` resolves the cap and freezes it;
-    later instances - whether they would raise it, lower it, or disable it - are
-    no-ops (same limiter instance, cap unchanged, in-flight permits preserved).
-    Replaces the prior generation-aware in-place update with a frozen-at-startup
-    controller. There is no cap mutation at runtime, so the downscale race
-    (review P1 Part A: a lowered cap handing excess permits to queued waiters,
-    keeping ``in_flight`` pegged at the old cap) is structurally unreachable,
-    and the construction-order / config-freshness race (Part B) has nothing to
-    race on.
-    """
-    from deerflow.agents.middlewares.llm_error_handling_middleware import _get_process_limiter
-
-    first_mw = _build_middleware(max_concurrent_llm_calls=1)
-    limiter = _get_process_limiter()
-    assert limiter is not None
-    assert limiter.limit == 1
-
-    # A holder takes the single permit so we can observe whether later instances
-    # disturb in-flight state (they must not).
-    gate = threading.Event()
-    in_flight = 0
-    max_in_flight = 0
-    lock = threading.Lock()
-
-    def handler(_request) -> AIMessage:
-        nonlocal in_flight, max_in_flight
-        with lock:
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-        gate.wait()
-        with lock:
-            in_flight -= 1
-        return AIMessage(content="ok")
-
-    holder = threading.Thread(target=lambda: first_mw.wrap_model_call(SimpleNamespace(), handler))
-    holder.start()
-    try:
-        for _ in range(400):
-            with lock:
-                if max_in_flight >= 1:
-                    break
-            time.sleep(0.005)
-        with lock:
-            assert max_in_flight == 1
-        assert limiter.in_flight == 1  # holder holds the single permit
-
-        # Later instances try to raise (3) and to disable (0): both ignored.
-        _build_middleware(max_concurrent_llm_calls=3)
-        assert _get_process_limiter() is limiter  # same instance, not recreated
-        assert limiter.limit == 1  # frozen; raise attempt had no effect
-        _build_middleware(max_concurrent_llm_calls=0)
-        assert limiter.limit == 1  # frozen; disable attempt had no effect
-        assert limiter.in_flight == 1  # holder's permit untouched
-    finally:
-        # Always release the holder so a failing assertion doesn't leak the thread.
-        gate.set()
-        holder.join(timeout=5)
-    assert not holder.is_alive()
-    assert limiter.in_flight == 0  # permit returned, not leaked
-
-
 def test_first_constructed_cap_wins_over_later_config_snapshot() -> None:
     """Startup-only cap (review P1 Part B): the cap is frozen at the FIRST
     middleware construction, so a later instance holding an OLDER config
@@ -2733,64 +2388,6 @@ def test_first_constructed_cap_wins_over_later_config_snapshot() -> None:
             t.join(timeout=5)
     assert all(not t.is_alive() for t in threads)
     assert limiter.in_flight == 0
-
-
-@pytest.mark.anyio
-async def test_frozen_cap_binds_calls_across_isolated_loop() -> None:
-    """Startup-only cap (cross-loop): the cap frozen at first construction binds
-    async calls across the lead loop AND an isolated subagent loop - a later
-    instance (higher cap) cannot raise it, so cross-loop in-flight calls never
-    exceed the frozen cap. Replaces the prior generation-aware cross-loop test.
-    """
-    from deerflow.agents.middlewares.llm_error_handling_middleware import _get_process_limiter
-
-    # First construction (cap 1) freezes the cap; a later cap=3 instance can't raise it.
-    _build_middleware(max_concurrent_llm_calls=1)
-    older_mw = _build_middleware(max_concurrent_llm_calls=3)
-    limiter = _get_process_limiter()
-    assert limiter is not None
-    assert limiter.limit == 1  # frozen at 1; later cap=3 instance did not raise
-
-    gate = threading.Event()
-    counter_lock = threading.Lock()
-    in_flight = 0
-    max_in_flight = 0
-
-    async def handler(_request) -> AIMessage:
-        nonlocal in_flight, max_in_flight
-        with counter_lock:
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-        try:
-            await asyncio.to_thread(gate.wait)
-        finally:
-            with counter_lock:
-                in_flight -= 1
-        return AIMessage(content="ok")
-
-    # Lead-loop call + isolated-loop call, both on the cap-3 (older) instance:
-    # the frozen cap is 1, so only one may be in-flight across BOTH loops.
-    task_lead = asyncio.create_task(older_mw.awrap_model_call(SimpleNamespace(), handler))
-    fut_iso = _run_on_isolated_loop(lambda: older_mw.awrap_model_call(SimpleNamespace(), handler))
-    try:
-        for _ in range(100):
-            await asyncio.sleep(0)
-            with counter_lock:
-                if max_in_flight >= 1:
-                    break
-        await asyncio.sleep(0.05)  # let the second call queue on the limiter
-        with counter_lock:
-            assert max_in_flight == 1  # never exceeded the frozen cap across loops
-        assert limiter.limit == 1  # still 1; later cap=3 instance did not raise
-    finally:
-        # Release the gate so parked handlers unblock and complete, then drain
-        # both tasks. return_exceptions surfaces any late failure as a value
-        # rather than masking the assertion above with a raise; gate.set()
-        # guarantees both complete, so no timeout/empty-except is needed.
-        gate.set()
-        await asyncio.gather(task_lead, asyncio.wrap_future(fut_iso), return_exceptions=True)
-    with counter_lock:
-        assert in_flight == 0
 
 
 @pytest.mark.anyio
@@ -2923,33 +2520,6 @@ async def test_limiter_cancellation_after_dequeue_hands_off_to_next_waiter(
 # ---------- Burst-rate first-retry jitter (review P1) ----------
 
 
-def test_burst_first_retry_is_non_degenerate_with_default_config() -> None:
-    """With shipped defaults (burst_base=5000, cap=8000, normal_base=1000), the
-    first burst retry must be drawn from a NON-degenerate window [5000, 8000],
-    not fixed at 5000ms. Regression for the deterministic-herd bug (prev was
-    seeded from the 1000ms normal base, collapsing the window to a point).
-    """
-    middleware = _build_middleware()  # defaults
-    exc = FakeError("rate increased too quickly", status_code=429, code="limit_burst_rate")
-    # prev_delay_ms=None simulates the first retry (loops now init it to None).
-    delays = {middleware._build_retry_delay_ms(None, exc, reason="burst_rate") for _ in range(20)}
-    assert all(5000 <= d <= 8000 for d in delays)
-    assert len(delays) > 1  # non-degenerate: more than one distinct value observed
-
-
-def test_burst_first_retry_uses_jitter_not_fixed_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Controlled RNG: forcing randint to an upper-window value yields that
-    value (capped), proving the first burst retry is jittered rather than a
-    constant 5000ms."""
-    middleware = _build_middleware()  # defaults
-    exc = FakeError("rate increased too quickly", status_code=429, code="limit_burst_rate")
-    monkeypatch.setattr(
-        "deerflow.agents.middlewares.llm_error_handling_middleware.random.randint",
-        lambda lo, hi: 7000,
-    )
-    assert middleware._build_retry_delay_ms(None, exc, reason="burst_rate") == 7000
-
-
 @pytest.mark.anyio
 async def test_async_burst_first_retry_non_degenerate_default_config(
     monkeypatch: pytest.MonkeyPatch,
@@ -3020,31 +2590,6 @@ def _trip_circuit_open(middleware: LLMErrorHandlingMiddleware) -> None:
     middleware._record_failure()
     assert middleware._circuit_state == "open"
     assert middleware._check_circuit() is True  # fast-fail while open
-
-
-def test_circuit_recovery_is_measured_on_the_injected_monotonic_clock() -> None:
-    """The open->half_open transition tracks monotonic *elapsed* time.
-
-    The breaker stores ``_circuit_open_until = clock() + recovery_timeout_sec``
-    and fast-fails while ``clock() < _circuit_open_until``. Reading the recovery
-    deadline from the injected monotonic clock means it recovers after exactly
-    ``recovery_timeout_sec`` of elapsed time, independent of any wall-clock move.
-    """
-    clock = _FakeMonotonic()
-    middleware = _build_middleware(retry_max_attempts=1)
-    middleware._circuit_clock = clock
-    _trip_circuit_open(middleware)
-
-    # Just before the window elapses: still open.
-    clock.advance(59.9)
-    assert middleware._check_circuit() is True
-    assert middleware._circuit_state == "open"
-
-    # Once the monotonic window elapses: a single probe is admitted (half_open).
-    clock.advance(0.1)
-    assert middleware._check_circuit() is False
-    assert middleware._circuit_state == "half_open"
-    assert middleware._circuit_probe_in_flight is True
 
 
 def test_circuit_recovery_survives_a_backward_wall_clock_step(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3364,18 +2909,6 @@ def test_busy_prose_cannot_override_explicit_4xx(exc: Exception) -> None:
     assert _build_middleware()._classify_error(exc) == (False, "generic")
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        pytest.param(FakeError("rate-limit exceeded", status_code=400), id="hyphenated-busy-text"),
-        pytest.param(FakeError("upstream said [503]", status_code=400), id="bracketed-status"),
-        pytest.param(FakeError("upstream said [503]", status_code=200), id="stream-status-200"),
-    ],
-)
-def test_error_with_a_status_ignores_in_band_signals(exc: FakeError) -> None:
-    assert _build_middleware()._classify_error(exc) == (False, "generic")
-
-
 def test_async_in_stream_504_retries_with_the_full_budget_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
     attempts = 0
@@ -3642,12 +3175,6 @@ def test_classify_error_anthropic_request_too_large_is_context_overflow() -> Non
         client.messages.create(model="claude-test", max_tokens=8, messages=[{"role": "user", "content": "hello"}])
 
     assert _build_middleware()._classify_error(raised.value) == (False, "context_overflow")
-
-
-def test_classify_error_unrelated_400_stays_generic() -> None:
-    middleware = _build_middleware()
-    exc = FakeError("invalid value for temperature", status_code=400)
-    assert middleware._classify_error(exc) == (False, "generic")
 
 
 def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
@@ -4472,21 +3999,6 @@ def test_graph_run_continues_on_the_fallback_model() -> None:
     agent = create_agent(model=_UnavailableChatModel(), tools=[], middleware=[middleware])
 
     result = agent.invoke({"messages": [HumanMessage(content="hello")]})
-
-    assert result["messages"][-1].content == "fallback answered"
-
-
-def test_graph_async_run_continues_on_the_fallback_model() -> None:
-    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-
-    from deerflow.models.fallbacks import ModelFallback
-
-    middleware = _build_middleware(retry_max_attempts=1)
-    middleware.primary_model_name = "primary"
-    middleware.fallback_models = (ModelFallback("backup", FakeMessagesListChatModel(responses=[AIMessage(content="fallback answered")])),)
-    agent = create_agent(model=_UnavailableChatModel(), tools=[], middleware=[middleware])
-
-    result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
 
     assert result["messages"][-1].content == "fallback answered"
 

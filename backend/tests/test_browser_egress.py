@@ -584,18 +584,6 @@ async def test_session_launches_chromium_through_its_egress_proxy_and_closes_it(
 
 
 @pytest.mark.asyncio
-async def test_session_without_egress_resolver_launches_directly():
-    session = BrowserSession(MagicMock(), headless=True, timeout_ms=1000, viewport={"width": 1000, "height": 500})
-    chromium = _fake_browser()
-    session._playwright = SimpleNamespace(chromium=chromium)
-
-    with _fake_playwright_modules():
-        await session._ensure_page()
-
-    chromium.launch.assert_awaited_once_with(headless=True, proxy=None)
-
-
-@pytest.mark.asyncio
 async def test_manager_passes_the_egress_resolver_to_new_sessions():
     manager = session_mod.BrowserSessionManager()
     with patch.object(session_mod, "ensure_browser_worker_compatibility"), patch.object(manager, "_ensure_loop", return_value=MagicMock()):

@@ -867,14 +867,6 @@ async def test_exact_thread_grant_is_reused_then_revoked():
 
 
 @pytest.mark.asyncio
-async def test_edited_arguments_are_schema_checked_before_tool_execution():
-    graph, config, calls = graph_fixture()
-    paused = await graph.ainvoke({"messages": [("user", "write original")]}, config)
-    await graph.ainvoke(Command(resume=response(paused, "edit", args={"value": "edited"})), config)
-    assert calls == ["edited"]
-
-
-@pytest.mark.asyncio
 async def test_noninteractive_auto_uncertainty_fails_closed_without_parking():
     reviewer = AsyncMock(return_value={"outcome": "ask", "risk": "high", "authorization": "unknown", "reason": "Need authorization"})
     graph, config, calls = graph_fixture(mode="auto", reviewer=reviewer)

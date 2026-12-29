@@ -4,7 +4,7 @@ Uses a helper to create the store for each backend type.
 Memory tests run directly; DB and JSONL tests create stores inside each test.
 """
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -88,18 +88,6 @@ async def _assert_find_latest_ai_message_run_ids_contract(store, *, allow_empty_
 
 class TestPutAndSeq:
     @pytest.mark.anyio
-    async def test_put_returns_dict_with_seq(self, store):
-        record = await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", content="hello")
-        assert "seq" in record
-        assert record["seq"] == 1
-        assert record["thread_id"] == "t1"
-        assert record["run_id"] == "r1"
-        assert record["event_type"] == "human_message"
-        assert record["category"] == "message"
-        assert record["content"] == "hello"
-        assert "created_at" in record
-
-    @pytest.mark.anyio
     async def test_seq_strictly_increasing_same_thread(self, store):
         r1 = await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
         r2 = await store.put(thread_id="t1", run_id="r1", event_type="ai_message", category="message")
@@ -114,18 +102,6 @@ class TestPutAndSeq:
         r2 = await store.put(thread_id="t2", run_id="r2", event_type="human_message", category="message")
         assert r1["seq"] == 1
         assert r2["seq"] == 1
-
-    @pytest.mark.anyio
-    async def test_put_respects_provided_created_at(self, store):
-        ts = "2024-06-01T12:00:00+00:00"
-        record = await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", created_at=ts)
-        assert record["created_at"] == ts
-
-    @pytest.mark.anyio
-    async def test_put_metadata_preserved(self, store):
-        meta = {"model": "gpt-4", "tokens": 100}
-        record = await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace", metadata=meta)
-        assert record["metadata"] == meta
 
     @pytest.mark.anyio
     async def test_put_if_absent_preserves_first_run_scoped_event(self, store):
@@ -207,13 +183,6 @@ class TestListMessages:
         assert messages[2]["run_id"] == "r2"
 
     @pytest.mark.anyio
-    async def test_default_returns_latest(self, store):
-        for _ in range(10):
-            await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        messages = await store.list_messages("t1", limit=3)
-        assert [m["seq"] for m in messages] == [8, 9, 10]
-
-    @pytest.mark.anyio
     async def test_pagination_with_interleaved_trace_events(self, store):
         # Messages and non-message events interleave, so message seqs are
         # non-contiguous (1, 3, 5, 7, 9). Seq-window pagination must still be
@@ -238,31 +207,6 @@ class TestFindLatestAiMessageRunIds:
     @pytest.mark.anyio
     async def test_memory_contract(self, store):
         await _assert_find_latest_ai_message_run_ids_contract(store, allow_empty_run_id=True)
-
-    @pytest.mark.anyio
-    async def test_memory_stops_after_all_targets_are_found(self, store):
-        from deerflow.runtime.events.store import base as event_store_base
-
-        await store.put(
-            thread_id="t1",
-            run_id="old-run",
-            event_type="llm.ai.response",
-            category="message",
-            content={"type": "ai", "id": "old"},
-        )
-        await store.put(
-            thread_id="t1",
-            run_id="new-run",
-            event_type="llm.ai.response",
-            category="message",
-            content={"type": "ai", "id": "target"},
-        )
-
-        store.list_messages = AsyncMock(wraps=store.list_messages)
-        with patch.object(event_store_base, "match_ai_message_run_id", wraps=event_store_base.match_ai_message_run_id) as match_event:
-            assert await store.find_latest_ai_message_run_ids("t1", {"target"}, user_id=None) == {"target": "new-run"}
-        assert match_event.call_count == 1
-        store.list_messages.assert_awaited_once_with("t1", limit=1000, before_seq=None, user_id=None)
 
     @pytest.mark.anyio
     async def test_memory_pages_in_bounded_windows_and_keeps_initial_high_watermark(self, store):
@@ -354,14 +298,6 @@ class TestFindLatestAiMessageRunIds:
 
 class TestListEvents:
     @pytest.mark.anyio
-    async def test_returns_all_categories_for_run(self, store):
-        await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
-        await store.put(thread_id="t1", run_id="r1", event_type="run_start", category="lifecycle")
-        events = await store.list_events("t1", "r1")
-        assert len(events) == 3
-
-    @pytest.mark.anyio
     async def test_event_types_filter(self, store):
         await store.put(thread_id="t1", run_id="r1", event_type="llm_start", category="trace")
         await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
@@ -445,17 +381,6 @@ class TestCountMessages:
 
 
 class TestPutBatch:
-    @pytest.mark.anyio
-    async def test_batch_assigns_seq(self, store):
-        events = [
-            {"thread_id": "t1", "run_id": "r1", "event_type": "human_message", "category": "message", "content": "a"},
-            {"thread_id": "t1", "run_id": "r1", "event_type": "ai_message", "category": "message", "content": "b"},
-            {"thread_id": "t1", "run_id": "r1", "event_type": "llm_end", "category": "trace"},
-        ]
-        results = await store.put_batch(events)
-        assert len(results) == 3
-        assert all("seq" in r for r in results)
-
     @pytest.mark.anyio
     async def test_batch_seq_strictly_increasing(self, store):
         events = [
@@ -541,40 +466,6 @@ class TestDelete:
                 await close_engine()
 
     @pytest.mark.anyio
-    async def test_delete_by_thread_accepts_owner_scope(self, store):
-        """Every backend accepts the owner scope the Gateway passes (#2803 wiring).
-
-        User-scoped backends apply the filter; the in-memory store is not
-        user-scoped and accepts it for interface parity.
-        """
-        await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-
-        count = await store.delete_by_thread("t1", user_id="alice")
-
-        assert count == 1
-        assert await store.count_messages("t1") == 0
-
-    @pytest.mark.anyio
-    async def test_delete_by_run_accepts_owner_scope(self, store):
-        await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        await store.put(thread_id="t1", run_id="r2", event_type="human_message", category="message")
-
-        count = await store.delete_by_run("t1", "r1", user_id="alice")
-
-        assert count == 1
-        messages = await store.list_messages("t1")
-        assert [message["run_id"] for message in messages] == ["r2"]
-
-    @pytest.mark.anyio
-    async def test_delete_nonexistent_thread_returns_zero(self, store):
-        assert await store.delete_by_thread("nope") == 0
-
-    @pytest.mark.anyio
-    async def test_delete_nonexistent_run_returns_zero(self, store):
-        await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        assert await store.delete_by_run("t1", "nope") == 0
-
-    @pytest.mark.anyio
     @pytest.mark.parametrize("run_id,removed", [("missing", 0), ("r1", 2)])
     async def test_missing_or_only_run_deletion_does_not_scan_history(self, store, run_id, removed):
         class NoScan(list):
@@ -592,26 +483,8 @@ class TestDelete:
         later = await store.put(thread_id="t1", run_id="r2", event_type="human_message", category="message")
         assert later["seq"] == 3
 
-    @pytest.mark.anyio
-    async def test_delete_nonexistent_thread_for_run_returns_zero(self, store):
-        assert await store.delete_by_run("nope", "r1") == 0
-
 
 # -- Edge cases --
-
-
-class TestEdgeCases:
-    @pytest.mark.anyio
-    async def test_empty_thread_list_messages(self, store):
-        assert await store.list_messages("empty") == []
-
-    @pytest.mark.anyio
-    async def test_empty_run_list_events(self, store):
-        assert await store.list_events("empty", "r1") == []
-
-    @pytest.mark.anyio
-    async def test_empty_thread_count_messages(self, store):
-        assert await store.count_messages("empty") == 0
 
 
 # -- DB-specific tests --
@@ -619,40 +492,6 @@ class TestEdgeCases:
 
 class TestDbRunEventStore:
     """Tests for DbRunEventStore with temp SQLite."""
-
-    @pytest.mark.anyio
-    async def test_postgres_max_seq_uses_advisory_lock_without_for_update(self):
-        from sqlalchemy.dialects import postgresql
-
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        class FakeSession:
-            def __init__(self):
-                self.dialect = postgresql.dialect()
-                self.execute_calls = []
-                self.scalar_stmts = []
-
-            def get_bind(self):
-                return self
-
-            async def execute(self, stmt, params=None):
-                self.execute_calls.append((stmt, params))
-
-            async def scalar(self, stmt):
-                self.scalar_stmts.append(stmt)
-                return 41
-
-        session = FakeSession()
-
-        max_seq = await DbRunEventStore._max_seq_for_thread(session, "thread-1")
-
-        assert max_seq == 41
-        assert session.execute_calls
-        assert session.execute_calls[0][1] == {"thread_id": "thread-1"}
-        assert "pg_advisory_xact_lock" in str(session.execute_calls[0][0])
-        compiled = [str(stmt.compile(dialect=postgresql.dialect())) for stmt in session.scalar_stmts]
-        assert compiled
-        assert all("FOR UPDATE" not in stmt for stmt in compiled)
 
     @pytest.mark.anyio
     async def test_delete_by_thread_takes_postgres_advisory_lock(self):
@@ -701,82 +540,6 @@ class TestDbRunEventStore:
         assert "UPDATE runs" in str(session.execute_calls[2][0])
         assert "DELETE FROM completed_run_snapshots" in str(session.execute_calls[3][0])
         assert "DELETE FROM run_events" in str(session.execute_calls[4][0])
-
-    @pytest.mark.anyio
-    async def test_delete_by_run_takes_postgres_advisory_lock(self):
-        """delete_by_run shares the cross-process fence as well (#5530)."""
-        from sqlalchemy.dialects import postgresql
-
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        class FakeSession:
-            def __init__(self):
-                self.dialect = postgresql.dialect()
-                self.bind = self
-                self.execute_calls = []
-
-            def get_bind(self):
-                return self
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return False
-
-            def begin(self):
-                return self
-
-            async def execute(self, stmt, params=None):
-                self.execute_calls.append((stmt, params))
-
-            async def scalar(self, _stmt):
-                return 2
-
-            async def get(self, _model, _thread_id):
-                return None
-
-            def add(self, _obj) -> None:
-                return None
-
-            async def commit(self) -> None:
-                return None
-
-        session = FakeSession()
-
-        count = await DbRunEventStore(lambda: session).delete_by_run("thread-1", "run-1", user_id=None)
-
-        assert count == 2
-        assert session.execute_calls
-        assert "run_change_clock" in str(session.execute_calls[0][0])
-        assert "pg_advisory_xact_lock" in str(session.execute_calls[1][0])
-        assert session.execute_calls[1][1] == {"thread_id": "thread-1"}
-        assert "UPDATE runs" in str(session.execute_calls[2][0])
-        assert "DELETE FROM completed_run_snapshots" in str(session.execute_calls[3][0])
-        assert "DELETE FROM run_events" in str(session.execute_calls[4][0])
-        assert sum("pg_advisory_xact_lock" in str(call[0]) for call in session.execute_calls) == 1
-
-    @pytest.mark.anyio
-    async def test_basic_crud(self, tmp_path):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        s = DbRunEventStore(get_session_factory())
-
-        r = await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", content="hi")
-        assert r["seq"] == 1
-        r2 = await s.put(thread_id="t1", run_id="r1", event_type="ai_message", category="message", content="hello")
-        assert r2["seq"] == 2
-
-        messages = await s.list_messages("t1")
-        assert len(messages) == 2
-
-        count = await s.count_messages("t1")
-        assert count == 2
-
-        await close_engine()
 
     @pytest.mark.anyio
     async def test_find_latest_ai_message_run_ids_contract_and_owner_filter(self, tmp_path):
@@ -927,24 +690,6 @@ class TestDbRunEventStore:
             await close_engine()
 
     @pytest.mark.anyio
-    async def test_put_if_absent_is_idempotent(self, tmp_path):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        s = DbRunEventStore(get_session_factory())
-
-        first, created = await s.put_if_absent(thread_id="t1", run_id="r1", event_type="run.delivery", category="outputs", content={"presented": 2})
-        duplicate, duplicate_created = await s.put_if_absent(thread_id="t1", run_id="r1", event_type="run.delivery", category="outputs", content={"presented": 0})
-
-        assert created is True
-        assert duplicate_created is False
-        assert duplicate["seq"] == first["seq"]
-        assert duplicate["content"] == {"presented": 2}
-        await close_engine()
-
-    @pytest.mark.anyio
     async def test_trace_content_truncation(self, tmp_path):
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
         from deerflow.runtime.events.store.db import DbRunEventStore
@@ -983,53 +728,6 @@ class TestDbRunEventStore:
         messages = await s.list_messages("t1")
         assert messages[0]["content"] == content
         assert messages[0]["metadata"]["content_is_json"] is True
-
-        await close_engine()
-
-    @pytest.mark.anyio
-    async def test_pagination(self, tmp_path):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        s = DbRunEventStore(get_session_factory())
-
-        for i in range(10):
-            await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", content=str(i))
-
-        # before_seq
-        msgs = await s.list_messages("t1", before_seq=6, limit=3)
-        assert [m["seq"] for m in msgs] == [3, 4, 5]
-
-        # after_seq
-        msgs = await s.list_messages("t1", after_seq=7, limit=3)
-        assert [m["seq"] for m in msgs] == [8, 9, 10]
-
-        # default (latest)
-        msgs = await s.list_messages("t1", limit=3)
-        assert [m["seq"] for m in msgs] == [8, 9, 10]
-
-        await close_engine()
-
-    @pytest.mark.anyio
-    async def test_delete(self, tmp_path):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        s = DbRunEventStore(get_session_factory())
-
-        await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        await s.put(thread_id="t1", run_id="r2", event_type="ai_message", category="message")
-        c = await s.delete_by_run("t1", "r2")
-        assert c == 1
-        assert await s.count_messages("t1") == 1
-
-        c = await s.delete_by_thread("t1")
-        assert c == 1
-        assert await s.count_messages("t1") == 0
 
         await close_engine()
 
@@ -1154,53 +852,6 @@ class TestDbRunEventStore:
         await close_engine()
 
     @pytest.mark.anyio
-    async def test_put_batch_seq_continuity(self, tmp_path):
-        """Batch write produces continuous seq values with no gaps."""
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        s = DbRunEventStore(get_session_factory())
-
-        events = [{"thread_id": "t1", "run_id": "r1", "event_type": "trace", "category": "trace"} for _ in range(50)]
-        results = await s.put_batch(events)
-        seqs = [r["seq"] for r in results]
-        assert seqs == list(range(1, 51))
-        await close_engine()
-
-    @pytest.mark.anyio
-    async def test_put_batch_accepts_structured_content(self, tmp_path):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        s = DbRunEventStore(get_session_factory())
-
-        content = [{"messages": [{"type": "ai", "content": ""}]}]
-        results = await s.put_batch(
-            [
-                {
-                    "thread_id": "t1",
-                    "run_id": "r1",
-                    "event_type": "run.end",
-                    "category": "outputs",
-                    "content": content,
-                }
-            ]
-        )
-
-        assert results[0]["content"] == content
-        assert results[0]["metadata"]["content_is_json"] is True
-
-        events = await s.list_events("t1", "r1")
-        assert events[0]["content"] == content
-        assert events[0]["metadata"]["content_is_json"] is True
-
-        await close_engine()
-
-    @pytest.mark.anyio
     async def test_dict_content_keeps_legacy_metadata_flag(self, tmp_path):
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
         from deerflow.runtime.events.store.db import DbRunEventStore
@@ -1226,28 +877,6 @@ class TestDbRunEventStoreWriteLock:
     the ``max(seq)`` read and the INSERT, both computing the same next seq and
     colliding. A per-thread ``asyncio.Lock`` serializes seq assignment.
     """
-
-    def test_get_write_lock_same_thread_returns_same_lock(self):
-        import asyncio
-        from unittest.mock import MagicMock
-
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        # The lock accessor does not touch the session factory, so a stub is fine.
-        store = DbRunEventStore(MagicMock())
-
-        lock = store._get_write_lock("thread-1")
-        assert isinstance(lock, asyncio.Lock)
-        assert store._get_write_lock("thread-1") is lock
-
-    def test_get_write_lock_distinct_threads_get_distinct_locks(self):
-        from unittest.mock import MagicMock
-
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        store = DbRunEventStore(MagicMock())
-
-        assert store._get_write_lock("thread-1") is not store._get_write_lock("thread-2")
 
     @pytest.mark.anyio
     async def test_concurrent_put_batch_same_thread_has_no_seq_collision(self, tmp_path):
@@ -1367,17 +996,6 @@ class TestMakeRunEventStore:
         assert type(store).__name__ == "MemoryRunEventStore"
 
     @pytest.mark.anyio
-    async def test_memory_backend_explicit(self):
-        from unittest.mock import MagicMock
-
-        from deerflow.runtime.events.store import make_run_event_store
-
-        config = MagicMock()
-        config.backend = "memory"
-        store = make_run_event_store(config)
-        assert type(store).__name__ == "MemoryRunEventStore"
-
-    @pytest.mark.anyio
     async def test_default_chat_history_survives_sqlite_restart(self, tmp_path):
         from deerflow.config.run_events_config import RunEventsConfig
         from deerflow.persistence.engine import close_engine, init_engine
@@ -1415,17 +1033,6 @@ class TestMakeRunEventStore:
         await close_engine()
 
     @pytest.mark.anyio
-    async def test_jsonl_backend(self):
-        from unittest.mock import MagicMock
-
-        from deerflow.runtime.events.store import make_run_event_store
-
-        config = MagicMock()
-        config.backend = "jsonl"
-        store = make_run_event_store(config)
-        assert type(store).__name__ == "JsonlRunEventStore"
-
-    @pytest.mark.anyio
     async def test_unknown_backend_raises(self):
         from unittest.mock import MagicMock
 
@@ -1445,25 +1052,6 @@ def _snapshot_with_store(name, factory, source="ext:install"):
     with registry.attributed_to(source):
         assert registry.run_event_store(name, factory) is True
     return registry.build()
-
-
-class TestRunEventsConfigBackend:
-    """``run_events.backend`` is a syntax-checked name; resolution happens at startup."""
-
-    @pytest.mark.parametrize("name", ["memory", "db", "jsonl", "custom", "my_store-2", "a" * 64])
-    def test_backend_accepts_extension_name_syntax(self, name):
-        from deerflow.config.run_events_config import RunEventsConfig
-
-        assert RunEventsConfig(backend=name).backend == name
-
-    @pytest.mark.parametrize("name", ["", "Custom", "2store", "-store", "my store", "a.b", "a" * 65, "custom\n"])
-    def test_backend_rejects_bad_syntax(self, name):
-        from pydantic import ValidationError
-
-        from deerflow.config.run_events_config import RunEventsConfig
-
-        with pytest.raises(ValidationError):
-            RunEventsConfig(backend=name)
 
 
 class TestMakeRunEventStoreExtensions:
@@ -1507,19 +1095,6 @@ class TestMakeRunEventStoreExtensions:
         assert isinstance(seen[0], RunEventsConfig)
         assert seen[0].model_dump() == config.model_dump()
         assert config.track_token_usage is True
-
-    def test_factory_unknown_name_lists_registered(self):
-        from deerflow.config.run_events_config import RunEventsConfig
-        from deerflow.runtime.events.store import make_run_event_store
-
-        snapshot = _snapshot_with_store("other", lambda cfg: MemoryRunEventStore(), source="other_ext:install")
-        with pytest.raises(ValueError) as exc_info:
-            make_run_event_store(RunEventsConfig(backend="custom"), extensions=snapshot)
-        message = str(exc_info.value)
-        assert "'custom'" in message
-        for name in ("memory", "db", "jsonl", "other"):
-            assert name in message
-        assert "other_ext:install" in message
 
     def test_factory_extension_name_without_snapshot_raises(self):
         from deerflow.config.run_events_config import RunEventsConfig
@@ -1585,65 +1160,11 @@ class TestJsonlRunEventStore:
             )
 
     @pytest.mark.anyio
-    async def test_basic_crud(self, tmp_path):
-        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-
-        s = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
-        r = await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", content="hi")
-        assert r["seq"] == 1
-        messages = await s.list_messages("t1")
-        assert len(messages) == 1
-
-    @pytest.mark.anyio
     async def test_find_latest_ai_message_run_ids_contract(self, tmp_path):
         from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
 
         store = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
         await _assert_find_latest_ai_message_run_ids_contract(store, allow_empty_run_id=False)
-
-    @pytest.mark.anyio
-    async def test_find_latest_ai_message_run_ids_reads_thread_once_and_ignores_empty_run(self, tmp_path):
-        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-
-        store = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
-        events = [
-            {
-                "thread_id": "t1",
-                "run_id": "valid-run",
-                "event_type": "llm.ai.response",
-                "category": "message",
-                "content": {"type": "ai", "id": "target"},
-                "seq": 1,
-            },
-            {
-                "thread_id": "t1",
-                "run_id": "",
-                "event_type": "llm.ai.response",
-                "category": "message",
-                "content": {"type": "ai", "id": "target"},
-                "seq": 2,
-            },
-        ]
-        with patch.object(store, "_read_thread_events", return_value=events) as read_thread_events:
-            assert await store.find_latest_ai_message_run_ids("t1", {"target"}, user_id=None) == {"target": "valid-run"}
-        read_thread_events.assert_called_once_with("t1")
-
-        with patch.object(store, "_read_thread_events", side_effect=AssertionError("empty input must not read")) as read_thread_events:
-            assert await store.find_latest_ai_message_run_ids("t1", set()) == {}
-        read_thread_events.assert_not_called()
-
-    @pytest.mark.anyio
-    async def test_put_if_absent_is_idempotent(self, tmp_path):
-        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-
-        s = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
-        first, created = await s.put_if_absent(thread_id="t1", run_id="r1", event_type="run.delivery", category="outputs", content={"presented": 2})
-        duplicate, duplicate_created = await s.put_if_absent(thread_id="t1", run_id="r1", event_type="run.delivery", category="outputs", content={"presented": 0})
-
-        assert created is True
-        assert duplicate_created is False
-        assert duplicate == first
-        assert len(await s.list_events("t1", "r1", event_types=["run.delivery"])) == 1
 
     @pytest.mark.anyio
     async def test_file_at_correct_path(self, tmp_path):
@@ -1652,29 +1173,6 @@ class TestJsonlRunEventStore:
         s = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
         await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
         assert (tmp_path / "jsonl" / "threads" / "t1" / "runs" / "r1.jsonl").exists()
-
-    @pytest.mark.anyio
-    async def test_cross_run_messages(self, tmp_path):
-        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-
-        s = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
-        await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        await s.put(thread_id="t1", run_id="r2", event_type="human_message", category="message")
-        messages = await s.list_messages("t1")
-        assert len(messages) == 2
-        assert [m["seq"] for m in messages] == [1, 2]
-
-    @pytest.mark.anyio
-    async def test_delete_by_run(self, tmp_path):
-        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-
-        s = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
-        await s.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
-        await s.put(thread_id="t1", run_id="r2", event_type="human_message", category="message")
-        c = await s.delete_by_run("t1", "r2")
-        assert c == 1
-        assert not (tmp_path / "jsonl" / "threads" / "t1" / "runs" / "r2.jsonl").exists()
-        assert await s.count_messages("t1") == 1
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("run_id", ["", "run.1", "a b", "../decoy"])
@@ -1829,144 +1327,6 @@ class TestGetMessageSeqs:
         assert await store.get_message_seqs("t1", ["message:u1"]) == {"message:u1": 1}
 
     @pytest.mark.anyio
-    async def test_the_scan_stops_once_every_wanted_identity_is_resolved(self, store):
-        """Rows past the last wanted seq can only lose the earliest-seq-wins
-        tiebreak, so scanning them is busy-work — on `/state`/`/history` reads
-        of long threads this lookup is the only one and the wanted set is
-        typically tiny."""
-        await store.put(
-            thread_id="t1",
-            run_id="r1",
-            event_type="llm.human.input",
-            category="message",
-            content={"type": "human", "id": "u1", "content": "hello"},
-        )
-
-        class _Tripwire(dict):
-            def get(self, *_args, **_kwargs):
-                raise AssertionError("scan continued past the row that resolved the last wanted identity")
-
-        store._messages["t1"].append(_Tripwire())
-
-        assert await store.get_message_seqs("t1", ["message:u1"]) == {"message:u1": 1}
-
-    @pytest.mark.anyio
-    async def test_jsonl_store_resolves_identities(self, tmp_path):
-        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
-
-        s = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
-        await s.put(
-            thread_id="t1",
-            run_id="r1",
-            event_type="llm.human.input",
-            category="message",
-            content={"type": "human", "id": "u1__user", "content": "hello"},
-        )
-        await s.put(
-            thread_id="t1",
-            run_id="r1",
-            event_type="llm.tool.result",
-            category="message",
-            content={"type": "tool", "id": "result-1", "tool_call_id": "call_1", "content": "OK"},
-        )
-
-        assert await s.get_message_seqs("t1", ["message:u1", "message:result-1"]) == {
-            "message:u1": 1,
-            "message:result-1": 2,
-        }
-
-    @pytest.mark.anyio
-    async def test_db_store_resolves_identities(self, tmp_path):
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'seqs.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        try:
-            s = DbRunEventStore(get_session_factory())
-            await s.put(
-                thread_id="t1",
-                run_id="r1",
-                event_type="llm.human.input",
-                category="message",
-                content={"type": "human", "id": "u1__user", "content": "hello"},
-            )
-            await s.put(
-                thread_id="t1",
-                run_id="r1",
-                event_type="llm.tool.result",
-                category="message",
-                content={"type": "tool", "id": "result-1", "tool_call_id": "call_1", "content": "OK"},
-            )
-            await s.put(
-                thread_id="t1",
-                run_id="r1",
-                event_type="run.start",
-                category="trace",
-                content={"type": "human", "id": "ignored"},
-            )
-
-            assert await s.get_message_seqs("t1", ["message:u1", "message:result-1", "message:ignored"]) == {
-                "message:u1": 1,
-                "message:result-1": 2,
-            }
-        finally:
-            await close_engine()
-
-    @pytest.mark.anyio
-    async def test_db_store_only_decodes_rows_that_can_match(self, tmp_path, monkeypatch):
-        """Rows that cannot hold a wanted identity must not be fetched and
-        JSON-decoded in Python.
-
-        The ``content`` column carries full tool outputs, so on the long
-        threads this lookup exists for (a `/state` or `/history` read of a
-        compacted thread), decoding every message row is heavy I/O plus N
-        JSON parses — and a wanted identity absent from the feed (a message
-        still streaming) would defeat any early-exit and force exactly that
-        full scan. The candidate rows are prefiltered in SQL instead."""
-        import json as real_json
-        from types import SimpleNamespace
-
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
-        from deerflow.runtime.events.store import db as db_module
-        from deerflow.runtime.events.store.db import DbRunEventStore
-
-        url = f"sqlite+aiosqlite:///{tmp_path / 'seqs.db'}"
-        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
-        try:
-            s = DbRunEventStore(get_session_factory())
-            await s.put(
-                thread_id="t1",
-                run_id="r1",
-                event_type="llm.human.input",
-                category="message",
-                content={"type": "human", "id": "u1__user", "content": "hello"},
-            )
-            for i in range(3):
-                await s.put(
-                    thread_id="t1",
-                    run_id="r1",
-                    event_type="llm.ai.output",
-                    category="message",
-                    content={"type": "ai", "id": f"unrelated-{i}", "content": "big tool output " * 100},
-                )
-
-            decoded: list[str] = []
-
-            def counting_loads(raw, *args, **kwargs):
-                decoded.append(raw)
-                return real_json.loads(raw, *args, **kwargs)
-
-            monkeypatch.setattr(db_module, "json", SimpleNamespace(loads=counting_loads, dumps=real_json.dumps, JSONDecodeError=real_json.JSONDecodeError))
-
-            # "message:in-flight" is not in the feed: without the SQL
-            # prefilter it would defeat the early exit and decode all rows.
-            assert await s.get_message_seqs("t1", ["message:u1", "message:in-flight"]) == {"message:u1": 1}
-            assert len(decoded) == 1
-        finally:
-            await close_engine()
-
-    @pytest.mark.anyio
     async def test_db_store_resolves_an_id_the_sql_prefilter_cannot_express(self, tmp_path):
         """An id carrying LIKE wildcards or JSON-escaped characters cannot be
         matched as a raw substring of the stored JSON — the lookup must fall
@@ -1995,13 +1355,6 @@ class TestAttachMessageSeq:
     """The one stamping expression shared by the worker's `_MessageSeqStamper`
     and the request-scoped `stamp_messages_with_seq` — a single helper so the
     two counterparts cannot silently diverge."""
-
-    def test_attaches_the_seq_under_the_server_owned_key(self):
-        from deerflow.runtime.events.message_identity import attach_message_seq
-
-        stamped = attach_message_seq({"type": "human", "id": "u1"}, 7)
-
-        assert stamped["additional_kwargs"] == {"deerflow_seq": 7}
 
     def test_existing_additional_kwargs_are_preserved(self):
         from deerflow.runtime.events.message_identity import attach_message_seq

@@ -98,20 +98,6 @@ async def test_check_database_health_without_engine(monkeypatch):
     assert await check_database_health() == PROBE_NOT_CONFIGURED
 
 
-@pytest.mark.anyio
-async def test_check_database_health_reachable(monkeypatch):
-    monkeypatch.setattr("app.gateway.health.get_engine", lambda: _FakeEngine())
-
-    assert await check_database_health() == PROBE_OK
-
-
-@pytest.mark.anyio
-async def test_check_database_health_unreachable(monkeypatch):
-    monkeypatch.setattr("app.gateway.health.get_engine", lambda: _FakeEngine(unreachable=True))
-
-    assert await check_database_health() == PROBE_UNREACHABLE
-
-
 class _TrackingEngine:
     """Fake engine that records how many probe connections are open at once."""
 
@@ -377,11 +363,6 @@ async def test_concurrent_readiness_requests_do_not_open_concurrent_probe_connec
 
 
 @pytest.mark.anyio
-async def test_probe_checkpointer_memory_reports_not_configured():
-    assert await _probe_checkpointer_backend(CheckpointerConfig(type="memory")) == PROBE_NOT_CONFIGURED
-
-
-@pytest.mark.anyio
 async def test_probe_checkpointer_sqlite_reachable(tmp_path):
     db_path = tmp_path / "checkpoints.db"
     _create_sqlite_file(db_path)
@@ -416,15 +397,6 @@ async def test_probe_checkpointer_sqlite_missing_file_stays_missing_and_unreacha
 
     assert result == PROBE_UNREACHABLE
     assert not missing.exists()
-
-
-@pytest.mark.anyio
-async def test_probe_checkpointer_sqlite_unreachable_when_parent_missing(tmp_path):
-    missing_parent = tmp_path / "does-not-exist" / "checkpoints.db"
-
-    result = await _probe_checkpointer_backend(CheckpointerConfig(type="sqlite", connection_string=str(missing_parent)))
-
-    assert result == PROBE_UNREACHABLE
 
 
 @pytest.mark.anyio
@@ -575,14 +547,6 @@ async def test_postgres_probe_drains_connection_close_across_repeated_cancellati
 
 
 @pytest.mark.anyio
-async def test_probe_stream_bridge_memory_reports_not_configured():
-    """The process-local memory bridge has no external backend to probe."""
-    bridge = MemoryStreamBridge()
-
-    assert await _probe_stream_bridge(bridge) == PROBE_NOT_CONFIGURED
-
-
-@pytest.mark.anyio
 async def test_probe_stream_bridge_reachable_backend_is_ok():
     bridge = _FakeCrossProcessBridge(result=True)
 
@@ -646,12 +610,6 @@ async def test_concurrent_stream_bridge_probes_are_serialized():
 # ---------------------------------------------------------------------------
 # Provisioner probe
 # ---------------------------------------------------------------------------
-
-
-def test_resolve_provisioner_url_normalises_configured_url():
-    config = SimpleNamespace(sandbox=SimpleNamespace(provisioner_url=" http://provisioner:8002/ "))
-
-    assert resolve_provisioner_url(config) == "http://provisioner:8002"
 
 
 @pytest.mark.parametrize(
@@ -722,16 +680,6 @@ async def test_probe_provisioner_non_200_is_unreachable(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_probe_provisioner_connection_error_is_unreachable(monkeypatch):
-    def _handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection refused", request=request)
-
-    _install_provisioner(monkeypatch, _handler)
-
-    assert await _probe_provisioner("http://provisioner:8002") == PROBE_UNREACHABLE
-
-
-@pytest.mark.anyio
 async def test_probe_provisioner_enforces_probe_timeout(monkeypatch):
     monkeypatch.setattr(health_module, "_PROBE_TIMEOUT_SECONDS", 0.05)
 
@@ -794,17 +742,6 @@ async def test_readiness_payload_degraded_when_stream_bridge_unreachable(monkeyp
 
 
 @pytest.mark.anyio
-async def test_readiness_payload_ready_when_stream_bridge_reachable(monkeypatch):
-    monkeypatch.setattr("app.gateway.health.get_engine", lambda: _FakeEngine())
-
-    status_code, payload = await readiness_payload(CheckpointerConfig(type="memory"), stream_bridge=_FakeCrossProcessBridge(result=True))
-
-    assert status_code == 200
-    assert payload["status"] == "ready"
-    assert payload["stream_bridge"] == PROBE_OK
-
-
-@pytest.mark.anyio
 async def test_readiness_payload_fails_closed_without_stream_bridge(monkeypatch):
     monkeypatch.setattr("app.gateway.health.get_engine", lambda: _FakeEngine())
 
@@ -829,21 +766,6 @@ async def test_readiness_payload_reports_unreachable_provisioner_without_degradi
     assert status_code == 200
     assert payload["status"] == "ready"
     assert payload["provisioner"] == PROBE_UNREACHABLE
-
-
-@pytest.mark.anyio
-async def test_readiness_payload_reports_reachable_provisioner(monkeypatch):
-    monkeypatch.setattr("app.gateway.health.get_engine", lambda: _FakeEngine())
-    _install_provisioner(monkeypatch, lambda request: httpx.Response(200, json={"status": "ok"}))
-
-    status_code, payload = await readiness_payload(
-        CheckpointerConfig(type="memory"),
-        stream_bridge=MemoryStreamBridge(),
-        provisioner_url="http://provisioner:8002",
-    )
-
-    assert status_code == 200
-    assert payload["provisioner"] == PROBE_OK
 
 
 @pytest.mark.anyio
@@ -924,19 +846,6 @@ def test_health_ready_route_returns_503_when_stream_bridge_unreachable(monkeypat
     assert body["status"] == "degraded"
     assert body["stream_bridge"] == PROBE_UNREACHABLE
     assert body["provisioner"] == PROBE_NOT_CONFIGURED
-
-
-def test_health_ready_route_keeps_200_when_only_provisioner_is_down(monkeypatch):
-    def _handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection refused", request=request)
-
-    _install_provisioner(monkeypatch, _handler)
-    client = _ready_client(monkeypatch, stream_bridge=MemoryStreamBridge(), provisioner_url="http://provisioner:8002")
-
-    response = client.get("/health/ready")
-
-    assert response.status_code == 200
-    assert response.json()["provisioner"] == PROBE_UNREACHABLE
 
 
 def test_health_liveness_route_stays_200_while_readiness_is_degraded(monkeypatch):

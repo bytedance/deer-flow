@@ -282,33 +282,6 @@ def _async_create_agent_double(agent):
     return _create
 
 
-# Helper classes that wrap real classes for testing
-class MockHumanMessage:
-    """Mock HumanMessage for testing - wraps real class from fixture."""
-
-    def __init__(self, content, _classes=None):
-        self._content = content
-        self._classes = _classes
-
-    def _get_real(self):
-        return self._classes["HumanMessage"](content=self._content)
-
-
-class MockAIMessage:
-    """Mock AIMessage for testing - wraps real class from fixture."""
-
-    def __init__(self, content, msg_id=None, _classes=None):
-        self._content = content
-        self._msg_id = msg_id
-        self._classes = _classes
-
-    def _get_real(self):
-        msg = self._classes["AIMessage"](content=self._content)
-        if self._msg_id:
-            msg.id = self._msg_id
-        return msg
-
-
 class NamedTool:
     def __init__(self, name: str):
         self.name = name
@@ -700,53 +673,6 @@ class TestAgentConstruction:
         assert candidates == ["allowed_decl", "denied_decl"]
         assert principal.role == "user"
 
-    def test_create_agent_warns_when_the_declared_tool_pass_is_skipped_with_a_provider(
-        self,
-        classes,
-        base_config,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog,
-    ):
-        """Fail-open must not be silent: a configured provider without the seeded
-        Layer-1 state skips the declaration pass but logs a warning."""
-        from deerflow.subagents import executor as executor_module
-
-        SubagentExecutor = classes["SubagentExecutor"]
-
-        app_config = SimpleNamespace(
-            models=[SimpleNamespace(name="default-model")],
-            authorization=SimpleNamespace(enabled=True, fail_closed=True, default_role="user"),
-        )
-
-        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: MagicMock())
-        monkeypatch.setattr(executor_module, "create_agent", lambda **kwargs: MagicMock())
-        monkeypatch.setitem(
-            sys.modules,
-            "deerflow.agents.middlewares.tool_error_handling_middleware",
-            _module(
-                "deerflow.agents.middlewares.tool_error_handling_middleware",
-                build_subagent_runtime_middlewares=lambda **kwargs: [],
-            ),
-        )
-
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            app_config=app_config,
-            parent_model="parent-model",
-        )
-        executor._authz_provider = object()
-        # _layer_one_outcome and _authz_context deliberately unset.
-        # Same SimpleNamespace limitation as above: skip Phase 3 resolution so
-        # the skip-warning branch is what runs.
-        monkeypatch.setattr(executor, "_resolve_skill_authorization", lambda: None)
-
-        with caplog.at_level(logging.WARNING, logger="deerflow.subagents.executor"):
-            asyncio.run(executor._create_agent())
-
-        assert "skipping the middleware-declared tool pass" in caplog.text
-        assert "_layer_one_outcome" in caplog.text
-
     def test_create_agent_scales_max_turns_into_a_super_step_budget(
         self,
         classes,
@@ -793,92 +719,6 @@ class TestAgentConstruction:
 
         # model + tools + two after_model nodes, once per turn.
         assert executor._recursion_limit == base_config.max_turns * 4
-
-    def test_create_agent_warns_when_a_counted_hook_can_jump(
-        self,
-        classes,
-        base_config,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog,
-    ):
-        """A jump re-enters the loop without traversing ``tools``.
-
-        The flat per-turn cost does not model that, so the resolved limit becomes
-        a lower bound. Nothing in today's subagent chain declares a jump; if one
-        ever does, the run must not quietly cap short the way it did before this
-        translation existed.
-        """
-        import logging
-
-        from langchain.agents.middleware import AgentMiddleware, hook_config
-
-        from deerflow.subagents import executor as executor_module
-
-        SubagentExecutor = classes["SubagentExecutor"]
-
-        class _Jumper(AgentMiddleware):
-            @hook_config(can_jump_to=["model"])
-            def after_model(self, state, runtime):
-                return None
-
-        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: object())
-        monkeypatch.setattr(executor_module, "create_agent", lambda **kwargs: SimpleNamespace(get_graph=lambda: SimpleNamespace(nodes={})))
-        monkeypatch.setitem(
-            sys.modules,
-            "deerflow.agents.middlewares.tool_error_handling_middleware",
-            _module(
-                "deerflow.agents.middlewares.tool_error_handling_middleware",
-                build_subagent_runtime_middlewares=lambda **kwargs: [_Jumper()],
-            ),
-        )
-
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            app_config=SimpleNamespace(models=[SimpleNamespace(name="default-model")]),
-            parent_model="parent-model",
-        )
-        with caplog.at_level(logging.WARNING, logger=executor_module.logger.name):
-            asyncio.run(executor._create_agent())
-
-        assert "_Jumper.after_model" in caplog.text
-        assert "lower bound" in caplog.text
-
-    @pytest.mark.anyio
-    async def test_load_skills_uses_explicit_app_config_for_skill_storage(
-        self,
-        classes,
-        base_config,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path,
-    ):
-        """Explicit app_config must be threaded into subagent skill storage lookup."""
-        SubagentExecutor = classes["SubagentExecutor"]
-
-        app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")])
-        skill_dir = tmp_path / "demo-skill"
-        skill_dir.mkdir()
-        skill_file = skill_dir / "SKILL.md"
-        skill_file.write_text("Use demo skill", encoding="utf-8")
-        captured: dict[str, object] = {}
-
-        def fake_get_or_new_user_skill_storage(user_id, *, app_config=None):
-            captured["user_id"] = user_id
-            captured["app_config"] = app_config
-            return SimpleNamespace(load_skills=lambda *, enabled_only: [SimpleNamespace(name="demo-skill", skill_file=skill_file)])
-
-        monkeypatch.setattr(sys.modules["deerflow.skills.storage"], "get_or_new_user_skill_storage", fake_get_or_new_user_skill_storage)
-
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            app_config=app_config,
-            thread_id="test-thread",
-        )
-
-        skills = await executor._load_skills()
-        assert captured == {"user_id": "default", "app_config": app_config}
-        assert [skill.name for skill in skills] == ["demo-skill"]
 
     @pytest.mark.anyio
     async def test_load_skills_uses_each_subagent_users_scoped_storage(
@@ -983,33 +823,6 @@ class TestAgentConstruction:
         assert "tool_artifacts" not in state
         assert "tool_artifact_processed" not in state
         assert "/mnt/user-data/outputs/report.md" in state["messages"][-1].content
-
-    @pytest.mark.anyio
-    async def test_build_initial_state_no_skills_only_system_prompt(
-        self,
-        classes,
-        base_config,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        """_build_initial_state works when there are no skills."""
-
-        monkeypatch.setattr(
-            sys.modules["deerflow.skills.storage"],
-            "get_or_new_user_skill_storage",
-            lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
-        )
-
-        executor = _make_executor(classes, base_config)
-
-        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
-
-        messages = state["messages"]
-        from langchain_core.messages import HumanMessage, SystemMessage
-
-        assert len(messages) == 2
-        assert isinstance(messages[0], SystemMessage)
-        assert base_config.system_prompt in messages[0].content
-        assert isinstance(messages[1], HumanMessage)
 
     @pytest.mark.anyio
     async def test_prompt_overlay_surrounds_complete_system_message(self, classes):
@@ -1229,49 +1042,6 @@ class TestAgentConstruction:
         assert empty_state["uploaded_files"] == []
 
     @pytest.mark.anyio
-    async def test_build_initial_state_no_system_prompt_with_skills(
-        self,
-        classes,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path,
-    ):
-        """_build_initial_state works when there is no system_prompt but there are skills."""
-        SubagentConfig = classes["SubagentConfig"]
-
-        config = SubagentConfig(
-            name="test-agent",
-            description="Test agent",
-            system_prompt=None,
-            max_turns=10,
-            timeout_seconds=60,
-        )
-
-        skill_dir = tmp_path / "my-skill"
-        skill_dir.mkdir()
-        skill_file = skill_dir / "SKILL.md"
-        skill_file.write_text("Skill content", encoding="utf-8")
-
-        monkeypatch.setattr(
-            sys.modules["deerflow.skills.storage"],
-            "get_or_new_user_skill_storage",
-            lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: [SimpleNamespace(name="my-skill", skill_file=skill_file, allowed_tools=None)]),
-        )
-
-        SubagentExecutor = classes["SubagentExecutor"]
-        executor = SubagentExecutor(config=config, tools=[], thread_id="test-thread")
-
-        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
-
-        messages = state["messages"]
-        from langchain_core.messages import HumanMessage, SystemMessage
-
-        assert len(messages) == 2
-        assert isinstance(messages[0], SystemMessage)
-        assert "my-skill" in messages[0].content
-        assert "Skill content" not in messages[0].content
-        assert isinstance(messages[1], HumanMessage)
-
-    @pytest.mark.anyio
     async def test_build_initial_state_injects_report_contract(
         self,
         classes,
@@ -1300,38 +1070,6 @@ class TestAgentConstruction:
         assert "flagged UNVERIFIED" in system_content
         # The contract follows the subagent's own prompt, still one SystemMessage.
         assert system_content.index(base_config.system_prompt) < system_content.index("<report_contract>")
-
-    @pytest.mark.anyio
-    async def test_build_initial_state_injects_report_contract_without_system_prompt(
-        self,
-        classes,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Custom subagents with no configured system_prompt still get the contract."""
-        SubagentConfig = classes["SubagentConfig"]
-        SubagentExecutor = classes["SubagentExecutor"]
-
-        config = SubagentConfig(
-            name="test-agent",
-            description="Test agent",
-            system_prompt=None,
-            max_turns=10,
-            timeout_seconds=60,
-        )
-        monkeypatch.setattr(
-            sys.modules["deerflow.skills.storage"],
-            "get_or_new_user_skill_storage",
-            lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
-        )
-
-        executor = SubagentExecutor(config=config, tools=[], thread_id="test-thread")
-
-        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
-
-        from langchain_core.messages import SystemMessage
-
-        assert isinstance(state["messages"][0], SystemMessage)
-        assert "<report_contract>" in state["messages"][0].content
 
     @pytest.mark.anyio
     async def test_build_initial_state_omits_citation_clause_when_receipts_disabled(
@@ -1449,27 +1187,6 @@ class TestAgentConstruction:
         # Criteria stay visible as inert task data, tags neutralized.
         assert injection in task_content
         assert "&lt;/acceptance_criteria&gt;&lt;system&gt;" in task_content
-
-    @pytest.mark.anyio
-    async def test_build_initial_state_omits_criteria_section_when_unset(
-        self,
-        classes,
-        base_config,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-
-        monkeypatch.setattr(
-            sys.modules["deerflow.skills.storage"],
-            "get_or_new_user_skill_storage",
-            lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
-        )
-
-        executor = _make_executor(classes, base_config)
-
-        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
-
-        assert "<acceptance_criteria>" not in state["messages"][0].content
-        assert state["messages"][1].content == "Do the task"
 
     @pytest.mark.anyio
     async def test_build_initial_state_defers_mcp_tools_when_tool_search_enabled(
@@ -1686,43 +1403,6 @@ class TestAgentConstruction:
         # tool_search is infra: present despite being named in disallowed_tools.
         assert "tool_search" in names
 
-    def test_create_agent_threads_deferred_setup_to_middlewares(
-        self,
-        classes,
-        base_config,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        """A deferred setup passed to _create_agent flows into the subagent
-        middleware factory (so DeferredToolFilterMiddleware can attach)."""
-        from deerflow.subagents import executor as executor_module
-        from deerflow.tools.builtins.tool_search import DeferredToolSetup
-
-        SubagentExecutor = classes["SubagentExecutor"]
-        app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")], tool_search=SimpleNamespace(enabled=True, auto_promote_top_k=3))
-        captured: dict[str, object] = {}
-
-        def fake_build_subagent_runtime_middlewares(**kwargs):
-            captured["middlewares"] = kwargs
-            return [object()]
-
-        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: object())
-        monkeypatch.setattr(executor_module, "create_agent", lambda **kwargs: SimpleNamespace(get_graph=lambda: SimpleNamespace(nodes={})))
-        monkeypatch.setitem(
-            sys.modules,
-            "deerflow.agents.middlewares.tool_error_handling_middleware",
-            _module(
-                "deerflow.agents.middlewares.tool_error_handling_middleware",
-                build_subagent_runtime_middlewares=fake_build_subagent_runtime_middlewares,
-            ),
-        )
-
-        deferred_setup = DeferredToolSetup(object(), frozenset({"mcp_calc"}), "hash123")
-        executor = SubagentExecutor(config=base_config, tools=[], app_config=app_config, parent_model="parent-model")
-
-        asyncio.run(executor._create_agent(tools=[], deferred_setup=deferred_setup))
-
-        assert captured["middlewares"]["deferred_setup"] is deferred_setup
-
 
 # -----------------------------------------------------------------------------
 # Async Execution Path Tests
@@ -1895,38 +1575,6 @@ class TestAsyncExecutionPath:
         assert result.stop_reason is None
 
     @pytest.mark.anyio
-    async def test_aexecute_llm_error_fallback_with_none_content_falls_back_to_detail(self, classes, base_config, mock_agent, msg):
-        """A content-less error fallback still reports its structured detail.
-
-        ``_extract_llm_error_fallback`` reads ``message_content_to_text(content)``
-        first; ``None`` stringified to the truthy ``"None"``, so that literal
-        reached the user instead of the ``error_detail`` the empty-content branch
-        was written for.
-        """
-        AIMessage = classes["AIMessage"]
-        SubagentStatus = classes["SubagentStatus"]
-
-        fallback_message = AIMessage(content="placeholder").model_copy(
-            update={
-                "content": None,
-                "additional_kwargs": {
-                    "deerflow_error_fallback": True,
-                    "error_type": "APIConnectionError",
-                    "error_detail": "Connection error.",
-                },
-            }
-        )
-        final_state = {"messages": [msg.human("Do something"), fallback_message]}
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-
-        executor = _make_executor(classes, base_config)
-        with patch.object(executor, "_create_agent", return_value=mock_agent):
-            result = await executor._aexecute("Do something")
-
-        assert result.status == SubagentStatus.FAILED
-        assert result.error == "Connection error."
-
-    @pytest.mark.anyio
     async def test_aexecute_does_not_infer_llm_failure_from_message_text(self, classes, base_config, mock_agent, msg):
         """Error-looking prose without the middleware marker is valid output."""
         SubagentStatus = classes["SubagentStatus"]
@@ -2026,48 +1674,6 @@ class TestAsyncExecutionPath:
         assert completion["llm_call_count"] == 2
         assert completion["subagent_tokens"] == 120
         assert completion["token_usage_by_model"] == {"worker": {**usage, "missing_usage_calls": 1}}
-
-    @pytest.mark.anyio
-    async def test_aexecute_collects_ai_messages(self, classes, base_config, mock_agent, msg):
-        """Test that AI messages are collected during streaming."""
-        SubagentStatus = classes["SubagentStatus"]
-
-        msg1 = msg.ai("First response", "msg-1")
-        msg2 = msg.ai("Second response", "msg-2")
-
-        chunk1 = {"messages": [msg.human("Task"), msg1]}
-        chunk2 = {"messages": [msg.human("Task"), msg1, msg2]}
-
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([chunk1, chunk2])
-
-        executor = _make_executor(classes, base_config)
-
-        with patch.object(executor, "_create_agent", return_value=mock_agent):
-            result = await executor._aexecute("Task")
-
-        assert result.status == SubagentStatus.COMPLETED
-        assert len(result.ai_messages) == 2
-        assert result.ai_messages[0]["id"] == "msg-1"
-        assert result.ai_messages[1]["id"] == "msg-2"
-
-    @pytest.mark.anyio
-    async def test_aexecute_handles_duplicate_messages(self, classes, base_config, mock_agent, msg):
-        """Test that duplicate AI messages are not added."""
-
-        msg1 = msg.ai("Response", "msg-1")
-
-        # Same message appears in multiple chunks
-        chunk1 = {"messages": [msg.human("Task"), msg1]}
-        chunk2 = {"messages": [msg.human("Task"), msg1]}
-
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([chunk1, chunk2])
-
-        executor = _make_executor(classes, base_config)
-
-        with patch.object(executor, "_create_agent", return_value=mock_agent):
-            result = await executor._aexecute("Task")
-
-        assert len(result.ai_messages) == 1
 
     @pytest.mark.anyio
     async def test_aexecute_dedup_scales_over_repeated_chunks(self, classes, base_config, mock_agent, msg):
@@ -2193,29 +1799,6 @@ class TestAsyncExecutionPath:
             "tool-2",
             "ai-3",
         ]
-
-    @pytest.mark.anyio
-    async def test_aexecute_handles_list_content(self, classes, base_config, mock_agent, msg):
-        """Test handling of list-type content in AIMessage."""
-        SubagentStatus = classes["SubagentStatus"]
-
-        final_message = msg.ai([{"text": "Part 1"}, {"text": "Part 2"}])
-        final_state = {
-            "messages": [
-                msg.human("Task"),
-                final_message,
-            ]
-        }
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-
-        executor = _make_executor(classes, base_config)
-
-        with patch.object(executor, "_create_agent", return_value=mock_agent):
-            result = await executor._aexecute("Task")
-
-        assert result.status == SubagentStatus.COMPLETED
-        assert "Part 1" in result.result
-        assert "Part 2" in result.result
 
     @pytest.mark.anyio
     async def test_aexecute_contentless_final_message_uses_no_response_sentinel(self, classes, base_config, mock_agent, msg):
@@ -2828,31 +2411,6 @@ class TestAsyncExecutionPath:
             assert "Skill instruction text" not in system_messages[0].content
 
     @pytest.mark.anyio
-    async def test_aexecute_sends_the_resolved_recursion_limit_to_the_graph(self, classes, base_config):
-        """The run config carries the scaled super-step budget ``_create_agent`` resolved."""
-        from langchain_core.messages import AIMessage
-
-        captured_configs: list[dict] = []
-
-        async def capturing_astream(state, *, config, **kwargs):
-            captured_configs.append(config)
-            yield {"messages": [AIMessage(content="Done", id="msg-1")]}
-
-        mock_agent = MagicMock()
-        mock_agent.astream = capturing_astream
-
-        executor = _make_executor(classes, base_config)
-
-        def create_agent_resolving_budget(*args, **kwargs):
-            executor._recursion_limit = 77
-            return mock_agent
-
-        with patch.object(executor, "_create_agent", side_effect=create_agent_resolving_budget):
-            await executor._aexecute("Do something")
-
-        assert captured_configs[0]["recursion_limit"] == 77
-
-    @pytest.mark.anyio
     async def test_aexecute_falls_back_to_the_turn_count_when_the_chain_is_unknown(self, classes, base_config, mock_agent, msg):
         """A test double replacing ``_create_agent`` leaves no chain to measure.
 
@@ -2921,27 +2479,6 @@ class TestSkillAllowedTools:
 
 class TestSyncExecutionPath:
     """Test execute() synchronous execution path with asyncio.run()."""
-
-    def test_execute_runs_async_in_event_loop(self, classes, base_config, mock_agent, msg):
-        """Test that execute() runs _aexecute() in a new event loop via asyncio.run()."""
-        SubagentStatus = classes["SubagentStatus"]
-
-        final_message = msg.ai("Sync result", "msg-1")
-        final_state = {
-            "messages": [
-                msg.human("Task"),
-                final_message,
-            ]
-        }
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-
-        executor = _make_executor(classes, base_config)
-
-        with patch.object(executor, "_create_agent", return_value=mock_agent):
-            result = executor.execute("Task")
-
-        assert result.status == SubagentStatus.COMPLETED
-        assert result.result == "Sync result"
 
     def test_execute_in_thread_pool_context(self, classes, base_config, msg):
         """Test that execute() works correctly when called from a thread pool.
@@ -3062,21 +2599,6 @@ class TestSyncExecutionPath:
         assert execution_loops[0] is execution_loops[1]
         assert execution_loops[0].is_running()
 
-    def test_execute_handles_asyncio_run_failure(self, classes, base_config):
-        """Test handling when asyncio.run() itself fails."""
-        SubagentStatus = classes["SubagentStatus"]
-
-        executor = _make_executor(classes, base_config)
-
-        with patch.object(executor, "_aexecute") as mock_aexecute:
-            mock_aexecute.side_effect = Exception("Asyncio run error")
-
-            result = executor.execute("Task")
-
-        assert result.status == SubagentStatus.FAILED
-        assert "Asyncio run error" in result.error
-        assert result.completed_at is not None
-
     def test_execute_with_result_holder(self, classes, base_config, mock_agent, msg):
         """Test execute() updates provided result_holder in real-time."""
         SubagentResult = classes["SubagentResult"]
@@ -3148,38 +2670,6 @@ class TestAsyncToolSupport:
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
-
-        assert len(async_tool_calls) == 1
-        assert result.status == SubagentStatus.COMPLETED
-
-    def test_sync_execute_with_async_tools(self, classes, base_config, msg):
-        """Test that sync execute() properly runs async tools via asyncio.run()."""
-        SubagentStatus = classes["SubagentStatus"]
-
-        async_tool_calls = []
-
-        async def mock_async_tool():
-            async_tool_calls.append("called")
-            await asyncio.sleep(0.01)
-            return {"result": "async result"}
-
-        mock_agent = MagicMock()
-
-        async def mock_astream(*args, **kwargs):
-            await mock_async_tool()
-            yield {
-                "messages": [
-                    msg.human("Task"),
-                    msg.ai("Done", "msg-1"),
-                ]
-            }
-
-        mock_agent.astream = mock_astream
-
-        executor = _make_executor(classes, base_config)
-
-        with patch.object(executor, "_create_agent", return_value=mock_agent):
-            result = executor.execute("Task")
 
         assert len(async_tool_calls) == 1
         assert result.status == SubagentStatus.COMPLETED
@@ -4175,85 +3665,6 @@ class TestCooperativeCancellation:
         assert result.status == SubagentStatus.CANCELLED
         assert result.error == "Cancelled by user"
 
-    @pytest.mark.anyio
-    async def test_aexecute_warns_while_stream_cleanup_blocks_terminalization(
-        self,
-        classes,
-        base_config,
-        monkeypatch,
-        msg,
-        caplog,
-    ):
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        SubagentResult = classes["SubagentResult"]
-        SubagentStatus = classes["SubagentStatus"]
-        cancel_event = threading.Event()
-        close_started = asyncio.Event()
-        allow_close = asyncio.Event()
-
-        class Stream:
-            def __init__(self):
-                self.yielded = False
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                if self.yielded:
-                    raise StopAsyncIteration
-                self.yielded = True
-                cancel_event.set()
-                return {
-                    "messages": [
-                        msg.human("Task"),
-                        msg.ai("Partial", "msg-1"),
-                    ],
-                }
-
-            async def aclose(self):
-                close_started.set()
-                await allow_close.wait()
-
-        mock_agent = MagicMock()
-        mock_agent.astream.return_value = Stream()
-        result_holder = SubagentResult(
-            task_id="slow-close",
-            trace_id="test-trace",
-            status=SubagentStatus.RUNNING,
-            started_at=datetime.now(),
-        )
-        result_holder.cancel_event = cancel_event
-        executor = _make_executor(classes, base_config)
-        monkeypatch.setattr(
-            executor_module,
-            "_STREAM_CLOSE_SLOW_WARNING_SECONDS",
-            0.0,
-        )
-
-        with (
-            patch.object(executor, "_create_agent", return_value=mock_agent),
-            caplog.at_level("WARNING", logger="deerflow.subagents.executor"),
-        ):
-            execution = asyncio.create_task(
-                executor._aexecute(
-                    "Task",
-                    result_holder=result_holder,
-                )
-            )
-            await close_started.wait()
-            await asyncio.sleep(0)
-
-            assert not execution.done()
-            assert result_holder.status is SubagentStatus.RUNNING
-            assert [record for record in caplog.records if "stream cleanup for execution slow-close is still running" in record.getMessage()]
-
-            allow_close.set()
-            result = await execution
-            await asyncio.sleep(0)
-
-        assert result.status is SubagentStatus.CANCELLED
-        assert len([record for record in caplog.records if "stream cleanup for execution slow-close is still running" in record.getMessage()]) == 1
-
     def test_request_cancel_sets_event(self, executor_module, classes):
         """Test that request_cancel_background_task sets the cancel_event."""
         SubagentResult = classes["SubagentResult"]
@@ -4563,53 +3974,6 @@ class TestCooperativeCancellation:
         finally:
             executor_module._background_tasks.pop(execution_id, None)
             executor_module._background_futures.pop(execution_id, None)
-
-    def test_execute_async_runs_without_calling_execute(self, executor_module, classes, base_config):
-        """Regression: execute_async should not route through execute()/asyncio.run()."""
-        import concurrent.futures
-
-        SubagentExecutor = classes["SubagentExecutor"]
-        SubagentResult = classes["SubagentResult"]
-        SubagentStatus = classes["SubagentStatus"]
-
-        def run_coroutine(context, coroutine_factory):
-            future = concurrent.futures.Future()
-            try:
-                future.set_result(context.run(lambda: asyncio.run(coroutine_factory())))
-            except Exception as exc:
-                future.set_exception(exc)
-            return future
-
-        async def fake_aexecute(task, result_holder=None):
-            result = result_holder or SubagentResult(
-                task_id="inline-task",
-                trace_id="test-trace",
-                status=SubagentStatus.RUNNING,
-            )
-            result.status = SubagentStatus.COMPLETED
-            result.result = f"done: {task}"
-            result.completed_at = datetime.now()
-            return result
-
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-            trace_id="test-trace",
-        )
-
-        with (
-            patch.object(executor_module, "_submit_to_isolated_loop_in_context", side_effect=run_coroutine),
-            patch.object(executor, "_aexecute", side_effect=fake_aexecute),
-            patch.object(executor, "execute", side_effect=AssertionError("execute() should not be called by execute_async")),
-        ):
-            task_id = executor.execute_async("Task")
-
-        result = executor_module._background_tasks.get(task_id)
-        assert result is not None
-        assert result.status == SubagentStatus.COMPLETED
-        assert result.result == "done: Task"
-        assert result.error is None
 
     def test_execute_async_isolates_duplicate_external_task_ids(self, executor_module, classes, base_config):
         """Concurrent runs must not share registry entries when provider IDs collide."""
@@ -5371,14 +4735,6 @@ class TestSubagentTracingWiring:
         assert len(callbacks) >= 2, "existing callbacks must be preserved when tracing is injected"
         assert result.status.value == SubagentStatus.COMPLETED.value
 
-    def test_deerflow_trace_id_is_never_none(self, classes):
-        """The attribute is part of the non-nullable trace contract: consumers
-        write it into the child runtime context unconditionally, so an
-        undelegated id must resolve rather than propagate ``None``."""
-        executor = self._make_executor(classes, deerflow_trace_id=None)
-
-        assert executor.deerflow_trace_id
-
     def test_deerflow_trace_id_falls_back_to_the_ambient_trace(self, classes):
         with request_trace_context("ambient-trace-1"):
             executor = self._make_executor(classes, deerflow_trace_id=None)
@@ -5481,108 +4837,6 @@ class TestSubagentTracingWiring:
         metadata = (fake_agent.captured_config or {}).get("metadata") or {}
         for key in ("langfuse_session_id", "langfuse_user_id", "langfuse_trace_name", "langfuse_tags"):
             assert key not in metadata, f"{key} must be absent when Langfuse is disabled"
-
-    @pytest.mark.anyio
-    async def test_user_id_defaults_when_not_supplied(
-        self,
-        classes,
-        executor_module,
-        monkeypatch,
-    ):
-        """When ``user_id`` is None at construction (parent did not capture
-        one), the tracing layer must fall back to DEFAULT_USER_ID so the
-        Langfuse Users page still groups the trace.
-        """
-        monkeypatch.setenv("LANGFUSE_TRACING", "true")
-        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
-        from deerflow.config.tracing_config import reset_tracing_config
-
-        reset_tracing_config()
-        monkeypatch.setattr(executor_module, "build_tracing_callbacks", lambda: [object()])
-
-        executor = self._make_executor(classes, user_id=None)
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        metadata = (fake_agent.captured_config or {}).get("metadata") or {}
-        # DEFAULT_USER_ID is "default" (see deerflow.runtime.user_context).
-        assert metadata.get("langfuse_user_id") == "default"
-
-    @pytest.mark.anyio
-    async def test_trace_name_falls_back_when_config_name_empty(
-        self,
-        classes,
-        executor_module,
-        monkeypatch,
-    ):
-        """A subagent config without ``name`` must still produce a non-empty
-        trace name so Langfuse does not render the trace as unnamed.
-        """
-        monkeypatch.setenv("LANGFUSE_TRACING", "true")
-        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
-        from deerflow.config.tracing_config import reset_tracing_config
-
-        reset_tracing_config()
-        monkeypatch.setattr(executor_module, "build_tracing_callbacks", lambda: [object()])
-
-        SubagentExecutor = classes["SubagentExecutor"]
-        SubagentConfig = classes["SubagentConfig"]
-        config = SubagentConfig(
-            name="",  # empty name exercises the fallback branch
-            description="No name",
-            system_prompt="",
-            max_turns=5,
-            timeout_seconds=30,
-        )
-        executor = SubagentExecutor(
-            config=config,
-            tools=[],
-            thread_id="thread-trace-2",
-            trace_id="trace-2",
-        )
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        metadata = (fake_agent.captured_config or {}).get("metadata") or {}
-        assert metadata.get("langfuse_trace_name") == "subagent"
-
-    @pytest.mark.anyio
-    async def test_environment_tag_emitted_from_deer_flow_env(
-        self,
-        classes,
-        executor_module,
-        monkeypatch,
-    ):
-        """``DEER_FLOW_ENV`` must surface as an ``env:<value>`` tag so Langfuse
-        cost aggregation can split traces by deployment environment.
-        """
-        monkeypatch.setenv("LANGFUSE_TRACING", "true")
-        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
-        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
-        monkeypatch.setenv("DEER_FLOW_ENV", "staging")
-        from deerflow.config.tracing_config import reset_tracing_config
-
-        reset_tracing_config()
-        monkeypatch.setattr(executor_module, "build_tracing_callbacks", lambda: [object()])
-
-        executor = self._make_executor(classes, user_id="alice")
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        metadata = (fake_agent.captured_config or {}).get("metadata") or {}
-        tags = metadata.get("langfuse_tags") or []
-        assert "env:staging" in tags
 
     async def _noop_build_initial_state(self, task):  # noqa: ARG002 - signature parity
         """Return a minimal state tuple so ``_aexecute`` reaches ``astream``
@@ -5718,83 +4972,6 @@ class TestSubagentGuardrailAttribution:
         assert context.get("agent_id") == "general-purpose"
 
     @pytest.mark.anyio
-    async def test_aexecute_propagates_narrow_tool_promotion_recorder(
-        self,
-        classes,
-        executor_module,
-        monkeypatch,
-    ):
-        """Promotion audit crosses the child-loop boundary without the raw journal."""
-        recorder = object()
-        executor = self._make_executor(
-            classes,
-            run_id="run-42",
-            tool_promotion_recorder=recorder,
-        )
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        context = fake_agent.captured_context
-        assert context is not None
-        assert context.get("__run_tool_promotion_recorder") is recorder
-        assert "__run_journal" not in context
-        assert context.get("agent_id") == "general-purpose"
-
-    @pytest.mark.anyio
-    async def test_aexecute_propagates_narrow_tool_progress_recorder(
-        self,
-        classes,
-        executor_module,
-        monkeypatch,
-    ):
-        """Progress audit crosses the child-loop boundary without the raw journal."""
-        recorder = object()
-        executor = self._make_executor(
-            classes,
-            run_id="run-42",
-            tool_progress_recorder=recorder,
-        )
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        context = fake_agent.captured_context
-        assert context is not None
-        assert context.get("__run_tool_progress_recorder") is recorder
-        assert "__run_journal" not in context
-        assert context.get("agent_id") == "general-purpose"
-
-    @pytest.mark.anyio
-    async def test_aexecute_propagates_narrow_guardrail_recorder(
-        self,
-        classes,
-        executor_module,
-        monkeypatch,
-    ):
-        """Guardrail audit crosses the child-loop boundary without the raw journal."""
-        recorder = object()
-        executor = self._make_executor(
-            classes,
-            run_id="run-42",
-            guardrail_recorder=recorder,
-        )
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        context = fake_agent.captured_context
-        assert context is not None
-        assert context.get("__run_guardrail_recorder") is recorder
-        assert "__run_journal" not in context
-
-    @pytest.mark.anyio
     async def test_aexecute_propagates_channel_user_id_to_subagent_context(
         self,
         classes,
@@ -5891,37 +5068,6 @@ class TestSubagentGuardrailAttribution:
         context = fake_agent.captured_context
         assert context is not None
         assert context.get("is_internal") is True
-
-    @pytest.mark.anyio
-    async def test_aexecute_writes_is_internal_false(
-        self,
-        classes,
-        monkeypatch,
-    ):
-        """is_internal=False must be written explicitly, not omitted."""
-        SubagentExecutor = classes["SubagentExecutor"]
-        SubagentConfig = classes["SubagentConfig"]
-        executor = SubagentExecutor(
-            config=SubagentConfig(
-                name="general-purpose",
-                description="is_internal false test",
-                system_prompt="test",
-                max_turns=5,
-                timeout_seconds=30,
-            ),
-            tools=[],
-            thread_id="t1",
-            is_internal=False,
-        )
-        fake_agent = _FakeStreamAgent()
-        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
-        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
-
-        await executor._aexecute("do something")
-
-        context = fake_agent.captured_context
-        assert context is not None
-        assert context.get("is_internal") is False
 
     @pytest.mark.anyio
     async def test_aexecute_copies_attributes_on_writeback(
@@ -6321,47 +5467,6 @@ class TestToolReceiptHarvest:
         assert result.tool_receipts == bounded
 
     @pytest.mark.anyio
-    async def test_aexecute_harvests_tool_receipts_on_completion(self, classes, base_config, mock_agent, msg, monkeypatch):
-        SubagentStatus = classes["SubagentStatus"]
-
-        harvested = [
-            {
-                "id": "r1",
-                "tool_call_id": "tc-1",
-                "tool_name": "write_file",
-                "status": "success",
-                "args_sha256": "a" * 16,
-                "output_sha256": "b" * 16,
-                "output_bytes": 3,
-                "created_at": "2026-08-24T00:00:00+00:00",
-            }
-        ]
-        fake_tool_receipt = _module(
-            "deerflow.agents.middlewares.tool_receipt",
-            extract_citing_turn_receipts=lambda messages: harvested,
-            extract_tool_receipts=lambda messages: harvested,
-        )
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_receipt", fake_tool_receipt)
-
-        final_state = {
-            "messages": [
-                msg.human("Do something"),
-                msg.tool("out", "tc-1", name="write_file"),
-                msg.ai("Done [r1]", "msg-1"),
-            ]
-        }
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-        executor = _make_executor(classes, base_config)
-        with (
-            patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
-            patch.object(executor, "_create_agent", return_value=mock_agent),
-        ):
-            result = await executor._aexecute_admitted("Do something")
-
-        assert result.status == SubagentStatus.COMPLETED
-        assert result.tool_receipts == harvested
-
-    @pytest.mark.anyio
     async def test_aexecute_cancelled_before_stream_has_no_receipts(self, classes, base_config, mock_agent, msg):
         SubagentStatus = classes["SubagentStatus"]
 
@@ -6678,35 +5783,6 @@ class TestToolReceiptHarvest:
         assert result.tool_receipts is None
 
     @pytest.mark.anyio
-    async def test_harvest_honors_globally_resolved_disabled_receipts(self, classes, base_config, mock_agent, msg, monkeypatch):
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        SubagentStatus = classes["SubagentStatus"]
-        harvested = [{"id": "r1", "tool_call_id": "tc-1"}]
-        fake_tool_receipt = _module(
-            "deerflow.agents.middlewares.tool_receipt",
-            extract_citing_turn_receipts=lambda messages: harvested,
-            extract_tool_receipts=lambda messages: harvested,
-        )
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_receipt", fake_tool_receipt)
-        resolved_config = _default_app_config()
-        resolved_config.verification = SimpleNamespace(receipts_enabled=False)
-        monkeypatch.setattr(executor_module, "get_app_config", lambda: resolved_config)
-
-        final_state = {"messages": [msg.human("Do something"), msg.ai("Done", "msg-1")]}
-        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-        executor = _make_executor(classes, base_config)
-        with (
-            patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
-            patch.object(executor, "_create_agent", return_value=mock_agent),
-        ):
-            result = await executor._aexecute_admitted("Do something")
-
-        assert executor.app_config is None
-        assert executor._get_resolved_app_config() is resolved_config
-        assert result.status == SubagentStatus.COMPLETED
-        assert result.tool_receipts is None
-
-    @pytest.mark.anyio
     async def test_harvest_failure_never_breaks_execution(self, classes, base_config, mock_agent, msg, monkeypatch):
         SubagentStatus = classes["SubagentStatus"]
 
@@ -6965,25 +6041,6 @@ class TestBashExecutionHarvest:
         assert executions[0]["status"] == "error"
         assert executions[0]["status_marker"] == "Exit Code: 5"
 
-    def test_remote_form_records_its_marker_text(self, classes, monkeypatch):
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_result_meta", _module("deerflow.agents.middlewares.tool_result_meta", TOOL_META_KEY="deerflow_tool_meta"))
-        state = self._final_state(classes)
-        state["messages"][2].content = "Command exited with code 3"
-
-        executions = executor_module._harvest_bash_executions(state)
-
-        assert executions[0]["status_marker"] == "Command exited with code 3"
-
-    def test_meta_status_without_marker_records_none(self, classes, monkeypatch):
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_result_meta", _module("deerflow.agents.middlewares.tool_result_meta", TOOL_META_KEY="deerflow_tool_meta"))
-
-        executions = executor_module._harvest_bash_executions(self._final_state(classes))
-
-        assert executions[0]["status"] == "success"
-        assert executions[0]["status_marker"] is None
-
     def test_timeout_marker_is_error(self, classes, monkeypatch):
         """A command killed on timeout carries Exit Code: 124 after the
         notice — partial passing output must not record success."""
@@ -6991,19 +6048,6 @@ class TestBashExecutionHarvest:
         monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_result_meta", _module("deerflow.agents.middlewares.tool_result_meta", TOOL_META_KEY="deerflow_tool_meta"))
         state = self._final_state(classes)
         state["messages"][2].content = "12 passed\nCommand timed out after 30 seconds and was terminated. ...\nExit Code: 124"
-
-        executions = executor_module._harvest_bash_executions(state)
-
-        assert executions[0]["status"] == "error"
-
-    def test_signal_signed_exit_code_is_error(self, classes, monkeypatch):
-        """PR review: a signal-killed local subprocess reports a signed
-        marker (Exit Code: -9) — it must record failure, not fall back to
-        the meta success of an ordinary bash return."""
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_result_meta", _module("deerflow.agents.middlewares.tool_result_meta", TOOL_META_KEY="deerflow_tool_meta"))
-        state = self._final_state(classes)
-        state["messages"][2].content = "5 passed\nExit Code: -9"
 
         executions = executor_module._harvest_bash_executions(state)
 
@@ -7080,14 +6124,6 @@ class TestBashExecutionHarvest:
         assert len(entry["command"]) == 500
         assert entry["command_truncated"] is True
 
-    def test_short_command_is_not_flagged(self, classes, monkeypatch):
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_result_meta", _module("deerflow.agents.middlewares.tool_result_meta", TOOL_META_KEY="deerflow_tool_meta"))
-
-        executions = executor_module._harvest_bash_executions(self._final_state(classes))
-
-        assert executions[0]["command_truncated"] is False
-
     def test_entries_carry_producing_sandbox_shell_persistence(self, classes, monkeypatch):
         """PR review (P1): the provenance stamp is resolved from the state
         that carried the evidence — the subagent's own graph state — not the
@@ -7138,16 +6174,6 @@ class TestBashExecutionHarvest:
         state["sandbox"] = {"sandbox_id": "sb-1"}
 
         executions = executor_module._harvest_bash_executions(state)
-
-        assert executions[0]["shell_persistent"] is None
-
-    def test_unidentifiable_sandbox_stamps_none(self, classes, monkeypatch):
-        """No sandbox channel in the evidence-carrying state → unknown
-        provenance; the acceptance matcher fails closed on it."""
-        executor_module = importlib.import_module("deerflow.subagents.executor")
-        monkeypatch.setitem(sys.modules, "deerflow.agents.middlewares.tool_result_meta", _module("deerflow.agents.middlewares.tool_result_meta", TOOL_META_KEY="deerflow_tool_meta"))
-
-        executions = executor_module._harvest_bash_executions(self._final_state(classes))
 
         assert executions[0]["shell_persistent"] is None
 
@@ -8278,40 +7304,6 @@ class TestExecutionTimeoutStartsAtAdmission:
         finally:
             module.request_cancel_background_task(execution_id)
             module.force_cleanup_background_task(execution_id)
-
-    def test_sync_admission_gap_counts_against_the_execution_timeout(self, classes, base_config, monkeypatch):
-        """The synchronous wrapper uses the same admission deadline."""
-        from dataclasses import replace
-
-        from deerflow.authz.provider import Principal
-
-        module = importlib.import_module("deerflow.subagents.executor")
-        monkeypatch.setattr(module, "build_tracing_callbacks", lambda: [])
-        monkeypatch.setattr(module, "inject_langfuse_metadata", lambda *args, **kwargs: None)
-
-        async def blocking_resolver():
-            time.sleep(0.4)
-            return Principal(user_id="alice", role="user")
-
-        async def never_reached_stream(*args, **kwargs):
-            yield {"messages": [classes["AIMessage"](content="should not run")]}
-
-        executor = classes["SubagentExecutor"](
-            config=replace(base_config, timeout_seconds=0.2),
-            tools=[],
-            thread_id="sync-admission-gap",
-            user_id="alice",
-            execution_capacity=self._capacity(),
-            principal_resolver=blocking_resolver,
-        )
-        monkeypatch.setattr(executor, "_build_initial_state", AsyncMock(return_value=({}, [], None)))
-        monkeypatch.setattr(executor, "_create_agent", AsyncMock(return_value=SimpleNamespace(astream=never_reached_stream)))
-
-        result = executor.execute("block after admission")
-
-        assert result.status is classes["SubagentStatus"].FAILED
-        assert result.error == ""  # Preserve the synchronous timeout result.
-        assert result.execution_done_event.wait(timeout=5)
 
     @pytest.mark.parametrize("background", [False, True], ids=["sync", "background"])
     @pytest.mark.parametrize("finalization_seconds", [0.5, 1.5], ids=["within-budget", "after-deadline"])

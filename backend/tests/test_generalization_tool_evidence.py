@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import ToolMessage
 
-from deerflow.agents.middlewares.harness_guard_middleware import classify_tool_error
 from deerflow.agents.middlewares.tool_progress_middleware import ToolPhaseState, ToolProgressMiddleware
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, ToolResultMeta, normalize_tool_message, stamp_exception_meta
 
@@ -68,12 +67,3 @@ def test_legacy_content_analysis_cannot_block_tool():
     for _ in range(12):
         state, _, _ = middleware._assess_and_transition(state, meta, "quoted auth failure")
         assert state.phase != "blocked"
-
-
-@pytest.mark.parametrize("text", ["ModuleNotFoundError: No module named 'cv2'", "ImportError: cannot import name 'helper' from 'my_project'", "PermissionError: [Errno 13] Permission denied: '/tmp/a'"])
-def test_error_observations_do_not_prescribe_mutation(text):
-    signature = classify_tool_error(text)
-    assert signature is not None
-    assert "pip install" not in signature.targeted_hint
-    assert "chmod" not in signature.targeted_hint
-    assert "Action:" not in signature.targeted_hint

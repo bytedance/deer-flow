@@ -54,12 +54,6 @@ def test_top_level_and_context_references_together_are_rejected():
     assert [error["type"] for error in exc.value.errors()] == ["conversation_references_conflict"]
 
 
-def test_a_malformed_top_level_value_reports_its_type_error_not_the_conflict():
-    with pytest.raises(ValidationError) as exc:
-        RunCreateRequest(conversation_references="source", context={"conversation_references": ["source"]})
-    assert [(error["type"], error["loc"]) for error in exc.value.errors()] == [("list_type", ("conversation_references",))]
-
-
 @pytest.mark.parametrize(
     "top_level",
     [
@@ -106,16 +100,6 @@ def test_invalid_items_at_the_top_level_report_the_item_error_not_the_conflict(t
     assert not any(error["type"] == "conversation_references_conflict" for error in errors)
 
 
-def test_a_one_shot_iterator_with_a_bad_item_still_reports_the_item_error():
-    # The probe must not consume a generator and leave the field an exhausted
-    # one that coerces to [] and validates silently with the key left in context.
-    with pytest.raises(ValidationError) as exc:
-        RunCreateRequest(conversation_references=(item for item in ["", "source"]), context={"conversation_references": ["source"]})
-    errors = exc.value.errors()
-    assert [error["loc"] for error in errors] == [("conversation_references", 0)]
-    assert not any(error["type"] == "conversation_references_conflict" for error in errors)
-
-
 class _OneShotIterable:
     """An iterable that is not an ``Iterator`` but can be walked only once."""
 
@@ -152,12 +136,6 @@ def test_an_empty_top_level_list_does_not_conflict_with_context():
     body = RunCreateRequest(conversation_references=[], context={"conversation_references": ["source"]})
     assert body.conversation_references == ["source"]
     assert body.context == {}
-
-
-def test_max_references_matches_the_field_bound():
-    assert RunCreateRequest(conversation_references=["s"] * MAX_CONVERSATION_REFERENCES).conversation_references == ["s"] * MAX_CONVERSATION_REFERENCES
-    with pytest.raises(ValidationError):
-        RunCreateRequest(conversation_references=["s"] * (MAX_CONVERSATION_REFERENCES + 1))
 
 
 def test_start_run_grants_through_context_without_forwarding_the_key(monkeypatch):

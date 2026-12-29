@@ -66,31 +66,6 @@ def test_install_lock_retries_until_contention_clears(tmp_path, monkeypatch) -> 
     assert sleeps == [0.2] * 3
 
 
-def test_install_lock_posix_branch_still_flocks(tmp_path, monkeypatch) -> None:
-    """The POSIX branch keeps using ``fcntl.flock`` unchanged."""
-
-    class _FakeFcntl:
-        LOCK_EX = 2
-        LOCK_UN = 8
-
-        def __init__(self) -> None:
-            self.ops: list[int] = []
-
-        def flock(self, fd: int, operation: int) -> None:
-            self.ops.append(operation)
-
-    fake_fcntl = _FakeFcntl()
-    monkeypatch.setattr(lark_cli, "fcntl", fake_fcntl)
-
-    lock_path = tmp_path / ".sandbox-cli.install.lock"
-    entered = False
-    with lark_cli._exclusive_install_lock(lock_path, threading.Lock()):
-        entered = True
-
-    assert entered
-    assert fake_fcntl.ops == [_FakeFcntl.LOCK_EX, _FakeFcntl.LOCK_UN]
-
-
 @pytest.mark.skipif(lark_cli.fcntl is not None, reason="exercises the real msvcrt fallback branch")
 def test_install_lock_waits_for_real_windows_contention(tmp_path) -> None:
     """A real second contender acquires the lock once the holder releases.

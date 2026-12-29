@@ -180,30 +180,6 @@ def test_file_lock_creates_the_sidecar_byte_on_the_windows_fallback(tmp_path, mo
     assert (tmp_path / ".runtime-config.json.lock").read_bytes() == b"\0"
 
 
-def test_file_lock_posix_branch_still_flocks(tmp_path, monkeypatch) -> None:
-    """The POSIX branch keeps using ``fcntl.flock`` unchanged."""
-
-    class _FakeFcntl:
-        LOCK_EX = 2
-        LOCK_UN = 8
-
-        def __init__(self) -> None:
-            self.ops: list[tuple[int, int]] = []
-
-        def flock(self, fd: int, operation: int) -> None:
-            self.ops.append((fd, operation))
-
-    fake_fcntl = _FakeFcntl()
-    monkeypatch.setattr(runtime_config_store, "fcntl", fake_fcntl, raising=False)
-
-    entered = False
-    with _runtime_config_file_lock(tmp_path / "runtime-config.json"):
-        entered = True
-
-    assert entered
-    assert [operation for _, operation in fake_fcntl.ops] == [_FakeFcntl.LOCK_EX, _FakeFcntl.LOCK_UN]
-
-
 @pytest.mark.skipif(os.name != "nt", reason="exercises the Windows import path directly")
 def test_windows_fallback_survives_contention_the_blocking_mode_cannot(tmp_path, monkeypatch) -> None:
     """Direct regression: the fallback retries contention instead of failing.

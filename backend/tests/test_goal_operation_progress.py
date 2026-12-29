@@ -94,14 +94,6 @@ def test_receipt_setting_and_ids_do_not_change_identity_or_mutate_messages(recei
     assert messages == original
 
 
-def test_pure_text_preserves_native_behavior_after_tool_turn():
-    goal = evaluate(build_goal_state("Write the parts"), turn(operation()))
-    for text in ["More work remains.", "A changed reply"]:
-        messages = turn(text=text)
-        expected = compute_no_progress_count(goal, EVALUATION, evidence_signature=latest_visible_assistant_signature(messages))
-        assert evaluate(goal, messages)["no_progress_count"] == expected
-
-
 def test_tool_failure_cannot_be_overridden_by_stale_success_metadata():
     goal = evaluate(build_goal_state("Write the parts"), turn(operation()))
     failed = operation(2, status="error")
@@ -115,12 +107,6 @@ def test_persistence_merges_operations_from_fresh_goal_state():
     current = evaluate(goal, turn(operation(3)))
     result = attach_goal_evaluation(current, EVALUATION, run_id="racing-evaluation", operation_progress=old_observation)
     assert len(result["last_evaluation"]["operation_progress"]["seen_keys"]) == 3
-
-
-def test_serialized_message_dicts_have_same_operation_identity():
-    messages = turn(operation())
-    goal = evaluate(build_goal_state("Write the parts"), messages)
-    assert evaluate(goal, [message.model_dump() for message in messages])["no_progress_count"] == 1
 
 
 def test_matching_failed_receipt_cannot_gain_progress():

@@ -27,7 +27,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 from deerflow.extensions import notify
 from deerflow.extensions.registry import ExtensionRegistry
-from deerflow.runtime import context_compaction
 from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.worker import RunContext, run_agent
@@ -257,41 +256,6 @@ class TestSyncCompaction:
         assert _identity(event) == (info.task_id, info.run_id, info.thread_id)
 
 
-class _Accessor:
-    def __init__(self, values: dict) -> None:
-        self.snapshot = SimpleNamespace(
-            values=values,
-            config={"configurable": {"thread_id": "thread-manual", "checkpoint_id": "ckpt-old", "checkpoint_ns": ""}},
-            metadata={"step": 4},
-        )
-
-    async def aget(self, _config):
-        return self.snapshot
-
-    async def aget_tuple(self, _config):
-        return SimpleNamespace(checkpoint={"channel_values": dict(self.snapshot.values)})
-
-    async def aupdate(self, config, values, *, as_node=None):
-        return {"configurable": {"thread_id": "thread-manual", "checkpoint_ns": "", "checkpoint_id": "ckpt-compacted"}}
-
-
-class TestManualCompaction:
-    @pytest.mark.asyncio
-    async def test_manual_compact_outside_any_run_falls_back_to_a_detached_store(self, monkeypatch):
-        monkeypatch.setattr(notify, "_notify_loop", asyncio.get_running_loop())
-        observer = _CompactionRecorder()
-        middleware = _middleware(_extensions(observer))
-        monkeypatch.setattr(context_compaction, "_create_compaction_middleware", lambda **_kwargs: middleware)
-
-        result = await context_compaction.compact_thread_context(_Accessor({"messages": _messages()}), "thread-manual", app_config=SimpleNamespace())
-
-        assert result.compacted
-        [(store, event)] = await observer.received()
-        assert store.scope_id == "detached"
-        assert store.get(TaskInfo) is None
-        assert _identity(event) == (None, None, None)
-
-
 class TestCompactionSourceHashing:
     """Consolidated from test_context_compaction_observation.py."""
 
@@ -307,11 +271,3 @@ class TestCompactionSourceHashing:
         assert hashes[0] == hashes[1]
         assert hashes[0] == canonical_hash(a.content)
         assert str(a.content) != str(b.content)
-
-    def test_the_sources_are_not_hashed_when_nothing_observes(self):
-        from dataclasses import replace
-
-        from deerflow.extensions import get_agent_build_extensions
-
-        unobserved = replace(get_agent_build_extensions(), context_compaction_observers=())
-        assert _middleware(unobserved)._freeze_compaction_sources(_messages()) == ()

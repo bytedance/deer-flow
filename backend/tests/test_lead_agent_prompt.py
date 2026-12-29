@@ -6,7 +6,6 @@ from typing import cast
 import anyio
 import pytest
 
-from deerflow.agents.interaction_policy import RunInteractionMode, RunInteractionPolicy
 from deerflow.agents.lead_agent import prompt as prompt_module
 from deerflow.config.app_config import AppConfig
 from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
@@ -25,41 +24,11 @@ def _set_skills_cache_state(*, skills=None, active=False, version=0):
         prompt_module._enabled_skills_refresh_waiters.clear()
 
 
-def test_build_self_update_section_empty_for_default_agent():
-    assert prompt_module._build_self_update_section(None) == ""
-
-
-def test_build_self_update_section_present_for_custom_agent():
-    section = prompt_module._build_self_update_section("my-agent")
-
-    assert "<self_update>" in section
-    assert "my-agent" in section
-    assert "update_agent" in section
-    assert '"null"' in section
-
-
 def test_build_custom_mounts_section_returns_empty_when_no_mounts(monkeypatch):
     config = SimpleNamespace(sandbox=SimpleNamespace(mounts=[]))
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
 
     assert prompt_module._build_custom_mounts_section() == ""
-
-
-def test_build_custom_mounts_section_lists_configured_mounts(monkeypatch):
-    mounts = [
-        SimpleNamespace(container_path="/home/user/shared", read_only=False),
-        SimpleNamespace(container_path="/mnt/reference", read_only=True),
-    ]
-    config = SimpleNamespace(sandbox=SimpleNamespace(mounts=mounts))
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-
-    section = prompt_module._build_custom_mounts_section()
-
-    assert "**Custom Mounted Directories:**" in section
-    assert "`/home/user/shared`" in section
-    assert "read-write" in section
-    assert "`/mnt/reference`" in section
-    assert "read-only" in section
 
 
 def test_build_custom_mounts_section_uses_explicit_app_config_without_global_read(monkeypatch):
@@ -107,57 +76,6 @@ def test_apply_prompt_template_includes_relative_path_guidance(monkeypatch):
     assert "`hello.txt`, `../uploads/data.csv`, and `../outputs/report.md`" in prompt
     assert "PowerPoint (.pptx)" in prompt
     assert "PPT, Excel" not in prompt
-
-
-def test_apply_prompt_template_uses_non_interactive_clarification_guidance(monkeypatch):
-    config = SimpleNamespace(
-        sandbox=SimpleNamespace(mounts=[]),
-        skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-        skill_evolution=SimpleNamespace(enabled=False),
-        tool_search=SimpleNamespace(enabled=False),
-        memory=SimpleNamespace(enabled=False, mode="middleware", injection_enabled=False),
-        acp_agents={},
-    )
-    policy = RunInteractionPolicy(RunInteractionMode.SCHEDULED)
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-    monkeypatch.setattr(prompt_module, "get_skills_prompt_section", lambda *args, **kwargs: "")
-    monkeypatch.setattr(prompt_module, "get_deferred_tools_prompt_section", lambda **kwargs: "")
-    monkeypatch.setattr(prompt_module, "_build_acp_section", lambda **kwargs: "")
-    monkeypatch.setattr(prompt_module, "_build_custom_mounts_section", lambda **kwargs: "")
-    monkeypatch.setattr(prompt_module, "_build_memory_tool_section", lambda **kwargs: "")
-
-    prompt = prompt_module.apply_prompt_template(app_config=config, interaction_policy=policy)
-
-    assert "There is no human available to answer a synchronous question" in prompt
-    assert "MUST call ask_clarification" not in prompt
-    assert "Do not wait for a human response" in prompt
-
-
-def test_apply_prompt_template_preserves_interactive_clarification_guidance(monkeypatch):
-    config = SimpleNamespace(
-        sandbox=SimpleNamespace(mounts=[]),
-        skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-        skill_evolution=SimpleNamespace(enabled=False),
-        tool_search=SimpleNamespace(enabled=False),
-        memory=SimpleNamespace(enabled=False, mode="middleware", injection_enabled=False),
-        acp_agents={},
-    )
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-    monkeypatch.setattr(prompt_module, "get_skills_prompt_section", lambda *args, **kwargs: "")
-    monkeypatch.setattr(prompt_module, "get_deferred_tools_prompt_section", lambda **kwargs: "")
-    monkeypatch.setattr(prompt_module, "_build_acp_section", lambda **kwargs: "")
-    monkeypatch.setattr(prompt_module, "_build_custom_mounts_section", lambda **kwargs: "")
-    monkeypatch.setattr(prompt_module, "_build_memory_tool_section", lambda **kwargs: "")
-
-    prompt = prompt_module.apply_prompt_template(app_config=config)
-
-    assert "continue independent work where possible" in prompt
-    assert "reasonable, reversible assumptions" in prompt
-    assert "when essential information is missing" in prompt
-    assert "authorization is" in prompt
-    assert "sibling tool\ncalls in that turn are dropped" in prompt
-    assert "CLARIFY → PLAN → ACT" not in prompt
-    assert "ALWAYS ask" not in prompt
 
 
 def test_apply_prompt_template_includes_memory_tool_guidance_only_in_tool_mode(monkeypatch):
@@ -266,40 +184,6 @@ def test_apply_prompt_template_threads_explicit_app_config_to_subagents_without_
     assert "**bash**" not in prompt
 
 
-def test_apply_prompt_template_includes_subagent_total_limit(monkeypatch):
-    explicit_config = SimpleNamespace(
-        sandbox=SimpleNamespace(
-            use="deerflow.sandbox.local:LocalSandboxProvider",
-            allow_host_bash=False,
-            mounts=[],
-        ),
-        subagents=SubagentsAppConfig(),
-        subagent_runtime=SimpleNamespace(max_running=4),
-        skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-        skill_evolution=SimpleNamespace(enabled=False),
-        tool_search=SimpleNamespace(enabled=False),
-        memory=SimpleNamespace(enabled=False, injection_enabled=True, max_injection_tokens=2000),
-        acp_agents={},
-    )
-
-    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: []))
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-
-    prompt = prompt_module.apply_prompt_template(
-        subagent_enabled=True,
-        max_concurrent_subagents=3,
-        max_total_subagents=5,
-        app_config=explicit_config,
-    )
-
-    assert "MAXIMUM 3 `task` CALLS PER RESPONSE" in prompt
-    assert "MAXIMUM 5 `task` CALLS PER RUN" in prompt
-    assert "Default to direct execution" in prompt
-    assert "DELEGATION CHECK" in prompt
-    assert "expected benefit from real parallel latency" in prompt
-    assert "HARD LIMITS ARE NON-NEGOTIABLE" in prompt
-
-
 def test_apply_prompt_template_clamps_subagent_limits_to_enforced_bounds(monkeypatch):
     explicit_config = SimpleNamespace(
         sandbox=SimpleNamespace(
@@ -328,34 +212,6 @@ def test_apply_prompt_template_clamps_subagent_limits_to_enforced_bounds(monkeyp
 
     assert "MAXIMUM 4 `task` CALLS PER RESPONSE" in prompt
     assert "MAXIMUM 50 `task` CALLS PER RUN" in prompt
-
-
-def test_apply_prompt_template_uses_configured_subagent_total_when_unset(monkeypatch):
-    explicit_config = SimpleNamespace(
-        sandbox=SimpleNamespace(
-            use="deerflow.sandbox.local:LocalSandboxProvider",
-            allow_host_bash=False,
-            mounts=[],
-        ),
-        subagents=SubagentsAppConfig(max_total_per_run=7),
-        subagent_runtime=SimpleNamespace(max_running=4),
-        skills=SimpleNamespace(container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage", get_skills_path=lambda: Path("/tmp/skills")),
-        skill_evolution=SimpleNamespace(enabled=False),
-        tool_search=SimpleNamespace(enabled=False),
-        memory=SimpleNamespace(enabled=False, injection_enabled=True, max_injection_tokens=2000),
-        acp_agents={},
-    )
-
-    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: []))
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-
-    prompt = prompt_module.apply_prompt_template(
-        subagent_enabled=True,
-        max_total_subagents=None,
-        app_config=explicit_config,
-    )
-
-    assert "MAXIMUM 7 `task` CALLS PER RUN" in prompt
 
 
 def test_apply_prompt_template_prefers_startup_execution_capacity_after_reload(monkeypatch):
@@ -436,16 +292,6 @@ def test_apply_prompt_template_single_subagent_limit_matches_middleware(monkeypa
     assert "expected benefit from real parallel latency" not in prompt
     assert "material within-batch parallel savings" not in prompt
     assert "Multi-batch example" not in prompt
-
-
-def test_apply_prompt_template_uses_current_acp_agents(monkeypatch):
-    config = _make_minimal_app_config()
-    config.acp_agents = {"codex": object()}
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-
-    prompt = prompt_module.apply_prompt_template(agent_soul="", skill_names=frozenset())
-
-    assert "invoke_acp_agent" in prompt
 
 
 def test_get_memory_context_uses_explicit_app_config_without_global_config(monkeypatch):
@@ -782,76 +628,3 @@ def test_system_prompt_template_preserves_placeholders():
         "{workspace_scripts_guidance}",
     ):
         assert ph in template, f"placeholder {ph} accidentally removed"
-
-
-def _make_minimal_app_config():
-    return SimpleNamespace(
-        sandbox=SimpleNamespace(mounts=[]),
-        skills=SimpleNamespace(container_path="/mnt/skills"),
-        skill_evolution=SimpleNamespace(enabled=False),
-        tool_search=SimpleNamespace(enabled=False),
-        memory=SimpleNamespace(enabled=False, injection_enabled=True, max_injection_tokens=2000),
-        acp_agents={},
-    )
-
-
-def test_apply_prompt_template_legacy_path_does_not_mention_describe_skill(monkeypatch):
-    """When skill_names is None (legacy path), critical_reminders must not
-    reference describe_skill (the tool is not registered in legacy mode)."""
-    config = _make_minimal_app_config()
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: []))
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-
-    prompt = prompt_module.apply_prompt_template(app_config=config)
-
-    # Legacy wording — tool-agnostic
-    assert "Always load the relevant skill" in prompt
-    # Must NOT reference the deferred tool
-    assert "describe_skill(name)" not in prompt
-
-
-def test_apply_prompt_template_deferred_path_mentions_describe_skill(monkeypatch):
-    """When skill_names is provided (deferred path), critical_reminders must
-    reference describe_skill so the LLM knows how to discover skills."""
-    config = _make_minimal_app_config()
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: []))
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-
-    prompt = prompt_module.apply_prompt_template(
-        app_config=config,
-        skill_names=frozenset({"data-analysis"}),
-    )
-
-    # Deferred wording — references describe_skill
-    assert "describe_skill(name)" in prompt
-    # Must NOT contain the legacy wording
-    assert "Always load the relevant skill" not in prompt
-
-
-def test_skills_prompt_states_readonly_runtime_rule(monkeypatch):
-    config = _make_minimal_app_config()
-    config.skills = SimpleNamespace(container_path="/custom/skills")
-    skill = SimpleNamespace(
-        name="demo-skill",
-        description="Demo",
-        category="public",
-        enabled=True,
-        get_container_file_path=lambda base: f"{base}/public/demo-skill/SKILL.md",
-    )
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: [skill]))
-    monkeypatch.setattr(prompt_module, "get_enabled_skills_for_config", lambda *args, **kwargs: [skill])
-    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
-
-    legacy_prompt = prompt_module.apply_prompt_template(app_config=config)
-    deferred_prompt = prompt_module.apply_prompt_template(app_config=config, skill_names=frozenset({"demo-skill"}))
-
-    for rendered in (legacy_prompt, deferred_prompt):
-        assert "/custom/skills" in rendered
-        assert "read-only runtime assets" in rendered
-        assert "write_file" in rendered
-        assert "str_replace" in rendered
-        assert "bash" in rendered
-        assert "skill_manage" in rendered

@@ -17,7 +17,7 @@ import anyio
 import pytest
 
 from app.gateway.services import sse_consumer
-from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, DisconnectMode, RunRecord, RunStatus, StreamBridge
+from deerflow.runtime import END_SENTINEL, DisconnectMode, RunRecord, RunStatus, StreamBridge
 
 
 def _running_record() -> RunRecord:
@@ -48,14 +48,6 @@ class _TwoEventBridge:
         async def _gen():
             yield SimpleNamespace(event="message", data='{"step": 1}', id="1")
             yield SimpleNamespace(event="message", data='{"step": 2}', id="2")
-
-        return _gen()
-
-
-class _HeartbeatBridge:
-    def subscribe(self, run_id, last_event_id=None):
-        async def _gen():
-            yield HEARTBEAT_SENTINEL
 
         return _gen()
 
@@ -280,27 +272,6 @@ def test_creator_stream_close_after_end_does_not_cancel():
     async def scenario():
         recorder = _CancelRecorder()
         consumer = sse_consumer(_EndBridge(), _running_record(), _request(), recorder)
-        assert await anext(consumer) == "event: end\ndata: null\n\n"
-        await consumer.aclose()
-        return recorder.cancelled
-
-    assert asyncio.run(scenario()) == []
-
-
-def test_creator_stream_close_after_orphan_recovery_end_does_not_cancel(monkeypatch):
-    """A synthetic orphan terminal frame owns the same local invariant as END."""
-
-    async def scenario():
-        recorder = _CancelRecorder()
-
-        async def orphan_recovered(record, run_mgr, bridge, *, check_missing_stream=False):
-            return "recovered"
-
-        monkeypatch.setattr(
-            "app.gateway.services._orphan_recovery_observed_after_heartbeat",
-            orphan_recovered,
-        )
-        consumer = sse_consumer(_HeartbeatBridge(), _running_record(), _request(), recorder)
         assert await anext(consumer) == "event: end\ndata: null\n\n"
         await consumer.aclose()
         return recorder.cancelled

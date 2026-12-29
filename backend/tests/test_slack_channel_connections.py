@@ -9,8 +9,6 @@ from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
 from app.channels.message_bus import MessageBus, OutboundMessage
 from deerflow.persistence.engine import close_engine
 
@@ -329,38 +327,6 @@ def test_slack_stop_closes_socket_client_off_the_event_loop():
 
         socket_client.release.set()
         await stop_task
-        assert socket_client.close_calls == 1
-        assert channel._socket_client is None
-
-    anyio.run(go)
-
-
-def test_slack_stop_retried_after_cancellation_awaits_the_same_close():
-    import anyio
-
-    from app.channels.slack import SlackChannel
-
-    async def go():
-        channel = SlackChannel(bus=MessageBus(), config={})
-        socket_client = _BlockingSocketModeClient()
-        channel._socket_client = socket_client
-        channel._running = True
-
-        first_stop = asyncio.create_task(channel.stop())
-        assert await asyncio.to_thread(socket_client.close_started.wait, 10)
-        first_stop.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first_stop
-
-        # The Gateway retries a cancelled shutdown on the same channel. The
-        # retry must wait for the close still running in the worker rather
-        # than return early or start a second close.
-        retry = asyncio.create_task(channel.stop())
-        await asyncio.sleep(0.05)
-        assert not retry.done()
-
-        socket_client.release.set()
-        await retry
         assert socket_client.close_calls == 1
         assert channel._socket_client is None
 

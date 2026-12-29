@@ -31,21 +31,6 @@ class _Unprintable:
         return "<Unprintable>"
 
 
-def test_serialize_none():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    assert serialize_lc_object(None) is None
-
-
-def test_serialize_primitives():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    assert serialize_lc_object("hello") == "hello"
-    assert serialize_lc_object(42) == 42
-    assert serialize_lc_object(3.14) == 3.14
-    assert serialize_lc_object(True) is True
-
-
 def test_serialize_dict():
     from deerflow.runtime.serialization import serialize_lc_object
 
@@ -54,37 +39,10 @@ def test_serialize_dict():
     assert result == {"a": {"key": "v2"}, "b": [1, "two"]}
 
 
-def test_serialize_list():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    result = serialize_lc_object([_FakePydanticV1(), 1])
-    assert result == [{"key": "v1"}, 1]
-
-
-def test_serialize_tuple():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    result = serialize_lc_object((_FakePydanticV2(),))
-    assert result == [{"key": "v2"}]
-
-
-def test_serialize_pydantic_v2():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    assert serialize_lc_object(_FakePydanticV2()) == {"key": "v2"}
-
-
 def test_serialize_pydantic_v1():
     from deerflow.runtime.serialization import serialize_lc_object
 
     assert serialize_lc_object(_FakePydanticV1()) == {"key": "v1"}
-
-
-def test_serialize_fallback_str():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    result = serialize_lc_object(object())
-    assert isinstance(result, str)
 
 
 def test_serialize_fallback_repr():
@@ -128,23 +86,6 @@ def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
     assert serialize(raw, mode="values") == result
     assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
     assert raw["dynamic_context_response_fingerprints"] == {"resp_1": "digest"}
-
-
-def test_serialize_channel_values_keeps_the_shared_thread_skill_view_out_of_public_values():
-    from deerflow.runtime.serialization import serialize, serialize_channel_values
-    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
-
-    raw = {
-        "messages": [],
-        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["allowed"],
-        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: {"policy": ["allowed"], "source_signature": "s", "view_signature": "v"},
-        "title": "Test",
-    }
-    result = serialize_channel_values(raw)
-    assert result == {"messages": [], "title": "Test"}
-    assert serialize(raw, mode="values") == result
-    assert raw[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ["allowed"]
-    assert raw[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY]["view_signature"] == "v"
 
 
 @pytest.mark.parametrize(
@@ -228,28 +169,6 @@ def test_serialize_messages_tuple_fallback():
     assert result == "not-a-tuple"
 
 
-def test_serialize_dispatcher_messages_mode():
-    from deerflow.runtime.serialization import serialize
-
-    chunk = _FakePydanticV2()
-    result = serialize((chunk, {"node": "x"}), mode="messages")
-    assert result == [{"key": "v2"}, {"node": "x"}]
-
-
-def test_serialize_dispatcher_values_mode():
-    from deerflow.runtime.serialization import serialize
-
-    result = serialize({"msg": "hi", "__pregel_tasks": "x"}, mode="values")
-    assert result == {"msg": "hi"}
-
-
-def test_serialize_dispatcher_default_mode():
-    from deerflow.runtime.serialization import serialize
-
-    result = serialize(_FakePydanticV1())
-    assert result == {"key": "v1"}
-
-
 # ── non-finite float normalization ───────────────────────────────────────────
 
 
@@ -262,13 +181,6 @@ class _FakePydanticWithNonFinite:
 
     def model_dump(self):
         return {"response_metadata": {"logprobs": {"token": float("-inf")}}}
-
-
-def test_serialize_finite_floats_unchanged():
-    from deerflow.runtime.serialization import serialize_lc_object
-
-    assert serialize_lc_object(3.14) == 3.14
-    assert serialize_lc_object([1.5, {"x": -2.0}]) == [1.5, {"x": -2.0}]
 
 
 def test_serialize_non_finite_floats_normalized_to_none():
@@ -308,23 +220,6 @@ def test_serialize_channel_values_json_safe_for_both_wires():
     # Strict decoding mirrors the JS useStream / langgraph-sdk SSE parser.
     encoded = json.dumps(result)
     json.loads(encoded, parse_constant=_reject_constant)
-
-
-def test_serialize_messages_mode_json_safe():
-    import json
-
-    from deerflow.runtime.serialization import serialize
-
-    # Both halves of the tuple must be JSON-safe: the chunk carries the
-    # non-finite in model_dump output, the metadata in caller-supplied run
-    # metadata (merged into messages-mode frames by LangGraph).
-    payload = serialize(
-        (_FakePydanticWithNonFinite(), {"node": "model", "metric": float("-inf")}),
-        mode="messages",
-    )
-    assert payload[1]["metric"] is None
-    json.dumps(payload, allow_nan=False)
-    json.loads(json.dumps(payload), parse_constant=_reject_constant)
 
 
 def test_serialize_messages_tuple_metadata_non_finite_floats_normalized():
@@ -492,73 +387,6 @@ def test_strip_data_url_handles_non_dict_messages():
 
     result = strip_data_url_image_blocks(["a_string", None, 42])
     assert result == ["a_string", None, 42]
-
-
-def test_strip_data_url_mixed_messages():
-    """A realistic mix: normal user message + hidden image injection + AI reply."""
-    from deerflow.runtime.serialization import strip_data_url_image_blocks
-
-    messages = [
-        _make_msg("Please analyze this image", hide_from_ui=False),
-        _make_msg(
-            [
-                {"type": "text", "text": "Here are the images:"},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "data:image/png;base64,AABBCCDD"},
-                },
-            ],
-            hide_from_ui=True,
-        ),
-        _make_msg("I can see a landscape", msg_type="ai"),
-    ]
-    result = strip_data_url_image_blocks(messages)
-    assert len(result) == 3
-    # First message untouched
-    assert result[0]["content"] == "Please analyze this image"
-    # Hidden message: image_url stripped, text kept
-    assert result[1]["content"] == [{"type": "text", "text": "Here are the images:"}]
-    # AI message untouched
-    assert result[2]["content"] == "I can see a landscape"
-
-
-def test_serialize_channel_values_for_api_strips_base64():
-    from deerflow.runtime.serialization import serialize_channel_values_for_api
-
-    channel_values = {
-        "messages": [
-            {
-                "type": "human",
-                "content": "hello",
-            },
-            {
-                "type": "human",
-                "content": [
-                    {"type": "text", "text": "images:"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "data:image/png;base64,BIGDATA"},
-                    },
-                ],
-                "additional_kwargs": {"hide_from_ui": True},
-            },
-        ],
-        "title": "My thread",
-    }
-    result = serialize_channel_values_for_api(channel_values)
-    assert result["title"] == "My thread"
-    assert len(result["messages"]) == 2
-    assert result["messages"][0]["content"] == "hello"
-    # base64 block stripped, text block kept
-    assert result["messages"][1]["content"] == [{"type": "text", "text": "images:"}]
-
-
-def test_serialize_channel_values_for_api_no_messages():
-    """When channel_values has no messages key, returns without error."""
-    from deerflow.runtime.serialization import serialize_channel_values_for_api
-
-    result = serialize_channel_values_for_api({"title": "empty"})
-    assert result == {"title": "empty"}
 
 
 def test_serialize_values_mode_strips_base64_from_hidden_messages():

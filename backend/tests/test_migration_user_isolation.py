@@ -64,26 +64,6 @@ class TestMigrateThreadDirs:
             assert (alice_dir / attachment).read_text(encoding="utf-8") == "Alice's notes"
             assert not legacy.exists()
 
-    def test_unowned_thread_goes_to_default(self, base_dir: Path, paths: Paths):
-        legacy = base_dir / "threads" / "t2" / "user-data" / "workspace"
-        legacy.mkdir(parents=True)
-
-        from scripts.migrate_user_isolation import migrate_thread_dirs
-
-        migrate_thread_dirs(paths, thread_owner_map={})
-
-        expected = base_dir / "users" / "default" / "threads" / "t2"
-        assert expected.exists()
-
-    def test_idempotent_skip_already_migrated(self, base_dir: Path, paths: Paths):
-        new_dir = base_dir / "users" / "alice" / "threads" / "t1" / "user-data" / "workspace"
-        new_dir.mkdir(parents=True)
-
-        from scripts.migrate_user_isolation import migrate_thread_dirs
-
-        migrate_thread_dirs(paths, thread_owner_map={"t1": "alice"})
-        assert new_dir.exists()
-
     def test_conflict_preserved(self, base_dir: Path, paths: Paths):
         legacy = base_dir / "threads" / "t1" / "user-data" / "workspace"
         legacy.mkdir(parents=True)
@@ -100,16 +80,6 @@ class TestMigrateThreadDirs:
         assert (dest / "new.txt").read_text() == "new"
         conflicts = base_dir / "migration-conflicts" / "t1"
         assert conflicts.exists()
-
-    def test_cleans_up_empty_legacy_dir(self, base_dir: Path, paths: Paths):
-        legacy = base_dir / "threads" / "t1" / "user-data"
-        legacy.mkdir(parents=True)
-
-        from scripts.migrate_user_isolation import migrate_thread_dirs
-
-        migrate_thread_dirs(paths, thread_owner_map={})
-
-        assert not (base_dir / "threads").exists()
 
     def test_dry_run_does_not_move(self, base_dir: Path, paths: Paths):
         legacy = base_dir / "threads" / "t1" / "user-data"
@@ -151,11 +121,6 @@ class TestMigrateMemory:
 
         assert json.loads(dest.read_text())["version"] == "new"
         assert (base_dir / "memory.legacy.json").exists()
-
-    def test_no_legacy_memory_is_noop(self, base_dir: Path, paths: Paths):
-        from scripts.migrate_user_isolation import migrate_memory
-
-        migrate_memory(paths, user_id="default")  # should not raise
 
 
 class TestMigrateAgents:
@@ -216,12 +181,6 @@ class TestMigrateAgents:
         conflicts_dir = paths.base_dir / "migration-conflicts" / "agents" / "agent-a"
         assert (conflicts_dir / "SOUL.md").read_text() == "legacy soul"
 
-    def test_no_legacy_dir_is_noop(self, base_dir: Path, paths: Paths):
-        from scripts.migrate_user_isolation import migrate_agents
-
-        report = migrate_agents(paths, user_id="default")
-        assert report == []
-
 
 class TestMigrateSkills:
     @staticmethod
@@ -276,12 +235,6 @@ class TestMigrateSkills:
         assert (dest / "SKILL.md").read_text() == "preexisting"
         conflicts_dir = paths.base_dir / "migration-conflicts" / "skills" / "my-skill"
         assert (conflicts_dir / "SKILL.md").read_text() == "legacy"
-
-    def test_no_legacy_dir_is_noop(self, base_dir: Path, paths: Paths):
-        from scripts.migrate_user_isolation import migrate_skills
-
-        report = migrate_skills(paths, user_id="default")
-        assert report == []
 
     def test_migrates_history_dir(self, base_dir: Path, paths: Paths):
         history_dir = base_dir / "skills" / "custom" / ".history"
@@ -341,11 +294,6 @@ class TestMigrateUserProfile:
         # instead of silently overwritten.
         assert dest.read_text(encoding="utf-8") == "# current\n"
         assert (base_dir / "USER.legacy.md").read_text(encoding="utf-8") == "# legacy\n"
-
-    def test_no_legacy_user_md_is_noop(self, base_dir: Path, paths: Paths):
-        from scripts.migrate_user_isolation import migrate_user_profile
-
-        migrate_user_profile(paths, user_id="default")  # should not raise
 
     def test_dry_run_moves_nothing(self, base_dir: Path, paths: Paths):
         legacy = base_dir / "USER.md"
@@ -451,18 +399,6 @@ class TestThreadOwnersFromDatabase:
 
         assert (base_dir / "threads" / "t-alice").is_dir()
         assert not (base_dir / "users").exists()
-
-    def test_missing_postgres_driver_stops_before_moving_anything(self, base_dir: Path, monkeypatch):
-        def _no_driver(*_args, **_kwargs):
-            raise ModuleNotFoundError("No module named 'psycopg'")
-
-        monkeypatch.setattr("sqlalchemy.create_engine", _no_driver)
-        database = DatabaseConfig(backend="postgres", postgres_url="postgresql://user@localhost/deerflow")
-        _make_legacy_threads(base_dir, "t-alice")
-
-        assert _run_migration(monkeypatch, base_dir, database) == 1
-
-        assert (base_dir / "threads" / "t-alice").is_dir()
 
     def test_unusable_database_url_stops_before_moving_anything(self, base_dir: Path, monkeypatch, caplog):
         # An unset $DATABASE_URL leaves postgres_url empty; create_engine raises

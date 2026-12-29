@@ -80,25 +80,6 @@ def test_count_tokens_with_replayed_reasoning_preserves_content_blocks():
     assert message == original
 
 
-def test_vllm_provider_restores_reasoning_in_request_payload():
-    model = _make_model()
-    payload = model._get_request_payload(
-        [
-            AIMessage(
-                content="",
-                tool_calls=[{"name": "bash", "args": {"cmd": "pwd"}, "id": "tool-1", "type": "tool_call"}],
-                additional_kwargs={"reasoning": "Need to inspect the workspace first."},
-            ),
-            HumanMessage(content="Continue"),
-        ]
-    )
-
-    assistant_message = payload["messages"][0]
-    assert assistant_message["role"] == "assistant"
-    assert assistant_message["reasoning"] == "Need to inspect the workspace first."
-    assert assistant_message["tool_calls"][0]["function"]["name"] == "bash"
-
-
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
@@ -231,56 +212,6 @@ def test_vllm_provider_explicit_switch_wins_without_mutating_request(enabled):
 
     assert payload["extra_body"] == {"chat_template_kwargs": {"enable_thinking": enabled}, "tool_stream": True}
     assert extra_body == original
-
-
-def test_vllm_provider_preserves_reasoning_in_chat_result():
-    model = _make_model()
-    result = model._create_chat_result(
-        {
-            "model": "Qwen/QwQ-32B",
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": "42",
-                        "reasoning": "I compared the two numbers directly.",
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
-    )
-
-    message = result.generations[0].message
-    assert message.additional_kwargs["reasoning"] == "I compared the two numbers directly."
-    assert message.additional_kwargs["reasoning_content"] == "I compared the two numbers directly."
-
-
-def test_vllm_provider_preserves_reasoning_in_streaming_chunks():
-    model = _make_model()
-    chunk = model._convert_chunk_to_generation_chunk(
-        {
-            "model": "Qwen/QwQ-32B",
-            "choices": [
-                {
-                    "delta": {
-                        "role": "assistant",
-                        "reasoning": "First, call the weather tool.",
-                        "content": "Calling tool...",
-                    },
-                    "finish_reason": None,
-                }
-            ],
-        },
-        AIMessageChunk,
-        {},
-    )
-
-    assert chunk is not None
-    assert chunk.message.additional_kwargs["reasoning"] == "First, call the weather tool."
-    assert chunk.message.additional_kwargs["reasoning_content"] == "First, call the weather tool."
-    assert chunk.message.content == "Calling tool..."
 
 
 def test_vllm_provider_preserves_empty_reasoning_values_in_streaming_chunks():

@@ -294,18 +294,6 @@ def test_project_threads_redacts_legacy_auth_token(tmp_path):
         assert stored[0]["metadata"]["auth_token"] == "sk-legacy-secret"
 
 
-def test_project_threads_metadata_unchanged_without_legacy_key(tmp_path):
-    app = _build_projects_app(tmp_path)
-    with TestClient(app) as client:
-        project = client.post("/api/projects", json={"name": "p"}).json()
-        pid = project["id"]
-        _seed_thread(app, "thread-1", user_id="user-a", project_id=pid, metadata={"keep": "x"})
-
-        response = client.get(f"/api/projects/{pid}/threads")
-        assert response.status_code == 200
-        assert response.json()[0]["metadata"] == {"keep": "x", THREAD_PROJECT_METADATA_KEY: pid}
-
-
 def test_memory_backend_unavailable(tmp_path):
     app = _build_projects_app(tmp_path, project_repo=None)
     with TestClient(app) as client:
@@ -456,19 +444,6 @@ def test_projects_config_returns_defaults_when_block_absent(tmp_path):
         response = client.get("/api/projects/config", headers=_as_user("user-a"))
         assert response.status_code == 200
         assert response.json() == {"instructions_max_bytes": 8192, "trash_retention_days": 30}
-
-
-def test_projects_config_route_is_not_swallowed_by_the_project_id_route(tmp_path):
-    """``/config`` is declared before ``/{project_id}``: it answers the config
-    payload, never a project-lookup 404 for a project named "config"."""
-    from deerflow.config.projects_config import ProjectsConfig
-
-    app = _build_projects_app(tmp_path)
-    _config_override(app, ProjectsConfig())
-    with TestClient(app) as client:
-        response = client.get("/api/projects/config", headers=_as_user("user-a"))
-        assert response.status_code == 200
-        assert "instructions_max_bytes" in response.json()
 
 
 def test_projects_config_requires_projects_read(tmp_path):

@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
-from app.gateway.app import create_app
 from app.gateway.routers import mcp_tasks
 
 
@@ -71,12 +70,6 @@ def _request(repo):
             )
         )
     )
-
-
-def test_gateway_mounts_thread_scoped_mcp_task_routes() -> None:
-    paths = {route.path for route in create_app().routes}
-    assert "/api/threads/{thread_id}/mcp-tasks" in paths
-    assert "/api/threads/{thread_id}/mcp-tasks/{task_id}" in paths
 
 
 @pytest.mark.asyncio
@@ -287,26 +280,6 @@ async def test_cancel_rejected_when_worker_not_running(monkeypatch) -> None:
     request = _request(repo)
     request.app.state.mcp_task_service = service
     request.app.state.mcp_tasks_available = False
-    monkeypatch.setattr(mcp_tasks, "get_current_user", AsyncMock(return_value="user-1"))
-
-    with pytest.raises(HTTPException) as excinfo:
-        await mcp_tasks.cancel_mcp_task.__wrapped__(
-            thread_id="thread-1",
-            task_id="mcp-task-1",
-            request=request,
-        )
-
-    assert excinfo.value.status_code == 503
-    service.cancel_task.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_cancel_rejected_when_availability_flag_missing(monkeypatch) -> None:
-    repo = FakeRepository([_record()])
-    service = AsyncMock()
-    service.tracking_degraded_after_errors = 3
-    request = _request(repo)
-    request.app.state.mcp_task_service = service
     monkeypatch.setattr(mcp_tasks, "get_current_user", AsyncMock(return_value="user-1"))
 
     with pytest.raises(HTTPException) as excinfo:

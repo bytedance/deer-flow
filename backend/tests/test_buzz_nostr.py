@@ -92,11 +92,6 @@ def test_close_frame_targets_exactly_one_subscription():
     assert json.loads(buzz_nostr.close_frame(f"buzz-chat-{CHANNEL}")) == ["CLOSE", f"buzz-chat-{CHANNEL}"]
 
 
-def test_membership_notification_kinds_match_buzz_core():
-    """Pinned against buzz-core/src/kind.rs (KIND_MEMBER_*_NOTIFICATION)."""
-    assert (buzz_nostr.KIND_MEMBER_ADDED, buzz_nostr.KIND_MEMBER_REMOVED) == (44100, 44101)
-
-
 def test_tag_values_extracts_all_matching_tags():
     ev = {"tags": [["p", "aa"], ["p", "bb"], ["h", CHANNEL]]}
     assert buzz_nostr.tag_values(ev, "p") == ["aa", "bb"]

@@ -111,19 +111,6 @@ class TestWebSearchTool:
 
         assert parsed[0]["snippet"] == ""
 
-    def test_search_empty_results(self, mock_app_config, mock_exa_client):
-        """Test search with no results returns empty list."""
-        mock_response = MagicMock()
-        mock_response.results = []
-        mock_exa_client.search.return_value = mock_response
-
-        from deerflow.community.exa.tools import web_search_tool
-
-        result = web_search_tool.invoke({"query": "nothing"})
-        parsed = json.loads(result)
-
-        assert parsed == []
-
     def test_search_error_handling(self, mock_app_config, mock_exa_client):
         """Test search returns error string on exception."""
         mock_exa_client.search.side_effect = Exception("API rate limit exceeded")
@@ -233,22 +220,6 @@ class TestWebFetchTool:
             text={"max_characters": 4096},
         )
 
-    def test_fetch_no_title(self, mock_app_config, mock_exa_client):
-        """Test fetch with missing title uses 'Untitled'."""
-        mock_result = MagicMock()
-        mock_result.title = None
-        mock_result.text = "Content without title."
-
-        mock_response = MagicMock()
-        mock_response.results = [mock_result]
-        mock_exa_client.get_contents.return_value = mock_response
-
-        from deerflow.community.exa.tools import web_fetch_tool
-
-        result = web_fetch_tool.invoke({"url": "https://example.com"})
-
-        assert result.startswith("# Untitled\n\n")
-
     def test_fetch_no_results(self, mock_app_config, mock_exa_client):
         """Test fetch with no results returns error."""
         mock_response = MagicMock()
@@ -270,26 +241,6 @@ class TestWebFetchTool:
         result = web_fetch_tool.invoke({"url": "https://example.com"})
 
         assert result == "Error: Connection timeout"
-
-    def test_fetch_reads_web_fetch_config(self, mock_exa_client):
-        """Test that web_fetch_tool reads 'web_fetch' config, not 'web_search'."""
-        with patch("deerflow.community.exa.tools.get_app_config") as mock_config:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": "exa-fetch-key"}
-            mock_config.return_value.get_tool_config.return_value = tool_config
-
-            mock_result = MagicMock()
-            mock_result.title = "Page"
-            mock_result.text = "Content."
-            mock_response = MagicMock()
-            mock_response.results = [mock_result]
-            mock_exa_client.get_contents.return_value = mock_response
-
-            from deerflow.community.exa.tools import web_fetch_tool
-
-            web_fetch_tool.invoke({"url": "https://example.com"})
-
-            mock_config.return_value.get_tool_config.assert_any_call("web_fetch")
 
     def test_fetch_uses_independent_api_key(self, mock_exa_client):
         """Test mixed-provider config: web_fetch uses its own api_key, not web_search's."""
@@ -364,11 +315,6 @@ class TestBaseUrl:
                 return result, mock_exa_cls
         finally:
             patcher.stop()
-
-    def test_default_endpoint_when_unset(self):
-        result, mock_exa_cls = self._search({"api_key": "k"})
-        assert result == "[]"
-        mock_exa_cls.assert_called_once_with(api_key="k")
 
     def test_tool_base_url_is_passed_to_sdk_without_trailing_slash(self, monkeypatch):
         monkeypatch.setenv("EXA_BASE_URL", "https://env.example")

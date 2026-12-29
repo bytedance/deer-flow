@@ -377,14 +377,6 @@ async def test_known_optional_thinking_disabled_only_for_probe(store, wire, prov
     assert not store.path.exists()
 
 
-@pytest.mark.parametrize("provider", ["minimax-token-plan", "minimax-cn-token-plan"])
-def test_minimax_deepseek_flash_vision_and_optional_thinking(provider):
-    config = ManagedModel(provider=provider, model="DeepSeek-Flash", api_key="secret-test-key").runtime_config()
-    assert config.supports_vision is True
-    assert config.when_thinking_enabled == {"extra_body": {"thinking": {"type": "adaptive"}}}
-    assert config.when_thinking_disabled == {"extra_body": {"thinking": {"type": "disabled"}}}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider,model,vision", [("minimax", "MiniMax-M2.7", False), ("minimax", "MiniMax-M3.1-Flash", True), ("minimax-cn", "MiniMax-M3.1-Flash", True)])
 async def test_required_thinking_uses_auto_selection_and_bounded_budget(store, wire, provider, model, vision):

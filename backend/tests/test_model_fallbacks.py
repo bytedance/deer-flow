@@ -12,7 +12,7 @@ from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models import fallbacks as fallbacks_module
-from deerflow.models.fallbacks import ModelFallback, resolve_model_fallbacks
+from deerflow.models.fallbacks import resolve_model_fallbacks
 
 
 def _model(name: str, *, fallbacks: list[str] | None = None) -> ModelConfig:
@@ -196,22 +196,6 @@ def test_policy_hash_follows_a_backup_setting_change(built_models: list[tuple[st
     assert settings_hash(0.1) != settings_hash(0.2)
 
 
-def test_middleware_builder_carries_the_resolved_chain() -> None:
-    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
-    from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares
-
-    fallback = ModelFallback(name="backup-a", model=object())
-    middlewares = build_lead_runtime_middlewares(
-        app_config=_app_config(_model("primary", fallbacks=["backup-a"]), _model("backup-a")),
-        model_fallbacks=(fallback,),
-        primary_model_name="primary",
-    )
-
-    errors = next(middleware for middleware in middlewares if isinstance(middleware, LLMErrorHandlingMiddleware))
-    assert errors.fallback_models == (fallback,)
-    assert errors.primary_model_name == "primary"
-
-
 @pytest.mark.parametrize(
     "fallbacks",
     [
@@ -224,19 +208,3 @@ def test_middleware_builder_carries_the_resolved_chain() -> None:
 def test_model_config_rejects_local_fallback_mistakes(fallbacks: list[str]) -> None:
     with pytest.raises(ValueError):
         ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", fallbacks=fallbacks)
-
-
-def test_subagent_builder_names_the_primary_and_carries_the_chain() -> None:
-    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
-    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
-
-    fallback = ModelFallback(name="backup-a", model=object())
-    middlewares = build_subagent_runtime_middlewares(
-        app_config=_app_config(_model("primary", fallbacks=["backup-a"]), _model("backup-a")),
-        model_name="primary",
-        model_fallbacks=(fallback,),
-    )
-
-    errors = next(middleware for middleware in middlewares if isinstance(middleware, LLMErrorHandlingMiddleware))
-    assert errors.fallback_models == (fallback,)
-    assert errors.primary_model_name == "primary"

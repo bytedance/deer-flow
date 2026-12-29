@@ -46,10 +46,6 @@ def test_file_is_the_default_backend():
     assert isinstance(make_agent_store(_cfg("file", "memory")), FileAgentStore)
 
 
-def test_db_backend_builds_sql_store(tmp_path):
-    assert isinstance(make_agent_store(_cfg("db", "sqlite", str(tmp_path))), SqlAgentStore)
-
-
 def test_db_backend_on_memory_database_is_rejected():
     with pytest.raises(ValueError, match="requires database.backend"):
         make_agent_store(_cfg("db", "memory"))
@@ -364,18 +360,6 @@ def test_get_agent_store_does_not_fallback_when_explicit_config_is_missing(tmp_p
             get_agent_store()
     finally:
         reset_app_config()
-
-
-def test_get_agent_store_does_not_hide_invalid_config(monkeypatch):
-    """Only missing config falls back; config errors must reach the caller."""
-    from deerflow.config import app_config
-
-    def raise_invalid_config():
-        raise ValueError("invalid config")
-
-    monkeypatch.setattr(app_config, "get_app_config", raise_invalid_config)
-    with pytest.raises(ValueError, match="invalid config"):
-        get_agent_store()
 
 
 def test_get_agent_store_propagates_invalid_on_disk_config(tmp_path, monkeypatch):

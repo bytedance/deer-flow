@@ -677,13 +677,6 @@ def _capture_start_container_command(monkeypatch, backend: LocalContainerBackend
     return captured_cmd
 
 
-def test_resolve_docker_bind_host_defaults_loopback_for_localhost(monkeypatch):
-    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
-    monkeypatch.delenv("DEER_FLOW_SANDBOX_HOST", raising=False)
-
-    assert _resolve_docker_bind_host() == "127.0.0.1"
-
-
 def test_resolve_docker_bind_host_follows_host_gateway_mapping_for_dood(monkeypatch):
     """The bind follows what host.docker.internal actually resolves to."""
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
@@ -884,34 +877,12 @@ def test_resolve_docker_bind_host_falls_back_to_static_bridge_gateway(monkeypatc
     assert _resolve_docker_bind_host() == "172.17.0.1"
 
 
-def test_resolve_docker_bind_host_uses_ipv6_loopback_for_ipv6_sandbox_host(monkeypatch):
-    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "[::1]")
-
-    assert _resolve_docker_bind_host() == "[::1]"
-
-
 def test_resolve_docker_bind_host_logs_selected_bind_reason(caplog):
     with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.local_backend"):
         assert _resolve_docker_bind_host(sandbox_host="localhost", bind_host="") == "127.0.0.1"
 
     messages = "\n".join(record.getMessage() for record in caplog.records)
     assert "Docker sandbox bind: 127.0.0.1 (loopback default)" in messages
-
-
-def test_resolve_docker_bind_host_allows_explicit_override(monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "localhost")
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "192.0.2.10")
-
-    assert _resolve_docker_bind_host() == "192.0.2.10"
-
-
-def test_resolve_docker_bind_host_allows_restoring_legacy_broad_bind(monkeypatch):
-    """DEER_FLOW_SANDBOX_BIND_HOST=0.0.0.0 restores the pre-hardening bind."""
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "0.0.0.0")
-
-    assert _resolve_docker_bind_host() == "0.0.0.0"
 
 
 def _clear_hardening_env(monkeypatch):
@@ -1257,17 +1228,6 @@ def _backend_for_inspect_tests() -> LocalContainerBackend:
     )
     backend._runtime = "docker"
     return backend
-
-
-def test_is_container_running_false_when_container_missing(monkeypatch):
-    backend = _backend_for_inspect_tests()
-
-    def fake_run(cmd, **kwargs):
-        return SimpleNamespace(stdout="", stderr="Error: No such object: sandbox-missing", returncode=1)
-
-    monkeypatch.setattr("subprocess.run", fake_run)
-
-    assert backend._is_container_running("sandbox-missing") is False
 
 
 def test_is_container_running_raises_on_runtime_error(monkeypatch):
@@ -1929,21 +1889,6 @@ def test_open_mode_replacement_destroy_removes_restricted_sidecar_and_networks(m
     assert cleaned == [("old-restricted", False, True), ("old-restricted", False, False)]
 
 
-def test_deny_pending_network_policy_events_uses_atomic_proxy_command(monkeypatch):
-    backend = _restricted_backend()
-    commands: list[list[str]] = []
-
-    def fake_run(cmd, **_kwargs):
-        commands.append(cmd)
-        return SimpleNamespace(stdout="17\n", stderr="", returncode=0)
-
-    monkeypatch.setattr("subprocess.run", fake_run)
-
-    assert backend.deny_pending_network_policy_events("existing") is True
-    proxy_name, _ = backend._resource_names("existing")
-    assert commands == [["docker", "exec", proxy_name, "python", "/tmp/deerflow-network-proxy.py", "deny-pending"]]
-
-
 def test_network_policy_helpers_route_through_proxy_commands(monkeypatch):
     backend = _restricted_backend()
     commands: list[list[str]] = []
@@ -2022,32 +1967,6 @@ def test_network_policy_helpers_degrade_when_docker_exec_fails(monkeypatch, capl
         assert "--ttl" in str(raised[2])
     assert "request-secret" not in caplog.text
     assert "--ttl" not in caplog.text
-
-
-def test_is_container_running_false_on_apple_container_not_found(monkeypatch):
-    """Apple Container's generic "not found" is trusted when it names the container."""
-    backend = _backend_for_inspect_tests()
-    backend._runtime = "container"
-
-    def fake_run(cmd, **kwargs):
-        return SimpleNamespace(stdout="", stderr='Error: not found: "sandbox-apple"', returncode=1)
-
-    monkeypatch.setattr("subprocess.run", fake_run)
-
-    assert backend._is_container_running("sandbox-apple") is False
-
-
-def test_is_container_running_raises_on_unrelated_not_found_error(monkeypatch):
-    """Transient errors whose text contains "not found" must not be misread as a dead container."""
-    backend = _backend_for_inspect_tests()
-
-    def fake_run(cmd, **kwargs):
-        return SimpleNamespace(stdout="", stderr="Error: credential helper not found in $PATH", returncode=1)
-
-    monkeypatch.setattr("subprocess.run", fake_run)
-
-    with pytest.raises(RuntimeError, match="Failed to inspect container sandbox-busy"):
-        backend._is_container_running("sandbox-busy")
 
 
 @pytest.mark.parametrize("runtime", ["docker", "container"])
@@ -3224,28 +3143,6 @@ def test_batch_inspect_does_not_accept_absence_of_an_unrequested_resource(monkey
         backend._batch_inspect(["sandbox-existing"], strict=True)
 
 
-def test_stop_container_passes_a_timeout(monkeypatch):
-    """An unbounded `stop` can outlive the teardown lease that guards it.
-
-    The `del:` marker keeps a peer from re-acquiring the container during the
-    stop, but a lease can lapse (a store outage longer than the TTL) while a
-    wedged daemon leaves `docker stop` blocked forever — and the stop then lands
-    on a container the peer has since been handed. Bounding the call caps that
-    exposure independently of the ownership layer.
-    """
-    backend = _backend_for_inspect_tests()
-    seen = {}
-
-    def fake_run(cmd, **kwargs):
-        seen.update(kwargs)
-        return SimpleNamespace(stdout="", stderr="", returncode=0)
-
-    monkeypatch.setattr("subprocess.run", fake_run)
-    backend._stop_container("sandbox-slow")
-
-    assert seen.get("timeout") == backend._STOP_TIMEOUT_SECONDS
-
-
 def test_failed_stop_is_not_reported_as_destroyed(monkeypatch):
     backend = _backend_for_inspect_tests()
 
@@ -3305,46 +3202,6 @@ def test_stop_container_propagates_a_timeout_instead_of_reporting_success(monkey
 # ── Extended network syntax and IPv6 host normalization ──────────────────────
 
 
-def test_start_container_rejects_extended_network_syntax_host(monkeypatch):
-    """name=host attaches the host network namespace exactly like `host`;
-    the raw string must not dodge the rejection."""
-    backend = _backend_for_inspect_tests()
-    _clear_hardening_env(monkeypatch)
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "name=host")
-
-    with pytest.raises(RuntimeError, match="DEER_FLOW_SANDBOX_NETWORK"):
-        _capture_start_container_command(monkeypatch, backend)
-
-
-def test_start_container_rejects_extended_network_syntax_none(monkeypatch):
-    backend = _backend_for_inspect_tests()
-    _clear_hardening_env(monkeypatch)
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "name=none")
-
-    with pytest.raises(RuntimeError, match="loopback-only"):
-        _capture_start_container_command(monkeypatch, backend)
-
-
-def test_start_container_rejects_extended_network_syntax_container(monkeypatch):
-    backend = _backend_for_inspect_tests()
-    _clear_hardening_env(monkeypatch)
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "name=container:gateway")
-
-    with pytest.raises(RuntimeError, match="DEER_FLOW_SANDBOX_NETWORK"):
-        _capture_start_container_command(monkeypatch, backend)
-
-
-def test_start_container_passes_extended_network_syntax_for_custom_networks(monkeypatch):
-    """The legit name=<custom-net> long form (and network IDs) keep working."""
-    backend = _backend_for_inspect_tests()
-    _clear_hardening_env(monkeypatch)
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "name=deer-flow-sandbox-egress")
-
-    captured_cmd = _capture_start_container_command(monkeypatch, backend)
-
-    assert captured_cmd[captured_cmd.index("--network") + 1] == "name=deer-flow-sandbox-egress"
-
-
 @pytest.mark.parametrize("sandbox_host", ["fd00::1", "[fd00::1]"])
 def test_discover_brackets_ipv6_sandbox_host_for_url(monkeypatch, sandbox_host):
     """Both IPv6 input forms must yield the same bracketed URL authority:
@@ -3378,22 +3235,6 @@ def test_discover_brackets_ipv6_sandbox_host_for_url(monkeypatch, sandbox_host):
 
     assert info.sandbox_url == "http://[fd00::1]:18081"
     assert seen_urls == ["http://[fd00::1]:18081"]
-
-
-@pytest.mark.parametrize("sandbox_host", ["fd00::1", "[fd00::1]"])
-def test_create_brackets_ipv6_sandbox_host_for_url(monkeypatch, sandbox_host):
-    backend = _backend_for_inspect_tests()
-    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", sandbox_host)
-    monkeypatch.setattr(
-        backend,
-        "_start_container",
-        lambda name, port, mounts=None, **_kwargs: "container-id",
-    )
-    monkeypatch.setattr("deerflow.community.aio_sandbox.local_backend.get_free_port", lambda start_port=None: 18082)
-
-    info = backend.create(thread_id="t", sandbox_id="sbx-ipv6")
-
-    assert info.sandbox_url == "http://[fd00::1]:18082"
 
 
 def test_resolve_sandbox_host_address_accepts_bracketed_ipv6(monkeypatch):

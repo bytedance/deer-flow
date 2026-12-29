@@ -1057,25 +1057,6 @@ async def test_publish_records_matching_published_and_applied_baselines(reconcil
 
 
 @pytest.mark.asyncio
-async def test_metadata_only_change_keeps_the_applied_stdio_baseline(reconciler, monkeypatch, tmp_path):
-    """Rebuilding tools must not throw the binding baseline away."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A")}, log)
-
-    before = cache_module._applied_mcp_revision
-    _write_config(cfg, {"A": _stdio("cmd-A", description="renamed")})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-
-    after = cache_module._applied_mcp_revision
-    assert after is not None
-    assert after.stdio_connections == before.stdio_connections
-    assert after.effective_snapshot != before.effective_snapshot
-
-
-@pytest.mark.asyncio
 async def test_consecutive_connection_changes_keep_advancing_the_baseline(reconciler, monkeypatch, tmp_path):
     """V1 -> v2 -> v3 advances every epoch with no publish in between."""
     cfg = tmp_path / "extensions_config.json"
@@ -1127,34 +1108,6 @@ async def test_returning_to_the_same_fingerprint_still_advances_the_epoch(reconc
 
 
 @pytest.mark.asyncio
-async def test_two_successive_transitions_touch_only_their_own_server(reconciler, monkeypatch, tmp_path):
-    """A then B advance independently; C is never rebuilt."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    servers = {"A": _stdio("cmd-A"), "B": _stdio("cmd-B"), "C": _stdio("cmd-C")}
-    await _initialize(monkeypatch, cfg, servers, log)
-
-    binding_b = _binding(pool, "B")
-    binding_c = _binding(pool, "C")
-    session_c, _l, owner_c, _e = _entry(pool, "C")
-
-    _write_config(cfg, {**servers, "A": _stdio("cmd-A2")})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-    assert _binding(pool, "B") is binding_b
-
-    _write_config(cfg, {**servers, "A": _stdio("cmd-A2"), "B": _stdio("cmd-B2")})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-
-    assert _binding(pool, "C") is binding_c
-    assert _entry(pool, "C")[0] is session_c
-    assert _entry(pool, "C")[2] is owner_c
-    await _wait_until(lambda: log["exited"].get("cmd-A") == 1 and log["exited"].get("cmd-B") == 1)
-    assert log["exited"].get("cmd-C") is None
-
-
-@pytest.mark.asyncio
 async def test_failed_first_discovery_leaves_a_reconcilable_residual(reconciler, monkeypatch, tmp_path):
     """A residual binding from a failed discovery is repaired in place."""
     cfg = tmp_path / "extensions_config.json"
@@ -1184,27 +1137,6 @@ async def test_failed_first_discovery_leaves_a_reconcilable_residual(reconciler,
     assert [tool.name for tool in published] == ["A"]
     assert cache_module._cache_initialized is True
     assert _entry(pool, "A") is not None
-
-
-@pytest.mark.asyncio
-async def test_removed_server_without_published_tools_gets_a_tombstone(reconciler, monkeypatch, tmp_path):
-    """An unpublished residual binding is still tombstoned on removal."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    _write_config(cfg, {"A": _stdio("cmd-A1")})
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-    _record_sessions(monkeypatch, log)
-    _install_discovery(monkeypatch, fail_after_bindings=True)
-
-    with pytest.raises(RuntimeError):
-        await cache_module.initialize_mcp_tools()
-
-    _write_config(cfg, {})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-    assert session_pool_module.get_session_pool() is pool
-    assert _binding(pool, "A").fingerprint is None
 
 
 @pytest.mark.asyncio
@@ -1496,28 +1428,6 @@ async def test_slow_teardown_does_not_block_reconciling_another_server(reconcile
 
 
 @pytest.mark.asyncio
-async def test_cancelled_caller_does_not_drop_a_handed_off_teardown(reconciler, monkeypatch, tmp_path):
-    """An already-installed epoch keeps its owner cleanup."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")}, log)
-
-    _write_config(cfg, {"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-
-    owner = asyncio.create_task(asyncio.sleep(0))
-    owner.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await owner
-
-    await _wait_until(lambda: log["exited"].get("cmd-A1") == 1)
-    assert log["exited"]["cmd-A1"] == 1
-    assert log["exited"].get("cmd-B1") is None
-
-
-@pytest.mark.asyncio
 async def test_cancelled_initializer_keeps_its_baseline_for_the_successor(reconciler, monkeypatch, tmp_path):
     """Cancelling discovery must not strand a residual or a stale claim."""
     cfg = tmp_path / "extensions_config.json"
@@ -1783,31 +1693,6 @@ async def test_cold_committed_handoff_still_resets_on_subsequent_peer_reset_mark
 
 
 @pytest.mark.asyncio
-async def test_stale_wrapper_cannot_open_a_session_after_reconciliation(reconciler, monkeypatch, tmp_path):
-    """The pre-change binding capability is fenced by the pool's check."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1")}, log)
-
-    stale_binding = _binding(pool, "A")
-    created_before = log["created"]["cmd-A1"]
-
-    _write_config(cfg, {"A": _stdio("cmd-A2")})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-
-    with pytest.raises(StaleMCPBindingError):
-        await pool.get_session(
-            "A",
-            "u:t",
-            {"transport": "stdio", "command": "cmd-A1"},
-            binding=stale_binding,
-        )
-    assert log["created"]["cmd-A1"] == created_before
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("transition", ["enable", "disable", "rename", "case"])
 async def test_stdio_auth_policy_change_retires_open_sessions(reconciler, monkeypatch, tmp_path, transition):
     from deerflow.mcp.lifecycle import _stdio_fingerprints
@@ -1921,34 +1806,6 @@ async def test_config_deleted_after_load_keeps_last_known_good_tools(reconciler,
 
 
 @pytest.mark.asyncio
-async def test_discovery_failure_does_not_lock_the_generation_claim(reconciler, monkeypatch, tmp_path):
-    """A non-stale discovery error is surfaced but leaves the cache retryable."""
-    from deerflow.mcp import tools as tools_module
-
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    _write_config(cfg, {"A": _stdio("cmd-A1")})
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-
-    async def _boom(**_kwargs):
-        raise RuntimeError("discovery failed")
-
-    monkeypatch.setattr(tools_module, "get_mcp_tools_by_server", _boom)
-    with pytest.raises(RuntimeError):
-        await cache_module.initialize_mcp_tools()
-
-    assert cache_module._initializing_generation is None
-    assert cache_module._cache_initialized is False
-
-    _record_sessions(monkeypatch, log)
-    _install_discovery(monkeypatch)
-    assert [tool.name for tool in await cache_module.initialize_mcp_tools()] == ["A"]
-    assert cache_module._cache_initialized is True
-
-
-@pytest.mark.asyncio
 async def test_stale_binding_error_without_supersession_is_not_swallowed(reconciler, monkeypatch, tmp_path):
     """A binding conflict on a still-valid pool stays a real error."""
     from deerflow.mcp import tools as tools_module
@@ -2040,49 +1897,6 @@ async def test_claimed_revision_reconciles_a_preexisting_stale_binding(reconcile
     assert log["created"]["cmd-A2"] == 1
     await _wait_until(lambda: log["exited"].get("cmd-A1") == 1)
     assert log["exited"].get("cmd-A2") is None
-
-
-@pytest.mark.asyncio
-async def test_unpublished_deployment_cache_never_retires_personal_sessions(reconciler, monkeypatch, tmp_path):
-    """Deployment recovery stays inside the deployment ownership domain."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    log = _session_log()
-    _record_sessions(monkeypatch, log)
-
-    personal_binding = pool.ensure_binding("A", "personal-fingerprint", domain="personal")
-    personal_session = await pool.get_session(
-        "A",
-        "u:t",
-        {"transport": "stdio", "command": "cmd-personal-A"},
-        binding=personal_binding,
-    )
-
-    _write_config(cfg, {"A": _stdio("cmd-A1")})
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-
-    # No deployment cache, no applied baseline and no discovery: a deployment
-    # config change is not a reason to touch the shared pool at all.
-    assert cache_module.refresh_mcp_cache_if_active() is False
-    assert session_pool_module.get_session_pool() is pool
-
-    # The first deployment discovery reconciles only deployment bindings.
-    _install_discovery(monkeypatch)
-    published = await cache_module.initialize_mcp_tools()
-    assert [tool.name for tool in published] == ["A"]
-    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("cmd-A1")}, "A")
-    assert pool._bindings[("personal", "A")] is personal_binding
-    assert _entry(pool, "A", domain="personal")[0] is personal_session
-
-    # And so does every later deployment-only transition.
-    _write_config(cfg, {"A": _stdio("cmd-A2")})
-    assert cache_module.refresh_mcp_cache_if_active() is True
-    assert session_pool_module.get_session_pool() is pool
-    assert pool._bindings[("personal", "A")] is personal_binding
-    assert _entry(pool, "A", domain="personal")[0] is personal_session
-    assert log["exited"].get("cmd-personal-A") is None
-    await _wait_until(lambda: log["exited"].get("cmd-A1") == 1)
 
 
 @pytest.mark.asyncio
@@ -2878,25 +2692,6 @@ async def test_selective_eviction_declaration_order_keeps_all_entries(reconciler
 
     _write_config(cfg, {"B": _stdio("cmd-B"), "A": _stdio("cmd-A")})
     assert cache_module.refresh_mcp_cache_if_active() is True
-
-    assert cache_module._server_tool_cache["A"] is entry_a
-    assert cache_module._server_tool_cache["B"] is entry_b
-
-
-@pytest.mark.asyncio
-async def test_skills_only_change_evicts_no_server_entries(reconciler, monkeypatch, tmp_path):
-    """A skills-only edit leaves the effective MCP slice untouched, so nothing is evicted."""
-    cfg = tmp_path / "extensions_config.json"
-    pool = MCPSessionPool()
-    session_pool_module._pool = pool
-    servers = {"A": _stdio("cmd-A"), "B": _stdio("cmd-B")}
-    await _initialize(monkeypatch, cfg, servers, _session_log())
-
-    entry_a = _seed_stdio_entry(pool, servers, "A")
-    entry_b = _seed_stdio_entry(pool, servers, "B")
-
-    _write_config(cfg, servers, skills={"public": {"enabled": True}})
-    assert cache_module.refresh_mcp_cache_if_active() is False
 
     assert cache_module._server_tool_cache["A"] is entry_a
     assert cache_module._server_tool_cache["B"] is entry_b

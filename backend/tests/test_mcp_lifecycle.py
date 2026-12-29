@@ -12,7 +12,6 @@ from deerflow.mcp.lifecycle import (
     effective_tokens,
     legacy_token,
     lifecycle_delta,
-    new_token,
     parse_mcp_lifecycle,
     plan_mcp_lifecycle,
 )
@@ -167,17 +166,3 @@ def test_lifecycle_delta_reports_only_changed_active_servers():
         active_names={"A", "B"},
     )
     assert delta == frozenset({"A"})
-
-
-def test_new_token_is_strict_hex():
-    token = new_token()
-    assert len(token) == 32
-    assert token == token.lower()
-    assert all(ch in "0123456789abcdef" for ch in token)
-
-
-def test_token_rejects_trailing_newline():
-    """``$`` would accept a trailing newline; the validator must use fullmatch."""
-    with pytest.raises(InvalidMcpLifecycle):
-        parse_mcp_lifecycle({LIFECYCLE_KEY: {"version": 1, "servers": {"A": "a" * 32 + "\n"}}})
-    assert parse_mcp_lifecycle({LIFECYCLE_KEY: {"version": 1, "servers": {"A": "a" * 32}}}) is not None

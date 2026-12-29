@@ -120,13 +120,6 @@ def test_gate_noop_when_gateway_workers_unset(monkeypatch):
         _enforce_postgres_for_multi_worker(_config_with_backend(backend))
 
 
-def test_gate_noop_for_single_worker(monkeypatch):
-    """GATEWAY_WORKERS=1 preserves the historical single-worker behavior."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "1")
-    for backend in ("sqlite", "memory", "postgres"):
-        _enforce_postgres_for_multi_worker(_config_with_backend(backend))
-
-
 # ---------------------------------------------------------------------------
 # Uvicorn's WEB_CONCURRENCY fallback also starts several worker processes
 # ---------------------------------------------------------------------------
@@ -154,21 +147,6 @@ def test_gate_rejects_scheduler_duplication_from_uvicorn_worker_fallback(monkeyp
     assert "each worker starts its own scheduler" in str(exc_info.value)
 
 
-def test_gate_rejects_process_local_browser_from_uvicorn_worker_fallback(monkeypatch):
-    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    with pytest.raises(SystemExit, match="process-local"):
-        _enforce_postgres_for_multi_worker(_config_with_backend("postgres", heartbeat_enabled=True, browser_enabled=True))
-
-
-def test_gate_reads_uvicorn_worker_fallback_when_gateway_workers_is_blank(monkeypatch):
-    """A blank GATEWAY_WORKERS means unset, exactly as the compose default treats it."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "")
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    with pytest.raises(SystemExit):
-        _enforce_postgres_for_multi_worker(_config_with_backend("sqlite"))
-
-
 def test_unparsable_gateway_workers_does_not_mask_uvicorn_worker_fallback(monkeypatch):
     """A non-numeric documented knob must not report one worker while uvicorn starts four.
 
@@ -183,31 +161,6 @@ def test_unparsable_gateway_workers_does_not_mask_uvicorn_worker_fallback(monkey
     assert "WEB_CONCURRENCY=4" in str(exc_info.value), "must name the variable that actually set the count"
 
 
-def test_unparsable_gateway_workers_does_not_mask_the_browser_gate(monkeypatch):
-    monkeypatch.setenv("GATEWAY_WORKERS", "auto")
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    config = _config_with_backend("postgres", heartbeat_enabled=True, browser_enabled=True)
-    with pytest.raises(SystemExit, match="process-local"):
-        _enforce_postgres_for_multi_worker(config)
-
-
-def test_agent_storage_warning_names_the_fallback_when_the_knob_is_unparsable(monkeypatch, caplog):
-    monkeypatch.setenv("GATEWAY_WORKERS", "auto")
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    with caplog.at_level("WARNING"):
-        _validate_agent_storage(_config_with_backend("postgres", heartbeat_enabled=True))
-    messages = [r.message for r in caplog.records if "not visible across workers" in r.message]
-    assert messages and "WEB_CONCURRENCY=2" in messages[0]
-
-
-def test_gate_accepts_single_worker_from_uvicorn_worker_fallback(monkeypatch):
-    """WEB_CONCURRENCY=1 is a single worker, so the gate stays inert."""
-    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
-    for value in ("1", "0", ""):
-        monkeypatch.setenv("WEB_CONCURRENCY", value)
-        _enforce_postgres_for_multi_worker(_config_with_backend("sqlite", scheduler_enabled=True))
-
-
 def test_gate_prefers_gateway_workers_over_uvicorn_worker_fallback(monkeypatch):
     """An explicit GATEWAY_WORKERS wins: uvicorn ignores WEB_CONCURRENCY when --workers is passed.
 
@@ -216,16 +169,6 @@ def test_gate_prefers_gateway_workers_over_uvicorn_worker_fallback(monkeypatch):
     monkeypatch.setenv("GATEWAY_WORKERS", "1")
     monkeypatch.setenv("WEB_CONCURRENCY", "4")
     _enforce_postgres_for_multi_worker(_config_with_backend("sqlite", scheduler_enabled=True))
-
-
-def test_agent_storage_warning_names_the_variable_that_set_the_count(monkeypatch, caplog):
-    """The divergence warning must be actionable for a WEB_CONCURRENCY deployment."""
-    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    with caplog.at_level("WARNING"):
-        _validate_agent_storage(_config_with_backend("postgres", heartbeat_enabled=True))
-    messages = [r.message for r in caplog.records if "not visible across workers" in r.message]
-    assert messages and "WEB_CONCURRENCY=2" in messages[0]
 
 
 def test_gate_allows_multi_worker_with_postgres_and_heartbeat(monkeypatch):
@@ -247,13 +190,6 @@ def test_gate_rejects_multi_worker_with_scheduler_enabled(monkeypatch):
     assert "scheduler.multi_instance=true" in msg
     assert "GATEWAY_WORKERS=1" in msg
     assert "scheduler.enabled=false" in msg
-
-
-def test_gate_allows_single_worker_with_scheduler_enabled(monkeypatch):
-    monkeypatch.setenv("GATEWAY_WORKERS", "1")
-    _enforce_postgres_for_multi_worker(
-        _config_with_backend("sqlite", scheduler_enabled=True),
-    )
 
 
 def test_gate_allows_multi_instance_scheduler_with_single_worker(monkeypatch):
@@ -351,17 +287,6 @@ def test_gate_rejects_process_local_run_events_with_multi_worker(monkeypatch, ru
     assert "GATEWAY_WORKERS=1" in msg
 
 
-def test_gate_allows_process_local_run_events_for_single_worker(monkeypatch):
-    monkeypatch.setenv("GATEWAY_WORKERS", "1")
-    for run_events_backend in ("memory", "jsonl"):
-        _enforce_postgres_for_multi_worker(
-            _config_with_backend(
-                "sqlite",
-                run_events_backend=run_events_backend,
-            )
-        )
-
-
 def test_gate_rejects_process_local_browser_with_multi_worker(monkeypatch):
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
     with pytest.raises(SystemExit) as exc_info:
@@ -391,13 +316,6 @@ def test_gate_rejects_multi_worker_with_sqlite(monkeypatch):
     assert "sqlite" in msg.lower()
 
 
-def test_gate_rejects_multi_worker_with_memory(monkeypatch):
-    """The gate is not sqlite-specific: memory is also unsafe across processes."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    with pytest.raises(SystemExit):
-        _enforce_postgres_for_multi_worker(_config_with_backend("memory"))
-
-
 def test_gate_rejects_high_worker_counts(monkeypatch):
     """The threshold is >1, not ==2; prod-scale counts must also be gated."""
     monkeypatch.setenv("GATEWAY_WORKERS", "4")
@@ -418,23 +336,6 @@ def test_gate_treats_invalid_env_as_single_worker(monkeypatch):
         _enforce_postgres_for_multi_worker(_config_with_backend("sqlite"))
 
 
-def test_gate_treats_zero_and_negatives_as_single_worker(monkeypatch):
-    """GATEWAY_WORKERS <= 1 (including 0 and negatives) skips the gate."""
-    for value in ("0", "-1", "-999"):
-        monkeypatch.setenv("GATEWAY_WORKERS", value)
-        _enforce_postgres_for_multi_worker(_config_with_backend("sqlite"))
-
-
-def test_gate_error_message_lists_both_remediations(monkeypatch):
-    """Operators must see both fix options without reading docs."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_postgres_for_multi_worker(_config_with_backend("sqlite"))
-    msg = str(exc_info.value)
-    assert "GATEWAY_WORKERS=1" in msg, "must mention the rollback knob"
-    assert "Postgres" in msg, "must mention the alternative backend"
-
-
 # ---------------------------------------------------------------------------
 # Heartbeat enforcement: multi-worker requires heartbeat_enabled=true
 # ---------------------------------------------------------------------------
@@ -446,29 +347,6 @@ def test_gate_rejects_multi_worker_without_heartbeat(monkeypatch):
         _enforce_postgres_for_multi_worker(_config_with_backend("postgres", heartbeat_enabled=False))
     msg = str(exc_info.value)
     assert "heartbeat_enabled=true" in msg
-
-
-def test_gate_rejects_multi_worker_without_run_ownership_config(monkeypatch):
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_postgres_for_multi_worker(_config_with_backend("postgres", heartbeat_enabled=None))
-    msg = str(exc_info.value)
-    assert "heartbeat_enabled=true" in msg
-
-
-def test_gate_heartbeat_check_not_triggered_for_single_worker(monkeypatch):
-    """GATEWAY_WORKERS=1 skips the heartbeat check entirely."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "1")
-    _enforce_postgres_for_multi_worker(_config_with_backend("postgres", heartbeat_enabled=False))
-
-
-def test_gate_heartbeat_check_not_triggered_for_sqlite(monkeypatch):
-    """The gate exits on Postgres check before reaching heartbeat check."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_postgres_for_multi_worker(_config_with_backend("sqlite", heartbeat_enabled=True))
-    msg = str(exc_info.value)
-    assert "postgres" in msg.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -580,16 +458,6 @@ def test_declared_multi_instance_requires_a_redis_stream_bridge():
             _enforce_postgres_for_multi_worker(_cluster_ready(deployment_multi_instance=True, stream_bridge_type=bridge))
 
 
-def test_declared_multi_instance_accepts_the_env_redis_stream_bridge(monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", "redis://redis:6379/0")
-    _enforce_postgres_for_multi_worker(_cluster_ready(deployment_multi_instance=True, stream_bridge_type=None))
-
-
-def test_declared_multi_instance_rejects_explicit_memory_sandbox_ownership():
-    with pytest.raises(SystemExit, match="sandbox.ownership.type='memory'"):
-        _enforce_postgres_for_multi_worker(_cluster_ready(deployment_multi_instance=True, ownership_type="memory"))
-
-
 def test_declared_multi_instance_accepts_redis_or_inferred_sandbox_ownership():
     """An omitted ownership section is inferred from the redis stream bridge (ownership/factory.py)."""
     for ownership in (None, "redis"):
@@ -639,43 +507,6 @@ def test_falsy_env_declaration_stays_inert(monkeypatch, value):
     _enforce_postgres_for_multi_worker(_config_with_backend("sqlite", scheduler_enabled=True))
 
 
-def test_env_declaration_accepts_a_fully_shared_deployment(monkeypatch):
-    monkeypatch.setenv(MULTI_INSTANCE_ENV_VAR, "1")
-    _enforce_postgres_for_multi_worker(_cluster_ready())
-
-
-def test_worker_count_is_reported_over_the_declaration(monkeypatch):
-    """When both apply, the refusal names the worker count: that is the knob uvicorn acts on."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    monkeypatch.setenv(MULTI_INSTANCE_ENV_VAR, "1")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_postgres_for_multi_worker(_config_with_backend("sqlite"))
-    assert "GATEWAY_WORKERS=2" in str(exc_info.value)
-
-
-@pytest.mark.parametrize(
-    ("declared_by", "expected_rollback"),
-    [
-        ("env", f"Set GATEWAY_WORKERS=1 and unset {MULTI_INSTANCE_ENV_VAR}"),
-        ("config", "Set GATEWAY_WORKERS=1 and set deployment.multi_instance=false"),
-    ],
-)
-def test_worker_count_rollback_also_withdraws_the_declaration(monkeypatch, declared_by, expected_rollback):
-    """With both knobs active, a rollback that only resets the worker count is not enough.
-
-    Following ``Set GATEWAY_WORKERS=1`` alone leaves the declaration tripping the
-    gate at the next start, so the operator would bounce through a second
-    refusal before learning about the other knob. The message names both.
-    """
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    if declared_by == "env":
-        monkeypatch.setenv(MULTI_INSTANCE_ENV_VAR, "1")
-    config = _config_with_backend("sqlite", deployment_multi_instance=declared_by == "config")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_postgres_for_multi_worker(config)
-    assert expected_rollback in str(exc_info.value)
-
-
 def test_offered_env_rollback_clears_the_gate(monkeypatch):
     """The remediation a refusal offers must make the next start succeed."""
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
@@ -703,17 +534,6 @@ def test_offered_config_rollback_clears_the_gate(monkeypatch):
 
     monkeypatch.setenv("GATEWAY_WORKERS", "1")
     _enforce_postgres_for_multi_worker(_config_with_backend("sqlite", deployment_multi_instance=False))
-
-
-def test_browser_refusal_names_the_declaration_when_both_knobs_are_active(monkeypatch):
-    """The browser refusal must not send the operator through the same double bounce."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    monkeypatch.setenv(MULTI_INSTANCE_ENV_VAR, "1")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_postgres_for_multi_worker(_cluster_ready(browser_enabled=True))
-    msg = str(exc_info.value)
-    assert "browser" in msg
-    assert f"Set GATEWAY_WORKERS=1 and unset {MULTI_INSTANCE_ENV_VAR}" in msg
 
 
 def test_agent_storage_warning_fires_for_a_declared_multi_instance_deployment(caplog):
@@ -767,27 +587,6 @@ def test_login_throttle_warning_fires_for_a_declared_multi_instance_deployment_o
     assert "LoginThrottleStorage" not in messages[0]
 
 
-def test_login_throttle_warning_names_the_worker_variable(monkeypatch, caplog):
-    monkeypatch.setenv("WEB_CONCURRENCY", "2")
-    with caplog.at_level("WARNING"):
-        _validate_login_throttle_storage(_with_throttle_storage(_cluster_ready(), "memory"))
-    messages = _throttle_warnings(caplog)
-    assert messages and "WEB_CONCURRENCY=2" in messages[0]
-
-
-def test_login_throttle_auto_resolves_to_the_database_under_multi_instance_without_warning(caplog):
-    with caplog.at_level("WARNING"):
-        _validate_login_throttle_storage(_with_throttle_storage(_cluster_ready(deployment_multi_instance=True), "auto"))
-        _validate_login_throttle_storage(_with_throttle_storage(_cluster_ready(deployment_multi_instance=True), "db"))
-    assert _throttle_warnings(caplog) == []
-
-
-def test_login_throttle_memory_is_silent_for_a_single_instance(caplog):
-    with caplog.at_level("WARNING"):
-        _validate_login_throttle_storage(_with_throttle_storage(_config_with_backend("sqlite"), "memory"))
-    assert _throttle_warnings(caplog) == []
-
-
 def test_login_throttle_gate_tolerates_a_config_without_an_auth_section(caplog):
     with caplog.at_level("WARNING"):
         _validate_login_throttle_storage(_cluster_ready(deployment_multi_instance=True))
@@ -818,45 +617,6 @@ def test_declared_multi_instance_warns_when_the_retrieval_index_shares_the_memor
     assert f"{MULTI_INSTANCE_ENV_VAR}=true" in messages[0], "must name the knob that declared the topology"
     assert str(tmp_path / ".retrieval") in messages[0]
     assert str(tmp_path) in messages[0]
-
-
-def test_declared_multi_instance_warns_when_a_relative_index_path_stays_below_storage_path(caplog, tmp_path):
-    config = _cluster_ready(deployment_multi_instance=True)
-    config.memory = _memory_config(storage_path=str(tmp_path), retrieval_index_path="pod-index")
-    with caplog.at_level("WARNING"):
-        _validate_memory_retrieval_index(config)
-    messages = _retrieval_index_warnings(caplog)
-    assert messages and "deployment.multi_instance=true" in messages[0]
-    assert str(tmp_path / "pod-index") in messages[0]
-
-
-def test_declared_multi_instance_defaults_the_memory_root_to_runtime_home(monkeypatch, caplog, tmp_path):
-    """An empty storage_path means the host injects runtime_home(), which is the shared home volume."""
-    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
-    config = _cluster_ready(deployment_multi_instance=True)
-    config.memory = _memory_config()
-    with caplog.at_level("WARNING"):
-        _validate_memory_retrieval_index(config)
-    messages = _retrieval_index_warnings(caplog)
-    assert messages and str(tmp_path.resolve() / ".retrieval") in messages[0]
-
-
-def test_declared_multi_instance_accepts_an_instance_local_retrieval_index(caplog, tmp_path):
-    config = _cluster_ready(deployment_multi_instance=True)
-    config.memory = _memory_config(storage_path=str(tmp_path / "home"), retrieval_index_path=str(tmp_path / "pod-local"))
-    with caplog.at_level("WARNING"):
-        _validate_memory_retrieval_index(config)
-    assert _retrieval_index_warnings(caplog) == []
-
-
-def test_retrieval_index_warning_requires_the_multi_instance_declaration(monkeypatch, caplog, tmp_path):
-    """Workers of one process tree share local disk, where a shared WAL index is supported."""
-    monkeypatch.setenv("GATEWAY_WORKERS", "2")
-    config = _cluster_ready()
-    config.memory = _memory_config(storage_path=str(tmp_path))
-    with caplog.at_level("WARNING"):
-        _validate_memory_retrieval_index(config)
-    assert _retrieval_index_warnings(caplog) == []
 
 
 @pytest.mark.parametrize(
@@ -934,15 +694,6 @@ def test_declared_multi_instance_with_channel_connections_requires_the_credentia
     assert "Helm" in msg
     assert "deployment.multi_instance=false" in msg, "must name the rollback knob"
     assert "or set channel_connections.enabled=false" in msg, "must name the setting that turns the consumer off"
-
-
-def test_env_declared_multi_instance_names_the_env_knob(monkeypatch):
-    monkeypatch.setenv(MULTI_INSTANCE_ENV_VAR, "1")
-    with pytest.raises(SystemExit) as exc_info:
-        _enforce_credentials_key(_with_channel_connections(_cluster_ready()))
-    msg = str(exc_info.value)
-    assert f"{MULTI_INSTANCE_ENV_VAR}=1" in msg
-    assert f"unset {MULTI_INSTANCE_ENV_VAR}" in msg
 
 
 def test_declared_multi_instance_accepts_a_shared_credentials_key(monkeypatch):

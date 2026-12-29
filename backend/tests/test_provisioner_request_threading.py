@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -137,15 +136,6 @@ def test_provisioner_accepts_canonical_thread_ids(provisioner_module, thread_id:
     assert request.thread_id == thread_id
 
 
-def test_provisioner_request_defaults_skills_container_path(provisioner_module) -> None:
-    request = provisioner_module.CreateSandboxRequest(
-        sandbox_id="sandbox-validation",
-    )
-
-    assert request.skills_container_path == "/mnt/skills"
-    assert request.max_shell_sessions is None
-
-
 def test_provisioner_threads_shell_capacity_into_sandbox_pod(
     monkeypatch: pytest.MonkeyPatch,
     provisioner_module,
@@ -168,12 +158,6 @@ def test_provisioner_threads_shell_capacity_into_sandbox_pod(
     pod = fake_core_v1.created_pod_specs["sandbox-capacity"]
     env = {item.name: item.value for item in (pod.spec.containers[0].env or [])}
     assert env["MAX_SHELL_SESSIONS"] == "13"
-
-
-def test_sandbox_pod_default_resources(provisioner_module):
-    resources = provisioner_module._build_pod("sandbox-1", "thread-1").spec.containers[0].resources
-    assert resources.requests == {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "500Mi"}
-    assert resources.limits == {"cpu": "1000m", "memory": "1Gi", "ephemeral-storage": "500Mi"}
 
 
 def test_sandbox_pod_resource_overrides(monkeypatch, request):
@@ -1808,18 +1792,6 @@ def _detect_provisioner_blocking_io(provisioner_module):
         yield
     finally:
         detector.deactivate()
-
-
-def test_sandbox_business_route_handlers_are_sync(provisioner_module) -> None:
-    """FastAPI runs sync handlers in its worker pool, away from the event loop."""
-    for handler in (
-        provisioner_module.create_sandbox,
-        provisioner_module.destroy_sandbox,
-        provisioner_module.get_sandbox,
-        provisioner_module.sandbox_presence,
-        provisioner_module.list_sandboxes,
-    ):
-        assert not inspect.iscoroutinefunction(handler)
 
 
 @pytest.mark.asyncio

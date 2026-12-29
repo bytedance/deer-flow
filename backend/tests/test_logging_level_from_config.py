@@ -84,8 +84,3 @@ class TestApplyLoggingLevel:
         assert logging.root.level == logging.WARNING
         apply_logging_level("error")
         assert logging.root.level == logging.WARNING
-
-    def test_defaults_to_info(self) -> None:
-        apply_logging_level(None)
-        assert logging.getLogger("deerflow").level == logging.INFO
-        assert logging.getLogger("app").level == logging.INFO

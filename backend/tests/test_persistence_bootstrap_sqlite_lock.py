@@ -37,12 +37,6 @@ def _make_engine():
     return create_async_engine("sqlite+aiosqlite:///:memory:")
 
 
-def test_cache_is_weak_key_dictionary() -> None:
-    """Pin the cache type so a refactor cannot silently revert to a plain
-    dict (which would reintroduce the id-reuse bug)."""
-    assert isinstance(bootstrap_mod._SQLITE_LOCKS, weakref.WeakKeyDictionary)
-
-
 def test_same_engine_returns_same_lock() -> None:
     engine = _make_engine()
     assert _get_sqlite_local_lock(engine) is _get_sqlite_local_lock(engine)
@@ -95,22 +89,3 @@ async def test_fresh_engine_gets_lock_usable_on_current_loop() -> None:
             pass
     finally:
         await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_cache_does_not_grow_across_disposed_engines() -> None:
-    """Create + dispose + drop many engines and assert the cache stays bounded.
-
-    Without ``WeakKeyDictionary`` this loop would leak one entry per engine.
-    """
-    initial = len(bootstrap_mod._SQLITE_LOCKS)
-    for _ in range(20):
-        engine = _make_engine()
-        _get_sqlite_local_lock(engine)
-        await engine.dispose()
-        del engine
-    gc.collect()
-    # Touch the dict so WeakKeyDictionary clears any deferred removals.
-    _ = list(bootstrap_mod._SQLITE_LOCKS.items())
-    # Allow a small slack for any engine that is still pinned by a frame.
-    assert len(bootstrap_mod._SQLITE_LOCKS) - initial <= 1

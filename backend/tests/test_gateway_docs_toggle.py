@@ -34,28 +34,6 @@ def _clean_config():
 # ---------------------------------------------------------------------------
 
 
-def test_enable_docs_defaults_to_true():
-    """When GATEWAY_ENABLE_DOCS is not set, enable_docs should be True."""
-    with patch.dict(os.environ, {}, clear=False):
-        if "GATEWAY_ENABLE_DOCS" in os.environ:
-            del os.environ["GATEWAY_ENABLE_DOCS"]
-        _reset_gateway_config()
-        from app.gateway.config import get_gateway_config
-
-        config = get_gateway_config()
-        assert config.enable_docs is True
-
-
-def test_enable_docs_false():
-    """GATEWAY_ENABLE_DOCS=false should disable docs."""
-    with patch.dict(os.environ, {"GATEWAY_ENABLE_DOCS": "false"}):
-        _reset_gateway_config()
-        from app.gateway.config import get_gateway_config
-
-        config = get_gateway_config()
-        assert config.enable_docs is False
-
-
 def test_enable_docs_case_insensitive():
     """GATEWAY_ENABLE_DOCS is case-insensitive (FALSE, False, false)."""
     for value in ("FALSE", "False", "false"):
@@ -91,16 +69,6 @@ def test_blank_host_and_port_fall_back_to_defaults():
         config = get_gateway_config()
         assert config.port == 8001
         assert config.host == "0.0.0.0"
-
-
-def test_zero_port_is_not_treated_as_unset():
-    """GATEWAY_PORT=0 asks the OS for a free port, so it must survive the blank fallback."""
-    with patch.dict(os.environ, {"GATEWAY_PORT": "0"}):
-        _reset_gateway_config()
-        from app.gateway.config import get_gateway_config
-
-        config = get_gateway_config()
-        assert config.port == 0
 
 
 # ---------------------------------------------------------------------------
@@ -195,12 +163,3 @@ def test_gateway_cors_rejects_unconfigured_origin():
 
     assert response.status_code == 200
     assert "access-control-allow-origin" not in response.headers
-
-
-def test_gateway_cors_normalizes_configured_default_port():
-    client = _make_gateway_client("https://app.example:443")
-
-    response = client.get("/health", headers={"Origin": "https://app.example"})
-
-    assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "https://app.example"

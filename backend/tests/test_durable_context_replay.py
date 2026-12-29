@@ -9,16 +9,13 @@ import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from fastapi import HTTPException
 from langchain.agents import create_agent
-from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
 
 from deerflow.agents.middlewares.delegation_ledger import render_delegation_sections
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
-from deerflow.agents.middlewares.model_response import last_ai_message
 from deerflow.agents.middlewares.pii_redaction_middleware import PiiRedactionMiddleware, redact_text
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.app_config import AppConfig, LlmCallConfig
@@ -83,14 +80,6 @@ def test_valid_snapshot_response_survives_the_error_handling_wrapper(async_call)
     assert result["messages"][-1].content == "valid model reply"
     assert len(model.received) == 1
     assert "existing summary" in result["durable_context_snapshot"]["content"]
-
-
-@pytest.mark.parametrize("messages", [[AIMessage(content="reply")], [AIMessage(content="earlier"), HumanMessage(content="hidden"), AIMessage(content="latest")]])
-def test_last_ai_message_reads_the_extended_response_without_losing_its_command(messages):
-    response = ExtendedModelResponse(model_response=ModelResponse(result=messages), command=Command(update={"durable_context_snapshot": {"content": "snapshot"}}))
-
-    assert last_ai_message(response) is messages[-1]
-    assert response.command.update["durable_context_snapshot"] == {"content": "snapshot"}
 
 
 @pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])

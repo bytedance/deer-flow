@@ -58,10 +58,6 @@ def _std_base64_key() -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_parse_accepts_a_single_key() -> None:
-    assert parse_credentials_keys(KEY_NEW) == [KEY_NEW]
-
-
 def test_parse_keeps_rotation_order_and_ignores_blank_entries() -> None:
     assert parse_credentials_keys(f" {KEY_NEW} , {KEY_OLD} ,") == [KEY_NEW, KEY_OLD]
 

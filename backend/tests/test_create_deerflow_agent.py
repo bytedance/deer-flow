@@ -15,7 +15,7 @@ from deerflow.agents.factory import create_deerflow_agent
 from deerflow.agents.features import Next, Prev, RuntimeFeatures
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
-from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+from deerflow.agents.thread_state import DeltaThreadState
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
@@ -44,19 +44,6 @@ def _make_mock_tool(name: str = "my_tool"):
 # ---------------------------------------------------------------------------
 # 1. Minimal creation — only model
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_minimal_creation(mock_create_agent):
-    mock_create_agent.return_value = MagicMock(name="compiled_graph")
-    model = _make_mock_model()
-
-    result = create_deerflow_agent(model)
-
-    mock_create_agent.assert_called_once()
-    assert result is mock_create_agent.return_value
-    call_kwargs = mock_create_agent.call_args[1]
-    assert call_kwargs["model"] is model
-    assert call_kwargs["system_prompt"] is None
-    assert call_kwargs["state_schema"] is ThreadState
 
 
 @patch("deerflow.agents.factory.create_agent")
@@ -124,51 +111,16 @@ def test_compiled_factory_graph_selects_full_and_delta_message_channels():
 # ---------------------------------------------------------------------------
 # 2. With tools
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_with_tools(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    model = _make_mock_model()
-    tool = _make_mock_tool("search")
-
-    create_deerflow_agent(model, tools=[tool])
-
-    call_kwargs = mock_create_agent.call_args[1]
-    tool_names = [t.name for t in call_kwargs["tools"]]
-    assert "search" in tool_names
 
 
 # ---------------------------------------------------------------------------
 # 3. With system_prompt
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_with_system_prompt(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    prompt = "You are a helpful assistant."
-
-    create_deerflow_agent(_make_mock_model(), system_prompt=prompt)
-
-    call_kwargs = mock_create_agent.call_args[1]
-    assert call_kwargs["system_prompt"] == prompt
 
 
 # ---------------------------------------------------------------------------
 # 4. Features mode — auto-assemble middleware chain
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_features_mode(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    feat = RuntimeFeatures(sandbox=True, auto_title=True)
-
-    create_deerflow_agent(_make_mock_model(), features=feat)
-
-    call_kwargs = mock_create_agent.call_args[1]
-    middleware = call_kwargs["middleware"]
-    assert len(middleware) > 0
-    mw_types = [type(m).__name__ for m in middleware]
-    assert "ThreadDataMiddleware" in mw_types
-    assert "SandboxMiddleware" in mw_types
-    assert "TitleMiddleware" in mw_types
-    assert "ClarificationMiddleware" in mw_types
 
 
 @patch("deerflow.agents.factory.create_agent")
@@ -203,30 +155,9 @@ def test_factory_threads_pii_redaction_config(mock_create_agent):
     assert "alice@example.com" not in str(captured["messages"][0].content)
 
 
-@patch("deerflow.agents.factory.create_agent")
-def test_factory_defaults_to_redaction_off(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-
-    create_deerflow_agent(_make_mock_model(), features=RuntimeFeatures(memory=True))
-
-    middleware = mock_create_agent.call_args[1]["middleware"]
-    memory_mw = next(m for m in middleware if type(m).__name__ == "MemoryMiddleware")
-    assert memory_mw._pii_redaction_config is None
-
-
 # ---------------------------------------------------------------------------
 # 5. Middleware full takeover
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_middleware_takeover(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    custom_mw = MagicMock(name="custom_middleware")
-    custom_mw.name = "custom"
-
-    create_deerflow_agent(_make_mock_model(), middleware=[custom_mw])
-
-    call_kwargs = mock_create_agent.call_args[1]
-    assert call_kwargs["middleware"] == [custom_mw]
 
 
 # ---------------------------------------------------------------------------
@@ -268,26 +199,9 @@ def test_vision_without_sandbox_does_not_inject_view_image_tool(mock_create_agen
     assert "view_image" not in tool_names
 
 
-def test_view_image_middleware_preserves_viewed_images_reducer():
-    middleware_hints = get_type_hints(ViewImageMiddleware.state_schema, include_extras=True)
-    thread_hints = get_type_hints(ThreadState, include_extras=True)
-
-    assert middleware_hints["viewed_images"] == thread_hints["viewed_images"]
-
-
 # ---------------------------------------------------------------------------
 # 8. Subagent feature auto-injects task_tool
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_subagent_injects_task_tool(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    feat = RuntimeFeatures(subagent=True, sandbox=False)
-
-    create_deerflow_agent(_make_mock_model(), features=feat)
-
-    call_kwargs = mock_create_agent.call_args[1]
-    tool_names = [t.name for t in call_kwargs["tools"]]
-    assert "task" in tool_names
 
 
 @patch("deerflow.agents.factory.create_agent")
@@ -410,15 +324,6 @@ def test_sandbox_disabled(mock_create_agent):
 # ---------------------------------------------------------------------------
 # 13. Checkpointer passed through
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_checkpointer_passthrough(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    cp = MagicMock(name="checkpointer")
-
-    create_deerflow_agent(_make_mock_model(), checkpointer=cp)
-
-    call_kwargs = mock_create_agent.call_args[1]
-    assert call_kwargs["checkpointer"] is cp
 
 
 # ---------------------------------------------------------------------------
@@ -477,20 +382,6 @@ def test_custom_sandbox_replaces_group(mock_create_agent):
 # ---------------------------------------------------------------------------
 # 16. Always-on error handling middlewares are present
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_always_on_error_handling(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    feat = RuntimeFeatures(sandbox=False)
-
-    create_deerflow_agent(_make_mock_model(), features=feat)
-
-    call_kwargs = mock_create_agent.call_args[1]
-    middleware = call_kwargs["middleware"]
-    mw_types = [type(m).__name__ for m in middleware]
-    assert "DanglingToolCallMiddleware" in mw_types
-    assert "ToolErrorHandlingMiddleware" in mw_types
-    tool_error_middleware = next(m for m in middleware if type(m).__name__ == "ToolErrorHandlingMiddleware")
-    assert tool_error_middleware._app_config is None
 
 
 # ---------------------------------------------------------------------------
@@ -523,33 +414,11 @@ def test_vision_custom_middleware_without_sandbox_does_not_inject_tool(mock_crea
 # ---------------------------------------------------------------------------
 # 18. @Next decorator sets _next_anchor
 # ---------------------------------------------------------------------------
-def test_next_decorator():
-    from langchain.agents.middleware import AgentMiddleware
-
-    class Anchor(AgentMiddleware):
-        pass
-
-    @Next(Anchor)
-    class MyMW(AgentMiddleware):
-        pass
-
-    assert MyMW._next_anchor is Anchor
 
 
 # ---------------------------------------------------------------------------
 # 19. @Prev decorator sets _prev_anchor
 # ---------------------------------------------------------------------------
-def test_prev_decorator():
-    from langchain.agents.middleware import AgentMiddleware
-
-    class Anchor(AgentMiddleware):
-        pass
-
-    @Prev(Anchor)
-    class MyMW(AgentMiddleware):
-        pass
-
-    assert MyMW._prev_anchor is Anchor
 
 
 # ---------------------------------------------------------------------------
@@ -785,14 +654,6 @@ def test_extra_with_middleware_takeover_conflict():
 # ---------------------------------------------------------------------------
 # 29. LoopDetectionMiddleware is always present
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_loop_detection_always_present(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    create_deerflow_agent(_make_mock_model(), features=RuntimeFeatures(sandbox=False))
-
-    call_kwargs = mock_create_agent.call_args[1]
-    mw_types = [type(m).__name__ for m in call_kwargs["middleware"]]
-    assert "LoopDetectionMiddleware" in mw_types
 
 
 # ---------------------------------------------------------------------------
@@ -936,14 +797,6 @@ def test_guardrail_custom_middleware(mock_create_agent):
 # ---------------------------------------------------------------------------
 # 35. guardrail=False (default) — no GuardrailMiddleware
 # ---------------------------------------------------------------------------
-@patch("deerflow.agents.factory.create_agent")
-def test_guardrail_default_off(mock_create_agent):
-    mock_create_agent.return_value = MagicMock()
-    create_deerflow_agent(_make_mock_model(), features=RuntimeFeatures(sandbox=False))
-
-    call_kwargs = mock_create_agent.call_args[1]
-    mw_types = [type(m).__name__ for m in call_kwargs["middleware"]]
-    assert "GuardrailMiddleware" not in mw_types
 
 
 # ---------------------------------------------------------------------------

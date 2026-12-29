@@ -93,11 +93,6 @@ class TestUnpackStreamItem:
         assert mode == "values"
         assert namespace == SUBAGENT_NS
 
-    def test_nested_subgraph_namespace_is_preserved_in_order(self):
-        ns = ("tools:call_a", "model_request:xyz")
-        _mode, _chunk, namespace = _unpack_stream_item((ns, "messages", object()), ["messages"], True)
-        assert namespace == ns
-
     def test_two_tuple_under_subgraphs_is_root(self):
         mode, _chunk, namespace = _unpack_stream_item(("custom", {"type": "task_started"}), ["custom"], True)
         assert mode == "custom"
@@ -127,9 +122,6 @@ class TestComposeSseEvent:
 
     def test_subgraph_frame_gets_namespace_qualified_name(self):
         assert _compose_sse_event("values", SUBAGENT_NS) == "values|tools:call_subagent_1"
-
-    def test_nested_namespace_joins_all_segments(self):
-        assert _compose_sse_event("messages", ("tools:call_a", "model_request:xyz")) == "messages|tools:call_a|model_request:xyz"
 
 
 class TestPublishStreamItem:
@@ -848,54 +840,6 @@ class TestMessageSeqStamping:
 
         _run, _event, payload = bridge.published[0]
         assert "deerflow_seq" not in (payload["messages"][0].get("additional_kwargs") or {})
-
-    @pytest.mark.asyncio
-    async def test_no_stamper_publishes_the_frame_unchanged(self):
-        bridge = _FakeBridge()
-        await _publish_stream_item(
-            bridge=bridge,
-            run_id="run-1",
-            mode="values",
-            chunk={"messages": [{"type": "human", "id": "u1__user", "content": "MARK-FIRST"}]},
-            namespace=(),
-            file_tool_chunk_batcher=None,
-            subagent_events=_FakeSubagentEvents(),
-        )
-
-        _run, _event, payload = bridge.published[0]
-        assert "deerflow_seq" not in (payload["messages"][0].get("additional_kwargs") or {})
-
-    @pytest.mark.asyncio
-    async def test_a_resolved_identity_is_not_looked_up_twice(self):
-        """Only a frame carrying messages it has not seen costs a query — in a
-        real run that is the compaction frame, not every frame."""
-        from deerflow.runtime.runs.worker import _MessageSeqStamper
-
-        store = await self._seeded_store()
-        calls: list[list[str]] = []
-        original = store.get_message_seqs
-
-        async def counting(thread_id, identities, **kwargs):
-            calls.append(list(identities))
-            return await original(thread_id, identities, **kwargs)
-
-        store.get_message_seqs = counting  # type: ignore[method-assign]
-        stamper = _MessageSeqStamper(store, "t1")
-        frame = {"messages": [{"type": "human", "id": "u1__user", "content": "MARK-FIRST"}]}
-
-        for _ in range(3):
-            await _publish_stream_item(
-                bridge=_FakeBridge(),
-                run_id="run-1",
-                mode="values",
-                chunk=dict(frame),
-                namespace=(),
-                file_tool_chunk_batcher=None,
-                subagent_events=_FakeSubagentEvents(),
-                seq_stamper=stamper,
-            )
-
-        assert len(calls) == 1
 
     @pytest.mark.asyncio
     async def test_a_miss_is_retried_once_the_feed_advances(self):

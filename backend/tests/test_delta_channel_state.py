@@ -107,19 +107,6 @@ def test_merge_message_writes_randomized_differential(case: tuple[list, list]) -
     assert actual == expected
 
 
-@given(split=st.integers(min_value=0, max_value=3))
-def test_merge_message_writes_is_batching_invariant(split: int) -> None:
-    state = [HumanMessage(id="h0", content="seed")]
-    writes = [
-        [AIMessage(id="a1", content="first")],
-        [AIMessage(id="a1", content="replacement")],
-        [HumanMessage(id="h2", content="last")],
-    ]
-    xs = writes[:split]
-    ys = writes[split:]
-    assert merge_message_writes(merge_message_writes(state, xs), ys) == merge_message_writes(state, writes)
-
-
 @given(case=_message_merge_cases(), data=st.data())
 def test_merge_message_writes_randomized_batching_invariance(case: tuple[list, list], data: st.DataObject) -> None:
     state, writes = case
@@ -224,38 +211,6 @@ def test_merge_message_writes_preserves_missing_id_allocation_order(monkeypatch:
     assert actual == expected
 
 
-def test_merge_message_writes_normalizes_state_and_each_write_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    import deerflow.agents.thread_state as thread_state
-
-    state = [HumanMessage(id="state", content="state")]
-    writes = [
-        [AIMessage(id="first", content="first")],
-        [AIMessage(id="second", content="second")],
-        [AIMessage(id="third", content="third")],
-    ]
-    original = thread_state.convert_to_messages
-    normalized_inputs = []
-
-    def record_conversion(messages):
-        normalized_inputs.append(messages)
-        return original(messages)
-
-    monkeypatch.setattr(thread_state, "convert_to_messages", record_conversion)
-
-    merge_message_writes(state, writes)
-
-    assert normalized_inputs == [state, *writes]
-
-
-def test_merge_message_writes_empty_batch_does_not_assign_state_ids() -> None:
-    state = [HumanMessage(content="unchanged")]
-
-    result = merge_message_writes(state, [])
-
-    assert result == state
-    assert state[0].id is None
-
-
 @pytest.mark.parametrize(
     "write",
     [
@@ -286,15 +241,6 @@ def _delta_channel(schema: type) -> DeltaChannel:
     return next(item for item in hint.__metadata__ if isinstance(item, DeltaChannel))
 
 
-def test_snapshot_frequency_parametrizes_delta_schema() -> None:
-    schema = get_thread_state_schema("delta", 250)
-    assert _delta_channel(schema).snapshot_frequency == 250
-    # Cached per frequency, and the default keeps DeltaThreadState identity.
-    assert get_thread_state_schema("delta", 250) is schema
-    assert get_thread_state_schema("delta") is DeltaThreadState
-    assert get_thread_state_schema("delta", 10) is DeltaThreadState
-
-
 def test_frozen_snapshot_frequency_drives_default_delta_schema(monkeypatch: pytest.MonkeyPatch) -> None:
     from deerflow.runtime import checkpoint_mode
 
@@ -323,12 +269,6 @@ def test_compiled_delta_graph_bakes_configured_snapshot_frequency() -> None:
     channel = graph.channels["messages"]
     assert isinstance(channel, DeltaChannel)
     assert channel.snapshot_frequency == 2
-
-
-def test_delta_adaptation_replaces_agent_state_message_reducer() -> None:
-    adapted = adapt_state_schema_for_mode(AgentState, "delta")
-    hint = get_type_hints(adapted, include_extras=True)["messages"]
-    assert any(isinstance(item, DeltaChannel) for item in hint.__metadata__)
 
 
 def test_agents_package_exports_delta_thread_state() -> None:

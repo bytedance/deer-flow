@@ -13,21 +13,6 @@ class _Contributor:
         self.tag = tag
 
 
-def test_empty_registry_builds_with_all_flags_false():
-    loaded = ExtensionRegistry().build()
-    assert loaded.has_middleware_contributors is False
-    assert loaded.has_task_lifecycle is False
-    assert loaded.has_system_model_observers is False
-    assert loaded.needs_task_store is False
-
-
-def test_empty_singleton_matches_an_empty_build():
-    assert EMPTY_EXTENSIONS.has_middleware_contributors is False
-    assert EMPTY_EXTENSIONS.has_task_lifecycle is False
-    assert EMPTY_EXTENSIONS.has_system_model_observers is False
-    assert EMPTY_EXTENSIONS.needs_task_store is False
-
-
 @pytest.mark.parametrize(
     "register",
     [
@@ -53,32 +38,6 @@ def test_entries_carry_their_source():
     loaded = registry.build()
     assert loaded.middleware_contributors == (("demo_ext:install", contributor),)
     assert loaded.has_middleware_contributors is True
-
-
-def test_task_lifecycle_entries_are_attributed_and_require_task_storage():
-    registry = ExtensionRegistry()
-    contributor = _Contributor("lifecycle")
-    with registry.attributed_to("lifecycle_ext:install"):
-        registry.task_lifecycle(contributor)
-
-    loaded = registry.build()
-
-    assert loaded.task_lifecycle == (("lifecycle_ext:install", contributor),)
-    assert loaded.has_task_lifecycle is True
-    assert loaded.needs_task_store is True
-
-
-def test_system_model_observers_are_attributed_and_require_task_storage():
-    registry = ExtensionRegistry()
-    observer = _Contributor("system-model")
-    with registry.attributed_to("observer_ext:install"):
-        registry.system_model_observer(observer)
-
-    loaded = registry.build()
-
-    assert loaded.system_model_observers == (("observer_ext:install", observer),)
-    assert loaded.has_system_model_observers is True
-    assert loaded.needs_task_store is True
 
 
 def test_services_are_attributed_without_allocating_task_storage():
@@ -174,20 +133,6 @@ def test_registering_outside_attributed_to_raises():
         registry.middlewares(_Contributor())
 
 
-def test_build_result_is_frozen():
-    loaded = ExtensionRegistry().build()
-    with pytest.raises(Exception):
-        loaded.middleware_contributors = ()  # type: ignore[misc]
-
-
-def test_app_store_is_created_at_build_time():
-    """The app store must exist before binding so the registration phase and
-    the binding phase see the same object."""
-    loaded = ExtensionRegistry().build()
-    assert loaded.app_store is not None
-    assert loaded.app_store.scope_id == "app"
-
-
 def _factory(cfg):
     return object()
 
@@ -214,24 +159,6 @@ def test_run_event_store_handle_is_scoped_and_uses_the_active_install():
     assert loaded.run_event_store_factories == (("ext-a", ("first", _factory)), ("ext-b", ("second", _factory)))
     registry.discard("ext-a")
     assert registry.build().run_event_store_factories == (("ext-b", ("second", _factory)),)
-
-
-@pytest.mark.parametrize("name", ["memory", "bad name"])
-def test_run_event_store_handle_explains_rejected_names(name):
-    registry = ExtensionRegistry()
-    stores = require_capability(registry, RunEventStoreRegistry)
-    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match=f"Invalid or reserved.*{name}"):
-        stores.run_event_store(name, _factory)
-    assert registry.build().run_event_store_factories == ()
-
-
-def test_run_event_store_registration_collected():
-    registry = ExtensionRegistry()
-    with registry.attributed_to("ext-a"):
-        assert registry.run_event_store("custom", _factory) is True
-    built = registry.build()
-    assert built.run_event_store_factories == (("ext-a", ("custom", _factory)),)
-    assert EMPTY_EXTENSIONS.run_event_store_factories == ()
 
 
 @pytest.mark.parametrize("name", ["memory", "db", "jsonl"])

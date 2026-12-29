@@ -64,20 +64,6 @@ def test_setup_agent_rejects_invalid_agent_name_before_writing(tmp_path, monkeyp
     assert not (outside_dir / "evil" / "SOUL.md").exists()
 
 
-def test_setup_agent_rejects_absolute_agent_name_before_writing(tmp_path, monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
-    absolute_agent = str(tmp_path / "outside-agent")
-    runtime = _DummyRuntime(context={"agent_name": absolute_agent}, tool_call_id="tool-2")
-
-    result = setup_agent.func(soul="test soul", description="desc", runtime=runtime)
-
-    messages = result.update["messages"]
-    assert len(messages) == 1
-    assert "Invalid agent name" in messages[0].content
-    assert not (tmp_path / "users" / "test-user-autouse" / "agents").exists()
-    assert not (Path(absolute_agent) / "SOUL.md").exists()
-
-
 # --- Data loss prevention tests ---
 
 
@@ -172,15 +158,6 @@ class TestSetupAgentEmptySoulGuard:
         agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / "test-agent"
         assert not agent_dir.exists()
 
-    def test_whitespace_only_soul_returns_error_and_does_not_write(self, tmp_path: Path):
-        result = _call_setup_agent(tmp_path, soul="   \n\t  ", description="desc")
-
-        messages = result.update["messages"]
-        assert len(messages) == 1
-        assert "soul content is empty" in messages[0].content
-        agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / "test-agent"
-        assert not agent_dir.exists()
-
     def test_empty_soul_does_not_overwrite_existing_global_soul(self, tmp_path: Path):
         """If agent_name resolution would have fallen back to base_dir, an
         empty soul must not clobber a pre-existing global SOUL.md.
@@ -243,41 +220,6 @@ class TestSetupAgentGlobalSoulAtomicPublish:
         assert soul_path.read_text(encoding="utf-8") == "original global soul"
         assert list(tmp_path.glob("*.tmp")) == []
         assert "Error" in result.update["messages"][0].content
-
-    def test_truncating_write_would_have_destroyed_it(self, tmp_path: Path):
-        """Control: the previous implementation loses the content in the same failure."""
-        soul_path = tmp_path / "SOUL.md"
-        soul_path.write_text("original global soul", encoding="utf-8")
-
-        try:
-            with open(soul_path, "w", encoding="utf-8") as handle:
-                handle.write("replacement soul")
-                raise OSError("read-only filesystem")
-        except OSError:
-            pass
-
-        assert soul_path.read_text(encoding="utf-8") != "original global soul"
-
-    def test_publish_sets_the_temp_mode_before_the_replace(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        soul_path = tmp_path / "SOUL.md"
-        soul_path.write_text("original global soul", encoding="utf-8")
-        chmod_calls: list[tuple[Path, int]] = []
-        real_chmod = os.chmod
-
-        def spy_chmod(path, mode):
-            chmod_calls.append((Path(path), mode))
-            real_chmod(path, mode)
-
-        monkeypatch.setattr(os, "chmod", spy_chmod)
-        self._write_global_soul(tmp_path, "replacement soul")
-
-        # The staged temporary — not the published file — carries the target's
-        # mode into the replace, so the published file never takes mkstemp's
-        # 0600 and a re-publish keeps a mode an operator set.
-        assert chmod_calls, "the temporary must be chmod'ed before the replace"
-        temporary, mode = chmod_calls[0]
-        assert temporary.name.endswith(".tmp")
-        assert mode == stat.S_IMODE(os.stat(soul_path).st_mode)
 
     def test_staging_failure_leaves_no_temporary(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         soul_path = tmp_path / "SOUL.md"

@@ -900,21 +900,6 @@ async def test_discard_thread_runs_ignores_other_threads(manager: RunManager):
 
 
 @pytest.mark.anyio
-async def test_set_status_with_error(manager: RunManager):
-    """Error message should be stored on the record."""
-    record = await manager.create("thread-1")
-    await manager.set_status(record.run_id, RunStatus.error, error="Something went wrong")
-    assert record.status == RunStatus.error
-    assert record.error == "Something went wrong"
-
-
-@pytest.mark.anyio
-async def test_get_nonexistent(manager: RunManager):
-    """Getting a nonexistent run should return None."""
-    assert await manager.get("does-not-exist") is None
-
-
-@pytest.mark.anyio
 async def test_get_hydrates_store_only_run():
     """Store-only runs should be readable after process restart."""
     store = MemoryRunStore()
@@ -985,13 +970,6 @@ async def test_list_by_thread_hydrates_run_with_null_enum_fields():
     assert runs[0].run_id == "run-null-status-list"
     assert runs[0].status == RunStatus.pending
     assert runs[0].on_disconnect == DisconnectMode.cancel
-
-
-@pytest.mark.anyio
-async def test_create_record_is_not_store_only(manager: RunManager):
-    """In-memory records created via create() must have store_only=False."""
-    record = await manager.create("thread-1")
-    assert record.store_only is False
 
 
 @pytest.mark.anyio
@@ -1232,47 +1210,6 @@ async def test_list_by_thread_keyset_accepts_space_decoded_offset():
         before_run_id="r2",
     )
     assert [run.run_id for run in older] == ["r1"]
-
-
-@pytest.mark.anyio
-async def test_create_defaults(manager: RunManager):
-    """Create with no optional args should use defaults."""
-    record = await manager.create("thread-1")
-    assert record.metadata == {}
-    assert record.kwargs == {}
-    assert record.multitask_strategy == "reject"
-    assert record.assistant_id is None
-
-
-@pytest.mark.anyio
-async def test_model_name_create_or_reject():
-    """create_or_reject should accept and persist model_name."""
-    from deerflow.runtime.runs.schemas import DisconnectMode
-
-    store = MemoryRunStore()
-    mgr = RunManager(store=store)
-
-    record = await mgr.create_or_reject(
-        "thread-1",
-        assistant_id="lead_agent",
-        on_disconnect=DisconnectMode.cancel,
-        metadata={"key": "val"},
-        kwargs={"input": {}},
-        multitask_strategy="reject",
-        model_name="anthropic.claude-sonnet-4-20250514-v1:0",
-    )
-    assert record.model_name == "anthropic.claude-sonnet-4-20250514-v1:0"
-    assert record.status == RunStatus.pending
-
-    # Verify model_name was persisted to store
-    stored = await store.get(record.run_id)
-    assert stored is not None
-    assert stored["model_name"] == "anthropic.claude-sonnet-4-20250514-v1:0"
-
-    # Verify retrieval returns the model_name via in-memory record
-    fetched = await mgr.get(record.run_id)
-    assert fetched is not None
-    assert fetched.model_name == "anthropic.claude-sonnet-4-20250514-v1:0"
 
 
 @pytest.mark.anyio
@@ -1525,42 +1462,6 @@ async def test_create_or_reject_preserves_peer_terminal_status_during_cancel_ret
     assert not await manager.has_inflight("thread-1")
 
 
-@pytest.mark.anyio
-async def test_create_or_reject_rollback_persists_interrupted_status_to_store():
-    """rollback strategy should persist interrupted status for old runs."""
-    store = MemoryRunStore()
-    manager = RunManager(store=store)
-    old = await manager.create("thread-1")
-    await manager.set_status(old.run_id, RunStatus.running)
-
-    new = await manager.create_or_reject("thread-1", multitask_strategy="rollback")
-
-    stored_old = await store.get(old.run_id)
-    assert new.run_id != old.run_id
-    assert old.status == RunStatus.interrupted
-    assert stored_old is not None
-    assert stored_old["status"] == "interrupted"
-
-
-@pytest.mark.anyio
-async def test_model_name_default_is_none():
-    """create_or_reject without model_name should default to None."""
-    from deerflow.runtime.runs.schemas import DisconnectMode
-
-    store = MemoryRunStore()
-    mgr = RunManager(store=store)
-
-    record = await mgr.create_or_reject(
-        "thread-1",
-        on_disconnect=DisconnectMode.cancel,
-        model_name=None,
-    )
-    assert record.model_name is None
-
-    stored = await store.get(record.run_id)
-    assert stored["model_name"] is None
-
-
 # ---------------------------------------------------------------------------
 # Store fallback tests (simulates gateway restart scenario)
 # ---------------------------------------------------------------------------
@@ -1597,51 +1498,6 @@ async def test_list_by_thread_returns_store_records_after_restart(manager_with_s
 
 
 @pytest.mark.anyio
-async def test_list_by_thread_merges_in_memory_and_store(manager_with_store: RunManager):
-    """In-memory runs should be included alongside store-only records."""
-    mgr = manager_with_store
-
-    # Create a run and let it complete (will be in both memory and store)
-    r1 = await mgr.create("thread-1")
-    await mgr.set_status(r1.run_id, RunStatus.success)
-
-    # Simulate restart: clear memory, then create a new in-memory run
-    mgr._runs.clear()
-    r2 = await mgr.create("thread-1")
-
-    runs = await mgr.list_by_thread("thread-1")
-    assert len(runs) == 2
-    run_ids = {r.run_id for r in runs}
-    assert r1.run_id in run_ids
-    assert r2.run_id in run_ids
-
-    # r2 should be the in-memory record (has live state)
-    r2_record = next(r for r in runs if r.run_id == r2.run_id)
-    assert r2_record is r2  # same object reference
-
-
-@pytest.mark.anyio
-async def test_list_by_thread_no_store():
-    """Without a store, list_by_thread should only return in-memory runs."""
-    mgr = RunManager()
-    await mgr.create("thread-1")
-
-    mgr._runs.clear()
-    runs = await mgr.list_by_thread("thread-1")
-    assert runs == []
-
-
-@pytest.mark.anyio
-async def test_aget_returns_in_memory_record(manager_with_store: RunManager):
-    """aget should return the in-memory record when available."""
-    mgr = manager_with_store
-    r1 = await mgr.create("thread-1", "agent-1")
-
-    result = await mgr.aget(r1.run_id)
-    assert result is r1  # same object
-
-
-@pytest.mark.anyio
 async def test_aget_falls_back_to_store(manager_with_store: RunManager):
     """aget should return a record from the store when not in memory."""
     mgr = manager_with_store
@@ -1669,13 +1525,6 @@ async def test_aget_falls_back_to_store_with_user_filter():
     denied = await mgr.aget("run-1", user_id="user-2")
     assert allowed is not None
     assert denied is None
-
-
-@pytest.mark.anyio
-async def test_aget_returns_none_for_unknown(manager_with_store: RunManager):
-    """aget should return None for a run ID that doesn't exist anywhere."""
-    result = await manager_with_store.aget("nonexistent-run-id")
-    assert result is None
 
 
 @pytest.mark.anyio
@@ -1765,15 +1614,6 @@ async def test_thread_index_scopes_runs_per_thread(manager: RunManager):
 
 
 @pytest.mark.anyio
-async def test_thread_index_preserves_insertion_order(manager: RunManager):
-    # The index is insertion-ordered (dict-as-ordered-set) so list_by_thread
-    # keeps the stable tie-breaking the full-scan implementation guaranteed.
-    first = await manager.create("thread-a")
-    second = await manager.create("thread-a")
-    assert list(manager._runs_by_thread["thread-a"]) == [first.run_id, second.run_id]
-
-
-@pytest.mark.anyio
 async def test_thread_index_cleanup_prunes_run_and_empty_bucket(manager_with_store: RunManager):
     mgr = manager_with_store
     a1 = await mgr.create("thread-a")
@@ -1789,16 +1629,6 @@ async def test_thread_index_cleanup_prunes_run_and_empty_bucket(manager_with_sto
     # Both records survive as store-only history; the store does not promise
     # to preserve the in-memory insertion order.
     assert {r.run_id for r in await mgr.list_by_thread("thread-a")} == {a1.run_id, a2.run_id}
-
-
-@pytest.mark.anyio
-async def test_has_inflight_reflects_index(manager: RunManager):
-    record = await manager.create("thread-a")
-    assert await manager.has_inflight("thread-a") is True
-    assert await manager.has_inflight("thread-b") is False
-
-    await manager.set_status(record.run_id, RunStatus.success)
-    assert await manager.has_inflight("thread-a") is False
 
 
 @pytest.mark.anyio

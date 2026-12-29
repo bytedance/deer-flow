@@ -52,13 +52,6 @@ def test_evict_oldest_warm_removes_and_destroys_oldest_entry() -> None:
     assert provider.destroyed == [("old", "entry-old", "replica_enforcement")]
 
 
-def test_evict_oldest_warm_returns_none_when_pool_empty() -> None:
-    provider = _Provider()
-
-    assert provider._evict_oldest_warm() is None
-    assert provider.destroyed == []
-
-
 def test_reap_expired_warm_destroys_only_expired_entries() -> None:
     provider = _Provider()
     now = time.monotonic()

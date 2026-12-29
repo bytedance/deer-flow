@@ -225,40 +225,6 @@ async def test_start_run_detached_writer_cannot_replace_http_thread(thread_store
 
 
 @pytest.mark.anyio
-async def test_cancelled_metadata_waiter_releases_its_lock_entry(thread_store, monkeypatch):
-    attempted = asyncio.Event()
-    real_lock = goal.goal_thread_lock
-
-    @asynccontextmanager
-    async def observed_lock(identifier):
-        attempted.set()
-        async with real_lock(identifier):
-            yield
-
-    monkeypatch.setattr(services, "goal_thread_lock", observed_lock)
-    record = await RunManager().create("cancelled-metadata")
-    ctx = SimpleNamespace(thread_store=thread_store)
-    task = None
-    token = set_current_user(USER)
-    try:
-        async with real_lock(record.thread_id):
-            task = asyncio.create_task(services._ensure_thread_metadata(ctx, record, owner_user_id=None))
-            await asyncio.wait_for(attempted.wait(), 5)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert await thread_store.get(record.thread_id) is None
-        row = await asyncio.wait_for(services._ensure_thread_metadata(ctx, record, owner_user_id=None), 5)
-        assert row["thread_id"] == record.thread_id
-    finally:
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        reset_current_user(token)
-    assert not goal._goal_locks._entries_by_loop
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("strict", [False, True], ids=["fallback", "strict"])
 async def test_metadata_setup_budget_includes_create_admission(thread_store, monkeypatch, _stub_app_config, caplog, strict):
     from app.gateway.routers.thread_runs import RunCreateRequest

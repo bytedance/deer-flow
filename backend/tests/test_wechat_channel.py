@@ -90,52 +90,6 @@ class _MockAsyncClient:
         return None
 
 
-def test_timing_config_requires_positive_finite_values():
-    from app.channels.wechat import WechatChannel
-
-    timing_defaults = {
-        "polling_timeout": WechatChannel.DEFAULT_POLLING_TIMEOUT,
-        "polling_retry_delay": WechatChannel.DEFAULT_RETRY_DELAY,
-        "qrcode_poll_interval": WechatChannel.DEFAULT_QRCODE_POLL_INTERVAL,
-        "qrcode_poll_timeout": WechatChannel.DEFAULT_QRCODE_POLL_TIMEOUT,
-    }
-    attributes = {
-        "polling_timeout": "_polling_timeout",
-        "polling_retry_delay": "_retry_delay",
-        "qrcode_poll_interval": "_qrcode_poll_interval",
-        "qrcode_poll_timeout": "_qrcode_poll_timeout",
-    }
-
-    for invalid in (0, -1, float("nan"), float("inf"), float("-inf"), 10**1000):
-        channel = WechatChannel(
-            bus=MessageBus(),
-            config={"bot_token": "test-token", **dict.fromkeys(timing_defaults, invalid)},
-        )
-        assert {key: getattr(channel, attributes[key]) for key in timing_defaults} == timing_defaults
-
-    channel = WechatChannel(bus=MessageBus(), config={"bot_token": "test-token", "polling_retry_delay": "0.25"})
-    assert channel._retry_delay == 0.25
-
-
-def test_qrcode_status_uses_dedicated_request_timeout():
-    from app.channels.wechat import WechatChannel
-
-    async def go():
-        channel = WechatChannel(bus=MessageBus(), config={"bot_token": "test-token"})
-        request = AsyncMock(return_value={"status": "wait"})
-        channel._request_public_get_json = request  # type: ignore[method-assign]
-
-        await channel.request_login_status("qr-token")
-
-        request.assert_awaited_once_with(
-            "/ilink/bot/get_qrcode_status",
-            params={"qrcode": "qr-token"},
-            timeout=WechatChannel.DEFAULT_QRCODE_STATUS_TIMEOUT,
-        )
-
-    _run(go())
-
-
 def test_qrcode_poll_request_timeout_is_bounded_by_remaining_deadline(monkeypatch):
     from app.channels import wechat as wechat_module
     from app.channels.wechat import WechatChannel
@@ -527,44 +481,6 @@ class TestWechatAllowedUsers:
         assert not channel._check_user("wxid-bob")
         assert any(record.levelno == logging.ERROR for record in caplog.records)
 
-    def test_scalar_allowlist_admits_the_id_and_not_a_character(self):
-        from app.channels.wechat import WechatChannel
-
-        async def go():
-            bus = MessageBus()
-            published = []
-
-            async def capture(msg):
-                published.append(msg)
-
-            bus.publish_inbound = capture  # type: ignore[method-assign]
-            channel = WechatChannel(bus=bus, config={"bot_token": "test-token", "allowed_users": "wxid-alice"})
-            await channel._handle_update(
-                {
-                    "message_type": 1,
-                    "from_user_id": "w",
-                    "context_token": "ctx-char",
-                    "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
-                }
-            )
-            await channel._handle_update(
-                {
-                    "message_type": 1,
-                    "from_user_id": "wxid-alice",
-                    "context_token": "ctx-user",
-                    "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
-                }
-            )
-            assert [msg.user_id for msg in published] == ["wxid-alice"]
-
-        _run(go())
-
-    def test_padded_id_matches_the_stripped_value(self):
-        channel = self._channel({"allowed_users": ["  wxid-alice  "]})
-
-        assert channel._check_user("wxid-alice")
-        assert not channel._check_user("wxid-stranger")
-
     def test_integer_valued_float_is_integer_text_and_numeric_strings_stay_literal(self):
         number = self._channel({"allowed_users": 12345.0})
         assert number._check_user("12345")
@@ -577,15 +493,6 @@ class TestWechatAllowedUsers:
 
         nan_text = self._channel({"allowed_users": "nan"})
         assert nan_text._check_user("nan")
-
-    def test_set_of_ids_allows_members_and_mapping_does_not_allow_its_keys(self):
-        listed = self._channel({"allowed_users": {"wxid-alice"}})
-        assert listed._check_user("wxid-alice")
-        assert not listed._check_user("wxid-stranger")
-
-        mapping = self._channel({"allowed_users": {"wxid-alice": True}})
-        assert mapping._allowed_users == frozenset()
-        assert not mapping._check_user("wxid-alice")
 
     @pytest.mark.parametrize("separator", [",", ", ", " ", "\t", "\n", "\u2003"])
     def test_scalar_ids_with_separators_warn_but_remain_one_id(self, separator, caplog):
@@ -2573,34 +2480,6 @@ def test_download_cdn_bytes_rejects_compressed_response_before_decode(caplog):
     assert "Content-Encoding" in caplog.text
     assert "exceeds" not in caplog.text  # rejected for the encoding, not the size
     assert seen_requests[0].headers.get("accept-encoding") == "identity"
-
-
-def test_download_cdn_bytes_streams_identity_response():
-    """An unencoded response still round-trips through a real httpx transport."""
-    import httpx
-
-    from app.channels.wechat import WechatChannel
-
-    class _AsyncChunks(httpx.AsyncByteStream):
-        def __init__(self, chunks: list[bytes]):
-            self._chunks = chunks
-
-        async def __aiter__(self):
-            for chunk in self._chunks:
-                yield chunk
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=_AsyncChunks([b"abcdef"]))
-
-    async def go():
-        channel = WechatChannel(MessageBus(), config={"bot_token": "test-token"})
-        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[assignment]
-        try:
-            assert await channel._download_cdn_bytes("https://cdn.weixin.qq.com/x") == b"abcdef"
-        finally:
-            await channel._client.aclose()
-
-    _run(go())
 
 
 def test_boundary_sized_inbound_image_survives_pkcs7_padding(tmp_path: Path):

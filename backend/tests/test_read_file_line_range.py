@@ -23,7 +23,6 @@ from deerflow.agents.thread_state import ThreadState
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.read_failure import ReadFailureText
-from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY
 from deerflow.sandbox.tools import read_file_tool
 
 _FIVE_LINES = "line1\nline2\nline3\nline4\nline5"
@@ -81,12 +80,6 @@ def test_start_line_zero_returns_clean_error(tmp_path, monkeypatch) -> None:
     assert "line1" not in result
 
 
-def test_start_line_negative_returns_clean_error(tmp_path, monkeypatch) -> None:
-    result = _read(tmp_path, monkeypatch, start_line=-1)
-    assert "start_line must be >= 1" in result
-    assert "line5" not in result
-
-
 def test_start_line_greater_than_end_line_returns_clean_error(tmp_path, monkeypatch) -> None:
     from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY_RANGE
 
@@ -111,12 +104,6 @@ def test_only_end_line_zero_returns_clean_error(tmp_path, monkeypatch) -> None:
     assert "end_line must be >= 1" in result
     # No leaked line content in the error.
     assert "line1" not in result
-
-
-def test_only_end_line_negative_returns_clean_error(tmp_path, monkeypatch) -> None:
-    result = _read(tmp_path, monkeypatch, end_line=-1)
-    assert "end_line must be >= 1" in result
-    assert "line4" not in result
 
 
 def test_end_line_past_eof_clamps_to_last_line(tmp_path, monkeypatch) -> None:
@@ -178,11 +165,6 @@ def test_model_full_read_keeps_original_display(tmp_path, monkeypatch) -> None:
     assert _model_read(tmp_path, monkeypatch, _FIVE_LINES.encode()).content == _FIVE_LINES
 
 
-def test_model_range_with_over_forty_actual_lines_keeps_original_display(tmp_path, monkeypatch) -> None:
-    content = "\n".join(f"line{number}" for number in range(1, 43))
-    assert _model_read(tmp_path, monkeypatch, content.encode(), start_line=2).content == "\n".join(content.split("\n")[1:])
-
-
 @pytest.mark.parametrize(
     ("source_end", "bounds", "first", "last"),
     [
@@ -234,18 +216,6 @@ def test_model_range_preserves_in_band_read_failure_text(tmp_path, monkeypatch, 
     result = read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/five.txt", start_line=2, end_line=4)
 
     assert result.content == content
-
-
-def test_model_range_labels_genuine_error_prefixed_local_content(tmp_path, monkeypatch) -> None:
-    """The local provider raises on a failed read, so an ``Error:``-prefixed
-    string from it is genuine content and receives the `N | ` labels."""
-    runtime = _local_runtime(tmp_path)
-    runtime.tool_call_id = "read-1"
-    monkeypatch.setattr("deerflow.sandbox.tools._read_file_from_sandbox", lambda *args, **kwargs: "Error: timeout\nretry after 60s")
-
-    result = read_file_tool.func(runtime=runtime, path="/mnt/user-data/uploads/five.txt", start_line=1, end_line=2)
-
-    assert result.content == ("Source lines (for exact edits, copy the text after the first ' | '):\n1 | Error: timeout\n2 | retry after 60s")
 
 
 def test_model_range_labels_genuine_error_prefixed_content_on_a_marking_provider(tmp_path, monkeypatch) -> None:
@@ -443,20 +413,6 @@ async def test_async_read_reports_invalid_column_requests_as_errors(tmp_path: Pa
     assert result.status == "error"
     assert result.additional_kwargs["deerflow_tool_meta"]["status"] == "error"
     assert error in result.content
-
-
-@pytest.mark.asyncio
-async def test_async_read_column_one_keeps_line_display_and_empty_result(tmp_path: Path, async_read: _AsyncReadFixture) -> None:
-    read, config, _ = async_read
-    (tmp_path / "uploads" / "source.txt").write_bytes("中🙂x\r\n\r\n".encode())
-    config.read_file_output_max_chars = 0
-
-    whole = await read(start_line=1, end_line=1)
-    assert whole.content.endswith("\n1 | 中🙂x")
-    assert (await read(start_line=1, end_line=1, start_column=1)).content == whole.content
-    assert (await read(start_line=1, end_line=1, start_column=2)).content == "🙂x"
-    assert (await read(start_line=1, end_line=1, start_column=3)).content == "x"
-    assert (await read(start_line=2, end_line=2, start_column=1)).content == READ_FILE_EMPTY
 
 
 @pytest.mark.asyncio

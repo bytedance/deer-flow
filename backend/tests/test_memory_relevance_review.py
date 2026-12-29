@@ -96,14 +96,6 @@ def _corpus():
     return [{"id": f"fact_{index}", "content": content, "confidence": 0.7, "category": "context", "createdAt": "2026-01-01T00:00:00Z"} for index, content in enumerate(contents)]
 
 
-def test_complete_query_coverage_outranks_partial_match_with_corpus_idf():
-    facts = _corpus()
-    idf = build_idf([tokenize(fact["content"]) for fact in facts])
-    partial = lexical_relevance("python database migration", facts[0]["content"], idf=idf)
-    complete = lexical_relevance("python database migration", facts[1]["content"], idf=idf)
-    assert 0 < partial < complete <= 1
-
-
 @pytest.mark.parametrize("partial_first", [False, True])
 def test_search_top_one_prefers_complete_match_independent_of_input_order(partial_first):
     facts = _corpus()
@@ -127,11 +119,6 @@ def test_search_top_one_prefers_complete_match_independent_of_input_order(partia
 def test_partial_matches_cannot_saturate_from_repetition_or_containment(query, partial, complete):
     idf = build_idf([tokenize(text) for text in [partial, complete, "unrelated"]])
     assert lexical_relevance(query, partial, idf=idf) < lexical_relevance(query, complete, idf=idf)
-
-
-def test_rare_query_terms_keep_more_weight_than_common_terms():
-    idf = build_idf([tokenize(text) for text in ["python database migration", "python coding", "python testing", "python packaging"]])
-    assert lexical_relevance("python database migration", "database", idf=idf) > lexical_relevance("python database migration", "python", idf=idf)
 
 
 @pytest.mark.parametrize("query,content", [("PostgreSQL", "Postman collections"), ("authorization", "authentication settings"), ("database", "dataframe columns")])

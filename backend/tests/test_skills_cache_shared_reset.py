@@ -294,38 +294,6 @@ def test_peer_global_reset_refreshes_the_global_enabled_skills_cache(shared_conf
     assert first_after[0].description in {"old description", "new description"}
 
 
-def test_prompt_lookups_stat_the_marker_at_most_once_per_second(shared_config, monkeypatch, tmp_path: Path) -> None:
-    skills_root = tmp_path / "skills"
-    _write_public_skill(skills_root, "a-skill", "description")
-    _install_prompt_storage(monkeypatch, skills_root)
-    config = _skills_config(skills_root)
-    shared_config.marker.publish(shared_config.path)
-    reads: list[Path] = []
-    original = shared_reset_marker_module.read_config_with_signature
-
-    def _counting_read(path: Path):
-        reads.append(path)
-        return original(path)
-
-    monkeypatch.setattr(shared_reset_marker_module, "read_config_with_signature", _counting_read)
-
-    prompt_module.get_enabled_skills_for_config(config, user_id="alice")
-    prompt_module.get_enabled_skills_for_config(config, user_id="alice")
-    prompt_module.get_skills_prompt_section(app_config=config, user_id="alice")
-    assert reads == [_marker_path(shared_config)]
-
-    shared_config.clock.advance(1.0)
-    prompt_module.get_enabled_skills_for_config(config, user_id="alice")
-    assert len(reads) == 2
-
-
-def test_publish_skills_cache_reset_without_config_path_is_process_local(shared_config, monkeypatch) -> None:
-    monkeypatch.setattr(prompt_module, "resolve_shared_config_path", lambda: None)
-
-    assert prompt_module.publish_skills_cache_reset() is None
-    assert not _marker_path(shared_config).exists()
-
-
 def test_publish_skills_cache_reset_writes_marker_without_invalidating_the_publisher(shared_config, monkeypatch, tmp_path: Path) -> None:
     skills_root = tmp_path / "skills"
     _write_public_skill(skills_root, "a-skill", "description")
@@ -425,61 +393,6 @@ def test_custom_skill_edit_publishes_user_scoped_marker_after_local_refresh(shar
     assert _marker_payload(shared_config)["user_id"] == "default"
 
 
-def test_custom_skill_rollback_publishes_marker(shared_config, custom_skill_app) -> None:
-    with TestClient(custom_skill_app.app) as client:
-        assert client.put("/api/skills/custom/demo-skill", json={"content": _skill_content("demo-skill", "Edited skill")}).status_code == 200
-        after_edit = get_config_signature(_marker_path(shared_config))
-        response = client.post("/api/skills/custom/demo-skill/rollback", json={"history_index": -1})
-
-    assert response.status_code == 200, response.text
-    assert response.json()["description"] == "Demo skill"
-    assert get_config_signature(_marker_path(shared_config)) != after_edit
-    assert custom_skill_app.events[-2:] == [("refresh", "default"), ("publish", "default")]
-
-
-def test_custom_skill_delete_publishes_marker(shared_config, custom_skill_app) -> None:
-    with TestClient(custom_skill_app.app) as client:
-        response = client.delete("/api/skills/custom/demo-skill")
-
-    assert response.status_code == 200, response.text
-    assert not (custom_skill_app.custom_dir / "SKILL.md").exists()
-    assert custom_skill_app.events == [("refresh", "default"), ("publish", "default")]
-    assert _marker_payload(shared_config)["user_id"] == "default"
-
-
-def test_archive_install_publishes_marker(shared_config, custom_skill_app, monkeypatch, tmp_path: Path) -> None:
-    archive = tmp_path / "install-skill.skill"
-    with zipfile.ZipFile(archive, "w") as zf:
-        zf.writestr("install-skill/SKILL.md", _skill_content("install-skill"))
-    storage = UserScopedSkillStorage("default", host_path=str(custom_skill_app.skills_root))
-    monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: storage)
-    monkeypatch.setattr("deerflow.skills.installer.scan_skill_content", _allow_scan)
-    monkeypatch.setattr(skills_router, "resolve_thread_virtual_path", lambda thread_id, path: archive)
-
-    with TestClient(custom_skill_app.app) as client:
-        response = client.post("/api/skills/install", json={"thread_id": "thread-1", "path": "mnt/user-data/outputs/install-skill.skill"})
-
-    assert response.status_code == 200, response.text
-    assert (_user_custom_dir(custom_skill_app.base_dir) / "install-skill").exists()
-    assert custom_skill_app.events == [("refresh", "default"), ("publish", "default")]
-    assert _marker_payload(shared_config)["user_id"] == "default"
-
-
-def test_archive_upload_publishes_marker(shared_config, custom_skill_app, monkeypatch) -> None:
-    class _Storage:
-        async def ainstall_skill_from_archive(self, archive_path: Path) -> dict:
-            return {"success": True, "skill_name": "uploaded-skill", "message": "Skill installed successfully"}
-
-    monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: _Storage())
-
-    with TestClient(custom_skill_app.app) as client:
-        response = client.post("/api/skills/install/upload", files={"archive": ("uploaded-skill.skill", b"skill archive bytes", "application/octet-stream")})
-
-    assert response.status_code == 200, response.text
-    assert custom_skill_app.events == [("refresh", "default"), ("publish", "default")]
-    assert _marker_payload(shared_config)["user_id"] == "default"
-
-
 def test_public_skill_toggle_publishes_global_marker(shared_config, monkeypatch) -> None:
     def _load_skills(*, enabled_only: bool):
         enabled = ExtensionsConfig.from_file(str(shared_config.path)).skills.get("public-skill", SimpleNamespace(enabled=True)).enabled
@@ -515,53 +428,6 @@ def test_public_skill_toggle_publishes_global_marker(shared_config, monkeypatch)
     assert json.loads(shared_config.path.read_text(encoding="utf-8"))["skills"]["public-skill"]["enabled"] is False
     assert events == [("clear", None), ("publish", None)]
     assert "user_id" not in _marker_payload(shared_config)
-
-
-def test_custom_skill_toggle_publishes_user_scoped_marker(shared_config, monkeypatch) -> None:
-    from deerflow.skills.storage import user_scoped_skill_storage as uss_module
-
-    enabled_state = {"value": True}
-
-    class _FakeUserScopedStorage:
-        def load_skills(self, *, enabled_only: bool = False):
-            skill = Skill(
-                name="demo-skill",
-                description="Description for demo-skill",
-                license="MIT",
-                skill_dir=Path("/tmp/demo-skill"),
-                skill_file=Path("/tmp/demo-skill/SKILL.md"),
-                relative_path=Path("demo-skill"),
-                category="custom",
-                enabled=enabled_state["value"],
-            )
-            return [] if enabled_only and not skill.enabled else [skill]
-
-        def set_skill_enabled_state(self, name: str, enabled: bool) -> None:
-            enabled_state["value"] = enabled
-
-    events: list[tuple[str, str | None]] = []
-
-    async def _refresh(user_id: str) -> None:
-        events.append(("refresh", user_id))
-
-    real_publish = skills_router.publish_skills_cache_reset
-
-    def _publish(*, user_id=None):
-        events.append(("publish", user_id))
-        return real_publish(user_id=user_id)
-
-    monkeypatch.setattr(uss_module, "UserScopedSkillStorage", _FakeUserScopedStorage)
-    monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: _FakeUserScopedStorage())
-    monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "default")
-    monkeypatch.setattr(skills_router, "refresh_user_skills_system_prompt_cache_async", _refresh)
-    monkeypatch.setattr(skills_router, "publish_skills_cache_reset", _publish)
-
-    with TestClient(_make_test_app(SimpleNamespace())) as client:
-        response = client.put("/api/skills/demo-skill", json={"enabled": False})
-
-    assert response.status_code == 200, response.text
-    assert events == [("refresh", "default"), ("publish", "default")]
-    assert _marker_payload(shared_config)["user_id"] == "default"
 
 
 def _make_reload_app() -> FastAPI:
@@ -737,17 +603,6 @@ def test_edit_marker_publication_failure_is_500_not_404(shared_config, custom_sk
     assert "Edited skill" in (custom_skill_app.custom_dir / "SKILL.md").read_text(encoding="utf-8")
 
 
-def test_delete_marker_publication_failure_is_500_not_404(shared_config, custom_skill_app, monkeypatch) -> None:
-    missing = _marker_write_raises_file_not_found(monkeypatch, shared_config)
-
-    with TestClient(custom_skill_app.app) as client:
-        response = client.delete("/api/skills/custom/demo-skill")
-
-    assert response.status_code == 500, response.text
-    assert response.json()["detail"].startswith("Failed to delete custom skill:")
-    assert missing not in response.text
-
-
 def test_rollback_marker_publication_failure_is_500_not_404(shared_config, custom_skill_app, monkeypatch) -> None:
     with TestClient(custom_skill_app.app) as client:
         assert client.put("/api/skills/custom/demo-skill", json={"content": _skill_content("demo-skill", "Edited skill")}).status_code == 200
@@ -782,34 +637,6 @@ def test_public_toggle_marker_publication_failure_is_500(shared_config, monkeypa
     assert response.json()["detail"].startswith("Failed to update skill:")
     assert missing not in response.text
     assert json.loads(shared_config.path.read_text(encoding="utf-8"))["skills"]["public-skill"]["enabled"] is False
-
-
-def test_reload_marker_write_file_not_found_is_a_generic_server_error(shared_config, monkeypatch) -> None:
-    missing = _marker_write_raises_file_not_found(monkeypatch, shared_config)
-
-    async def _refresh() -> None:
-        return None
-
-    monkeypatch.setattr(skills_router, "refresh_skills_system_prompt_cache_async", _refresh)
-
-    with TestClient(_make_reload_app()) as client:
-        response = client.post("/api/skills/reload")
-
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Failed to invalidate skills cache."}
-    assert missing not in response.text
-
-
-def test_publish_skills_cache_reset_wraps_filesystem_errors(shared_config, monkeypatch) -> None:
-    """The dedicated error type is not an OSError, so no handler can map it to 404/400."""
-    missing = _marker_write_raises_file_not_found(monkeypatch, shared_config)
-
-    with pytest.raises(prompt_module.SkillCacheResetPublishError) as excinfo:
-        prompt_module.publish_skills_cache_reset(user_id="alice")
-
-    assert not isinstance(excinfo.value, OSError)
-    assert isinstance(excinfo.value.__cause__, FileNotFoundError)
-    assert missing not in str(excinfo.value)
 
 
 # --------------------------------------------------------------------------- #

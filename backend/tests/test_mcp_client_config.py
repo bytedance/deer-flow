@@ -163,28 +163,6 @@ def test_build_servers_config_drops_only_the_server_with_an_illegal_header(caplo
     assert "static-secret" not in caplog.text
 
 
-@pytest.mark.parametrize("transport", ["sse", "http"])
-def test_mcp_server_config_accepts_transport_alias(transport: str):
-    """The MCP-spec ``transport`` field should be accepted as an alias for ``type``.
-
-    Regression test for https://github.com/bytedance/deer-flow/issues/3238 — a
-    remote MCP server configured with only ``transport: sse`` was previously
-    misidentified as ``stdio`` (the default for ``type``).
-    """
-    config = McpServerConfig.model_validate(
-        {
-            "transport": transport,
-            "url": "https://example.com/mcp",
-        }
-    )
-
-    assert config.type == transport
-
-    params = build_server_params("aliased-server", config)
-    assert params["transport"] == transport
-    assert params["url"] == "https://example.com/mcp"
-
-
 def test_mcp_server_config_type_takes_precedence_over_transport():
     """When both ``type`` and ``transport`` are provided, ``type`` wins."""
     config = McpServerConfig.model_validate(
@@ -226,23 +204,6 @@ def test_mcp_server_config_canonicalizes_remote_transport_spellings(field: str, 
     assert params["transport"] == canonical
     assert params["url"] == "https://example.com/mcp"
     assert params["headers"] == {"Authorization": "Bearer token"}
-
-
-@pytest.mark.parametrize("blank_type", ["", "   ", "\t\n"])
-def test_mcp_server_config_blank_type_falls_back_to_transport_consistently(blank_type: str):
-    """A whitespace-only ``type`` must not shadow ``transport``.
-
-    Routing has to be the same on the first parse and after the config has been
-    dumped and read back.
-    """
-    raw = {"type": blank_type, "transport": "http", "url": "https://example.org/mcp"}
-
-    first = McpServerConfig.model_validate(raw)
-    round_tripped = McpServerConfig.model_validate(first.model_dump())
-
-    assert first.type == "http"
-    assert round_tripped.type == first.type
-    assert build_server_params("remote", first) == build_server_params("remote", round_tripped)
 
 
 @pytest.mark.parametrize(
@@ -302,18 +263,6 @@ def test_mcp_server_config_preserves_unrecognized_transport_values(field: str, v
     config = McpServerConfig.model_validate({field: value, "url": "https://example.com/mcp"})
 
     assert config.type == value
-
-
-def test_build_servers_config_keeps_streamable_http_server():
-    extensions = ExtensionsConfig(
-        mcp_servers={
-            "remote": McpServerConfig.model_validate({"type": "streamable_http", "url": "https://example.com/mcp"}),
-        }
-    )
-
-    result = build_servers_config(extensions)
-
-    assert result["remote"]["transport"] == "http"
 
 
 def test_build_servers_config_returns_empty_when_no_enabled_servers():

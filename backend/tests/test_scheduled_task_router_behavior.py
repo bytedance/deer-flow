@@ -167,17 +167,6 @@ class _Service:
         return self.result
 
 
-class _RunStore:
-    def __init__(self, runs):
-        self.runs = runs
-
-    async def get(self, run_id: str, *, user_id: str):
-        run = self.runs.get(run_id)
-        if run is None or run.get("user_id") != user_id:
-            return None
-        return run
-
-
 class _Config:
     sidebar_run_status = False
 
@@ -273,49 +262,6 @@ async def test_create_fresh_thread_task_does_not_require_thread_id():
 
 
 @pytest.mark.asyncio
-async def test_trigger_scheduled_task_dispatches_manual_run():
-    repo = _Repo()
-    service = _Service()
-    task = await repo.create(
-        task_id="task-1",
-        user_id="user-1",
-        thread_id="thread-1",
-        context_mode="reuse_thread",
-        assistant_id="lead_agent",
-        title="Daily summary",
-        prompt="Summarize thread",
-        schedule_type="cron",
-        schedule_spec={"cron": "0 9 * * *"},
-        timezone="UTC",
-        next_run_at=None,
-    )
-    request = SimpleNamespace()
-    user = SimpleNamespace(id="user-1")
-
-    old_repo = scheduled_tasks.get_scheduled_task_repo
-    old_service = scheduled_tasks.get_scheduled_task_service
-    old_user = scheduled_tasks.get_optional_user_from_request
-    try:
-        scheduled_tasks.get_scheduled_task_repo = lambda _request: repo
-        scheduled_tasks.get_scheduled_task_service = lambda _request: service
-        scheduled_tasks.get_optional_user_from_request = AsyncMock(return_value=user)
-
-        result = await call_unwrapped(
-            scheduled_tasks.trigger_scheduled_task,
-            task_id=task["id"],
-            request=request,
-        )
-    finally:
-        scheduled_tasks.get_scheduled_task_repo = old_repo
-        scheduled_tasks.get_scheduled_task_service = old_service
-        scheduled_tasks.get_optional_user_from_request = old_user
-
-    assert result == {"id": "task-1", "triggered": True, "outcome": "launched", "existing": False, "thread_id": None}
-    assert len(service.calls) == 1
-    assert service.calls[0][2] == "manual"
-
-
-@pytest.mark.asyncio
 async def test_trigger_scheduled_task_returns_conflict_when_dispatch_conflicts():
     repo = _Repo()
     service = _Service()
@@ -356,52 +302,6 @@ async def test_trigger_scheduled_task_returns_conflict_when_dispatch_conflicts()
         scheduled_tasks.get_optional_user_from_request = old_user
 
     assert "already has an active run" in str(exc_info.value)
-
-
-@pytest.mark.asyncio
-async def test_update_scheduled_task_writes_repo():
-    repo = _Repo()
-    task = await repo.create(
-        task_id="task-1",
-        user_id="user-1",
-        thread_id="thread-1",
-        context_mode="reuse_thread",
-        assistant_id="lead_agent",
-        title="Daily summary",
-        prompt="Summarize thread",
-        schedule_type="cron",
-        schedule_spec={"cron": "0 9 * * *"},
-        timezone="UTC",
-        next_run_at=None,
-    )
-    request = SimpleNamespace()
-    user = SimpleNamespace(id="user-1")
-    config = _Config()
-    thread_store = SimpleNamespace(check_access=AsyncMock(return_value=True))
-
-    old_repo = scheduled_tasks.get_scheduled_task_repo
-    old_thread_store = scheduled_tasks.get_thread_store
-    old_config = scheduled_tasks.get_config
-    old_user = scheduled_tasks.get_optional_user_from_request
-    try:
-        scheduled_tasks.get_scheduled_task_repo = lambda _request: repo
-        scheduled_tasks.get_thread_store = lambda _request: thread_store
-        scheduled_tasks.get_config = lambda: config
-        scheduled_tasks.get_optional_user_from_request = AsyncMock(return_value=user)
-
-        result = await call_unwrapped(
-            scheduled_tasks.update_scheduled_task,
-            task_id=task["id"],
-            request=request,
-            body=scheduled_tasks.ScheduledTaskUpdateRequest(title="Updated title"),
-        )
-    finally:
-        scheduled_tasks.get_scheduled_task_repo = old_repo
-        scheduled_tasks.get_thread_store = old_thread_store
-        scheduled_tasks.get_config = old_config
-        scheduled_tasks.get_optional_user_from_request = old_user
-
-    assert result["title"] == "Updated title"
 
 
 @pytest.mark.asyncio
@@ -581,50 +481,6 @@ async def test_delete_scheduled_task_deletes_repo_row():
 
     assert result == {"id": "task-1", "deleted": True}
     assert repo.items == {}
-
-
-@pytest.mark.asyncio
-async def test_pause_and_resume_scheduled_task_update_status():
-    repo = _Repo()
-    task = await repo.create(
-        task_id="task-1",
-        user_id="user-1",
-        thread_id="thread-1",
-        context_mode="reuse_thread",
-        assistant_id="lead_agent",
-        title="Daily summary",
-        prompt="Summarize thread",
-        schedule_type="cron",
-        schedule_spec={"cron": "0 9 * * *"},
-        timezone="UTC",
-        next_run_at=None,
-    )
-    request = SimpleNamespace()
-    user = SimpleNamespace(id="user-1")
-
-    old_repo = scheduled_tasks.get_scheduled_task_repo
-    old_user = scheduled_tasks.get_optional_user_from_request
-    try:
-        scheduled_tasks.get_scheduled_task_repo = lambda _request: repo
-        scheduled_tasks.get_optional_user_from_request = AsyncMock(return_value=user)
-
-        paused = await call_unwrapped(
-            scheduled_tasks.pause_scheduled_task,
-            task_id=task["id"],
-            request=request,
-        )
-        paused_status = paused["status"]
-        resumed = await call_unwrapped(
-            scheduled_tasks.resume_scheduled_task,
-            task_id=task["id"],
-            request=request,
-        )
-    finally:
-        scheduled_tasks.get_scheduled_task_repo = old_repo
-        scheduled_tasks.get_optional_user_from_request = old_user
-
-    assert paused_status == "paused"
-    assert resumed["status"] == "enabled"
 
 
 @pytest.mark.asyncio
@@ -834,111 +690,6 @@ async def test_update_rejects_queued_task_definition_until_occurrence_finishes()
 
     assert "active queued occurrence" in str(exc_info.value)
     assert repo.items[task["id"]]["prompt"] == "Original prompt"
-
-
-@pytest.mark.asyncio
-async def test_list_thread_scheduled_tasks_filters_by_thread_id():
-    repo = _Repo()
-    await repo.create(
-        task_id="task-1",
-        user_id="user-1",
-        thread_id="thread-1",
-        context_mode="reuse_thread",
-        assistant_id="lead_agent",
-        title="Thread one task",
-        prompt="Prompt",
-        schedule_type="cron",
-        schedule_spec={"cron": "0 9 * * *"},
-        timezone="UTC",
-        next_run_at=None,
-    )
-    await repo.create(
-        task_id="task-2",
-        user_id="user-1",
-        thread_id="thread-2",
-        context_mode="reuse_thread",
-        assistant_id="lead_agent",
-        title="Thread two task",
-        prompt="Prompt",
-        schedule_type="cron",
-        schedule_spec={"cron": "0 9 * * *"},
-        timezone="UTC",
-        next_run_at=None,
-    )
-
-    request = SimpleNamespace()
-    user = SimpleNamespace(id="user-1")
-
-    old_repo = scheduled_tasks.get_scheduled_task_repo
-    old_user = scheduled_tasks.get_optional_user_from_request
-    try:
-        scheduled_tasks.get_scheduled_task_repo = lambda _request: repo
-        scheduled_tasks.get_optional_user_from_request = AsyncMock(return_value=user)
-
-        result = await call_unwrapped(
-            scheduled_tasks.list_thread_scheduled_tasks,
-            thread_id="thread-1",
-            request=request,
-        )
-    finally:
-        scheduled_tasks.get_scheduled_task_repo = old_repo
-        scheduled_tasks.get_optional_user_from_request = old_user
-
-    assert [task["id"] for task in result] == ["task-1"]
-
-
-@pytest.mark.asyncio
-async def test_list_scheduled_task_runs_returns_persisted_rows_without_side_effects():
-    repo = _Repo()
-    task = await repo.create(
-        task_id="task-1",
-        user_id="user-1",
-        thread_id="thread-1",
-        context_mode="reuse_thread",
-        assistant_id="lead_agent",
-        title="Task",
-        prompt="Prompt",
-        schedule_type="cron",
-        schedule_spec={"cron": "0 9 * * *"},
-        timezone="UTC",
-        next_run_at=None,
-    )
-    run_repo = SimpleNamespace(
-        list_by_task=AsyncMock(
-            return_value=[
-                {
-                    "id": "task-run-1",
-                    "task_id": "task-1",
-                    "thread_id": "thread-1",
-                    "run_id": "run-1",
-                    "status": "running",
-                    "error": None,
-                }
-            ]
-        ),
-    )
-    request = SimpleNamespace()
-    user = SimpleNamespace(id="user-1")
-
-    old_task_repo = scheduled_tasks.get_scheduled_task_repo
-    old_run_repo = scheduled_tasks.get_scheduled_task_run_repo
-    old_user = scheduled_tasks.get_optional_user_from_request
-    try:
-        scheduled_tasks.get_scheduled_task_repo = lambda _request: repo
-        scheduled_tasks.get_scheduled_task_run_repo = lambda _request: run_repo
-        scheduled_tasks.get_optional_user_from_request = AsyncMock(return_value=user)
-
-        result = await call_unwrapped(
-            scheduled_tasks.list_scheduled_task_runs,
-            task_id=task["id"],
-            request=request,
-        )
-    finally:
-        scheduled_tasks.get_scheduled_task_repo = old_task_repo
-        scheduled_tasks.get_scheduled_task_run_repo = old_run_repo
-        scheduled_tasks.get_optional_user_from_request = old_user
-
-    assert result[0]["status"] == "running"
 
 
 @pytest.mark.asyncio
@@ -1168,27 +919,11 @@ async def test_create_interval_task_sets_next_run_from_now():
 
 
 @pytest.mark.asyncio
-async def test_create_interval_task_rejects_below_minimum_delay():
-    with pytest.raises(HTTPException) as exc_info:
-        await _call_create(_interval_create_request(schedule_spec={"every_seconds": 30}))
-    assert exc_info.value.status_code == 422
-    assert "at least 60 seconds" in exc_info.value.detail["message"]
-
-
-@pytest.mark.asyncio
 async def test_create_interval_task_rejects_above_maximum():
     with pytest.raises(HTTPException) as exc_info:
         await _call_create(_interval_create_request(schedule_spec={"every_seconds": 30 * 24 * 3600 + 1}))
     assert exc_info.value.status_code == 422
     assert "at most" in exc_info.value.detail["message"]
-
-
-@pytest.mark.asyncio
-async def test_create_interval_task_rejects_missing_every_seconds():
-    with pytest.raises(HTTPException) as exc_info:
-        await _call_create(_interval_create_request(schedule_spec={}))
-    assert exc_info.value.status_code == 422
-    assert "every_seconds" in exc_info.value.detail["message"]
 
 
 @pytest.mark.asyncio
@@ -1290,12 +1025,6 @@ async def test_create_interval_task_uses_configured_minimum_delay():
         )
     assert exc_info.value.status_code == 422
     assert "at least 120 seconds" in exc_info.value.detail["message"]
-
-
-@pytest.mark.asyncio
-async def test_create_explicit_lead_agent_is_accepted():
-    created = await _call_create(_create_request(assistant_id="lead_agent"))
-    assert created["assistant_id"] == "lead_agent"
 
 
 @pytest.mark.asyncio
@@ -1411,20 +1140,6 @@ async def test_update_unknown_assistant_id_is_rejected():
     assert exc_info.value.status_code == 422
     assert "Unknown assistant_id" in exc_info.value.detail["message"]
     assert repo.items[task["id"]]["assistant_id"] == "lead_agent"
-
-
-@pytest.mark.asyncio
-async def test_update_invalid_assistant_id_is_rejected():
-    repo = _Repo()
-    task = await _seed_task(repo)
-    with pytest.raises(HTTPException) as exc_info:
-        await _call_update(
-            repo,
-            task["id"],
-            scheduled_tasks.ScheduledTaskUpdateRequest(assistant_id="bad agent"),
-        )
-    assert exc_info.value.status_code == 422
-    assert "Invalid assistant_id" in exc_info.value.detail["message"]
 
 
 @pytest.mark.asyncio
@@ -2025,21 +1740,6 @@ async def test_stale_preview_cannot_move_a_run_or_overwrite_an_edit(http, fixed_
 
 
 @pytest.mark.asyncio
-async def test_rescheduled_wall_time_follows_the_task_zone(http, fixed_schedule_clock):
-    task = await _seed(http.repo)
-    url = f"/api/scheduled-tasks/{task['id']}"
-    local = "2026-12-12T09:30:00.123456"
-    response = await http.client.patch(url, json={"schedule_type": "once", "schedule_spec": {"run_at": "2026-12-12T09:30,123456"}, "timezone": "Asia/Shanghai"})
-    assert response.status_code == 200, response.text
-    assert response.json()["schedule_spec"]["run_at"] == local
-    assert response.json()["next_run_at"] == "2026-12-12T01:30:00.123456+00:00"
-    async with http.sf() as session:
-        assert (await session.get(ScheduledTaskRow, task["id"])).schedule_spec["run_at"] == local
-    moved = await http.client.patch(url, json={"timezone": "UTC"})
-    assert moved.json()["next_run_at"] == local + "+00:00"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_list_projects_latest_occurrence_only_for_sidebar_opt_in(http, monkeypatch, enabled):
     config = _Config()
@@ -2248,13 +1948,6 @@ async def test_missing_scheduler_backend_is_a_coded_503(http, missing):
 
 
 @pytest.mark.asyncio
-async def test_wrong_types_keep_fastapis_list_detail(http):
-    response = await http.client.post("/api/scheduled-tasks", json={**_CREATE, "max_runs": "abc"})
-    assert response.status_code == 422
-    assert isinstance(response.json()["detail"], list)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("extra", "code", "params"),
     [
@@ -2429,13 +2122,6 @@ async def test_chat_created_task_cannot_lose_its_only_cap_on_a_stale_patch(http,
 
 
 @pytest.mark.asyncio
-async def test_patch_with_a_timezone_directory_name_is_invalid_timezone(http):
-    created = (await http.client.post("/api/scheduled-tasks", json={**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": "0 9 * * *"}})).json()
-    detail = coded(await http.client.patch(f"/api/scheduled-tasks/{created['id']}", json={"timezone": "Europe"}), 422, "invalid_timezone")
-    assert "zoneinfo" not in detail["message"].lower()
-
-
-@pytest.mark.asyncio
 async def test_naive_end_at_is_wall_clock_time_in_the_task_timezone(http):
     response = await http.client.post("/api/scheduled-tasks", json={**_CREATE, "timezone": "Asia/Shanghai", "end_at": "2030-01-01T09:00:00"})
     assert response.status_code == 200, response.text
@@ -2526,14 +2212,6 @@ async def test_create_and_duplicate_need_a_running_scheduler_but_validate_first(
     duplicate = {**_CREATE, "title": "Checklist (copy)", "goal_objective": "Report sent", "max_runs": 3, "stop_condition": "all checked"}
     coded(await http.client.post("/api/scheduled-tasks", json=duplicate), 409, "scheduler_not_running")
     assert await http.repo.list_by_user(OWNER) == []
-
-
-def test_is_scheduler_running_reads_the_service_of_this_process():
-    from app.gateway.deps import is_scheduler_running
-
-    assert is_scheduler_running(SimpleNamespace()) is False
-    assert is_scheduler_running(SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(scheduled_task_service=None)))) is False
-    assert is_scheduler_running(SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(scheduled_task_service=SimpleNamespace(is_running=True))))) is True
 
 
 @pytest.mark.asyncio

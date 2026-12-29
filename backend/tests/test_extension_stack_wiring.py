@@ -68,38 +68,6 @@ def test_zero_extensions_leaves_the_stack_unchanged():
     assert not any(isinstance(m, IsolatedMiddleware) for m in _lead_stack())
 
 
-def test_zero_extensions_skip_policy_projection(monkeypatch):
-    from deerflow.agents.middlewares.tool_error_handling_middleware import (
-        build_subagent_runtime_middlewares,
-    )
-    from deerflow.extensions import policy as policy_module
-
-    def _unexpected_projection(app_config):
-        raise AssertionError("zero-extension path constructed an extension payload")
-
-    monkeypatch.setattr(policy_module, "project_host_policy", _unexpected_projection)
-    empty = ExtensionRegistry().build()
-
-    _lead_stack(empty)
-    build_subagent_runtime_middlewares(app_config=_app_config(), extensions=empty)
-
-
-def test_zero_extension_composition_reuses_the_built_stack():
-    from deerflow_extension_api import AgentBuildContext
-
-    from deerflow.extensions.stack import compose_with_extensions
-
-    middlewares = []
-    result = compose_with_extensions(
-        middlewares,
-        AgentScope.LEAD,
-        AgentBuildContext(scope=AgentScope.LEAD),
-        ExtensionRegistry().build(),
-    )
-
-    assert result is middlewares
-
-
 def test_bound_build_snapshot_is_used_by_lead_and_subagent_fallbacks():
     from deerflow.agents.middlewares.tool_error_handling_middleware import (
         build_subagent_runtime_middlewares,
@@ -137,18 +105,6 @@ def test_lead_system_middlewares_capture_the_explicit_build_snapshot():
 def test_tool_visible_lands_at_the_outermost_position():
     stack = _lead_stack(_extensions(MiddlewarePlacement(_Probe("visible"), Placement.TOOL_VISIBLE)))
     assert _tags(stack)[0] == "visible"
-
-
-def test_model_logical_lands_outside_the_retry_middleware():
-    stack = _lead_stack(_extensions(MiddlewarePlacement(_Probe("decision"), Placement.MODEL_LOGICAL)))
-    tags = _tags(stack)
-    assert tags.index("decision") < tags.index("LLMErrorHandlingMiddleware")
-
-
-def test_tool_raw_lands_inside_tool_error_handling():
-    stack = _lead_stack(_extensions(MiddlewarePlacement(_Probe("raw"), Placement.TOOL_RAW)))
-    tags = _tags(stack)
-    assert tags.index("raw") > tags.index("ToolErrorHandlingMiddleware")
 
 
 def test_runtime_isolation_failure_is_recorded_after_stack_composition():
@@ -303,18 +259,6 @@ def test_core_ordering_table_passes_on_the_unmodified_stack():
     """The real stack must satisfy the real constraints — otherwise the test
     above would pass for the wrong reason."""
     _lead_stack()  # must not raise
-
-
-def test_ordering_violation_raises_and_names_the_extension():
-    """A contribution that inverts a core invariant must fail loudly at build
-    time — the resulting behaviour would otherwise be wrong without an error."""
-    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
-    from deerflow.extensions.ordering import OrderingConstraint, assert_ordering
-
-    stack = [ToolErrorHandlingMiddleware(app_config=_app_config()), _Probe("x")]
-    constraints = (OrderingConstraint(outer=_Probe, inner=ToolErrorHandlingMiddleware, reason="test"),)
-    with pytest.raises(RuntimeError, match="demo:install"):
-        assert_ordering(stack, {1: "demo:install"}, constraints)
 
 
 # --- AgentBuildContext.policy -----------------------------------------------

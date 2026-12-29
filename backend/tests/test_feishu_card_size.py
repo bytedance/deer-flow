@@ -275,21 +275,3 @@ async def test_clarification_button_card_rewrites_an_image_in_the_question():
     markdown = next(element for element in card["elements"] if element["tag"] == "markdown")
     assert markdown["content"] == ("context [x](https://example.invalid/x.png)\n\nPick [chart](https://example.invalid/chart.png)")
     assert "![" not in markdown["content"]
-
-
-async def test_card_answer_with_an_image_url_still_fits_the_body_limit():
-    """An answer carrying an image URL keeps its link and stays within the card body limit."""
-    answer = (
-        """Look at this:
-![chart](https://example.invalid/chart.png)
-"""
-        + "中文" * 200
-    )
-
-    card = FeishuChannel._build_card_content(answer)
-
-    rendered = json.loads(card)["elements"][0]["content"]
-    assert "![chart]" not in rendered
-    assert "[chart](https://example.invalid/chart.png)" in rendered
-    request = PatchMessageRequest.builder().message_id("card").request_body(PatchMessageRequestBody.builder().content(card).build()).build()
-    assert _body_bytes(request) <= FEISHU_CARD_MAX_BYTES

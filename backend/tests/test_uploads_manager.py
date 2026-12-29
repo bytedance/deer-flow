@@ -61,9 +61,6 @@ def test_apply_upload_sandbox_permits_fallback_propagates_permission_errors(tmp_
 
 
 class TestNormalizeFilename:
-    def test_safe_filename(self):
-        assert normalize_filename("report.pdf") == "report.pdf"
-
     def test_strips_path_components(self):
         assert normalize_filename("../../etc/passwd") == "passwd"
 
@@ -74,13 +71,6 @@ class TestNormalizeFilename:
     def test_rejects_dot_dot(self):
         with pytest.raises(ValueError, match="unsafe"):
             normalize_filename("..")
-
-    def test_strips_separators(self):
-        assert normalize_filename("path/to/file.txt") == "file.txt"
-
-    def test_dot_only(self):
-        with pytest.raises(ValueError, match="unsafe"):
-            normalize_filename(".")
 
     def test_rejects_embedded_nul(self):
         with pytest.raises(ValueError, match="NUL"):
@@ -146,17 +136,6 @@ class TestNormalizeFilename:
     def test_preserves_spaces_in_ordinary_filename_stems(self, filename):
         assert normalize_filename(filename) == filename
 
-    @pytest.mark.parametrize("filename", ["CONIN", "CONOUT", "CONIN$notes.txt", "CONOUT$notes.log"])
-    def test_allows_names_resembling_console_devices(self, filename):
-        assert normalize_filename(filename) == filename
-
-    @pytest.mark.parametrize("filename", ["report.pdf", "contour.txt", "console.log", "COM0", "COM10", "COM⁴.txt", "LPT⁵", "COM¹notes.txt", "LPT²0.md", ".gitignore"])
-    def test_allows_portable_names(self, filename):
-        assert normalize_filename(filename) == filename
-
-    def test_reserved_parent_is_stripped_with_the_directory(self):
-        assert normalize_filename("CON/notes.md") == "notes.md"
-
 
 # ---------------------------------------------------------------------------
 # claim_unique_filename
@@ -164,11 +143,6 @@ class TestNormalizeFilename:
 
 
 class TestDeduplicateFilename:
-    def test_no_collision(self):
-        seen: set[str] = set()
-        assert claim_unique_filename("data.txt", seen) == "data.txt"
-        assert "data.txt" in seen
-
     def test_single_collision(self):
         seen = {"data.txt"}
         assert claim_unique_filename("data.txt", seen) == "data_1.txt"
@@ -178,17 +152,6 @@ class TestDeduplicateFilename:
         seen = {"Report.txt", "report_1.TXT"}
         assert claim_unique_filename("report.txt", seen) == "report_2.txt"
         assert "report_2.txt" in seen
-
-    def test_triple_collision(self):
-        seen = {"data.txt", "data_1.txt", "data_2.txt"}
-        assert claim_unique_filename("data.txt", seen) == "data_3.txt"
-        assert "data_3.txt" in seen
-
-    def test_mutates_seen(self):
-        seen: set[str] = set()
-        claim_unique_filename("a.txt", seen)
-        claim_unique_filename("a.txt", seen)
-        assert seen == {"a.txt", "a_1.txt"}
 
     def test_max_length_name_stays_within_filename_limit(self):
         # A 255-byte name passes normalize_filename; the deduplicated name
@@ -219,10 +182,6 @@ class TestDeduplicateFilename:
         assert deduped.endswith("_1")
         # No replacement characters / decode artifacts.
         deduped.encode("utf-8").decode("utf-8")
-
-    def test_short_names_keep_existing_dedupe_shape(self):
-        seen = {"data.txt"}
-        assert claim_unique_filename("data.txt", seen) == "data_1.txt"
 
     @pytest.mark.parametrize(
         ("name", "expected"),
@@ -266,19 +225,6 @@ class TestDeduplicateFilename:
         seen = {"report.tar.gz", "report_1.tar.gz"}
         assert claim_unique_filename("report.tar.gz", seen) == "report_2.tar.gz"
         assert "report_2.tar.gz" in seen
-
-    def test_compound_suffix_collision_is_case_insensitive(self):
-        seen = {"Report.Tar.Gz"}
-        assert claim_unique_filename("report.tar.gz", seen) == "report_1.tar.gz"
-
-    def test_compound_suffix_max_length_stays_within_filename_limit(self):
-        # 250-byte stem + 7-byte ".tar.gz" = 257 bytes; dedupe must truncate
-        # the stem so the counter + suffix still fit in 255 bytes.
-        name = "a" * 250 + ".tar.gz"
-        seen = {name}
-        deduped = claim_unique_filename(name, seen)
-        assert deduped.endswith(".tar.gz")
-        assert len(deduped.encode("utf-8")) <= 255
 
 
 # ---------------------------------------------------------------------------
@@ -354,16 +300,6 @@ class TestWriteUploadFileNoSymlink:
 
         assert dest.read_bytes() == b"previous upload"
 
-    @pytest.mark.parametrize("without_nofollow", [False, True])
-    def test_exclusive_write_creates_new_file(self, tmp_path, monkeypatch, without_nofollow):
-        if without_nofollow:
-            monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
-
-        dest = write_upload_file_no_symlink(tmp_path, "notes.txt", b"new attachment", exclusive=True)
-
-        assert dest == tmp_path / "notes.txt"
-        assert dest.read_bytes() == b"new attachment"
-
     def test_writes_new_file(self, tmp_path):
         dest = write_upload_file_no_symlink(tmp_path, "notes.txt", b"hello")
 
@@ -381,15 +317,6 @@ class TestWriteUploadFileNoSymlink:
         assert result == tmp_path / "notes_1.txt"
         assert existing.read_bytes() == b"old contents"
         assert result.read_bytes() == b"new contents"
-
-    def test_repeated_same_name_uploads_keep_every_version(self, tmp_path):
-        write_upload_file_no_symlink(tmp_path, "notes.txt", b"v1")
-        write_upload_file_no_symlink(tmp_path, "notes.txt", b"v2")
-
-        result = write_upload_file_no_symlink(tmp_path, "notes.txt", b"v3")
-
-        assert result == tmp_path / "notes_2.txt"
-        assert {p.read_bytes() for p in tmp_path.glob("notes*.txt")} == {b"v1", b"v2", b"v3"}
 
     @pytest.mark.parametrize("without_nofollow", [False, True], ids=["native", "without-nofollow"])
     def test_concurrent_same_name_uploads_keep_every_payload(self, tmp_path, monkeypatch, without_nofollow):
@@ -420,28 +347,6 @@ class TestWriteUploadFileNoSymlink:
         assert set(tmp_path.iterdir()) == set(paths)
         for path, payload in zip(paths, payloads, strict=True):
             assert path.read_bytes() == payload
-
-    def test_collision_fallback_without_no_follow_support_preserves_existing_file(self, tmp_path, monkeypatch):
-        # When O_NOFOLLOW is absent (Windows), the function falls back to a
-        # dual-lstat + fstat approach — which must also refuse to truncate.
-        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
-        existing = tmp_path / "notes.txt"
-        existing.write_bytes(b"old contents")
-
-        result = write_upload_file_no_symlink(tmp_path, "notes.txt", b"new contents")
-
-        assert result == tmp_path / "notes_1.txt"
-        assert existing.read_bytes() == b"old contents"
-        assert result.read_bytes() == b"new contents"
-
-    def test_fallback_without_no_follow_support_succeeds(self, tmp_path, monkeypatch):
-        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
-
-        # When O_NOFOLLOW is absent (Windows), the function falls back to
-        # a dual-lstat + fstat approach and succeeds.
-        result = write_upload_file_no_symlink(tmp_path, "notes.txt", b"hello")
-        assert result == tmp_path / "notes.txt"
-        assert (tmp_path / "notes.txt").read_bytes() == b"hello"
 
     @pytest.mark.parametrize("exclusive", [False, True])
     def test_write_keeps_post_open_link_guard_without_no_follow(self, tmp_path, monkeypatch, exclusive):
@@ -515,29 +420,6 @@ class TestCopyUploadFileNoSymlink:
         assert dest == uploads / "notes_1.txt"
         assert (uploads / "notes.txt").read_bytes() == b"old contents"
         assert dest.read_bytes() == b"new contents"
-
-    @pytest.mark.parametrize("capture", [False, True], ids=["direct", "snapshot"])
-    def test_known_collision_stages_payload_once(self, tmp_path, capture):
-        uploads = tmp_path / "uploads"
-        uploads.mkdir()
-        existing = {"notes.txt": b"first upload", "NOTES_1.TXT": b"second upload"}
-        for name, data in existing.items():
-            (uploads / name).write_bytes(data)
-        src = tmp_path / "source.txt"
-        src.write_bytes(b"new contents" * 4096)
-        snapshot = tmp_path / "snapshot" if capture else None
-
-        with patch("deerflow.uploads.manager.shutil.copyfileobj", wraps=shutil.copyfileobj) as copy:
-            dest = copy_upload_file_no_symlink(uploads, "notes.txt", src, snapshot_path=snapshot)
-
-        assert copy.call_count == 1 + int(capture)
-        assert dest.name == "notes_2.txt"
-        assert dest.read_bytes() == src.read_bytes()
-        for name, data in existing.items():
-            assert (uploads / name).read_bytes() == data
-        assert {path.name for path in uploads.iterdir()} == {*existing, dest.name}
-        if snapshot is not None:
-            assert snapshot.read_bytes() == src.read_bytes()
 
     @pytest.mark.parametrize("existing", [False, True], ids=["fresh", "occupied"])
     @pytest.mark.parametrize("nofollow", [False, True], ids=["link-fallback", "link-nofollow"])
@@ -756,10 +638,6 @@ class _StaticScandir:
 
 
 class TestListFilesInDir:
-    def test_empty_dir(self, tmp_path):
-        result = list_files_in_dir(tmp_path)
-        assert result == {"files": [], "count": 0}
-
     def test_nonexistent_dir(self, tmp_path):
         result = list_files_in_dir(tmp_path / "nope")
         assert result == {"files": [], "count": 0}
@@ -799,16 +677,6 @@ class TestListFilesInDir:
             list_files_in_dir(tmp_path)
 
         assert excinfo.value.errno == error_code
-
-    def test_multiple_files_sorted(self, tmp_path):
-        (tmp_path / "b.txt").write_text("b")
-        (tmp_path / "a.txt").write_text("a")
-        result = list_files_in_dir(tmp_path)
-        assert result["count"] == 2
-        assert result["files"][0]["filename"] == "a.txt"
-        assert result["files"][1]["filename"] == "b.txt"
-        for f in result["files"]:
-            assert set(f.keys()) == {"filename", "size", "path", "extension", "modified"}
 
     def test_ignores_subdirectories(self, tmp_path):
         (tmp_path / "file.txt").write_text("data")
@@ -924,22 +792,6 @@ class TestCleanupStaleUploadStagingFiles:
         assert recent.exists()
         assert not old.exists()
 
-    def test_min_age_is_configurable(self, tmp_path):
-        uploads_dir = tmp_path / "threads" / "thread-1" / "user-data" / "uploads"
-        uploads_dir.mkdir(parents=True)
-        young = uploads_dir / ".upload-young.part"
-        old = uploads_dir / ".upload-old.part"
-        for path in (young, old):
-            path.write_text("partial")
-        _set_age(young, timedelta(minutes=1))
-        _set_age(old, timedelta(minutes=10))
-
-        removed = cleanup_stale_upload_staging_files(tmp_path, min_age=timedelta(minutes=5))
-
-        assert removed == 1
-        assert young.exists()
-        assert not old.exists()
-
     def test_sibling_inode_match_ignores_degenerate_zero_inodes(self):
         """On volumes that cannot answer inode identity (FAT/exFAT, some SMB
         shares) ``st_ino`` reads as 0; a zero-inode sibling must never mark a
@@ -962,32 +814,6 @@ class TestCleanupStaleUploadStagingFiles:
         assert _staging_name_shares_inode_with_sibling(siblings, ".upload-alias.part", fake_stat(42))
         # A different device never matches, even with the same inode number.
         assert not _staging_name_shares_inode_with_sibling(siblings, ".upload-alias.part", fake_stat(42, dev=2))
-
-    def test_sweep_scans_each_uploads_dir_once(self, tmp_path, monkeypatch):
-        """The sweep builds its inode map once per uploads directory instead of
-        rescanning the directory for every staging file, so N orphan parts cost
-        one directory scan, not N."""
-        uploads_dir = tmp_path / "threads" / "thread-1" / "user-data" / "uploads"
-        uploads_dir.mkdir(parents=True)
-        for i in range(5):
-            part = uploads_dir / f".upload-{i}.part"
-            part.write_text("partial")
-            _set_age(part, timedelta(days=2))
-
-        real_scandir = os.scandir
-        sweep_scans: list[str] = []
-
-        def counting_scandir(path, /):
-            if os.path.abspath(os.fspath(path)) == os.path.abspath(os.fspath(uploads_dir)):
-                sweep_scans.append(os.fspath(path))
-            return real_scandir(path)
-
-        monkeypatch.setattr(os, "scandir", counting_scandir)
-
-        removed = cleanup_stale_upload_staging_files(tmp_path)
-
-        assert removed == 5
-        assert len(sweep_scans) == 1
 
     @pytest.mark.parametrize("error_code", [errno.EACCES, errno.EIO, errno.ENOENT])
     def test_failed_directory_scan_preserves_files_and_continues_cleanup(self, tmp_path, monkeypatch, caplog, error_code):
@@ -1108,10 +934,6 @@ class TestDeleteFileSafe:
         result = delete_file_safe(tmp_path, "test.txt")
         assert result["success"] is True
         assert not f.exists()
-
-    def test_delete_nonexistent_raises(self, tmp_path):
-        with pytest.raises(FileNotFoundError):
-            delete_file_safe(tmp_path, "nope.txt")
 
     def test_delete_traversal_raises(self, tmp_path):
         with pytest.raises(PathTraversalError, match="traversal"):

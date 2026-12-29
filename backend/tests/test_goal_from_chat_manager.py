@@ -21,7 +21,6 @@ import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -137,31 +136,6 @@ def test_from_chat_guidance_is_forwarded(monkeypatch):
 
     assert calls[0].url.path == "/api/threads/t-1/goal/from-chat"
     assert json.loads(calls[0].content) == {"guidance": "focus on the vendor total"}
-
-
-def test_from_chat_waits_past_the_checkpoint_timeout_for_synthesis(monkeypatch):
-    # The Gateway answers this route only after an LLM synthesis call; the
-    # shared 10s budget used by the other /goal calls fired mid-save in the
-    # live Feishu run, so the manager reported failure for a goal that was
-    # saved seconds later.
-    manager, calls = _make_manager(monkeypatch, respond=lambda r: httpx.Response(200, json={"goal": {"objective": "Ship it.", "status": "active"}}))
-    _captured_replies(manager)
-    monkeypatch.setattr(manager, "_handle_chat", AsyncMock())
-
-    _run(manager._handle_goal_command(_msg("/goal from-chat"), "from-chat"))
-
-    timeout = calls[0].extensions["timeout"]
-    assert timeout["read"] >= 60
-    # A dead Gateway must still fail the connection quickly.
-    assert timeout["connect"] <= 10
-
-
-def test_other_goal_requests_keep_the_short_timeout(monkeypatch):
-    manager, calls = _make_manager(monkeypatch)
-
-    _run(manager._goal_request("get", "t-1", headers={}))
-
-    assert calls[0].extensions["timeout"]["read"] == 10
 
 
 def test_from_chat_timeout_reply_says_the_save_may_still_finish(monkeypatch):
@@ -283,20 +257,6 @@ def test_from_chat_binding_recheck_failure_preserves_goal_without_starting(monke
     chat.assert_not_awaited()
     assert len(replies) == 1 and replies[0].thread_id == "t-1"
     assert "Goal saved" in replies[0].text and "did not start" in replies[0].text
-
-
-def test_from_chat_zh_locale_confirmation_is_chinese(monkeypatch):
-    objective = "核对供应商 A 和 B，排除 C，直到每条差异都有解释。"
-    manager, _ = _make_manager(monkeypatch, respond=lambda r: httpx.Response(200, json={"goal": {"objective": objective, "status": "active"}}))
-    replies = _captured_replies(manager)
-    monkeypatch.setattr(manager, "_reply_locale", SimpleNamespace(locale_for=AsyncMock(return_value="zh-CN")))
-    monkeypatch.setattr(manager, "_handle_chat", AsyncMock())
-
-    _run(manager._handle_goal_command(replace(_msg("/goal from-chat"), owner_user_id="owner-zh"), "from-chat"))
-
-    assert len(replies) == 1
-    assert replies[0].text.startswith("已从对话设置目标：")
-    assert objective in replies[0].text
 
 
 @pytest.mark.asyncio

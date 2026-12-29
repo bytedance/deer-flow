@@ -17,8 +17,7 @@ import pytest
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
-from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
+from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.tools import _make_session_pool_tool, get_mcp_tools
 
 
@@ -36,11 +35,6 @@ def _tool(name: str) -> StructuredTool:
         args_schema=_Args,
         coroutine=_call,
     )
-
-
-def test_session_init_timeout_defaults_to_shared_constant() -> None:
-    assert McpServerConfig().session_init_timeout == DEFAULT_MCP_SESSION_INIT_TIMEOUT
-    assert McpServerConfig(session_init_timeout=None).session_init_timeout is None
 
 
 @pytest.mark.asyncio
@@ -203,42 +197,3 @@ async def test_discovery_timeout_from_sdk_with_opt_out_is_reported_without_loggi
     # record for this server was the broken "timed out (%.1fs)" % None format.
     assert any("tool discovery failed" in record.getMessage() for record in caplog.records)
     assert not any("timed out" in record.getMessage() for record in caplog.records)
-
-
-def test_gateway_response_model_session_init_timeout_default_matches_runtime_config() -> None:
-    """A server created via PUT /api/mcp/config without session_init_timeout
-    must get the same bring-up timeout as one created in the config file —
-    the response model's default feeds model_dump() into the persisted config."""
-    from app.gateway.routers.mcp import McpServerConfigResponse
-
-    assert McpServerConfigResponse.model_validate({}).session_init_timeout == DEFAULT_MCP_SESSION_INIT_TIMEOUT
-    # An explicit null stays an explicit opt-out (no timeout).
-    assert McpServerConfigResponse.model_validate({"session_init_timeout": None}).session_init_timeout is None
-
-
-@pytest.mark.asyncio
-async def test_session_init_timeout_does_not_block_fast_session(tmp_path) -> None:
-    """A promptly-initialized session still completes the tool call."""
-    mock_session = AsyncMock()
-    mock_session.call_tool = AsyncMock(return_value=MagicMock(content=[], isError=False, structuredContent=None))
-    mock_pool = MagicMock()
-    mock_pool.get_session = AsyncMock(return_value=mock_session)
-
-    with (
-        patch("deerflow.mcp.tools.get_session_pool", return_value=mock_pool),
-        patch("deerflow.mcp.tools.get_paths", return_value=MagicMock()),
-        patch(
-            "deerflow.mcp.tools._prepare_stdio_workspace",
-            return_value=(tmp_path, tmp_path / "tmp", {}),
-        ),
-    ):
-        wrapped = _make_session_pool_tool(
-            _tool("github_search"),
-            "github",
-            {"transport": "stdio", "command": "mcp-server", "args": []},
-            session_init_timeout=5.0,
-            tool_name_prefix=False,
-        )
-        await wrapped.coroutine(query="repositories")
-
-    mock_session.call_tool.assert_awaited_once_with("github_search", {"query": "repositories"})

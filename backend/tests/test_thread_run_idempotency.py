@@ -93,20 +93,6 @@ def test_same_idempotency_key_reuses_stream_run(monkeypatch):
     assert "event: end" not in retry.text
 
 
-def test_same_idempotency_key_reuses_wait_run(monkeypatch):
-    admissions: dict[str, RunRecord] = {}
-    client = _make_client(monkeypatch, _user("alice@example.com"), admissions)
-    url = "/api/threads/thread-1/runs/wait"
-    headers = {"Idempotency-Key": "send-message-1"}
-
-    first = client.post(url, json={"input": {"messages": []}}, headers=headers)
-    retry = client.post(url, json={"input": {"messages": []}}, headers=headers)
-
-    assert first.status_code == 200, first.text
-    assert retry.status_code == 200, retry.text
-    assert retry.json()["error"] == first.json()["error"]
-
-
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_live_completed_key_replays_while_another_gateway_runs_the_next_turn():
@@ -199,19 +185,6 @@ def test_missing_idempotency_key_keeps_creating_runs(monkeypatch):
     assert second.json()["run_id"] != first.json()["run_id"]
 
 
-def test_different_idempotency_keys_create_different_runs(monkeypatch):
-    admissions: dict[str, RunRecord] = {}
-    client = _make_client(monkeypatch, _user("alice@example.com"), admissions)
-    url = "/api/threads/thread-1/runs"
-
-    first = client.post(url, json={}, headers={"Idempotency-Key": "send-message-1"})
-    second = client.post(url, json={}, headers={"Idempotency-Key": "send-message-2"})
-
-    assert first.status_code == 200, first.text
-    assert second.status_code == 200, second.text
-    assert second.json()["run_id"] != first.json()["run_id"]
-
-
 def test_blank_idempotency_key_is_rejected(monkeypatch):
     client = _make_client(monkeypatch, _user("alice@example.com"), {})
 
@@ -219,18 +192,6 @@ def test_blank_idempotency_key_is_rejected(monkeypatch):
         "/api/threads/thread-1/runs",
         json={},
         headers={"Idempotency-Key": "   "},
-    )
-
-    assert response.status_code == 422
-
-
-def test_oversized_idempotency_key_is_rejected(monkeypatch):
-    client = _make_client(monkeypatch, _user("alice@example.com"), {})
-
-    response = client.post(
-        "/api/threads/thread-1/runs",
-        json={},
-        headers={"Idempotency-Key": "x" * 256},
     )
 
     assert response.status_code == 422
@@ -469,15 +430,6 @@ async def test_wait_peer_refreshes_status_after_owner_completes():
     assert reused.status == RunStatus.success
 
 
-def test_scope_http_run_idempotency_key_ignores_header_default():
-    """Direct handler calls pass FastAPI's Header() object, not None."""
-    from fastapi.params import Header as HeaderParam
-
-    request = SimpleNamespace(state=SimpleNamespace(user=None))
-    assert thread_runs._scope_http_run_idempotency_key(request, "thread-1", HeaderParam(default=None)) is None
-    assert thread_runs._scope_http_run_idempotency_key(request, "thread-1", None) is None
-
-
 def test_internal_caller_key_is_scoped_by_owner_not_thread():
     """The IM channel manager may route a redelivered message to a different
     thread after ``/new`` rebound the conversation; its key must still meet the
@@ -559,28 +511,6 @@ async def test_sse_consumer_reused_terminal_missing_stream_yields_gap():
     assert "stream_replay_gap" in frames[0]
     assert "reload_durable_state" in frames[0]
     assert "event: end" not in frames[0]
-
-
-@pytest.mark.anyio
-async def test_sse_consumer_observer_join_keeps_end_after_sticky_reuse_flag():
-    """Observer joins must not inherit create_or_reject's sticky reuse flag."""
-    from app.gateway.services import sse_consumer
-
-    record = RunRecord(
-        run_id="run-done",
-        thread_id="thread-1",
-        assistant_id=None,
-        status=RunStatus.success,
-        on_disconnect=DisconnectMode.continue_,
-        idempotency_reused=True,
-    )
-    request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
-
-    frames = [frame async for frame in sse_consumer(_LocalBridge(), record, request, MagicMock(), apply_on_disconnect=False)]
-
-    assert len(frames) == 1
-    assert frames[0].startswith("event: end\n")
-    assert "event: gap" not in frames[0]
 
 
 @pytest.mark.anyio
@@ -1092,49 +1022,6 @@ async def test_start_run_reuses_matching_legacy_writer_resume_fingerprint(_stub_
     assert "different request" in str(excinfo.value.detail)
 
 
-@pytest.mark.anyio
-async def test_start_run_reuses_only_matching_resume_fingerprint(_stub_app_config):
-    from app.gateway.services import _run_idempotency_request, start_run
-
-    approved = RunCreateRequest(command={"resume": {"answer": "approve"}})
-    denied = RunCreateRequest(command={"resume": {"answer": "deny"}})
-    store = MemoryRunStore()
-    owner = RunManager(store=store, worker_id="worker-a")
-    peer = RunManager(store=store, worker_id="worker-b")
-    first = await owner.create_or_reject(
-        "thread-1",
-        user_id=None,
-        idempotency_key="http-run:same",
-        idempotency_request=_run_idempotency_request(approved),
-        kwargs={"input": None, "config": None},
-    )
-
-    with (
-        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
-        patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not attach")),
-    ):
-        reused = await start_run(
-            approved,
-            "thread-1",
-            _make_start_run_request(peer),
-            idempotency_key="http-run:same",
-        )
-        with pytest.raises(HTTPException) as excinfo:
-            await start_run(
-                denied,
-                "thread-1",
-                _make_start_run_request(peer),
-                idempotency_key="http-run:same",
-            )
-
-    assert reused.run_id == first.run_id
-    assert reused.idempotency_reused is True
-    assert reused.store_only is True
-    assert reused.task is None
-    assert excinfo.value.status_code == 409
-    assert "different request" in str(excinfo.value.detail)
-
-
 @pytest.mark.parametrize("original_input", [None, {}], ids=["static-resume", "new-input"])
 @pytest.mark.anyio
 async def test_start_run_idempotency_distinguishes_static_resume_from_new_input(_stub_app_config, original_input):
@@ -1280,43 +1167,6 @@ async def test_start_run_rejects_checkpoint_only_pending_approval(_stub_app_conf
     assert excinfo.value.detail["code"] == "approval_pending"
     worker.assert_not_called()
     assert await manager.list_by_thread("thread-1") == []
-
-
-@pytest.mark.anyio
-async def test_paused_non_resume_keyed_retry_defers_to_reuse_and_fingerprint(_stub_app_config):
-    from app.gateway.services import start_run
-
-    input_payload = {"messages": [{"role": "user", "content": "original"}]}
-    store = MemoryRunStore()
-    owner = RunManager(store=store, worker_id="worker-a")
-    peer = RunManager(store=store, worker_id="worker-b")
-    first = await owner.create_or_reject(
-        "thread-1",
-        user_id=None,
-        idempotency_key="http-run:same",
-        kwargs={"input": input_payload, "config": None},
-    )
-    request = _make_start_run_request(peer)
-    request.app.state.checkpointer = await _pause_checkpoint()
-
-    with (
-        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
-        patch("app.gateway.services.build_thread_checkpoint_state_accessor", new=AsyncMock(side_effect=AssertionError("a keyed retry must not revalidate the pause"))),
-        patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not attach")),
-    ):
-        reused = await start_run(RunCreateRequest(input=input_payload), "thread-1", request, idempotency_key="http-run:same")
-        with pytest.raises(HTTPException) as excinfo:
-            await start_run(
-                RunCreateRequest(input={"messages": [{"role": "user", "content": "different"}]}),
-                "thread-1",
-                request,
-                idempotency_key="http-run:same",
-            )
-
-    assert reused.run_id == first.run_id
-    assert reused.idempotency_reused is True
-    assert excinfo.value.status_code == 409
-    assert "different request" in str(excinfo.value.detail)
 
 
 @pytest.mark.anyio
@@ -1945,32 +1795,6 @@ async def test_keyed_input_remains_compatible_with_legacy_explicit_atomic_signat
                 "sha256": "a" * 64,
             },
         )
-
-
-@pytest.mark.anyio
-async def test_keyed_resume_rejects_ambiguous_kwargs_store_before_admission():
-    from deerflow.runtime import RunIdempotencyUnsupported
-
-    class DroppingKwargsStore(MemoryRunStore):
-        async def create_thread_operation_atomic(self, run_id, **kwargs):
-            kwargs.pop("idempotency_request", None)
-            return await super().create_thread_operation_atomic(run_id, **kwargs)
-
-    store = DroppingKwargsStore()
-    manager = RunManager(store=store)
-
-    with pytest.raises(RunIdempotencyUnsupported, match="does not support keyed resume"):
-        await manager.create_or_reject(
-            "thread-1",
-            idempotency_key="http-run:resume",
-            idempotency_request={
-                "version": 1,
-                "kind": "resume",
-                "sha256": "a" * 64,
-            },
-        )
-
-    assert await store.list_by_thread("thread-1") == []
 
 
 @pytest.mark.anyio

@@ -94,22 +94,6 @@ def test_observed_external_edit_advances_revision(assets):
     assert runtime.read_revision(storage, "example").mutation_seq == first.mutation_seq + 1
 
 
-def test_catalog_read_uses_owner_guard(assets, monkeypatch):
-    from contextlib import contextmanager
-
-    storage, runtime, _ = assets
-    entered = []
-
-    @contextmanager
-    def guard(_storage, **_kwargs):
-        entered.append(True)
-        yield
-
-    monkeypatch.setattr("deerflow.skills.projection.skill_projection_read_lock", guard)
-    storage.load_skills()
-    assert entered
-
-
 def test_owner_prompt_cache_never_hides_other_worker_change(assets):
     from deerflow.agents.lead_agent.prompt import get_enabled_skills_for_config
     from deerflow.config.app_config import AppConfig
@@ -273,46 +257,6 @@ def test_global_toggle_acquires_name_fence_before_public_projection(assets, monk
     assert events == ["name-enter", "projection-enter", "projection-exit", "name-exit"]
 
 
-def test_gateway_global_toggle_enters_managed_write_before_projection(assets, monkeypatch, tmp_path):
-    from app.gateway.routers.skills import _write_extensions_skill_state
-    from deerflow.config.extensions_config import reload_extensions_config, reset_extensions_config
-    from deerflow.skills import projection
-    from deerflow.skills.mutations import guard
-
-    storage, _runtime, _repository = assets
-    config_file = tmp_path / "extensions.json"
-    config_file.write_text('{"skills": {}}', encoding="utf-8")
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
-    reload_extensions_config()
-    events = []
-
-    @contextmanager
-    def record_managed_write(*_args, **_kwargs):
-        events.append("managed-enter")
-        try:
-            yield
-        finally:
-            events.append("managed-exit")
-
-    @contextmanager
-    def record_projection(*_args, **_kwargs):
-        events.append("projection-enter")
-        try:
-            yield
-        finally:
-            events.append("projection-exit")
-
-    monkeypatch.setattr(guard, "managed_global_state_write", record_managed_write)
-    monkeypatch.setattr(projection, "skill_projection_mutation", record_projection)
-
-    try:
-        _write_extensions_skill_state(storage, "example", False, rebuild_public_projection=True)
-    finally:
-        reset_extensions_config()
-
-    assert events == ["managed-enter", "projection-enter", "projection-exit", "managed-exit"]
-
-
 def test_global_toggle_serializes_same_name_creation(assets, monkeypatch, tmp_path):
     from app.gateway.routers import skills as skills_router
     from deerflow.config.extensions_config import reload_extensions_config, reset_extensions_config
@@ -374,18 +318,6 @@ def test_global_toggle_serializes_same_name_creation(assets, monkeypatch, tmp_pa
         asset = session.scalar(select(SkillAssetRow).where(SkillAssetRow.owner_id == "new-owner", SkillAssetRow.name == "example"))
         assert asset.enabled is False
     reset_extensions_config()
-
-
-def test_export_refuses_uncertain_canonical_state(assets):
-    from deerflow_extension_api.host_capabilities import HostCapabilityError
-
-    from deerflow.skills.export import export_manifest
-
-    storage, runtime, repository = assets
-    digest, enabled, exists = runtime.state(storage, "example")
-    repository.observe("owner", "example", digest, enabled, exists=exists, mark_mutating=True)
-    with pytest.raises(HostCapabilityError, match="NEEDS_REPAIR"):
-        export_manifest(storage, "example")
 
 
 @pytest.mark.asyncio

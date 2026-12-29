@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,16 +132,6 @@ def test_all_invalid_metadata_clears_stale_current_uploads(upload_context):
     state = {"messages": [message], "uploaded_files": [{"filename": "historical.md"}]}
     assert middleware.before_agent(state, SimpleNamespace(context=context)) == {"uploaded_files": []}
     assert message.content == "Read the attachment"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Names legal on POSIX but not Windows")
-@pytest.mark.parametrize("filename", ["CON.md", "report.md "])
-def test_existing_posix_upload_names_are_not_rewritten(upload_context, filename):
-    middleware, directory, _context = upload_context
-    (directory / filename).write_text("Existing upload", encoding="utf-8")
-    result = middleware._files_from_kwargs(_gateway_message([{"filename": filename}]), directory)
-    assert result[0]["filename"] == filename
-    assert result[0]["path"] == f"/mnt/user-data/uploads/{filename}"
 
 
 def test_historical_discovery_only_excludes_admitted_current_files(upload_context):

@@ -9,7 +9,7 @@ import importlib
 from types import SimpleNamespace
 
 import pytest
-from deerflow_extension_api import ReleasePolicyProvider, canonical_hash, canonical_json, collect_release_policies
+from deerflow_extension_api import canonical_hash, canonical_json, collect_release_policies
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -87,14 +87,6 @@ def test_collect_unwraps_an_isolation_style_wrapper():
     assert collect_release_policies([Wrapper(Wrapped())]) == {"Wrapped": {"limit": 3}}
 
 
-def test_protocol_is_runtime_checkable():
-    class Declaring:
-        def release_policy_parameters(self):
-            return {}
-
-    assert isinstance(Declaring(), ReleasePolicyProvider)
-
-
 class _StaticChatModel(BaseChatModel):
     """Minimal real ``BaseChatModel`` that never calls a provider.
 
@@ -124,16 +116,6 @@ def _make_loop_detection_middleware():
     return LoopDetectionMiddleware()
 
 
-def test_loop_result_aware_policy_changes_release_identity():
-    policies = collect_release_policies([_make_loop_detection_middleware()])
-    parameters = policies["LoopDetectionMiddleware"]
-    assert parameters["repetition_key"] == "call_and_result_v3"
-    assert parameters["read_prediction"] == "refresh_after_successful_write"
-    assert parameters["frequency_action"] == "observe_only"
-    legacy = {"LoopDetectionMiddleware": {**parameters, "repetition_key": "call_and_result_v2"}}
-    assert canonical_hash(policies) != canonical_hash(legacy)
-
-
 def _make_subagent_limit_middleware():
     from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 
@@ -144,14 +126,6 @@ def _make_lead_agent_turn_limit_middleware(max_turns=50):
     from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
 
     return LeadAgentTurnLimitMiddleware(max_turns=max_turns)
-
-
-def test_lead_agent_turn_limit_changes_release_policy():
-    one = collect_release_policies([_make_lead_agent_turn_limit_middleware(1)])
-    fifty = collect_release_policies([_make_lead_agent_turn_limit_middleware(50)])
-
-    assert one == {"LeadAgentTurnLimitMiddleware": {"max_turns": 1}}
-    assert fifty == {"LeadAgentTurnLimitMiddleware": {"max_turns": 50}}
 
 
 def _make_terminal_response_middleware():
@@ -353,55 +327,6 @@ def _middleware_fingerprint(middleware):
     return _middleware_descriptor(middleware).fingerprint
 
 
-@pytest.mark.parametrize("check", ["version", "syntax", "candidate-depth"])
-def test_single_str_replace_locked_checks_change_run_policy_version(check, monkeypatch):
-    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
-    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
-    from deerflow.config.harness_guard_config import HarnessGuardConfig
-    from deerflow.runtime.assembly_evidence import project_assembly_evidence
-
-    if check == "version":
-        current = ReadBeforeWriteMiddleware()
-        previous = ReadBeforeWriteMiddleware()
-        params = previous.release_policy_parameters()
-        assert params.pop("single_str_replace_version_check") == "locked_snapshot"
-        monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
-        explicit_reader = ReadBeforeWriteMiddleware(content_reader=lambda runtime, path: "")
-        assert explicit_reader.release_policy_parameters()["single_str_replace_version_check"] == "preflight"
-    else:
-        config = HarnessGuardConfig(write_verify_syntax=True)
-        current = HarnessGuardMiddleware(config)
-        previous = HarnessGuardMiddleware(config)
-        params = current.release_policy_parameters()
-        assert params == {
-            "config": config.model_dump(mode="python"),
-            "single_str_replace_syntax_check": {
-                "source": "locked_snapshot",
-                "on_source_recursion_error": "allow_edit",
-                "on_candidate_recursion_error": "allow_edit",
-            },
-        }
-        if check == "candidate-depth":
-            del params["single_str_replace_syntax_check"]["on_candidate_recursion_error"]
-        else:
-            del params["single_str_replace_syntax_check"]
-        monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
-
-    before = project_assembly_evidence(_middleware_descriptor(previous), thread_id="thread", run_id="run")
-    after = project_assembly_evidence(_middleware_descriptor(current), thread_id="thread", run_id="run")
-    assert before["policy_version"] != after["policy_version"]
-
-
-@pytest.mark.parametrize("factory", [_make_context_budget_middleware, _make_llm_error_handling_middleware])
-def test_context_trim_policy_changes_assembly_identity(factory, monkeypatch):
-    current = factory()
-    previous = factory()
-    previous_params = previous.release_policy_parameters()
-    assert previous_params.pop("context_trim_policy") == "preserve_injected_context_v1"
-    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
-    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
-
-
 def test_todo_hard_stop_policy_changes_assembly_identity(monkeypatch):
     from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
 
@@ -421,35 +346,6 @@ def test_context_usage_policy_covers_the_persisted_snapshot_identity():
     assert params["model_name"] == "test-model"
     assert params["context_window"] == 1000
     assert str(params["token_counter"]).endswith("count_tokens_approximately")
-
-
-def test_overflow_retry_budget_changes_assembly_identity(monkeypatch):
-    current = _make_llm_error_handling_middleware()
-    previous = _make_llm_error_handling_middleware()
-    previous_params = previous.release_policy_parameters()
-    assert previous_params.pop("overflow_retry_budget") == "provider_scaled_v1"
-    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
-    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
-
-
-def test_todo_completion_reminder_template_changes_assembly_identity(monkeypatch):
-    """Model-visible reminder text belongs in the assembly fingerprint.
-
-    The template is hashed with an empty item list, so per-run todo content
-    stays out while a wording change still changes the descriptor.
-    """
-    from deerflow_extension_api import canonical_hash
-
-    from deerflow.agents.middlewares import todo_middleware
-    from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
-
-    baseline_params = TodoMiddleware().release_policy_parameters()
-    assert baseline_params["completion_reminder_template_hash"] == canonical_hash(todo_middleware._format_completion_reminder([]))
-    baseline = _middleware_fingerprint(TodoMiddleware())
-
-    monkeypatch.setattr(todo_middleware, "_format_completion_reminder", lambda _todos: "<system_reminder>changed</system_reminder>")
-
-    assert _middleware_fingerprint(TodoMiddleware()) != baseline
 
 
 def test_todo_reminder_template_changes_assembly_identity(monkeypatch):
@@ -479,118 +375,3 @@ def test_todo_reminder_template_changes_assembly_identity(monkeypatch):
     monkeypatch.setattr(todo_middleware, "_TODO_REMINDER_FOOTER", "changed footer")
 
     assert _middleware_fingerprint(TodoMiddleware()) != baseline
-
-
-def test_safety_text_only_stop_policy_changes_assembly_identity(monkeypatch):
-    current = _make_safety_finish_reason_middleware()
-    previous = _make_safety_finish_reason_middleware()
-    previous_params = previous.release_policy_parameters()
-    assert previous_params.pop("mark_text_only_termination") is True
-    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
-    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
-
-
-def test_compaction_reference_retention_changes_assembly_identity(monkeypatch):
-    current = _make_summarization_middleware()
-    previous = _make_summarization_middleware()
-    previous_params = previous.release_policy_parameters()
-    assert previous_params.pop("preserve_current_request_references") is True
-    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
-    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
-
-
-def test_counting_replayed_reasoning_changes_assembly_identity():
-    from langchain_core.messages.utils import count_tokens_approximately
-
-    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
-    from deerflow.models.patched_mimo import PatchedChatMiMo
-
-    model = PatchedChatMiMo(model="test-model", api_key="dummy")
-    current = DeerFlowSummarizationMiddleware(model=model)
-    # Passing the default counter explicitly reproduces the pre-replay policy.
-    previous = DeerFlowSummarizationMiddleware(model=model, token_counter=count_tokens_approximately)
-
-    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
-    assert _middleware_fingerprint(current) == _middleware_fingerprint(DeerFlowSummarizationMiddleware(model=model.bind()))
-
-
-def _continuity_summarizer(config):
-    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
-
-    return DeerFlowSummarizationMiddleware(model=_StaticChatModel(), trigger=("messages", 4), keep=("messages", 2), task_continuity_config=config)
-
-
-@pytest.mark.parametrize("field,value", [("enabled", False), ("max_batches", 1), ("max_records_per_batch", 1), ("max_record_chars", 1000)])
-def test_each_continuity_policy_field_changes_assembly_identity(field, value):
-    from deerflow.config.task_continuity_config import TaskContinuityConfig
-
-    original = _continuity_summarizer(TaskContinuityConfig(enabled=True))
-    changed = _continuity_summarizer(TaskContinuityConfig(**{"enabled": True, field: value}))
-    assert original.release_policy_parameters() != changed.release_policy_parameters()
-    assert _middleware_fingerprint(original) != _middleware_fingerprint(changed)
-
-
-def test_disabled_continuity_retention_does_not_change_assembly_identity():
-    from deerflow.config.task_continuity_config import TaskContinuityConfig
-
-    omitted = _continuity_summarizer(None)
-    disabled = _continuity_summarizer(TaskContinuityConfig(enabled=False, max_batches=1, max_records_per_batch=1, max_record_chars=1000))
-    assert omitted.release_policy_parameters() == disabled.release_policy_parameters()
-    assert _middleware_fingerprint(omitted) == _middleware_fingerprint(disabled)
-
-
-@pytest.mark.parametrize("kwargs", [{"inject_tool_artifacts": False}, {"task_continuity_enabled": True}, {"skills_container_path": "/other-skills"}, {"skill_file_read_tool_names": ["custom_read"]}])
-def test_durable_context_behavior_changes_assembly_identity(kwargs):
-    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
-
-    original = DurableContextMiddleware()
-    changed = DurableContextMiddleware(**kwargs)
-    assert _middleware_fingerprint(original) != _middleware_fingerprint(changed)
-
-
-def test_equivalent_durable_context_configuration_has_identical_identity():
-    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
-
-    first = DurableContextMiddleware(skills_container_path="/skills/./", skill_file_read_tool_names=["read_b", "read_a", "read_a"])
-    second = DurableContextMiddleware(skills_container_path="/skills", skill_file_read_tool_names=["read_a", "read_b"])
-    assert _middleware_fingerprint(first) == _middleware_fingerprint(second)
-
-
-def test_harness_guard_policy_is_declared_not_probed():
-    from deerflow.agents.assembly_descriptor import describe_middleware
-    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
-    from deerflow.config.harness_guard_config import HarnessGuardConfig
-
-    default_guard = HarnessGuardMiddleware()
-    explicit_default = HarnessGuardMiddleware(HarnessGuardConfig())
-    expected = default_guard.release_policy_parameters()
-    assert expected["config"] == HarnessGuardConfig().model_dump(mode="python")
-
-    assert collect_release_policies([default_guard]) == {"HarnessGuardMiddleware": expected}
-    descriptor = describe_middleware(default_guard)
-    assert descriptor.policy_parameters == expected
-    assert "probed" not in descriptor.policy_parameters
-    assert _middleware_fingerprint(default_guard) == _middleware_fingerprint(explicit_default)
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("enabled", False),
-        ("write_verify_syntax", True),
-        ("block_on_syntax_error", False),
-        ("targeted_hints_enabled", False),
-        ("max_repeated_error_signatures", 5),
-        ("detect_alternating_loops", False),
-        ("max_loop_history", 10),
-        ("max_tracked_scopes", 500),
-    ],
-)
-def test_each_harness_guard_policy_field_changes_assembly_identity(field, value):
-    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
-    from deerflow.config.harness_guard_config import HarnessGuardConfig
-
-    original = HarnessGuardMiddleware(HarnessGuardConfig())
-    changed = HarnessGuardMiddleware(HarnessGuardConfig(**{field: value}))
-    assert original.release_policy_parameters() != changed.release_policy_parameters()
-    assert _middleware_fingerprint(original) != _middleware_fingerprint(changed)

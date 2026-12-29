@@ -19,8 +19,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from deerflow.community import url_safety
-from deerflow.community.infoquest import infoquest_client as infoquest_module
 from deerflow.community.infoquest.infoquest_client import InfoQuestClient
 
 NON_PUBLIC_URLS: list[Any] = [
@@ -64,10 +62,6 @@ def _clean(field: str, url: Any) -> list[dict]:
     if field == "top_stories":
         return InfoQuestClient.clean_results(_envelope(top_stories={"items": [{"url": url, "title": "Row", "source": "wire"}]}))
     return InfoQuestClient.clean_results(_envelope(organic=[{"url": url, "title": "Row"}]))
-
-
-def test_client_uses_the_shared_owner_without_a_local_copy():
-    assert infoquest_module._safe_public_url is url_safety.safe_public_result_url
 
 
 @pytest.mark.parametrize("field", ["organic", "images_results", "top_stories"])

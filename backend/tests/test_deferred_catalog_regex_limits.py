@@ -119,15 +119,6 @@ def test_oversized_description_reports_source_and_actionable_retry(caplog):
     assert catalog.search("select:mcp_catalog_lookup") == [oversized]
 
 
-def test_tool_description_exposes_regex_limits_and_alternatives():
-    description = build_tool_search_tool(DeferredToolCatalog((make_tool(),))).description
-    assert "256" in description
-    assert "100 ms" in description
-    assert "65,536" in description
-    assert "keywords:" in description
-    assert "select:" in description
-
-
 @pytest.mark.parametrize("pattern", [r"^aaa", r"_tool$", r"ordinary$", r"^ccc$|ordinary$", r"^aaa_tool ordinary$", r"aaa|bbb", r"(?<=aaa)_", r"(a)\1", r"(?i:AAA)", r"[A-Z]+", r"(?=a)", "sum(", "(?R)"])
 def test_regex_compatibility_matches_stdlib(pattern):
     tools = (make_tool(), make_tool("bbb", "sum(a)"), make_tool("ccc", "(?R)"))

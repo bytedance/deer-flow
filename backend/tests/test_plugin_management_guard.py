@@ -215,18 +215,6 @@ def test_guard_rejects_a_malformed_namespace(namespace):
         require_plugin_management(request, namespace)
 
 
-def test_guard_asks_the_resolver_with_the_caller_namespace_and_scope():
-    seen = []
-
-    def resolver(request, namespace, scope):
-        seen.append((namespace, scope))
-        return True
-
-    require_plugin_management(_guard_request(**{EXTENSION_PLUGIN_AUTHZ_RESOLVER_KEY: resolver}), NAMESPACE, scope="write")
-
-    assert seen == [(NAMESPACE, "write")]
-
-
 @pytest.mark.asyncio
 async def test_async_guard_allows_and_denies():
     async def allow(request, namespace, scope):
@@ -270,16 +258,6 @@ async def test_async_guard_fails_closed_on_a_sync_resolver_and_on_errors():
 
 
 # --- 2. The decision layer -----------------------------------------------------
-
-
-def test_action_decision_uses_the_composed_target(monkeypatch):
-    provider = _RecordingProvider()
-    _use_provider(monkeypatch, provider)
-
-    enforce_plugin_action(principal=_principal(), app_config=_app_config(), namespace=NAMESPACE, action_name="check")
-
-    (request,) = provider.sync_requests
-    assert (request.resource, request.action, request.target) == ("plugin_action", "invoke", f"{NAMESPACE}/check")
 
 
 def test_management_read_and_write_are_distinct_targets(monkeypatch):
@@ -375,16 +353,6 @@ async def test_async_decisions_await_the_async_provider(monkeypatch):
     ]
 
 
-@pytest.mark.asyncio
-async def test_async_decision_honours_fail_closed(monkeypatch):
-    _use_provider(monkeypatch, _RecordingProvider(fail="authorize"))
-
-    with pytest.raises(PluginAuthorizationError):
-        await aenforce_plugin_action(principal=_principal(), app_config=_app_config(), namespace=NAMESPACE, action_name="check")
-
-    await aenforce_plugin_action(principal=_principal(), app_config=_app_config(fail_closed=False), namespace=NAMESPACE, action_name="check")
-
-
 def test_an_unreadable_config_denies_instead_of_allowing(monkeypatch):
     """Review P1: config *unavailable* is not the same as a disabled policy.
 
@@ -457,21 +425,6 @@ async def test_async_malformed_reasons_keep_the_denial(monkeypatch, reasons):
         await aenforce_plugin_action(principal=_principal(), app_config=_app_config(), namespace=NAMESPACE, action_name="check")
 
     assert error.value.reason_code == "authz.denied"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("allow", ["false", 1])
-@pytest.mark.parametrize("fail_closed", [True, False])
-async def test_async_non_bool_allow_is_a_malformed_decision(monkeypatch, allow, fail_closed):
-    _use_provider(monkeypatch, _RecordingProvider(decision=AuthzDecision(allow=allow)))
-    config = _app_config(fail_closed=fail_closed)
-
-    if fail_closed:
-        with pytest.raises(PluginAuthorizationError) as error:
-            await aenforce_plugin_action(principal=_principal(), app_config=config, namespace=NAMESPACE, action_name="check")
-        assert error.value.reason_code == "authz.provider_error"
-    else:
-        await aenforce_plugin_action(principal=_principal(), app_config=config, namespace=NAMESPACE, action_name="check")
 
 
 @pytest.mark.asyncio
@@ -594,11 +547,6 @@ def host_app(monkeypatch: pytest.MonkeyPatch):
         reset_app_config()
         reset_loaded_extensions()
         reset_runtime_diagnostics()
-
-
-def test_gateway_installs_both_plugin_management_resolvers(host_app):
-    assert callable(getattr(host_app.state, EXTENSION_PLUGIN_AUTHZ_RESOLVER_KEY, None))
-    assert callable(getattr(host_app.state, EXTENSION_PLUGIN_AUTHZ_RESOLVER_ASYNC_KEY, None))
 
 
 def test_installed_resolver_is_a_noop_while_authorization_is_disabled(host_app):

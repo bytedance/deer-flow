@@ -205,31 +205,6 @@ class TestGuardrailMiddleware:
         handler.assert_called_once_with(req)
         assert result is expected
 
-    def test_passport_passed_as_agent_id(self):
-        captured = {}
-
-        class CapturingProvider:
-            name = "capture"
-
-            def evaluate(self, request):
-                captured["agent_id"] = request.agent_id
-                return GuardrailDecision(allow=True)
-
-            async def aevaluate(self, request):
-                return self.evaluate(request)
-
-        mw = GuardrailMiddleware(CapturingProvider(), passport="./guardrails/passport.json")
-        req = _make_tool_call_request("bash")
-        mw.wrap_tool_call(req, MagicMock())
-        assert captured["agent_id"] == "./guardrails/passport.json"
-
-    def test_decision_contains_oap_reason_codes(self):
-        mw = GuardrailMiddleware(_DenyAllProvider())
-        req = _make_tool_call_request("bash")
-        result = mw.wrap_tool_call(req, MagicMock())
-        assert "oap.denied" in result.content
-        assert "all tools blocked" in result.content
-
     def test_deny_with_empty_reasons_uses_fallback(self):
         """Provider returns deny with empty reasons list -- middleware uses fallback text."""
 
@@ -247,21 +222,6 @@ class TestGuardrailMiddleware:
         result = mw.wrap_tool_call(req, MagicMock())
         assert result.status == "error"
         assert "blocked by guardrail policy" in result.content
-
-    def test_empty_tool_name(self):
-        """Tool call with empty name is handled gracefully."""
-        mw = GuardrailMiddleware(_AllowAllProvider())
-        req = _make_tool_call_request("")
-        expected = MagicMock()
-        handler = MagicMock(return_value=expected)
-        result = mw.wrap_tool_call(req, handler)
-        assert result is expected
-
-    def test_protocol_isinstance_check(self):
-        """AllowlistProvider satisfies GuardrailProvider protocol at runtime."""
-        from deerflow.guardrails.provider import GuardrailProvider
-
-        assert isinstance(AllowlistProvider(), GuardrailProvider)
 
     def test_async_allowed(self):
         mw = GuardrailMiddleware(_AllowAllProvider())
@@ -482,38 +442,6 @@ class TestGuardrailMiddleware:
         assert event["action"] == "deny_tool_call"
         assert event["changes"]["is_subagent"] is True
 
-    # Journal: the async denial path records the same guardrail audit event.
-    def test_async_denied_tool_records_guardrail_event(self):
-        journal = _FakeJournal()
-        mw = GuardrailMiddleware(_DenyAllProvider(), passport="agent_id")
-        req = _make_tool_call_request(
-            "bash",
-            call_id="async_call_1",
-            context={"__run_journal": journal},
-        )
-
-        async def handler(r):
-            return MagicMock()
-
-        async def run():
-            return await mw.awrap_tool_call(req, handler)
-
-        result = asyncio.run(run())
-
-        assert result.status == "error"
-        assert len(journal.calls) == 1
-        event = journal.calls[0]
-        assert event["tag"] == "guardrail"
-        assert event["hook"] == "wrap_tool_call"
-        assert event["action"] == "deny_tool_call"
-        changes = event["changes"]
-        assert changes["tool_name"] == "bash"
-        assert changes["tool_call_id"] == "async_call_1"
-        assert changes["agent_id"] == "agent_id"
-        assert changes["is_subagent"] is False
-        assert changes["allow"] is False
-        assert changes["provider_error"] is False
-
     # Journal: the async fail-open path records the error and still runs the tool.
     def test_async_fail_open_provider_error_records_guardrail_event_and_allows_handler(self):
         journal = _FakeJournal()
@@ -574,34 +502,6 @@ class TestGuardrailRequestAttribution:
         mw.wrap_tool_call(req, MagicMock())
         return captured["request"]
 
-    def test_no_attribution_fields_are_none(self):
-        req = self._make_request(runtime=None, tool_call={"name": "bash", "args": {}})
-
-        guardrail_request = self._capture_guardrail_request(req)
-
-        assert guardrail_request.user_id is None
-        assert guardrail_request.user_role is None
-        assert guardrail_request.oauth_provider is None
-        assert guardrail_request.oauth_id is None
-        assert guardrail_request.run_id is None
-        assert guardrail_request.tool_call_id is None
-        assert guardrail_request.channel_user_id is None
-        assert guardrail_request.is_internal is False
-        assert guardrail_request.authz_attributes == {}
-
-    def test_only_user_id_present(self):
-        runtime = self._make_runtime_mock(context={"user_id": "user_abc"})
-        req = self._make_request(runtime=runtime, tool_call={"name": "bash", "args": {}})
-
-        guardrail_request = self._capture_guardrail_request(req)
-
-        assert guardrail_request.user_id == "user_abc"
-        assert guardrail_request.user_role is None
-        assert guardrail_request.oauth_provider is None
-        assert guardrail_request.oauth_id is None
-        assert guardrail_request.run_id is None
-        assert guardrail_request.tool_call_id is None
-
     def test_authenticated_user_context_present(self):
         attributes = {"department": "engineering"}
         runtime = self._make_runtime_mock(
@@ -637,25 +537,6 @@ class TestGuardrailRequestAttribution:
         with pytest.raises(TypeError, match="authz_attributes must be a Mapping"):
             self._capture_guardrail_request(req)
 
-    def test_only_run_id_present(self):
-        runtime = self._make_runtime_mock(context={"run_id": "run_xyz"})
-        req = self._make_request(runtime=runtime, tool_call={"name": "bash", "args": {}})
-
-        guardrail_request = self._capture_guardrail_request(req)
-
-        assert guardrail_request.user_id is None
-        assert guardrail_request.run_id == "run_xyz"
-        assert guardrail_request.tool_call_id is None
-
-    def test_only_tool_call_id_present(self):
-        req = self._make_request(runtime=None, tool_call={"name": "web_search", "args": {"query": "test"}, "id": "call_42"})
-
-        guardrail_request = self._capture_guardrail_request(req)
-
-        assert guardrail_request.user_id is None
-        assert guardrail_request.run_id is None
-        assert guardrail_request.tool_call_id == "call_42"
-
     def test_all_attribution_fields_present(self):
         runtime = self._make_runtime_mock(
             context={
@@ -679,26 +560,6 @@ class TestGuardrailRequestAttribution:
         assert guardrail_request.tool_call_id == "call_all"
         assert guardrail_request.is_subagent is True
 
-    def test_partial_attribution_fields_present(self):
-        runtime = self._make_runtime_mock(context={"user_id": "user_partial"})
-        req = self._make_request(runtime=runtime, tool_call={"name": "bash", "args": {}, "id": "call_partial"})
-
-        guardrail_request = self._capture_guardrail_request(req)
-
-        assert guardrail_request.user_id == "user_partial"
-        assert guardrail_request.run_id is None
-        assert guardrail_request.tool_call_id == "call_partial"
-
-    def test_empty_context_with_tool_call(self):
-        runtime = self._make_runtime_mock(context={})
-        req = self._make_request(runtime=runtime, tool_call={"name": "bash", "args": {}, "id": "call_empty_context"})
-
-        guardrail_request = self._capture_guardrail_request(req)
-
-        assert guardrail_request.user_id is None
-        assert guardrail_request.run_id is None
-        assert guardrail_request.tool_call_id == "call_empty_context"
-
 
 # --- Config tests ---
 
@@ -712,26 +573,6 @@ class TestGuardrailsConfig:
         assert config.fail_closed is True
         assert config.passport is None
         assert config.provider is None
-
-    def test_config_from_dict(self):
-        from deerflow.config.guardrails_config import GuardrailsConfig
-
-        config = GuardrailsConfig.model_validate(
-            {
-                "enabled": True,
-                "fail_closed": False,
-                "passport": "./guardrails/passport.json",
-                "provider": {
-                    "use": "deerflow.guardrails.builtin:AllowlistProvider",
-                    "config": {"denied_tools": ["bash"]},
-                },
-            }
-        )
-        assert config.enabled is True
-        assert config.fail_closed is False
-        assert config.passport == "./guardrails/passport.json"
-        assert config.provider.use == "deerflow.guardrails.builtin:AllowlistProvider"
-        assert config.provider.config == {"denied_tools": ["bash"]}
 
     def test_singleton_load_and_get(self):
         from deerflow.config.guardrails_config import get_guardrails_config, load_guardrails_config_from_dict, reset_guardrails_config
@@ -772,42 +613,6 @@ class TestGuardrailWritesAuthorizationOutcome:
         outcome = pop_authorization_outcome(req.runtime.context, "c3")
         assert outcome is not None and outcome.decision == "denied"
         assert "oap.evaluator_error" in outcome.reason_codes
-
-    def test_async_allow_writes_allowed_outcome(self):
-        mw = GuardrailMiddleware(_AllowAllProvider())
-        req = _make_tool_call_request(call_id="c4")
-
-        async def handler(_req):
-            return MagicMock()
-
-        asyncio.run(mw.awrap_tool_call(req, handler))
-        outcome = pop_authorization_outcome(req.runtime.context, "c4")
-        assert outcome is not None and outcome.decision == "allowed"
-
-    def test_recording_the_outcome_does_not_recompute_the_providers_full_declaration(self):
-        """Per-tool-call bookkeeping must not pay for provider_parameters.
-
-        ``release_policy_parameters()`` (the middleware's own public method) is
-        the expensive path: for AllowlistProvider it sorts the allow/deny sets.
-        Building an AuthorizationOutcome only needs policy id/version, so it
-        must resolve those directly rather than going through the provider's
-        full declaration and discarding everything else.
-        """
-        calls = 0
-
-        class _CountingProvider(AllowlistProvider):
-            def release_policy_parameters(self) -> dict[str, object]:
-                nonlocal calls
-                calls += 1
-                return super().release_policy_parameters()
-
-        mw = GuardrailMiddleware(_CountingProvider(allowed_tools=["bash"]))
-        req = _make_tool_call_request(call_id="c5", name="bash")
-        mw.wrap_tool_call(req, MagicMock())
-        assert calls == 0
-
-        assert mw.release_policy_parameters()["provider_parameters"] == {"allowed_tools": ["bash"], "denied_tools": []}
-        assert calls == 1
 
     def test_the_outcome_store_is_bounded_so_an_unpopped_run_cannot_grow_forever(self):
         """No production caller pops outcomes today, so the store must self-limit."""

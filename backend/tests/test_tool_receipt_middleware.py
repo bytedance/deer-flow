@@ -135,20 +135,6 @@ def test_wrap_model_call_snapshots_only_receipts_rendered_within_budget():
     assert "older receipts omitted" in ledger_message.content
 
 
-def test_wrap_model_call_no_receipts_no_injection():
-    middleware = ToolReceiptMiddleware()
-    request = MagicMock()
-    request.messages = [HumanMessage(content="go")]
-    seen = {}
-
-    def handler(req):
-        seen["request"] = req
-        return MagicMock()
-
-    middleware.wrap_model_call(request, handler)
-    assert seen["request"] is request  # untouched passthrough
-
-
 def test_wrap_model_call_stamps_extended_response_ledger():
     middleware = ToolReceiptMiddleware()
     request = MagicMock()

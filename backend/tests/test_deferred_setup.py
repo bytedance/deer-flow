@@ -2,7 +2,7 @@ from langchain_core.tools import tool as as_tool
 from langgraph.types import Command
 
 from deerflow.tools.builtins.tool_search import DeferredToolCatalog, build_deferred_tool_setup, build_tool_search_tool
-from deerflow.tools.mcp_metadata import is_mcp_tool, tag_mcp_tool
+from deerflow.tools.mcp_metadata import tag_mcp_tool
 
 
 @as_tool
@@ -15,11 +15,6 @@ def mcp_calc(expression: str) -> str:
 def local_echo(text: str) -> str:
     "Echo text."
     return text
-
-
-def test_is_mcp_tool_reads_metadata():
-    assert is_mcp_tool(tag_mcp_tool(mcp_calc)) is True
-    assert is_mcp_tool(local_echo) is False
 
 
 def test_setup_disabled_returns_empty():

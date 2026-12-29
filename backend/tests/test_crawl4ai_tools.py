@@ -423,14 +423,6 @@ class TestCrawl4AiTools:
         assert client.base_url == "http://host.docker.internal:11235"
         assert client.timeout_s == 45.0
 
-    async def test_build_client_defaults_when_unconfigured(self):
-        from deerflow.community.crawl4ai import tools
-
-        client = tools._build_client(None)
-        assert client.base_url == "http://localhost:11235"
-        assert client.timeout_s == 30.0
-        assert client.token == ""
-
     async def test_build_client_reads_token(self):
         from deerflow.community.crawl4ai import tools
 

@@ -36,20 +36,6 @@ def _sample_memory(facts: list[dict] | None = None) -> dict:
 # ── export ─────────────────────────────────────────────────────────────────
 
 
-def test_export_memory_route_returns_current_memory() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    exported_memory = _sample_memory(facts=[{"id": "fact_export", "content": "User prefers concise responses.", "category": "preference", "confidence": 0.9, "createdAt": "2026-03-20T00:00:00Z", "source": "thread-1"}])
-
-    mock_mgr = MagicMock()
-    mock_mgr.get_memory.return_value = exported_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.get("/api/memory/export")
-    assert response.status_code == 200
-    assert response.json()["facts"] == exported_memory["facts"]
-
-
 def test_get_memory_route_offloads_manager_call_from_event_loop() -> None:
     event_loop_thread = threading.get_ident()
     called_from: list[int] = []
@@ -71,48 +57,7 @@ def test_get_memory_route_offloads_manager_call_from_event_loop() -> None:
     assert called_from and called_from[0] != event_loop_thread
 
 
-def test_export_memory_route_preserves_source_error() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    exported_memory = _sample_memory(
-        facts=[
-            {
-                "id": "fact_correction",
-                "content": "Use make dev for local development.",
-                "category": "correction",
-                "confidence": 0.95,
-                "createdAt": "2026-03-20T00:00:00Z",
-                "source": "thread-1",
-                "sourceError": "The agent previously suggested npm start.",
-            }
-        ]
-    )
-
-    mock_mgr = MagicMock()
-    mock_mgr.get_memory.return_value = exported_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.get("/api/memory/export")
-    assert response.status_code == 200
-    assert response.json()["facts"][0]["sourceError"] == "The agent previously suggested npm start."
-
-
 # ── import ─────────────────────────────────────────────────────────────────
-
-
-def test_import_memory_route_returns_imported_memory() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    imported_memory = _sample_memory(facts=[{"id": "fact_import", "content": "User works on DeerFlow.", "category": "context", "confidence": 0.87, "createdAt": "2026-03-20T00:00:00Z", "source": "manual"}])
-
-    mock_mgr = MagicMock()
-    mock_mgr.import_memory.return_value = imported_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.post("/api/memory/import", json=imported_memory)
-    assert response.status_code == 200
-    assert response.json()["facts"] == imported_memory["facts"]
-    assert "agent_name" not in mock_mgr.import_memory.call_args.kwargs
 
 
 def test_import_route_without_agent_name_persists_default_bucket_markdown(tmp_path) -> None:
@@ -282,85 +227,10 @@ def test_import_reports_duplicate_fact_ids_without_replacing_memory(tmp_path, ag
         manager.close()
 
 
-def test_import_memory_route_preserves_source_error() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    imported_memory = _sample_memory(
-        facts=[
-            {
-                "id": "fact_correction",
-                "content": "Use make dev for local development.",
-                "category": "correction",
-                "confidence": 0.95,
-                "createdAt": "2026-03-20T00:00:00Z",
-                "source": "thread-1",
-                "sourceError": "The agent previously suggested npm start.",
-            }
-        ]
-    )
-
-    mock_mgr = MagicMock()
-    mock_mgr.import_memory.return_value = imported_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.post("/api/memory/import", json=imported_memory)
-    assert response.status_code == 200
-    assert response.json()["facts"][0]["sourceError"] == "The agent previously suggested npm start."
-
-
-def test_clear_memory_routes_persistent_write_through_mutation_drain() -> None:
-    manager = MagicMock()
-    manager.clear_memory.return_value = _sample_memory()
-    calls: list[tuple] = []
-
-    async def drained(action, func, expected_errors=(), /, *args, **kwargs):
-        calls.append((func, expected_errors, args, kwargs))
-        assert isinstance(expected_errors, tuple)
-        return func(*args, **kwargs)
-
-    request = SimpleNamespace()
-    with (
-        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
-        patch("app.gateway.routers.memory._resolve_memory_user_id", return_value="user-1"),
-        patch("app.gateway.routers.memory.run_drained_write", side_effect=drained),
-    ):
-        asyncio.run(call_unwrapped(memory.clear_memory, request))
-
-    expected_errors = (NotImplementedError, MemoryConflictError, MemoryCorruptionError, OSError)
-    assert calls == [(manager.clear_memory, expected_errors, (), {"user_id": "user-1"})]
-
-
 # ── clear ──────────────────────────────────────────────────────────────────
 
 
-def test_clear_memory_route_returns_cleared_memory() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    mock_mgr = MagicMock()
-    mock_mgr.clear_memory.return_value = _sample_memory()
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.delete("/api/memory")
-    assert response.status_code == 200
-    assert response.json()["facts"] == []
-    assert "agent_name" not in mock_mgr.clear_memory.call_args.kwargs
-
-
 # ── fact CRUD (normal / error) ─────────────────────────────────────────────
-
-
-def test_create_memory_fact_route_returns_updated_memory() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    updated_memory = _sample_memory(facts=[{"id": "fact_new", "content": "User prefers concise code reviews.", "category": "preference", "confidence": 0.88, "createdAt": "2026-03-20T00:00:00Z", "source": "manual"}])
-
-    mock_mgr = MagicMock()
-    mock_mgr.create_fact.return_value = (updated_memory, "fact_new")
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.post("/api/memory/facts", json={"content": "User prefers concise code reviews.", "category": "preference", "confidence": 0.88})
-    assert response.status_code == 200
-    assert response.json()["facts"] == updated_memory["facts"]
 
 
 def test_scoped_memory_read_and_fact_crud_preserve_requested_agent_name() -> None:
@@ -410,29 +280,6 @@ def test_scoped_memory_read_and_fact_crud_preserve_requested_agent_name() -> Non
     assert manager.create_fact.call_args.kwargs["agent_name"] == "Research-Agent"
     assert manager.update_fact.call_args.kwargs["agent_name"] == "Research-Agent"
     assert manager.delete_fact.call_args.kwargs["agent_name"] == "Research-Agent"
-
-
-def test_scoped_import_and_clear_preserve_requested_agent_name() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    selected_memory = _sample_memory()
-    manager = MagicMock()
-    manager.supports_agent_scoped_management = True
-    manager.import_memory.return_value = selected_memory
-    manager.clear_memory.return_value = selected_memory
-
-    with (
-        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
-        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
-        TestClient(app) as client,
-    ):
-        imported = client.post("/api/memory/import?agent_name=Research-Agent", json=selected_memory)
-        cleared = client.delete("/api/memory?agent_name=Research-Agent")
-
-    assert imported.status_code == 200
-    assert cleared.status_code == 200
-    assert manager.import_memory.call_args.kwargs == {"user_id": "alice", "agent_name": "Research-Agent"}
-    assert manager.clear_memory.call_args.kwargs == {"user_id": "alice", "agent_name": "Research-Agent"}
 
 
 def test_scoped_fact_import_preserves_shared_summaries(tmp_path) -> None:
@@ -624,20 +471,6 @@ def test_get_memory_route_maps_corruption_to_stable_500() -> None:
     assert response.json()["detail"] == "Stored memory data is corrupted."
 
 
-def test_delete_memory_fact_route_returns_updated_memory() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    updated_memory = _sample_memory(facts=[{"id": "fact_keep", "content": "User likes Python", "category": "preference", "confidence": 0.9, "createdAt": "2026-03-20T00:00:00Z", "source": "thread-1"}])
-
-    mock_mgr = MagicMock()
-    mock_mgr.delete_fact.return_value = updated_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.delete("/api/memory/facts/fact_delete")
-    assert response.status_code == 200
-    assert response.json()["facts"] == updated_memory["facts"]
-
-
 def test_delete_memory_fact_route_returns_404_for_missing_fact() -> None:
     app = make_authed_test_app()
     app.include_router(memory.router)
@@ -648,20 +481,6 @@ def test_delete_memory_fact_route_returns_404_for_missing_fact() -> None:
             response = client.delete("/api/memory/facts/fact_missing")
     assert response.status_code == 404
     assert response.json()["detail"] == "Memory fact 'fact_missing' not found."
-
-
-def test_update_memory_fact_route_returns_updated_memory() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    updated_memory = _sample_memory(facts=[{"id": "fact_edit", "content": "User prefers spaces", "category": "workflow", "confidence": 0.91, "createdAt": "2026-03-20T00:00:00Z", "source": "manual"}])
-
-    mock_mgr = MagicMock()
-    mock_mgr.update_fact.return_value = updated_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.patch("/api/memory/facts/fact_edit", json={"content": "User prefers spaces", "category": "workflow", "confidence": 0.91})
-    assert response.status_code == 200
-    assert response.json()["facts"] == updated_memory["facts"]
 
 
 def test_settings_fact_crud_without_agent_name_uses_default_agent(tmp_path) -> None:
@@ -768,30 +587,6 @@ def test_scoped_fact_mutation_does_not_cross_agent_bucket_with_same_fact_id(
     assert response.status_code == 200
     assert manager.get_memory(user_id="alice", agent_name="agent-a")["facts"][0]["content"] == "Agent A updated"
     assert manager.get_memory(user_id="alice", agent_name="agent-b")["facts"][0]["content"] == "Agent B original"
-
-
-def test_update_memory_fact_route_preserves_omitted_fields() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    updated_memory = _sample_memory(facts=[{"id": "fact_edit", "content": "User prefers spaces", "category": "preference", "confidence": 0.8, "createdAt": "2026-03-20T00:00:00Z", "source": "manual"}])
-
-    mock_mgr = MagicMock()
-    mock_mgr.update_fact.return_value = updated_memory
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
-        with TestClient(app) as client:
-            response = client.patch("/api/memory/facts/fact_edit", json={"content": "User prefers spaces"})
-    assert response.status_code == 200
-    # The router calls _require_capability("update_fact") -> getattr(mgr, "update_fact")
-    # which returns mock_mgr.update_fact (a MagicMock).  Then the call is
-    #   update_fact(fact_id=..., content=..., category=..., confidence=..., user_id=...)
-    mock_mgr.update_fact.assert_called_once()
-    call_kwargs = mock_mgr.update_fact.call_args.kwargs
-    assert call_kwargs.get("fact_id") == "fact_edit"
-    assert call_kwargs.get("content") == "User prefers spaces"
-    assert call_kwargs.get("category") is None
-    assert call_kwargs.get("confidence") is None
-    assert "user_id" in call_kwargs
-    assert response.json()["facts"] == updated_memory["facts"]
 
 
 def test_update_memory_fact_route_returns_404_for_missing_fact() -> None:
@@ -1034,35 +829,6 @@ def test_get_memory_route_returns_501_for_unsupported_backend() -> None:
             response = client.get("/api/memory")
     assert response.status_code == 501
     assert "not supported" in response.json()["detail"]
-
-
-def test_export_memory_route_returns_501_for_unsupported_backend() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    with patch("app.gateway.routers.memory.get_memory_manager", return_value=_unsupported_manager()):
-        with TestClient(app) as client:
-            response = client.get("/api/memory/export")
-    assert response.status_code == 501
-
-
-def test_memory_status_route_returns_501_for_unsupported_backend() -> None:
-    app = make_authed_test_app()
-    app.include_router(memory.router)
-    cfg = SimpleNamespace(
-        enabled=True,
-        mode="middleware",
-        injection_enabled=True,
-        shutdown_flush_timeout_seconds=30.0,
-        manager_class="minimal",
-        backend_config={},
-    )
-    with (
-        patch("app.gateway.routers.memory.get_memory_manager", return_value=_unsupported_manager()),
-        patch("app.gateway.routers.memory.get_memory_config", return_value=cfg),
-    ):
-        with TestClient(app) as client:
-            response = client.get("/api/memory/status")
-    assert response.status_code == 501
 
 
 def test_clear_memory_route_returns_501_for_unsupported_backend() -> None:

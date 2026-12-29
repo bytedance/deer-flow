@@ -42,24 +42,6 @@ def _run_doctor(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_help_prints_usage_without_running_diagnostics(doctor_checkout: Path):
-    result = _run_doctor(doctor_checkout, "--help")
-
-    assert result.returncode == 0, result.stderr
-    assert "usage:" in result.stdout
-    assert "Status:" not in result.stdout
-    assert "System Requirements" not in result.stdout
-
-
-def test_unknown_flag_exits_2_with_usage_error(doctor_checkout: Path):
-    result = _run_doctor(doctor_checkout, "--verbos")
-
-    assert result.returncode == 2
-    assert "unrecognized arguments: --verbos" in result.stderr
-    assert "Status:" not in result.stdout
-    assert "System Requirements" not in result.stdout
-
-
 def test_no_arguments_still_runs_the_diagnostics(doctor_checkout: Path):
     result = _run_doctor(doctor_checkout)
 

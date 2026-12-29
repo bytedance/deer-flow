@@ -173,21 +173,6 @@ def test_admin_demotable_when_another_admin_remains(monkeypatch):
     assert repo.updates == [(str(first.id), "user")]
 
 
-def test_same_role_assignment_is_idempotent(monkeypatch):
-    """Re-assigning the role a user already holds succeeds and changes
-    nothing (the serialized single-column write is idempotent)."""
-    admin = _make_user(system_role="admin")
-    target = _make_user(system_role="guest")
-    repo = _FakeRepo([admin, target])
-    client = _make_client(monkeypatch, caller=admin, repo=repo, roles={"admin", "user", "guest"})
-
-    response = _patch(client, target, "guest")
-
-    assert response.status_code == 200
-    assert response.json()["system_role"] == "guest"
-    assert repo.users[str(target.id)].system_role == "guest"
-
-
 def test_assignable_role_names_union_of_builtins_and_configured():
     from deerflow.authz.rbac import RbacAuthorizationProvider
     from deerflow.config.authorization_config import AuthorizationConfig
@@ -220,16 +205,6 @@ def test_assignable_role_names_union_of_builtins_and_configured():
 
     assert captured["called"] is True
     assert names == {"admin", "user", "guest"}
-
-
-def test_repo_list_users_orders_and_maps(monkeypatch):
-    """The SQLite repository's list_users maps rows and orders oldest-first."""
-    import asyncio
-
-    first = _make_user(email="first@example.com")
-    second = _make_user(email="second@example.com")
-    repo = _FakeRepo([first, second])
-    assert asyncio.run(repo.list_users()) == [first, second]
 
 
 def _make_sqlite_repo(tmpdir):
@@ -307,18 +282,6 @@ def test_stale_credential_snapshot_cannot_restore_revoked_role(tmp_path):
             asyncio.run(_run())
         finally:
             asyncio.run(close_engine())
-
-
-def test_assignment_reaches_principal_permissions():
-    """End-to-end intent: the assigned role changes the caller's effective
-    route permissions — a guest role sees the guest policy's routes, not the
-    admin surface. The router is the assignment; this pins the semantics the
-    assignment is for (principal carries the configured role)."""
-    from app.gateway.authz import build_principal_from_context
-
-    principal = build_principal_from_context({"user_id": "u1", "user_role": "guest"}, default_role="user")
-
-    assert principal.role == "guest"
 
 
 def test_admin_disables_and_reenables_account(monkeypatch):

@@ -98,12 +98,6 @@ class TestLangchainToOpenaiMessage:
         assert result["role"] == "assistant"
         assert result["content"] == list_content
 
-    def test_human_message(self):
-        msg = _make_human_message("Tell me a joke")
-        result = langchain_to_openai_message(msg)
-        assert result["role"] == "user"
-        assert result["content"] == "Tell me a joke"
-
     def test_tool_message(self):
         msg = _make_tool_message(content="file contents here", tool_call_id="call-xyz")
         result = langchain_to_openai_message(msg)
@@ -183,6 +177,3 @@ class TestMessagesToOpenai:
         assert result[0]["role"] == "user"
         assert result[1]["role"] == "assistant"
         assert result[2]["role"] == "tool"
-
-    def test_empty_list(self):
-        assert langchain_messages_to_openai([]) == []

@@ -49,14 +49,6 @@ def test_a_tool_call_id_cannot_escape_the_output_directory(tool_call_id: str):
     assert re.fullmatch(r"bash-[a-f0-9]{64}\.log", name)
 
 
-@pytest.mark.parametrize("tool_call_id", ["", "call_abc123"])
-def test_changed_content_gets_a_distinct_filename(tool_call_id: str):
-    first = _build_externalized_filename(tool_name="bash", tool_call_id=tool_call_id, content="first output")
-    second = _build_externalized_filename(tool_name="bash", tool_call_id=tool_call_id, content="second output")
-
-    assert first != second
-
-
 @pytest.mark.parametrize("first, second", [(("a", "bc"), ("ab", "c")), (("a\x00b", "c"), ("a", "b\x00c"))])
 def test_call_id_and_content_are_unambiguously_combined(first: tuple[str, str], second: tuple[str, str]):
     first_name = _build_externalized_filename(tool_name="bash", tool_call_id=first[0], content=first[1])

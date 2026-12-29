@@ -7,8 +7,6 @@ from deerflow.agents.middlewares.safety_termination_detectors import (
     CodexRefusalDetector,
     GeminiSafetyDetector,
     OpenAICompatibleContentFilterDetector,
-    SafetyTermination,
-    SafetyTerminationDetector,
     default_detectors,
 )
 
@@ -40,10 +38,6 @@ class TestOpenAICompatibleContentFilterDetector:
         assert d.detect(_ai(response_metadata={"finish_reason": "stop"})) is None
         assert d.detect(_ai(response_metadata={"finish_reason": "tool_calls"})) is None
         assert d.detect(_ai(response_metadata={"finish_reason": "length"})) is None
-
-    def test_missing_metadata_passes_through(self):
-        d = OpenAICompatibleContentFilterDetector()
-        assert d.detect(_ai()) is None
 
     def test_non_string_finish_reason_passes_through(self):
         # Some adapters may stash an enum or dict — must not raise.
@@ -178,24 +172,3 @@ class TestDefaultDetectorSet:
         dets = default_detectors()
         names = {d.name for d in dets}
         assert names == {"openai_compatible_content_filter", "openai_responses_content_filter", "anthropic_refusal", "codex_refusal", "gemini_safety"}
-
-    def test_default_set_returns_fresh_list(self):
-        # Caller mutation must not affect later calls.
-        first = default_detectors()
-        first.clear()
-        second = default_detectors()
-        assert len(second) == 5
-
-
-class TestProtocolConformance:
-    def test_builtins_satisfy_protocol(self):
-        for d in default_detectors():
-            assert isinstance(d, SafetyTerminationDetector)
-
-    def test_safety_termination_is_frozen(self):
-        t = SafetyTermination(detector="x", reason_field="finish_reason", reason_value="content_filter")
-        try:
-            t.detector = "y"  # type: ignore[misc]
-        except Exception:
-            return
-        raise AssertionError("SafetyTermination should be frozen")

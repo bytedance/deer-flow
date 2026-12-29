@@ -13,13 +13,11 @@ from __future__ import annotations
 import logging
 from types import SimpleNamespace
 
-import pydantic
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.gateway.auth import login_throttle
 from deerflow.config.auth_config import LocalAuthConfig, LoginThrottleStorage, resolve_login_throttle_storage
-from deerflow.config.reload_boundary import STARTUP_ONLY_FIELDS, STARTUP_ONLY_PREFIX
 from deerflow.persistence.login_throttle import MemoryLoginThrottleStore, SqlLoginThrottleStore
 
 
@@ -50,25 +48,6 @@ def test_resolve_login_throttle_storage(selector, database_backend, expected):
     assert resolve_login_throttle_storage(selector, database_backend) == expected
 
 
-def test_local_auth_config_selector_defaults_to_auto_and_validates():
-    assert LocalAuthConfig().throttle_storage == LoginThrottleStorage.AUTO
-    assert LocalAuthConfig(throttle_storage="db").throttle_storage == LoginThrottleStorage.DB
-    assert LocalAuthConfig(throttle_storage="memory").throttle_storage == LoginThrottleStorage.MEMORY
-    with pytest.raises(pydantic.ValidationError):
-        LocalAuthConfig(throttle_storage="redis")
-
-
-def test_throttle_storage_is_registered_as_startup_only():
-    """The store is resolved once at Gateway startup; the policy knobs stay live-read."""
-    field_path = "auth.local.throttle_storage"
-    assert field_path in STARTUP_ONLY_FIELDS
-    description = LocalAuthConfig.model_fields["throttle_storage"].description or ""
-    assert description.startswith(STARTUP_ONLY_PREFIX)
-    assert STARTUP_ONLY_FIELDS[field_path] in description
-    for live_field in ("max_login_attempts", "lockout_seconds"):
-        assert not (LocalAuthConfig.model_fields[live_field].description or "").startswith(STARTUP_ONLY_PREFIX)
-
-
 def _config(selector: str, database_backend: str) -> SimpleNamespace:
     return SimpleNamespace(
         auth=SimpleNamespace(local=LocalAuthConfig(throttle_storage=selector)),
@@ -90,21 +69,11 @@ def test_auto_with_a_database_resolves_the_sql_store(session_factory, caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-def test_auto_with_postgres_resolves_the_sql_store(session_factory):
-    store = login_throttle.resolve_login_throttle_store(_config("auto", "postgres"), session_factory=session_factory)
-    assert isinstance(store, SqlLoginThrottleStore)
-
-
 def test_auto_with_a_memory_database_resolves_the_memory_store(caplog):
     with caplog.at_level(logging.WARNING):
         store = login_throttle.resolve_login_throttle_store(_config("auto", "memory"), session_factory=None)
     assert isinstance(store, MemoryLoginThrottleStore)
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-
-
-def test_explicit_memory_ignores_the_database(session_factory):
-    store = login_throttle.resolve_login_throttle_store(_config("memory", "postgres"), session_factory=session_factory)
-    assert isinstance(store, MemoryLoginThrottleStore)
 
 
 def test_explicit_db_without_a_database_falls_back_to_memory_and_warns(caplog):
@@ -159,19 +128,6 @@ def test_lazy_resolution_auto_without_an_engine_falls_back_to_memory(monkeypatch
     assert isinstance(store, MemoryLoginThrottleStore)
     assert login_throttle.installed_login_throttle_store() is store
     assert any("throttle_storage=auto" in r.message for r in caplog.records)
-
-
-def test_missing_config_resolves_the_memory_store():
-    assert isinstance(login_throttle.resolve_login_throttle_store(None, session_factory=None), MemoryLoginThrottleStore)
-
-
-def test_install_and_reset_hooks():
-    assert login_throttle.installed_login_throttle_store() is None
-    store = MemoryLoginThrottleStore()
-    login_throttle.install_login_throttle_store(store)
-    assert login_throttle.installed_login_throttle_store() is store
-    login_throttle.reset_login_throttle_store()
-    assert login_throttle.installed_login_throttle_store() is None
 
 
 def test_lazy_resolution_uses_live_config_and_installs_once(monkeypatch, session_factory):

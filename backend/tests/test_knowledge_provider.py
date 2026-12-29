@@ -19,7 +19,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.tool_config import ToolConfig
 from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
 from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult, sources_from_messages, tools
-from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL, get_knowledge_capabilities, search_provider
+from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL, search_provider
 from deerflow.runtime.serialization import serialize_channel_values_for_api
 
 
@@ -51,15 +51,6 @@ def install_provider(operations):
         assert registry.knowledge_provider("test", provider)
     set_loaded_extensions(registry.build())
     return provider
-
-
-def test_search_only_provider_needs_no_catalog_or_scoped_search():
-    provider = SimpleNamespace(capabilities=KnowledgeCapabilities(), search=AsyncMock())
-    registry = ExtensionRegistry()
-    with registry.attributed_to("test:install"):
-        registry.knowledge_provider("test", provider)
-    set_loaded_extensions(registry.build())
-    assert get_knowledge_capabilities(provider_config()).operations == {"search"}
 
 
 @pytest.mark.parametrize("operations", [{"search"}, {"search", "catalog"}])

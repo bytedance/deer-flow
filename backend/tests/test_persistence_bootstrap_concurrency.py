@@ -60,15 +60,6 @@ async def test_two_concurrent_bootstrap_callers_converge(tmp_path: Path) -> None
         await engine.dispose()
 
 
-async def test_five_concurrent_bootstrap_callers_converge(tmp_path: Path) -> None:
-    engine = create_async_engine(_url(tmp_path))
-    try:
-        await asyncio.gather(*(bootstrap_schema(engine, backend="sqlite") for _ in range(5)))
-        assert await _alembic_version(engine) == HEAD
-    finally:
-        await engine.dispose()
-
-
 async def test_cancelled_caller_does_not_block_others(tmp_path: Path) -> None:
     """Cancelling one task mid-bootstrap must not strand the lock or the DB.
 

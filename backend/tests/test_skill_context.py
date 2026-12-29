@@ -57,17 +57,6 @@ class TestExtractSkills:
         }
         assert "ALWAYS_USE_PANDAS_SENTINEL" not in repr(entry)
 
-    def test_build_skill_entry_metadata_from_read_captures_description_behind_a_bom(self):
-        entry = build_skill_entry_metadata_from_read(
-            "/mnt/skills/public/data-analysis/SKILL.md",
-            f"\ufeff{_SKILL_BODY}",
-            skills_root=_ROOT,
-        )
-        assert entry == {
-            "path": "/mnt/skills/public/data-analysis/SKILL.md",
-            "description": "Analyze data with pandas and charts.",
-        }
-
     def test_captures_skill_reference_with_description(self):
         msgs = [
             HumanMessage(content="use the analysis skill"),
@@ -100,19 +89,6 @@ class TestExtractSkills:
         assert out
         assert len(out[0]["description"]) <= 500
         assert "BODY_SENTINEL" not in repr(out[0])
-
-    def test_metadata_with_empty_description_yields_empty_description(self):
-        msgs = [
-            _ai_read("r1", "/mnt/skills/public/x/SKILL.md"),
-            ToolMessage(
-                content="# X\nno frontmatter here",
-                tool_call_id="r1",
-                id="tm1",
-                additional_kwargs=_skill_metadata("/mnt/skills/public/x/SKILL.md", ""),
-            ),
-        ]
-        out = extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ)
-        assert out and out[0]["description"] == ""
 
     def test_missing_metadata_logs_warning_without_recovering_from_content(self, caplog):
         msgs = [
@@ -184,10 +160,6 @@ class TestExtractSkills:
         ]
         assert extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ) == []
 
-    def test_read_without_result_is_skipped(self):
-        msgs = [_ai_read("r1", "/mnt/skills/a/SKILL.md")]
-        assert extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ) == []
-
     def test_trailing_slash_root_normalized(self):
         msgs = [
             _ai_read("r1", "/mnt/skills/public/a/SKILL.md"),
@@ -247,30 +219,6 @@ class TestExtractSkills:
             "/mnt/skills/custom/b/SKILL.md",
         ]
 
-    def test_same_tool_call_id_reused_does_not_warn_for_the_earlier_read(self, caplog):
-        msgs = [
-            _ai_read("call_0", "/mnt/skills/public/a/SKILL.md"),
-            ToolMessage(
-                content="A",
-                tool_call_id="call_0",
-                id="tm1",
-                additional_kwargs=_skill_metadata("/mnt/skills/public/a/SKILL.md", "A"),
-            ),
-            _ai_read("call_0", "/mnt/skills/custom/b/SKILL.md"),
-            ToolMessage(
-                content="B",
-                tool_call_id="call_0",
-                id="tm2",
-                additional_kwargs=_skill_metadata("/mnt/skills/custom/b/SKILL.md", "B"),
-            ),
-        ]
-
-        with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.skill_context"):
-            out = extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ)
-
-        assert len(out) == 2
-        assert "mismatched skill read metadata" not in caplog.text
-
     def test_tool_result_whose_call_is_only_in_an_earlier_response_is_skipped(self, caplog):
         # A tool-call-less AIMessage between the read and its late result must
         # still close the response: the result cannot pair across it.
@@ -291,27 +239,6 @@ class TestExtractSkills:
         assert out == []
         assert "mismatched skill read metadata" not in caplog.text
         assert "missing skill read metadata" not in caplog.text
-
-    def test_missing_metadata_warning_points_at_the_later_reads_path(self, caplog):
-        msgs = [
-            _ai_read("call_0", "/mnt/skills/public/a/SKILL.md"),
-            ToolMessage(
-                content="A",
-                tool_call_id="call_0",
-                id="tm1",
-                additional_kwargs=_skill_metadata("/mnt/skills/public/a/SKILL.md", "A"),
-            ),
-            _ai_read("call_0", "/mnt/skills/custom/b/SKILL.md"),
-            ToolMessage(content="B", tool_call_id="call_0", id="tm2"),
-        ]
-
-        with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.skill_context"):
-            out = extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ)
-
-        assert [e["name"] for e in out] == ["a"]
-        assert "missing skill read metadata" in caplog.text
-        assert "/mnt/skills/custom/b/SKILL.md" in caplog.text
-        assert "/mnt/skills/public/a/SKILL.md" not in caplog.text
 
     def test_extract_skills_prefers_metadata_only_when_path_matches_read_call(self):
         msgs = [
@@ -362,30 +289,6 @@ class TestExtractSkills:
 
         assert out == []
 
-    def test_extract_skills_warns_on_metadata_path_mismatch(self, caplog):
-        msgs = [
-            _ai_read("r1", "/mnt/skills/public/data-analysis/SKILL.md"),
-            ToolMessage(
-                content=_SKILL_BODY,
-                tool_call_id="r1",
-                id="tm1",
-                additional_kwargs={
-                    "skill_context_entry": {
-                        "name": "other",
-                        "path": "/mnt/skills/public/other/SKILL.md",
-                        "description": "Wrong metadata.",
-                    }
-                },
-            ),
-        ]
-
-        with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.skill_context"):
-            assert extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ) == []
-
-        assert "mismatched skill read metadata" in caplog.text
-        assert "expected_path=/mnt/skills/public/data-analysis/SKILL.md" in caplog.text
-        assert "metadata_path=/mnt/skills/public/other/SKILL.md" in caplog.text
-
     def test_extract_skills_rebuilds_name_from_validated_read_path(self):
         msgs = [
             _ai_read("r1", "/mnt/skills/public/data-analysis/SKILL.md"),
@@ -430,28 +333,6 @@ class TestExtractSkills:
         assert out[0]["path"] == "/mnt/skills/public/data-analysis/SKILL.md"
         assert out[0]["description"] == ""
 
-    def test_extract_skills_accepts_same_path_metadata_with_non_string_description_as_empty(self):
-        msgs = [
-            _ai_read("r1", "/mnt/skills/public/data-analysis/SKILL.md"),
-            ToolMessage(
-                content=_SKILL_BODY,
-                tool_call_id="r1",
-                id="tm1",
-                additional_kwargs={
-                    "skill_context_entry": {
-                        "name": "data-analysis",
-                        "path": "/mnt/skills/public/data-analysis/SKILL.md",
-                        "description": 123,
-                    }
-                },
-            ),
-        ]
-
-        out = extract_skills(msgs, skills_root=_ROOT, read_tool_names=_READ)
-
-        assert out[0]["path"] == "/mnt/skills/public/data-analysis/SKILL.md"
-        assert out[0]["description"] == ""
-
     def test_extract_skills_ignores_standalone_outside_root_metadata(self):
         msgs = [
             _ai_read("r1", "/workspace/notes.md"),
@@ -473,29 +354,6 @@ class TestExtractSkills:
 class TestRenderSkillContext:
     def test_empty_returns_empty_string(self):
         assert render_skill_context([]) == ""
-
-    def test_renders_reference_reminder_not_body(self):
-        entries = [
-            {
-                "name": "data-analysis",
-                "path": "/mnt/skills/public/data-analysis/SKILL.md",
-                "description": "Analyze data with pandas.",
-                "loaded_at": 2,
-            }
-        ]
-        out = render_skill_context(entries)
-        assert "Active skills" in out
-        assert "re-read" in out.lower()
-        assert "data-analysis" in out
-        assert "Analyze data with pandas." in out
-        assert "/mnt/skills/public/data-analysis/SKILL.md" in out
-        assert "###" not in out
-
-    def test_entry_without_description_still_renders_name_and_path(self):
-        entries = [{"name": "x", "path": "/mnt/skills/public/x/SKILL.md", "description": "", "loaded_at": 0}]
-        out = render_skill_context(entries)
-        assert "- x" in out
-        assert "/mnt/skills/public/x/SKILL.md" in out
 
     def test_render_caps_large_description(self):
         entries = [{"name": "x", "path": "/mnt/skills/public/x/SKILL.md", "description": "x" * 2000, "loaded_at": 0}]

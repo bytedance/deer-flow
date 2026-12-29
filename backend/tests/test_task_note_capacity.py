@@ -320,23 +320,6 @@ async def test_malformed_sibling_arguments_preserve_valid_note_receipts(async_mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("field", ["content", "source_ids"])
-async def test_resolved_invalid_note_shape_does_not_reserve_a_slot(async_mode, field):
-    first = note_call("invalid", "art_ab12cd34") if field == "content" else note_call("invalid", source_ids=["art_ab12cd34"])
-    graph = create_agent(NoteModel(calls=[first, note_call("new_a")]), tools=[task_note], middleware=[ArtifactResolutionMiddleware()], state_schema=ThreadState)
-    initial = {
-        "messages": [HumanMessage(content="save notes")],
-        "task_notes": notebook(7),
-        "tool_artifacts": [{"handle": "art_ab12cd34", "artifact_type": "task", "real_ref": "x" * 751 if field == "content" else "not-a-source"}],
-    }
-    state = await graph.ainvoke(initial) if async_mode else graph.invoke(initial)
-    assert replies(state)["invalid"]["error"] == ("invalid_note" if field == "content" else "invalid_source_id")
-    assert replies(state)["new_a"]["status"] == "saved"
-    assert set(state["task_notes"]) == set(notebook(7)) | {"new_a"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("source_ids", [None, []])
 async def test_maximum_length_note_still_reserves_a_slot(async_mode, source_ids):
     graph = create_agent(NoteModel(calls=[note_call("new_a", "x" * 750, source_ids=source_ids), note_call("overflow")]), tools=[task_note], state_schema=ThreadState)

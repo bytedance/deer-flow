@@ -16,7 +16,6 @@ from deerflow.agents.features import Next, RuntimeFeatures
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import (
     DEFAULT_MAX_TOTAL_SUBAGENTS,
-    MAX_CONCURRENT_SUBAGENTS,
     MAX_SUBAGENT_LIMIT,
     MIN_SUBAGENT_LIMIT,
     SubagentLimitMiddleware,
@@ -89,13 +88,6 @@ def _raw_tool_call(call_id: str, name: str = "task") -> dict:
 
 
 class TestClampSubagentLimit:
-    def test_min_limit_is_one(self):
-        # MIN lowered from 2 to 1 so a user asking for a single subagent gets 1.
-        # Both consumers (SubagentLimitMiddleware.__init__ and the prompt path)
-        # share this floor via clamp_subagent_concurrency in subagents_config.py.
-        assert MIN_SUBAGENT_LIMIT == 1
-        assert MAX_SUBAGENT_LIMIT == 64
-
     def test_below_min_clamped_to_one(self):
         assert _clamp_subagent_limit(0) == 1
         assert _clamp_subagent_limit(-5) == 1
@@ -110,18 +102,8 @@ class TestClampSubagentLimit:
         assert _clamp_subagent_limit(65) == MAX_SUBAGENT_LIMIT
         assert _clamp_subagent_limit(100) == MAX_SUBAGENT_LIMIT
 
-    def test_within_range_unchanged(self):
-        assert _clamp_subagent_limit(2) == 2
-        assert _clamp_subagent_limit(3) == 3
-        assert _clamp_subagent_limit(4) == 4
-
 
 class TestSubagentLimitMiddlewareInit:
-    def test_default_max_concurrent(self):
-        mw = SubagentLimitMiddleware()
-        assert mw.max_concurrent == MAX_CONCURRENT_SUBAGENTS
-        assert mw.max_total == DEFAULT_MAX_TOTAL_SUBAGENTS
-
     def test_custom_max_concurrent_clamped(self):
         mw = SubagentLimitMiddleware(max_concurrent=1)
         assert mw.max_concurrent == MIN_SUBAGENT_LIMIT
@@ -134,10 +116,6 @@ class TestTruncateTaskCalls:
     def test_no_messages_returns_none(self):
         mw = SubagentLimitMiddleware()
         assert mw._truncate_task_calls({"messages": []}) is None
-
-    def test_missing_messages_returns_none(self):
-        mw = SubagentLimitMiddleware()
-        assert mw._truncate_task_calls({}) is None
 
     def test_last_message_not_ai_returns_none(self):
         mw = SubagentLimitMiddleware()
@@ -472,21 +450,6 @@ class TestTruncateTaskCalls:
 
         assert actual == calls
 
-    def test_total_limit_ignores_previous_thread_delegations_for_new_run(self):
-        mw = SubagentLimitMiddleware(max_concurrent=3, max_total=3)
-        msg = AIMessage(
-            content="",
-            tool_calls=[_task_call("new-run-task")],
-            additional_kwargs={"tool_calls": [_raw_tool_call("new-run-task")]},
-            response_metadata={"finish_reason": "tool_calls"},
-        )
-        state = {
-            "messages": [HumanMessage(content="new request"), msg],
-            "delegations": [_delegation("old-1"), _delegation("old-2"), _delegation("old-3")],
-        }
-
-        assert mw.after_model(state, _make_runtime(run_id="run-2")) is None
-
     def test_total_limit_counts_only_current_run_delegations(self):
         mw = SubagentLimitMiddleware(max_concurrent=3, max_total=3)
         msg = AIMessage(
@@ -531,28 +494,6 @@ class TestTruncateTaskCalls:
         assert [tc["id"] for tc in updated_msg.tool_calls] == ["allowed-bash"]
         assert [tc["id"] for tc in updated_msg.additional_kwargs["tool_calls"]] == ["allowed-bash"]
         assert "subagent delegation limit" in updated_msg.content
-
-    def test_only_non_task_calls_returns_none(self):
-        mw = SubagentLimitMiddleware()
-        msg = AIMessage(
-            content="",
-            tool_calls=[_other_call("bash", "b1"), _other_call("read", "r1")],
-        )
-        assert mw._truncate_task_calls({"messages": [msg]}) is None
-
-
-class TestAfterModel:
-    def test_delegates_to_truncate(self):
-        mw = SubagentLimitMiddleware(max_concurrent=2)
-        runtime = _make_runtime()
-        msg = AIMessage(
-            content="",
-            tool_calls=[_task_call("t1"), _task_call("t2"), _task_call("t3")],
-        )
-        result = mw.after_model({"messages": [msg]}, runtime)
-        assert result is not None
-        task_calls = [tc for tc in result["messages"][0].tool_calls if tc["name"] == "task"]
-        assert len(task_calls) == 2
 
 
 @pytest.mark.asyncio

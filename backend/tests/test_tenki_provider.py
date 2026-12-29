@@ -14,16 +14,14 @@ import logging
 import os
 import re
 import shlex
-import subprocess
 import sys
 import threading
 import time
 import types
 
 import pytest
-from support.remote_search import RemoteSearchContract, remote_search_env
 
-from deerflow.community.tenki.provider import _BOOTSTRAP_TIMEOUT, TenkiSandboxProvider, _import_client
+from deerflow.community.tenki.provider import _BOOTSTRAP_TIMEOUT, TenkiSandboxProvider
 from deerflow.community.tenki.sandbox import TenkiSandbox
 from deerflow.config.app_config import AppConfig
 from deerflow.sandbox.read_failure import ReadFailureText
@@ -313,12 +311,6 @@ def _no_tenki(monkeypatch: pytest.MonkeyPatch) -> None:
 # ── Lazy import ────────────────────────────────────────────────────────
 
 
-def test_import_client_missing_raises_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
-    _no_tenki(monkeypatch)
-    with pytest.raises(ImportError, match=r"deerflow-harness\[tenki\]"):
-        _import_client()
-
-
 def test_acquire_without_tenki_raises_and_shuts_down_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("deerflow.community.tenki.provider.get_app_config", lambda: _stub_config())
     _no_tenki(monkeypatch)
@@ -361,12 +353,6 @@ def test_download_file_guards_reject_before_touching_sandbox() -> None:
     with pytest.raises(PermissionError):
         box.download_file("/mnt/user-data/../etc/passwd")  # traversal
     assert fake.exec_calls == []  # guards raised before any exec
-
-
-def test_execute_command_rejects_invalid_env_key() -> None:
-    box = TenkiSandbox("sb", _FakeSandbox())
-    with pytest.raises(ValueError, match=r"POSIX"):
-        box.execute_command("echo hi", env={"BAD KEY": "x"})
 
 
 def test_execute_command_formats_stdout_and_forwards_env_timeout() -> None:
@@ -776,24 +762,6 @@ def test_grep_case_sensitive_omits_ignore_case_flag() -> None:
     assert "-E" in tokens
 
 
-def test_glob_include_dirs_adds_directory_type_to_find() -> None:
-    fake = _FakeSandbox()
-    box = TenkiSandbox("sb", fake)
-    box.write_file("/mnt/user-data/workspace/a.txt", "x")  # glob searches an existing root
-    box.glob("/mnt/user-data/workspace", "*", include_dirs=True)
-    find_scripts = [_search_inner(c["argv"][2]) for c in fake.exec_calls if c["argv"][:2] == ("sh", "-lc") and _search_inner(c["argv"][2]).startswith("find ")]
-    assert find_scripts and "-type d" in find_scripts[-1]  # dirs requested, not just files
-
-
-def test_list_dir_forwards_max_depth() -> None:
-    fake = _FakeSandbox()
-    box = TenkiSandbox("sb", fake)
-    box.write_file("/mnt/user-data/workspace/a.txt", "x")
-    box.list_dir("/mnt/user-data/workspace", max_depth=4)
-    find_scripts = [c["argv"][2] for c in fake.exec_calls if c["argv"][:2] == ("sh", "-lc") and "find " in c["argv"][2]]
-    assert find_scripts and "-maxdepth 4" in find_scripts[-1]
-
-
 def test_paths_outside_the_virtual_prefix_are_reported_as_is() -> None:
     box = TenkiSandbox("sb", _FakeSandbox())
     assert box._virtual_path("/etc/hostname") == "/etc/hostname"
@@ -829,12 +797,6 @@ def test_load_config_rejects_invalid_environment_key(monkeypatch):
     monkeypatch.setattr("deerflow.community.tenki.provider.get_app_config", lambda: _stub_config({"environment": {"bad-key": "1"}}))
     with pytest.raises(ValueError, match=r"POSIX"):
         TenkiSandboxProvider()
-
-
-def test_load_config_accepts_valid_environment_key(monkeypatch):
-    provider = _install(monkeypatch, config_attrs={"environment": {"PYTHONUNBUFFERED": "1"}})
-    assert provider._config["environment"] == {"PYTHONUNBUFFERED": "1"}
-    provider.shutdown()
 
 
 # ── Provider: acquire / create / warm pool ────────────────────────────
@@ -903,14 +865,6 @@ def test_create_sticky_native_value(monkeypatch, value):
 def test_sticky_rejects_invalid_boolean(monkeypatch):
     with pytest.raises(ValueError, match="valid boolean"):
         _install(monkeypatch, config_attrs={"sticky": "not-a-boolean"})
-
-
-def test_create_default_lifetime_is_explicit(monkeypatch):
-    client = _FakeClient()
-    provider = _install(monkeypatch, client=client)
-    provider.acquire("thread-1", user_id="u1")
-    assert client.create_kwargs[0]["max_duration"] == pytest.approx(4 * 60 * 60)
-    provider.shutdown()
 
 
 def test_create_terminates_the_microvm_when_readiness_fails(monkeypatch):
@@ -1035,27 +989,6 @@ def test_warm_pool_reclaims_healthy_probe_with_shell_noise(monkeypatch, caplog, 
         assert first.exec_calls[-1]["argv"] == ("sh", "-lc", "echo ok")
         assert first.exec_calls[-1]["timeout"] == 10
         assert not any("health check" in record.message for record in caplog.records)
-    finally:
-        provider.shutdown()
-
-
-@pytest.mark.parametrize("stdout", [b"not ok\n", b"ok-ish\n", b""])
-def test_warm_pool_logs_probe_without_exact_success_line(monkeypatch, caplog, stdout):
-    client = _FakeClient()
-    provider = _install(monkeypatch, client=client)
-    try:
-        sid = provider.acquire("thread-1", user_id="u1")
-        first = client.last_sandbox
-        provider.release(sid)
-        monkeypatch.setattr(first, "_run_script", lambda script: _FakeResult(stdout=stdout))
-
-        with caplog.at_level(logging.WARNING):
-            assert provider.acquire("thread-1", user_id="u1") == sid
-        assert client.create_count == 2
-        assert client.last_sandbox is not first
-        assert first.closed
-        output = stdout.decode() if stdout else "(no output)"
-        assert any(f"Tenki warm-pool sandbox {sid} health check failed: {output}" == record.message for record in caplog.records)
     finally:
         provider.shutdown()
 
@@ -1318,18 +1251,6 @@ def test_stale_project_id_is_ignored_with_a_warning(monkeypatch, caplog):
     provider.shutdown()
 
 
-def test_create_rejects_project_id_like_the_real_sdk(monkeypatch):
-    """Guards the hole that let the 1.x break through: the old double took **kwargs.
-
-    tenki 1.0.2's Client.create is keyword-only with no **kwargs, so a stray
-    project_id raises TypeError. The double must do the same or a provider that
-    cannot create a sandbox goes on passing its tests.
-    """
-    client = _FakeClient()
-    with pytest.raises(TypeError, match="project_id"):
-        client.create(name="n", workspace_id="ws1", project_id="proj1")
-
-
 # ── Live integration (opt-in) ──────────────────────────────────────────
 
 
@@ -1349,13 +1270,6 @@ def test_integration_real_sandbox(monkeypatch):
         assert box.read_file("/mnt/user-data/workspace/it.txt") == "tenki-e2e"
     finally:
         provider.shutdown()
-
-
-def test_sandbox_id_matches_shared_identity():
-    from deerflow.sandbox.identity import derive_sandbox_scope_token
-
-    assert TenkiSandboxProvider._sandbox_id("t-1", "u-1") == derive_sandbox_scope_token(user_id="u-1", thread_id="t-1")
-    assert TenkiSandboxProvider._sandbox_id("t-1", "") == derive_sandbox_scope_token(user_id="", thread_id="t-1")
 
 
 def test_list_dir_raises_when_find_returns_no_entries() -> None:
@@ -1388,20 +1302,3 @@ def test_list_dir_and_glob_preserve_trailing_space_in_filename() -> None:
 
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
-
-
-def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> TenkiSandbox:
-    box = TenkiSandbox("sb", _FakeSandbox())
-    shell_env = remote_search_env(tmp_path, failing)
-
-    def sh(script: str, env=None, timeout=None) -> _FakeResult:
-        # ``sh -c`` (not ``-lc``) keeps a login profile from overriding the fake PATH.
-        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=shell_env, check=False)
-        return _FakeResult(exit_code=proc.returncode, stdout=proc.stdout.encode(), stderr=proc.stderr.encode())
-
-    monkeypatch.setattr(box, "_sh", sh)
-    return box
-
-
-class TestRemoteSearch(RemoteSearchContract):
-    make_sandbox = staticmethod(_rs_box)

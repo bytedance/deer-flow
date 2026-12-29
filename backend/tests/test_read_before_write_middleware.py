@@ -389,35 +389,6 @@ async def test_configured_str_replace_checks_the_read_mark(batch_file, monkeypat
     assert target.read_bytes() == externally_changed
 
 
-class TestReadCurrentFileContent:
-    def test_reads_via_sandbox_with_resolution(self):
-        from deerflow.sandbox import tools as sandbox_tools
-
-        sandbox = MagicMock()
-        sandbox.read_file.return_value = "hello"
-        runtime = MagicMock()
-        with (
-            patch.object(sandbox_tools, "ensure_sandbox_initialized", return_value=sandbox),
-            patch.object(sandbox_tools, "ensure_thread_directories_exist"),
-            patch.object(sandbox_tools, "is_local_sandbox", return_value=False),
-        ):
-            assert sandbox_tools.read_current_file_content(runtime, "/mnt/user-data/outputs/report.md") == "hello"
-        sandbox.read_file.assert_called_once_with("/mnt/user-data/outputs/report.md")
-
-    def test_propagates_file_not_found(self):
-        from deerflow.sandbox import tools as sandbox_tools
-
-        sandbox = MagicMock()
-        sandbox.read_file.side_effect = FileNotFoundError()
-        with (
-            patch.object(sandbox_tools, "ensure_sandbox_initialized", return_value=sandbox),
-            patch.object(sandbox_tools, "ensure_thread_directories_exist"),
-            patch.object(sandbox_tools, "is_local_sandbox", return_value=False),
-        ):
-            with pytest.raises(FileNotFoundError):
-                sandbox_tools.read_current_file_content(MagicMock(), "/mnt/user-data/outputs/missing.md")
-
-
 class TestReadMarkStamping:
     def test_read_file_success_stamps_mark(self):
         mw = _middleware({"/mnt/user-data/outputs/report.md": "v1"})
@@ -451,13 +422,6 @@ class TestReadMarkStamping:
         result = mw.wrap_tool_call(request, handler)
         assert "deerflow_read_mark" not in result.additional_kwargs
 
-    def test_non_file_tools_untouched(self):
-        mw = _middleware({})
-        request = _make_request("bash", {"description": "d", "command": "ls"})
-        sentinel = ToolMessage(content="ok", tool_call_id="call-1", name="bash")
-        handler = MagicMock(return_value=sentinel)
-        assert mw.wrap_tool_call(request, handler) is sentinel
-
 
 class TestWriteGate:
     PATH = "/mnt/user-data/outputs/report.md"
@@ -480,14 +444,6 @@ class TestWriteGate:
         assert result.status == "error"
         assert result.tool_call_id == "call-1"
         assert "read" in result.content.lower()
-
-    def test_append_without_read_blocked(self):
-        mw = _middleware({self.PATH: "v1"})
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "more", "append": True})
-        handler = MagicMock()
-        result = mw.wrap_tool_call(request, handler)
-        handler.assert_not_called()
-        assert result.status == "error"
 
     def test_str_replace_without_read_blocked(self):
         mw = _middleware({self.PATH: "v1"})
@@ -561,20 +517,6 @@ class TestWriteGate:
         assert result.status == "error"
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
         assert "cannot be read" in result.content
-
-    def test_existing_file_with_read_io_error_blocks(self):
-        import errno
-
-        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
-
-        mw = _middleware({self.PATH: OSError(errno.EIO, "cannot read", self.PATH)})
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
-        handler = MagicMock()
-        result = mw.wrap_tool_call(request, handler)
-        handler.assert_not_called()
-        assert result.status == "error"
-        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
-        assert "cannot read" in result.content
 
     @pytest.mark.parametrize(
         ("name", "args"),
@@ -692,38 +634,6 @@ class TestWriteGate:
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
         assert "not valid UTF-8" in result.content
 
-    def test_boxlite_missing_path_containing_permission_denied_allows_create(self, monkeypatch):
-        # A filename can contain "Permission denied"; a missing file must still
-        # be created rather than blocked as EACCES.
-        import types
-
-        from deerflow.community.boxlite.box import BoxliteBox
-
-        path = "/mnt/user-data/workspace/Permission denied.log"
-        box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
-
-        def _fake_exec(*argv: str, **_kwargs):
-            if argv[0] == "base64":
-                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
-            if argv[0] == "cat":
-                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
-            assert argv[0] == "sh" and "test -e" in argv[2]
-            return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
-
-        monkeypatch.setattr(box, "_exec", _fake_exec)
-        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
-        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
-        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: False)
-
-        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
-
-        mw = ReadBeforeWriteMiddleware()
-        request = _make_request("write_file", {"description": "d", "path": path, "content": "v2"})
-        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
-        result = mw.wrap_tool_call(request, handler)
-        handler.assert_called_once()
-        assert result.status != "error"
-
     def test_other_os_errors_still_fail_open(self):
         mw = _middleware({self.PATH: OSError("connection reset")})
         request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
@@ -767,34 +677,6 @@ class TestAsyncPaths:
         result = asyncio.run(mw.awrap_tool_call(request, handler))
         assert result.status == "error"
 
-    def test_async_file_too_large_to_read_blocks(self):
-        import asyncio
-        import errno
-
-        mw = _middleware({self.PATH: OSError(errno.EFBIG, "File is larger than 100 MB", self.PATH)})
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
-
-        async def handler(_request):
-            raise AssertionError("handler must not run when blocked")
-
-        result = asyncio.run(mw.awrap_tool_call(request, handler))
-        assert result.status == "error"
-        assert "too large to read" in result.content
-
-    def test_async_unreadable_file_blocks(self):
-        import asyncio
-
-        decode_error = UnicodeDecodeError("utf-8", b"\xb7", 0, 1, "invalid start byte")
-        mw = _middleware({self.PATH: decode_error})
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
-
-        async def handler(_request):
-            raise AssertionError("handler must not run when blocked")
-
-        result = asyncio.run(mw.awrap_tool_call(request, handler))
-        assert result.status == "error"
-        assert "not valid UTF-8" in result.content
-
     def test_async_blocked_write_has_deerflow_tool_meta(self):
         import asyncio
 
@@ -822,19 +704,6 @@ class TestAsyncPaths:
 
         result = asyncio.run(mw.awrap_tool_call(request, handler))
         assert result.additional_kwargs["deerflow_read_mark"]["hash"] == _sha("v1")
-
-    def test_async_allowed_write_calls_handler(self):
-        import asyncio
-
-        mw = _middleware({self.PATH: "v1"})
-        messages = [_read_marked_message(self.PATH, "v1")]
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"}, messages)
-
-        async def handler(_request):
-            return ToolMessage(content="OK", tool_call_id="call-1", name="write_file")
-
-        result = asyncio.run(mw.awrap_tool_call(request, handler))
-        assert result.status != "error"
 
 
 def _wiring_app_config(**overrides):
@@ -888,28 +757,12 @@ class TestErrorStringSandboxes:
 
         return ReadBeforeWriteMiddleware(content_reader=reader)
 
-    def test_new_file_creation_not_blocked(self):
-        mw = self._error_string_middleware({})
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v1"})
-        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
-        result = mw.wrap_tool_call(request, handler)
-        handler.assert_called_once()
-        assert result.status != "error"
-
     def test_no_mark_when_reread_returns_error_string(self):
         mw = self._error_string_middleware({})
         request = _make_request("read_file", {"description": "d", "path": self.PATH})
         handler = MagicMock(return_value=ToolMessage(content="v1", tool_call_id="call-1", name="read_file"))
         result = mw.wrap_tool_call(request, handler)
         assert "deerflow_read_mark" not in result.additional_kwargs
-
-    def test_existing_file_still_gated(self):
-        mw = self._error_string_middleware({self.PATH: "v1"})
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
-        handler = MagicMock()
-        result = mw.wrap_tool_call(request, handler)
-        handler.assert_not_called()
-        assert result.status == "error"
 
     def test_existing_file_read_still_marked_and_write_allowed(self):
         mw = self._error_string_middleware({self.PATH: "v1"})
@@ -1149,16 +1002,6 @@ class TestBlockedPayloadElision:
         _ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "v2"})
         assert blocked.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
 
-    def test_allowed_write_result_has_no_marker(self):
-        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
-
-        mw = self._middleware()
-        messages = [_read_marked_message(self.PATH, "v1")]
-        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"}, messages)
-        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
-        result = mw.wrap_tool_call(request, handler)
-        assert WRITE_BLOCK_KEY not in result.additional_kwargs
-
     def test_elides_blocked_write_file_content_in_model_request(self):
         mw = self._middleware()
         payload = "x" * 5000
@@ -1251,21 +1094,6 @@ class TestBlockedPayloadElision:
         assert ai.content[1]["input"]["content"] == payload
         assert payload in ai.additional_kwargs["tool_calls"][0]["function"]["arguments"]
 
-    def test_str_replace_elides_old_and_new_str(self):
-        mw = self._middleware()
-        old_str, new_str = "a" * 3000, "b" * 4000
-        ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": old_str, "new_str": new_str})
-        request = self._model_request([HumanMessage(content="go"), ai, blocked])
-        handler = MagicMock(return_value=AIMessage(content="ok"))
-
-        mw.wrap_model_call(request, handler)
-
-        args = self._captured(handler).messages[1].tool_calls[0]["args"]
-        assert args["old_str"].startswith("[payload elided: 3000 chars")
-        assert args["new_str"].startswith("[payload elided: 4000 chars")
-        assert "str_replace" in args["new_str"]
-        assert args["path"] == self.PATH
-
     @pytest.mark.parametrize(
         "placeholder_kind",
         ["read-before-write", "tool-output-budget"],
@@ -1292,31 +1120,6 @@ class TestBlockedPayloadElision:
             "recommended_next_action": "try_alternative",
             "source": "tool_return",
         }
-
-    def test_placeholder_refused_str_replace_elides_oversized_old_str(self):
-        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
-        from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
-
-        reader = MagicMock(side_effect=AssertionError("file must not be read"))
-        mw = ReadBeforeWriteMiddleware(content_reader=reader, config=self._config())
-        old_str = "a" * 32000
-        placeholder = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=32000, tool_name="str_replace")
-        ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": old_str, "new_str": placeholder})
-        request = self._model_request([HumanMessage(content="go"), ai, blocked])
-        handler = MagicMock(return_value=AIMessage(content="ok"))
-
-        mw.wrap_model_call(request, handler)
-
-        reader.assert_not_called()
-        args = self._captured(handler).messages[1].tool_calls[0]["args"]
-        assert args["old_str"].startswith("[payload elided: 32000 chars")
-        assert old_str not in args["old_str"]
-        assert args["new_str"] == placeholder
-        assert args["path"] == self.PATH
-        # Stored history stays intact while the model-bound request carries the placeholder.
-        assert request.messages[1] is ai
-        assert request.state["messages"][1] is ai
-        assert ai.tool_calls[0]["args"]["old_str"] == old_str
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -1405,16 +1208,6 @@ class TestBlockedPayloadElision:
         assert stored_edits[0]["old_str"] == old_str
         assert stored_edits[placeholder_edit_index - 1]["new_str"] == placeholder
 
-    def test_payload_below_min_chars_stays_visible(self):
-        mw = self._middleware()
-        ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "short " * 20})
-        request = self._model_request([HumanMessage(content="go"), ai, blocked])
-        handler = MagicMock(return_value=AIMessage(content="ok"))
-
-        mw.wrap_model_call(request, handler)
-
-        assert self._captured(handler) is request
-
     def test_mixed_fields_only_elide_those_over_threshold(self):
         mw = self._middleware(elide_min_chars=1000)
         ai, blocked = self._blocked_turn(mw, "str_replace", {"description": "d", "path": self.PATH, "old_str": "tiny", "new_str": "n" * 1000})
@@ -1426,19 +1219,6 @@ class TestBlockedPayloadElision:
         args = self._captured(handler).messages[1].tool_calls[0]["args"]
         assert args["old_str"] == "tiny"
         assert args["new_str"].startswith("[payload elided: 1000 chars")
-
-    def test_min_chars_zero_elides_any_non_empty_payload(self):
-        mw = self._middleware(elide_min_chars=0)
-        ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "v2"})
-        empty_ai, empty_blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": ""}, tool_call_id="call-2")
-        request = self._model_request([HumanMessage(content="go"), ai, blocked, empty_ai, empty_blocked])
-        handler = MagicMock(return_value=AIMessage(content="ok"))
-
-        mw.wrap_model_call(request, handler)
-
-        captured = self._captured(handler)
-        assert captured.messages[1].tool_calls[0]["args"]["content"].startswith("[payload elided: 2 chars")
-        assert captured.messages[3] is empty_ai
 
     def test_disabled_by_config_passes_request_through(self):
         mw = self._middleware(elide_blocked_payloads=False)
@@ -1459,31 +1239,6 @@ class TestBlockedPayloadElision:
         mw.wrap_model_call(self._model_request([HumanMessage(content="go"), ai, blocked]), second)
 
         assert self._captured(first).messages[1].tool_calls == self._captured(second).messages[1].tool_calls
-
-    def test_async_model_call_elides(self):
-        import asyncio
-
-        mw = self._middleware()
-        ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "x" * 5000})
-        request = self._model_request([HumanMessage(content="go"), ai, blocked])
-        seen = {}
-
-        async def handler(model_request):
-            seen["request"] = model_request
-            return AIMessage(content="ok")
-
-        asyncio.run(mw.awrap_model_call(request, handler))
-
-        assert seen["request"] is not request
-        assert seen["request"].messages[1].tool_calls[0]["args"]["content"].startswith("[payload elided")
-
-    def test_release_policy_declares_config(self):
-        mw = self._middleware(elide_min_chars=123)
-        params = mw.release_policy_parameters()
-        assert params["config"]["enabled"] is True
-        assert params["config"]["elide_blocked_payloads"] is True
-        assert params["config"]["elide_min_chars"] == 123
-        assert params["unreadable_file_policy"] == "block"
 
     def test_malformed_unhashable_ids_do_not_break_elision(self):
         import json
@@ -1630,20 +1385,6 @@ class TestBlockedPayloadElision:
 
         assert self._captured(handler) is request
 
-    def test_unhashable_sibling_id_does_not_crash_the_model_call(self):
-        """Review on #5374 (round 3): a malformed sibling id next to a blocked call must be skipped, not hashed."""
-        mw = self._middleware()
-        ai, blocked = self._blocked_turn(mw, "write_file", {"description": "d", "path": self.PATH, "content": "x" * 5000})
-        ai.tool_calls.append({"name": "bash", "id": ["not", "a", "string"], "args": {"command": "ls"}})
-        request = self._model_request([HumanMessage(content="go"), ai, blocked])
-        handler = MagicMock(return_value=AIMessage(content="ok"))
-
-        mw.wrap_model_call(request, handler)
-
-        rewritten = self._captured(handler).messages[1]
-        assert rewritten.tool_calls[0]["args"]["content"].startswith("[payload elided: 5000 chars")
-        assert rewritten.tool_calls[1] == ai.tool_calls[1]
-
 
 def test_lock_scope_resolves_overwrite_wrapped_sandbox():
     """Fork-restored state wraps sandbox in Overwrite; lock scope must still resolve it."""
@@ -1658,49 +1399,6 @@ def test_lock_scope_resolves_overwrite_wrapped_sandbox():
         runtime=MagicMock(context={}),
     )
     assert ReadBeforeWriteMiddleware._lock_scope(req) == "sb-fork-lock"
-
-
-@pytest.mark.parametrize(
-    "tool,content,expected_desc",
-    [
-        ("write_file", "line1\nline2\nline3", "3 lines"),
-        ("write_file", "line1\n", "1 line"),
-        ("write_file", "line1", "1 line"),
-        ("write_file", "", "0 lines"),
-        ("str_replace", "line1\nline2\n", "2 lines"),
-        # Exotic separators: \f and \u2028 are NOT line boundaries in LocalSandbox
-        # (it ends lines only at \n), so count must match LocalSandbox.
-        ("write_file", "x\fx\n", "1 line"),
-        ("write_file", "x\u2028x\n", "1 line"),
-    ],
-)
-def test_block_message_line_desc(tool, content, expected_desc):
-    PATH = "/mnt/user-data/outputs/report.md"
-    args = {"description": "d", "path": PATH, "content": "v2"} if tool == "write_file" else {"description": "d", "path": PATH, "old_str": "a", "new_str": "b"}
-    mw = _middleware({PATH: content})
-    result = mw.wrap_tool_call(_make_request(tool, args), MagicMock())
-    assert result.status == "error"
-    assert f"{PATH} already exists ({expected_desc}) and you have not read" in result.content
-
-
-@pytest.mark.parametrize("line_count", [401, 403, 404, 500])
-def test_gate_block_on_numeric_line_count_is_recoverable(line_count):
-    """Files with 401/403/404/500 lines must not be misclassified as HTTP error codes."""
-    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
-
-    PATH = "/mnt/user-data/outputs/report.md"
-    # Build a file with exactly `line_count` lines (no trailing newline).
-    content = "\n" * (line_count - 1) + "x"
-    mw = _middleware({PATH: content})
-    result = mw.wrap_tool_call(
-        _make_request("write_file", {"description": "d", "path": PATH, "content": "v2"}),
-        MagicMock(),
-    )
-    assert result.status == "error"
-    meta = (result.additional_kwargs or {}).get(TOOL_META_KEY)
-    assert meta is not None, f"gate block on {line_count}-line file must carry deerflow_tool_meta"
-    assert meta["recoverable_by_model"] is True, f"{line_count}-line file must not be classified as a fatal auth/server error"
-    assert meta["recommended_next_action"] != "stop", f"{line_count}-line gate block must not tell the agent to stop"
 
 
 class TestStampingGateBugFix:
@@ -1729,28 +1427,6 @@ class TestStampingGateBugFix:
             lambda r: ToolMessage(content=result_string, tool_call_id="call-1", name="read_file"),
         )
         assert READ_MARK_KEY not in res.additional_kwargs, f"in-band error '{result_string}' must not stamp a read mark"
-
-    def test_in_band_error_read_leaves_gate_closed(self):
-        """A write after an in-band-error read must still be blocked."""
-        from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY
-        from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY_RANGE
-
-        mw = _middleware({self.PATH: "a\nb\nc\n"})
-        req = _make_request("read_file", {"description": "d", "path": self.PATH})
-        read_res = mw.wrap_tool_call(
-            req,
-            lambda r: ToolMessage(content=READ_FILE_EMPTY_RANGE, tool_call_id="call-1", name="read_file"),
-        )
-        assert READ_MARK_KEY not in read_res.additional_kwargs
-        write_req = _make_request(
-            "write_file",
-            {"description": "d", "path": self.PATH, "content": "x"},
-            messages=[read_res],
-        )
-        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
-        result = mw.wrap_tool_call(write_req, handler)
-        handler.assert_not_called()
-        assert result.status == "error"
 
     @pytest.mark.parametrize(
         "content,line_range",

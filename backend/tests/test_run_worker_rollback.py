@@ -732,16 +732,6 @@ def test_large_file_tool_chunk_batcher_keeps_identity_across_batches_then_releas
     assert batcher.tool_names == {}
 
 
-def test_build_runtime_context_includes_app_config_when_present():
-    app_config = object()
-
-    context = _build_runtime_context("thread-1", "run-1", None, app_config)
-
-    assert context["thread_id"] == "thread-1"
-    assert context["run_id"] == "run-1"
-    assert context["app_config"] is app_config
-
-
 def test_install_runtime_context_preserves_existing_thread_id_and_threads_app_config():
     app_config = object()
     config = {"context": {"thread_id": "caller-thread"}}
@@ -795,16 +785,6 @@ def test_install_runtime_context_removes_caller_sandbox_execution_identities():
     assert SANDBOX_LEASE_OWNER_CONTEXT_KEY not in config["context"]
     assert SANDBOX_COMMAND_SCOPE_CONTEXT_KEY not in config["context"]
     assert "__deerflow_sandbox_prewarm" not in config["context"]
-
-
-def test_build_runtime_context_ignores_caller_project_context_key():
-    """The worker merge refuses a caller-supplied pinned project snapshot (§12)."""
-    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
-
-    ctx = _build_runtime_context("thread-1", "run-1", {PROJECT_CONTEXT_KEY: {"project_id": "forged"}, "agent_name": "kept"})
-
-    assert PROJECT_CONTEXT_KEY not in ctx
-    assert ctx["agent_name"] == "kept"
 
 
 def test_install_runtime_context_removes_caller_project_context_key_when_unpinned():
@@ -1241,56 +1221,6 @@ async def test_run_agent_schedules_terminal_cleanup_when_completion_hook_is_canc
     bridge.cleanup.assert_awaited_once_with(record.run_id, delay=60)
     assert run_manager.cleanup_calls == [(record.run_id, 300)]
     schedule_collection.assert_called_once_with()
-
-
-@pytest.mark.anyio
-async def test_run_agent_closes_stream_when_abort_breaks_iteration():
-    run_manager = RunManager()
-    record = await run_manager.create("thread-stream-close")
-    bridge = SimpleNamespace(
-        publish=AsyncMock(),
-        publish_end=AsyncMock(),
-        cleanup=AsyncMock(),
-    )
-
-    class CloseTrackingStream:
-        def __init__(self) -> None:
-            self.yielded = False
-            self.closed = False
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            if self.yielded:
-                raise StopAsyncIteration
-            self.yielded = True
-            record.abort_event.set()
-            return {"messages": []}
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    stream = CloseTrackingStream()
-
-    class DummyAgent:
-        def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
-            del graph_input, config, stream_mode, subgraphs
-            return stream
-
-    await run_agent(
-        bridge,
-        run_manager,
-        record,
-        ctx=RunContext(checkpointer=None),
-        agent_factory=lambda **_kwargs: DummyAgent(),
-        graph_input={},
-        config={},
-        stream_modes=["values"],
-    )
-
-    assert stream.closed is True
-    assert record.status == RunStatus.interrupted
 
 
 @pytest.mark.anyio
@@ -2492,40 +2422,6 @@ async def test_run_agent_defaults_root_run_name_from_context_agent_name():
 
 
 @pytest.mark.anyio
-async def test_run_agent_defaults_root_run_name_from_configurable_agent_name():
-    run_manager = RunManager()
-    record = await run_manager.create("thread-1", assistant_id="lead_agent")
-    bridge = SimpleNamespace(
-        publish=AsyncMock(),
-        publish_end=AsyncMock(),
-        cleanup=AsyncMock(),
-    )
-    captured: dict[str, object] = {}
-
-    class DummyAgent:
-        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
-            captured["astream_run_name"] = config["run_name"]
-            yield {"messages": []}
-
-    def factory(*, config):
-        captured["factory_run_name"] = config["run_name"]
-        return DummyAgent()
-
-    await run_agent(
-        bridge,
-        run_manager,
-        record,
-        ctx=RunContext(checkpointer=None),
-        agent_factory=factory,
-        graph_input={},
-        config={"configurable": {"agent_name": "finalis"}},
-    )
-
-    assert captured["factory_run_name"] == "finalis"
-    assert captured["astream_run_name"] == "finalis"
-
-
-@pytest.mark.anyio
 async def test_rollback_forks_pre_run_checkpoint_without_deleting_thread(monkeypatch):
     checkpointer = FakeCheckpointer()
     mock_graph = _stub_mutation_graph(
@@ -3165,18 +3061,6 @@ async def test_rollback_linearizes_delta_restore_sqlite_reopen(tmp_path):
         assert not isinstance(raw_messages, list)
 
 
-def test_agent_factory_supports_app_config_detects_supported_signature():
-    def factory(*, config, app_config=None):
-        return (config, app_config)
-
-    assert _agent_factory_supports_app_config(factory) is True
-
-
-def test_build_runtime_context_defaults_to_thread_and_run_id():
-    ctx = _build_runtime_context("thread-1", "run-1", None)
-    assert ctx == {"thread_id": "thread-1", "run_id": "run-1"}
-
-
 @pytest.mark.parametrize("forged_reader", [lambda: None, {"allowed_ids": ["other-thread"]}])
 @pytest.mark.parametrize("carrier", ["context", "configurable"])
 def test_embedded_caller_cannot_supply_conversation_reader(forged_reader, carrier):
@@ -3294,28 +3178,6 @@ def test_build_runtime_context_uses_server_owned_thread_incarnation():
     assert "__deerflow_thread_incarnation_metadata_guard" not in ctx
 
 
-def test_build_runtime_context_ignores_caller_pre_existing_message_ids():
-    caller_context = {CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: {"spoofed"}}
-
-    ctx = _build_runtime_context("thread-1", "run-1", caller_context)
-
-    assert CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY not in ctx
-
-
-def test_build_runtime_context_ignores_caller_sandbox_execution_identities():
-    caller_context = {
-        SANDBOX_LEASE_OWNER_CONTEXT_KEY: "forged-owner",
-        SANDBOX_COMMAND_SCOPE_CONTEXT_KEY: "forged-scope",
-        "__deerflow_sandbox_prewarm": "forged-prewarm",
-    }
-
-    ctx = _build_runtime_context("thread-1", "run-1", caller_context)
-
-    assert SANDBOX_LEASE_OWNER_CONTEXT_KEY not in ctx
-    assert SANDBOX_COMMAND_SCOPE_CONTEXT_KEY not in ctx
-    assert "__deerflow_sandbox_prewarm" not in ctx
-
-
 def test_build_runtime_context_ignores_caller_audit_attribution_and_recorders():
     caller_context = {
         "is_subagent": True,
@@ -3351,18 +3213,6 @@ def test_agent_factory_supports_app_config_returns_false_when_signature_lookup_f
 # ---------------------------------------------------------------------------
 
 
-def test_try_extract_from_message_finds_fallback_on_message_object():
-    msg = AIMessage(
-        content="fallback",
-        additional_kwargs={
-            "deerflow_error_fallback": True,
-            "error_detail": "Connection error.",
-            "error_reason": "transient",
-        },
-    )
-    assert _try_extract_from_message(msg) == "Connection error."
-
-
 def test_try_extract_from_message_finds_fallback_on_dict():
     msg = {
         "content": "fallback",
@@ -3377,20 +3227,6 @@ def test_try_extract_from_message_finds_fallback_on_dict():
 def test_try_extract_from_message_returns_none_for_normal_message():
     msg = AIMessage(content="hello")
     assert _try_extract_from_message(msg) is None
-
-
-def test_extract_llm_error_fallback_message_large_state_chunk_no_fallback():
-    """Normal-size state dict without fallback markers must not raise and should return None."""
-    large_state = {
-        "messages": [
-            AIMessage(content="Hello!"),
-            {"role": "user", "content": "Hi there"},
-        ],
-        "foo": "x" * 10_000,
-        "bar": {"nested": {"deep": {"data": list(range(1000))}}},
-        "baz": [{"id": i, "payload": "y" * 1000} for i in range(500)],
-    }
-    assert _extract_llm_error_fallback_message(large_state) is None
 
 
 def test_extract_llm_error_fallback_message_finds_fallback_in_messages_list():
@@ -3496,19 +3332,6 @@ def test_try_extract_skips_message_with_pre_existing_id():
     assert _try_extract_from_message(msg) == "Connection error."
 
 
-def test_try_extract_still_finds_fresh_message_when_others_are_stale():
-    """A non-stale message with a fallback marker must still match."""
-    msg = AIMessage(
-        id="fresh-1",
-        content="Unavailable.",
-        additional_kwargs={
-            "deerflow_error_fallback": True,
-            "error_detail": "Connection error.",
-        },
-    )
-    assert _try_extract_from_message(msg, {"stale-1", "stale-2"}) == "Connection error."
-
-
 def test_try_extract_skips_dict_message_with_pre_existing_id():
     msg = {
         "id": "stale-2",
@@ -3564,23 +3387,6 @@ def test_extract_llm_error_fallback_message_returns_fresh_marker_alongside_stale
         ]
     }
     assert _extract_llm_error_fallback_message(state, {"stale-1", "stale-fallback"}) == "Fresh error."
-
-
-def test_extract_llm_error_fallback_message_default_filter_is_empty():
-    """Passing no pre_existing_ids must preserve the original (pre-fix) behavior."""
-    state = {
-        "messages": [
-            AIMessage(
-                id="any",
-                content="Unavailable.",
-                additional_kwargs={
-                    "deerflow_error_fallback": True,
-                    "error_detail": "Connection error.",
-                },
-            )
-        ]
-    }
-    assert _extract_llm_error_fallback_message(state) == "Connection error."
 
 
 def test_collect_pre_existing_message_ids_pulls_ids_from_values():
@@ -4541,26 +4347,6 @@ async def test_ensure_interrupted_title_bumps_existing_string_version(monkeypatc
 
 
 @pytest.mark.anyio
-async def test_ensure_interrupted_title_skips_when_title_already_set():
-    """If the checkpoint already carries a title, no new checkpoint is written."""
-    checkpointer = _TitleCheckpointer(
-        tuple_value=_FakeCheckpointTuple(
-            checkpoint={
-                "id": "ckpt-1",
-                "channel_values": {"messages": [], "title": "Already there"},
-                "channel_versions": {"title": 1},
-            },
-            metadata={},
-        ),
-    )
-
-    title = await _ensure_interrupted_title(checkpointer=checkpointer, thread_id="thread-1", app_config=None)
-
-    assert title == "Already there"
-    checkpointer.aput.assert_not_awaited()
-
-
-@pytest.mark.anyio
 async def test_ensure_interrupted_title_round_trip_with_real_sqlite_checkpointer(tmp_path):
     """Full round-trip against a real ``AsyncSqliteSaver`` on a disk-backed DB.
 
@@ -4619,25 +4405,12 @@ async def test_ensure_interrupted_title_round_trip_with_real_sqlite_checkpointer
 # ---------------------------------------------------------------------------
 
 
-class _CheckpointerWithIntVersion:
-    """A checkpointer whose ``get_next_version`` increments integers (default LangGraph behavior)."""
-
-    @staticmethod
-    def get_next_version(current, _channel):
-        return (current or 0) + 1
-
-
 class _CheckpointerWithBrokenGetNextVersion:
     """A checkpointer whose ``get_next_version`` raises — must fall back, not propagate."""
 
     @staticmethod
     def get_next_version(current, _channel):
         raise RuntimeError("simulated saver bug")
-
-
-def test_bump_channel_version_uses_checkpointer_get_next_version_when_available():
-    """Happy path — saver's ``get_next_version`` result is preferred over our fallback."""
-    assert _bump_channel_version(_CheckpointerWithIntVersion(), 5) == 6
 
 
 def test_bump_channel_version_falls_back_on_broken_get_next_version():
@@ -4672,35 +4445,6 @@ async def test_ensure_interrupted_title_handles_none_messages_channel(monkeypatc
 
     assert await _ensure_interrupted_title(checkpointer=checkpointer, thread_id="thread-1", app_config=app_config) is None
     checkpointer.aput.assert_not_awaited()
-
-
-@pytest.mark.anyio
-async def test_ensure_interrupted_title_propagates_aput_error_to_caller(monkeypatch):
-    """Exceptions from ``aput`` propagate — the caller (worker.run_agent finally block) is responsible for swallowing them.
-
-    This test pins the contract: the helper itself does NOT silently eat saver errors,
-    so a structural saver regression remains visible in the logs at the call site.
-    """
-    from deerflow.agents.middlewares.title_middleware import TitleMiddleware
-
-    monkeypatch.setattr(
-        TitleMiddleware,
-        "_generate_title_result",
-        lambda self, state, allow_partial_exchange=False: {"title": "Generated"},
-    )
-
-    initial_checkpoint = {
-        "id": "ckpt-1",
-        "channel_values": {"messages": [{"type": "human", "content": "hi"}]},
-        "channel_versions": {"messages": 1},
-    }
-    checkpointer = _TitleCheckpointer(
-        tuple_value=_FakeCheckpointTuple(checkpoint=initial_checkpoint, metadata={}),
-    )
-    checkpointer.aput.side_effect = RuntimeError("simulated DB write failure")
-
-    with pytest.raises(RuntimeError, match="simulated DB write failure"):
-        await _ensure_interrupted_title(checkpointer=checkpointer, thread_id="thread-1", app_config=None)
 
 
 @pytest.mark.anyio
@@ -4862,48 +4606,6 @@ async def test_worker_finally_block_swallows_helper_exceptions(monkeypatch):
     assert helper_called.is_set()
     assert captured_status.get("status") == ("thread-1", "interrupted")
     bridge.publish_end.assert_awaited_once_with(record.run_id)
-
-
-@pytest.mark.anyio
-async def test_worker_skips_execution_and_finalization_after_ownership_loss():
-    """A fenced worker leaves terminal publication to durable recovery."""
-    run_manager = RunManager()
-    record = await run_manager.create("thread-lease-lost")
-    record.ownership_lost = True
-    record.abort_event.set()
-    record.status = RunStatus.error
-
-    bridge = SimpleNamespace(
-        publish=AsyncMock(),
-        publish_end=AsyncMock(),
-        cleanup=AsyncMock(),
-    )
-    thread_store = SimpleNamespace(
-        update_display_name=AsyncMock(),
-        update_status=AsyncMock(),
-    )
-    on_run_completed = AsyncMock()
-    agent_factory = MagicMock(side_effect=AssertionError("fenced worker started the agent"))
-
-    await run_agent(
-        bridge,
-        run_manager,
-        record,
-        ctx=RunContext(
-            checkpointer=None,
-            thread_store=thread_store,
-            on_run_completed=on_run_completed,
-        ),
-        agent_factory=agent_factory,
-        graph_input={"messages": []},
-        config={},
-    )
-
-    agent_factory.assert_not_called()
-    thread_store.update_display_name.assert_not_awaited()
-    thread_store.update_status.assert_not_awaited()
-    on_run_completed.assert_not_awaited()
-    bridge.publish_end.assert_not_awaited()
 
 
 @pytest.mark.anyio

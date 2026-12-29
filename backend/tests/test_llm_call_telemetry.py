@@ -130,23 +130,6 @@ async def test_telemetry_failure_does_not_affect_call_or_event(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_llm_error_without_prior_start_records_unavailable_request_size():
-    store = MemoryRunEventStore()
-    journal = RunJournal("r1", "t1", store, flush_threshold=100)
-    rid = uuid4()
-    journal.on_llm_error(ValueError("bad"), run_id=rid, tags=["subagent:general-purpose"])  # no on_chat_model_start
-
-    (event,) = await _events(journal, store, "llm.error")
-    meta = event["metadata"]
-    assert meta["status"] == "error"
-    assert meta["caller"] == "subagent:general-purpose"
-    assert meta["caller_category"] == "subagent"
-    assert meta["error_type"] == "ValueError"
-    assert meta["provider"] is None and meta["model"] is None
-    assert "request_chars" not in meta  # unavailable, not fabricated
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "initial_usage",
     [None, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}],

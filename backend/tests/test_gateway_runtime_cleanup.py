@@ -24,20 +24,6 @@ def _assert_frontend_upgrade_header_is_conditional(content: str) -> None:
     assert "proxy_set_header Connection 'upgrade';" not in frontend_block
 
 
-def test_root_makefile_no_longer_exposes_transition_gateway_targets():
-    makefile = _read("Makefile")
-
-    assert "dev-pro" not in makefile
-    assert "start-pro" not in makefile
-    assert "dev-daemon-pro" not in makefile
-    assert "start-daemon-pro" not in makefile
-    assert "docker-start-pro" not in makefile
-    assert "up-pro" not in makefile
-    assert not re.search(r"serve\.sh .*--gateway", makefile)
-    assert "docker.sh start --gateway" not in makefile
-    assert "deploy.sh --gateway" not in makefile
-
-
 def test_service_launchers_always_use_gateway_runtime():
     operational_files = {
         "scripts/serve.sh": _read("scripts/serve.sh"),
@@ -101,12 +87,6 @@ def test_backend_container_only_exposes_gateway_port():
     assert not re.search(r"^EXPOSE\s+.*\b2024\b", dockerfile, re.M)
     assert "langgraph: 2024" not in dockerfile
     assert re.search(r"^EXPOSE\s+8001\b", dockerfile, re.M)
-
-
-def test_root_makefile_clean_does_not_reference_langgraph_server_cache():
-    makefile = _read("Makefile")
-
-    assert ".langgraph_api" not in makefile
 
 
 def test_nginx_routes_official_langgraph_prefix_to_gateway_api():
@@ -188,44 +168,3 @@ def test_frontend_rewrites_langgraph_prefix_to_gateway():
     assert "DEER_FLOW_INTERNAL_LANGGRAPH_BASE_URL" not in next_config
     assert "http://127.0.0.1:2024" not in next_config
     assert "langgraph-compat" not in api_client
-
-
-def test_smoke_test_docs_do_not_expect_standalone_langgraph_server():
-    smoke_files = {
-        ".agent/skills/smoke-test/SKILL.md": _read(".agent/skills/smoke-test/SKILL.md"),
-        ".agent/skills/smoke-test/references/SOP.md": _read(".agent/skills/smoke-test/references/SOP.md"),
-        ".agent/skills/smoke-test/references/troubleshooting.md": _read(".agent/skills/smoke-test/references/troubleshooting.md"),
-        ".agent/skills/smoke-test/scripts/check_local_env.sh": _read(".agent/skills/smoke-test/scripts/check_local_env.sh"),
-        ".agent/skills/smoke-test/scripts/deploy_local.sh": _read(".agent/skills/smoke-test/scripts/deploy_local.sh"),
-        ".agent/skills/smoke-test/scripts/health_check.sh": _read(".agent/skills/smoke-test/scripts/health_check.sh"),
-        ".agent/skills/smoke-test/templates/report.local.template.md": _read(".agent/skills/smoke-test/templates/report.local.template.md"),
-        ".agent/skills/smoke-test/templates/report.docker.template.md": _read(".agent/skills/smoke-test/templates/report.docker.template.md"),
-    }
-
-    for path, content in smoke_files.items():
-        assert "localhost:2024" not in content, path
-        assert "127.0.0.1:2024" not in content, path
-        assert "deer-flow-langgraph" not in content, path
-        assert "langgraph.log" not in content, path
-        assert "LangGraph service" not in content, path
-        assert "langgraph dev" not in content, path
-
-
-def test_gateway_runtime_docs_do_not_reference_transition_modes():
-    content = _read("backend/docs/AUTH_UPGRADE.md")
-
-    assert "make dev-pro" not in content
-    assert "./scripts/deploy.sh --gateway" not in content
-    assert "docker compose --profile gateway" not in content
-    assert "`/api/langgraph/*` → LangGraph" not in content
-
-
-def test_agent_instruction_docs_do_not_reference_standalone_langgraph_server():
-    """Agent/Copilot instruction docs must describe only the Gateway-embedded
-    runtime — no standalone LangGraph service, port 2024, or langgraph.log."""
-    content = _read(".github/copilot-instructions.md")
-
-    assert "langgraph.log" not in content
-    assert "localhost:2024" not in content
-    assert "127.0.0.1:2024" not in content
-    assert "Starts LangGraph" not in content

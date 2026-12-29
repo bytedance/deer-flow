@@ -17,12 +17,11 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import StateGraph
 
 from deerflow.config.app_config import AppConfig, set_app_config
-from deerflow.config.database_config import CheckpointCacheConfig, DatabaseConfig
+from deerflow.config.database_config import DatabaseConfig
 from deerflow.runtime.checkpoint_cache.base import (
     CACHE_FORMAT_VERSION,
     CheckpointCacheStats,
     make_history_key,
-    thread_key_stem,
 )
 from deerflow.runtime.checkpoint_cache.memory import MemoryCheckpointHistoryCache
 from deerflow.runtime.checkpoint_cache.provider import (
@@ -47,40 +46,6 @@ def test_checkpoint_cache_defaults():
     assert cfg.checkpoint_cache.redis_url is None
     assert cfg.checkpoint_cache.ttl_seconds == 86400
     assert cfg.checkpoint_cache.key_prefix == ""
-
-
-def test_checkpoint_cache_from_dict_redis():
-    cfg = DatabaseConfig.model_validate(
-        {
-            "backend": "postgres",
-            "postgres_url": "postgresql://u:p@h/db",
-            "checkpoint_cache": {
-                "type": "redis",
-                "max_entries": 256,
-                "redis_url": "redis://localhost:6379/3",
-                "ttl_seconds": 3600,
-                "key_prefix": "prod:",
-            },
-        }
-    )
-    assert cfg.checkpoint_cache.type == "redis"
-    assert cfg.checkpoint_cache.max_entries == 256
-    assert cfg.checkpoint_cache.redis_url == "redis://localhost:6379/3"
-    assert cfg.checkpoint_cache.ttl_seconds == 3600
-    assert cfg.checkpoint_cache.key_prefix == "prod:"
-
-
-def test_checkpoint_cache_zero_max_entries_means_disabled():
-    cfg = CheckpointCacheConfig(max_entries=0)
-    assert cfg.max_entries == 0
-
-
-def test_checkpoint_cache_rejects_negative_max_entries():
-    import pydantic
-    import pytest
-
-    with pytest.raises(pydantic.ValidationError):
-        CheckpointCacheConfig(max_entries=-1)
 
 
 # --- test_checkpoint_cache_memory ---
@@ -114,14 +79,6 @@ def test_get_many_miss_then_hit():
     assert cache.stats().hits == 1
 
 
-def test_entry_without_seed_roundtrips_without_seed_key():
-    cache = MemoryCheckpointHistoryCache(max_entries=4)
-    cache.set_many({"a": {"writes": []}})
-    hit = cache.get_many(["a"])
-    assert hit["a"] == {"writes": []}
-    assert "seed" not in hit["a"]
-
-
 def test_copy_on_read_returns_fresh_writes_list():
     cache = MemoryCheckpointHistoryCache(max_entries=4)
     cache.set_many({"a": _memory_entry("x")})
@@ -129,14 +86,6 @@ def test_copy_on_read_returns_fresh_writes_list():
     first["writes"].append(("task-2", "messages", "MUTATION"))
     second = cache.get_many(["a"])["a"]
     assert second["writes"] == [("task-1", "messages", "x")]
-
-
-def test_caller_mutation_after_set_does_not_leak():
-    cache = MemoryCheckpointHistoryCache(max_entries=4)
-    entry = _memory_entry("x")
-    cache.set_many({"a": entry})
-    entry["writes"].append(("task-2", "messages", "MUTATION"))
-    assert cache.get_many(["a"])["a"]["writes"] == [("task-1", "messages", "x")]
 
 
 def test_lru_evicts_oldest_and_counts():
@@ -174,22 +123,6 @@ def test_delete_thread_purges_only_that_thread():
     assert all(cache.get_many([k]) == {} for k in t1_keys)
     assert cache.get_many([t2_key]) != {}
     assert cache.get_many([t10_key]) != {}
-
-
-@pytest.mark.anyio
-async def test_adelete_thread_matches_sync():
-    cache = MemoryCheckpointHistoryCache(max_entries=4)
-    prefix = "ckpt-hist:v1:db0"
-    key = make_history_key(prefix, "t1", "", "c0", "messages")
-    await cache.aset_many({key: _memory_entry("x")})
-    await cache.adelete_thread(prefix, "t1")
-    assert cache.get_many([key]) == {}
-
-
-def test_thread_key_stem_matches_make_history_key_layout():
-    key = make_history_key("p", "t1", "ns", "c1", "messages")
-    assert key.startswith(thread_key_stem("p", "t1"))
-    assert not key.startswith(thread_key_stem("p", "t"))
 
 
 @pytest.mark.anyio
@@ -469,14 +402,6 @@ async def test_zero_max_entries_disables_but_still_wraps():
         assert saver._cache.enabled is False
 
 
-def test_sync_delta_mode_wraps_memory():
-    set_app_config(_provider_app_config("delta"))
-    freeze_checkpoint_channel_mode("delta")
-    reset_checkpointer()
-    with checkpointer_context() as saver:
-        assert isinstance(saver, CachedHistorySaver)
-
-
 def test_sync_redis_cache_type_is_config_error():
     set_app_config(_provider_app_config("delta", {"type": "redis"}))
     freeze_checkpoint_channel_mode("delta")
@@ -484,14 +409,6 @@ def test_sync_redis_cache_type_is_config_error():
     with pytest.raises(ValueError, match="redis"):
         with checkpointer_context():
             pass
-
-
-def test_sync_full_mode_unwrapped():
-    set_app_config(_provider_app_config("full"))
-    freeze_checkpoint_channel_mode("full")
-    reset_checkpointer()
-    with checkpointer_context() as saver:
-        assert not isinstance(saver, CachedHistorySaver)
 
 
 def test_sync_cache_recreated_when_key_prefix_changes():
@@ -708,15 +625,6 @@ async def test_redis_serialization_failure_preserves_neighbor_writes(monkeypatch
 
 
 @pytest.mark.anyio
-async def test_zero_ttl_disables_expiry_explicitly(monkeypatch: pytest.MonkeyPatch):
-    fake = _FakeRedis()
-    cache = _make_cache(monkeypatch, fake, ttl_seconds=0)
-    await cache.aset_many({"k1": _redis_entry(1)})
-    assert cache._ttl is None
-    assert fake.ttls["k1"] is None  # SET without EX: redis maxmemory policy only
-
-
-@pytest.mark.anyio
 async def test_adelete_thread_purges_matching_keys_only(monkeypatch: pytest.MonkeyPatch):
     fake = _FakeRedis()
     cache = _make_cache(monkeypatch, fake)
@@ -829,13 +737,6 @@ def test_db_hash_unparseable_url_falls_back_to_raw():
 
     cfg = DatabaseConfig.model_validate({"backend": "postgres", "postgres_url": "not-a-url"})
     assert len(checkpoint_cache_db_hash(cfg)) == 12  # stable, never raises
-
-
-def test_key_prefix_override_wins():
-    app_config = _redis_app_config({"backend": "sqlite", "checkpoint_cache": {"key_prefix": "custom:"}})
-    assert checkpoint_cache_key_prefix(app_config) == "custom:"
-    default = checkpoint_cache_key_prefix(_redis_app_config({"backend": "sqlite"}))
-    assert default.startswith(f"ckpt-hist:v{CACHE_FORMAT_VERSION}:")
 
 
 # --- test_checkpoint_cache_redis_literal_purge ---

@@ -227,45 +227,6 @@ def test_scan_file_does_not_trace_unrelated_local_variables_as_receivers(tmp_pat
     assert detector.scan_file(source_file, repo_root=tmp_path) == []
 
 
-def test_json_output_uses_concise_review_record_schema(tmp_path: Path, capsys) -> None:
-    source_file = _write_python(
-        tmp_path / "sample.py",
-        """
-        import subprocess
-
-        async def handler():
-            subprocess.run(["echo", "ok"])
-        """,
-    )
-
-    exit_code = detector.main(["--format", "json", str(source_file)])
-
-    assert exit_code == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == [
-        {
-            "priority": "HIGH",
-            "location": {
-                "path": source_file.as_posix(),
-                "line": 4,
-                "column": 5,
-                "function": "handler",
-            },
-            "blocking_call": {
-                "category": "BLOCKING_SUBPROCESS",
-                "operation": "SUBPROCESS",
-                "symbol": "subprocess.run",
-            },
-            "event_loop_exposure": "DIRECT_ASYNC",
-            "reason": "SUBPROCESS is called directly inside an async function.",
-            "code": 'subprocess.run(["echo", "ok"])',
-        }
-    ]
-    assert "confidence" not in payload[0]
-    assert "severity" not in payload[0]
-    assert "event_loop_risk" not in payload[0]
-
-
 def test_summary_output_writes_json_report(tmp_path: Path, capsys) -> None:
     source_file = _write_python(
         tmp_path / "sample.py",

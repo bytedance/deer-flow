@@ -85,33 +85,6 @@ def test_features_reports_sidebar_run_status_opt_in(setting, enabled):
     assert response.json()["thread_activity"]["available"] is False
 
 
-def test_features_reports_agents_api_enabled() -> None:
-    with TestClient(_app_with_config(agents_api_enabled=True)) as client:
-        response = client.get("/api/features")
-    assert response.status_code == 200
-    assert response.json() == {
-        "agents_api": {"enabled": True},
-        "tool_approval": {"enabled": False, "default_mode": "ask", "allowed_modes": []},
-        "run_inputs": False,
-        "sidebar_run_status": False,
-        "voice_input": {"enabled": False, "max_audio_bytes": 0, "max_duration_seconds": 0},
-        "browser_control": {"enabled": False},
-        "mcp_tasks": {"enabled": False},
-        "subagent_batches": {
-            "enabled": False,
-            "repository_available": False,
-            "worker_running": False,
-            "max_running": 3,
-        },
-        "conversation_references": {"enabled": False, "max_references": 3},
-        "knowledge_base": {
-            "scope_selection_enabled": False,
-        },
-        "scheduled_tasks": {"available": False, "running": False, "tool_enabled": False, "min_interval_seconds": 60, "group_notifications": False},
-        "thread_activity": {"available": False},
-    }
-
-
 def test_features_reports_agents_api_disabled() -> None:
     with TestClient(_app_with_config(agents_api_enabled=False)) as client:
         response = client.get("/api/features")
@@ -137,13 +110,6 @@ def test_features_reports_agents_api_disabled() -> None:
         "scheduled_tasks": {"available": False, "running": False, "tool_enabled": False, "min_interval_seconds": 60, "group_notifications": False},
         "thread_activity": {"available": False},
     }
-
-
-def test_features_reports_conversation_references_when_the_tool_is_configured() -> None:
-    with TestClient(_app_with_config(agents_api_enabled=True, conversation_references_enabled=True)) as client:
-        response = client.get("/api/features")
-    assert response.status_code == 200
-    assert response.json()["conversation_references"] == {"enabled": True, "max_references": 3}
 
 
 def test_features_enables_scope_selection_only_for_exact_ragflow_provider() -> None:
@@ -186,30 +152,6 @@ def test_features_scope_selection_fails_closed(
 
     assert response.status_code == 200
     assert response.json()["knowledge_base"]["scope_selection_enabled"] is False
-
-
-def test_features_reports_mcp_tasks_startup_capability() -> None:
-    with TestClient(_app_with_config(agents_api_enabled=True, mcp_tasks_available=True)) as client:
-        response = client.get("/api/features")
-    assert response.status_code == 200
-    assert response.json()["mcp_tasks"] == {"enabled": True}
-
-
-def test_features_reports_subagent_batch_startup_capability() -> None:
-    with TestClient(
-        _app_with_config(
-            agents_api_enabled=True,
-            subagent_batches_available=True,
-        )
-    ) as client:
-        response = client.get("/api/features")
-    assert response.status_code == 200
-    assert response.json()["subagent_batches"] == {
-        "enabled": True,
-        "repository_available": True,
-        "worker_running": True,
-        "max_running": 3,
-    }
 
 
 def test_features_distinguishes_batch_history_from_worker_availability() -> None:

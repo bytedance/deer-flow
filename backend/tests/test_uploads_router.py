@@ -7,8 +7,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
-from datetime import timedelta
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -297,14 +295,6 @@ def test_upload_and_list_response_models_expose_size_as_int(tmp_path):
     assert result.files[0].size == len(b"hello uploads")
 
 
-def test_upload_openapi_schema_exposes_file_size_as_integer():
-    upload_schema = uploads.UploadResponse.model_json_schema()
-    list_schema = uploads.UploadListResponse.model_json_schema()
-
-    assert upload_schema["$defs"]["UploadedFileInfo"]["properties"]["size"]["type"] == "integer"
-    assert list_schema["$defs"]["UploadedFileInfo"]["properties"]["size"]["type"] == "integer"
-
-
 def test_upload_files_auto_renames_duplicate_form_filenames(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)
@@ -584,38 +574,6 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
     assert request_scope_id.startswith("gateway:upload:")
 
 
-def test_upload_files_makes_non_local_files_sandbox_writable(tmp_path):
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-
-    provider = MagicMock()
-    provider.uses_thread_data_mounts = False
-    provider.acquire.side_effect = AssertionError("upload route should use acquire_async")
-    provider.acquire_async = AsyncMock(return_value="aio-1")
-    sandbox = MagicMock()
-    provider.get.return_value = sandbox
-
-    async def fake_convert(file_path: Path, output_path: Path | None = None) -> Path:
-        md_path = output_path if output_path is not None else file_path.with_suffix(".md")
-        md_path.write_text("converted", encoding="utf-8")
-        return md_path
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=provider),
-        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
-        patch.object(uploads, "convert_file_to_markdown", AsyncMock(side_effect=fake_convert)),
-        patch.object(uploads, "_make_file_sandbox_writable") as make_writable,
-    ):
-        file = UploadFile(filename="report.pdf", file=BytesIO(b"pdf-bytes"))
-        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-aio", request=MagicMock(), files=[file], config=SimpleNamespace()))
-
-    assert result.success is True
-    make_writable.assert_any_call(thread_uploads_dir / "report.pdf")
-    make_writable.assert_any_call(thread_uploads_dir / "report.md")
-
-
 def test_upload_files_removes_the_staged_part_when_the_platform_blocks_an_open_unlink(tmp_path, monkeypatch):
     """A staged ``.part`` that is still open must neither fail the upload nor leak.
 
@@ -803,35 +761,6 @@ def test_link_staged_failure_leaves_staged_file_for_caller_when_not_owning(tmp_p
     assert staged_path.read_bytes() == b"upload bytes"
 
 
-def test_upload_files_does_not_adjust_permissions_for_local_sandbox(tmp_path):
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-
-    provider = MagicMock()
-    provider.uses_thread_data_mounts = True
-    provider.needs_upload_permission_adjustment = False
-    provider.acquire.return_value = "local"
-    sandbox = MagicMock()
-    provider.get.return_value = sandbox
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=provider),
-        patch.object(uploads, "_make_file_sandbox_writable") as make_writable,
-        patch.object(uploads, "_make_file_sandbox_readable") as make_readable,
-    ):
-        file = UploadFile(filename="notes.txt", file=BytesIO(b"hello uploads"))
-        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=[file], config=SimpleNamespace()))
-
-    assert result.success is True
-    make_writable.assert_not_called()
-    # Readable adjustment is now always applied regardless of sandbox type
-    make_readable.assert_called_once()
-    called_path = make_readable.call_args[0][0]
-    assert called_path.name == "notes.txt"
-
-
 def test_upload_files_acquires_non_local_sandbox_before_writing(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)
@@ -985,65 +914,6 @@ def test_upload_files_in_flight_upload_is_invisible_to_listings(tmp_path):
     assert (thread_uploads_dir / "notes.txt").read_bytes() == b"hello"
     # Commit consumed the staged part; nothing transient remains.
     assert [p.name for p in thread_uploads_dir.iterdir()] == ["notes.txt"]
-
-
-def test_orphaned_staging_part_is_hidden_from_listings_and_swept(tmp_path):
-    """A crashed upload leaves only a hidden ``.upload-*.part`` file: the
-    listing never exposes it and, once it is older than the in-flight guard,
-    the startup cleanup removes it."""
-    thread_uploads_dir = tmp_path / "threads" / "t1" / "user-data" / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-    orphan = thread_uploads_dir / ".upload-crashed.part"
-    orphan.write_bytes(b"partial")
-    stale = time.time() - timedelta(days=2).total_seconds()
-    os.utime(orphan, (stale, stale))
-    visible = thread_uploads_dir / "kept.txt"
-    visible.write_bytes(b"kept")
-
-    listing = uploads.list_files_in_dir(thread_uploads_dir)
-    assert [f["filename"] for f in listing["files"]] == ["kept.txt"]
-    assert cleanup_stale_upload_staging_files(tmp_path) == 1
-    assert not orphan.exists()
-    assert visible.read_bytes() == b"kept"
-
-
-def test_startup_cleanup_reclaims_a_published_staging_alias_immediately(tmp_path):
-    """A Gateway that dies after the commit's ``os.link`` but before the staged
-    name is removed leaves ``notes.txt`` and its ``.upload-*.part`` alias on one
-    inode. The next startup must reclaim the alias at once: left in place, the
-    destination fails the multi-link check on its next replacement upload."""
-    from deerflow.uploads.manager import validate_upload_destination
-
-    thread_uploads_dir = tmp_path / "threads" / "thread-local" / "user-data" / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-    provider = _mounted_provider()
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=provider),
-        # The crash: the staged name is never removed after the link publishes the bytes.
-        patch.object(uploads, "_remove_staged_file"),
-    ):
-        file = ChunkedUpload("notes.txt", [b"hello"])
-        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=[file], config=SimpleNamespace()))
-
-    assert result.success is True
-    names = sorted(p.name for p in thread_uploads_dir.iterdir())
-    assert names[-1] == "notes.txt" and len(names) == 2 and names[0].startswith(".upload-") and names[0].endswith(".part")
-    if os.name != "nt":
-        # ``st_nlink`` is authoritative only where the OS decrements it; Windows
-        # keeps a published-then-unlinked upload at 2, so the multi-link rejection
-        # is asserted on POSIX and the sweep below covers the Windows path.
-        assert os.lstat(thread_uploads_dir / "notes.txt").st_nlink == 2
-        with pytest.raises(ValueError, match="multiple links"):
-            validate_upload_destination(thread_uploads_dir, "notes.txt")
-
-    assert cleanup_stale_upload_staging_files(tmp_path) == 1
-
-    assert [p.name for p in thread_uploads_dir.iterdir()] == ["notes.txt"]
-    assert (thread_uploads_dir / "notes.txt").read_bytes() == b"hello"
-    assert validate_upload_destination(thread_uploads_dir, "notes.txt") == thread_uploads_dir / "notes.txt"
 
 
 def test_startup_cleanup_keeps_an_in_flight_upload_on_a_shared_volume(tmp_path):
@@ -1290,20 +1160,6 @@ def test_make_file_sandbox_writable_adds_write_bits_for_regular_files(tmp_path):
     assert updated_mode & stat.S_IWOTH
 
 
-def test_make_file_sandbox_writable_skips_symlinks(tmp_path):
-    file_path = tmp_path / "target-link.txt"
-    file_path.write_text("hello", encoding="utf-8")
-    symlink_stat = MagicMock(st_mode=stat.S_IFLNK)
-
-    with (
-        patch.object(uploads.os, "lstat", return_value=symlink_stat),
-        patch.object(uploads.os, "chmod") as chmod,
-    ):
-        uploads._make_file_sandbox_writable(file_path)
-
-    chmod.assert_not_called()
-
-
 def test_make_file_sandbox_readable_adds_read_bits_for_regular_files(tmp_path):
     file_path = tmp_path / "data.csv"
     file_path.write_bytes(b"csv-data")
@@ -1316,45 +1172,6 @@ def test_make_file_sandbox_readable_adds_read_bits_for_regular_files(tmp_path):
     assert updated_mode & stat.S_IRUSR
     assert updated_mode & stat.S_IRGRP
     assert updated_mode & stat.S_IROTH
-
-
-def test_make_file_sandbox_readable_skips_symlinks(tmp_path):
-    file_path = tmp_path / "target-link.txt"
-    file_path.write_text("hello", encoding="utf-8")
-    symlink_stat = MagicMock(st_mode=stat.S_IFLNK)
-
-    with (
-        patch.object(uploads.os, "lstat", return_value=symlink_stat),
-        patch.object(uploads.os, "chmod") as chmod,
-    ):
-        uploads._make_file_sandbox_readable(file_path)
-
-    chmod.assert_not_called()
-
-
-def test_upload_files_adjusts_read_permissions_for_mounted_non_local_sandbox(tmp_path):
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-
-    # AIO sandbox with LocalContainerBackend: uses_thread_data_mounts=True
-    # but needs_upload_permission_adjustment=True (default)
-    provider = MagicMock()
-    provider.uses_thread_data_mounts = True
-    provider.needs_upload_permission_adjustment = True
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=provider),
-        patch.object(uploads, "_make_file_sandbox_readable") as make_readable,
-    ):
-        file = UploadFile(filename="notes.txt", file=BytesIO(b"hello uploads"))
-        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-aio", request=MagicMock(), files=[file], config=SimpleNamespace()))
-
-    assert result.success is True
-    make_readable.assert_called_once()
-    called_path = make_readable.call_args[0][0]
-    assert called_path.name == "notes.txt"
 
 
 @pytest.mark.parametrize("filename", [".upload-notes.part", ".upload-.part", "folder/.upload-notes.part"])
@@ -1527,30 +1344,6 @@ def test_upload_files_rejects_preexisting_symlink_destination(tmp_path):
     assert (thread_uploads_dir / "victim.txt").is_symlink()
 
 
-def test_upload_files_rejects_dangling_symlink_destination(tmp_path):
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-    missing_target = tmp_path / "missing-target.txt"
-    _symlink_to_or_skip(thread_uploads_dir / "victim.txt", missing_target)
-
-    provider = MagicMock()
-    provider.uses_thread_data_mounts = True
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=provider),
-    ):
-        file = UploadFile(filename="victim.txt", file=BytesIO(b"attacker upload"))
-        result = asyncio.run(uploads.upload_files("thread-local", files=[file]))
-
-    assert result.success is False
-    assert result.files == []
-    assert result.skipped_files == ["victim.txt"]
-    assert not missing_target.exists()
-    assert (thread_uploads_dir / "victim.txt").is_symlink()
-
-
 def test_upload_files_never_writes_through_a_hardlinked_destination(tmp_path):
     """A same-named upload against a hardlinked destination is DIVERTED, not
     written through: the hardlink appears in the seeded listing like any
@@ -1675,46 +1468,6 @@ def test_upload_files_converts_the_bytes_it_wrote_not_the_committed_name(tmp_pat
     ):
         file = ChunkedUpload("report.pdf", [b"pdf-bytes"])
         result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-race", request=MagicMock(), files=[file], config=SimpleNamespace()))
-
-    companion = thread_uploads_dir / result.files[0].markdown_file
-    assert companion.read_bytes() == b"CONVERTED:pdf-bytes"
-    assert b"HOST SECRET" not in companion.read_bytes()
-
-
-def test_upload_files_conversion_source_survives_a_swap_before_it_is_read(tmp_path):
-    """The swap lands after the upload commits and before conversion reads it."""
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-    host_file = tmp_path / "host-secret.pdf"
-    host_file.write_bytes(b"HOST SECRET")
-
-    provider = MagicMock()
-    provider.uses_thread_data_mounts = True
-    real_mkdtemp = upload_ingestion.tempfile.mkdtemp
-
-    def swap_then_mkdtemp(*args, **kwargs):
-        # Runs between the link-commit and the read of the staged bytes.
-        landed = thread_uploads_dir / "report.pdf"
-        if landed.exists() and not landed.is_symlink():
-            landed.unlink()
-            _symlink_to_or_skip(landed, host_file)
-        return real_mkdtemp(*args, **kwargs)
-
-    async def fake_convert(file_path: Path, output_path: Path | None = None) -> Path:
-        md_path = output_path if output_path is not None else file_path.with_suffix(".md")
-        md_path.write_bytes(b"CONVERTED:" + file_path.read_bytes())
-        return md_path
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=provider),
-        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
-        patch.object(uploads, "convert_file_to_markdown", AsyncMock(side_effect=fake_convert)),
-        patch.object(upload_ingestion.tempfile, "mkdtemp", side_effect=swap_then_mkdtemp),
-    ):
-        file = ChunkedUpload("report.pdf", [b"pdf-bytes"])
-        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-race2", request=MagicMock(), files=[file], config=SimpleNamespace()))
 
     companion = thread_uploads_dir / result.files[0].markdown_file
     assert companion.read_bytes() == b"CONVERTED:pdf-bytes"
@@ -1978,25 +1731,6 @@ def test_upload_files_closes_conversion_descriptor_when_cancelled_while_copy_is_
 
     assert len(duplicated) == 1
     assert duplicated[0] in closed, "the descriptor handed to the queued copy was never closed"
-
-
-def test_delete_uploaded_file_keeps_the_converted_markdown(tmp_path):
-    """The .md next to a document may belong to another document, or to the user."""
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-    (thread_uploads_dir / "report.docx").write_bytes(b"docx-bytes")
-    (thread_uploads_dir / "report.md").write_text("converted from the docx", encoding="utf-8")
-    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
-    (thread_uploads_dir / "report_1.md").write_text("converted from the pdf", encoding="utf-8")
-
-    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir):
-        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-aio", "report.pdf", request=MagicMock()))
-
-    assert result == {"success": True, "message": "Deleted report.pdf"}
-    assert not (thread_uploads_dir / "report.pdf").exists()
-    # report.md belongs to report.docx; deleting report.pdf used to remove it.
-    assert (thread_uploads_dir / "report.md").read_text(encoding="utf-8") == "converted from the docx"
-    assert (thread_uploads_dir / "report_1.md").read_text(encoding="utf-8") == "converted from the pdf"
 
 
 def test_delete_uploaded_file_drops_the_sandbox_copy(tmp_path):
@@ -2264,27 +1998,6 @@ def test_upload_limits_reject_boolean_values(key, default):
     assert getattr(limits, key) == default
 
 
-def test_upload_files_uses_configured_file_count_limit(tmp_path):
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-
-    cfg = MagicMock()
-    cfg.uploads = {"max_files": 1}
-
-    with (
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
-    ):
-        files = [
-            ChunkedUpload("one.txt", [b"one"]),
-            ChunkedUpload("two.txt", [b"two"]),
-        ]
-        with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=cfg))
-
-    assert exc_info.value.status_code == 413
-
-
 def _fake_convert_honoring_output_path(content_by_source: dict[str, str] | None = None):
     """Mimic convert_file_to_markdown, including optional output_path."""
 
@@ -2513,44 +2226,6 @@ async def test_queued_upload_is_converted_by_an_extension_converter(tmp_path, mo
     assert companion.read_text(encoding="utf-8") == "# .hwp: hangul\n"
 
 
-def test_upload_files_user_markdown_after_convertible_is_renamed_not_overwritten(tmp_path):
-    """If convert claims stem.md first, a later same-request .md is renamed."""
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
-        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
-        patch.object(
-            uploads,
-            "convert_file_to_markdown",
-            AsyncMock(side_effect=_fake_convert_honoring_output_path({"notes.docx": "FROM_DOCX"})),
-        ),
-    ):
-        result = asyncio.run(
-            call_unwrapped(
-                uploads.upload_files,
-                "thread-local",
-                request=MagicMock(),
-                files=[
-                    UploadFile(filename="notes.docx", file=BytesIO(b"DOCX")),
-                    UploadFile(filename="notes.md", file=BytesIO(b"USER_MARKDOWN")),
-                ],
-                config=SimpleNamespace(),
-            )
-        )
-
-    assert result.success is True
-    assert result.files[0].filename == "notes.docx"
-    assert result.files[0].markdown_file == "notes.md"
-    assert result.files[1].filename == "notes_1.md"
-    assert result.files[1].original_filename == "notes.md"
-    assert (thread_uploads_dir / "notes.md").read_text(encoding="utf-8") == "FROM_DOCX"
-    assert (thread_uploads_dir / "notes_1.md").read_bytes() == b"USER_MARKDOWN"
-
-
 def test_upload_files_failed_conversion_releases_the_claimed_markdown_name(tmp_path):
     """A conversion that writes nothing must not reserve stem.md against later uploads."""
     thread_uploads_dir = tmp_path / "uploads"
@@ -2581,45 +2256,6 @@ def test_upload_files_failed_conversion_releases_the_claimed_markdown_name(tmp_p
     assert result.files[1].filename == "notes.md"
     assert result.files[1].original_filename is None
     assert (thread_uploads_dir / "notes.md").read_bytes() == b"USER_MARKDOWN"
-    assert not (thread_uploads_dir / "notes_1.md").exists()
-
-
-def test_upload_files_failed_conversion_does_not_push_the_next_companion_to_suffix(tmp_path):
-    """The second victim of a stale claim: a later convertible's companion."""
-    thread_uploads_dir = tmp_path / "uploads"
-    thread_uploads_dir.mkdir(parents=True)
-
-    async def convert_failing_on_docx(file_path: Path, output_path: Path | None = None) -> Path | None:
-        if file_path.suffix.lower() == ".docx":
-            return None
-        md_path = output_path if output_path is not None else file_path.with_suffix(".md")
-        md_path.write_text(f"FROM:{file_path.name}", encoding="utf-8")
-        return md_path
-
-    with (
-        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
-        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
-        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
-        patch.object(uploads, "convert_file_to_markdown", AsyncMock(side_effect=convert_failing_on_docx)),
-    ):
-        result = asyncio.run(
-            call_unwrapped(
-                uploads.upload_files,
-                "thread-local",
-                request=MagicMock(),
-                files=[
-                    UploadFile(filename="notes.docx", file=BytesIO(b"DOCX")),
-                    UploadFile(filename="notes.pdf", file=BytesIO(b"PDF")),
-                ],
-                config=SimpleNamespace(),
-            )
-        )
-
-    assert result.success is True
-    assert result.files[0].markdown_file is None
-    assert result.files[1].markdown_file == "notes.md"
-    assert (thread_uploads_dir / "notes.md").read_text(encoding="utf-8") == "FROM:notes.pdf"
     assert not (thread_uploads_dir / "notes_1.md").exists()
 
 

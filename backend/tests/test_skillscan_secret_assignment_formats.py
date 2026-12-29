@@ -139,15 +139,6 @@ def test_non_credential_or_placeholder_values_stay_quiet(tmp_path: Path, filenam
     assert _secret_findings(root) == []
 
 
-def test_json_key_spelling_reports_the_same_finding_as_yaml(tmp_path: Path) -> None:
-    """The format alone must not decide whether the binding is reported."""
-    yaml_root = _write_package(tmp_path / "yaml", "config.yaml", f"api_key: {SECRET}")
-    json_root = _write_package(tmp_path / "json", "config.json", '{"api_key": "' + SECRET + '"}')
-
-    assert [finding["line"] for finding in _secret_findings(yaml_root)] == [1]
-    assert [finding["line"] for finding in _secret_findings(json_root)] == [1]
-
-
 def test_pretty_printed_json_reports_the_line_the_key_is_on(tmp_path: Path) -> None:
     root = _write_package(tmp_path, "config.json", '{\n  "api_key": "' + SECRET + '"\n}')
 

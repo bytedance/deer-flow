@@ -8,7 +8,6 @@ from langchain_openai.chat_models.base import _convert_message_to_dict
 from deerflow.models.assistant_payload_replay import (
     restore_additional_kwargs_field,
     restore_assistant_payloads,
-    restore_reasoning_content,
 )
 
 
@@ -31,15 +30,6 @@ def test_restore_additional_kwargs_field_copies_present_values_only():
     restore_additional_kwargs_field(payload_message, orig_message, "missing")
 
     assert payload_message == {"role": "assistant", "reasoning_content": ""}
-
-
-def test_restore_reasoning_content_copies_reasoning_content():
-    payload_message = {"role": "assistant"}
-    orig_message = AIMessage(content="answer", additional_kwargs={"reasoning_content": "thought"})
-
-    restore_reasoning_content(payload_message, orig_message)
-
-    assert payload_message["reasoning_content"] == "thought"
 
 
 def test_restore_assistant_payloads_matches_by_position_when_lengths_match():

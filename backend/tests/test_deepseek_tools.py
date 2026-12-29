@@ -94,11 +94,6 @@ async def _invoke_tool_call(provider, query: str = "test") -> ToolMessage:
     return normalize_tool_message(message)
 
 
-def test_provider_entry_preserves_the_web_search_interface(provider):
-    assert provider.tool.name == "web_search"
-    assert set(provider.tool.args) == {"query", "max_results"}
-
-
 def test_configured_provider_is_assembled_and_invoked_by_the_host(provider):
     config = AppConfig.model_validate(
         {

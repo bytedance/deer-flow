@@ -23,13 +23,6 @@ def _image() -> ImageContent:
     return ImageContent(type="image", data=PAYLOAD, mimeType="image/png")
 
 
-def _file(mime_type: str | None) -> EmbeddedResource:
-    return EmbeddedResource(
-        type="resource",
-        resource=BlobResourceContents(uri="file:///tmp/report.pdf", blob=PAYLOAD, mimeType=mime_type),
-    )
-
-
 def test_image_only_error_result_keeps_the_payload_out_of_the_message():
     with pytest.raises(ToolException) as excinfo:
         _convert_call_tool_result(CallToolResult(content=[_image()], isError=True))
@@ -38,22 +31,6 @@ def test_image_only_error_result_keeps_the_payload_out_of_the_message():
     assert PAYLOAD not in message
     assert "without text content" in message
     assert "image (image/png)" in message
-
-
-def test_file_only_error_result_names_its_mime_type_without_the_payload():
-    with pytest.raises(ToolException) as excinfo:
-        _convert_call_tool_result(CallToolResult(content=[_file("application/pdf")], isError=True))
-
-    message = str(excinfo.value)
-    assert PAYLOAD not in message
-    assert "file (application/pdf)" in message
-
-
-def test_error_result_with_no_content_reports_that_no_text_was_sent():
-    with pytest.raises(ToolException) as excinfo:
-        _convert_call_tool_result(CallToolResult(content=[], isError=True))
-
-    assert str(excinfo.value) == "MCP tool returned an error result without text content."
 
 
 def test_error_result_text_blocks_are_reported_unchanged():
@@ -75,18 +52,6 @@ def _empty_file(mime_type: str | None = "application/pdf") -> EmbeddedResource:
         type="resource",
         resource=BlobResourceContents(uri="file:///tmp/empty.pdf", blob="", mimeType=mime_type),
     )
-
-
-def test_zero_byte_file_error_result_keeps_the_server_diagnostic():
-    with pytest.raises(ToolException) as excinfo:
-        _convert_call_tool_result(
-            CallToolResult(
-                content=[_empty_file(), TextContent(type="text", text="upload rejected: empty file")],
-                isError=True,
-            )
-        )
-
-    assert str(excinfo.value) == "upload rejected: empty file"
 
 
 def test_zero_byte_file_only_error_result_names_its_shape():

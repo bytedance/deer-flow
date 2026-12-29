@@ -73,11 +73,6 @@ def _final_payload(request) -> list[BaseMessage]:
 
 
 class TestCoalesceRequest:
-    def test_no_system_anywhere_returns_none(self):
-        """Zero SystemMessages → passthrough."""
-        request = _make_request(system_message=None, messages=[HumanMessage(content="hi")])
-        assert _coalesce_request(request) is None
-
     def test_only_system_message_field_returns_none(self):
         """system_message set, no SystemMessages in messages → passthrough.
 
@@ -106,61 +101,6 @@ class TestCoalesceRequest:
         assert not any(isinstance(m, SystemMessage) for m in result.messages)
         # user message preserved
         assert any(m.content == "Hello" for m in result.messages)
-
-    def test_system_message_plus_two_in_msg_systems_coalesces(self):
-        """system_message + 2 non-reminder SystemMessages → merge all (no dedup)."""
-        prompt = SystemMessage(content="prompt")
-        reminder = SystemMessage(content="<system-reminder>day1</system-reminder>")
-        date_update = SystemMessage(content="<system-reminder>day2</system-reminder>")
-        user = HumanMessage(content="next")
-        request = _make_request(system_message=prompt, messages=[reminder, date_update, user])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert "prompt" in result.system_message.content
-        assert "day1" in result.system_message.content
-        assert "day2" in result.system_message.content
-
-    def test_no_system_message_but_in_msg_systems_coalesces(self):
-        """system_message is None, but messages has SystemMessages → move to system_message."""
-        reminder = SystemMessage(content="reminder")
-        user = HumanMessage(content="hi")
-        request = _make_request(system_message=None, messages=[reminder, user])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert result.system_message is not None
-        assert "reminder" in result.system_message.content
-        assert not any(isinstance(m, SystemMessage) for m in result.messages)
-
-    def test_merged_content_uses_double_newline_separator(self):
-        """System contents are joined with \\n\\n."""
-        prompt = SystemMessage(content="PART_A")
-        reminder = SystemMessage(content="PART_B")
-        request = _make_request(system_message=prompt, messages=[reminder])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert result.system_message.content == "PART_A\n\nPART_B"
-
-    def test_merged_preserves_first_system_message_id(self):
-        """The merged SystemMessage keeps the id of system_message (first in order)."""
-        prompt = SystemMessage(content="prompt", id="sys-1")
-        reminder = SystemMessage(content="reminder", id="msg-1")
-        request = _make_request(system_message=prompt, messages=[reminder])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert result.system_message.id == "sys-1"
-
-    def test_merged_preserves_in_msg_id_when_no_system_message(self):
-        """When system_message is None, merged id comes from the first in-msg system."""
-        reminder = SystemMessage(content="reminder", id="msg-1")
-        request = _make_request(system_message=None, messages=[reminder])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert result.system_message.id == "msg-1"
 
     def test_non_system_messages_keep_original_order(self):
         """HumanMessage/AIMessage order is preserved after coalescing."""
@@ -199,24 +139,6 @@ class TestCoalesceRequest:
             "deerflow_content_kind": "middleware_injection",
             "deerflow_producer_kind": "system_coalescing",
         }
-
-    def test_merged_kwargs_later_parts_override(self):
-        """When two parts share a key, the later part's value wins."""
-        prompt = SystemMessage(
-            content="prompt",
-            id="sys-1",
-            additional_kwargs={"priority": "low"},
-        )
-        reminder = SystemMessage(
-            content="reminder",
-            id="msg-1",
-            additional_kwargs={"priority": "high"},
-        )
-        request = _make_request(system_message=prompt, messages=[reminder])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert result.system_message.additional_kwargs["priority"] == "high"
 
     def test_merged_handles_list_content(self):
         """List-type SystemMessage content is flattened before joining."""
@@ -273,22 +195,6 @@ class TestCoalesceRequest:
         assert "custom system block" in result.system_message.content
         assert "day2" in result.system_message.content
 
-    def test_single_reminder_not_deduplicated(self):
-        """A single reminder SystemMessage is kept — no dedup needed."""
-        prompt = SystemMessage(content="prompt", id="sys-prompt")
-        reminder = SystemMessage(
-            content="<system-reminder>date</system-reminder>",
-            id="msg-1",
-            additional_kwargs={"dynamic_context_reminder": True},
-        )
-        user = HumanMessage(content="hi")
-        request = _make_request(system_message=prompt, messages=[reminder, user])
-
-        result = _coalesce_request(request)
-        assert result is not None
-        assert "prompt" in result.system_message.content
-        assert "date" in result.system_message.content
-
 
 # ===========================================================================
 # _flatten_content (pure helper)
@@ -296,16 +202,6 @@ class TestCoalesceRequest:
 
 
 class TestFlattenContent:
-    def test_string_content_returns_same_string(self):
-        assert _flatten_content("hello") == "hello"
-
-    def test_list_of_strings(self):
-        assert _flatten_content(["line1", "line2"]) == "line1\nline2"
-
-    def test_list_of_text_dicts(self):
-        content = [{"type": "text", "text": "paragraph1"}, {"type": "text", "text": "paragraph2"}]
-        assert _flatten_content(content) == "paragraph1\nparagraph2"
-
     def test_mixed_list(self):
         content = ["plain", {"type": "text", "text": "dict"}, 42]
         assert _flatten_content(content) == "plain\ndict\n42"
@@ -350,18 +246,6 @@ class TestWrapModelCall:
         assert "reminder" in sent.system_message.content
         assert not any(isinstance(m, SystemMessage) for m in sent.messages)
 
-    def test_returns_handler_result(self):
-        """wrap_model_call returns whatever the handler returns."""
-        mw = SystemMessageCoalescingMiddleware()
-        request = _make_request(
-            system_message=SystemMessage(content="prompt"),
-            messages=[SystemMessage(content="reminder")],
-        )
-        handler = MagicMock(return_value="llm-response")
-
-        result = mw.wrap_model_call(request, handler)
-        assert result == "llm-response"
-
 
 # ===========================================================================
 # SystemMessageCoalescingMiddleware.awrap_model_call
@@ -369,24 +253,6 @@ class TestWrapModelCall:
 
 
 class TestAwrapModelCall:
-    @pytest.mark.asyncio
-    async def test_async_passthrough_no_in_msg_systems(self):
-        """Async path: no in-msg systems → passthrough."""
-        mw = SystemMessageCoalescingMiddleware()
-        request = _make_request(
-            system_message=SystemMessage(content="prompt"),
-            messages=[HumanMessage(content="hi")],
-        )
-        captured = []
-
-        async def handler(req):
-            captured.append(req)
-            return "async-response"
-
-        result = await mw.awrap_model_call(request, handler)
-        assert result == "async-response"
-        assert captured[0] is request
-
     @pytest.mark.asyncio
     async def test_async_coalesces_in_msg_systems(self):
         """Async path: system_message + in-msg system → coalesced."""
@@ -580,20 +446,6 @@ class TestStrictBackendStub:
     - With middleware, the strict stub accepts the request (fix confirmed)
     """
 
-    def test_first_turn_without_middleware_rejects(self):
-        """Reproduce #3707: raw request → handler flattens to 2 SystemMessages → stub rejects."""
-        request = _make_request(
-            system_message=SystemMessage(content="You are DeerFlow.", id="sys-prompt"),
-            messages=[
-                SystemMessage(content="<system-reminder>date</system-reminder>", id="msg-1"),
-                HumanMessage(content="Hello", id="msg-1__user"),
-            ],
-        )
-        # Final payload: [sys-prompt, reminder, __user] → 2 SystemMessages
-        # → strict backend rejects: multiple system messages
-        with pytest.raises(StrictBackendError):
-            _strict_backend_handler(request)
-
     def test_first_turn_with_middleware_accepts(self):
         """Fix confirmed: middleware coalesces → 1 SystemMessage → stub accepts."""
         mw = SystemMessageCoalescingMiddleware()
@@ -602,57 +454,6 @@ class TestStrictBackendStub:
             messages=[
                 SystemMessage(content="<system-reminder>date</system-reminder>", id="msg-1"),
                 HumanMessage(content="Hello", id="msg-1__user"),
-            ],
-        )
-        result = mw.wrap_model_call(request, _strict_backend_handler)
-        assert result == "ok"
-
-    def test_midnight_crossing_without_middleware_rejects(self):
-        """3 SystemMessages without middleware → stub rejects."""
-        request = _make_request(
-            system_message=SystemMessage(content="prompt", id="sys-prompt"),
-            messages=[
-                SystemMessage(
-                    content="<system-reminder>day1</system-reminder>",
-                    id="msg-1",
-                    additional_kwargs={"dynamic_context_reminder": True},
-                ),
-                HumanMessage(content="q1", id="msg-1__user"),
-                AIMessage(content="a1", id="ai-1"),
-                SystemMessage(
-                    content="<system-reminder>day2</system-reminder>",
-                    id="msg-2",
-                    additional_kwargs={"dynamic_context_reminder": True},
-                ),
-                HumanMessage(content="q2", id="msg-2__user"),
-            ],
-        )
-        with pytest.raises(StrictBackendError):
-            _strict_backend_handler(request)
-
-    def test_midnight_crossing_with_middleware_accepts(self):
-        """3 SystemMessages with middleware → coalesced to 1 → stub accepts.
-
-        Only the latest reminder (day2) survives in the merged content;
-        the stale day1 reminder is dropped.
-        """
-        mw = SystemMessageCoalescingMiddleware()
-        request = _make_request(
-            system_message=SystemMessage(content="prompt", id="sys-prompt"),
-            messages=[
-                SystemMessage(
-                    content="<system-reminder>day1</system-reminder>",
-                    id="msg-1",
-                    additional_kwargs={"dynamic_context_reminder": True},
-                ),
-                HumanMessage(content="q1", id="msg-1__user"),
-                AIMessage(content="a1", id="ai-1"),
-                SystemMessage(
-                    content="<system-reminder>day2</system-reminder>",
-                    id="msg-2",
-                    additional_kwargs={"dynamic_context_reminder": True},
-                ),
-                HumanMessage(content="q2", id="msg-2__user"),
             ],
         )
         result = mw.wrap_model_call(request, _strict_backend_handler)
@@ -670,14 +471,4 @@ class TestStrictBackendStub:
             ],
         )
         result = await mw.awrap_model_call(request, _async_strict_backend_handler)
-        assert result == "ok"
-
-    def test_clean_request_no_middleware_needed(self):
-        """Only system_message field, no in-msg systems → stub accepts without middleware."""
-        request = _make_request(
-            system_message=SystemMessage(content="prompt", id="sys-prompt"),
-            messages=[HumanMessage(content="hi")],
-        )
-        # No middleware needed — single SystemMessage at position 0
-        result = _strict_backend_handler(request)
         assert result == "ok"

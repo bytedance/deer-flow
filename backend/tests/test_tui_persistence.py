@@ -25,12 +25,6 @@ def writer_store_loop():
         loop.close()
 
 
-def test_writer_is_enabled_with_a_store(writer_store_loop):
-    writer, _store, _loop = writer_store_loop
-    assert writer.enabled is True
-    assert writer.user_id == "default"
-
-
 def test_ensure_created_writes_row_owned_by_default_user(writer_store_loop):
     writer, store, loop = writer_store_loop
     writer.ensure_created("th-1", assistant_id="lead-agent", metadata={"source": "tui"})

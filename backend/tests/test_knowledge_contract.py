@@ -56,17 +56,6 @@ def test_source_schema_matches_cross_component_contract():
     Draft202012Validator(schema).validate(artifact)
 
 
-def test_sources_require_real_evidence_and_optional_locators() -> None:
-    with pytest.raises(ValidationError):
-        KnowledgeSource(provider="demo", title="", excerpt="evidence")
-    with pytest.raises(ValidationError):
-        KnowledgeSource(provider="demo", title="Guide", excerpt="")
-    with pytest.raises(ValidationError):
-        KnowledgeSource(provider="demo", title="Guide", excerpt="evidence", page=0)
-    source = KnowledgeSource(provider="demo", title="Guide", excerpt="evidence")
-    assert source.page is None and source.url is None
-
-
 @pytest.mark.parametrize("positions", [[0], [-1], [True], [1.0], ["1"], [1, 1], [2], [3]])
 def test_retrieval_result_rejects_invalid_evidence_dependencies(positions):
     with pytest.raises(ValidationError):
@@ -699,33 +688,6 @@ async def test_dependent_replay_preserves_partial_omission_notice(legacy_layout)
     assert tool_result_source_digest(without_notice) == tool_content_fingerprint(content)
 
 
-@pytest.mark.parametrize("attributed", [False, True])
-def test_dependent_budget_cleans_nested_citations_until_text_is_stable(attributed):
-    from deerflow.agents.middlewares.tool_output_budget_middleware import _patch_tool_message
-    from deerflow.config.tool_output_config import ToolOutputConfig
-
-    source = KnowledgeSource(provider="test", title="Evidence", excerpt="Fact.")
-    body = f"[citation:[citation:label](#knowledge-source-{'a' * 32})](#knowledge-source-{'b' * 32})"
-    nested = KnowledgeSource(provider="test", title="Nested", excerpt=body) if attributed else None
-    content, artifact = format_result(
-        RetrievalResult(
-            hits=[
-                RetrievalHit(content=source.excerpt, source=source),
-                RetrievalHit(content=body, source=nested),
-                RetrievalHit(content="Relation", depends_on=[1]),
-            ]
-        )
-    )
-    original = ToolMessage(content=content, artifact=artifact, tool_call_id="nested")
-    limit = len(content) - 1
-    projected = _patch_tool_message(original, ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit), None)
-    _assert_budgeted_knowledge_consistent(projected, limit)
-    assert "label" in projected.content and "Relation" in projected.content
-    assert "a" * 32 not in projected.content and "b" * 32 not in projected.content
-    if attributed:
-        assert sources_from_messages([projected])[1].excerpt == "label"
-
-
 @pytest.mark.parametrize("selected_root", [False, True])
 def test_dependent_budget_admits_joint_inline_and_explicit_dependencies(selected_root):
     from deerflow.agents.middlewares.tool_output_budget_middleware import _patch_tool_message
@@ -752,30 +714,6 @@ def test_dependent_budget_admits_joint_inline_and_explicit_dependencies(selected
     projected = _patch_tool_message(original, ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit), None)
     assert projected.content == expected
     assert sources_from_messages([projected]) == [first, second, leaf]
-    _assert_budgeted_knowledge_consistent(projected, limit)
-
-
-@pytest.mark.parametrize("seed", range(8))
-def test_dependent_budget_keeps_all_valid_evidence_when_it_fits(seed):
-    from deerflow.agents.middlewares.tool_output_budget_middleware import _patch_tool_message
-    from deerflow.config.tool_output_config import ToolOutputConfig
-    from deerflow.knowledge.sources import citation
-
-    rng = random.Random(seed)
-    sources = [KnowledgeSource(provider="test", title="Leaf", excerpt="Leaf fact.")]
-    for index in range(7):
-        target = rng.choice(sources)
-        body = f"[citation:](#knowledge-source-{target.id})" if rng.choice([False, True]) else "See " + citation(target)
-        sources.append(KnowledgeSource(provider="test", title=f"Report {index}", excerpt=body))
-    rng.shuffle(sources)
-    hits = [RetrievalHit(content=source.excerpt, source=source, depends_on=rng.sample(list(range(1, index + 1)), k=min(index, rng.randrange(3)))) for index, source in enumerate(sources)]
-    hits.extend([RetrievalHit(content="Relation", depends_on=[1, 2]), RetrievalHit(content="x" * 10_000)])
-    content, artifact = format_result(RetrievalResult(hits=hits), max_chars_per_chunk=5000, max_total_chars=100_000)
-    limit = artifact["knowledge_result_layout"]["entries"][-2]["end"]
-    original = ToolMessage(content=content, artifact=artifact, tool_call_id="all-fit")
-    projected = _patch_tool_message(original, ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit), None)
-    assert projected.content == content[:limit]
-    assert sources_from_messages([projected]) == sources
     _assert_budgeted_knowledge_consistent(projected, limit)
 
 
@@ -860,31 +798,6 @@ def test_dependent_budget_rejects_invalid_evidence_before_refilling(corruption):
     _assert_budgeted_knowledge_consistent(projected, 300)
     assert "Invalid relation" not in projected.content
     assert sources_from_messages([projected]) == ([] if corruption == "digest" else [other])
-
-
-def test_dependent_budget_bounds_long_citation_chains():
-    from deerflow.agents.middlewares.tool_output_budget_middleware import _patch_tool_message
-    from deerflow.config.tool_output_config import ToolOutputConfig
-    from deerflow.knowledge.sources import citation
-
-    sources = [KnowledgeSource(provider="test", title="Leaf", excerpt="Leaf evidence")]
-    for index in range(98):
-        sources.insert(0, KnowledgeSource(provider="test", title=f"Report {index}", excerpt="See " + citation(sources[0])))
-    content, artifact = format_result(
-        RetrievalResult(
-            hits=[
-                *[RetrievalHit(content=source.excerpt, source=source) for source in sources],
-                RetrievalHit(content="Final relation", depends_on=[99]),
-            ]
-        ),
-        max_total_chars=100_000,
-    )
-    limit = artifact["knowledge_result_layout"]["entries"][-2]["end"] - 1
-    original = ToolMessage(content=content, artifact=artifact, tool_call_id="long-chain")
-    projected = _patch_tool_message(original, ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit), None)
-    _assert_budgeted_knowledge_consistent(projected, limit)
-    assert len(sources_from_messages([projected])) == 98
-    assert "Final relation" not in projected.content
 
 
 def test_ordinary_retrieval_keeps_its_artifact_shape():

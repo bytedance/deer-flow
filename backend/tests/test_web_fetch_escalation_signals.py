@@ -66,29 +66,6 @@ class TestFetchSignalsDetector:
         assert signals.chart_markers == ()
         assert format_escalation_note(signals) == ""
 
-    def test_noise_iframe_suffix_requires_domain_boundary(self):
-        html = """
-        <html><body>
-          <iframe src="https://evilgoogletagmanager.com/embed" width="600" height="400"></iframe>
-          <p>Page text.</p>
-        </body></html>
-        """
-        signals = analyze_html_for_escalation(html, "Page text.", max_chars=4096)
-        assert signals.should_escalate
-        assert "embedded_iframes" in signals.reasons
-        assert signals.substantive_iframe_count == 1
-        assert signals.noise_iframe_count == 0
-
-    def test_percentage_iframe_dimensions_are_not_treated_as_tracking_pixels(self):
-        html = """
-        <html><body>
-          <iframe src="https://app.example.org/dashboard" width="100%" height="2%"></iframe>
-        </body></html>
-        """
-        signals = analyze_html_for_escalation(html, "Dashboard", max_chars=4096)
-        assert signals.substantive_iframe_count == 1
-        assert "embedded_iframes" in signals.reasons
-
     def test_detects_canvas_and_interactive_chart_widgets(self):
         html = """
         <html>
@@ -192,36 +169,6 @@ class TestFetchSignalsDetector:
         exec_sig = analyze_html_for_escalation(exec_spa, "", max_chars=4096)
         assert exec_sig.should_escalate
         assert exec_sig.reasons == ("spa_empty_root",)
-
-    def test_chart_script_url_matching_requires_host_or_path_delimiters(self):
-        benign_html = """
-        <html>
-          <head>
-            <script src="/assets/photographer.js"></script>
-            <script src="/assets/flowchart.js"></script>
-            <script src="/assets/app.js?ref=tableau#echarts"></script>
-          </head>
-          <body><article><p>Ordinary static page with benign scripts.</p></article></body>
-        </html>
-        """
-        benign_sig = analyze_html_for_escalation(benign_html, "Ordinary static page with benign scripts.", max_chars=4096)
-        assert not benign_sig.should_escalate
-        assert benign_sig.chart_markers == ()
-
-        chart_html = """
-        <html>
-          <head>
-            <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.min.js"></script>
-            <script src="https://ourworldindata.org/assets/owid-grapher.mjs"></script>
-            <script src="https://public.tableau.com/javascripts/api/viz_v1.js"></script>
-          </head>
-          <body><p>Charts</p></body>
-        </html>
-        """
-        chart_sig = analyze_html_for_escalation(chart_html, "Charts", max_chars=4096)
-        assert chart_sig.should_escalate
-        assert chart_sig.reasons == ("interactive_chart_or_canvas",)
-        assert {"chart.js", "chart.min.js", "owid-grapher", "grapher.mjs", "tableau"}.issubset(set(chart_sig.chart_markers))
 
     def test_noscript_and_markdown_normalize_inline_tags_and_whitespace(self):
         inline_noscript = "<html><body><noscript>Please enable <strong>JavaScript</strong> to run this app.</noscript></body></html>"

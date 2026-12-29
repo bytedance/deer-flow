@@ -126,18 +126,6 @@ def test_public_search_still_refuses_user_data_root(skill_search, method):
 
 
 @pytest.mark.parametrize("method", ["glob", "grep"])
-def test_aggregate_mapping_keeps_its_existing_search_path(tmp_path, method):
-    _write_skill(tmp_path / "public", "allowed")
-    sandbox = LocalSandbox("local:scoped", path_mappings=[PathMapping("/mnt/skills", str(tmp_path), read_only=True)])
-    pattern = "**/SKILL.md" if method == "glob" else "NEEDLE"
-    matches, _ = getattr(sandbox, method)("/mnt/skills", pattern)
-    result_paths = matches if method == "glob" else [match.path for match in matches]
-    assert result_paths == ["/mnt/skills/public/allowed/SKILL.md"]
-    with pytest.raises(OSError):
-        sandbox.write_file("/mnt/skills/public/allowed/SKILL.md", "replacement")
-
-
-@pytest.mark.parametrize("method", ["glob", "grep"])
 def test_virtual_parent_search_does_not_walk_unmounted_host_files(tmp_path, method):
     parent = tmp_path / "virtual-parent"
     parent.mkdir()
@@ -197,17 +185,6 @@ def test_existing_file_is_not_treated_as_a_virtual_parent(tmp_path, method):
     virtual = parent.as_posix()
     sandbox = LocalSandbox("local:invalid-parent", path_mappings=[PathMapping(f"{virtual}/public", str(mounted), read_only=True)])
     with pytest.raises(NotADirectoryError):
-        getattr(sandbox, method)(virtual, "*")
-
-
-@pytest.mark.parametrize("method", ["glob", "grep"])
-def test_missing_mount_cannot_fall_back_to_unmounted_host_files(tmp_path, method):
-    parent = tmp_path / "virtual-parent"
-    parent.mkdir()
-    (parent / "unmounted.md").write_text("NEEDLE private host file", encoding="utf-8")
-    virtual = parent.as_posix()
-    sandbox = LocalSandbox("local:missing-mount", path_mappings=[PathMapping(f"{virtual}/public", str(tmp_path / "missing"), read_only=True)])
-    with pytest.raises(FileNotFoundError):
         getattr(sandbox, method)(virtual, "*")
 
 

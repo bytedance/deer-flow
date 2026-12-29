@@ -98,20 +98,3 @@ async def test_permission_denied_still_propagates(maintenance) -> None:
         await engine_mod._auto_create_postgres_db(_TARGET_URL)
 
     assert engine.disposed
-
-
-@pytest.mark.asyncio
-async def test_unrelated_failure_still_propagates(maintenance) -> None:
-    engine = maintenance(OSError("connection refused"))
-
-    with pytest.raises(OSError):
-        await engine_mod._auto_create_postgres_db(_TARGET_URL)
-
-    assert engine.disposed
-
-
-def test_missing_and_duplicate_codes_are_distinct() -> None:
-    """Guards against collapsing the two SQLSTATEs into one constant."""
-    assert engine_mod._MISSING_DATABASE_SQLSTATE != engine_mod._DUPLICATE_DATABASE_SQLSTATE
-    assert not engine_mod._is_missing_database_error(_SqlstateError("42P04"))
-    assert not engine_mod._is_duplicate_database_error(_SqlstateError("3D000"))

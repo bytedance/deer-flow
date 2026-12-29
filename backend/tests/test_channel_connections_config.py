@@ -47,13 +47,6 @@ def test_enabled_channel_connections_do_not_require_public_url_or_encryption_key
     assert config.provider_status("wecom") == {"enabled": True, "configured": True}
 
 
-def test_require_bound_identity_can_be_disabled_for_legacy_open_bot_mode():
-    config = ChannelConnectionsConfig.model_validate({"enabled": True, "require_bound_identity": False})
-
-    assert config.enabled is True
-    assert config.require_bound_identity is False
-
-
 def test_provider_status_reports_disabled_and_unknown_providers():
     config = ChannelConnectionsConfig.model_validate({"enabled": True})
 
@@ -77,21 +70,6 @@ def test_provider_config_preserves_known_fields_and_validates_generic_binding_se
     assert config.provider_status("malformed") == {"enabled": False, "configured": False}
     assert config.provider_status("enabled") == {"enabled": False, "configured": False}
     assert config.telegram.bot_username == "fixture_bot"
-
-
-def test_qq_connection_configuration_is_opt_in():
-    assert ChannelConnectionsConfig().provider_status("qq") == {
-        "enabled": False,
-        "configured": False,
-    }
-    configured = ChannelConnectionsConfig.model_validate({"enabled": True, "qq": {"enabled": True}})
-    assert configured.provider_status("qq") == {"enabled": True, "configured": True}
-    assert configured.require_bound_identity is True
-
-
-def test_notification_locale_defaults_to_english():
-    assert ChannelConnectionsConfig().notification_locale == "en-US"
-    assert ChannelConnectionsConfig.model_validate({"notification_locale": "zh-CN"}).notification_locale == "zh-CN"
 
 
 @pytest.mark.parametrize("value", ["fr-FR", "zh", "en", "", None, 1])

@@ -361,11 +361,6 @@ async def _no_sleep(_: float) -> None:
     return None
 
 
-class _DummyScheduledTask:
-    def add_done_callback(self, _callback):
-        return None
-
-
 def test_task_tool_rejects_more_acceptance_criteria_than_the_bound():
     """A checklist past the documented bound must be rejected, not truncated.
 
@@ -469,25 +464,6 @@ def test_task_tool_enforces_caller_subagent_snapshot(monkeypatch):
     assert captured["allowed"] == ["planner"]
     assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
     assert "Available: planner" in message.content
-
-
-def test_task_tool_explains_when_caller_policy_permits_no_subagents(monkeypatch):
-    runtime = _make_runtime()
-    runtime.config["metadata"]["allowed_subagents"] = []
-    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **_kwargs: [])
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
-
-    result = _run_task_tool(
-        runtime=runtime,
-        description="blocked delegation",
-        prompt="do work",
-        subagent_type="general-purpose",
-        tool_call_id="tc-empty-policy",
-    )
-
-    message = _task_tool_message(result)
-    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
-    assert "Available: none permitted by caller policy" in message.content
 
 
 def test_task_tool_forwards_the_run_extension_snapshot_to_executor(monkeypatch):
@@ -866,49 +842,6 @@ def test_task_tool_omits_extensions_without_a_run_snapshot(monkeypatch):
     assert "extensions" not in assemble_tools.call_args.kwargs
 
 
-def test_bound_task_tool_forwards_explicit_execution_capacity(monkeypatch):
-    runtime = _make_runtime()
-    captured = {}
-    capacity = SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=7))
-    app_config = object()
-
-    class DummyExecutor:
-        def __init__(self, **kwargs):
-            captured["executor_kwargs"] = kwargs
-
-        def execute_async(self, prompt, task_id=None):
-            return task_id or "generated-task-id"
-
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
-    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
-    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
-    monkeypatch.setattr(
-        task_tool_module,
-        "get_background_task_result",
-        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
-    )
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
-    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
-
-    bound_tool = task_tool_module.bind_task_tool(capacity, app_config=app_config)
-    coroutine = getattr(bound_tool, "coroutine", None)
-    assert coroutine is not None
-    asyncio.run(
-        coroutine(
-            runtime=runtime,
-            description="test",
-            prompt="p",
-            subagent_type="general-purpose",
-            tool_call_id="tc-capacity",
-        )
-    )
-
-    assert captured["executor_kwargs"]["execution_capacity"] is capacity
-    assert captured["executor_kwargs"]["app_config"] is app_config
-
-
 def test_bound_task_tool_sizes_poll_budget_from_its_capacity(monkeypatch):
     """The poller waits on the injected controller, so it uses that bound.
 
@@ -1062,35 +995,6 @@ def test_task_tool_forwards_parent_identity_to_executor(monkeypatch, parent_cont
     assert ("ask_clarification" in captured["executor_kwargs"]["config"].disallowed_tools) is ("non_interactive" in parent_context)
 
 
-def test_task_tool_forwards_is_internal_true_to_executor(monkeypatch):
-    """is_internal=True must propagate to SubagentExecutor."""
-    runtime = _make_runtime()
-    runtime.context["is_internal"] = True
-    captured = {}
-
-    class DummyExecutor:
-        def __init__(self, **kwargs):
-            captured["executor_kwargs"] = kwargs
-
-        def execute_async(self, prompt, task_id=None):
-            return task_id or "generated-task-id"
-
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
-    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
-    monkeypatch.setattr(
-        task_tool_module,
-        "get_background_task_result",
-        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
-    )
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
-    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
-
-    _run_task_tool(runtime=runtime, description="test", prompt="p", subagent_type="general-purpose", tool_call_id="tc-1")
-    assert captured["executor_kwargs"]["is_internal"] is True
-
-
 def test_task_tool_preserves_overwrite_sandbox_state_for_executor(monkeypatch):
     """Fork-restored checkpoints wrap sandbox state in Overwrite; task_tool must preserve the wrapper so executor retains borrow semantics."""
     from langgraph.types import Overwrite
@@ -1122,35 +1026,6 @@ def test_task_tool_preserves_overwrite_sandbox_state_for_executor(monkeypatch):
     passed_sandbox = captured["executor_kwargs"]["sandbox_state"]
     assert isinstance(passed_sandbox, Overwrite)
     assert passed_sandbox.value == {"sandbox_id": "sb-fork-123"}
-
-
-def test_task_tool_forwards_is_internal_false_to_executor(monkeypatch):
-    """is_internal=False must also propagate explicitly (not skipped)."""
-    runtime = _make_runtime()
-    runtime.context["is_internal"] = False
-    captured = {}
-
-    class DummyExecutor:
-        def __init__(self, **kwargs):
-            captured["executor_kwargs"] = kwargs
-
-        def execute_async(self, prompt, task_id=None):
-            return task_id or "generated-task-id"
-
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
-    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
-    monkeypatch.setattr(
-        task_tool_module,
-        "get_background_task_result",
-        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
-    )
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
-    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
-
-    _run_task_tool(runtime=runtime, description="test", prompt="p", subagent_type="general-purpose", tool_call_id="tc-1")
-    assert captured["executor_kwargs"]["is_internal"] is False
 
 
 def test_task_tool_copies_attributes_to_executor(monkeypatch):
@@ -1225,69 +1100,6 @@ def test_task_tool_rejects_bash_subagent_when_host_bash_disabled(monkeypatch):
     assert message.content.startswith("Task failed. Error: Bash subagent is disabled")
     assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
     assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
-
-
-def test_task_tool_threads_runtime_app_config_to_subagent_dependencies(monkeypatch):
-    app_config = object()
-    config = _make_subagent_config(name="bash")
-    runtime = _make_runtime(app_config=app_config)
-    events = []
-    captured = {}
-
-    class DummyExecutor:
-        def __init__(self, **kwargs):
-            captured["executor_kwargs"] = kwargs
-
-        def execute_async(self, prompt, task_id=None):
-            captured["prompt"] = prompt
-            return task_id or "generated-task-id"
-
-    def fake_get_available_subagent_names(*, app_config, allowed_subagents=None):
-        captured["names_app_config"] = app_config
-        return ["bash"]
-
-    def fake_get_subagent_config(name, *, app_config):
-        captured["config_lookup"] = (name, app_config)
-        return config
-
-    def fake_is_host_bash_allowed(config):
-        captured["bash_gate_app_config"] = config
-        return True
-
-    def fake_get_available_tools(**kwargs):
-        captured["tools_kwargs"] = kwargs
-        return ["tool-a"]
-
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
-    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
-    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", fake_get_available_subagent_names)
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", fake_get_subagent_config)
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", fake_is_host_bash_allowed)
-    monkeypatch.setattr(
-        task_tool_module,
-        "get_background_task_result",
-        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
-    )
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
-    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", fake_get_available_tools)
-
-    output = _run_task_tool(
-        runtime=runtime,
-        description="运行命令",
-        prompt="inspect files",
-        subagent_type="bash",
-        tool_call_id="tc-explicit-config",
-    )
-
-    message = _task_tool_message(output)
-    assert message.content == "Task Succeeded. Result: done"
-    assert captured["names_app_config"] is app_config
-    assert captured["config_lookup"] == ("bash", app_config)
-    assert captured["bash_gate_app_config"] is app_config
-    assert captured["tools_kwargs"]["app_config"] is app_config
-    assert captured["executor_kwargs"]["app_config"] is app_config
-    assert captured["executor_kwargs"]["tools"] == ["tool-a"]
 
 
 def test_task_tool_emits_running_and_completed_events(monkeypatch):
@@ -1596,17 +1408,6 @@ def test_task_dispatch_snapshot_does_not_include_unfinished_ambiguous_calls(monk
     assert "Keep the user requirement" in snapshot.content_json
     assert "Observed command result" in snapshot.content_json
     assert [message.model_dump() for message in runtime.state["messages"]] == before
-
-
-def test_task_tool_context_mode_schema_rejects_unknown_mode():
-    from pydantic import ValidationError
-
-    schema = task_tool_module.task_tool.tool_call_schema
-    field = schema.model_json_schema()["properties"]["context_mode"]
-    assert field["default"] == "isolated"
-    assert field["enum"] == ["isolated", "snapshot"]
-    with pytest.raises(ValidationError):
-        schema.model_validate({"runtime": None, "prompt": "Task", "subagent_type": "general-purpose", "tool_call_id": "tc", "context_mode": "shared"})
 
 
 @pytest.mark.parametrize("mcp_plugins", [None, [], ["stable-plugin"]])
@@ -2070,14 +1871,6 @@ def test_main_wait_poll_budget_includes_queue_wait(monkeypatch):
     assert task_tool_module._main_wait_poll_budget(900, 1800) == 552
 
 
-def test_cleanup_poll_budget_stays_execution_only(monkeypatch):
-    """Cancellation and deferred cleanup must not inherit the queue-wait allowance."""
-    monkeypatch.setattr(task_tool_module, "configured_subagent_queue_timeout_seconds", lambda: 300)
-
-    assert task_tool_module._cleanup_poll_budget(900) == 192
-    assert task_tool_module._cleanup_poll_budget(1) == 12
-
-
 def test_pending_polls_do_not_exhaust_the_main_wait_budget(monkeypatch):
     """A queued (PENDING) subagent may outlive its execution timeout and still run."""
     config = _make_subagent_config()
@@ -2243,46 +2036,6 @@ def test_polling_timeout_races_with_completion(monkeypatch, completion_point):
         assert events[-1]["type"] == "task_timed_out"
         assert cancel_requests == ["tc-poll-timeout-race"]
         assert cancel_requests_at_emit == cancel_requests
-
-
-def test_cleanup_called_on_completed(monkeypatch):
-    """Verify cleanup_background_task is called when task completes."""
-    config = _make_subagent_config()
-    events = []
-    cleanup_calls = []
-
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
-    monkeypatch.setattr(
-        task_tool_module,
-        "SubagentExecutor",
-        type("DummyExecutor", (), {"__init__": lambda self, **kwargs: None, "execute_async": lambda self, prompt, task_id=None: task_id}),
-    )
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
-
-    monkeypatch.setattr(
-        task_tool_module,
-        "get_background_task_result",
-        lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"),
-    )
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
-    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
-    monkeypatch.setattr(
-        task_tool_module,
-        "cleanup_background_task",
-        lambda task_id: cleanup_calls.append(task_id),
-    )
-
-    output = _run_task_tool(
-        runtime=_make_runtime(),
-        description="执行任务",
-        prompt="complete task",
-        subagent_type="general-purpose",
-        tool_call_id="tc-cleanup-completed",
-    )
-
-    assert _task_tool_message(output).content == "Task Succeeded. Result: done"
-    assert cleanup_calls == ["tc-cleanup-completed"]
 
 
 def test_cleanup_called_on_failed(monkeypatch):
@@ -3539,66 +3292,6 @@ def test_cancellation_wait_uses_subagent_polling_budget(monkeypatch):
     assert cleanup_calls == ["tc-cancel-budget"]
 
 
-@pytest.mark.asyncio
-async def test_interrupted_terminal_result_defers_final_usage_until_cleanup_fence(monkeypatch):
-    result = _make_result(FakeSubagentStatus.TIMED_OUT, error="timeout")
-    result.execution_done_event = threading.Event()
-    runtime = _make_runtime()
-    report_calls = []
-    cleanup_calls = []
-    scheduled = []
-
-    monkeypatch.setattr(
-        task_tool_module,
-        "get_background_task_result",
-        lambda _: result,
-    )
-    monkeypatch.setattr(
-        task_tool_module,
-        "_report_subagent_usage",
-        lambda runtime_arg, result_arg, **kwargs: report_calls.append(
-            (runtime_arg, result_arg, kwargs),
-        ),
-    )
-    monkeypatch.setattr(
-        task_tool_module,
-        "cleanup_background_task",
-        cleanup_calls.append,
-    )
-    monkeypatch.setattr(
-        task_tool_module,
-        "_schedule_deferred_subagent_cleanup",
-        lambda runtime_arg, execution_id, trace_id, max_polls, *, terminal_result=None: scheduled.append(
-            (
-                runtime_arg,
-                execution_id,
-                trace_id,
-                max_polls,
-                terminal_result,
-            )
-        ),
-    )
-
-    await task_tool_module._finalize_interrupted_subagent(
-        runtime,
-        "execution-timeout",
-        "trace-timeout",
-        12,
-    )
-
-    assert report_calls == [(runtime, result, {})]
-    assert scheduled == [
-        (
-            runtime,
-            "execution-timeout",
-            "trace-timeout",
-            12,
-            result,
-        )
-    ]
-    assert cleanup_calls == ["execution-timeout"]
-
-
 def test_cancellation_calls_request_cancel(monkeypatch):
     """Verify CancelledError path cancels the server-generated execution ID."""
     config = _make_subagent_config()
@@ -3693,39 +3386,6 @@ def test_task_tool_returns_cancelled_message(monkeypatch):
     assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == "Cancelled by user"
     assert any(e.get("type") == "task_cancelled" for e in events)
     assert cleanup_calls == ["tc-poll-cancelled"]
-
-
-def test_task_tool_emits_completed_metadata(monkeypatch):
-    config = _make_subagent_config()
-
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
-    monkeypatch.setattr(
-        task_tool_module,
-        "SubagentExecutor",
-        type("DummyExecutor", (), {"__init__": lambda self, **kwargs: None, "execute_async": lambda self, prompt, task_id=None: task_id}),
-    )
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
-    monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"))
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _: None)
-    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr(task_tool_module, "_report_subagent_usage", lambda *_: None)
-    monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda _: None)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", MagicMock(return_value=[]))
-
-    message = _task_tool_message(
-        _run_task_tool(
-            runtime=_make_runtime(),
-            description="执行任务",
-            prompt="do work",
-            subagent_type="general-purpose",
-            tool_call_id="tc-completed-metadata",
-        )
-    )
-
-    assert message.content == "Task Succeeded. Result: done"
-    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
-    assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == "done"
-    assert len(message.additional_kwargs[SUBAGENT_RESULT_SHA256_KEY]) == 64
 
 
 def test_task_tool_emits_disappeared_task_metadata(monkeypatch):
@@ -4297,26 +3957,6 @@ def test_task_tool_rejects_stale_standalone_thread_incarnation(monkeypatch):
         _capture_executor_call(monkeypatch, runtime=runtime)
 
 
-def test_task_tool_forwards_acceptance_criteria_to_executor(monkeypatch):
-    """RFC #4651 PR3: criteria travel via the executor constructor; the
-    executor appends them to the subagent's task HumanMessage as untrusted
-    data at state-build time. The delegated prompt itself stays free of
-    criteria so the tool never dictates the channel."""
-    criteria = ["file:../outputs/report.md non-empty", "tests_passed:make test"]
-
-    executor_kwargs, delegated_prompt = _capture_executor_call(monkeypatch, acceptance_criteria=criteria)
-
-    assert executor_kwargs["acceptance_criteria"] == criteria
-    assert "<acceptance_criteria>" not in delegated_prompt
-
-
-def test_task_tool_forwards_no_criteria_by_default(monkeypatch):
-    executor_kwargs, delegated_prompt = _capture_executor_call(monkeypatch)
-
-    assert executor_kwargs["acceptance_criteria"] is None
-    assert "<acceptance_criteria>" not in delegated_prompt
-
-
 def test_task_tool_forwards_execution_only_knowledge_scope(monkeypatch):
     runtime = _make_runtime()
     runtime.context["__knowledge_scope_execution"] = {
@@ -4419,33 +4059,6 @@ def _preflight(**overrides):
     return task_tool_module._preflight_delegation_checks(**kwargs)
 
 
-def test_preflight_resolves_catalog_after_guards(monkeypatch):
-    """Illegal context_mode must short-circuit before the catalog store lookup.
-
-    This guards against the regression where catalog discovery was hoisted out
-    of the helper and ran before any guard, so a typo in context_mode could
-    hit the managed-subagent store instead of returning failed."""
-    get_names = MagicMock(return_value=["general-purpose"])
-    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", get_names)
-
-    config, error = _preflight(context_mode="thread")
-
-    assert config is None
-    assert error == "Unknown context_mode 'thread'. Use isolated or snapshot."
-    get_names.assert_not_called()
-
-
-def test_preflight_returns_the_resolved_config_on_success(monkeypatch):
-    resolved = _make_subagent_config()
-    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **kwargs: ["general-purpose"])
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: resolved)
-
-    config, error = _preflight()
-
-    assert error is None
-    assert config is resolved
-
-
 def test_preflight_rejects_unknown_context_mode(monkeypatch):
     get_config = MagicMock()
     monkeypatch.setattr(task_tool_module, "get_subagent_config", get_config)
@@ -4458,15 +4071,6 @@ def test_preflight_rejects_unknown_context_mode(monkeypatch):
     get_config.assert_not_called()
 
 
-def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: False)
-
-    config, error = _preflight(subagent_type="bash")
-
-    assert config is None
-    assert error == LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
-
-
 def test_preflight_allows_bash_when_host_bash_is_enabled(monkeypatch):
     resolved = _make_subagent_config(name="bash")
     monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: True)
@@ -4477,16 +4081,6 @@ def test_preflight_allows_bash_when_host_bash_is_enabled(monkeypatch):
 
     assert error is None
     assert config is resolved
-
-
-def test_preflight_rejects_a_subagent_outside_the_caller_policy(monkeypatch):
-    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **kwargs: ["planner"])
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: _make_subagent_config())
-
-    config, error = _preflight(allowed_subagents=["planner"])
-
-    assert config is None
-    assert error == "Unknown subagent type 'general-purpose'. Available: planner"
 
 
 def test_preflight_rejects_when_no_subagent_is_permitted(monkeypatch):

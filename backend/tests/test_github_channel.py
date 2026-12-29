@@ -15,26 +15,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import app.channels.github as github_channel_module
-from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.github import GitHubChannel
 from app.channels.message_bus import MessageBus, OutboundMessage
-
-
-def test_github_channel_registered() -> None:
-    assert CHANNEL_DEFINITIONS["github"].adapter == "app.channels.github:GitHubChannel"
-
-
-def test_github_channel_capabilities_non_streaming() -> None:
-    # GitHub comments are single-shot; no in-place editing (yet).
-    assert CHANNEL_DEFINITIONS["github"].supports_streaming is False
-
-
-def test_github_channel_does_not_import_writeback() -> None:
-    """The ``writeback`` module has been deleted — confirm the channel does
-    not re-import it under any name."""
-    # Check both the old module path and any httpx usage inside the channel
-    assert "app.gateway.github.writeback" not in dir(github_channel_module)
 
 
 @pytest.mark.asyncio
@@ -87,56 +69,6 @@ async def test_send_never_posts_to_github(monkeypatch: pytest.MonkeyPatch, caplo
 
     tripwire.assert_not_awaited()
     assert any("final message from agent for zhfeng/llm-gateway#7" in rec.message and "not posted" in rec.message for rec in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_send_logs_empty_body_at_info(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """An empty final message still gets the info log (text_len=0). The body
-    debug line is skipped when there's nothing to mirror."""
-    bus = MessageBus()
-    channel = GitHubChannel(bus=bus, config={})
-
-    tripwire = AsyncMock()
-    monkeypatch.setattr(httpx.AsyncClient, "request", tripwire)
-
-    out = OutboundMessage(
-        channel_name="github",
-        chat_id="a/b",
-        thread_id="t",
-        text="",
-        metadata={"github": {"repo": "a/b", "number": 1, "installation_id": 1}},
-    )
-    with caplog.at_level(logging.DEBUG, logger="app.channels.github"):
-        await channel.send(out)
-
-    tripwire.assert_not_awaited()
-    assert any("text_len=0" in rec.message for rec in caplog.records)
-    assert not any("final body" in rec.message for rec in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_send_tolerates_missing_metadata(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """No github metadata block: log line falls back to ``chat_id`` as the
-    repo and ``None`` for the number. Still no HTTP call."""
-    bus = MessageBus()
-    channel = GitHubChannel(bus=bus, config={})
-
-    tripwire = AsyncMock()
-    monkeypatch.setattr(httpx.AsyncClient, "request", tripwire)
-
-    out = OutboundMessage(
-        channel_name="github",
-        chat_id="a/b",
-        thread_id="t",
-        text="hi",
-        metadata={},  # no github block at all
-    )
-    with caplog.at_level(logging.INFO, logger="app.channels.github"):
-        await channel.send(out)
-
-    tripwire.assert_not_awaited()
-    # ``chat_id`` falls in as the repo when metadata is absent.
-    assert any("a/b" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio

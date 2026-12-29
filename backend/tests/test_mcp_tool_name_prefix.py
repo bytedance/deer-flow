@@ -27,12 +27,6 @@ def _tool(name: str) -> StructuredTool:
     )
 
 
-def test_mcp_tool_name_prefix_is_an_explicit_default_true_field() -> None:
-    assert "tool_name_prefix" in McpServerConfig.model_fields
-    assert McpServerConfig().tool_name_prefix is True
-    assert McpServerConfig(tool_name_prefix=False).model_dump()["tool_name_prefix"] is False
-
-
 def test_gateway_mcp_config_preserves_tool_name_prefix() -> None:
     response = McpServerConfigResponse.model_validate(McpServerConfig(tool_name_prefix=False).model_dump())
 

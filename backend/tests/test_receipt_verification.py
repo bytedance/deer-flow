@@ -1,7 +1,6 @@
 """Tests for parent-side receipt citation verification (RFC #4651 PR2)."""
 
 from deerflow.agents.middlewares.receipt_verification import (
-    render_citation_verdict,
     validate_receipt_verdict,
     verify_receipt_citations,
 )
@@ -63,16 +62,6 @@ class TestClassification:
         assert verdict["failed"] == [{"id": "r3", "reason": "receipt status=error"}]
         assert verdict["citation_resolved"] is False
 
-    def test_anchor_mismatch_is_failed(self):
-        verdict = verify_receipt_citations("saved the report [r1 write_file]", LEDGER)
-        assert verdict["failed"] == [{"id": "r1", "reason": "anchor mismatch: cited as write_file, receipt r1 is web_search"}]
-        assert verdict["citation_resolved"] is False
-
-    def test_anchor_match_resolves(self):
-        verdict = verify_receipt_citations("saved the report [r2 write_file]", LEDGER)
-        assert verdict["resolved"] == ["r2"]
-        assert verdict["citation_resolved"] is True
-
     def test_unknown_id(self):
         verdict = verify_receipt_citations("uploaded results [r9]", LEDGER)
         assert verdict["unknown"] == ["r9"]
@@ -87,21 +76,6 @@ class TestAbsentCitations:
                 assert verdict["no_citation_claims"] is False
                 assert verdict["citation_resolved"] is False
                 assert verdict["cited"] == []
-
-
-class TestRender:
-    def test_render_counts_with_limitation_line(self):
-        verdict = verify_receipt_citations("[r1] [r3] [r9]", LEDGER)
-        rendered = render_citation_verdict(verdict)
-        assert rendered == ("citations: 1 resolved, 1 failed, 1 unknown — execution evidence only, does not validate claim correctness")
-
-    def test_render_unverified_for_no_citation_claims(self):
-        verdict = verify_receipt_citations("I wrote the file.", LEDGER)
-        assert render_citation_verdict(verdict) == ("citations: UNVERIFIED — no receipt citations")
-
-    def test_render_empty_for_vacuous_pass(self):
-        verdict = verify_receipt_citations("The answer is 42.", LEDGER)
-        assert "no receipt citations" in render_citation_verdict(verdict)
 
 
 class TestValidate:

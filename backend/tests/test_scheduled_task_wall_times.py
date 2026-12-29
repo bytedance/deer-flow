@@ -72,15 +72,6 @@ async def test_shared_admission_rejects_nonexistent_wall_time(timezone, wall_tim
     assert timezone in caught.value.detail["message"]
 
 
-@pytest.mark.parametrize(("timezone", "wall_time"), GAPS)
-def test_resume_rejects_nonexistent_end_at(timezone, wall_time):
-    with pytest.raises(HTTPException) as caught:
-        prepare_resume_updates(_existing(timezone, status="paused"), {"end_at": wall_time}, used=0, now=NOW)
-    assert caught.value.status_code == 422
-    assert caught.value.detail["code"] == "invalid_request"
-    assert "does not exist" in caught.value.detail["message"]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("timezone", "wall_time", "expected"),

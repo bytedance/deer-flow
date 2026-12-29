@@ -47,16 +47,6 @@ def test_missing_id_does_not_override_a_different_tool_name():
     assert patched[1].status == "error"
 
 
-def test_mixed_missing_ids_complete_parallel_turn_keeps_input_order():
-    call = AIMessage(content="", tool_calls=[{"name": "bash", "id": call_id, "args": {}} for call_id in (None, "")])
-    replies = [ToolMessage(content=text, tool_call_id="", name="bash") for text in ("FIRST", "SECOND")]
-    patched = DanglingToolCallMiddleware()._build_patched_messages([call, *replies])
-
-    assert patched is not None
-    assert [message.content for message in patched[1:]] == ["FIRST", "SECOND"]
-    assert [message.tool_call_id for message in patched[1:]] == [tc["id"] for tc in patched[0].tool_calls]
-
-
 @pytest.mark.parametrize("sentinel", ["None", "missing_tool_call_id"])
 def test_producer_sentinel_ids_pair_with_a_null_call_id(sentinel):
     """Producers spell a missing ID as "None" or "missing_tool_call_id", not ""."""

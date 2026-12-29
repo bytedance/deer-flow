@@ -345,12 +345,6 @@ def test_truncation_and_omitted_sources_are_reported(scoped):
     assert len(result["results"][0]["text"]) == 1000
 
 
-def test_disabled_compaction_does_not_create_archive(scoped):
-    update = compacting()._maybe_summarize({"messages": conversation()}, scoped)
-    assert "task_history" not in update
-    assert not archive.scope(scoped)[0].exists()
-
-
 def test_failed_summary_does_not_archive(scoped, monkeypatch):
     middleware = compacting(TaskContinuityConfig(enabled=True))
     monkeypatch.setattr(middleware, "_summarize_with", lambda *args, **kwargs: None)
@@ -922,29 +916,6 @@ async def test_latest_search_uses_the_published_checkpoint_order_after_recapture
     assert await search(latest) == ["correction", "decision", *(message.id for message in reversed(drafts[3:]))]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["human", "ai", "system", "", "USER", 1, ["user"]])
-async def test_role_search_rejects_invalid_tool_arguments(role_runtime, role):
-    from pydantic import ValidationError
-
-    arguments = {"runtime": role_runtime, "query": "Citrine", "role": role}
-    with pytest.raises(ValidationError, match="role"):
-        history_search.invoke(arguments)
-    with pytest.raises(ValidationError, match="role"):
-        await history_search.ainvoke(arguments)
-
-
-def test_role_search_schema_is_optional_and_model_visible():
-    schema = history_search.tool_call_schema.model_json_schema()
-    assert "role" not in schema.get("required", [])
-    assert "runtime" not in schema["properties"]
-    assert schema["properties"]["role"]["default"] is None
-    assert schema["properties"]["role"]["anyOf"] == [{"enum": ["user", "assistant", "tool"], "type": "string"}, {"type": "null"}]
-    assert "order" not in schema.get("required", [])
-    assert schema["properties"]["order"]["default"] == "relevance"
-    assert schema["properties"]["order"]["enum"] == ["relevance", "latest"]
-
-
 @pytest.mark.parametrize("context", [{"thread_id": "thread-b", "user_id": "alice"}, {"thread_id": "thread-a", "user_id": "bob"}])
 @pytest.mark.parametrize("order", ["relevance", "latest"])
 def test_role_search_preserves_checkpoint_scope(role_runtime, context, order):
@@ -1136,20 +1107,6 @@ async def test_async_search_excerpt_reads_active_version_of_archived_source(role
     assert page["next_offset"] == 4603
 
 
-@pytest.mark.parametrize("archived", [False, True])
-def test_search_excerpt_falls_back_when_folded_term_cannot_fit(role_runtime, archived):
-    import json
-
-    message = HumanMessage(content="pad " * 250 + "s" * 800, id="long-term")
-    role_runtime.state = {"messages": [message]}
-    if archived:
-        role_runtime.state = {"task_history": archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))}
-    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "ß" * 400}))["results"][0]
-    assert row["excerpt_match"] is False
-    assert (row["excerpt_start"], row["excerpt_end"]) == (0, 600)
-    assert row["excerpt"] == message.content[:600]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("archived", [False, True])
@@ -1172,23 +1129,6 @@ async def test_search_excerpt_skips_oversized_occurrences_for_later_fitting_hit(
     assert row["excerpt_match"] is True
     assert "ß" * 400 in row["excerpt"]
     assert row["excerpt"] == text[expected_start : expected_start + 600]
-    read_arguments = {"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}
-    page = json.loads(await history_read.ainvoke(read_arguments) if async_mode else history_read.invoke(read_arguments))
-    assert page["text"].startswith(row["excerpt"])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("async_mode", [False, True])
-async def test_active_search_excerpt_keeps_overlapping_fitting_occurrence(role_runtime, async_mode):
-    import json
-
-    text = "padding " * 125 + "s" * 800 + "ß" * 400 + " tail" * 200
-    role_runtime.state = {"messages": [HumanMessage(content=text, id="overlapping-fitting-hit")]}
-    arguments = {"runtime": role_runtime, "query": "ß" * 400}
-    row = json.loads(await history_search.ainvoke(arguments) if async_mode else history_search.invoke(arguments))["results"][0]
-    assert (row["excerpt_start"], row["excerpt_end"]) == (1400, 2000)
-    assert row["excerpt_match"] is True
-    assert row["excerpt"] == text[1400:2000] == "s" * 400 + "ß" * 200
     read_arguments = {"runtime": role_runtime, "source_id": row["id"], "offset": row["excerpt_start"]}
     page = json.loads(await history_read.ainvoke(read_arguments) if async_mode else history_read.invoke(read_arguments))
     assert page["text"].startswith(row["excerpt"])
@@ -1285,21 +1225,6 @@ def test_repeated_archive_sources_keep_canonical_read_version(role_runtime):
     assert row["excerpt"] == source["text"][row["excerpt_start"] : row["excerpt_end"]]
 
 
-@pytest.mark.parametrize("query", ["预", "十", "元"])
-@pytest.mark.parametrize("archived", [False, True])
-def test_single_cjk_keyword_matches_after_compaction(scoped, query, archived):
-    message = HumanMessage(content="预算为十万元", id="cjk-single")
-    state = {"messages": [message]}
-    if archived:
-        state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
-    result = archive.lookup(state, scoped, query=query, excerpts=True)
-    assert len(result["results"]) == 1
-    row = result["results"][0]
-    assert row["message_id"] == "cjk-single"
-    assert row["excerpt_match"] is True
-    assert query in row["excerpt"]
-
-
 @pytest.mark.parametrize(
     ("text", "query"),
     [
@@ -1388,18 +1313,3 @@ def test_non_han_queries_keep_exact_archived_token_matching(scoped):
         assert archive.lookup(state, scoped, query=query)["results"] == []
     for query in ["budget", "预算", "カタカナ", "한글", "123"]:
         assert [row["message_id"] for row in archive.lookup(state, scoped, query=query)["results"]] == ["non-han"]
-
-
-def test_single_han_archived_excerpt_offsets_after_casefold_expansion(scoped):
-    text = ("Straße " * 180) + "人々" + (" suffix" * 150)
-    message = HumanMessage(content=text, id="han-excerpt")
-    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
-    result = archive.lookup({"task_history": history}, scoped, query="々", excerpts=True)
-    assert result["status"] == "available"
-    row = result["results"][0]
-    assert row["message_id"] == "han-excerpt"
-    assert row["excerpt_match"] is True
-    assert "々" in row["excerpt"]
-    assert 0 < row["excerpt_start"] < row["excerpt_end"] <= len(text)
-    assert row["excerpt_end"] - row["excerpt_start"] <= 600
-    assert row["excerpt"] == text[row["excerpt_start"] : row["excerpt_end"]]

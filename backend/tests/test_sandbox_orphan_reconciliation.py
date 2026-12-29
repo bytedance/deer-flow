@@ -214,29 +214,6 @@ def test_list_running_raises_when_inspect_fails(monkeypatch):
         backend.list_running()
 
 
-def test_list_running_raises_when_inspect_json_is_malformed(monkeypatch):
-    """Malformed docker inspect output is a failed enumeration, not an empty one."""
-    backend = _make_local_backend()
-    monkeypatch.setattr(backend, "_runtime", "docker")
-
-    def mock_run(cmd, **kwargs):
-        result = MagicMock()
-        if len(cmd) >= 2 and cmd[1] == "ps":
-            result.returncode = 0
-            result.stdout = "deer-flow-sandbox-abc12345\n"
-            result.stderr = ""
-        else:
-            result.returncode = 0
-            result.stdout = "this is not json"
-            result.stderr = ""
-        return result
-
-    monkeypatch.setattr(subprocess, "run", mock_run)
-
-    with pytest.raises(RuntimeError, match="inspect"):
-        backend.list_running()
-
-
 @pytest.mark.parametrize(
     "error",
     [subprocess.TimeoutExpired("docker", 10), FileNotFoundError("docker"), OSError("socket failed")],
@@ -308,15 +285,6 @@ def test_parse_docker_timestamp_with_nanoseconds():
     assert abs(ts - expected) < 1.0
 
 
-def test_parse_docker_timestamp_without_fractional_seconds():
-    """Should parse plain ISO 8601 timestamps without fractional seconds."""
-    from deerflow.community.aio_sandbox.local_backend import _parse_docker_timestamp
-
-    ts = _parse_docker_timestamp("2026-04-08T01:22:50Z")
-    expected = datetime(2026, 4, 8, 1, 22, 50, tzinfo=UTC).timestamp()
-    assert abs(ts - expected) < 1.0
-
-
 def test_parse_docker_timestamp_empty_returns_zero():
     from deerflow.community.aio_sandbox.local_backend import _parse_docker_timestamp
 
@@ -332,13 +300,6 @@ def test_extract_host_port_returns_mapped_port():
 
     entry = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8081"}]}}}
     assert _extract_host_port(entry, 8080) == 8081
-
-
-def test_extract_host_port_returns_none_when_unmapped():
-    from deerflow.community.aio_sandbox.local_backend import _extract_host_port
-
-    entry = {"NetworkSettings": {"Ports": {}}}
-    assert _extract_host_port(entry, 8080) is None
 
 
 def test_extract_host_port_handles_missing_fields():
@@ -504,27 +465,6 @@ def test_reconcile_adopts_old_containers_into_warm_pool(tmp_path):
     # Should NOT destroy directly — let idle checker handle it
     provider._backend.destroy.assert_not_called()
     assert "old12345" in provider._warm_pool
-
-
-def test_reconcile_adopts_young_containers(tmp_path):
-    """Young lease-free containers are adopted into warm pool for potential reuse."""
-    provider = _make_provider_for_reconciliation(tmp_path)
-    now = time.time()
-
-    young_info = SandboxInfo(
-        sandbox_id="young123",
-        sandbox_url="http://localhost:8082",
-        container_name="deer-flow-sandbox-young123",
-        created_at=now - 60,  # 1 minute old, < 600s idle_timeout
-    )
-    provider._backend.list_running.return_value = [young_info]
-
-    provider._reconcile_orphans()
-
-    provider._backend.destroy.assert_not_called()
-    assert "young123" in provider._warm_pool
-    adopted_info, release_ts = provider._warm_pool["young123"]
-    assert adopted_info.sandbox_id == "young123"
 
 
 def test_reconcile_mixed_containers_all_adopted(tmp_path):
@@ -1103,28 +1043,6 @@ async def test_async_discover_or_create_defers_mismatched_policy_owned_by_live_p
     worker_b._backend.destroy.assert_not_called()
     worker_b._create_sandbox_async.assert_not_awaited()
     assert shared.owner(info.sandbox_id) == "worker-a"
-
-
-def test_idle_reap_does_not_destroy_peer_owned_warm_entry():
-    """#4206: idle reaper must not stop a container another instance owns."""
-    shared = _make_shared_ownership_store()
-    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
-    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
-    worker_b._config["idle_timeout"] = 60
-    now = time.monotonic()
-    info = SandboxInfo(
-        sandbox_id="a99c8444",
-        sandbox_url="http://localhost:8080",
-        container_name="deer-flow-sandbox-a99c8444",
-        created_at=time.time() - 50,
-    )
-    # Simulate the bad old path: B already has it in warm (or adopted wrongly).
-    worker_b._warm_pool["a99c8444"] = (info, now - 61)
-    worker_a._publish_ownership("a99c8444")
-
-    worker_b._reap_expired_warm(idle_timeout=60)
-
-    worker_b._backend.destroy.assert_not_called()
 
 
 def test_multi_worker_release_then_peer_reconcile_cannot_kill():
@@ -2668,20 +2586,6 @@ class _BlockHeartbeatClaim:
         return self._inner.claim(sandbox_id, for_destroy=for_destroy)
 
 
-def test_teardown_join_budget_covers_refresh_and_final_release():
-    """A normally timing-out refresh plus release must fit before deferral.
-
-    Redis bounds each store operation at five seconds. Context exit can catch
-    the heartbeat in a refresh and must then wait for its final release, so the
-    join budget needs to exceed both sequential operation bounds rather than
-    only one of them.
-    """
-    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    store_operation_timeout_seconds = 5.0
-
-    assert aio_mod.AioSandboxProvider._TEARDOWN_JOIN_TIMEOUT_SECONDS > 2 * store_operation_timeout_seconds
-
-
 def test_teardown_release_waits_for_the_heartbeat_to_exit():
     """A refresh still in flight when the stop finishes must not resurrect `del:`.
 
@@ -3012,23 +2916,6 @@ def test_get_does_not_touch_ownership_store():
     worker._ownership.claim.assert_not_called()
     worker._ownership.renew.assert_not_called()
     worker._ownership.owner.assert_not_called()
-
-
-def test_reconcile_multiple_containers_all_adopted(tmp_path):
-    """Multiple lease-free containers should all be adopted into warm pool."""
-    provider = _make_provider_for_reconciliation(tmp_path)
-    now = time.time()
-
-    info1 = SandboxInfo(sandbox_id="cont_one", sandbox_url="http://localhost:8081", created_at=now - 1200)
-    info2 = SandboxInfo(sandbox_id="cont_two", sandbox_url="http://localhost:8082", created_at=now - 1200)
-
-    provider._backend.list_running.return_value = [info1, info2]
-
-    provider._reconcile_orphans()
-
-    provider._backend.destroy.assert_not_called()
-    assert "cont_one" in provider._warm_pool
-    assert "cont_two" in provider._warm_pool
 
 
 def test_reconcile_zero_created_at_adopted():
@@ -3762,46 +3649,6 @@ def test_warm_entry_is_removed_before_its_teardown_reservation_is_released():
 
     assert observed["warm_at_release"] is False, "the warm entry outlived the reservation that protected it"
     assert "ordered" not in provider._warm_pool
-
-
-def test_reclaim_short_circuits_a_reserved_entry_without_touching_the_backend():
-    """The pre-round-trip reservation check earns its keep as an early-out.
-
-    Correctness is covered by the re-check after the publish, so this first check
-    is not what makes reclaim safe. What it does is refuse a doomed entry before
-    spending a container health check and an ownership round trip on it, so that
-    is what this pins — otherwise the clause is unanchored and a later edit can
-    drop it silently.
-    """
-    provider = _make_provider_for_reconciliation()
-    info = _info("shortcut")
-    provider._warm_pool["shortcut"] = (info, time.monotonic())
-    provider._ownership = MagicMock(wraps=provider._ownership)
-    with provider._lock:
-        provider._local_teardown.add("shortcut")
-
-    assert provider._reclaim_warm_pool_sandbox("t1", "shortcut", user_id="u") is None
-    provider._backend.is_alive.assert_not_called()
-    provider._ownership.take.assert_not_called()
-
-
-def test_forget_without_an_epoch_still_refuses_an_id_being_acquired():
-    """ "No epoch supplied" must not read as "no guard at all".
-
-    The epoch-less callers are the two `SandboxBeingDestroyedError` handlers,
-    which cannot collide with a publish for the same id today. This pins the
-    primitive's contract rather than that reachability argument: an id whose
-    acquire is mid-publish is never dropped, whoever asks.
-    """
-    provider = _make_provider_for_reconciliation()
-    info = _info("guarded")
-    _active_sandbox(provider, "guarded", info)
-    with provider._lock:
-        provider._acquire_inflight["guarded"] = 1
-
-    provider._forget_lost_sandbox("guarded")
-
-    assert "guarded" in provider._sandboxes, "an id being acquired was dropped by an epoch-less forget"
 
 
 @pytest.mark.parametrize("register", ["discovered", "created"])

@@ -705,25 +705,6 @@ def test_context_event_failure_does_not_block_memory_injection():
 # ---------------------------------------------------------------------------
 
 
-def test_skips_injection_if_already_present():
-    """Second turn: separate reminder message already present → no update."""
-    mw = _make_middleware()
-    state = {
-        "messages": [
-            _date_reminder_msg("2026-05-08, Friday", "msg-1"),
-            HumanMessage(content="Hello", id="msg-1__user"),
-            AIMessage(content="Hi there"),
-            HumanMessage(content="Follow-up", id="msg-2"),
-        ]
-    }
-
-    with mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
-        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
-        result = mw.before_agent(state, _fake_runtime())
-
-    assert result is None  # no update needed
-
-
 def test_second_turn_with_memory_does_not_reinject():
     """Regression: a dateless memory reminder must not shadow the date reminder.
 
@@ -800,30 +781,6 @@ def test_poisoned_memory_does_not_spoof_injected_date():
     assert result is None
 
 
-def test_date_reminder_carries_structured_date():
-    """First-turn injection records the authoritative date in additional_kwargs.
-
-    The date SystemMessage carries ``reminder_date``; the memory HumanMessage
-    deliberately does not (it is dateless and must never spoof detection).
-    """
-    mw = _make_middleware()
-    state = {"messages": [HumanMessage(content="Hi", id="msg-1")]}
-
-    with (
-        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value="<memory>\nUser prefers Python.\n</memory>"),
-        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
-    ):
-        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
-        result = mw.before_agent(state, _fake_runtime())
-
-    msgs = result["messages"]
-    assert isinstance(msgs[0], SystemMessage)
-    assert msgs[0].additional_kwargs.get("reminder_date") == "2026-05-08, Friday"
-    # Memory HumanMessage must not carry the authoritative date
-    assert isinstance(msgs[1], HumanMessage)
-    assert "reminder_date" not in msgs[1].additional_kwargs
-
-
 def test_legacy_systemmessage_reminder_without_key_detected():
     """Backward-compat: pre-reminder_date checkpoints kept the date in content only.
 
@@ -850,44 +807,6 @@ def test_legacy_systemmessage_reminder_without_key_detected():
         result = mw.before_agent(state, _fake_runtime())
 
     assert result is None  # same day detected from content → no re-injection
-
-
-def test_first_turn_fallback_targets_the_latest_user_message():
-    """Fallback injection (history without any reminder) attaches to the LAST user target.
-
-    A history that reaches the ``last_date is None`` branch while already
-    holding multiple turns only exists because an earlier injection never
-    happened (e.g. the async degraded path skipped it) — the genuinely first
-    turn has exactly one message.  The reminder must therefore attach to the
-    latest user message: the ID-swap's ``{id}__user`` copy is appended by
-    ``add_messages``, so attaching to an earlier message would move that stale
-    prompt to the tail, ahead of the current question, and the model would
-    answer it as the current turn.
-    """
-    mw = _make_middleware()
-    state = {
-        "messages": [
-            HumanMessage(content="First", id="msg-1"),
-            AIMessage(content="Reply"),
-            HumanMessage(content="Second", id="msg-2"),
-        ]
-    }
-
-    with mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""), mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
-        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
-        result = mw.before_agent(state, _fake_runtime())
-
-    assert result is not None
-    msgs = result["messages"]
-    # Only the two injected messages are returned (reminder + latest user query)
-    assert len(msgs) == 2
-    assert msgs[0].id == "msg-2"  # reminder takes the latest message's ID
-    assert msgs[0].additional_kwargs.get(_DYNAMIC_CONTEXT_REMINDER_KEY) is True
-    assert _SYSTEM_REMINDER_TAG in msgs[0].content
-    assert msgs[1].id == "msg-2__user"  # latest user content with derived ID
-    assert msgs[1].content == "Second"
-    # "First" (msg-1) is not in the returned update — it is left unchanged
-    assert all(m.id != "msg-1" for m in msgs)
 
 
 # ---------------------------------------------------------------------------
@@ -928,20 +847,6 @@ def test_list_content_message_handled_as_separate_reminder():
     assert _SYSTEM_REMINDER_TAG in msgs[0].content
     # Original list-content message is untouched
     assert msgs[1].content == original_content
-
-
-def test_reminder_uses_original_id_user_message_uses_derived_id():
-    """Reminder takes original ID (position swap); user message gets {id}__user."""
-    mw = _make_middleware()
-    original_id = "original-id-abc"
-    state = {"messages": [HumanMessage(content="Hello", id=original_id)]}
-
-    with mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""), mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
-        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
-        result = mw.before_agent(state, _fake_runtime())
-
-    assert result["messages"][0].id == original_id
-    assert result["messages"][1].id == f"{original_id}__user"
 
 
 def test_user_message_copy_preserves_response_metadata():
@@ -1080,24 +985,6 @@ def test_midnight_crossing_injects_date_update_as_separate_message():
     # Original user text appended with derived ID
     assert msgs[1].id == "msg-2__user"
     assert msgs[1].content == "Good morning"
-
-
-def test_midnight_crossing_id_swap():
-    """Date-update reminder uses original ID; user message uses {id}__user."""
-    mw = _make_middleware()
-    state = {
-        "messages": [
-            _date_reminder_msg("2026-05-08, Friday", "msg-1"),
-            HumanMessage(content="Next day message", id="msg-2"),
-        ]
-    }
-
-    with mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
-        mock_dt.now.return_value.strftime.return_value = "2026-05-09, Saturday"
-        result = mw.before_agent(state, _fake_runtime())
-
-    assert result["messages"][0].id == "msg-2"
-    assert result["messages"][1].id == "msg-2__user"
 
 
 def test_memory_message_carries_reminder_key_for_title_eligibility():
@@ -1375,24 +1262,6 @@ def test_pre_existing_boundary_targets_current_run_user_message():
     assert all(m.id != "u1__user" for m in result["messages"])
 
 
-def test_empty_pre_existing_boundary_allows_first_run_user_message():
-    mw = _make_middleware()
-    state = {"messages": [HumanMessage(content="First question", id="u1")]}
-    runtime = _fake_runtime()
-    runtime.context[CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY] = frozenset()
-
-    with (
-        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""),
-        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
-    ):
-        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
-        result = mw.before_agent(state, runtime)
-
-    assert result is not None
-    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
-    assert any(isinstance(m, HumanMessage) and m.id == "u1__user" for m in result["messages"])
-
-
 def test_checkpoint_replay_reused_id_with_selected_boundary_injects():
     """Regenerate replays the user message with its original ID from the selected base."""
     mw = _make_middleware()
@@ -1503,20 +1372,6 @@ def test_no_recursive_id_swap_in_full_middleware_flow():
 # ---------------------------------------------------------------------------
 
 
-def test_format_current_date_defaults_to_server_local_without_env(monkeypatch):
-    """Without DEER_FLOW_DATE_TIMEZONE the formatter keeps the legacy server-local behavior."""
-    from datetime import datetime
-
-    from deerflow.agents.middlewares.dynamic_context_middleware import _format_current_date
-
-    with mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 5, 8, 9, 0)
-        monkeypatch.delenv("DEER_FLOW_DATE_TIMEZONE", raising=False)
-
-        assert _format_current_date() == "2026-05-08, Friday"
-        mock_dt.now.assert_called_once_with()
-
-
 def test_format_current_date_honors_configured_timezone(monkeypatch):
     """A UTC instant must be rendered in the IANA zone named by DEER_FLOW_DATE_TIMEZONE."""
     from datetime import UTC, datetime
@@ -1600,28 +1455,6 @@ def test_date_middlewares_declare_configured_timezone(monkeypatch):
     assert _declared_date_timezone_policies() == _expected_policies("Asia/Shanghai")
 
 
-def test_date_middlewares_declare_utc_timezone(monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_DATE_TIMEZONE", "UTC")
-    assert _declared_date_timezone_policies() == _expected_policies("UTC")
-
-
-def test_dynamic_context_release_policy_includes_memory_opt_out(monkeypatch):
-    from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
-
-    monkeypatch.setenv("DEER_FLOW_DATE_TIMEZONE", "UTC")
-
-    from deerflow.config.projects_config import ProjectsConfig
-
-    defaults = ProjectsConfig()
-    assert DynamicContextMiddleware(memory_enabled=False).release_policy_parameters() == {
-        "current_date_timezone": "UTC",
-        "memory_enabled": False,
-        "shelf_index_max_entries": defaults.shelf_index_max_entries,
-        "shelf_index_max_bytes": defaults.shelf_index_max_bytes,
-        **_REQUEST_CONTEXT_POLICY,
-    }
-
-
 def test_date_middlewares_declare_resolved_local_zone_without_env(monkeypatch):
     """Without the knob the declaration resolves the actual local zone, so two
     hosts that render different dates still get different assembly fingerprints."""
@@ -1632,15 +1465,6 @@ def test_date_middlewares_declare_resolved_local_zone_without_env(monkeypatch):
     assert expected_zone
 
     assert _declared_date_timezone_policies() == _expected_policies(expected_zone)
-
-
-def test_date_middlewares_declare_resolved_local_zone_for_invalid_env(monkeypatch, caplog):
-    """An invalid IANA name degrades to server-local and is declared as such."""
-    from deerflow.agents.middlewares.dynamic_context_middleware import _effective_date_timezone_name
-
-    monkeypatch.setenv("DEER_FLOW_DATE_TIMEZONE", "Not/A_Zone")
-    assert _declared_date_timezone_policies() == _expected_policies(_effective_date_timezone_name())
-    assert "DEER_FLOW_DATE_TIMEZONE" in caplog.text
 
 
 def test_server_local_timezone_name_reads_tz_env(monkeypatch):

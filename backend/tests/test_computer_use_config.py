@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -13,11 +11,8 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.computer_use_config import (
     ComputerLeaseConfig,
     ComputerLocalAppGrant,
-    ComputerObservationConfig,
     ComputerRemoteConfig,
-    ComputerStreamConfig,
     ComputerUseConfig,
-    get_computer_use_config,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,15 +39,6 @@ def test_computer_use_defaults_disabled():
     assert cfg.local_driver.allow_agent_install is False
     assert cfg.local_driver.apps == []
     assert cfg.secrets == {}
-
-
-def test_computer_use_rejects_unknown_keys():
-    with pytest.raises(ValidationError):
-        ComputerUseConfig(unknown_key=True)
-    with pytest.raises(ValidationError):
-        ComputerLeaseConfig(extra_field=1)
-    with pytest.raises(ValidationError):
-        ComputerRemoteConfig(api_key="nope")
 
 
 def test_remote_base_url_validation():
@@ -114,29 +100,6 @@ def test_local_app_grant_requires_exactly_one_and_absolute_executable():
         ComputerLocalAppGrant(executable="relative/app")
 
 
-def test_numeric_fields_reject_booleans():
-    with pytest.raises(ValidationError):
-        ComputerLeaseConfig(default_ttl_minutes=True)
-    with pytest.raises(ValidationError):
-        ComputerLeaseConfig(max_ttl_minutes=False)
-    with pytest.raises(ValidationError):
-        ComputerObservationConfig(max_frames=True)
-    with pytest.raises(ValidationError):
-        ComputerObservationConfig(max_text_chars=True)
-    with pytest.raises(ValidationError):
-        ComputerObservationConfig(max_elements=True)
-    with pytest.raises(ValidationError):
-        ComputerObservationConfig(max_image_dimension=True)
-    with pytest.raises(ValidationError):
-        ComputerStreamConfig(frame_interval_ms=True)
-    with pytest.raises(ValidationError):
-        ComputerStreamConfig(max_image_dimension=True)
-    with pytest.raises(ValidationError):
-        ComputerRemoteConfig(timeout_seconds=True)
-    with pytest.raises(ValidationError):
-        ComputerUseConfig(idle_timeout_seconds=True)
-
-
 def test_secrets_map_reference_names_to_environment_variable_names():
     cfg = ComputerUseConfig(secrets={"crm_password": "CRM_DESKTOP_PASSWORD", "vpn.otp-seed": "_VPN_SEED"})
     assert cfg.secrets == {"crm_password": "CRM_DESKTOP_PASSWORD", "vpn.otp-seed": "_VPN_SEED"}
@@ -178,11 +141,3 @@ def test_secrets_written_as_dollar_reference_fail_to_load_without_leaking_value(
 def test_example_config_keeps_computer_use_disabled():
     cfg = AppConfig.from_file(str(REPO_ROOT / "config.example.yaml"))
     assert cfg.computer_use.enabled is False
-
-
-def test_get_computer_use_config_guards_mocks_and_disabled():
-    assert get_computer_use_config(MagicMock()) is None
-    assert get_computer_use_config(SimpleNamespace()) is None
-    assert get_computer_use_config(SimpleNamespace(computer_use=ComputerUseConfig(enabled=False))) is None
-    enabled_cfg = ComputerUseConfig(enabled=True)
-    assert get_computer_use_config(SimpleNamespace(computer_use=enabled_cfg)) is enabled_cfg

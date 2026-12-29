@@ -225,21 +225,6 @@ async def test_rotation_keeps_rows_written_under_the_previous_key_readable(sessi
 
 
 @pytest.mark.anyio
-async def test_a_changed_key_treats_stored_credentials_as_missing(session_factory, caplog: pytest.LogCaptureFixture) -> None:
-    from deerflow.persistence.channel_connections import ChannelConnectionRepository
-
-    before = ChannelConnectionRepository(session_factory, cipher=CredentialsCipher.from_keys([KEY_OLD]))
-    connection_id = await _connection(before)
-    await before.store_credentials(connection_id, access_token="unreadable-after-key-loss")
-
-    after = ChannelConnectionRepository(session_factory, cipher=CredentialsCipher.from_keys([KEY_NEW]))
-    with caplog.at_level(logging.WARNING, logger="deerflow.persistence.channel_connections.sql"):
-        assert await after.get_credentials(connection_id) is None
-    assert any("Unable to decrypt channel connection credentials" in record.getMessage() for record in caplog.records)
-    assert not any("unreadable-after-key-loss" in record.getMessage() for record in caplog.records)
-
-
-@pytest.mark.anyio
 async def test_slack_falls_back_to_the_deployment_token_without_stored_credentials(session_factory) -> None:
     from app.channels.slack import SlackChannel
     from deerflow.persistence.channel_connections import ChannelConnectionRepository

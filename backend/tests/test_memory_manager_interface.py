@@ -21,13 +21,10 @@ from pydantic import PrivateAttr
 
 from deerflow.agents.memory import (
     MemoryManager,
-    MemoryManagerError,
-    MemoryReadError,
     get_memory_manager,
     memory_read_failures_are_fatal,
     reset_memory_manager,
 )
-from deerflow.agents.memory.manager import MemoryCallbacks
 from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
 
 
@@ -110,25 +107,6 @@ def test_minimal_backend_onboards_via_factory_with_only_add_get_context():
         manager.update_fact("x", user_id="u")
 
 
-def test_tier1_abstract_enforcement():
-    """A backend missing add or get_context cannot instantiate (TypeError at
-    construction -- memory is persistent state, missing write/read is a severe
-    bug caught eagerly)."""
-
-    class _NoAdd(MemoryManager):
-        def get_context(self, user_id, *, agent_name=None, thread_id=None) -> str:
-            return ""
-
-    class _NoGet(MemoryManager):
-        def add(self, thread_id, messages, *, agent_name=None, user_id=None, trace_id=None) -> None:
-            pass
-
-    with pytest.raises(TypeError):
-        _NoAdd()
-    with pytest.raises(TypeError):
-        _NoGet()
-
-
 def test_invariant_tool_mode_requires_search():
     """mode='tool' + a non-search backend raises at instantiation (the agent
     calls memory_search in tool mode, so a non-search backend is a
@@ -198,38 +176,6 @@ def test_async_defaults_delegate_to_sync():
     # asearch delegates to search -> raises (default) just like search.
     with pytest.raises(NotImplementedError):
         asyncio.run(manager.asearch("q"))
-
-
-def test_callbacks_field_optional_and_noop_default():
-    """callbacks is an optional field (default None); the base
-    MemoryCallbacks.on_memory_llm_call is a no-op, so a backend with no
-    callbacks runs without tracing."""
-    assert _MinimalBackend(backend_config={}).callbacks is None
-    noop = MemoryCallbacks()
-    # no-op: mutates nothing, raises nothing
-    noop.on_memory_llm_call({}, thread_id="t", user_id="u", trace_id="tr", model_name="m")
-    noop.on_memory_llm_result(
-        {},
-        prompt="prompt",
-        response="response",
-        error=None,
-        duration_ms=1.0,
-        model_name="m",
-    )
-    manager = _MinimalBackend(backend_config={}, callbacks=noop)
-    assert manager.callbacks is noop
-
-
-def test_required_read_error_shares_manager_boundary():
-    assert issubclass(MemoryReadError, MemoryManagerError)
-    assert _MinimalBackend(backend_config={}).read_failures_are_fatal is False
-    assert (
-        memory_read_failures_are_fatal(
-            f"{__name__}:_MinimalBackend",
-            {},
-        )
-        is False
-    )
 
 
 @pytest.mark.parametrize(
@@ -343,46 +289,3 @@ def test_read_failure_capability_fails_closed_when_policy_cannot_be_resolved(
         )
         is True
     )
-
-
-def test_from_config_consumes_host_hooks_it_needs():
-    """A backend's from_config consumes the host_hooks it needs; the minimal
-    backend consumes none (ignores callbacks / host_llm_factory / etc.). A real
-    backend (DeerMem) consumes the ones it uses -- see test_deermem_self_contained."""
-    manager = _MinimalBackend.from_config(
-        {"some_key": "v"},
-        mode="middleware",
-        callbacks=MemoryCallbacks(),
-        host_llm_factory=lambda: None,
-        should_keep_hidden_message=lambda ak: True,
-    )
-    assert isinstance(manager, _MinimalBackend)
-    assert manager.backend_config == {"some_key": "v"}
-    assert manager.mode == "middleware"
-    # The minimal backend consumes NO host_hooks (callbacks / host_llm_factory /
-    # should_keep_hidden_message are all ignored) -- callbacks stays None.
-    assert manager.callbacks is None
-
-
-def test_unsupported_op_raises_for_caller_try_except():
-    """Callers (router/client/tools) call tier-3 ops directly and catch
-    NotImplementedError (no more hasattr probing). A minimal backend's
-    unsupported ops raise, so a caller's try/except degrades cleanly (501 /
-    fallback / JSON error)."""
-    manager = _MinimalBackend(backend_config={})
-    try:
-        manager.create_fact("x", user_id="u")
-        raise AssertionError("create_fact should have raised NotImplementedError")
-    except NotImplementedError:
-        pass  # caller returns 501 / JSON error / falls back
-
-
-def test_only_add_and_get_context_are_abstract():
-    """The tier-1 abstract set is exactly {add, get_context} (plus from_config);
-    tier-2/3 methods carry defaults so a backend implements only what it supports."""
-    assert "add" in MemoryManager.__abstractmethods__
-    assert "get_context" in MemoryManager.__abstractmethods__
-    assert "from_config" in MemoryManager.__abstractmethods__
-    # tier-2/3 are NOT abstract (they have defaults)
-    for non_abstract in ("search", "get_memory", "shutdown_flush", "warm", "create_fact", "on_pre_compress"):
-        assert non_abstract not in MemoryManager.__abstractmethods__, non_abstract

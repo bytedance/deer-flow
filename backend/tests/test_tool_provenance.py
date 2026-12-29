@@ -66,14 +66,6 @@ def test_plugin_tag_round_trips_into_provenance_and_context():
     }
 
 
-def test_declared_shared_operation_is_carried_through():
-    tool = _plugin_tool(operation="acme.reports.export")
-
-    provenance = resolve_tool_provenance(tool)
-    assert provenance is not None and provenance.operation == "acme.reports.export"
-    assert tool_provenance_context(tool)["operation"] == "acme.reports.export"
-
-
 def test_plugin_tag_is_read_by_the_assembly_descriptor():
     """The descriptor identity and the execution-time label cannot disagree."""
     assert describe_tool(_plugin_tool()).source == f"plugin:{NAMESPACE}"

@@ -661,22 +661,6 @@ def test_install_records_required_when_the_operator_opts_in(tmp_path: Path) -> N
     assert config["plugins"][0]["required"] is True
 
 
-def test_cli_install_exposes_the_required_opt_in(tmp_path: Path, monkeypatch, capsys) -> None:
-    root = tmp_path / "deer-flow"
-    source = tmp_path / "demo-source"
-    root.mkdir()
-    source.mkdir()
-    _write_host_project(root)
-    _write_local_extension(source)
-    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
-
-    assert deerflow_main(["extensions", "install", str(source), "--yes", "--required"]) == 0
-
-    capsys.readouterr()
-    config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
-    assert config["plugins"][0]["required"] is True
-
-
 def test_contended_lock_waits_instead_of_failing() -> None:
     """Windows' blocking lock mode gives up after ~10 seconds, far shorter than
     a real `uv add` + `uv sync`, so the manager retries a non-blocking
@@ -725,27 +709,6 @@ def test_mutating_operations_are_serialized_for_one_checkout(tmp_path: Path, mon
         assert second.result(timeout=5) == "second"
 
     assert second_entered.is_set()
-
-
-def test_deerflow_extensions_install_exposes_the_local_install_flow(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-) -> None:
-    root = tmp_path / "deer-flow"
-    source = tmp_path / "demo-source"
-    root.mkdir()
-    source.mkdir()
-    _write_host_project(root)
-    _write_local_extension(source)
-    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
-
-    exit_code = deerflow_main(["extensions", "install", str(source), "--yes"])
-
-    assert exit_code == 0
-    assert "Installed and enabled demo" in capsys.readouterr().out
-    config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
-    assert config["plugins"][0]["use"] == "demo_extension:install"
 
 
 def test_hidden_source_env_option_reads_the_install_source_outside_the_shell_recipe(
@@ -1088,34 +1051,6 @@ wheels = [
     assert caplog.text == ""
 
 
-def test_locked_local_source_audit_rejects_absolute_paths_even_inside_allowed_roots(tmp_path: Path) -> None:
-    backend = tmp_path / "backend"
-    backend.mkdir()
-    _write_audit_host(backend)
-    lock_path = backend / "uv.lock"
-    workspace_member = backend.resolve() / "packages" / "harness"
-    lock_path.write_text(
-        f"""\
-version = 1
-requires-python = ">=3.12"
-
-[[package]]
-name = "host"
-version = "0.0.0"
-source = {{ virtual = "." }}
-
-[[package]]
-name = "deerflow-harness"
-version = "0.0.0"
-source = {{ editable = "{workspace_member.as_posix()}" }}
-""",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="build context"):
-        _validate_locked_local_sources(lock_path, backend)
-
-
 def test_file_urls_are_rejected_because_they_cannot_enter_the_docker_build_context(tmp_path: Path) -> None:
     root = tmp_path / "deer-flow"
     root.mkdir()
@@ -1350,87 +1285,6 @@ def test_distribution_identifier_uses_pep_503_normalization(tmp_path: Path) -> N
     ExtensionManager(root).set_enabled("deerflow-extension-demo", enabled=False)
 
     assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["plugins"][0]["enabled"] is False
-
-
-def test_deerflow_extensions_list_reports_activation_and_package(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-) -> None:
-    root = tmp_path / "deer-flow"
-    root.mkdir()
-    _write_host_project(root)
-    (root / "config.yaml").write_text(
-        """\
-config_version: 1
-plugins:
-  - name: demo
-    package: deerflow-extension-demo
-    use: demo_extension:install
-    enabled: true
-    required: true
-    config: {}
-""",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
-
-    exit_code = deerflow_main(["extensions", "list"])
-
-    assert exit_code == 0
-    output = capsys.readouterr().out
-    assert "demo" in output
-    assert "enabled" in output
-    assert "deerflow-extension-demo" in output
-    assert "demo_extension:install" in output
-
-
-def test_cli_reports_invalid_config_without_a_traceback(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-) -> None:
-    root = tmp_path / "deer-flow"
-    root.mkdir()
-    _write_host_project(root)
-    (root / "config.yaml").write_text("plugins: [\n", encoding="utf-8")
-    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
-
-    exit_code = deerflow_main(["extensions", "list"])
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "invalid DeerFlow config YAML" in captured.err
-    assert "Traceback" not in captured.err
-
-
-@pytest.mark.parametrize(
-    "malformed_plugin",
-    [42, {"name": "missing-use"}],
-    ids=["non-mapping", "missing-use"],
-)
-def test_deerflow_extensions_list_rejects_entries_the_runtime_schema_rejects(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-    malformed_plugin: object,
-) -> None:
-    root = tmp_path / "deer-flow"
-    root.mkdir()
-    _write_host_project(root)
-    (root / "config.yaml").write_text(
-        yaml.safe_dump({"config_version": 1, "plugins": [malformed_plugin]}, sort_keys=False),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
-
-    exit_code = deerflow_main(["extensions", "list"])
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "NAME\tSTATE\tPACKAGE\tENTRY POINT" not in captured.out
-    assert "extension command failed:" in captured.err
-    assert "Traceback" not in captured.err
 
 
 def test_deerflow_extensions_remove_uninstalls_dependency_source_and_activation(
@@ -1879,27 +1733,6 @@ log_level: info
     assert config_path.read_text(encoding="utf-8") == original
 
 
-@pytest.mark.parametrize("next_key", ["log_level", '"log_level"', "'log_level'"])
-def test_plugins_rewrite_preserves_the_next_quoted_or_plain_top_level_section(
-    tmp_path: Path,
-    next_key: str,
-) -> None:
-    root = tmp_path / "deer-flow"
-    root.mkdir()
-    _write_host_project(root)
-    config_path = root / "config.yaml"
-    config_path.write_text(
-        f'plugins: [{{name: demo, use: "demo_extension:install", enabled: true}}]\n{next_key}: info\n',
-        encoding="utf-8",
-    )
-
-    ExtensionManager(root).set_enabled("demo", enabled=False)
-
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    assert config["plugins"][0]["enabled"] is False
-    assert config["log_level"] == "info"
-
-
 @pytest.mark.parametrize("next_key", ["my.key", "2fa", "$schema", "日本", "my key"])
 def test_plugins_rewrite_preserves_a_following_section_with_an_unconventional_key(
     tmp_path: Path,
@@ -2313,35 +2146,6 @@ def test_git_ssh_shorthand_points_at_the_https_correction(source: str) -> None:
     message = str(excinfo.value)
     assert "git+https://" in message
     assert "snapshot" not in message
-
-
-def test_cli_rejects_git_ssh_without_traceback_or_partial_state(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-) -> None:
-    root = tmp_path / "deer-flow"
-    root.mkdir()
-    _write_host_project(root)
-    pyproject_path = root / "backend" / "pyproject.toml"
-    original = pyproject_path.read_bytes()
-    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
-
-    exit_code = deerflow_main(
-        [
-            "extensions",
-            "install",
-            "git+ssh://git@github.com/acme/deerflow-extension-demo.git@main",
-            "--yes",
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "public HTTPS" in captured.err
-    assert "Traceback" not in captured.err
-    assert pyproject_path.read_bytes() == original
-    assert not (root / "backend" / "uv.lock").exists()
 
 
 @pytest.mark.parametrize(

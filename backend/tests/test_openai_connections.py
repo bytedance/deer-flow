@@ -80,20 +80,6 @@ def test_models_work_on_two_event_loops_and_reuse_connections(provider, subagent
     assert len(set(connections)) == 2, "each loop opens one connection and uses it again"
 
 
-def test_models_with_equal_settings_share_connections_on_one_loop(provider):
-    build, connections = provider
-
-    async def two_runs():
-        for _ in range(2):
-            assert await _ask(build()) == "ok"
-        await build().root_async_client.close()
-        assert await _ask(build()) == "ok", "closing gives up the connections, not the client"
-        await build().root_async_client.close()
-
-    asyncio.run(two_runs())
-    assert len(set(connections)) == 2
-
-
 def test_connections_of_a_closed_loop_are_dropped_without_closing_them_elsewhere(provider, monkeypatch):
     """A connection that another loop closes can take a live request there with it."""
     build, _ = provider

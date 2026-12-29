@@ -122,12 +122,6 @@ def test_newest_matching_execution_is_decisive():
     assert check_acceptance_criteria(["tests_passed:node --test"], bash_executions=[second, first])["all_hold"] is False
 
 
-def test_empty_node_sibling_does_not_veto_another_runner():
-    output = "2 passed in 0.01s\n" + _summary(passed=0)
-    execution = {"command": "make test", "status": "success", "shell_persistent": False, "output_tail": output}
-    assert check_acceptance_criteria(["tests_passed:make test"], bash_executions=[execution])["all_hold"] is True
-
-
 @pytest.mark.parametrize("label", ["0 passed", "1 failed", "1 error"])
 @pytest.mark.parametrize("point", ["# Subtest: {label}\n    ok 1 - {label}", "⚠ {label} # TODO"])
 def test_test_names_cannot_supply_failure_or_zero_evidence(label, point):

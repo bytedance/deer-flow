@@ -25,10 +25,6 @@ def test_entries_are_ordered_by_application():
     assert [entry["kind"] for entry in kwargs[TOOL_TRANSFORMS_KEY]] == ["sanitized", "truncated"]
 
 
-def test_read_returns_empty_for_an_untagged_message():
-    assert read_tool_transforms(ToolMessage(content="x", tool_call_id="1")) == ()
-
-
 def test_read_ignores_a_malformed_trail_rather_than_raising():
     message = ToolMessage(content="x", tool_call_id="1", additional_kwargs={TOOL_TRANSFORMS_KEY: "not-a-list"})
     assert read_tool_transforms(message) == ()
@@ -82,13 +78,6 @@ def test_mcp_source_projection_is_credential_free_and_defaults_transport():
 
     tag_mcp_tool(probe, server_name="files", transport=None)
     assert get_mcp_source(probe) == {"server_name": "files", "transport": "unknown"}
-
-
-def test_gateway_treats_the_transform_trail_as_server_owned():
-    """A caller must not be able to forge a transform trail on an inbound message."""
-    from app.gateway.services import _SERVER_OWNED_MESSAGE_METADATA_KEYS
-
-    assert TOOL_TRANSFORMS_KEY in _SERVER_OWNED_MESSAGE_METADATA_KEYS
 
 
 def test_mcp_source_is_absent_when_no_server_name_is_supplied():

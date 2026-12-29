@@ -124,31 +124,6 @@ async def test_postgres_task_create_serializes_with_thread_mutation(postgres_rep
 
 
 @pytest.mark.asyncio
-async def test_postgres_task_create_uses_share_lock(postgres_repositories) -> None:
-    thread_repo, task_repo, _session_factory = postgres_repositories
-    created = await thread_repo.create("thread-1", user_id="user-1")
-    engine = get_engine()
-    assert engine is not None
-    statements: list[str] = []
-
-    def capture_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
-        statements.append(" ".join(statement.upper().split()))
-
-    event.listen(engine.sync_engine, "before_cursor_execute", capture_statement)
-    try:
-        await _create_task(
-            task_repo,
-            "task-share-lock",
-            thread_incarnation=created["incarnation"],
-        )
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", capture_statement)
-
-    assert any(statement.endswith("FOR SHARE") for statement in statements)
-    assert not any(statement.endswith("FOR KEY SHARE") for statement in statements)
-
-
-@pytest.mark.asyncio
 async def test_postgres_repository_holds_share_lock_until_task_commit(postgres_repositories) -> None:
     thread_repo, _task_repo, session_factory = postgres_repositories
     created = await thread_repo.create("thread-1", user_id="user-1")

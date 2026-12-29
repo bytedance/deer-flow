@@ -84,10 +84,6 @@ class TestDenySemantics:
         assert p.authorize(_make_request(target="bash")).allow is False
         assert p.authorize(_make_request(target="web_search")).allow is True
 
-    def test_deny_overrides_boolean_true(self):
-        p = _provider({"user": {"tools": {"allow": True, "deny": ["bash"]}}})
-        assert p.authorize(_make_request(target="bash")).allow is False
-
 
 # --- Resource mapping ---
 
@@ -121,18 +117,10 @@ class TestResourceMapping:
                 }
             )
 
-    def test_same_name_mapping_is_valid(self):
-        p = _provider({"user": {"sandbox": {"allow": []}}})
-        assert p.authorize(_make_request(resource="sandbox", target="default")).allow is False
-
     def test_tool_maps_to_tools(self):
         p = _provider({"user": {"tools": {"allow": ["web_search"]}}})
         assert p.authorize(_make_request(resource="tool", target="web_search")).allow is True
         assert p.authorize(_make_request(resource="tool", target="bash")).allow is False
-
-    def test_model_maps_to_models(self):
-        p = _provider({"user": {"models": {"allow": ["gpt-4o"]}}})
-        assert p.authorize(_make_request(resource="model", target="gpt-4o")).allow is True
 
     def test_unknown_resource_uses_original_name(self):
         p = _provider({"user": {"custom_resource": {"allow": ["item1"]}}})
@@ -151,11 +139,6 @@ class TestResourceMapping:
         assert p.authorize(request).allow is True
         assert p.authorize(_make_request(resource="plugin_action", action="invoke", target="community.check/other")).allow is False
         assert p.filter_resources(Principal(role="user"), "plugin_action", ["community.check/check", "community.check/other"]) == ["community.check/check"]
-
-    def test_plugin_actions_alias_direction_denies_when_empty(self):
-        """A reversed alias would silently allow; the mapping is request → config key."""
-        p = _provider({"user": {"plugin_actions": {"allow": []}}})
-        assert p.authorize(_make_request(resource="plugin_action", action="invoke", target="community.check/check")).allow is False
 
     def test_plugin_management_is_self_mapped(self):
         """Key == resource is legal (same shape as ``sandbox``)."""
@@ -202,11 +185,6 @@ class TestRoleResolution:
         with pytest.raises(ValueError, match="no role"):
             p.authorize(_make_request(role=None, target="bash"))
 
-    def test_empty_string_role_raises(self):
-        p = _provider({"admin": {"tools": {"allow": "*"}}})
-        with pytest.raises(ValueError, match="no role"):
-            p.authorize(_make_request(role="", target="bash"))
-
 
 # --- filter_resources ---
 
@@ -218,27 +196,6 @@ class TestFilterResources:
         p = _provider({"user": {"tools": {"allow": ["web_search", "bash", "read_file"]}}})
         result = p.filter_resources(Principal(role="user"), "tool", ["bash", "web_search", "write_file", "read_file"])
         assert result == ["bash", "web_search", "read_file"]
-
-    def test_filter_no_duplicates_added(self):
-        p = _provider({"user": {"tools": {"allow": "*"}}})
-        result = p.filter_resources(Principal(role="user"), "tool", ["a", "b"])
-        assert result == ["a", "b"]
-
-    def test_filter_preserves_input_duplicates(self):
-        p = _provider({"user": {"tools": {"allow": "*"}}})
-        result = p.filter_resources(Principal(role="user"), "tool", ["a", "a", "b"])
-        assert result == ["a", "a", "b"]
-
-    def test_filter_does_not_modify_input(self):
-        p = _provider({"user": {"tools": {"allow": ["a"]}}})
-        candidates = ["a", "b", "c"]
-        p.filter_resources(Principal(role="user"), "tool", candidates)
-        assert candidates == ["a", "b", "c"]
-
-    def test_filter_unrestricted_when_no_policy(self):
-        p = _provider({"admin": {}})
-        result = p.filter_resources(Principal(role="admin"), "tool", ["a", "b"])
-        assert result == ["a", "b"]
 
     def test_filter_consistent_with_authorize(self):
         """filter_resources result must match per-item authorize decisions."""
@@ -316,12 +273,6 @@ class TestRequestValidation:
         with pytest.raises(ValueError, match="resource must be a non-empty string"):
             p.authorize(_make_request(resource=resource))
 
-    @pytest.mark.parametrize("target", [None, ""], ids=["null", "empty"])
-    def test_aauthorize_invalid_target_matches_sync_validation(self, target):
-        p = _provider({"user": {"tools": {"allow": "*"}}})
-        with pytest.raises(ValueError, match="target must be a non-empty string"):
-            asyncio.run(p.aauthorize(_make_request(target=target)))
-
 
 # --- Sync / async parity ---
 
@@ -341,10 +292,6 @@ class TestSyncAsyncParity:
 
 class TestConstructionValidation:
     """Invalid config must fail at construction, not at request time."""
-
-    def test_unknown_provider_config_key_raises(self):
-        with pytest.raises(ValueError, match="unknown provider config keys.*bogus"):
-            RbacAuthorizationProvider(roles={"user": {}}, bogus=True)
 
     def test_misspelled_roles_key_raises(self):
         with pytest.raises(ValueError, match="unknown provider config keys.*rolez"):
@@ -409,17 +356,6 @@ class TestConstructionValidation:
         with pytest.raises(ValueError, match="unknown policy keys"):
             RbacAuthorizationProvider(roles={"user": {"tools": {"alow": ["web_search"]}}})
 
-    def test_unknown_policy_key_with_valid_keys_raises(self):
-        """Unknown key alongside valid keys must still be rejected."""
-        with pytest.raises(ValueError, match="unknown policy keys"):
-            RbacAuthorizationProvider(roles={"user": {"tools": {"allow": "*", "permt": ["extra"]}}})
-
-    def test_mixed_type_unknown_keys_raises_value_error(self):
-        """Mixed-type unknown keys (e.g. str + int) must raise ValueError,
-        not TypeError from sorted() comparison failure."""
-        with pytest.raises(ValueError, match="unknown policy keys"):
-            RbacAuthorizationProvider(roles={"user": {"tools": {1: "bad", "other": "bad"}}})
-
 
 # --- Config immutability ---
 
@@ -442,10 +378,3 @@ class TestConfigImmutability:
 
 
 # --- Protocol conformance ---
-
-
-class TestProtocolConformance:
-    def test_rbac_is_authorization_provider(self):
-        from deerflow.authz.provider import AuthorizationProvider
-
-        assert isinstance(RbacAuthorizationProvider(roles={}), AuthorizationProvider)

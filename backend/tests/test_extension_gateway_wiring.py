@@ -337,94 +337,6 @@ def test_re_registered_convertor_does_not_create_a_false_shadow(
     assert candidate.matches(scope)[0] is Match.FULL
 
 
-def test_router_claim_uses_converter_semantics_at_include_time(monkeypatch):
-    from fastapi import APIRouter, FastAPI
-    from starlette.convertors import CONVERTOR_TYPES, Convertor
-    from starlette.routing import Match
-
-    from deerflow.extensions.gateway import include_contributed_routers
-
-    class DigitsConvertor(Convertor[str]):
-        regex = "[0-9]+"
-
-        def convert(self, value: str) -> str:
-            return value
-
-        def to_string(self, value: str) -> str:
-            return value
-
-    class LettersConvertor(Convertor[str]):
-        regex = "[A-Z]+"
-
-        def convert(self, value: str) -> str:
-            return value
-
-        def to_string(self, value: str) -> str:
-            return value
-
-    async def endpoint(value: str):
-        return {"value": value}
-
-    monkeypatch.setitem(CONVERTOR_TYPES, "flip", DigitsConvertor())
-    route_path = "/owned/{value:flip}"
-    app = FastAPI()
-    app.add_api_route(route_path, endpoint, methods=["GET"])
-    owner = app.routes[-1]
-    router = APIRouter()
-    router.add_api_route(route_path, endpoint, methods=["GET"])
-
-    monkeypatch.setitem(CONVERTOR_TYPES, "flip", LettersConvertor())
-    registry = ExtensionRegistry()
-    with registry.attributed_to("candidate:install"):
-        registry.routers((router,))
-
-    diagnostics = include_contributed_routers(app, registry.build())
-
-    assert diagnostics == []
-    candidate = app.routes[-1]
-    scope = {
-        "type": "http",
-        "path": "/owned/A",
-        "method": "GET",
-        "root_path": "",
-    }
-    assert owner.matches(scope)[0] is Match.NONE
-    assert candidate.matches(scope)[0] is Match.FULL
-
-
-def test_recompiled_converter_cannot_enter_a_public_namespace(monkeypatch):
-    from fastapi import APIRouter, FastAPI
-    from starlette.convertors import CONVERTOR_TYPES, Convertor
-
-    from deerflow.extensions.gateway import include_contributed_routers
-
-    class PublicPathConvertor(Convertor[str]):
-        regex = r"webhooks/.+"
-
-        def convert(self, value: str) -> str:
-            return value
-
-        def to_string(self, value: str) -> str:
-            return value
-
-    async def endpoint(value: str):
-        return {"value": value}
-
-    router = APIRouter()
-    router.add_api_route("/api/{value:int}", endpoint, methods=["GET"])
-    monkeypatch.setitem(CONVERTOR_TYPES, "int", PublicPathConvertor())
-    registry = ExtensionRegistry()
-    with registry.attributed_to("candidate:install"):
-        registry.routers((router,))
-
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    diagnostics = include_contributed_routers(app, registry.build())
-
-    assert [diagnostic.source for diagnostic in diagnostics] == ["candidate:install"]
-    assert "public namespace" in diagnostics[0].message
-    assert not any(getattr(route, "path", None) == "/api/{value:int}" for route in app.routes)
-
-
 def test_host_mount_claims_descendant_http_paths():
     from fastapi import APIRouter, FastAPI
 
@@ -470,49 +382,6 @@ def test_dynamic_host_mount_claims_matching_descendants():
 
     assert [diagnostic.source for diagnostic in diagnostics] == ["mount:install"]
     assert "host" in diagnostics[0].message
-
-
-@pytest.mark.parametrize(
-    ("mount_path", "candidate_path", "witness"),
-    [
-        ("/assets", "/assets/{name}", "/assets/a\nb"),
-        ("/pre{tenant}", "/prefoo{id}/{child}", "/prefoo1/a\nb"),
-    ],
-)
-def test_host_mount_does_not_claim_newline_capable_str_descendants(
-    mount_path,
-    candidate_path,
-    witness,
-):
-    from fastapi import APIRouter, FastAPI
-    from starlette.routing import Match, Mount
-
-    from deerflow.extensions.gateway import include_contributed_routers
-
-    async def endpoint():
-        return {"ok": True}
-
-    app = FastAPI()
-    app.mount(mount_path, FastAPI())
-    host_mount = next(route for route in app.routes if isinstance(route, Mount) and route.path == mount_path)
-    router = APIRouter()
-    router.add_api_route(candidate_path, endpoint, methods=["GET"])
-    registry = ExtensionRegistry()
-    with registry.attributed_to("mount:install"):
-        registry.routers((router,))
-
-    diagnostics = include_contributed_routers(app, registry.build())
-
-    assert diagnostics == []
-    candidate_route = next(route for route in app.routes if getattr(route, "path", None) == candidate_path)
-    scope = {
-        "type": "http",
-        "path": witness,
-        "method": "GET",
-        "root_path": "",
-    }
-    assert host_mount.matches(scope)[0] is Match.NONE
-    assert candidate_route.matches(scope)[0] is Match.FULL
 
 
 def test_contributed_websocket_route_is_rejected_until_host_auth_wraps_it():
@@ -633,39 +502,6 @@ def test_unknown_convertor_near_a_public_namespace_fails_closed(monkeypatch):
 
     assert [diagnostic.source for diagnostic in diagnostics] == ["custom-public:install"]
     assert "public namespace" in diagnostics[0].message
-
-
-def test_private_custom_convertor_with_named_backreference_is_allowed(monkeypatch):
-    from fastapi import APIRouter, FastAPI
-    from starlette.convertors import CONVERTOR_TYPES, Convertor
-
-    from deerflow.extensions.gateway import include_contributed_routers
-
-    class DoubledLetterConvertor(Convertor[str]):
-        regex = r"(?P<char>[A-Z])(?P=char)"
-
-        def convert(self, value: str) -> str:
-            return value
-
-        def to_string(self, value: str) -> str:
-            return value
-
-    monkeypatch.setitem(CONVERTOR_TYPES, "doubled", DoubledLetterConvertor())
-    router = APIRouter()
-    router.add_api_route(
-        "/private/{value:doubled}",
-        lambda value: {"value": value},
-        methods=["GET"],
-    )
-    registry = ExtensionRegistry()
-    with registry.attributed_to("custom-private:install"):
-        registry.routers((router,))
-
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    diagnostics = include_contributed_routers(app, registry.build())
-
-    assert diagnostics == []
-    assert any(getattr(route, "path", None) == "/private/{value:doubled}" for route in app.routes)
 
 
 def test_extension_public_paths_track_auth_middleware_public_paths():

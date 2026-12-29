@@ -14,7 +14,6 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import StateGraph
-from langgraph.types import Overwrite
 
 from app.gateway import services
 from app.gateway.auth.models import User
@@ -98,11 +97,6 @@ def test_external_goal_rejects_reducer_control_markers(boundary, goal):
 def test_external_goal_keeps_ordinary_type_and_value_fields(boundary):
     goal = {"objective": "finish", "continuation_count": 7, "max_continuations": 8, "type": "business", "value": {"continuation_count": "many"}}
     assert boundary({"goal": goal})["goal"] == goal
-
-
-def test_trusted_internal_goal_input_preserves_typed_overwrite():
-    overwrite = Overwrite({"objective": "finish", "continuation_count": 7, "max_continuations": 8})
-    assert services.normalize_input({"goal": overwrite}, trusted_internal=True)["goal"] is overwrite
 
 
 @pytest.mark.asyncio

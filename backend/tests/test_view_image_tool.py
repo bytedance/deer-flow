@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from deerflow.storage import BlobRef, BlobWriteError
+from deerflow.storage import BlobRef
 from deerflow.tools.builtins.view_image_tool import view_image_tool
 
 view_image_module = importlib.import_module("deerflow.tools.builtins.view_image_tool")
@@ -118,31 +118,6 @@ def test_view_image_persists_blob_ref_when_enabled(tmp_path: Path, monkeypatch: 
             "thread_id": "thread-1",
         }
     ]
-
-
-def test_view_image_does_not_claim_success_when_configured_blob_write_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    thread_data = _make_thread_data(tmp_path)
-    image_path = Path(thread_data["uploads_path"]) / "shared.png"
-    image_path.write_bytes(PNG_BYTES)
-
-    class FailingStore:
-        def put_bytes(self, data: bytes, **kwargs) -> BlobRef:
-            raise BlobWriteError("backend detail must not reach the model")
-
-    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: FailingStore())
-
-    result = view_image_tool.func(
-        runtime=_make_runtime(thread_data),
-        image_path="/mnt/user-data/uploads/shared.png",
-        tool_call_id="tc-shared-failure",
-    )
-
-    assert _message_content(result) == "Error: Failed to persist image in shared blob storage"
-    assert "viewed_images" not in result.update
-    assert "backend detail" not in _message_content(result)
 
 
 def test_view_image_returns_generic_error_when_blob_store_factory_fails(

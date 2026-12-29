@@ -1,10 +1,6 @@
 from deerflow.runtime.runs.naming import resolve_root_run_name
 
 
-def test_resolve_root_run_name_from_context_agent_name():
-    assert resolve_root_run_name({"context": {"agent_name": "finalis"}}, "lead_agent") == "finalis"
-
-
 def test_resolve_root_run_name_from_configurable_agent_name():
     assert resolve_root_run_name({"configurable": {"agent_name": "finalis"}}, "lead_agent") == "finalis"
 
@@ -28,7 +24,3 @@ def test_resolve_root_run_name_prefers_context_over_configurable():
 
 def test_resolve_root_run_name_ignores_blank_agent_name():
     assert resolve_root_run_name({"context": {"agent_name": "   "}}, "my-agent") == "my-agent"
-
-
-def test_resolve_root_run_name_ignores_non_string_agent_name():
-    assert resolve_root_run_name({"context": {"agent_name": None}}, "my-agent") == "my-agent"

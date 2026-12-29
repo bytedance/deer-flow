@@ -21,19 +21,6 @@ _NUMERIC_DEFAULTS: dict[str, float] = {
 
 
 class TestMem0Config:
-    def test_defaults(self) -> None:
-        cfg = Mem0Config.from_backend_config({})
-        assert cfg.api_key_env == "MEM0_API_KEY"
-        assert cfg.base_url == "https://api.mem0.ai"
-        assert cfg.allow_insecure_http is False
-        assert cfg.top_k == 8
-        assert cfg.score_threshold == 0.1
-        assert cfg.max_injection_chars == 12000
-        assert cfg.timeout_seconds == 10.0
-        assert cfg.startup_policy == "fail_fast"
-        assert cfg.read_policy == "fail_open"
-        assert cfg.write_policy == "log_and_drop"
-
     def test_custom_values_and_nested_failure_policy(self) -> None:
         cfg = Mem0Config.from_backend_config(
             {
@@ -293,11 +280,6 @@ class TestMessageFiltering:
         followup = HumanMessage(content="what is in it?")
         assert filter_messages_for_memory([upload_only, ack, followup]) == [followup]
 
-    def test_upload_block_stripped_from_mixed_message(self) -> None:
-        mixed = HumanMessage(content="<current_uploads>\nf.txt\n</current_uploads>\nsummarize this")
-        (kept,) = filter_messages_for_memory([mixed])
-        assert extract_message_text(kept) == "summarize this"
-
     def test_extract_message_text_handles_list_content(self) -> None:
         msg = AIMessage(content=[{"type": "text", "text": "part one"}, "part two"])
         assert extract_message_text(msg) == "part one part two"
@@ -415,10 +397,6 @@ class TestMem0ManagerConstruction:
         monkeypatch.delenv("MEM0_API_KEY", raising=False)
         with pytest.raises(ValueError, match="MEM0_API_KEY"):
             Mem0Manager.from_config({})
-
-    def test_supports_search_enables_tool_mode(self) -> None:
-        mgr, _fake = _manager(mode="tool")
-        assert mgr.supports_search is True
 
     def test_close_releases_http_client(self) -> None:
         mgr, fake = _manager()
@@ -539,12 +517,6 @@ class TestMem0ManagerGetContext:
         with pytest.raises(MemoryReadError):
             mgr.get_context("u1")
 
-    def test_truncates_to_max_injection_chars(self) -> None:
-        mgr, fake = _manager({"max_injection_chars": 20})
-        fake.list_results = [{"id": f"m{i}", "memory": "x" * 30} for i in range(3)]
-        ctx = mgr.get_context("u1")
-        assert len(ctx) <= 20
-
     def test_truncates_on_entry_boundary(self) -> None:
         """Budget truncation must keep whole entries, never cut a memory
         mid-line and leave a dangling partial entry in the prompt."""
@@ -637,21 +609,6 @@ class TestMem0ManagerSearch:
         mgr, _fake = _manager()
         assert mgr.search("q") == []
 
-    def test_async_search_offloads_sync_http_client(self) -> None:
-        mgr, fake = _manager(mode="tool")
-        event_loop_thread = threading.get_ident()
-        called_from: list[int] = []
-        original_search = fake.search_memories
-
-        def recording_search(**kwargs: Any) -> list[dict[str, Any]]:
-            called_from.append(threading.get_ident())
-            return original_search(**kwargs)
-
-        fake.search_memories = recording_search
-        asyncio.run(mgr.asearch("q", user_id="u1"))
-
-        assert called_from and called_from[0] != event_loop_thread
-
 
 class TestMem0ManagerManage:
     def test_get_memory_maps_full_bucket(self) -> None:
@@ -685,11 +642,6 @@ class TestMem0ManagerManage:
         assert fake.list_calls[0]["filters"] == {"AND": [{"user_id": "u1"}, {"agent_id": agent_name}]}
         assert fake.deleted == [{"user_id": "u1", "agent_id": agent_name, "run_id": None}]
 
-    def test_clear_memory_deletes_bucket_and_returns_empty(self) -> None:
-        mgr, fake = _manager()
-        assert mgr.clear_memory(user_id="u1", agent_name="lead_agent") == {"facts": []}
-        assert fake.deleted == [{"user_id": "u1", "agent_id": "lead_agent", "run_id": None}]
-
     def test_clear_memory_user_wide_when_agent_none(self) -> None:
         mgr, fake = _manager()
         mgr.clear_memory(user_id="u1")
@@ -710,35 +662,8 @@ class TestMem0ManagerManage:
         assert mgr.delete_memory() is None
         assert fake.deleted == []
 
-    def test_clear_memory_empty_string_identity_is_noop(self) -> None:
-        mgr, fake = _manager()
-        assert mgr.clear_memory(user_id="", agent_name="") == {"facts": []}
-        assert fake.deleted == []
-
-    def test_export_delegates_to_get_memory(self) -> None:
-        mgr, fake = _manager()
-        fake.list_results = [{"id": "m1", "memory": "x"}]
-        assert mgr.export_memory(user_id="u1")["facts"][0]["id"] == "m1"
-
-    def test_tier3_defaults_raise_not_implemented(self) -> None:
-        mgr, _fake = _manager()
-        with pytest.raises(NotImplementedError):
-            mgr.create_fact("x", user_id="u1")
-        with pytest.raises(NotImplementedError):
-            mgr.import_memory({"facts": []}, user_id="u1")
-
 
 class TestMem0Discovery:
-    def test_scan_backends_registers_mem0(self) -> None:
-        import deerflow.agents.memory.manager as manager_module
-
-        manager_module._backends_cache = None
-        try:
-            registry = manager_module._scan_backends()
-        finally:
-            manager_module._backends_cache = None
-        assert registry["mem0"] is Mem0Manager
-
     def test_factory_resolves_mem0(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from deerflow.agents.memory.manager import get_memory_manager, reset_memory_manager
         from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config

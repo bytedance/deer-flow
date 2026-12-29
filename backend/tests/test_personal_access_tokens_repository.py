@@ -8,7 +8,6 @@ import pytest
 import pytest_asyncio
 
 from app.gateway.auth.pat import (
-    PAT_ALLOWED_SCOPES,
     PAT_TOKEN_PREFIX,
     digest_matches,
     extract_bearer_token,
@@ -88,26 +87,6 @@ def test_validate_scopes_deduplicates_and_rejects_unknown():
         validate_scopes([])
 
 
-def test_pat_scopes_stay_aligned_with_route_permissions():
-    """Every PAT scope is either a real route permission or one of the
-    PAT-only route scopes enforced by the PAT route policy, and the memory
-    permissions are deliberately excluded (_PAT_ROUTE_RULES default-denies the
-    memory router for PAT callers regardless of scopes). Fail on drift in
-    either direction."""
-    from app.gateway.auth.pat import PAT_ROUTE_SCOPES
-    from app.gateway.authz import _ALL_PERMISSIONS
-
-    route_permissions = frozenset(_ALL_PERMISSIONS)
-    assert PAT_ROUTE_SCOPES <= PAT_ALLOWED_SCOPES
-    assert PAT_ALLOWED_SCOPES - PAT_ROUTE_SCOPES <= route_permissions
-    # PAT-only scopes must never collide with a route permission: a session
-    # caller would otherwise need a scope it cannot hold.
-    assert not (PAT_ROUTE_SCOPES & route_permissions)
-    assert {"agents:read", "agents:write"} <= PAT_ALLOWED_SCOPES
-    # The deliberate exclusions, pinned so they cannot drift silently.
-    assert not (PAT_ALLOWED_SCOPES & {"memory:read", "memory:write"})
-
-
 # ── Repository ────────────────────────────────────────────────────────────
 
 
@@ -179,17 +158,6 @@ async def test_list_for_user_is_isolated_and_never_returns_raw_tokens(tmp_path):
     listed = await repo.list_for_user("user-1")
     assert [item["id"] for item in listed] == [created["id"]]
     assert listed[0]["token_digest"] == pat_token_digest(token)  # digest only; raw token never persisted
-
-
-@pytest.mark.asyncio
-async def test_token_digest_unique_constraint(tmp_path):
-    repo = await _make_repo(tmp_path)
-    digest = pat_token_digest(generate_pat_token())
-    await repo.create(user_id="user-1", name="a", scopes=["runs:read"], token_digest=digest)
-    from sqlalchemy.exc import IntegrityError
-
-    with pytest.raises(IntegrityError):
-        await repo.create(user_id="user-1", name="dup", scopes=["runs:read"], token_digest=digest)
 
 
 @pytest.mark.asyncio

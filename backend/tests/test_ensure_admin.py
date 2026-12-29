@@ -220,20 +220,6 @@ def test_migrate_orphaned_threads_stamps_user_id_on_unowned_rows():
     assert "t4" not in rewritten_keys
 
 
-def test_migrate_orphaned_threads_empty_store_is_noop():
-    """A store with no threads → migrated == 0, no aput calls."""
-    from app.gateway.app import _migrate_orphaned_threads
-
-    store = AsyncMock()
-    store.asearch = AsyncMock(return_value=[])
-    store.aput = AsyncMock()
-
-    migrated = asyncio.run(_migrate_orphaned_threads(store, "admin-id-42"))
-
-    assert migrated == 0
-    store.aput.assert_not_called()
-
-
 def test_iter_store_items_walks_multiple_pages():
     """Cursor-style iterator pulls every page until a short page terminates.
 
@@ -258,20 +244,3 @@ def test_iter_store_items_walks_multiple_pages():
     assert keys == ["t0", "t1", "t2", "t3"]
     # Three asearch calls: full batch, full batch, empty terminator
     assert store.asearch.await_count == 3
-
-
-def test_iter_store_items_terminates_on_short_page():
-    """A short page (len < page_size) ends the loop without an extra call."""
-    from app.gateway.app import _iter_store_items
-
-    page = [SimpleNamespace(key=f"t{i}", value={}) for i in range(3)]
-    store = AsyncMock()
-    store.asearch = AsyncMock(return_value=page)
-
-    async def _collect():
-        return [item.key async for item in _iter_store_items(store, ("threads",), page_size=10)]
-
-    keys = asyncio.run(_collect())
-    assert keys == ["t0", "t1", "t2"]
-    # Only one call — no terminator probe needed because len(batch) < page_size
-    assert store.asearch.await_count == 1

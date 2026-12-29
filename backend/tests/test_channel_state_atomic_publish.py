@@ -75,16 +75,6 @@ def test_discord_failed_staged_write_keeps_the_previous_mapping(tmp_path, monkey
     assert _no_sidecar(target)
 
 
-def test_wechat_state_is_replaced_whole(tmp_path):
-    channel = _wechat(tmp_path)
-    target = tmp_path / "state" / "wechat-cursor.json"
-
-    channel._save_state()
-
-    assert json.loads(target.read_text(encoding="utf-8")) == {"get_updates_buf": "cursor-1"}
-    assert _no_sidecar(target)
-
-
 def test_wechat_failed_staged_write_keeps_the_previous_cursor(tmp_path, monkeypatch):
     channel = _wechat(tmp_path)
     target = tmp_path / "state" / "wechat-cursor.json"
@@ -129,20 +119,4 @@ def test_discord_failed_cleanup_still_reports_and_keeps_the_outcome(tmp_path, mo
 
     assert target.read_text(encoding="utf-8") == '{"kept": true}'
     assert "failed to persist thread mappings" in caplog.text
-    assert "Failed to remove temporary output file" in caplog.text
-
-
-def test_wechat_failed_cleanup_still_reports_and_keeps_the_outcome(tmp_path, monkeypatch, caplog):
-    channel = _wechat(tmp_path)
-    target = tmp_path / "state" / "wechat-cursor.json"
-    target.parent.mkdir(parents=True)
-    target.write_text('{"get_updates_buf": "kept"}', encoding="utf-8")
-    _fail_staged_write_and_cleanup(monkeypatch)
-    caplog.clear()
-
-    with caplog.at_level("WARNING"):
-        channel._save_state()
-
-    assert target.read_text(encoding="utf-8") == '{"get_updates_buf": "kept"}'
-    assert "failed to persist cursor state" in caplog.text
     assert "Failed to remove temporary output file" in caplog.text

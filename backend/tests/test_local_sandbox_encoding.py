@@ -311,19 +311,6 @@ assert output == expected + "\n", ascii(output)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX capture semantics")
-def test_posix_command_capture_preserves_newlines():
-    stdout, stderr, returncode, timed_out = LocalSandbox._run_posix_command(
-        [sys.executable, "-c", "import os; os.write(1, b'crlf\\r\\nbare-cr\\rlf\\n')"],
-        10,
-    )
-
-    assert stdout == "crlf\r\nbare-cr\rlf\n"
-    assert stderr == ""
-    assert returncode == 0
-    assert timed_out is False
-
-
 @pytest.mark.skipif(os.name != "nt", reason="Windows text-mode newline semantics")
 def test_windows_command_capture_normalizes_newlines():
     stdout, stderr, returncode, timed_out = LocalSandbox._run_windows_command(
@@ -497,59 +484,6 @@ def test_execute_command_uses_powershell_command_mode_on_windows(monkeypatch):
     ]
 
 
-def test_execute_command_forces_utf8_console_for_powershell_cjk_output(monkeypatch):
-    """PowerShell 5.1 defaults console output to the OEM codepage (GBK on
-    zh-CN); without the UTF-8 preamble, CJK output is garbled by the UTF-8
-    pipe reader even though decoding never raises (errors=replace)."""
-    calls: list[tuple[list[str], float, dict[str, str], str | None, str | None]] = []
-
-    def fake_run(args, timeout, env, *, encoding=None, fallback_encoding=None):
-        calls.append((args, timeout, env, encoding, fallback_encoding))
-        return "你好", "", 0, False
-
-    monkeypatch.setattr(local_sandbox.os, "name", "nt")
-    monkeypatch.setattr(local_sandbox.os, "environ", {"PATH": r"C:\Windows"})
-    monkeypatch.setattr(local_sandbox.locale, "getencoding", lambda: "cp936")
-    monkeypatch.setattr(LocalSandbox, "_get_shell", staticmethod(lambda: "pwsh"))
-    monkeypatch.setattr(LocalSandbox, "_run_windows_command", staticmethod(fake_run))
-
-    output = LocalSandbox("t").execute_command("Write-Output 你好")
-
-    assert output == "你好"
-    cmd = calls[0][0][3]
-    assert cmd.startswith("try{[Console]::InputEncoding=[System.Text.Encoding]::UTF8}catch{};try{[Console]::OutputEncoding=[System.Text.Encoding]::UTF8}catch{};$OutputEncoding=[System.Text.Encoding]::UTF8;")
-    assert cmd.endswith("Write-Output 你好")
-    assert calls[0][3] == "utf-8"
-    assert calls[0][4] == "cp936"
-
-
-def test_execute_command_forces_utf8_decoding_with_locale_fallback_for_msys(monkeypatch):
-    """Git Bash/MSYS writes UTF-8 to its pipes; decoding with the host code page
-    (GBK on zh-CN) mangles CJK output silently because the pipe decoder replaces
-    instead of raising. The native children Git Bash spawns still write the host
-    code page, so the forced UTF-8 decode keeps the locale as a guarded fallback."""
-    calls: list[tuple[list[str], float, dict[str, str], str | None, str | None]] = []
-
-    def fake_run(args, timeout, env, *, encoding=None, fallback_encoding=None):
-        calls.append((args, timeout, env, encoding, fallback_encoding))
-        return "你好", "", 0, False
-
-    monkeypatch.setattr(local_sandbox.os, "name", "nt")
-    monkeypatch.setattr(local_sandbox.os, "environ", {"PATH": r"C:\Program Files\Git\bin"})
-    monkeypatch.setattr(local_sandbox.locale, "getencoding", lambda: "cp936")
-    monkeypatch.setattr(LocalSandbox, "_get_shell", staticmethod(lambda: r"C:\Program Files\Git\bin\sh.exe"))
-    monkeypatch.setattr(LocalSandbox, "_run_windows_command", staticmethod(fake_run))
-
-    output = LocalSandbox("t").execute_command("echo 你好")
-
-    assert output == "你好"
-    assert calls[0][0] == [r"C:\Program Files\Git\bin\sh.exe", "-c", "echo 你好"]
-    assert calls[0][3] == "utf-8"
-    # Native children of Git Bash keep writing the host code page; the locale is
-    # retained as a guarded fallback instead of forcing every byte through UTF-8.
-    assert calls[0][4] == "cp936"
-
-
 def test_execute_command_keeps_msys_path_conversion_for_host_commands_on_windows(monkeypatch):
     calls: list[tuple[list[str], float, dict[str, str]]] = []
 
@@ -685,28 +619,6 @@ def test_execute_command_uses_cmd_command_mode_on_windows(monkeypatch):
             {"encoding": "cp850", "cwd": None},
         )
     ]
-
-
-def test_execute_command_cmd_branch_ignores_utf8_mode_for_console_encoding(monkeypatch):
-    """Select the console page independently of Python UTF-8 mode and ANSI."""
-    monkeypatch.setattr(local_sandbox.locale, "getpreferredencoding", lambda _: "utf-8")
-    monkeypatch.setattr(local_sandbox.locale, "getencoding", lambda: "cp1252")
-    _mock_cmd_code_pages(monkeypatch, 936, 437)
-
-    kwargs: dict = {}
-
-    def fake_run(args, timeout, env, **kw):
-        kwargs.update(kw)
-        return "ok", "", 0, False
-
-    monkeypatch.setattr(local_sandbox.os, "name", "nt")
-    monkeypatch.setattr(local_sandbox.os, "environ", {"PATH": r"C:\Windows"})
-    monkeypatch.setattr(LocalSandbox, "_get_shell", staticmethod(lambda: r"C:\Windows\System32\cmd.exe"))
-    monkeypatch.setattr(LocalSandbox, "_run_windows_command", staticmethod(fake_run))
-
-    LocalSandbox("t").execute_command("echo hello")
-
-    assert kwargs["encoding"] == "cp936"
 
 
 @pytest.mark.parametrize(

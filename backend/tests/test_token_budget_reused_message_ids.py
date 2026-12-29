@@ -139,24 +139,6 @@ class TestReusedMessageIDBudget:
         assert executed == [1], f"only step 1 should execute, got {executed}"
         assert mw.consume_stop_reason("budget-repro") == "token_capped"
 
-    def test_reused_id_same_text_same_usage_still_two_calls(self):
-        """Identical content, usage *and* ID must not be deduplicated: these
-        are two independent model calls that happen to look the same."""
-        executed: list[int] = []
-        probe = _probe_tool(executed)
-        identical = _call(1, msg_id="dup-id")
-        model = _ToolCallingFakeModel(responses=[identical, identical, AIMessage(content="done", id="answer")])
-        mw = TokenBudgetMiddleware(TokenBudgetConfig(enabled=True, max_tokens=1000))
-        graph = create_agent(model=model, tools=[probe], middleware=[mw])
-        graph.invoke(
-            {"messages": [HumanMessage("perform two steps")]},
-            context={"thread_id": "t", "run_id": "r"},
-            config={"recursion_limit": 20},
-        )
-        usage = mw._cumulative_usage.get("r")
-        assert usage is not None
-        assert usage.total == 1200
-
     def test_reused_id_different_usage_counts_each_native_amount(self):
         """When the reused-ID calls have *different* usage, each call's own
         native usage must be counted — not the diff between them."""

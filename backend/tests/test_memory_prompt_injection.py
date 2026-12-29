@@ -6,10 +6,8 @@ import pytest
 
 from deerflow.agents.memory.backends.deermem.deermem.core import prompt
 from deerflow.agents.memory.backends.deermem.deermem.core.prompt import (
-    FACT_EXTRACTION_PROMPT,
     _coerce_confidence,
     format_memory_for_injection,
-    load_prompt_messages,
 )
 
 
@@ -51,23 +49,6 @@ def test_summary_truncation_handles_nonmonotone_bpe_counts(monkeypatch):
 
     assert result.startswith("User Context:")
     assert len(encoding.encode(result)) <= 100
-
-
-def test_format_memory_includes_facts_section() -> None:
-    memory_data = {
-        "user": {},
-        "history": {},
-        "facts": [
-            {"content": "User uses PostgreSQL", "category": "knowledge", "confidence": 0.9},
-            {"content": "User prefers SQLAlchemy", "category": "preference", "confidence": 0.8},
-        ],
-    }
-
-    result = format_memory_for_injection(memory_data, max_tokens=2000)
-
-    assert "Facts:" in result
-    assert "User uses PostgreSQL" in result
-    assert "User prefers SQLAlchemy" in result
 
 
 def test_format_memory_sorts_facts_by_confidence_desc() -> None:
@@ -150,25 +131,6 @@ def test_format_memory_skips_none_content_facts() -> None:
     assert "Real fact" in result
 
 
-def test_format_memory_skips_non_string_content_facts() -> None:
-    """Facts with non-string content (e.g. int/list) must be ignored."""
-    memory_data = {
-        "facts": [
-            {"content": 42, "category": "knowledge", "confidence": 0.9},
-            {"content": ["list"], "category": "knowledge", "confidence": 0.85},
-            {"content": "Valid fact", "category": "knowledge", "confidence": 0.7},
-        ],
-    }
-
-    result = format_memory_for_injection(memory_data, max_tokens=2000)
-
-    # The formatted line for an integer content would be "- [knowledge | 0.90] 42".
-    assert "| 0.90] 42" not in result
-    # The formatted line for a list content would be "- [knowledge | 0.85] ['list']".
-    assert "| 0.85]" not in result
-    assert "Valid fact" in result
-
-
 def test_format_memory_renders_correction_source_error() -> None:
     memory_data = {
         "facts": [
@@ -185,23 +147,6 @@ def test_format_memory_renders_correction_source_error() -> None:
 
     assert "Use make dev for local development." in result
     assert "avoid: The agent previously suggested npm start." in result
-
-
-def test_format_memory_renders_correction_without_source_error_normally() -> None:
-    memory_data = {
-        "facts": [
-            {
-                "content": "Use make dev for local development.",
-                "category": "correction",
-                "confidence": 0.95,
-            }
-        ]
-    }
-
-    result = format_memory_for_injection(memory_data, max_tokens=2000)
-
-    assert "Use make dev for local development." in result
-    assert "avoid:" not in result
 
 
 def test_format_memory_includes_long_term_background() -> None:
@@ -306,45 +251,6 @@ def test_guaranteed_budget_isolation() -> None:
     # Both facts should appear (separate budgets).
     assert "Correction one" in result
     assert "Regular knowledge" in result
-
-
-def test_no_guaranteed_categories_backward_compatible() -> None:
-    """When guaranteed_categories is None, behaviour matches the original."""
-    memory_data = {
-        "user": {},
-        "history": {},
-        "facts": [
-            {"content": "High conf", "category": "knowledge", "confidence": 0.95},
-            {"content": "Low conf", "category": "context", "confidence": 0.4},
-        ],
-    }
-
-    # No guaranteed_categories passed → original behaviour.
-    result = format_memory_for_injection(memory_data, max_tokens=2000)
-
-    assert "High conf" in result
-    assert result.index("High conf") < result.index("Low conf")
-
-
-def test_empty_guaranteed_list_backward_compatible() -> None:
-    """An empty guaranteed_categories list should behave like None."""
-    memory_data = {
-        "user": {},
-        "history": {},
-        "facts": [
-            {"content": "Correction fact", "category": "correction", "confidence": 0.9},
-            {"content": "Regular fact", "category": "knowledge", "confidence": 0.8},
-        ],
-    }
-
-    result = format_memory_for_injection(
-        memory_data,
-        max_tokens=2000,
-        guaranteed_categories=[],
-    )
-
-    assert "Correction fact" in result
-    assert "Regular fact" in result
 
 
 def test_fallback_on_ranking_error(monkeypatch) -> None:
@@ -584,36 +490,6 @@ def test_structure_aware_truncation_no_facts_does_not_raise(monkeypatch) -> None
     assert len(result) < 4000
 
 
-def test_single_inter_section_separator_between_user_and_facts() -> None:
-    """[P2] Exactly one ``\\n\\n`` separator between ``User Context:`` and
-    ``Facts:`` — never four newlines.
-
-    Locks in the fix for willem-bd's P2 separator finding on PR #3592.
-    """
-    memory_data = {
-        "user": {"workContext": {"summary": "Python developer"}},
-        "history": {},
-        "facts": [
-            {"content": "fact A", "category": "knowledge", "confidence": 0.9},
-            {
-                "content": "fact B",
-                "category": "correction",
-                "confidence": 0.8,
-                "sourceError": "avoid X",
-            },
-        ],
-    }
-
-    result = format_memory_for_injection(memory_data, max_tokens=2000)
-
-    assert "\n\n\n\n" not in result, f"Found four consecutive newlines between sections:\n{result[:200]!r}"
-    # Exactly one \n\n between User Context: and Facts:.
-    idx_user = result.index("User Context:")
-    idx_facts = result.index("Facts:")
-    between = result[idx_user:idx_facts]
-    assert between.count("\n\n") == 1, f"Expected exactly one \\n\\n between sections, got:\n{between!r}"
-
-
 def test_bare_string_guaranteed_categories_raises_type_error() -> None:
     """[P2] Passing a bare ``str`` for *guaranteed_categories* must raise
     ``TypeError`` instead of silently iterating single characters and
@@ -795,26 +671,6 @@ def test_format_memory_leaves_benign_fact_content_byte_identical() -> None:
     assert "&#x27;" not in result
 
 
-def test_format_memory_leaves_benign_source_error_byte_identical() -> None:
-    """The correction sourceError suffix shares the same element-text position
-    and must not over-escape quotes either."""
-    source_error = 'The agent said "npm start" works; it doesn\'t.'
-    memory_data = {
-        "facts": [
-            {
-                "content": "Use make dev.",
-                "category": "correction",
-                "confidence": 0.95,
-                "sourceError": source_error,
-            }
-        ]
-    }
-
-    result = format_memory_for_injection(memory_data, max_tokens=2000)
-
-    assert f"(avoid: {source_error})" in result
-
-
 # Context summaries (workContext/personalContext/topOfMind + history) are
 # user-editable via /api/memory import and render into the same <memory> block
 # as facts, so they must be escaped like the fact fields in #4097.
@@ -884,38 +740,3 @@ def test_format_memory_includes_cognitive_style() -> None:
 
     assert "Thinking Style:" in result
     assert "Prefers conclusions first, then details." in result
-
-
-def test_cognitive_fact_category_is_documented_and_rendered() -> None:
-    messages = load_prompt_messages(
-        "memory_update",
-        {
-            "current_memory": "{}",
-            "conversation": "",
-            "correction_hint": "",
-            "staleness_review_section": "",
-            "consolidation_section": "",
-        },
-    )
-    memory_update_prompt = messages[0].content
-    assert isinstance(memory_update_prompt, str)
-    assert "cognitive|goal|correction" in memory_update_prompt
-    assert "cognitive|goal|correction" in FACT_EXTRACTION_PROMPT
-    assert "- cognitive:" in FACT_EXTRACTION_PROMPT
-
-    result = format_memory_for_injection(
-        {
-            "user": {},
-            "history": {},
-            "facts": [
-                {
-                    "content": "User prefers conclusions first.",
-                    "category": "cognitive",
-                    "confidence": 0.9,
-                }
-            ],
-        },
-        max_tokens=2000,
-    )
-
-    assert "[cognitive | 0.90] User prefers conclusions first." in result

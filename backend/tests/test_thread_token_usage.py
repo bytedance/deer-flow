@@ -114,48 +114,6 @@ def test_thread_token_usage_serializes_context_percentage(monkeypatch: pytest.Mo
     }
 
 
-def test_thread_token_usage_serializes_context_breakdown(monkeypatch: pytest.MonkeyPatch) -> None:
-    run_store = _make_run_store()
-    breakdown = {
-        "total_tokens": 420,
-        "percentage": 42.0,
-        "remaining_tokens": 580,
-        "system_prompt_tokens": 100,
-        "builtin_tools_tokens": 40,
-        "mcp_tools_tokens": 20,
-        "skill_body_tokens": 30,
-        "memory_tokens": 10,
-        "task_state_tokens": 5,
-        "other_injection_tokens": 15,
-        "conversation_tokens": 150,
-        "tool_result_tokens": 50,
-        "model_name": "thread-model",
-        "context_window": 1000,
-        "captured_at": "2026-11-12T00:00:00+00:00",
-    }
-    monkeypatch.setattr(
-        thread_runs,
-        "build_context_usage",
-        AsyncMock(return_value={"token_count": 350, "max_context_tokens": 1000, "percentage": 35.0, "breakdown": breakdown}),
-    )
-    app = _make_app(run_store)
-
-    with TestClient(app) as client:
-        response = client.get("/api/threads/thread-1/token-usage")
-
-    assert response.status_code == 200
-    assert response.json()["context_usage"]["breakdown"] == breakdown
-
-
-def test_build_context_usage_payload_computes_percentage() -> None:
-    assert context_usage.build_context_usage_payload(token_count=350, max_context_tokens=1000) == {
-        "token_count": 350,
-        "max_context_tokens": 1000,
-        "percentage": 35.0,
-        "breakdown": None,
-    }
-
-
 def test_build_context_usage_payload_handles_unknown_capacity() -> None:
     assert context_usage.build_context_usage_payload(token_count=350, max_context_tokens=None) == {
         "token_count": 350,

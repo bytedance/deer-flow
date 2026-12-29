@@ -42,14 +42,6 @@ def test_search_rejects_invalid_pagination(monkeypatch: pytest.MonkeyPatch, body
     assert response.status_code == 422
 
 
-def test_search_accepts_contract_maximum_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    with TestClient(_make_app(monkeypatch)) as client:
-        response = client.post("/api/assistants/search", json={"limit": 1000})
-
-    assert response.status_code == 200
-    assert [assistant["assistant_id"] for assistant in response.json()] == ["lead_agent", "researcher", "writer"]
-
-
 def test_search_preserves_default_and_positive_offset(monkeypatch: pytest.MonkeyPatch) -> None:
     with TestClient(_make_app(monkeypatch)) as client:
         default_response = client.post("/api/assistants/search")

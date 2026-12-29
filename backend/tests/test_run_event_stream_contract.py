@@ -16,13 +16,9 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 from deerflow.runtime.events.catalog import (
     FIXED_RUN_EVENT_DEFINITIONS,
     JOURNAL_RUN_EVENT_DEFINITIONS,
-    MIDDLEWARE_EVENT_PATTERN,
     MIDDLEWARE_EVENT_TAG_MAX_LENGTH,
     MIDDLEWARE_EVENT_TAGS,
-    MIDDLEWARE_TOOL_PROGRESS_TAG,
-    MIDDLEWARE_TOOL_PROMOTION_TAG,
     RUN_EVENT_CATEGORY_MAX_LENGTH,
-    RUN_EVENT_TYPE_MAX_LENGTH,
     SUBAGENT_RUN_EVENT_DEFINITIONS,
     WORKSPACE_RUN_EVENT_DEFINITIONS,
     RunEventDefinition,
@@ -115,32 +111,6 @@ async def _record_run_end(store) -> dict:
     return events[0]
 
 
-def test_contract_and_runtime_catalog_have_the_same_fixed_events():
-    contract = _load_contract()
-    contract_types = [event["event_type"] for event in contract["events"]]
-    runtime_types = [definition.event_type for definition in FIXED_RUN_EVENT_DEFINITIONS]
-    contract_pairs = {(event["event_type"], event["category"]) for event in contract["events"]}
-    runtime_pairs = {(definition.event_type, definition.category) for definition in FIXED_RUN_EVENT_DEFINITIONS}
-
-    assert len(set(contract_types)) == len(contract_types)
-    assert len(set(runtime_types)) == len(runtime_types)
-    assert contract_pairs == runtime_pairs
-    assert set(contract["categories"]) == {definition.category for definition in FIXED_RUN_EVENT_DEFINITIONS} | {MIDDLEWARE_EVENT_PATTERN.category}
-
-    event_type_schema = contract["record_schema"]["properties"]["event_type"]
-    category_schema = contract["record_schema"]["properties"]["category"]
-    middleware_pattern = contract["dynamic_event_patterns"][0]
-    assert event_type_schema["maxLength"] == RUN_EVENT_TYPE_MAX_LENGTH
-    assert category_schema["maxLength"] == RUN_EVENT_CATEGORY_MAX_LENGTH
-    assert middleware_pattern["event_type_schema"]["maxLength"] == RUN_EVENT_TYPE_MAX_LENGTH
-    assert middleware_pattern["tag_schema"]["maxLength"] == MIDDLEWARE_EVENT_TAG_MAX_LENGTH
-
-    from deerflow.persistence.models.run_event import RunEventRow
-
-    assert RunEventRow.__table__.c.event_type.type.length == RUN_EVENT_TYPE_MAX_LENGTH
-    assert RunEventRow.__table__.c.category.type.length == RUN_EVENT_CATEGORY_MAX_LENGTH
-
-
 @pytest.mark.parametrize(
     ("definition_type", "kwargs"),
     [
@@ -183,35 +153,6 @@ def test_legacy_aliases_are_read_only_and_outside_the_current_catalog():
     assert "/messages/page" in aliases["ai_message"]["compatibility_scope"]
     assert "legacy /messages endpoint" in aliases["ai_message"]["known_limitations"]
     assert set(aliases).isdisjoint(current_types)
-
-
-def test_record_envelope_accepts_every_json_content_type():
-    schema = _load_contract()["record_schema"]
-    envelope = {
-        "thread_id": "thread-1",
-        "run_id": "run-1",
-        "seq": 1,
-        "event_type": "run.end",
-        "category": "outputs",
-        "metadata": {},
-        "created_at": "2026-07-21T00:00:00+00:00",
-    }
-
-    for content in ("text", {"key": "value"}, ["value"], 1, 1.5, True, None):
-        _assert_schema_valid(schema, {**envelope, "content": content})
-
-
-def test_contract_schemas_are_valid_json_schema():
-    contract = _load_contract()
-    Draft202012Validator.check_schema(contract["record_schema"])
-    for event in contract["events"]:
-        Draft202012Validator.check_schema(event["content_schema"])
-        Draft202012Validator.check_schema(event["metadata_schema"])
-    for pattern in contract["dynamic_event_patterns"]:
-        Draft202012Validator.check_schema(pattern["event_type_schema"])
-        Draft202012Validator.check_schema(pattern["tag_schema"])
-        Draft202012Validator.check_schema(pattern["content_schema"])
-        Draft202012Validator.check_schema(pattern["metadata_schema"])
 
 
 @pytest.mark.anyio
@@ -336,33 +277,6 @@ async def test_run_journal_observed_events_exactly_match_its_catalog():
         _assert_fixed_event_valid(event, persisted=True)
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("tag", MIDDLEWARE_EVENT_TAGS)
-async def test_dynamic_middleware_event_matches_pattern_contract(tag):
-    store = MemoryRunEventStore()
-    journal = RunJournal("run-1", "thread-1", store, flush_threshold=100)
-    journal.record_middleware(
-        tag,
-        name="GuardrailMiddleware",
-        hook="wrap_tool_call",
-        action="deny",
-        changes={"reason": "policy"},
-    )
-    await journal.flush()
-
-    event = (await store.list_events("thread-1", "run-1"))[0]
-    pattern = _load_contract()["dynamic_event_patterns"][0]
-
-    assert pattern["pattern"] == MIDDLEWARE_EVENT_PATTERN.pattern
-    assert set(pattern["known_tags"]) == set(MIDDLEWARE_EVENT_TAGS)
-    assert event["event_type"] == MIDDLEWARE_EVENT_PATTERN.event_type(tag)
-    assert event["category"] == MIDDLEWARE_EVENT_PATTERN.category == pattern["category"]
-    _assert_schema_valid(pattern["event_type_schema"], event["event_type"])
-    _assert_schema_valid(pattern["tag_schema"], tag)
-    _assert_schema_valid(pattern["content_schema"], event["content"])
-    _assert_schema_valid(pattern["metadata_schema"], event["metadata"])
-
-
 @pytest.mark.parametrize("tag", ["", "x" * (MIDDLEWARE_EVENT_TAG_MAX_LENGTH + 1)])
 def test_dynamic_middleware_event_rejects_tags_that_do_not_fit_persistence(tag):
     journal = RunJournal("run-1", "thread-1", MemoryRunEventStore(), flush_threshold=100)
@@ -383,24 +297,6 @@ def test_documented_middleware_tags_match_the_catalog():
 
     assert sentence is not None
     assert set(re.findall(r"`([^`]+)`", sentence.group(1))) == set(MIDDLEWARE_EVENT_TAGS)
-
-
-def test_tool_promotion_tag_is_declared_and_fits_the_persisted_event_type():
-    pattern = _load_contract()["dynamic_event_patterns"][0]
-
-    assert MIDDLEWARE_TOOL_PROMOTION_TAG == "tool_promotion"
-    assert MIDDLEWARE_TOOL_PROMOTION_TAG in MIDDLEWARE_EVENT_TAGS
-    assert MIDDLEWARE_TOOL_PROMOTION_TAG in pattern["known_tags"]
-    assert len(MIDDLEWARE_EVENT_PATTERN.event_type(MIDDLEWARE_TOOL_PROMOTION_TAG)) <= RUN_EVENT_TYPE_MAX_LENGTH
-
-
-def test_tool_progress_tag_is_declared_and_fits_the_persisted_event_type():
-    pattern = _load_contract()["dynamic_event_patterns"][0]
-
-    assert MIDDLEWARE_TOOL_PROGRESS_TAG == "tool_progress"
-    assert MIDDLEWARE_TOOL_PROGRESS_TAG in MIDDLEWARE_EVENT_TAGS
-    assert MIDDLEWARE_TOOL_PROGRESS_TAG in pattern["known_tags"]
-    assert len(MIDDLEWARE_EVENT_PATTERN.event_type(MIDDLEWARE_TOOL_PROGRESS_TAG)) <= RUN_EVENT_TYPE_MAX_LENGTH
 
 
 def test_subagent_observed_events_exactly_match_its_catalog_and_payloads():

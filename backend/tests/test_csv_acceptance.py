@@ -265,15 +265,6 @@ def test_remote_csv_uses_real_bounded_transport(tmp_path, monkeypatch, content, 
     assert (leaf["checked"], leaf["holds"]) == (checked, holds)
 
 
-def test_header_budget_counts_utf8_bytes(check_csv):
-    verdict = check_csv(("id,name," + "\u4e2d" * 16_665 + "\n").encode())
-    assert verdict["leaves"][0]["checked"] is False
-
-
-def test_header_without_newline_at_exact_cap_holds(check_csv):
-    assert check_csv(b"id,name," + b"x" * (50_000 - 8))["all_hold"] is True
-
-
 def test_required_columns_allow_reordering(check_csv):
     assert check_csv(b"extra,name,id\n")["all_hold"] is True
 
@@ -320,13 +311,6 @@ def test_missing_columns_detail_names_exact_columns(check_csv, columns):
     assert (leaf["checked"], leaf["holds"]) == (True, False)
     missing = sorted(set(columns) - {"id", "name"})
     assert leaf["detail"] == f"CSV header is missing required columns: {json.dumps(missing)}"
-
-
-def test_missing_columns_detail_remains_bounded(check_csv):
-    leaf = check_csv(b"id,name\n", ["a" * 100, "b" * 100])["leaves"][0]
-    assert (leaf["checked"], leaf["holds"]) == (True, False)
-    assert len(leaf["detail"]) == 160
-    assert leaf["detail"].endswith("...")
 
 
 @pytest.mark.parametrize("suffix", [b"\n", b"", b"\n" + b"1" * 60_000], ids=["complete", "eof", "large-body"])

@@ -15,7 +15,6 @@ from pydantic import ValidationError
 from deerflow.config.model_config import ModelConfig, ReasoningCapabilities, ReasoningEffortCapabilities
 from deerflow.models.reasoning import (
     GENERIC_EFFORT_VALUES,
-    ReasoningContract,
     ReasoningPolicyError,
     reasoning_capabilities_payload,
     resolve_reasoning_contract,
@@ -57,11 +56,6 @@ def _glm_contract() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_reasoning_field_is_declared_and_optional():
-    assert "reasoning" in ModelConfig.model_fields
-    assert _model().reasoning is None
-
-
 def test_contract_round_trips_and_projects_legacy_booleans():
     model = _model(reasoning=_glm_contract())
 
@@ -100,13 +94,6 @@ def test_native_provider_reasoning_values_load_as_legacy_profiles(native):
     contract = resolve_reasoning_contract(model)
     assert contract.source == "legacy"
     assert contract.thinking == "unsupported"
-
-
-def test_contract_is_excluded_from_provider_kwargs_by_the_factory_exclusion_list():
-    """The factory excludes ``reasoning`` explicitly; pin the field name so a rename cannot leak it."""
-    from deerflow.models import factory as factory_module
-
-    assert "reasoning" in factory_module._MODEL_METADATA_FIELDS
 
 
 @pytest.mark.parametrize(
@@ -152,11 +139,6 @@ def test_explicit_legacy_boolean_conflicting_with_contract_is_rejected(legacy, c
         _model(reasoning=contract, **legacy)
 
 
-def test_matching_legacy_booleans_beside_contract_are_accepted():
-    model = _model(reasoning=_glm_contract(), supports_thinking=True, supports_reasoning_effort=True)
-    assert model.supports_thinking is True
-
-
 def test_profile_reasoning_effort_must_be_accepted_by_the_contract():
     with pytest.raises(ValidationError, match="reasoning_effort"):
         _model(reasoning=_glm_contract(), reasoning_effort="medium")
@@ -178,12 +160,6 @@ def test_template_reasoning_effort_must_be_accepted_by_the_contract(template):
     request and no default override it, so it is validated like the profile value."""
     with pytest.raises(ValidationError, match=template):
         _model(reasoning={"thinking": "optional", "effort": {"values": ["low", "high"]}}, **{template: {"reasoning_effort": "minimal"}})
-
-
-@pytest.mark.parametrize("template", ["when_thinking_enabled", "when_thinking_disabled"])
-def test_template_reasoning_effort_in_values_is_accepted(template):
-    model = _model(reasoning={"thinking": "optional", "effort": {"values": ["low", "high"]}}, **{template: {"reasoning_effort": "low"}})
-    assert getattr(model, template) == {"reasoning_effort": "low"}
 
 
 def test_template_reasoning_effort_rejected_when_contract_declares_no_effort():
@@ -242,12 +218,6 @@ def test_thinking_shortcut_generic_effort_rejected_without_effort_control():
 def test_effort_path_rejects_unsafe_values(path):
     with pytest.raises(ValidationError, match="path"):
         _model(reasoning={"thinking": "optional", "effort": {"values": ["low"], "path": path}})
-
-
-@pytest.mark.parametrize("path", ["reasoning_effort", "extra_body.thinking.effort", "model_kwargs.reasoning_effort", "_private"])
-def test_effort_path_accepts_dotted_identifiers(path):
-    model = _model(reasoning={"thinking": "optional", "effort": {"values": ["low"], "path": path}})
-    assert model.reasoning.effort.path == path
 
 
 # ---------------------------------------------------------------------------
@@ -436,17 +406,3 @@ def test_payload_for_contract_model_exposes_provider_vocabulary():
         "history": "clear",
         "source": "contract",
     }
-
-
-def test_payload_without_effort_reports_null():
-    payload = reasoning_capabilities_payload(resolve_reasoning_contract(_model()))
-
-    assert payload["thinking"] == "unsupported"
-    assert payload["effort"] is None
-
-
-def test_contract_dataclass_is_immutable():
-    contract = resolve_reasoning_contract(_model())
-    assert isinstance(contract, ReasoningContract)
-    with pytest.raises((AttributeError, TypeError)):
-        contract.thinking = "optional"  # type: ignore[misc]

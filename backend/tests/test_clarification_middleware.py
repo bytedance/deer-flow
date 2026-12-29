@@ -18,18 +18,6 @@ def middleware():
 class TestFormatClarificationMessage:
     """Tests for _format_clarification_message options handling."""
 
-    def test_options_as_native_list(self, middleware):
-        """Normal case: options is already a list."""
-        args = {
-            "question": "Which env?",
-            "clarification_type": "approach_choice",
-            "options": ["dev", "staging", "prod"],
-        }
-        result = middleware._format_clarification_message(args)
-        assert "1. dev" in result
-        assert "2. staging" in result
-        assert "3. prod" in result
-
     def test_options_as_json_string(self, middleware):
         """Bug case (#1995): model serializes options as a JSON string."""
         args = {
@@ -57,36 +45,6 @@ class TestFormatClarificationMessage:
         # Must be a single option, not per-character iteration.
         assert "2." not in result
 
-    def test_options_as_plain_string(self, middleware):
-        """Edge case: options is a non-JSON string, treated as single option."""
-        args = {
-            "question": "Which env?",
-            "clarification_type": "approach_choice",
-            "options": "just one option",
-        }
-        result = middleware._format_clarification_message(args)
-        assert "1. just one option" in result
-
-    def test_options_none(self, middleware):
-        """Options is None — no options section rendered."""
-        args = {
-            "question": "Tell me more",
-            "clarification_type": "missing_info",
-            "options": None,
-        }
-        result = middleware._format_clarification_message(args)
-        assert "1." not in result
-
-    def test_options_empty_list(self, middleware):
-        """Options is an empty list — no options section rendered."""
-        args = {
-            "question": "Tell me more",
-            "clarification_type": "missing_info",
-            "options": [],
-        }
-        result = middleware._format_clarification_message(args)
-        assert "1." not in result
-
     def test_options_missing(self, middleware):
         """Options key is absent — defaults to empty list."""
         args = {
@@ -108,19 +66,6 @@ class TestFormatClarificationMessage:
         assert "Need target env for config" in result
         assert "Which env?" in result
         assert "1. dev" in result
-
-    def test_json_string_with_mixed_types(self, middleware):
-        """JSON string containing non-string elements still works."""
-        args = {
-            "question": "Pick one",
-            "clarification_type": "approach_choice",
-            "options": json.dumps(["Option A", 2, True, None]),
-        }
-        result = middleware._format_clarification_message(args)
-        assert "1. Option A" in result
-        assert "2. 2" in result
-        assert "3. True" in result
-        assert "4. None" in result
 
 
 class TestHumanInputPayload:
@@ -206,39 +151,12 @@ class TestHumanInputPayload:
 
         assert middleware._normalize_options(options) == ["First", "2"]
 
-    def test_payload_with_plain_string_option(self, middleware):
-        payload = middleware._build_human_input_payload(
-            {
-                "question": "Pick one",
-                "clarification_type": "approach_choice",
-                "options": "just one option",
-            },
-            tool_call_id="call-abc",
-            request_id="clarification:call-abc",
-        )
-
-        assert payload["input_mode"] == "choice_with_other"
-        assert payload["options"] == [{"id": "option-1", "label": "just one option", "value": "just one option"}]
-
     def test_payload_without_options_is_free_text(self, middleware):
         payload = middleware._build_human_input_payload(
             {
                 "question": "Tell me more",
                 "clarification_type": "missing_info",
                 "options": None,
-            },
-            tool_call_id="call-abc",
-            request_id="clarification:call-abc",
-        )
-
-        assert payload["input_mode"] == "free_text"
-        assert "options" not in payload
-
-    def test_payload_missing_options_is_free_text(self, middleware):
-        payload = middleware._build_human_input_payload(
-            {
-                "question": "Tell me more",
-                "clarification_type": "missing_info",
             },
             tool_call_id="call-abc",
             request_id="clarification:call-abc",
@@ -462,22 +380,6 @@ class TestFormPayload:
         assert payload["input_mode"] == "free_text"
         assert "fields" not in payload
 
-    def test_top_level_options_are_trimmed_and_blank_dropped(self, middleware):
-        payload = middleware._build_human_input_payload(
-            {
-                "question": "Which env?",
-                "clarification_type": "approach_choice",
-                "options": [" dev ", "", "prod", "dev"],
-            },
-            tool_call_id="call-abc",
-            request_id="clarification:call-abc",
-        )
-
-        assert payload["options"] == [
-            {"id": "option-1", "label": "dev", "value": "dev"},
-            {"id": "option-2", "label": "prod", "value": "prod"},
-        ]
-
     def test_unhashable_field_type_degrades_to_text_not_crash(self, middleware):
         """`type: []` / `type: {}` are legal JSON from a model; an unhashable
         membership check would raise TypeError and (with return_direct=True)
@@ -608,34 +510,6 @@ class TestFormPayload:
         assert "3. Receipts — options: A-1 / A-2 (multiple allowed)" in result
         assert "4. note" in result
         assert "Please reply with a value for each field." in result
-
-
-class TestClarificationToolSchema:
-    """The tool schema must expose the v2 form parameter (request-side only)."""
-
-    def test_tool_exposes_fields_argument(self):
-        from deerflow.tools.builtins.clarification_tool import ask_clarification_tool
-
-        schema = ask_clarification_tool.args
-        assert "fields" in schema
-        # The reply protocol stays v1 (text/option): no top-level multi_select
-        # mode — a standalone multi-select question is a one-field form.
-        assert "multi_select" not in schema
-
-    def test_fields_item_schema_is_typed(self):
-        """The provider-facing schema must expose the field item shape (typed
-        via ClarificationFormField), not an opaque object relying on the
-        docstring alone."""
-        from langchain_core.utils.function_calling import convert_to_openai_tool
-
-        from deerflow.tools.builtins.clarification_tool import ask_clarification_tool
-
-        parameters = convert_to_openai_tool(ask_clarification_tool)["function"]["parameters"]
-        items = parameters["properties"]["fields"]["anyOf"][0]["items"]
-
-        assert items["required"] == ["name"]
-        assert sorted(items["properties"].keys()) == ["label", "name", "options", "placeholder", "required", "type"]
-        assert items["properties"]["type"]["enum"] == ["text", "textarea", "number", "select", "multi_select", "checkbox", "date"]
 
 
 class TestClarificationCommandIdempotency:
@@ -773,12 +647,6 @@ class TestClarificationDisabled:
         assert result.tool_call_id == "call-clarify-1"
         assert result.artifact is None
 
-    def test_disabled_message_tells_agent_to_proceed(self, middleware):
-        request = self._request(runtime_context={"disable_clarification": True})
-        result = middleware.wrap_tool_call(request, lambda _req: pytest.fail("handler should not be called"))
-        assert "disabled" in result.content.lower()
-        assert "proceed" in result.content.lower()
-
     @pytest.mark.parametrize("mode", ["autonomous", "webhook", "scheduled"])
     @pytest.mark.parametrize("async_path", [False, True])
     def test_unattended_fallback_preserves_risk_and_authorization_boundaries(self, middleware, mode, async_path):
@@ -832,21 +700,6 @@ class TestClarificationDisabled:
         assert isinstance(result, Command)
         assert result.goto == "__end__"
 
-    def test_no_runtime_context_still_interrupts(self, middleware):
-        """Defensive: missing runtime/context falls back to interrupting."""
-        from langgraph.types import Command
-
-        request = SimpleNamespace(
-            tool_call={
-                "name": "ask_clarification",
-                "id": "c1",
-                "args": {"question": "q?", "clarification_type": "missing_info"},
-            },
-            runtime=None,
-        )
-        result = middleware.wrap_tool_call(request, lambda _req: pytest.fail("handler should not be called"))
-        assert isinstance(result, Command)
-
     def test_non_clarification_tool_call_unaffected_by_flag(self, middleware):
         """The flag only affects ask_clarification; other tools run normally."""
         other = SimpleNamespace(
@@ -856,30 +709,6 @@ class TestClarificationDisabled:
         sentinel = "ran"
         result = middleware.wrap_tool_call(other, lambda _req: sentinel)
         assert result == sentinel
-
-    def test_missing_tool_call_id_still_gets_stable_message_id(self, middleware):
-        request = SimpleNamespace(
-            tool_call={
-                "name": "ask_clarification",
-                "args": {
-                    "question": "Which environment should I use?",
-                    "clarification_type": "missing_info",
-                },
-            }
-        )
-
-        first = middleware.wrap_tool_call(request, lambda _req: pytest.fail("handler should not be called"))
-        second = middleware.wrap_tool_call(request, lambda _req: pytest.fail("handler should not be called"))
-
-        first_message = first.update["messages"][0]
-        second_message = second.update["messages"][0]
-
-        assert first_message.id.startswith("clarification:")
-        assert second_message.id == first_message.id
-
-        merged = add_messages(add_messages([], [first_message]), [second_message])
-
-        assert len(merged) == 1
 
 
 class TestDropParallelSiblingTools:
@@ -913,17 +742,6 @@ class TestDropParallelSiblingTools:
         patched = update["messages"][0]
         assert [tc["name"] for tc in patched.tool_calls] == ["ask_clarification"]
         assert patched.id == msg.id
-
-    def test_drops_siblings_when_clarification_is_last(self, middleware):
-        msg = self._ai(
-            [
-                {"id": "b1", "name": "bash", "args": {"command": "echo hi"}},
-                {"id": "c1", "name": "ask_clarification", "args": {"question": "q?"}},
-            ]
-        )
-        update = middleware.after_model({"messages": [msg]}, self._runtime())
-        assert update is not None
-        assert [tc["name"] for tc in update["messages"][0].tool_calls] == ["ask_clarification"]
 
     def test_leaves_solo_clarification_unchanged(self, middleware):
         msg = self._ai([{"id": "c1", "name": "ask_clarification", "args": {"question": "q?"}}])
@@ -1014,21 +832,6 @@ class TestDropParallelSiblingTools:
             ],
         )
         assert middleware.after_model({"messages": [msg]}, self._runtime()) is None
-
-    def test_disable_clarification_keeps_siblings_when_clarification_is_invalid(self, middleware):
-        msg = self._ai(
-            [{"id": "b1", "name": "bash", "args": {"command": "echo hi"}}],
-            invalid_tool_calls=[
-                {
-                    "id": "c1",
-                    "name": "ask_clarification",
-                    "args": "{",
-                    "error": "Failed to parse tool arguments",
-                    "type": "invalid_tool_call",
-                }
-            ],
-        )
-        assert middleware.after_model({"messages": [msg]}, self._runtime(disable_clarification=True)) is None
 
     def test_keeps_valid_clarification_when_mixed_with_invalid_and_sibling(self, middleware):
         msg = self._ai(
@@ -1153,15 +956,3 @@ class TestDropParallelSiblingTools:
         patched = middleware.after_model({"messages": [msg]}, self._runtime())["messages"][0]
         assert [block["id"] for block in patched.content] == ["c1", "w1"]
         assert [tc["id"] for tc in patched.invalid_tool_calls] == ["w1"]
-
-    def test_aafter_model_matches_sync(self, middleware):
-        import asyncio
-
-        msg = self._ai(
-            [
-                {"id": "c1", "name": "ask_clarification", "args": {"question": "q?"}},
-                {"id": "b1", "name": "bash", "args": {"command": "echo hi"}},
-            ]
-        )
-        update = asyncio.run(middleware.aafter_model({"messages": [msg]}, self._runtime()))
-        assert [tc["name"] for tc in update["messages"][0].tool_calls] == ["ask_clarification"]

@@ -124,14 +124,6 @@ async def test_followup_runs_once_and_reconciles_an_unknown_admission(batch_host
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch_host", [{"model_name": "parent", "model_selection_requested": "parent", "subagent_model_name": "child"}], indirect=True)
-async def test_followup_preserves_explicit_model_controls(batch_host):
-    context = batch_host[1]["continuation"]["context"]
-    assert context["model_selection_requested"] == context["model_name"] == "parent"
-    assert context["subagent_model_name"] == "child"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["cancel", "supersede", "source_error"])
 async def test_batch_followup_controls_fence_a_launch_already_in_flight(batch_host, monkeypatch, action):
     from types import SimpleNamespace

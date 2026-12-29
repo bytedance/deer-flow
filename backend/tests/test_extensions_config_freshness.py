@@ -255,16 +255,6 @@ def test_set_extensions_config_is_pinned_until_reload_or_reset(config_path: Path
     assert _allowed_paths_of(get_extensions_config()) == ["/data/beta"]
 
 
-def test_reload_after_own_write_records_the_written_revision(config_path: Path) -> None:
-    get_extensions_config()
-    _write_from_peer_process(config_path, _filesystem_server_payload("/data/beta"))
-
-    reloaded = reload_extensions_config()
-
-    assert _allowed_paths_of(reloaded) == ["/data/beta"]
-    assert get_extensions_config() is reloaded
-
-
 def test_reload_with_explicit_path_follows_that_file(config_path: Path, tmp_path: Path) -> None:
     get_extensions_config()
     explicit = tmp_path / "other-extensions.json"

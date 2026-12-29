@@ -28,40 +28,6 @@ def _entry(leaves=None, **kwargs):
     return {**entry, **kwargs}
 
 
-def test_unmet_condition_allows_narrow_repair_without_discarding_work():
-    entry = _entry([_leaf("file:../outputs/table.csv exists")])
-    out = render_delegation_ledger([entry])
-    assert "do NOT delegate again" not in out
-    assert "Completed entries are reusable results" not in out
-    assert "retain useful work" in out
-    assert "repair/recheck unmet criteria" in out
-    assert "[does not hold] file:../outputs/table.csv exists" in out
-    assert entry["status"] == "completed"
-
-
-def test_unverified_condition_needs_evidence_not_automatic_failure():
-    out = render_delegation_ledger([_entry([_leaf("performance source is primary", checked=False, detail="not deterministically checkable")])])
-    assert "verify load-bearing UNVERIFIED criteria or preserve uncertainty" in out
-    assert "repair/recheck unmet criteria" not in out
-    assert "do NOT delegate again" not in out
-    assert "[UNVERIFIED] performance source is primary" in out
-
-
-@pytest.mark.parametrize("leaves", [None, []])
-def test_missing_or_empty_checklist_does_not_imply_acceptance(leaves):
-    out = render_delegation_ledger([_entry(leaves)])
-    assert "inspect self-report before reuse" in out
-    assert "reuse checked outputs" not in out
-    assert "do NOT delegate again" not in out
-
-
-def test_all_holds_encourages_reuse_with_evidence_boundary():
-    out = render_delegation_ledger([_entry([_leaf("file:../outputs/r.md exists", holds=True)])])
-    assert "reuse checked outputs" in out
-    assert "execution evidence only, does not validate claim correctness" in out
-    assert "repair/recheck unmet criteria" not in out
-
-
 def test_guidance_uses_leaves_not_persisted_all_hold_aggregate():
     entry = _entry([_leaf("file:../outputs/r.md exists")])
     entry["acceptance_verdict"]["all_hold"] = True

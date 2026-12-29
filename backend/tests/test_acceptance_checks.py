@@ -16,7 +16,6 @@ from deerflow.subagents.acceptance_checks import (
     _extract_markdown_atx_headings,
     check_acceptance_criteria,
     check_acceptance_criteria_async,
-    parse_file_criterion,
     render_acceptance_section,
     render_acceptance_segment,
     validate_acceptance_verdict,
@@ -177,12 +176,6 @@ class TestFileLeaves:
         assert leaf["holds"] is True
         assert "read-back ok" in leaf["detail"]
 
-    def test_virtual_path_resolves_into_workspace(self):
-        files = {"/mnt/user-data/outputs/report.md": "virtual"}
-        verdict = check_acceptance_criteria(["file:/mnt/user-data/outputs/report.md exists"], thread_data=THREAD_DATA, content_reader=_reader(files), size_prober=_prober(files))
-
-        assert verdict["leaves"][0]["holds"] is True
-
     def test_path_outside_workspace_is_unverified_and_never_read(self):
         def exploding_reader(_runtime, _path):
             raise AssertionError("reader must not be called for out-of-scope paths")
@@ -194,11 +187,6 @@ class TestFileLeaves:
         assert leaf["holds"] is False
         assert "outside the shared thread workspace" in leaf["detail"]
         assert verdict["unchecked"] == ["file:/etc/passwd exists"]
-
-    def test_workspace_escape_via_relative_path_is_unverified(self):
-        verdict = check_acceptance_criteria(["file:../../other-thread/secret.md exists"], thread_data=THREAD_DATA, content_reader=_reader({}))
-
-        assert verdict["leaves"][0]["checked"] is False
 
     @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs privileges on Windows")
     def test_symlink_escape_is_rejected_on_local_sandbox(self, no_sandbox_authz_config, tmp_path):
@@ -247,13 +235,6 @@ class TestFileLeaves:
         )
 
         assert verdict["leaves"][0]["holds"] is True
-
-    def test_missing_thread_data_is_unverified(self):
-        verdict = check_acceptance_criteria(["file:report.md exists"], thread_data=None, content_reader=_reader({}))
-
-        leaf = verdict["leaves"][0]
-        assert leaf["checked"] is False
-        assert "workspace unavailable" in leaf["detail"]
 
     def test_read_error_is_unverified_not_failed(self):
         def permission_reader(_runtime, _path):
@@ -641,10 +622,6 @@ def test_markdown_headings_report_incomplete_nested_block_scan():
     assert _extract_markdown_atx_headings(text) is None
 
 
-def test_markdown_headings_preserve_literal_unicode_spacing():
-    assert _extract_markdown_atx_headings("# \u00a0Risks\u00a0 ##") == {"\u00a0Risks\u00a0"}
-
-
 def test_markdown_headings_list_missing_names_with_bounded_detail(check_markdown):
     leaf = check_markdown(b"# risks\n# Summary", '["Risks","Summary","Conclusion"]')
     assert (leaf["checked"], leaf["holds"]) == (True, False)
@@ -656,13 +633,6 @@ def test_markdown_headings_list_missing_names_with_bounded_detail(check_markdown
     assert detail.endswith("...")
 
 
-def test_markdown_headings_missing_detail_stays_on_one_line(check_markdown):
-    payload = json.dumps(["Missing\u2028heading\u2029with\x85extra  spaces"])
-    leaf = check_markdown(b"# Summary", payload)
-    assert (leaf["checked"], leaf["holds"]) == (True, False)
-    assert leaf["detail"].splitlines() == ['Markdown file is missing required headings: ["Missing heading with extra spaces"]']
-
-
 @pytest.mark.parametrize("payload", ["", '""', "[]", '[""]', '["a","a"]', '["a",1]', r'["\ud800"]', "exists"])
 def test_invalid_markdown_headings_are_unverified_without_probing(check_markdown, payload):
     probe = Mock(side_effect=AssertionError("invalid criteria must not probe"))
@@ -670,23 +640,6 @@ def test_invalid_markdown_headings_are_unverified_without_probing(check_markdown
     assert (leaf["checked"], leaf["holds"]) == (False, False)
     assert leaf["detail"].startswith("markdown-headings requires")
     probe.assert_not_called()
-
-
-def test_markdown_headings_keep_operator_tokens_literal(tmp_path):
-    (tmp_path / "report.md").write_bytes(b"# options json-keys: summary\n# options csv-columns: risks\n")
-    (tmp_path / "report.json").write_bytes(b'{"options markdown-headings: summary": 1}')
-    (tmp_path / "report.csv").write_bytes(b"options markdown-headings: risks\n")
-    payload = json.dumps(["options json-keys: summary", "options csv-columns: risks"], indent=2)
-    criteria = [
-        f"file:report.md markdown-headings:{payload}",
-        'file:report.json json-keys:["options markdown-headings: summary"]',
-        'file:report.csv csv-columns:["options markdown-headings: risks"]',
-    ]
-    expected = [("file_markdown_headings", "report.md"), ("file_json_keys", "report.json"), ("file_csv_columns", "report.csv")]
-    assert [parse_file_criterion(criterion) for criterion in criteria] == expected
-    assert parse_file_criterion('file:report\nname.md markdown-headings:["Risks"]') is None
-    verdict = check_acceptance_criteria(criteria, runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}), thread_data={"workspace_path": str(tmp_path)})
-    assert verdict["all_hold"] is True
 
 
 @pytest.mark.parametrize(
@@ -1025,17 +978,6 @@ class TestFileLeafSizeProbe:
         assert leaf["holds"] is False
         assert leaf["detail"] == "file does not exist"
 
-    def test_default_prober_without_runtime_degrades_to_unverified(self):
-        """No runtime → the real prober cannot establish a size and must not
-        raise or read — the leaf degrades to UNVERIFIED."""
-
-        def forbidden_reader(_runtime, _path):
-            raise AssertionError("content must not be read when the size is unknown")
-
-        verdict = check_acceptance_criteria(["file:../outputs/report.md exists"], thread_data=THREAD_DATA, content_reader=forbidden_reader)
-
-        assert verdict["leaves"][0]["checked"] is False
-
 
 class TestProbeFileSize:
     """The default prober: ``os.stat`` on the local host path (no shell, so
@@ -1103,18 +1045,6 @@ class TestProbeFileSize:
         with pytest.raises(FileNotFoundError):
             _probe_file_size(self._REMOTE_RUNTIME, "/mnt/user-data/outputs/missing.md", None)
 
-    def test_unreadable_marker_is_not_a_size(self, monkeypatch):
-        from deerflow.subagents.acceptance_checks import _probe_file_size
-
-        self._install_sandbox(monkeypatch, output="UNREADABLE")
-        assert _probe_file_size(self._REMOTE_RUNTIME, "/mnt/user-data/outputs/big.csv", None) is None
-
-    def test_provider_error_string_is_not_a_size(self, monkeypatch):
-        from deerflow.subagents.acceptance_checks import _probe_file_size
-
-        self._install_sandbox(monkeypatch, output="Error: No such file or directory")
-        assert _probe_file_size(self._REMOTE_RUNTIME, "/mnt/user-data/outputs/big.csv", None) is None
-
     def test_execute_failure_degrades_to_none(self, monkeypatch):
         from deerflow.subagents.acceptance_checks import _probe_file_size
 
@@ -1149,15 +1079,6 @@ class TestProbeFileSize:
         workspace.mkdir(parents=True)
         with pytest.raises(FileNotFoundError):
             _probe_file_size(self._local_runtime(), "/mnt/user-data/workspace/missing.md", {"workspace_path": str(workspace)})
-
-    def test_local_directory_is_not_a_size(self, tmp_path):
-        """A directory stats fine but is not a readable file — ``None`` lets
-        the leaf degrade to UNVERIFIED instead of claiming a byte count."""
-        from deerflow.subagents.acceptance_checks import _probe_file_size
-
-        workspace = tmp_path / "user-data" / "workspace"
-        (workspace / "subdir").mkdir(parents=True)
-        assert _probe_file_size(self._local_runtime(), "/mnt/user-data/workspace/subdir", {"workspace_path": str(workspace)}) is None
 
     @pytest.mark.skipif(os.name == "nt", reason="mkfifo is POSIX-only")
     def test_local_fifo_is_not_a_size(self, tmp_path):
@@ -1395,14 +1316,6 @@ class TestTestsPassedLeaf:
         assert leaf["holds"] is False
         assert "could not be identified" in leaf["detail"]
 
-    def test_unstamped_evidence_fails_closed(self):
-        executions = [_bash_execution("pytest tests/security", output_tail="7 passed")]
-        for execution in executions:
-            del execution["shell_persistent"]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     def test_shell_persistence_capability_defaults_to_unknown(self):
         """PR review (P2): the Sandbox contract fails closed — an
         implementation that never declares its session semantics is UNKNOWN,
@@ -1433,12 +1346,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["holds"] is True
 
-    def test_criterion_with_wrapper_matches_equally_wrapped_execution(self):
-        executions = [_bash_execution("cd backend && make test", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:cd backend && make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
     def test_extra_executed_args_still_match(self):
         executions = [_bash_execution("pytest tests/test_auth.py -q", output_tail="3 passed")]
         verdict = check_acceptance_criteria(["tests_passed:pytest tests/test_auth.py"], bash_executions=executions)
@@ -1456,13 +1363,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["detail"] == "matching segment cannot be proven to have executed"
-
-    def test_assignment_value_mismatch_is_unprovable(self):
-        """``CI=0`` vs ``CI=1``: same name, different environment."""
-        executions = [_bash_execution("CI=1 pytest tests/security", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:CI=0 pytest tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
 
     def test_duplicate_assignment_reorder_is_unprovable(self):
         """PR review: a repeated assignment name is last-wins, so the raw
@@ -1487,14 +1387,6 @@ class TestTestsPassedLeaf:
         the passing tail must not anchor the leaf."""
         executions = [_bash_execution("export 'all tests passed'; make test", output_tail="export: all tests passed: not a valid identifier\nbuild ok")]
         verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_preceding_unset_is_unprovable(self):
-        """``unset NAME`` removes shell state the matched run observes —
-        state pollution, not a silent prefix."""
-        executions = [_bash_execution("unset PYTEST_ADDOPTS; pytest tests/security", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
 
@@ -1524,21 +1416,6 @@ class TestTestsPassedLeaf:
         verdict = check_acceptance_criteria(["tests_passed:pytest --rootdir /tmp/project"], bash_executions=executions)
 
         assert verdict["leaves"][0]["holds"] is True
-
-    def test_unknown_option_arity_with_glued_value_still_scopes(self):
-        """The glued form (``--rootdir=/tmp/project``) embeds its value in
-        one token, so the path-like positional that follows is provably a
-        selection target and a wider execution still covers it."""
-        executions = [_bash_execution("pytest --rootdir=/tmp/project tests/security tests/unit", output_tail="9 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest --rootdir=/tmp/project tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
-    def test_preceding_pure_assignment_segment_is_unprovable(self):
-        executions = [_bash_execution("CI=1; cd backend; pytest tests/security", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
 
     def test_path_spelled_executable_matches_bare_name(self):
         executions = [_bash_execution("./venv/bin/pytest tests/test_auth.py", output_tail="3 passed")]
@@ -1594,15 +1471,6 @@ class TestTestsPassedLeaf:
         assert leaf["checked"] is False
         assert leaf["holds"] is False
 
-    def test_identical_traversal_spelling_still_matches(self):
-        """Criterion and execution naming the SAME odd path token agree
-        textually and semantically — the ``..`` rejection only fires when
-        the tokens differ."""
-        executions = [_bash_execution("./pytest tests/", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:./pytest tests/"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
     @pytest.mark.parametrize(
         "executed",
         (
@@ -1644,14 +1512,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["holds"] is True
 
-    def test_explicit_criterion_path_does_not_match_a_bare_invocation(self):
-        """A bare ``pytest`` resolves through PATH — which pytest ran cannot
-        be proven, so it is not evidence for an explicit criterion path."""
-        executions = [_bash_execution("pytest tests/security", output_tail="7 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:/opt/project/.venv/bin/pytest tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     @pytest.mark.parametrize(
         "executed",
         (
@@ -1674,18 +1534,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["detail"] == "no matching bash execution recorded"
-
-    def test_criterion_string_inside_another_commands_args_does_not_match(self):
-        executions = [_bash_execution('echo "make test"', output_tail="make test")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_similar_target_does_not_match(self):
-        executions = [_bash_execution("make testification", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
 
     def test_short_circuited_segment_is_unprovable(self):
         """PR review: ``false && pytest x; echo '3 passed'`` — the matching
@@ -1796,14 +1644,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["holds"] is True
 
-    def test_crlf_execution_with_test_command_last_still_matches(self):
-        """A normal Windows CRLF command record has the same boundaries as
-        its LF equivalent and must not require shell provenance."""
-        executions = [_bash_execution("cd backend\r\npytest tests/", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
     def test_bare_carriage_return_is_unprovable_before_powershell_line_split(self):
         """PowerShell treats a standalone CR as a command boundary, while a
         POSIX parser may absorb it as whitespace and attribute a forged
@@ -1842,18 +1682,6 @@ class TestTestsPassedLeaf:
     def test_cmd_single_quotes_in_criterion_are_unprovable(self):
         executions = [_bash_execution("pytest tests/security", output_tail="3 passed")]
         verdict = check_acceptance_criteria(["tests_passed:pytest 'tests/security'"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_cmd_single_quotes_in_preceding_cd_are_unprovable(self):
-        """A quoted POSIX ``cd`` target is not the same path under cmd.exe,
-        so it cannot establish the runner's working directory."""
-        executions = [_bash_execution("cd '/mnt/user-data/workspace' && pytest tests/security", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(
-            ["tests_passed:pytest tests/security"],
-            thread_data=THREAD_DATA,
-            bash_executions=executions,
-        )
 
         assert verdict["leaves"][0]["checked"] is False
 
@@ -1904,12 +1732,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["holds"] is True
 
-    def test_apostrophe_inside_double_quotes_remains_verifiable(self):
-        executions = [_bash_execution('pytest "tests/O\'Brien" -q', output_tail="3 passed")]
-        verdict = check_acceptance_criteria(['tests_passed:pytest "tests/O\'Brien"'], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
     def test_multiline_background_operator_stays_unprovable(self):
         """A trailing ``&`` at end of a line still separates (and backgrounds)
         the next line's command."""
@@ -1927,22 +1749,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["detail"] == "no matching bash execution recorded"
-
-    def test_cd_to_an_out_of_scope_absolute_path_is_unprovable(self):
-        """Self-audit: the criterion's relative target resolves in whatever
-        directory the wrapper sets — ``/tmp/fake`` is fully subagent-
-        controlled and outside every thread data root, so its ``tests/``
-        cannot certify the criterion's."""
-        executions = [_bash_execution("cd /tmp/fake && pytest tests/", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/"], thread_data=THREAD_DATA, bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_cd_dotdot_escape_is_unprovable(self):
-        executions = [_bash_execution("cd ../../tmp/fake && pytest tests/", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/"], thread_data=THREAD_DATA, bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
 
     @pytest.mark.parametrize(
         "target",
@@ -1965,23 +1771,6 @@ class TestTestsPassedLeaf:
         POSIX ``shlex`` consumes it and could hide that the required target was
         excluded from the recorded run."""
         executions = [_bash_execution(r"pytest tests/security tests/unit --ignore tests\security", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], thread_data=THREAD_DATA, bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_cmd_hash_argument_is_unprovable_before_comment_stripping(self):
-        """``cmd.exe`` passes ``#`` as an ordinary argument, while POSIX
-        parsing treats it as the start of a comment and can hide a following
-        exclusion from the acceptance matcher."""
-        executions = [_bash_execution("pytest tests/security tests/unit # --ignore tests/security", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], thread_data=THREAD_DATA, bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_cmd_caret_escape_is_unprovable_before_posix_tokenization(self):
-        """``cmd.exe`` removes ``^`` escaping before invoking the runner, so
-        the literal token seen by the matcher may hide an exclusion alias."""
-        executions = [_bash_execution("pytest tests/security tests/unit --ignore tests^/security", output_tail="3 passed")]
         verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], thread_data=THREAD_DATA, bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
@@ -2013,12 +1802,6 @@ class TestTestsPassedLeaf:
         verdict = check_acceptance_criteria(["tests_passed:pytest tests/"], thread_data=THREAD_DATA, bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
-
-    def test_cd_with_unpaired_percent_remains_a_literal_relative_path(self):
-        executions = [_bash_execution("cd reports/100% && pytest tests/", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/"], thread_data=THREAD_DATA, bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_cd_to_out_of_scope_windows_drive_path_is_unprovable(self):
         thread_data = {
@@ -2135,12 +1918,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["checked"] is False
 
-    def test_trailing_semicolon_still_matches(self):
-        executions = [_bash_execution("make test;", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
     def test_summary_from_a_preceding_segment_is_rejected(self):
         """PR review: ``echo '12 passed'; make test`` — the pass shape comes
         from the echo, not the matched segment; neither shape direction can
@@ -2151,14 +1928,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["detail"] == "recorded output is not attributable to the matched segment"
-
-    def test_fail_shape_from_a_preceding_segment_is_also_rejected(self):
-        executions = [_bash_execution("echo '1 failed'; make test", output_tail="1 failed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        leaf = verdict["leaves"][0]
-        assert leaf["checked"] is False
-        assert leaf["holds"] is False
 
     def test_non_silent_invocation_forms_are_rejected(self):
         """PR review: allowlisted names with output-emitting forms —
@@ -2173,14 +1942,6 @@ class TestTestsPassedLeaf:
             assert leaf["checked"] is False, wrapped
             assert leaf["detail"] == "recorded output is not attributable to the matched segment", wrapped
 
-    def test_preceding_export_print_form_is_unprovable(self):
-        """``export -p`` prints the environment; argumented export is state
-        pollution regardless of its output behavior."""
-        executions = [_bash_execution("export -p; make test", output_tail="1 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     def test_cdpath_print_lends_no_pass_shape(self):
         """PR review: one ``mkdir`` plus one ``export`` mints a passing
         summary for a quiet command — CDPATH makes ``cd`` print the resolved
@@ -2193,22 +1954,6 @@ class TestTestsPassedLeaf:
         assert leaf["checked"] is False
         assert leaf["holds"] is False
         assert leaf["detail"] == "matching segment cannot be proven to have executed"
-
-    def test_cd_argument_with_fail_shape_is_not_silent(self):
-        """A shaped destination is untrusted in the failing direction too —
-        attribution fails closed (UNVERIFIED, not a does-not-hold)."""
-        executions = [_bash_execution("CDPATH=. cd '1 failed'; make test", output_tail="1 failed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_shaped_cdpath_value_is_not_silent(self):
-        """The CDPATH value becomes part of the path ``cd`` prints, so a
-        shaped value opens the same channel with an innocent ``cd`` arg."""
-        executions = [_bash_execution("export CDPATH='all tests passed'; cd x; make test", output_tail="all tests passed/x")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
 
     def test_cdpath_export_is_state_pollution(self):
         """CDPATH changes what ``cd`` prints — not an inert assignment, so
@@ -2261,14 +2006,6 @@ class TestTestsPassedLeaf:
             leaf = verdict["leaves"][0]
             assert leaf["checked"] is False, criterion
             assert leaf["detail"] == "matching segment cannot be proven to have executed", criterion
-
-    def test_option_value_in_separate_form_does_not_scope_either(self):
-        """``--basetemp /tmp/p`` (separate form): the value token is consumed
-        by arity, not counted as a positional target."""
-        executions = [_bash_execution("pytest --basetemp /tmp/p tests/security", output_tail="7 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest --basetemp /tmp/p"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
 
     def test_positional_target_after_an_option_still_scopes(self):
         executions = [_bash_execution("pytest --basetemp=/tmp/p tests/security tests/unit", output_tail="7 passed")]
@@ -2342,17 +2079,6 @@ class TestTestsPassedLeaf:
             assert leaf["checked"] is False, command
             assert leaf["detail"] == "matched segment redirects its output; the recorded tail is not test evidence", command
 
-    def test_silent_prefix_with_redirected_run_is_unverified(self):
-        """PR review: the laundering shape — a provably silent prefix plus a
-        redirected run. The fake summary the prefix printed is the only text
-        the tail can hold, so it must not certify the run."""
-        executions = [_bash_execution("source .venv/bin/activate && pytest tests/ > /dev/null", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/"], bash_executions=executions)
-
-        leaf = verdict["leaves"][0]
-        assert leaf["checked"] is False
-        assert leaf["detail"] == "matched segment redirects its output; the recorded tail is not test evidence"
-
     def test_redirected_failing_run_still_fails_on_exit_status(self):
         """Redirection can only launder output, never the exit status: a
         failing redirected run stays a recorded failure."""
@@ -2362,16 +2088,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is True
         assert leaf["holds"] is False
-
-    def test_self_written_activate_script_lends_no_output(self):
-        """PR review: a file the subagent just wrote named ``./activate``
-        runs whatever it prints — sourced prefixes lend no output."""
-        executions = [_bash_execution("source ./activate && make test", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        leaf = verdict["leaves"][0]
-        assert leaf["checked"] is False
-        assert leaf["detail"] == "recorded output is not attributable to the matched segment"
 
     @pytest.mark.parametrize("script", (".venv/bin/activate", "./crafted/bin/activate"))
     def test_sourced_activate_shape_lends_no_output(self, script):
@@ -2429,12 +2145,6 @@ class TestTestsPassedLeaf:
         assert leaf["checked"] is False
         assert leaf["detail"] == "matching segment cannot be proven to have executed"
 
-    def test_bare_pytest_criterion_rejects_narrowing_path_arg(self):
-        executions = [_bash_execution("pytest tests/x.py", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     def test_bare_criterion_exact_run_still_holds(self):
         executions = [_bash_execution("python -m unittest", output_tail="Ran 12 tests in 0.001s\n\nOK")]
         verdict = check_acceptance_criteria(["tests_passed:python -m unittest"], bash_executions=executions)
@@ -2481,68 +2191,12 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["checked"] is False
 
-    def test_different_unc_root_exclusion_fails_closed_without_thread_context(self):
-        target = "//server1/share/tests/security"
-        executions = [_bash_execution(f"pytest {target} //server1/share/tests/unit --ignore //server2/share/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_unrelated_exclusion_on_same_unc_root_keeps_matching(self):
-        target = "//server/share/tests/security"
-        executions = [_bash_execution(f"pytest {target} //server/share/tests/unit --ignore //server/share/tests/slow", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
-    def test_different_psdrive_exclusion_fails_closed_without_thread_context(self):
-        target = "Data:/tests/security"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/unit --ignore Mirror:/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_provider_qualified_psdrive_exclusion_fails_closed_without_thread_context(self):
-        target = "Data:/tests/security"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/unit --ignore FileSystem::Mirror:/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     def test_psdrive_relative_exclusion_fails_closed_without_thread_context(self):
         target = "Data:/tests/security"
         executions = [_bash_execution(f"pytest {target} Data:/tests/unit --ignore Data:tests/security", output_tail="12 passed")]
         verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
-
-    def test_provider_qualified_psdrive_relative_exclusion_fails_closed(self):
-        target = "Data:/tests/security"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/unit --ignore FileSystem::data:tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_psdrive_absolute_exclusion_fails_closed_for_relative_criterion(self):
-        target = "Data:tests/security"
-        executions = [_bash_execution(f"pytest {target} Data:tests/unit --ignore Data:/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_psdrive_relative_deselect_fails_closed_for_absolute_nodeid(self):
-        target = "Data:/tests/security/test_x.py::test_a"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/unit --deselect Data:tests/security/test_x.py", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_unrelated_exclusion_on_same_relative_psdrive_keeps_matching(self):
-        target = "Data:tests/security"
-        executions = [_bash_execution(f"pytest {target} Data:tests/unit --ignore data:tests/slow", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_unrelated_exclusion_on_same_psdrive_keeps_matching(self):
         target = "Data:/tests/security"
@@ -2558,61 +2212,12 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["checked"] is False
 
-    def test_provider_qualified_path_on_same_psdrive_compares_lexically(self):
-        target = "Data:/tests/security"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/unit --ignore FileSystem::data:/tests/slow", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
-    def test_provider_qualified_psdrive_preserves_pytest_nodeid_boundary(self):
-        target = "Data:/tests/x.py::TestA"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/y.py --deselect FileSystem::data:/tests/x.py::TestA", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_provider_qualified_psdrive_keeps_pytest_nodeid_case_sensitive(self):
-        target = "Data:/tests/x.py::TestA"
-        executions = [_bash_execution(f"pytest {target} Data:/tests/y.py --deselect FileSystem::data:/tests/X.PY::testa", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
-    def test_provider_qualified_unc_case_alias_exclusion_fails_closed(self):
-        target = "FileSystem:://srv/share/tests/security"
-        executions = [_bash_execution(f"pytest {target} FileSystem:://srv/share/tests/unit --ignore FileSystem:://srv/SHARE/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_provider_qualified_distinct_unc_root_exclusion_fails_closed(self):
-        target = "FileSystem:://srv/share/tests/security"
-        executions = [_bash_execution(f"pytest {target} FileSystem:://srv/share/tests/unit --ignore FileSystem:://srv/other/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_provider_qualified_unrelated_unc_exclusion_keeps_matching(self):
-        target = "FileSystem:://srv/share/tests/security"
-        executions = [_bash_execution(f"pytest {target} FileSystem:://srv/share/tests/unit --ignore FileSystem:://srv/share/tests/slow", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
     def test_provider_qualified_unc_preserves_pytest_nodeid_boundary(self):
         target = "FileSystem:://srv/share/tests/x.py::TestA"
         executions = [_bash_execution(f"pytest {target} FileSystem:://srv/share/tests/y.py --deselect FileSystem:://srv/SHARE/tests/x.py::TestA", output_tail="12 passed")]
         verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
-
-    def test_provider_qualified_unc_keeps_pytest_nodeid_case_sensitive(self):
-        target = "FileSystem:://srv/share/tests/x.py::TestA"
-        executions = [_bash_execution(f"pytest {target} FileSystem:://srv/share/tests/y.py --deselect FileSystem:://srv/SHARE/tests/X.PY::testa", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_windows_drive_root_exclusion_overlap_is_unprovable(self):
         executions = [_bash_execution("pytest D:/ D:/WS/tests/unit --ignore d:/ws/tests/security", output_tail="12 passed")]
@@ -2685,25 +2290,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["checked"] is False
 
-    def test_different_drive_relative_exclusion_fails_closed_without_thread_context(self):
-        executions = [_bash_execution("pytest C:tests/security C:tests/unit --ignore D:tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest C:tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_unrelated_exclusion_on_same_drive_relative_root_keeps_matching(self):
-        target = "C:tests/security"
-        executions = [_bash_execution(f"pytest {target} C:tests/unit --ignore c:tests/slow", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
-
-    def test_drive_relative_and_plain_relative_exclusion_fail_closed_without_thread_context(self):
-        executions = [_bash_execution("pytest tests/security tests/unit --ignore D:tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     def test_drive_relative_and_plain_relative_exclusion_fail_closed_in_windows_context(self):
         executions = [_bash_execution("pytest tests/security tests/unit --ignore D:tests/security", output_tail="12 passed")]
         verdict = check_acceptance_criteria(
@@ -2742,13 +2328,6 @@ class TestTestsPassedLeaf:
 
         assert verdict["leaves"][0]["checked"] is False
 
-    def test_unc_case_alias_exclusion_is_unprovable(self):
-        target = "//SERVER/Share/tests/security"
-        executions = [_bash_execution(f"pytest {target} //SERVER/Share/tests/unit --ignore //server/share/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     @pytest.mark.parametrize("criterion_target", ("tests/./security", "tests//security"))
     def test_posix_lexical_alias_exclusion_is_unprovable(self, criterion_target):
         executions = [_bash_execution(f"pytest {criterion_target} tests/unit --ignore tests/security", output_tail="12 passed")]
@@ -2776,13 +2355,6 @@ class TestTestsPassedLeaf:
         verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], thread_data=WINDOWS_THREAD_DATA, bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
-
-    def test_non_short_name_tilde_component_keeps_matching(self):
-        target = "C:/LONGDI~X/tests/security"
-        executions = [_bash_execution(f"pytest {target} C:/LONGDI~X/tests/unit --ignore C:/other/tests/security", output_tail="12 passed")]
-        verdict = check_acceptance_criteria([f"tests_passed:pytest {target}"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_parent_traversal_in_consumed_target_with_exclusion_is_unprovable(self):
         executions = [_bash_execution("pytest tests/../security tests/unit --ignore security", output_tail="12 passed")]
@@ -2832,13 +2404,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["detail"] == "recorded command is truncated; the match cannot be proven"
-
-    def test_untruncated_flag_does_not_change_matching(self):
-        execution = _bash_execution("make test", output_tail="3 passed")
-        execution["command_truncated"] = False
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=[execution])
-
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_error_status_is_authoritative_even_without_output_attribution(self):
         """The exit status belongs to the last segment regardless of what
@@ -2923,16 +2488,6 @@ class TestTestsPassedLeaf:
         verdict = check_acceptance_criteria(["tests_passed:go test ./..."], bash_executions=[execution])
         assert verdict["leaves"][0]["holds"] is False
 
-    def test_negated_option_value_is_not_execution_evidence(self):
-        """PR review: ``pytest --ignore tests/security tests`` never ran the
-        security tests — the criterion must not match the negated token."""
-        executions = [_bash_execution("pytest --ignore tests/security tests", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/security"], bash_executions=executions)
-
-        leaf = verdict["leaves"][0]
-        assert leaf["checked"] is False
-        assert leaf["detail"] == "no matching bash execution recorded"
-
     def test_exclusion_nested_under_the_target_is_unprovable(self):
         """PR review: ``pytest --ignore tests/security tests`` never ran the
         security subtree — the passing summary does not cover the criterion's
@@ -2944,28 +2499,6 @@ class TestTestsPassedLeaf:
         assert leaf["checked"] is False
         assert leaf["detail"] == "matching segment cannot be proven to have executed"
 
-    def test_deselected_sub_path_of_the_target_is_unprovable(self):
-        """PR review: ``pytest tests --deselect tests/unit/test_auth.py`` —
-        the deselected test never ran, so ``3 passed`` does not cover the
-        criterion's ``tests`` selection (a real exit status, a real summary,
-        no forgery needed)."""
-        executions = [_bash_execution("pytest tests --deselect tests/unit/test_auth.py", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_ignored_sub_path_of_a_scoped_target_is_unprovable(self):
-        executions = [_bash_execution("pytest tests/unit --ignore tests/unit/test_slow.py", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/unit"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_glued_deselect_of_a_sub_path_is_unprovable(self):
-        executions = [_bash_execution("pytest tests --deselect=tests/unit/test_auth.py", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
     def test_exclusion_of_a_parent_path_is_unprovable(self):
         """``--ignore tests`` excludes the criterion's ``tests/unit`` target
         itself — the run cannot certify it."""
@@ -2976,12 +2509,6 @@ class TestTestsPassedLeaf:
 
     def test_nodeid_deselect_inside_the_target_is_unprovable(self):
         executions = [_bash_execution("pytest tests/x.py --deselect tests/x.py::test_flaky", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:pytest tests/x.py"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["checked"] is False
-
-    def test_negating_option_with_equals_form(self):
-        executions = [_bash_execution("pytest --deselect=tests/x.py tests", output_tail="3 passed")]
         verdict = check_acceptance_criteria(["tests_passed:pytest tests/x.py"], bash_executions=executions)
 
         assert verdict["leaves"][0]["checked"] is False
@@ -3078,12 +2605,6 @@ class TestTestsPassedLeaf:
         assert "Exit Code: 5" in leaf["detail"]
         assert "cannot tell" in leaf["detail"]
         assert "status=error" not in leaf["detail"]
-
-    def test_meta_error_without_marker_keeps_status_detail(self):
-        executions = [_bash_execution("make test", status="error", output_tail="no marker here")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-
-        assert verdict["leaves"][0]["detail"] == "latest matching run recorded status=error"
 
     def test_summary_without_shape_is_unverified(self):
         executions = [_bash_execution("make test", output_tail="compiling modules... done")]

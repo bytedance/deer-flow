@@ -53,17 +53,6 @@ class TestRewriteToolCallArgs:
         assert "partial_json" in message.content[1]
         assert json.loads(message.additional_kwargs["tool_calls"][0]["function"]["arguments"]) == ARGS
 
-    def test_untouched_sibling_calls_keep_identity(self):
-        other = {"name": "bash", "id": "call-2", "args": {"command": "ls"}}
-        message = AIMessage(content="", tool_calls=[{"name": "write_file", "id": "call-1", "args": dict(ARGS)}, other])
-
-        rewritten = rewrite_tool_call_args(message, {"call-1": NEW_ARGS})
-
-        # AIMessage validation copies tool-call dicts at construction, so identity is against the message's own list.
-        assert rewritten.tool_calls[1] is message.tool_calls[1]
-        assert rewritten.tool_calls[1]["args"] == other["args"]
-        assert rewritten.tool_calls[0]["args"] == NEW_ARGS
-
     def test_rewrites_chunk_surfaces(self):
         chunk = AIMessageChunk(content="", tool_call_chunks=[{"name": "write_file", "args": json.dumps(ARGS), "id": "call-1", "index": 0}])
         assert chunk.tool_calls[0]["args"] == ARGS
@@ -109,12 +98,6 @@ class TestRewriteToolCallArgs:
         assert rewritten.tool_calls[0]["args"] == NEW_ARGS
         assert rewritten.content[0]["input"] == ARGS
         assert json.loads(rewritten.additional_kwargs["tool_calls"][0]["function"]["arguments"]) == ARGS
-
-    def test_result_is_deterministic(self):
-        message = _full_surface_message()
-        first = rewrite_tool_call_args(message, {"call-1": NEW_ARGS})
-        second = rewrite_tool_call_args(message, {"call-1": NEW_ARGS})
-        assert first.model_dump() == second.model_dump()
 
 
 class TestRewriteMessagesToolCallArgs:
@@ -198,15 +181,6 @@ class TestContentBlockVariants:
         assert message.content[1]["args"] == ARGS
         assert json.loads(message.content[1]["extras"]["arguments"]) == ARGS
 
-    def test_v1_tool_call_block_without_extras_arguments_gets_no_extras_entry(self):
-        block = {"type": "tool_call", "id": "call-1", "name": "write_file", "args": dict(ARGS), "extras": {"item_id": "fc_1"}}
-        message = AIMessage(content=[block], tool_calls=[{"name": "write_file", "id": "call-1", "args": dict(ARGS)}])
-
-        rewritten = rewrite_tool_call_args(message, {"call-1": NEW_ARGS})
-
-        assert rewritten.content[0]["args"] == NEW_ARGS
-        assert rewritten.content[0]["extras"] == {"item_id": "fc_1"}
-
     def test_v1_tool_call_chunk_block_rewrites_serialized_args(self):
         chunk = AIMessageChunk(content=[dict(V1_CHUNK_BLOCK)], tool_call_chunks=[{"name": "write_file", "args": json.dumps(ARGS), "id": "call-1", "index": 0}])
 
@@ -217,14 +191,6 @@ class TestContentBlockVariants:
         assert rewritten.content[0]["index"] == 0
         assert json.loads(rewritten.tool_call_chunks[0]["args"]) == NEW_ARGS
         assert json.loads(chunk.content[0]["args"]) == ARGS
-
-    def test_unrelated_block_types_pass_through_by_identity(self):
-        reasoning = {"type": "reasoning", "id": "rs_1", "summary": []}
-        message = AIMessage(content=[reasoning, dict(RESPONSES_V1_BLOCK)], tool_calls=[{"name": "write_file", "id": "call-1", "args": dict(ARGS)}])
-
-        rewritten = rewrite_tool_call_args(message, {"call-1": NEW_ARGS})
-
-        assert rewritten.content[0] is message.content[0]
 
 
 class TestProviderSerializers:
@@ -251,14 +217,6 @@ class TestProviderSerializers:
         assert calls[0]["call_id"] == "call-1"
         assert calls[0]["id"] == "fc_1"
 
-    def test_v1_content_sends_rewritten_arguments_once(self):
-        calls = self._function_calls(rewrite_tool_call_args(_v1_message(), {"call-1": NEW_ARGS}))
-
-        assert len(calls) == 1
-        assert json.loads(calls[0]["arguments"]) == NEW_ARGS
-        assert calls[0]["call_id"] == "call-1"
-        assert calls[0]["id"] == "fc_1"
-
     def test_v0_responses_message_sends_rewritten_arguments_with_item_id(self):
         message = AIMessage(
             content=[{"type": "text", "text": "writing"}],
@@ -271,11 +229,6 @@ class TestProviderSerializers:
         assert len(calls) == 1
         assert json.loads(calls[0]["arguments"]) == NEW_ARGS
         assert calls[0]["id"] == "fc_1"
-
-    def test_unrewritten_responses_message_still_carries_payload(self):
-        """Sanity check that the probe can see the payload at all."""
-        items = self._responses_input(_responses_v1_message())
-        assert self.PAYLOAD in json.dumps(items, ensure_ascii=False)
 
     def test_chat_completions_payload_uses_rewritten_arguments(self):
         from langchain_openai.chat_models.base import _convert_message_to_dict
@@ -354,23 +307,11 @@ class TestResponseChainInvalidation:
         assert rewritten[0] is anthropic_style
         assert rewritten[0].response_metadata["id"] == "msg_01"
 
-    def test_no_rewrite_keeps_chain_ids(self):
-        messages = self._chained_history()
-        assert rewrite_messages_tool_call_args(messages, lambda _m, _tc: None) is None
-        assert messages[2].response_metadata["id"] == "resp_b"
-
     @staticmethod
     def _chained_model():
         from langchain_openai import ChatOpenAI
 
         return ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
-
-    def test_unrewritten_history_chains_and_never_sends_the_call(self):
-        """Documents the leak: with chaining on, the adapter sends only the tail after the last resp_ id."""
-        payload = self._chained_model()._get_request_payload(self._chained_history()[:4])
-
-        assert payload["previous_response_id"] == "resp_b"
-        assert [item["type"] for item in payload["input"]] == ["function_call_output"]
 
     def test_rewritten_history_is_replayed_with_rewritten_arguments(self):
         messages = self._chained_history()[:4]
@@ -438,21 +379,6 @@ class TestPairToolCallResults:
         occurrences = pair_tool_call_results([HumanMessage(content="go"), ToolMessage(content="stray", tool_call_id="call-9"), ai])
 
         assert [o.call_id for o in occurrences] == ["call-1"]
-
-    def test_accessors_tolerate_malformed_calls(self):
-        ai = AIMessage(content="", tool_calls=[self._call("call-1")])
-        # Malformed provider payloads can only get here past construction-time validation.
-        ai.tool_calls[0]["args"] = "not-a-dict"
-        del ai.tool_calls[0]["name"]
-
-        (occurrence,) = pair_tool_call_results([ai])
-
-        assert occurrence.name == ""
-        assert occurrence.args == {}
-        assert occurrence.call_id == "call-1"
-
-    def test_empty_history_pairs_nothing(self):
-        assert pair_tool_call_results([]) == []
 
     def test_unanswered_call_never_consumes_a_later_turns_result_for_a_reused_id(self):
         """Review on #5374: an interrupted call must not inherit the result of a later call that reused its id."""

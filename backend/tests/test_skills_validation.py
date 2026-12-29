@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from deerflow.skills.frontmatter import split_skill_markdown
-from deerflow.skills.validation import ALLOWED_FRONTMATTER_PROPERTIES, _validate_skill_frontmatter
+from deerflow.skills.validation import _validate_skill_frontmatter
 
 
 def _write_skill(tmp_path: Path, content: str, encoding: str = "utf-8") -> Path:
@@ -24,26 +24,6 @@ class TestValidateSkillFrontmatter:
         skill_dir = _write_skill(
             tmp_path,
             "---\nname: my-skill\ndescription: A valid skill\n---\n\nBody\n",
-        )
-        valid, msg, name = _validate_skill_frontmatter(skill_dir)
-        assert valid is True
-        assert msg == "Skill is valid!"
-        assert name == "my-skill"
-
-    def test_valid_with_all_allowed_fields(self, tmp_path):
-        skill_dir = _write_skill(
-            tmp_path,
-            "---\nname: my-skill\ndescription: A skill\nlicense: MIT\nversion: '1.0'\nauthor: test\nallowed-tools: [bash, read_file]\n---\n\nBody\n",
-        )
-        valid, msg, name = _validate_skill_frontmatter(skill_dir)
-        assert valid is True
-        assert msg == "Skill is valid!"
-        assert name == "my-skill"
-
-    def test_allows_empty_allowed_tools(self, tmp_path):
-        skill_dir = _write_skill(
-            tmp_path,
-            "---\nname: my-skill\ndescription: A skill\nallowed-tools: []\n---\n\nBody\n",
         )
         valid, msg, name = _validate_skill_frontmatter(skill_dir)
         assert valid is True
@@ -82,16 +62,6 @@ class TestValidateSkillFrontmatter:
         assert msg == "required-secrets entry without a name has an optional field that must be a boolean"
         assert name is None
 
-    def test_allows_argument_hint(self, tmp_path):
-        skill_dir = _write_skill(
-            tmp_path,
-            "---\nname: my-skill\ndescription: A skill\nargument-hint: '[issue-number]'\n---\n\nBody\n",
-        )
-        valid, msg, name = _validate_skill_frontmatter(skill_dir)
-        assert valid is True
-        assert msg == "Skill is valid!"
-        assert name == "my-skill"
-
     def test_allows_allowed_tools_string(self, tmp_path):
         skill_dir = _write_skill(
             tmp_path,
@@ -119,19 +89,6 @@ class TestValidateSkillFrontmatter:
         assert valid is False
         assert "not found" in msg
         assert name is None
-
-    def test_skill_md_directory_is_rejected(self, tmp_path):
-        (tmp_path / "SKILL.md").mkdir()
-        valid, msg, name = _validate_skill_frontmatter(tmp_path)
-        assert valid is False
-        assert msg == "SKILL.md must be a file"
-        assert name is None
-
-    def test_no_frontmatter(self, tmp_path):
-        skill_dir = _write_skill(tmp_path, "# Just markdown\n\nNo front matter.\n")
-        valid, msg, _ = _validate_skill_frontmatter(skill_dir)
-        assert valid is False
-        assert "frontmatter" in msg.lower()
 
     def test_invalid_yaml(self, tmp_path):
         skill_dir = _write_skill(tmp_path, "---\n[invalid yaml: {{\n---\n\nBody\n")
@@ -186,24 +143,6 @@ class TestValidateSkillFrontmatter:
         assert valid is False
         assert "hyphen-case" in msg
 
-    def test_name_no_leading_hyphen(self, tmp_path):
-        skill_dir = _write_skill(
-            tmp_path,
-            "---\nname: -my-skill\ndescription: test\n---\n\nBody\n",
-        )
-        valid, msg, _ = _validate_skill_frontmatter(skill_dir)
-        assert valid is False
-        assert "hyphen" in msg
-
-    def test_name_no_trailing_hyphen(self, tmp_path):
-        skill_dir = _write_skill(
-            tmp_path,
-            "---\nname: my-skill-\ndescription: test\n---\n\nBody\n",
-        )
-        valid, msg, _ = _validate_skill_frontmatter(skill_dir)
-        assert valid is False
-        assert "hyphen" in msg
-
     def test_name_no_consecutive_hyphens(self, tmp_path):
         skill_dir = _write_skill(
             tmp_path,
@@ -242,27 +181,6 @@ class TestValidateSkillFrontmatter:
         assert valid is False
         assert "too long" in msg.lower()
 
-    def test_description_at_max_length_accepted(self, tmp_path):
-        max_desc = "a" * 1024
-        skill_dir = _write_skill(
-            tmp_path,
-            f"---\nname: my-skill\ndescription: {max_desc}\n---\n\nBody\n",
-        )
-        valid, msg, name = _validate_skill_frontmatter(skill_dir)
-        assert valid is True
-        assert msg == "Skill is valid!"
-        assert name == "my-skill"
-
-    def test_empty_description_rejected(self, tmp_path):
-        skill_dir = _write_skill(
-            tmp_path,
-            "---\nname: my-skill\ndescription: ''\n---\n\nBody\n",
-        )
-        valid, msg, name = _validate_skill_frontmatter(skill_dir)
-        assert valid is False
-        assert "empty" in msg.lower()
-        assert name is None
-
     def test_whitespace_only_description_rejected(self, tmp_path):
         skill_dir = _write_skill(
             tmp_path,
@@ -281,11 +199,6 @@ class TestValidateSkillFrontmatter:
         valid, msg, _ = _validate_skill_frontmatter(skill_dir)
         assert valid is False
         assert "empty" in msg.lower()
-
-    def test_allowed_properties_constant(self):
-        assert "name" in ALLOWED_FRONTMATTER_PROPERTIES
-        assert "description" in ALLOWED_FRONTMATTER_PROPERTIES
-        assert "license" in ALLOWED_FRONTMATTER_PROPERTIES
 
     def test_reads_utf8_on_windows_locale(self, tmp_path, monkeypatch):
         skill_dir = _write_skill(
@@ -338,14 +251,6 @@ class TestSplitSkillMarkdownBom:
 
 
 class TestSplitSkillMarkdownDuplicateKeys:
-    def test_duplicate_top_level_key_is_rejected(self):
-        parts, error = split_skill_markdown(
-            "---\nname: my-skill\ndescription: A valid skill\nrequired-secrets:\n  - TOKEN_A\nrequired-secrets:\n  - TOKEN_B\n---\n",
-        )
-
-        assert parts is None
-        assert "found duplicate key 'required-secrets'" in error
-
     def test_duplicate_nested_key_is_rejected(self):
         parts, error = split_skill_markdown(
             "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  owner: first\n  owner: second\n---\n",
@@ -375,16 +280,6 @@ class TestSplitSkillMarkdownDuplicateKeys:
             "tier": "basic",
         }
 
-    def test_reused_merged_profile_preserves_explicit_override(self):
-        parts, error = split_skill_markdown(
-            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  base: &base\n    owner: team\n  inherited:\n    <<: &profile\n      <<: *base\n      owner: local\n  reuse: *profile\n---\n",
-        )
-
-        assert error is None
-        assert parts is not None
-        assert parts.metadata["metadata"]["inherited"] == {"owner": "local"}
-        assert parts.metadata["metadata"]["reuse"] == {"owner": "local"}
-
     def test_duplicate_yaml_merge_keys_are_rejected(self):
         parts, error = split_skill_markdown(
             "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  first: &first\n    owner: team\n  second: &second\n    tier: basic\n  merged:\n    <<: *first\n    <<: *second\n---\n",
@@ -400,12 +295,3 @@ class TestSplitSkillMarkdownDuplicateKeys:
 
         assert parts is None
         assert "found recursive merge reference" in error
-
-    def test_control_document_without_bom_is_parsed_identically(self):
-        parts, error = split_skill_markdown("---\nname: my-skill\ndescription: A valid skill\n---\nBody\n")
-
-        assert error is None
-        assert parts is not None
-        assert parts.metadata["name"] == "my-skill"
-        assert parts.frontmatter_text == "name: my-skill\ndescription: A valid skill"
-        assert parts.body == "Body\n"

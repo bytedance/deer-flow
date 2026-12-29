@@ -85,38 +85,6 @@ def test_custom_interceptor_loaded_and_appended():
         assert interceptors[1] is fake_interceptor
 
 
-def test_multiple_custom_interceptors():
-    """Multiple interceptor paths are all loaded in order."""
-
-    async def interceptor_a(request, handler):
-        return await handler(request)
-
-    async def interceptor_b(request, handler):
-        return await handler(request)
-
-    builders = {
-        "pkg.a:build_a": lambda: interceptor_a,
-        "pkg.b:build_b": lambda: interceptor_b,
-    }
-
-    p = _make_patches(interceptor_paths=["pkg.a:build_a", "pkg.b:build_b"])
-
-    with (
-        p["client_cls"] as mock_cls,
-        p["from_file"],
-        p["build_servers"],
-        p["oauth_headers"],
-        p["oauth_interceptor"],
-        patch("deerflow.mcp.tools.resolve_variable", side_effect=lambda path: builders[path]),
-    ):
-        asyncio.run(get_mcp_tools())
-
-        interceptors = _get_interceptors(mock_cls)
-        assert len(interceptors) == 3
-        assert interceptors[1] is interceptor_a
-        assert interceptors[2] is interceptor_b
-
-
 def test_custom_interceptor_builder_returning_none_is_skipped():
     """If a builder returns None, it is not appended to the interceptor list."""
     p = _make_patches(interceptor_paths=["pkg.noop:build_noop"])
@@ -152,46 +120,6 @@ def test_custom_interceptor_resolve_error_logs_warning_and_continues():
         assert tools == []
         mock_warn.assert_called_once()
         assert "broken.path:does_not_exist" in mock_warn.call_args[0][0]
-
-
-def test_custom_interceptor_builder_exception_logs_warning_and_continues():
-    """If the builder function itself raises, the error is caught and logged."""
-
-    def exploding_builder():
-        raise RuntimeError("builder exploded")
-
-    p = _make_patches(interceptor_paths=["pkg.bad:exploding_builder"])
-
-    with (
-        p["client_cls"],
-        p["from_file"],
-        p["build_servers"],
-        p["oauth_headers"],
-        p["oauth_interceptor"],
-        patch("deerflow.mcp.tools.resolve_variable", return_value=exploding_builder),
-        patch("deerflow.mcp.tools.logger.warning") as mock_warn,
-    ):
-        tools = asyncio.run(get_mcp_tools())
-
-        assert tools == []
-        mock_warn.assert_called_once()
-        assert "pkg.bad:exploding_builder" in mock_warn.call_args[0][0]
-
-
-def test_no_mcp_interceptors_field_is_safe():
-    """Without custom builders, the live protection guard remains installed."""
-    p = _make_patches(interceptor_paths=None)
-
-    with (
-        p["client_cls"] as mock_cls,
-        p["from_file"],
-        p["build_servers"],
-        p["oauth_headers"],
-        p["oauth_interceptor"],
-    ):
-        asyncio.run(get_mcp_tools())
-
-        assert [i.__name__ for i in _get_interceptors(mock_cls)] == ["agent_auth_interceptor"]
 
 
 def test_custom_interceptor_coexists_with_oauth_interceptor():

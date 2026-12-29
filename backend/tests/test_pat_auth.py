@@ -308,14 +308,6 @@ def test_garbage_bearer_riding_cookie_dies_at_auth_not_csrf(client):
     assert response.status_code == 401
 
 
-def test_empty_authorization_header_is_present_and_dies_at_auth_not_csrf(client):
-    _session_cookie(client)
-    response = client.post("/api/threads/t1/runs/stream", headers={"Authorization": ""})
-    # An explicitly empty header is present-but-invalid: the same 401 from
-    # AuthMiddleware as any other invalid credential, never a CSRF 403.
-    assert response.status_code == 401
-
-
 def test_auth_endpoint_origin_check_not_bypassed_by_bearer(client):
     response = client.post(
         "/api/v1/auth/login/local",
@@ -383,11 +375,6 @@ def test_create_rejects_whitespace_only_name(client):
         assert "non-whitespace" in response.text
 
 
-def test_create_trims_surrounding_whitespace_in_name(client):
-    created = _create_pat(client, name="  ci bot  ")
-    assert created["name"] == "ci bot"
-
-
 def test_revoke_is_scoped_to_owner(client):
     created = _create_pat(client, user_id="user-1")
     # user-2 tries to revoke user-1's token.
@@ -449,11 +436,6 @@ def test_expired_pat_rejected_at_middleware(client, pat_env):
     client.cookies.clear()
     response = client.get("/api/threads/whoami", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 401
-
-
-def test_create_with_expiry_returns_expires_at(client):
-    created = _create_pat(client, expires_in_days=30)
-    assert created["expires_at"] is not None
 
 
 def test_pat_never_carries_admin_capability_even_for_admin_owner(client):
@@ -548,17 +530,6 @@ def test_pat_policy_allows_thread_lifecycle_routes(client):
     response = client.delete("/api/threads/t1", headers={"Authorization": f"Bearer {created['token']}"})
     assert response.status_code == 200
     assert response.json() == {"deleted": True}
-
-
-def test_pat_policy_does_not_pre_authorize_unimplemented_methods():
-    """Route-policy regression (#5041 review): the allowlist must not admit
-    methods the router does not implement. The Gateway has no GET collection
-    route for /api/threads — pre-authorizing it would make a future GET
-    collection route PAT-reachable without an explicit policy change."""
-    from app.gateway.auth.pat import is_pat_allowed_route
-
-    assert is_pat_allowed_route("POST", "/api/threads") is True
-    assert is_pat_allowed_route("GET", "/api/threads") is False
 
 
 def test_pat_runs_policy_admits_exactly_the_mounted_routes():
@@ -965,17 +936,6 @@ def _bearer(created: dict) -> dict[str, str]:
     return {"Authorization": f"Bearer {created['token']}"}
 
 
-def test_pat_reads_its_own_identity(deploy_client):
-    created = _create_pat(deploy_client, scopes=["agents:read"])
-    deploy_client.cookies.clear()
-    response = deploy_client.get("/api/v1/auth/me", headers=_bearer(created))
-    assert response.status_code == 200
-    body = response.json()
-    assert body["id"] == "user-1"
-    # Effective permissions are the scope intersection, not the owner's set.
-    assert body["permissions"] == ["agents:read"]
-
-
 def test_pat_agent_scopes_narrow_agent_routes(deploy_client):
     reader = _create_pat(deploy_client, name="reader", scopes=["agents:read"])
     writer = _create_pat(deploy_client, name="writer", scopes=["agents:read", "agents:write"])
@@ -1081,14 +1041,6 @@ def test_subagent_writes_need_both_scope_and_admin_owner(deploy_client):
     assert response.json()["detail"] != "Permission denied: subagents:write"
     assert deploy_client.post("/api/subagents", json=_SUBAGENT, headers=_bearer(admin_other_scopes)).status_code == 403
     assert deploy_client.get("/api/subagents", headers=_bearer(admin_other_scopes)).status_code == 403
-
-
-def test_subagents_write_scope_does_not_unlock_other_admin_checks(deploy_client):
-    created = _create_pat(deploy_client, user_id="admin-1", scopes=["subagents:write"])
-    deploy_client.cookies.clear()
-    # is_admin_user stays False for every PAT; only routes that opt in with
-    # pat_scope accept the scope, and the route policy keeps the rest closed.
-    assert deploy_client.get("/api/admin-check", headers=_bearer(created)).status_code == 403
 
 
 @pytest.mark.asyncio

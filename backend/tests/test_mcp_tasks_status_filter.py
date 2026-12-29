@@ -163,17 +163,3 @@ async def test_status_filter_rejects_foreign_or_missing_thread(history, thread_i
     response = await history.client.get(f"/api/threads/{thread_id}/mcp-tasks", params={"status": "failed"})
     assert response.status_code == 404
     history.spy.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_empty_history_returns_empty_array(history):
-    response = await history.client.get("/api/threads/thread-empty/mcp-tasks", params={"status": "failed"})
-    assert response.status_code == 200
-    assert response.json() == []
-
-
-@pytest.mark.asyncio
-async def test_openapi_exposes_existing_task_statuses(history):
-    response = await history.client.get("/openapi.json")
-    assert response.status_code == 200
-    assert set(response.json()["components"]["schemas"]["TaskStatus"]["enum"]) == {status.value for status in TaskStatus}

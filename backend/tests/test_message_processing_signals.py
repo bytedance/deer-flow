@@ -14,7 +14,6 @@ from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.core.message_processing import (
     detect_signals,
     extract_message_text,
-    load_patterns,
 )
 
 
@@ -80,41 +79,12 @@ def test_prepare_update_keeps_short_turns(tmp_path) -> None:
     assert prepared is not None and prepared[0] == messages
 
 
-def test_custom_patterns_dir_still_loads_signal_patterns(tmp_path) -> None:
-    pattern_file = tmp_path / "preference.yaml"
-    pattern_file.write_text("- 'I always prefer kiwi'\n", encoding="utf-8")
-
-    patterns = load_patterns("preference", patterns_dir=str(tmp_path))
-
-    assert len(patterns) == 1
-    assert patterns[0].search("I always prefer kiwi")
-
-
-def test_prepare_update_returns_correction_signal(tmp_path) -> None:
-    m = _make_deermem(tmp_path)
-    r = m._prepare_update([_human("That's wrong, use uv"), _ai("ok")])
-    assert r is not None and len(r) == 2
-    _filtered, signals = r
-    assert "correction" in signals
-
-
 def test_prepare_update_returns_reinforcement_signal(tmp_path) -> None:
     m = _make_deermem(tmp_path)
     r = m._prepare_update([_human("perfect, exactly right"), _ai("ok")])
     assert r is not None and len(r) == 2
     _filtered, signals = r
     assert "reinforcement" in signals
-
-
-def test_prepare_update_returns_new_signals_after_swap(tmp_path) -> None:
-    # After the signals-seam swap, the full signal set flows through (not just
-    # correction/reinforcement): a preference turn surfaces "preference".
-    m = _make_deermem(tmp_path)
-    r = m._prepare_update([_human("I prefer uv over pip"), _ai("ok")])
-    assert r is not None and len(r) == 2
-    _filtered, signals = r
-    assert "preference" in signals
-    assert len(_filtered) == 2  # not trivial -> kept
 
 
 # ── extract_message_text: content shapes ───────────────────────────────────

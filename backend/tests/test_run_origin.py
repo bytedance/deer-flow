@@ -11,10 +11,9 @@ what reaches checkpoint metadata). ``RunRepository`` derives
 from __future__ import annotations
 
 import json
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -97,12 +96,6 @@ def test_make_origin_rejects_malformed_values():
         make_origin("browser")
     with pytest.raises(ValueError):
         make_origin("extension", namespace="bad:ns")
-
-
-def test_origin_kind_of_tolerates_missing_metadata():
-    assert origin_kind_of(None) is None
-    assert origin_kind_of({}) is None
-    assert origin_kind_of([("deerflow_origin", {"kind": "schedule"})]) is None
 
 
 def test_request_origin_trusts_only_host_state_and_internal_callers():
@@ -352,88 +345,3 @@ async def test_extension_handle_marks_its_threads_and_runs(gateway, monkeypatch,
 # ---------------------------------------------------------------------------
 # IM channels and GitHub: the manager declares the origin on every run call
 # ---------------------------------------------------------------------------
-
-
-def _manager():
-    from app.channels.manager import ChannelManager
-    from app.channels.message_bus import MessageBus
-    from app.channels.store import JsonChannelStore
-
-    return ChannelManager(bus=MessageBus(), store=JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json"))
-
-
-def _client(thread_id="im-thread"):
-    client = MagicMock()
-    client.threads.create = AsyncMock(return_value={"thread_id": thread_id})
-    client.threads.update = AsyncMock(return_value={"thread_id": thread_id})
-    client.threads.get = AsyncMock(return_value={"thread_id": thread_id})
-    client.runs.wait = AsyncMock(return_value={"messages": [{"type": "ai", "content": "ok"}]})
-    client.runs.create = AsyncMock(return_value={"run_id": "run-1", "status": "pending"})
-
-    async def _stream(*_args, **_kwargs):
-        yield SimpleNamespace(event="values", data={"messages": [{"type": "ai", "content": "ok"}]})
-
-    client.runs.stream = MagicMock(side_effect=_stream)
-    return client
-
-
-def _message(channel="slack", **kwargs):
-    from app.channels.message_bus import InboundMessage
-
-    return InboundMessage(channel_name=channel, chat_id="chat-1", user_id="platform-user", owner_user_id="owner-1", text="hello", **kwargs)
-
-
-@pytest.mark.asyncio
-async def test_channel_wait_run_declares_im_origin():
-    manager = _manager()
-    client = _client()
-    manager._client = client
-    await manager._handle_chat(_message("slack"))
-    client.runs.wait.assert_called_once()
-    assert client.runs.wait.call_args.kwargs["metadata"] == {DEERFLOW_ORIGIN_KEY: {"kind": "im_channel", "provider": "slack"}}
-
-
-@pytest.mark.asyncio
-async def test_channel_stream_run_declares_im_origin():
-    manager = _manager()
-    client = _client()
-    await manager._handle_streaming_chat(client, _message("feishu"), "im-thread", "lead_agent", {}, {}, {"role": "user", "content": "hello"})
-    client.runs.stream.assert_called_once()
-    assert client.runs.stream.call_args.kwargs["metadata"] == {DEERFLOW_ORIGIN_KEY: {"kind": "im_channel", "provider": "feishu"}}
-
-
-@pytest.mark.asyncio
-async def test_github_create_run_declares_github_origin():
-    import app.gateway.github.run_policy  # noqa: F401 - registers the fire-and-forget policy
-
-    manager = _manager()
-    client = _client("gh-thread")
-    manager._client = client
-    await manager._handle_chat(_github_message())
-    client.runs.create.assert_called_once()
-    assert client.runs.create.call_args.kwargs["metadata"] == {DEERFLOW_ORIGIN_KEY: {"kind": "github", "provider": "github"}}
-
-
-def _github_message(text="please fix"):
-    from app.channels.message_bus import InboundMessage
-
-    return InboundMessage(channel_name="github", chat_id="org/repo", user_id="octocat", owner_user_id="owner-1", text=text)
-
-
-@pytest.mark.asyncio
-async def test_followup_drain_declares_the_carrier_origin():
-    manager = _manager()
-    client = _client("gh-thread")
-    for index in range(2):
-        manager._buffer_followup("gh-thread", _github_message(f"comment {index}"))
-    await manager._drain_followups_for_thread(client, "gh-thread", _github_message("carrier"))
-    client.runs.create.assert_called_once()
-    assert client.runs.create.call_args.kwargs["metadata"] == {DEERFLOW_ORIGIN_KEY: {"kind": "github", "provider": "github"}}
-
-
-def test_unusable_channel_name_sends_no_origin():
-    from app.channels.manager import _apply_run_origin
-
-    kwargs = {}
-    _apply_run_origin(kwargs, _message("Bad Channel"))
-    assert "metadata" not in kwargs

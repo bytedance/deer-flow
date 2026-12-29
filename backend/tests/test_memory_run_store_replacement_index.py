@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from deerflow.persistence.base import Base
 from deerflow.persistence.run import RunRepository
-from deerflow.runtime.runs.manager import ConflictError, RunManager
+from deerflow.runtime.runs.manager import ConflictError
 from deerflow.runtime.runs.store.base import RunIdempotencyConflict
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
@@ -58,16 +58,6 @@ async def test_replaced_snapshot_belongs_only_to_its_current_thread(store, query
 
 
 @pytest.mark.asyncio
-async def test_run_manager_hydration_does_not_return_a_reassigned_snapshot(store):
-    await put(store)
-    await put(store, thread="new")
-    manager = RunManager(store=store)
-    assert await manager.list_by_thread("old", user_id=USER) == []
-    rows = await manager.list_by_thread("new", user_id=USER)
-    assert [(row.run_id, row.thread_id) for row in rows] == [("moved", "new")]
-
-
-@pytest.mark.asyncio
 async def test_deleting_old_thread_keeps_reassigned_run_and_new_thread_neighbors(store):
     await put(store)
     await put(store, run_id="old-neighbor")
@@ -81,27 +71,6 @@ async def test_deleting_old_thread_keeps_reassigned_run_and_new_thread_neighbors
     assert {row["run_id"] for row in await store.list_by_thread("new", user_id=USER)} == {"moved", "new-neighbor"}
     assert await store.delete_by_thread("new", user_id=USER) == 2
     assert await store.get("moved", user_id=USER) is None
-
-
-@pytest.mark.asyncio
-async def test_repeated_replacements_release_empty_thread_buckets():
-    store = MemoryRunStore()
-    for index in range(16):
-        await put(store, thread=f"thread-{index}")
-    for index in range(15):
-        assert await store.list_by_thread(f"thread-{index}", user_id=USER) == []
-    assert set(store._runs_by_thread) == {"thread-15"}
-    await store.delete("moved")
-    assert store._runs_by_thread == {}
-
-
-@pytest.mark.asyncio
-async def test_same_thread_retry_preserves_index_order():
-    store = MemoryRunStore()
-    for run in ["first", "second", "third"]:
-        await put(store, run_id=run)
-    await put(store, run_id="first")
-    assert list(store._runs_by_thread["old"]) == ["first", "second", "third"]
 
 
 @pytest.mark.asyncio

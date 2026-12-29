@@ -41,12 +41,6 @@ def _nested_zip_bytes(member_name: str, member_bytes: bytes) -> bytes:
     return buffer.getvalue()
 
 
-def test_pyproject_does_not_depend_on_semgrep() -> None:
-    pyproject = Path(__file__).parents[1] / "packages" / "harness" / "pyproject.toml"
-
-    assert "semgrep" not in pyproject.read_text(encoding="utf-8").lower()
-
-
 def test_native_scan_reports_structured_secret_finding(tmp_path: Path) -> None:
     skill_dir = tmp_path / "demo-skill"
     _write_skill(

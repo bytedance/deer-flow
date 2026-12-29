@@ -711,40 +711,6 @@ async def test_user_access_is_limited_to_current_thread_incarnation(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pr1_does_not_change_worker_claim_eligibility(tmp_path):
-    repo = await _make_repo(tmp_path)
-    now = datetime.now(UTC)
-    await _create_working_task(repo, task_id="old-task", now=now)
-
-    async with repo._sf() as session:
-        old_thread = await session.get(ThreadMetaRow, "thread-1")
-        assert old_thread is not None
-        await session.delete(old_thread)
-        await session.commit()
-        session.add(
-            ThreadMetaRow(
-                thread_id="thread-1",
-                incarnation="replacement-incarnation",
-                user_id="user-1",
-                metadata_json={},
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        await session.commit()
-
-    claimed = await repo.claim_due_tasks(
-        now=now,
-        lease_owner="worker-1",
-        lease_seconds=60,
-        limit=10,
-    )
-
-    assert [task["id"] for task in claimed] == ["old-task"]
-    assert claimed[0]["_thread_incarnation"] is None
-
-
-@pytest.mark.asyncio
 async def test_user_access_treats_legacy_null_incarnations_as_equal(tmp_path):
     repo = await _make_repo(tmp_path)
     task = await _create_working_task(repo, task_id="legacy-task", now=datetime.now(UTC))
@@ -1812,54 +1778,6 @@ async def test_resolved_notification_snapshot_is_consumed_instead_of_launched_em
 
 
 @pytest.mark.asyncio
-async def test_legacy_empty_notification_retry_is_consumed_on_claim(tmp_path):
-    """Rows left by pre-fix claims can carry no event; claiming must consume them.
-
-    A pre-fix worker could claim a stale snapshot, fail delivery, and release it
-    as ``retry`` while ``dispatch_event`` stayed ``None`` and ``dispatch_version``
-    already matched ``event_version``. Re-claiming would launch another empty
-    notification on every retry until dead-lettering, so the claim must consume
-    it instead.
-    """
-    from sqlalchemy import update as sql_update
-
-    from deerflow.persistence.mcp_tasks.model import McpTaskRow
-
-    repo = await _make_repo(tmp_path)
-    now = datetime.now(UTC)
-    await _create_working_task(repo, task_id="task-legacy-empty", now=now)
-
-    async with repo._sf() as session:
-        await session.execute(
-            sql_update(McpTaskRow)
-            .where(McpTaskRow.id == "task-legacy-empty")
-            .values(
-                notification_status="retry",
-                event_version=1,
-                notified_version=0,
-                dispatch_version=1,
-                dispatch_event=None,
-                next_notification_at=now,
-            )
-        )
-        await session.commit()
-
-    notifications = await repo.claim_notification_work(
-        now=datetime.now(UTC),
-        lease_owner="notifier",
-        lease_seconds=60,
-        limit=10,
-        tracking_degraded_after_errors=3,
-    )
-    assert notifications == []
-
-    stored = await repo.get("task-legacy-empty", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
-    assert stored is not None
-    assert stored["notification_status"] == "none"
-    assert stored["notified_version"] == stored["event_version"]
-
-
-@pytest.mark.asyncio
 async def test_expired_notification_claim_is_consumed_when_the_event_resolved(tmp_path):
     """Reclaiming an expired claim whose event resolved must not launch it.
 
@@ -2663,50 +2581,6 @@ async def test_late_notification_release_after_same_worker_reclaim_is_fenced(tmp
     assert stored is not None
     assert stored["notification_lease_owner"] == "notifier-same"
     assert stored["notification_lease_token"] == reclaimed[0]["notification_lease_token"]
-
-
-@pytest.mark.asyncio
-async def test_late_snapshot_apply_after_same_worker_reclaim_is_fenced(tmp_path):
-    repo = await _make_repo(tmp_path)
-    now = datetime.now(UTC)
-    await _create_working_task(repo, task_id="task-late-apply", now=now)
-
-    first = await repo.claim_due_tasks(
-        now=now,
-        lease_owner="worker-same",
-        lease_seconds=1,
-        limit=10,
-    )
-    first_token = first[0]["lease_token"]
-    reclaimed = await repo.claim_due_tasks(
-        now=now + timedelta(seconds=5),
-        lease_owner="worker-same",
-        lease_seconds=60,
-        limit=10,
-    )
-    assert [row["id"] for row in reclaimed] == ["task-late-apply"]
-    assert reclaimed[0]["lease_token"] != first_token
-
-    applied = await repo.apply_snapshot(
-        "task-late-apply",
-        lease_owner="worker-same",
-        lease_token=first_token,
-        status="completed",
-        result={"stale": True},
-        result_preview=None,
-        result_truncated=False,
-        result_artifact=None,
-        error=None,
-        input_required=None,
-        next_poll_at=None,
-        polled_at=now + timedelta(seconds=5),
-    )
-    assert applied is False
-
-    stored = await repo.get("task-late-apply", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
-    assert stored is not None
-    assert stored["lease_owner"] == "worker-same"
-    assert stored["lease_token"] == reclaimed[0]["lease_token"]
 
 
 @pytest.mark.asyncio

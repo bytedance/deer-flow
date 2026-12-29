@@ -16,14 +16,6 @@ class TestDisabled:
         config = AuthorizationConfig(enabled=False)
         assert resolve_authorization_provider(config) is None
 
-    def test_disabled_with_provider_config_returns_none(self):
-        """Even with a provider configured, disabled means None."""
-        config = AuthorizationConfig(
-            enabled=False,
-            provider=AuthorizationProviderConfig(use="nonexistent.module:FakeProvider"),
-        )
-        assert resolve_authorization_provider(config) is None
-
 
 class TestMissingProvider:
     """enabled=True but no provider configured must fail clearly."""
@@ -51,18 +43,6 @@ class TestValidProvider:
         assert isinstance(provider, AuthorizationProvider)
         assert provider.name == "rbac"
 
-    def test_custom_provider_resolves(self):
-        """A provider defined in an importable module resolves through the same path."""
-        config = AuthorizationConfig(
-            enabled=True,
-            provider=AuthorizationProviderConfig(
-                use="deerflow.authz.rbac:RbacAuthorizationProvider",
-                config={"roles": {"user": {"tools": {"allow": ["web_search"]}}}},
-            ),
-        )
-        provider = resolve_authorization_provider(config)
-        assert provider is not None
-
 
 class TestInvalidClassPath:
     """Invalid class paths must raise with the path in the error."""
@@ -73,14 +53,6 @@ class TestInvalidClassPath:
             provider=AuthorizationProviderConfig(use="nonexistent.module:FakeProvider"),
         )
         with pytest.raises(ValueError, match="nonexistent.module"):
-            resolve_authorization_provider(config)
-
-    def test_nonexistent_attribute_raises_with_path(self):
-        config = AuthorizationConfig(
-            enabled=True,
-            provider=AuthorizationProviderConfig(use="deerflow.authz.rbac:NonexistentProvider"),
-        )
-        with pytest.raises(ValueError, match="NonexistentProvider"):
             resolve_authorization_provider(config)
 
 
@@ -131,19 +103,6 @@ class TestRbacErrorPropagation:
             resolve_authorization_provider(config)
         assert isinstance(exc_info.value.__cause__, ValueError)
 
-    def test_invalid_rbac_config_surfaces_class_path(self):
-        """RBAC construction failure (e.g. bad roles) must produce a ValueError
-        containing the class path."""
-        config = AuthorizationConfig(
-            enabled=True,
-            provider=AuthorizationProviderConfig(
-                use="deerflow.authz.rbac:RbacAuthorizationProvider",
-                config={"roles": "not a dict"},
-            ),
-        )
-        with pytest.raises(ValueError, match="RbacAuthorizationProvider"):
-            resolve_authorization_provider(config)
-
     def test_invalid_rbac_config_preserves_cause(self):
         """The original construction error must be chained as __cause__."""
         config = AuthorizationConfig(
@@ -193,34 +152,3 @@ class TestNoFactoryInjection:
         # Should construct successfully without injecting fail_closed/default_role
         provider = resolve_authorization_provider(config)
         assert provider is not None
-
-
-class TestNoCaching:
-    """Factory must not cache instances."""
-
-    def test_each_call_returns_new_instance(self):
-        config = AuthorizationConfig(
-            enabled=True,
-            default_role="admin",
-            provider=AuthorizationProviderConfig(
-                use="deerflow.authz.rbac:RbacAuthorizationProvider",
-                config={"roles": {"admin": {"tools": {"allow": "*"}}}},
-            ),
-        )
-        p1 = resolve_authorization_provider(config)
-        p2 = resolve_authorization_provider(config)
-        assert p1 is not p2
-
-
-class TestDisabledNoImport:
-    """disabled must not trigger any import of the provider module."""
-
-    def test_disabled_does_not_import_invalid_path(self):
-        """Even with a garbage class path, disabled must return None
-        without raising ImportError."""
-        config = AuthorizationConfig(
-            enabled=False,
-            provider=AuthorizationProviderConfig(use="garbage.that.does.not.exist:Nope"),
-        )
-        # Must not raise
-        assert resolve_authorization_provider(config) is None

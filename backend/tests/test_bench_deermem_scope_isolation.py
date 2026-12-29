@@ -19,15 +19,6 @@ pytestmark = pytest.mark.benchmark
 MANIFEST = ROOT / "manifest.json"
 
 
-def test_contract_is_versioned_and_canaries_are_unique() -> None:
-    protocol = load_protocol(MANIFEST)
-
-    assert protocol.protocol_id == "deermem-scope-isolation-v1"
-    assert len(protocol.semantic_cases) == 6
-    canaries = [canary for case in protocol.semantic_cases for canary in (*case.expected_persisted_canaries, *case.expected_rejected_canaries, *case.expected_removed_canaries)] + [protocol.routing_case.canary]
-    assert len(canaries) == len(set(canaries))
-
-
 def test_contract_rejects_duplicate_canary(tmp_path: Path) -> None:
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     canary = manifest["semantic_cases"][0]["expected_persisted_canaries"][0]

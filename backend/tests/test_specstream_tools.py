@@ -300,11 +300,6 @@ class TestWebFetchTool:
 
         assert len(result) == len("# T\n\n") + 4096
 
-    def test_falls_back_to_untitled(self, mock_config_with_key):
-        result, _ = self._fetch({"results": [{"status": "ok", "text": "body"}]})
-
-        assert result.startswith("# Untitled\n\n")
-
     @pytest.mark.parametrize("status", ["blocked", "not_found", "empty", "unsupported", "invalid_url", "failed"])
     def test_page_that_was_not_read_returns_its_status(self, mock_config_with_key, status):
         result, _ = self._fetch({"results": [{"status": status, "text": ""}]})

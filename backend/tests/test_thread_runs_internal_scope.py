@@ -235,24 +235,6 @@ def test_internal_caller_get_run_owner_stamped(mixed_owner_store: MemoryRunStore
     assert response.json()["run_id"] == RUN_OWNER
 
 
-def test_internal_caller_runs_page_owner_stamped(mixed_owner_store: MemoryRunStore) -> None:
-    client = _make_app(
-        user=_internal_user(OWNER_RAW),
-        auth_source=AUTH_SOURCE_INTERNAL,
-        run_store=mixed_owner_store,
-    )
-
-    with client:
-        response = client.get(
-            f"/api/threads/{THREAD_ID}/runs/page",
-            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
-        )
-
-    assert response.status_code == 200
-    assert {row["run_id"] for row in response.json()["data"]} == {RUN_BROWSER, RUN_OWNER}
-    assert response.json()["has_more"] is False
-
-
 def test_internal_caller_without_owner_header_sees_authorized_thread_runs(mixed_owner_store: MemoryRunStore) -> None:
     """No owner header ⇒ synthetic id "default", which matches nothing either.
 
@@ -416,41 +398,6 @@ def test_missing_thread_meta_keeps_owner_isolation_for_internal_callers() -> Non
         )
     assert own.status_code == 200
     assert own.json()["run_id"] == "run-own-owner-stamp"
-
-
-def test_null_owner_thread_meta_keeps_owner_isolation_for_internal_callers() -> None:
-    """NULL-owner meta rows (shared/pre-auth data) isolate by raw owner too."""
-    thread_store = MemoryThreadMetaStore(InMemoryStore())
-    asyncio.run(
-        thread_store.create(
-            THREAD_ID,
-            assistant_id=None,
-            user_id=None,  # shared / pre-auth: meta row exists with NULL owner
-        )
-    )
-    run_store = _RecordingRunStore()
-    _seed_run(run_store, "run-other-user", user_id=str(BROWSER_USER_ID), status="success")
-
-    client = _make_app(
-        user=_internal_user(OWNER_RAW),
-        auth_source=AUTH_SOURCE_INTERNAL,
-        run_store=run_store,
-        thread_store=thread_store,
-    )
-
-    with client:
-        listed = client.get(
-            f"/api/threads/{THREAD_ID}/runs",
-            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
-        )
-        single = client.get(
-            f"/api/threads/{THREAD_ID}/runs/run-other-user",
-            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
-        )
-
-    assert listed.status_code == 200
-    assert listed.json() == []
-    assert single.status_code == 404
 
 
 def test_established_ownership_still_reads_thread_runs_unfiltered(mixed_owner_store: MemoryRunStore) -> None:

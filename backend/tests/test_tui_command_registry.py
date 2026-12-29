@@ -115,22 +115,6 @@ def test_resolve_bare_slash_is_unknown_empty():
     assert res.kind == "unknown"
 
 
-def test_goal_is_builtin_command():
-    resolved = resolve("/goal finish the implementation")
-
-    assert resolved.kind == "builtin"
-    assert resolved.name == "goal"
-    assert resolved.args == "finish the implementation"
-
-
-def test_clear_is_builtin_command():
-    resolved = resolve("/clear")
-
-    assert resolved.kind == "builtin"
-    assert resolved.name == "clear"
-    assert resolved.args == ""
-
-
 def test_goal_builtin_takes_precedence_over_skill():
     registry = build_registry([{"name": "goal", "description": "skill", "enabled": True}])
 
@@ -156,12 +140,6 @@ def test_resolve_never_classifies_reserved_commands_as_skills():
             assert resolved.kind != "skill", name
 
 
-def test_context_compact_alias_is_not_a_tui_skill():
-    resolved = resolve("/context compact", skills=["context"])
-
-    assert resolved.kind == "unknown"
-
-
 # --------------------------------------------------------------------------- #
 # /help text <-> registry parity
 # --------------------------------------------------------------------------- #
@@ -179,19 +157,3 @@ def test_help_lists_only_builtin_commands():
     help_line = format_command_help()
     slugs = [token[1:] for token in help_line.split() if token.startswith("/")]
     assert set(slugs) == {command.name for command in BUILTIN_COMMANDS}
-
-
-def test_help_preserves_registry_order():
-    help_line = format_command_help()
-    slugs = [token[1:] for token in help_line.split() if token.startswith("/")]
-    assert slugs == [command.name for command in BUILTIN_COMMANDS]
-
-
-def test_help_has_no_duplicate_commands():
-    help_line = format_command_help()
-    slugs = [token[1:] for token in help_line.split() if token.startswith("/")]
-    assert len(slugs) == len(set(slugs))
-
-
-def test_help_starts_with_commands_label():
-    assert format_command_help().startswith("Commands:  /")

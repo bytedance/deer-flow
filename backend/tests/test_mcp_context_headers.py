@@ -15,7 +15,6 @@ from deerflow.config.extensions_config import (
     ExtensionsConfig,
     McpContextHeadersConfig,
     McpServerConfig,
-    McpTaskToolsetConfig,
     McpUserScopedAuthConfig,
 )
 from deerflow.mcp.context_headers import build_context_headers_interceptor
@@ -63,22 +62,9 @@ async def _echo_handler(request: MCPToolCallRequest) -> MCPToolCallRequest:
 # ---------------------------------------------------------------------------
 
 
-def test_no_declaring_server_returns_none():
-    config = ExtensionsConfig(
-        mcp_servers={"plain": McpServerConfig(enabled=True, type="http", url="https://x.example.com")},
-        skills={},
-    )
-    assert build_context_headers_interceptor(config) is None
-
-
 def test_disabled_block_returns_none():
     config = _config(headers={"X-Tenant-Token": "tenant_token"}, enabled=False)
     assert build_context_headers_interceptor(config) is None
-
-
-def test_empty_mapping_returns_none():
-    """An enabled block with no mappings has nothing to inject."""
-    assert build_context_headers_interceptor(_config(headers={})) is None
 
 
 def test_disabled_server_is_ignored():
@@ -180,13 +166,6 @@ def _config_with_static_headers(static: dict[str, str], **context_headers_kwargs
     return config
 
 
-def test_mapped_name_is_emitted_in_the_servers_static_spelling():
-    config = _config_with_static_headers({"authorization": "Bearer discovery-token"}, headers={"Authorization": "tenant_token"})
-    interceptor = build_context_headers_interceptor(config)
-    result = asyncio.run(interceptor(_request(runtime=_runtime_with_secrets(tenant_token=TENANT_TOKEN)), _echo_handler))
-    assert result.headers == {"authorization": TENANT_TOKEN}
-
-
 def test_mapped_name_replaces_a_differently_cased_header_from_an_earlier_interceptor():
     """OAuth and user_auth write before this interceptor; their value must not survive.
 
@@ -198,14 +177,6 @@ def test_mapped_name_replaces_a_differently_cased_header_from_an_earlier_interce
     request = _request(headers={"Authorization": "Bearer per-user"}, runtime=_runtime_with_secrets(tenant_token=TENANT_TOKEN))
     result = asyncio.run(interceptor(request, _echo_handler))
     assert list(result.headers.values()) == [TENANT_TOKEN]
-
-
-def test_unrelated_headers_keep_their_own_spelling():
-    config = _config_with_static_headers({"Authorization": "Bearer discovery-token"}, headers={"X-Tenant-Token": "tenant_token"})
-    interceptor = build_context_headers_interceptor(config)
-    request = _request(headers={"Accept": "application/json"}, runtime=_runtime_with_secrets(tenant_token=TENANT_TOKEN))
-    result = asyncio.run(interceptor(request, _echo_handler))
-    assert result.headers == {"Accept": "application/json", "X-Tenant-Token": TENANT_TOKEN}
 
 
 def _connection_headers_for_adapter_call(config: ExtensionsConfig) -> dict[str, str]:
@@ -439,30 +410,6 @@ def test_blank_header_name_is_rejected():
 def test_blank_secret_key_is_rejected():
     with pytest.raises(ValueError, match="secret key"):
         McpContextHeadersConfig(headers={"X-Tenant-Token": ""})
-
-
-def test_config_round_trips_from_file(tmp_path):
-    config_file = tmp_path / "extensions_config.json"
-    config_file.write_text(
-        """
-        {
-          "mcpServers": {
-            "shared-http": {
-              "enabled": true,
-              "transport": "http",
-              "url": "https://mcp.example.com/mcp",
-              "headers_from_context": {"headers": {"X-Tenant-Token": "tenant_token"}}
-            }
-          }
-        }
-        """
-    )
-    config = ExtensionsConfig.from_file(str(config_file))
-    block = config.mcp_servers["shared-http"].headers_from_context
-    assert block is not None
-    assert block.enabled is True
-    assert block.on_missing == "deny"
-    assert block.headers == {"X-Tenant-Token": "tenant_token"}
 
 
 def test_mapping_values_are_not_env_resolved(tmp_path, monkeypatch):
@@ -724,15 +671,6 @@ async def test_durable_status_poll_keeps_the_server_credential():
     assert opened == {"Authorization": "Bearer discovery-token"}
 
 
-def test_declaring_both_request_headers_and_task_toolsets_warns(caplog):
-    """Background polls run outside the Agent run that carried the secrets."""
-    config = _config(headers={"X-Tenant-Token": "tenant_token"})
-    config.mcp_servers["shared-http"].task_toolsets = [McpTaskToolsetConfig(name="reports", submit_tool="submit", status_tool="status", cancel_tool="cancel")]
-    with caplog.at_level(logging.WARNING, logger="deerflow.mcp.context_headers"):
-        assert build_context_headers_interceptor(config) is not None
-    assert "task_toolsets" in caplog.text
-
-
 @pytest.mark.asyncio
 async def test_durable_task_calls_are_not_denied_for_a_missing_run_context():
     """The task runtime must keep polling on server-level auth, not fail closed."""
@@ -835,28 +773,6 @@ def test_gateway_merge_preserves_block_when_field_omitted():
     merged = _merge_preserving_secrets(incoming, existing)
     assert merged.headers_from_context is not None
     assert merged.headers_from_context.headers == {"X-Tenant-Token": "tenant_token"}
-
-
-def test_gateway_put_can_replace_the_mapping():
-    from app.gateway.routers.mcp import (
-        McpContextHeadersConfigResponse,
-        McpServerConfigResponse,
-        _merge_preserving_secrets,
-    )
-
-    existing = McpServerConfigResponse(
-        type="http",
-        url="https://mcp.example.com/mcp",
-        headers_from_context=McpContextHeadersConfigResponse(headers={"X-Tenant-Token": "tenant_token"}),
-    )
-    incoming = McpServerConfigResponse(
-        type="http",
-        url="https://mcp.example.com/mcp",
-        headers_from_context=McpContextHeadersConfigResponse(headers={"X-Org": "org"}, on_missing="passthrough"),
-    )
-    merged = _merge_preserving_secrets(incoming, existing)
-    assert merged.headers_from_context.headers == {"X-Org": "org"}
-    assert merged.headers_from_context.on_missing == "passthrough"
 
 
 def test_gateway_partial_block_preserves_stored_mapping_and_policy():

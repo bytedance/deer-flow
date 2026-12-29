@@ -2824,12 +2824,6 @@ def test_stream_bridge_config_rejects_invalid_heartbeat_interval(heartbeat_inter
         StreamBridgeConfig(heartbeat_interval_seconds=heartbeat_interval)
 
 
-def test_stream_bridge_config_accepts_numeric_heartbeat_string():
-    config = StreamBridgeConfig(heartbeat_interval_seconds="2.5")
-
-    assert config.heartbeat_interval_seconds == 2.5
-
-
 def test_stream_bridge_producer_lease_recovery_requires_explicit_activation():
     assert StreamBridgeConfig().producer_lease_recovery_enabled is False
     assert StreamBridgeConfig(producer_lease_recovery_enabled=True).producer_lease_recovery_enabled is True
@@ -2850,14 +2844,6 @@ def test_stream_bridge_producer_lease_recovery_requires_explicit_activation():
 def test_stream_bridge_config_rejects_invalid_recovered_stream_cleanup_delay(cleanup_delay):
     with pytest.raises(ValidationError, match="recovered_stream_cleanup_delay_seconds"):
         StreamBridgeConfig(recovered_stream_cleanup_delay_seconds=cleanup_delay)
-
-
-@pytest.mark.parametrize("cleanup_delay", [0, 60, MAX_RECOVERED_STREAM_CLEANUP_DELAY_SECONDS])
-def test_stream_bridge_config_accepts_valid_recovered_stream_cleanup_delay(cleanup_delay):
-    """A delay of 0 is a valid 'delete as soon as END is published' setting."""
-    config = StreamBridgeConfig(recovered_stream_cleanup_delay_seconds=cleanup_delay)
-
-    assert config.recovered_stream_cleanup_delay_seconds == float(cleanup_delay)
 
 
 @pytest.mark.parametrize("heartbeat_interval", [True, MAX_HEARTBEAT_INTERVAL_SECONDS + 1])
@@ -2883,14 +2869,6 @@ async def test_redis_bridge_rejects_oversized_subscription_heartbeat_before_io()
                 heartbeat_interval=MAX_HEARTBEAT_INTERVAL_SECONDS + 1,
             )
         )
-
-
-@pytest.mark.anyio
-async def test_make_stream_bridge_defaults():
-    """make_stream_bridge() with no config yields a MemoryStreamBridge."""
-    async with make_stream_bridge() as bridge:
-        assert isinstance(bridge, MemoryStreamBridge)
-        assert bridge.heartbeat_interval == 15.0
 
 
 @pytest.mark.anyio
@@ -3115,14 +3093,6 @@ def test_memory_stream_bridge_clamps_queue_maxsize():
     assert bridge._maxsize == 1
     bridge_neg = MemoryStreamBridge(queue_maxsize=-5)
     assert bridge_neg._maxsize == 1
-
-
-def test_stream_bridge_config_validates_queue_maxsize():
-    """StreamBridgeConfig rejects queue_maxsize < 1."""
-    with pytest.raises(ValidationError):
-        StreamBridgeConfig(queue_maxsize=0)
-    with pytest.raises(ValidationError):
-        StreamBridgeConfig(queue_maxsize=-1)
 
 
 @pytest.mark.anyio

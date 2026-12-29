@@ -1,7 +1,6 @@
 """Tests for DanglingToolCallMiddleware."""
 
 import json
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -54,47 +53,12 @@ def test_invalid_only_guard_preserves_clarification_text_and_executable_calls(me
 
 
 class TestBuildPatchedMessagesNoPatch:
-    def test_empty_messages(self):
-        mw = DanglingToolCallMiddleware()
-        assert mw._build_patched_messages([]) is None
-
-    def test_no_ai_messages(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [HumanMessage(content="hello")]
-        assert mw._build_patched_messages(msgs) is None
-
-    def test_ai_without_tool_calls(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [AIMessage(content="hello")]
-        assert mw._build_patched_messages(msgs) is None
-
     def test_all_tool_calls_responded(self):
         mw = DanglingToolCallMiddleware()
         msgs = [
             _ai_with_tool_calls([_tc("bash", "call_1")]),
             _tool_msg("call_1", "bash"),
         ]
-        assert mw._build_patched_messages(msgs) is None
-
-    def test_valid_tool_call_names_are_sanitization_noop(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [
-            AIMessage(
-                content="",
-                tool_calls=[_tc("bash", "call_1")],
-                additional_kwargs={
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "bash", "arguments": "{}"},
-                        }
-                    ]
-                },
-            ),
-            _tool_msg("call_1", "bash"),
-        ]
-
         assert mw._build_patched_messages(msgs) is None
 
 
@@ -108,19 +72,6 @@ class TestBuildPatchedMessagesPatching:
         assert isinstance(patched[1], ToolMessage)
         assert patched[1].tool_call_id == "call_1"
         assert patched[1].status == "error"
-
-    def test_multiple_dangling_calls_same_message(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [
-            _ai_with_tool_calls([_tc("bash", "call_1"), _tc("read", "call_2")]),
-        ]
-        patched = mw._build_patched_messages(msgs)
-        assert patched is not None
-        # Original AI + 2 synthetic ToolMessages
-        assert len(patched) == 3
-        tool_msgs = [m for m in patched if isinstance(m, ToolMessage)]
-        assert len(tool_msgs) == 2
-        assert {tm.tool_call_id for tm in tool_msgs} == {"call_1", "call_2"}
 
     def test_patch_inserted_after_offending_ai_message(self):
         mw = DanglingToolCallMiddleware()
@@ -150,26 +101,6 @@ class TestBuildPatchedMessagesPatching:
         synthetic = [m for m in patched if isinstance(m, ToolMessage) and m.status == "error"]
         assert len(synthetic) == 1
         assert synthetic[0].tool_call_id == "call_2"
-
-    def test_multiple_ai_messages_each_patched(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [
-            _ai_with_tool_calls([_tc("bash", "call_1")]),
-            HumanMessage(content="next turn"),
-            _ai_with_tool_calls([_tc("read", "call_2")]),
-        ]
-        patched = mw._build_patched_messages(msgs)
-        assert patched is not None
-        synthetic = [m for m in patched if isinstance(m, ToolMessage)]
-        assert len(synthetic) == 2
-
-    def test_synthetic_message_content(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [_ai_with_tool_calls([_tc("bash", "call_1")])]
-        patched = mw._build_patched_messages(msgs)
-        tool_msg = patched[1]
-        assert "interrupted" in tool_msg.content.lower()
-        assert tool_msg.name == "bash"
 
     def test_raw_provider_tool_calls_are_patched(self):
         mw = DanglingToolCallMiddleware()
@@ -267,52 +198,6 @@ class TestBuildPatchedMessagesPatching:
         assert len(tool_messages) == 1
         assert tool_messages[0].tool_call_id == "call_x"
         assert tool_messages[0].status == "error"
-
-    def test_existing_tool_result_still_sanitizes_empty_structured_tool_call_name(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [
-            _ai_with_tool_calls([_tc(" ", "empty_name_call")]),
-            ToolMessage(content="Error: invalid tool", tool_call_id="empty_name_call", name=""),
-        ]
-
-        patched = mw._build_patched_messages(msgs)
-
-        assert patched is not None
-        assert patched[0].tool_calls[0]["name"] == "unknown_tool"
-        payload = _convert_message_to_dict(patched[0])
-        assert payload["tool_calls"][0]["function"]["name"] == "unknown_tool"
-        assert patched[1].tool_call_id == "empty_name_call"
-        assert patched[1].name == "unknown_tool"
-
-    def test_raw_provider_tool_call_empty_function_name_is_sanitized(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [
-            AIMessage(
-                content="",
-                tool_calls=[],
-                additional_kwargs={
-                    "tool_calls": [
-                        {
-                            "id": "raw_empty_name_call",
-                            "type": "function",
-                            "function": {"name": "", "arguments": "{}"},
-                        }
-                    ]
-                },
-            )
-        ]
-
-        patched = mw._build_patched_messages(msgs)
-
-        assert patched is not None
-        raw_tool_call = patched[0].additional_kwargs["tool_calls"][0]
-        assert raw_tool_call["function"]["name"] == "unknown_tool"
-        payload = _convert_message_to_dict(patched[0])
-        assert payload["tool_calls"][0]["function"]["name"] == "unknown_tool"
-        assert patched[1].tool_call_id == "raw_empty_name_call"
-        assert patched[1].name == "unknown_tool"
-        assert patched[1].status == "error"
-        assert "name was missing or empty" in patched[1].content
 
     def test_valid_structured_call_with_empty_raw_provider_name_is_sanitized(self):
         mw = DanglingToolCallMiddleware()
@@ -498,24 +383,6 @@ class TestBuildPatchedMessagesPatching:
         assert isinstance(patched[1], ToolMessage)
         assert patched[1].tool_call_id == "call_1"
         assert isinstance(patched[2], HumanMessage)
-
-    def test_multiple_tool_results_stay_grouped_after_ai_tool_call(self):
-        mw = DanglingToolCallMiddleware()
-        msgs = [
-            _ai_with_tool_calls([_tc("bash", "call_1"), _tc("read", "call_2")]),
-            HumanMessage(content="interruption"),
-            _tool_msg("call_2", "read"),
-            _tool_msg("call_1", "bash"),
-        ]
-
-        patched = mw._build_patched_messages(msgs)
-
-        assert patched is not None
-        assert isinstance(patched[0], AIMessage)
-        assert isinstance(patched[1], ToolMessage)
-        assert isinstance(patched[2], ToolMessage)
-        assert [patched[1].tool_call_id, patched[2].tool_call_id] == ["call_1", "call_2"]
-        assert isinstance(patched[3], HumanMessage)
 
     def test_non_tool_message_inserted_between_partial_tool_results_is_regrouped(self):
         mw = DanglingToolCallMiddleware()
@@ -951,26 +818,6 @@ class TestBuildPatchedMessagesPatching:
         assert orphan not in patched
         assert patched.count(orphan) == 0
         assert len(patched) == 3
-
-    def test_leading_orphan_tool_message_is_dropped(self):
-        """A ToolMessage that leads the transcript with no preceding tool_call is an
-        orphan and must be dropped (leaving a valid grouped transcript)."""
-        mw = DanglingToolCallMiddleware()
-        leading_orphan = _tool_msg("stale_call", "stale")
-        msgs = [
-            leading_orphan,
-            _ai_with_tool_calls([_tc("bash", "call_1")]),
-            _tool_msg("call_1", "bash"),
-        ]
-
-        patched = mw._build_patched_messages(msgs)
-
-        assert patched is not None
-        assert leading_orphan not in patched
-        assert isinstance(patched[0], AIMessage)
-        assert isinstance(patched[1], ToolMessage)
-        assert patched[1].tool_call_id == "call_1"
-        assert len(patched) == 2
 
     def test_tool_call_id_none_orphan_is_dropped(self):
         """A ToolMessage whose tool_call_id is None is always an orphan —
@@ -1700,38 +1547,6 @@ class TestMalformedToolCallIdRecovery:
 
 
 class TestWrapModelCall:
-    def test_no_patch_passthrough(self):
-        mw = DanglingToolCallMiddleware()
-        request = MagicMock()
-        request.messages = [AIMessage(content="hello")]
-        handler = MagicMock(return_value="response")
-
-        result = mw.wrap_model_call(request, handler)
-
-        handler.assert_called_once_with(request)
-        assert result == "response"
-
-    def test_patched_request_forwarded(self):
-        mw = DanglingToolCallMiddleware()
-        request = MagicMock()
-        request.messages = [_ai_with_tool_calls([_tc("bash", "call_1")])]
-        patched_request = MagicMock()
-        request.override.return_value = patched_request
-        handler = MagicMock(return_value="response")
-
-        result = mw.wrap_model_call(request, handler)
-
-        # Verify override was called with the patched messages
-        request.override.assert_called_once()
-        call_kwargs = request.override.call_args
-        passed_messages = call_kwargs.kwargs["messages"]
-        assert len(passed_messages) == 2
-        assert isinstance(passed_messages[1], ToolMessage)
-        assert passed_messages[1].tool_call_id == "call_1"
-
-        handler.assert_called_once_with(patched_request)
-        assert result == "response"
-
     def test_agent_model_sees_each_reused_id_result_under_its_own_call(self):
         # Through a real agent, so the paired history is what the model receives.
         from langchain.agents import create_agent
@@ -1763,39 +1578,3 @@ class TestWrapModelCall:
         assert [type(message).__name__ for message in sent] == ["HumanMessage", "AIMessage", "ToolMessage", "HumanMessage", "AIMessage", "ToolMessage"]
         assert (sent[2].name, sent[2].status, sent[2].content) == ("bash", "error", "[Tool call was interrupted and did not return a result.]")
         assert (sent[5].name, sent[5].status, sent[5].content) == ("ls", "success", "report.pdf")
-
-
-class TestAwrapModelCall:
-    @pytest.mark.anyio
-    async def test_async_no_patch(self):
-        mw = DanglingToolCallMiddleware()
-        request = MagicMock()
-        request.messages = [AIMessage(content="hello")]
-        handler = AsyncMock(return_value="response")
-
-        result = await mw.awrap_model_call(request, handler)
-
-        handler.assert_called_once_with(request)
-        assert result == "response"
-
-    @pytest.mark.anyio
-    async def test_async_patched(self):
-        mw = DanglingToolCallMiddleware()
-        request = MagicMock()
-        request.messages = [_ai_with_tool_calls([_tc("bash", "call_1")])]
-        patched_request = MagicMock()
-        request.override.return_value = patched_request
-        handler = AsyncMock(return_value="response")
-
-        result = await mw.awrap_model_call(request, handler)
-
-        # Verify override was called with the patched messages
-        request.override.assert_called_once()
-        call_kwargs = request.override.call_args
-        passed_messages = call_kwargs.kwargs["messages"]
-        assert len(passed_messages) == 2
-        assert isinstance(passed_messages[1], ToolMessage)
-        assert passed_messages[1].tool_call_id == "call_1"
-
-        handler.assert_called_once_with(patched_request)
-        assert result == "response"

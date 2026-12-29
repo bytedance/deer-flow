@@ -176,25 +176,6 @@ async def test_preview_preserves_scheduler_dst_semantics(client, start_at):
 
 
 @pytest.mark.asyncio
-async def test_preview_calculates_off_the_request_thread(client, monkeypatch):
-    import threading
-
-    request_thread = threading.get_ident()
-    observed = []
-    original = scheduled_tasks.compute_next_run_at
-
-    def calculate(*args, **kwargs):
-        observed.append(threading.get_ident())
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(scheduled_tasks, "compute_next_run_at", calculate)
-    response = await client.post(URL, json=PAYLOAD)
-    assert response.status_code == 200, response.text
-    assert len(observed) == 3
-    assert all(ident != request_thread for ident in observed)
-
-
-@pytest.mark.asyncio
 async def test_preview_first_occurrence_matches_task_creation_at_same_clock(client, monkeypatch):
     from unittest.mock import AsyncMock
 

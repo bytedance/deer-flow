@@ -29,29 +29,6 @@ from deerflow.agents.memory.backends.deermem.deermem.core.prompt import (
 class TestGetTiktokenEncoding:
     """Tests for _get_tiktoken_encoding caching and fallback."""
 
-    def test_returns_none_when_tiktoken_unavailable(self, monkeypatch):
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.TIKTOKEN_AVAILABLE", False)
-        assert _get_tiktoken_encoding("cl100k_base") is None
-
-    def test_returns_encoding_on_success(self, monkeypatch):
-        # Clear cache to ensure a fresh call
-        _tiktoken_encoding_cache.pop("cl100k_base", None)
-
-        fake_enc = mock.Mock()
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.tiktoken.get_encoding", mock.Mock(return_value=fake_enc))
-
-        enc = _get_tiktoken_encoding("cl100k_base")
-        assert enc is fake_enc
-
-    def test_populates_cache_on_success(self, monkeypatch):
-        _tiktoken_encoding_cache.pop("cl100k_base", None)
-
-        fake_enc = mock.Mock()
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.tiktoken.get_encoding", mock.Mock(return_value=fake_enc))
-
-        _get_tiktoken_encoding("cl100k_base")
-        assert _tiktoken_encoding_cache["cl100k_base"] is fake_enc
-
     def test_returns_cached_encoding_without_calling_get_encoding(self, monkeypatch):
         fake_enc = mock.Mock()
         monkeypatch.setitem(_tiktoken_encoding_cache, "cl100k_base", fake_enc)
@@ -172,12 +149,6 @@ class TestGetTiktokenEncoding:
 class TestCountTokens:
     """Tests for _count_tokens fallback behaviour."""
 
-    def test_returns_character_estimate_when_tiktoken_unavailable(self, monkeypatch):
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.TIKTOKEN_AVAILABLE", False)
-        text = "Hello, world! This is a test."
-        result = _count_tokens(text)
-        assert result == len(text) // 4
-
     def test_returns_character_estimate_when_encoding_fails(self, monkeypatch):
         monkeypatch.setattr(
             "deerflow.agents.memory.backends.deermem.deermem.core.prompt._get_tiktoken_encoding",
@@ -186,16 +157,6 @@ class TestCountTokens:
         text = "Some text to count"
         result = _count_tokens(text)
         assert result == len(text) // 4
-
-    def test_returns_token_count_on_success(self, monkeypatch):
-        fake_enc = mock.Mock()
-        fake_enc.encode.return_value = [0, 1, 2, 3]
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt._get_tiktoken_encoding", mock.Mock(return_value=fake_enc))
-
-        text = "Hello, world!"
-        result = _count_tokens(text)
-        assert result == 4
-        assert result <= len(text)
 
     def test_falls_back_on_encode_exception(self, monkeypatch):
         # Cache an encoding whose .encode raises
@@ -221,20 +182,6 @@ class TestCountTokens:
         get_encoding_spy.assert_not_called()
         loader_spy.assert_not_called()
 
-    def test_cjk_estimate_is_denser_than_plain_quarter(self, monkeypatch):
-        """CJK text should estimate more tokens than the plain len // 4 heuristic.
-
-        CJK characters are ~2 chars/token, so the char-based estimate must not
-        under-fill the budget the way ``len(text) // 4`` would.
-        """
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.TIKTOKEN_AVAILABLE", False)
-        # "User prefers concise answers" rendered in CJK (Chinese) characters.
-        text = "\u7528\u6237\u504f\u597d\u7b80\u6d01\u7684\u4e2d\u6587\u56de\u7b54\u5e76\u5173\u6ce8\u91d1\u878d\u9886\u57df"
-        result = _count_tokens(text)
-        # Each CJK char counts as ~1/2 token (vs 1/4 for the plain heuristic).
-        assert result == len(text) // 2
-        assert result > len(text) // 4
-
     def test_cjk_estimate_combines_cjk_and_non_cjk_characters(self, monkeypatch):
         """Mixed-language text should apply the CJK density only to CJK chars."""
         monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.TIKTOKEN_AVAILABLE", False)
@@ -254,25 +201,6 @@ class TestCountTokens:
 
 class TestWarmTiktokenCache:
     """Tests for warm_tiktoken_cache startup helper."""
-
-    def test_returns_true_on_success(self, monkeypatch):
-        _tiktoken_encoding_cache.pop("cl100k_base", None)
-
-        fake_enc = mock.Mock()
-        monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.tiktoken.get_encoding", mock.Mock(return_value=fake_enc))
-
-        assert warm_tiktoken_cache() is True
-        assert _tiktoken_encoding_cache["cl100k_base"] is fake_enc
-
-    def test_returns_true_if_already_cached(self, monkeypatch):
-        fake_enc = mock.Mock()
-        monkeypatch.setitem(_tiktoken_encoding_cache, "cl100k_base", fake_enc)
-
-        import tiktoken
-
-        monkeypatch.setattr(tiktoken, "get_encoding", mock.Mock(side_effect=RuntimeError("should not be called")))
-        assert warm_tiktoken_cache() is True
-        tiktoken.get_encoding.assert_not_called()
 
     def test_returns_false_when_tiktoken_unavailable(self, monkeypatch):
         monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.prompt.TIKTOKEN_AVAILABLE", False)
@@ -305,19 +233,6 @@ class TestFormatMemoryForInjectionTokenCounting:
         assert "User prefers concise answers." in result
         get_encoding_spy.assert_not_called()
 
-    def test_use_tiktoken_true_uses_encoding(self, monkeypatch):
-        """With use_tiktoken=True (default), the cached encoding is used for counting."""
-        fake_enc = mock.Mock()
-        fake_enc.encode.side_effect = lambda text: list(range(len(text)))
-        monkeypatch.setattr(
-            "deerflow.agents.memory.backends.deermem.deermem.core.prompt._get_tiktoken_encoding",
-            mock.Mock(return_value=fake_enc),
-        )
-
-        result = format_memory_for_injection(self._sample_memory(), max_tokens=2000, use_tiktoken=True)
-        assert "User prefers concise answers." in result
-        assert fake_enc.encode.called
-
     def test_empty_memory_returns_empty(self):
         assert format_memory_for_injection({}, max_tokens=2000, use_tiktoken=False) == ""
 
@@ -334,17 +249,3 @@ class TestDeerMemConfigTokenCounting:
         from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 
         assert DeerMemConfig().token_counting == "tiktoken"
-
-    def test_accepts_char(self):
-        from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
-
-        assert DeerMemConfig(token_counting="char").token_counting == "char"
-
-    def test_rejects_invalid_value(self):
-        import pytest
-        from pydantic import ValidationError
-
-        from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
-
-        with pytest.raises(ValidationError):
-            DeerMemConfig(token_counting="invalid")

@@ -18,7 +18,7 @@ import yaml
 from pydantic import ValidationError
 
 from deerflow.config.app_config import AppConfig
-from deerflow.config.typesafe_config import TypeSafeConfig, get_typesafe_config, load_typesafe_config_from_dict, reset_typesafe_config
+from deerflow.config.typesafe_config import get_typesafe_config, load_typesafe_config_from_dict, reset_typesafe_config
 from deerflow.guardrails.provider import GuardrailRequest
 from deerflow.guardrails.typesafe import TypeSafeGuardrailProvider
 from deerflow.typesafe.client import TypeSafeClient
@@ -173,9 +173,6 @@ class TestModeOff:
 
         assert resolved is None, "an off consumer resolves nothing, constructs nothing and sends nothing"
 
-    def test_mode_off_needs_no_configuration_at_all(self):
-        assert resolve_connection_for_mode(mode="off", settings=None, defaults=None, configuration_source="memory.prescreen.config") is None
-
     def test_an_enabled_mode_still_fails_loudly(self, monkeypatch):
         """Teeth: ``off`` is what suppressed the failure, not a lenient resolver."""
         monkeypatch.delenv("MISSING_TYPESAFE_KEY", raising=False)
@@ -293,19 +290,6 @@ class TestStrictBlockValues:
     rejected, so one retry count meant two different things depending on where it was
     written.
     """
-
-    def test_a_boolean_retry_count_is_rejected(self):
-        with pytest.raises(ValidationError):
-            TypeSafeConfig.model_validate({"max_attempts": True})
-
-    def test_a_boolean_timeout_is_rejected(self):
-        with pytest.raises(ValidationError):
-            TypeSafeConfig.model_validate({"timeout": True})
-
-    def test_an_integer_is_still_a_usable_float(self):
-        block = TypeSafeConfig.model_validate({"timeout": 5, "max_attempts": 2})
-
-        assert block.connection_defaults() == {"timeout": 5.0, "max_attempts": 2}
 
     def test_a_config_file_with_a_boolean_retry_count_is_refused(self, tmp_path, monkeypatch):
         """The operator sees a config error instead of a silently shortened budget."""

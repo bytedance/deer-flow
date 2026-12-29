@@ -1,10 +1,7 @@
-from datetime import timedelta
-
 import pytest
 
 from deerflow.mcp.tasks import (
     McpTaskDriverRegistry,
-    TaskReference,
     TaskSnapshot,
     TaskStatus,
     TaskSubmission,
@@ -35,12 +32,6 @@ def test_snapshot_rejects_non_positive_poll_interval(interval):
         TaskSnapshot(status=TaskStatus.WORKING, poll_after_seconds=interval)
 
 
-def test_snapshot_keeps_valid_poll_interval_schedulable():
-    snapshot = TaskSnapshot(status=TaskStatus.WORKING, poll_after_seconds=12.5)
-    assert snapshot.poll_after_seconds == 12.5
-    assert timedelta(seconds=snapshot.poll_after_seconds) == timedelta(seconds=12.5)
-
-
 def test_submission_rejects_empty_remote_id():
     with pytest.raises(ValueError, match="remote_task_id must not be empty"):
         TaskSubmission(remote_task_id="  ", snapshot=TaskSnapshot(status=TaskStatus.SUBMITTED))
@@ -60,36 +51,6 @@ def test_task_storage_identifiers_reject_values_longer_than_the_database_columns
                 arguments={},
                 **request_kwargs,
             )
-
-
-def test_incarnation_fields_preserve_legacy_positional_construction():
-    reference_driver_data = {"status_tool": "status"}
-    reference = TaskReference(
-        "task-1",
-        "user-1",
-        "thread-1",
-        "reports",
-        "remote-1",
-        reference_driver_data,
-    )
-    assert reference.driver_data is reference_driver_data
-    assert reference.thread_incarnation is None
-
-    request_driver_data = {"submit_tool": "submit"}
-    request = TaskSubmitRequest(
-        "user-1",
-        "thread-1",
-        "run-1",
-        "call-1",
-        "reports",
-        "Generate report",
-        {},
-        request_driver_data,
-        "task-1",
-    )
-    assert request.driver_data is request_driver_data
-    assert request.local_task_id == "task-1"
-    assert request.thread_incarnation is None
 
 
 def test_driver_registry_rejects_duplicate_names():

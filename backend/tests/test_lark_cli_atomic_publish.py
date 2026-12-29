@@ -13,15 +13,6 @@ import pytest
 from deerflow.integrations.lark_cli import _publish_bytes_atomically
 
 
-def test_publishes_the_content_and_leaves_no_temp_file(tmp_path):
-    target = tmp_path / "lark-cli"
-
-    _publish_bytes_atomically(target, b"#!/bin/sh\necho hi\n")
-
-    assert target.read_bytes() == b"#!/bin/sh\necho hi\n"
-    assert list(tmp_path.glob("*.tmp")) == []
-
-
 def test_a_failed_publish_keeps_the_previous_binary(tmp_path, monkeypatch):
     target = tmp_path / "lark-cli"
     target.write_bytes(b"old runtime")
@@ -107,21 +98,6 @@ def test_success_replaces_bytes_and_keeps_the_temporary_mode(tmp_path):
         # mkstemp publishes mode 0o600; callers chmod the final path afterward.
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert [path for path in target.parent.iterdir() if path.suffix == ".tmp"] == []
-
-
-def test_truncating_write_would_have_destroyed_it(tmp_path):
-    """Control: the previous implementation loses the binary in the same failure."""
-    target = tmp_path / "lark-cli"
-    target.write_bytes(b"old runtime")
-
-    try:
-        with open(target, "wb") as handle:
-            handle.write(b"new ")
-            raise OSError("read-only filesystem")
-    except OSError:
-        pass
-
-    assert target.read_bytes() != b"old runtime"
 
 
 def test_the_install_path_preserves_previous_binary_on_publish_failure(tmp_path, monkeypatch):

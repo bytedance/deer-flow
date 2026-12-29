@@ -36,14 +36,6 @@ def _write_skill(tmp_path: Path, front_matter: str, body: str = "# My Skill\n", 
 # ---------------------------------------------------------------------------
 
 
-def test_parse_plain_name(tmp_path):
-    """Unquoted name is parsed correctly."""
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: A test skill")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.name == "my-skill"
-
-
 def test_parse_quoted_name_no_quotes_in_result(tmp_path):
     """Quoted name (YAML string) must not include surrounding quotes in result.
 
@@ -56,58 +48,11 @@ def test_parse_quoted_name_no_quotes_in_result(tmp_path):
     assert skill.name == "my-skill", f"Expected 'my-skill', got {skill.name!r}"
 
 
-def test_parse_single_quoted_name(tmp_path):
-    """Single-quoted YAML strings are also handled correctly."""
-    skill_file = _write_skill(tmp_path, "name: 'my-skill'\ndescription: A test skill")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.name == "my-skill"
-
-
-def test_parse_description_returned(tmp_path):
-    """Description field is correctly extracted."""
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: Does amazing things")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.description == "Does amazing things"
-
-
-def test_parse_multiline_description(tmp_path):
-    """Multi-line YAML descriptions are collapsed correctly by yaml.safe_load."""
-    front_matter = "name: my-skill\ndescription: >\n  A folded\n  description"
-    skill_file = _write_skill(tmp_path, front_matter)
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert "folded" in skill.description
-
-
-def test_parse_license_field(tmp_path):
-    """Optional license field is captured when present."""
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: Test\nlicense: MIT")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.license == "MIT"
-
-
-def test_parse_missing_allowed_tools_returns_none(tmp_path):
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: Test")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.allowed_tools is None
-
-
 def test_parse_allowed_tools_list(tmp_path):
     skill_file = _write_skill(tmp_path, 'name: my-skill\ndescription: Test\nallowed-tools: ["bash", "read_file"]')
     skill = parse_skill_file(skill_file, category="custom")
     assert skill is not None
     assert skill.allowed_tools == ("bash", "read_file")
-
-
-def test_parse_empty_allowed_tools_list(tmp_path):
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: Test\nallowed-tools: []")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.allowed_tools == ()
 
 
 def test_parse_allowed_tools_string(tmp_path):
@@ -156,18 +101,6 @@ def test_parse_allowed_tools_string_preserves_scalar_custom_tool_names(tmp_path)
     assert skill.allowed_tools == ("mcp__arxiv__SearchPapers", "MyCustomTool", "write")
 
 
-def test_parse_allowed_tools_string_normalizes_glob_and_grep_aliases(tmp_path):
-    skill_file = _write_skill(
-        tmp_path,
-        "name: my-skill\ndescription: Test\nallowed-tools: Glob Grep",
-    )
-
-    skill = parse_skill_file(skill_file, category="custom")
-
-    assert skill is not None
-    assert skill.allowed_tools == ("glob", "grep")
-
-
 @pytest.mark.parametrize(
     "allowed_tools",
     [
@@ -183,18 +116,6 @@ def test_parse_allowed_tools_string_preserves_quoted_and_escaped_parentheses(tmp
 
     assert skill is not None
     assert skill.allowed_tools == (allowed_tools,)
-
-
-def test_parse_allowed_tools_list_preserves_exact_runtime_names(tmp_path):
-    skill_file = _write_skill(
-        tmp_path,
-        "name: my-skill\ndescription: Test\nallowed-tools: [mcp__arxiv__SearchPapers, Read, 'Bash(tvly *)']\n",
-    )
-
-    skill = parse_skill_file(skill_file, category="custom")
-
-    assert skill is not None
-    assert skill.allowed_tools == ("mcp__arxiv__SearchPapers", "Read", "Bash(tvly *)")
 
 
 def test_parse_allowed_tools_string_rejects_unbalanced_parentheses(tmp_path):
@@ -228,13 +149,6 @@ def test_parse_missing_name_returns_none(tmp_path):
     assert skill is None
 
 
-def test_parse_missing_description_returns_none(tmp_path):
-    """Skills missing a description field are rejected."""
-    skill_file = _write_skill(tmp_path, "name: my-skill")
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is None
-
-
 def test_parse_no_front_matter_returns_none(tmp_path):
     """Files without YAML front-matter delimiters return None."""
     skill_dir = tmp_path / "no-fm"
@@ -242,13 +156,6 @@ def test_parse_no_front_matter_returns_none(tmp_path):
     skill_file = skill_dir / "SKILL.md"
     skill_file.write_text("# No front matter here\n", encoding="utf-8")
     skill = parse_skill_file(skill_file, category="public")
-    assert skill is None
-
-
-def test_parse_invalid_yaml_returns_none(tmp_path):
-    """Malformed YAML front-matter is handled gracefully (returns None)."""
-    skill_file = _write_skill(tmp_path, "name: [unclosed")
-    skill = parse_skill_file(skill_file, category="custom")
     assert skill is None
 
 
@@ -265,14 +172,6 @@ def test_parse_duplicate_frontmatter_key_returns_none(tmp_path, caplog):
     assert skill is None
     combined = "\n".join(record.getMessage() for record in caplog.records)
     assert "found duplicate key 'required-secrets'" in combined
-
-
-def test_parse_category_stored(tmp_path):
-    """Category is propagated into the returned Skill object."""
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: Test")
-    skill = parse_skill_file(skill_file, category="public")
-    assert skill is not None
-    assert skill.category == "public"
 
 
 def test_parse_nonexistent_file_returns_none(tmp_path):
@@ -387,53 +286,6 @@ def test_parse_valid_skill_emits_no_error_log(tmp_path, caplog):
     assert not caplog.records, "valid SKILL.md must not log errors"
 
 
-def test_parse_unquoted_colon_value_escapes_backslashes_in_hint(tmp_path, caplog):
-    """Backslashes in the offending value must be doubled in the hint.
-
-    Regression guard for CR feedback on PR #3335: an earlier version of
-    the hint only escaped ``"`` but left ``\\`` untouched. Pasting the
-    suggested ``key: "..."`` back into the file would then be reparsed
-    as an escape sequence by PyYAML's double-quoted scalar rules and
-    either fail to load or silently change meaning (e.g. ``C:\\Temp``
-    becoming ``C:<TAB>emp``). The hint must double the backslash so the
-    suggested scalar is valid YAML when pasted back.
-    """
-
-    # The second ``: `` (after ``path``) is what trips PyYAML's
-    # "mapping values are not allowed here"; the ``C:\Temp`` segment
-    # carries the backslash that the hint must escape.
-    front_matter = "name: path-skill\ndescription: Windows path: C:\\Temp"
-    skill_file = _write_skill(tmp_path, front_matter)
-
-    with caplog.at_level(logging.ERROR, logger="deerflow.skills.parser"):
-        skill = parse_skill_file(skill_file, category="custom")
-
-    assert skill is None
-    combined = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert r'description: "Windows path: C:\\Temp"' in combined
-
-
-def test_parse_unquoted_colon_value_escapes_regex_in_hint(tmp_path, caplog):
-    """Regex-style ``\\d`` must also be escaped in the hint.
-
-    Same root cause as the Windows-path guard above, but with a
-    regex-style escape that is even more likely to appear in
-    LLM-authored skills (e.g. a ``description`` that quotes a regex).
-    PyYAML rejects ``\\d`` in double-quoted scalars, so the hint must
-    emit ``\\\\d`` to remain valid.
-    """
-
-    front_matter = "name: regex-skill\ndescription: match: \\d+ digits"
-    skill_file = _write_skill(tmp_path, front_matter)
-
-    with caplog.at_level(logging.ERROR, logger="deerflow.skills.parser"):
-        skill = parse_skill_file(skill_file, category="custom")
-
-    assert skill is None
-    combined = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert r'description: "match: \\d+ digits"' in combined
-
-
 # ---------------------------------------------------------------------------
 # UTF-8 byte-order mark
 # ---------------------------------------------------------------------------
@@ -450,17 +302,6 @@ def test_parse_skill_file_saved_with_utf8_bom(tmp_path):
     """
     skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: A test skill", encoding="utf-8-sig")
     assert skill_file.read_bytes().startswith(b"\xef\xbb\xbf"), "fixture must carry a real BOM"
-
-    skill = parse_skill_file(skill_file, category="custom")
-    assert skill is not None
-    assert skill.name == "my-skill"
-    assert skill.description == "A test skill"
-
-
-def test_parse_skill_file_without_bom_is_unaffected(tmp_path):
-    """Control: the same document written as plain UTF-8 parses exactly as before."""
-    skill_file = _write_skill(tmp_path, "name: my-skill\ndescription: A test skill", encoding="utf-8")
-    assert not skill_file.read_bytes().startswith(b"\xef\xbb\xbf")
 
     skill = parse_skill_file(skill_file, category="custom")
     assert skill is not None

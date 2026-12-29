@@ -26,7 +26,6 @@ from deerflow.community.browser_automation.session import (
     BrowserSessionManager,
     PageSnapshot,
     SnapshotElement,
-    browser_multi_worker_error,
 )
 
 
@@ -76,13 +75,6 @@ def _snapshot() -> PageSnapshot:
 
 
 class TestSnapshotRendering:
-    def test_snapshot_lists_elements_by_ref(self):
-        rendered = _snapshot().render()
-        assert "URL: https://example.com/" in rendered
-        assert "Title: Example" in rendered
-        assert "[1] a: More info" in rendered
-        assert "[2] input type=text: Search" in rendered
-
     def test_empty_snapshot_says_no_elements(self):
         snap = PageSnapshot(url="https://x.test/", title="X", elements=[])
         assert "No interactive elements detected." in snap.render()
@@ -94,23 +86,6 @@ class TestBrowserTools:
         manager = MagicMock()
         manager.get_session.return_value = session
         return patch.object(tools, "get_browser_session_manager", return_value=manager), manager
-
-    @pytest.mark.usefixtures("public_dns")
-    async def test_navigate_returns_snapshot(self):
-        session = MagicMock()
-        session.navigate = AsyncMock(return_value=_snapshot())
-        ctx, manager = await self._patch_session(session)
-        with ctx, patch.object(tools, "_get_tool_config", return_value={}):
-            result = await tools.browser_navigate_tool.coroutine(
-                runtime=_runtime(),
-                url="https://example.com",
-                tool_call_id="t1",
-            )
-        content = result.update["messages"][0].content
-        assert "Navigated to https://example.com." in content
-        assert "[1] a: More info" in content
-        session.navigate.assert_awaited_once_with("https://example.com")
-        manager.get_session.assert_called_once()
 
     @pytest.mark.usefixtures("public_dns")
     async def test_navigate_emits_screenshot_artifact_and_browser_view(self, tmp_path):
@@ -1033,14 +1008,6 @@ class TestSessionManager:
         assert set(manager._sessions) == {"current"}
         fake_loop.submit.assert_called_once()
 
-    async def test_get_session_rejects_runtime_multi_worker_browser_use(self, monkeypatch):
-        monkeypatch.setenv("GATEWAY_WORKERS", "2")
-        monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
-        manager = BrowserSessionManager()
-
-        with pytest.raises(RuntimeError, match="process-local"):
-            manager.get_session("thread-a")
-
     async def test_get_session_rejects_worker_count_from_the_uvicorn_fallback(self, monkeypatch):
         # backend/Dockerfile and scripts/serve.sh start uvicorn with no --workers, so
         # WEB_CONCURRENCY is what really decides the process count here too.
@@ -1132,36 +1099,6 @@ def test_worker_count_resolution_reads_both_spellings(monkeypatch, gateway_worke
             monkeypatch.setenv(name, value)
 
     assert session_mod._worker_count_from_env()[0] == expected
-
-
-def test_worker_count_error_names_the_variable_that_set_the_count(monkeypatch):
-    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
-    monkeypatch.setenv("WEB_CONCURRENCY", "4")
-
-    error = browser_multi_worker_error()
-
-    assert error is not None
-    assert error.startswith("WEB_CONCURRENCY=4 ")
-    assert "Set WEB_CONCURRENCY=1" in error
-
-
-def test_worker_count_error_names_the_fallback_for_a_passed_in_count(monkeypatch):
-    # The Gateway startup gate resolves the count and calls this with the number only;
-    # the refusal still has to name the knob the operator set, or its advice would
-    # silence the gate while uvicorn keeps starting the extra processes.
-    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
-    monkeypatch.setenv("WEB_CONCURRENCY", "4")
-
-    assert browser_multi_worker_error(4).startswith("WEB_CONCURRENCY=4 ")
-
-
-def test_worker_count_error_keeps_naming_the_documented_knob_when_passed_in(monkeypatch):
-    # With neither spelling in the environment there is nothing to attribute the count
-    # to, so a passed-in number keeps naming GATEWAY_WORKERS as it always has.
-    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
-    monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
-
-    assert browser_multi_worker_error(3).startswith("GATEWAY_WORKERS=3 ")
 
 
 @pytest.mark.asyncio

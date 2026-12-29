@@ -708,13 +708,6 @@ def _init_containers(*settings: str) -> list[dict]:
     return init_containers
 
 
-def test_init_containers_keep_busybox_with_requests_and_limits_by_default() -> None:
-    for container in _init_containers():
-        assert container["image"] == "busybox:1.36"
-        assert set(container["resources"]) == {"requests", "limits"}
-        assert set(container["resources"]["limits"]) == {"cpu", "memory"}
-
-
 def test_init_containers_use_configured_image_and_resources() -> None:
     for container in _init_containers(
         "gateway.initContainers.image.repository=registry.example.com/mirror/busybox",
@@ -738,13 +731,6 @@ VOLUME_NAME = "memory-index"
 
 def _gateway_pod(documents: list[dict]) -> dict:
     return _by_kind(documents, "Deployment", "-gateway")["spec"]["template"]["spec"]
-
-
-def test_default_config_points_deermem_at_the_pod_local_index() -> None:
-    memory = _rendered_config()["memory"]
-    assert memory["backend_config"]["retrieval_index_path"] == INDEX_PATH
-    assert "storage_path" not in memory, "the legacy file-style key was dropped with a warning at every Gateway start"
-    assert "storage_path" not in memory["backend_config"], "canonical memory stays at the default root on the home volume"
 
 
 def test_gateway_template_mounts_an_empty_dir_at_the_index_path() -> None:
@@ -801,19 +787,6 @@ def test_default_config_enables_the_multi_replica_prerequisites() -> None:
     assert config["stream_bridge"]["type"] == "redis"
     assert config["run_ownership"]["heartbeat_enabled"] is True, "without a lease every peer run is reclaimed as an orphan on Pod start"
     assert config["run_events"]["backend"] == "db", "memory run events are process-local"
-
-
-def test_default_replica_count_stays_conservative_with_a_rollout_budget() -> None:
-    values = _values()
-    gateway = values["gateway"]
-    assert gateway["replicas"] == 1
-    assert gateway["multiInstance"] is None, "derived from replicas unless the operator declares it"
-    assert gateway["strategy"]["type"] == "RollingUpdate"
-    assert gateway["strategy"]["rollingUpdate"]["maxUnavailable"] == 0
-    assert gateway["strategy"]["rollingUpdate"]["maxSurge"] == 1
-    assert gateway["podDisruptionBudget"]["enabled"] is True
-    assert gateway["podDisruptionBudget"]["minAvailable"] == 1
-    assert values["existingAppSecret"] == ""
 
 
 def test_termination_grace_period_covers_the_shutdown_work() -> None:
@@ -1018,12 +991,6 @@ def _provisioner_env(documents: list[dict]) -> dict[str, dict]:
     deployment = next(document for document in documents if document.get("kind") == "Deployment" and document["metadata"]["name"].endswith("-provisioner"))
     container = next(item for item in deployment["spec"]["template"]["spec"]["containers"] if item["name"] == "provisioner")
     return {item["name"]: item for item in container.get("env", [])}
-
-
-def test_values_declare_both_lark_cli_image_keys_as_empty() -> None:
-    provisioner = yaml.safe_load(VALUES.read_text(encoding="utf-8"))["provisioner"]
-    assert provisioner["larkCliInitImage"] == ""
-    assert provisioner["larkCliBrokerImage"] == ""
 
 
 def test_default_chart_omits_both_lark_cli_image_env_vars() -> None:

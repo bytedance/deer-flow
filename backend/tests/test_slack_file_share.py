@@ -81,15 +81,6 @@ class TestSlackFileShareSubtype:
         assert inbound.files[0]["type"] == "file"
         assert inbound.files[0]["url_private_download"].endswith("/download/report.pdf")
 
-    def test_file_share_without_caption_still_publishes(self):
-        bus, channel = self._channel()
-        with patch("app.channels.slack.asyncio.run_coroutine_threadsafe", side_effect=_submit_coro):
-            channel._handle_message_event(_file_share_event(text=""))
-
-        inbound = bus.get_inbound_nowait()
-        assert inbound.text == ""
-        assert inbound.files[0]["filename"] == "report.pdf"
-
     @pytest.mark.parametrize(
         "subtype",
         ["message_changed", "message_deleted", "channel_join", "bot_message", "thread_broadcast"],

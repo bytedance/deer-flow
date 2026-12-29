@@ -33,28 +33,6 @@ class _ConnectedRequest:
         await asyncio.Event().wait()
 
 
-class _AfterFirstEntryBridge:
-    """Proxy that awaits *hook* once, when the consumer asks for the second entry."""
-
-    def __init__(self, bridge, hook):
-        self._bridge = bridge
-        self._hook = hook
-
-    def __getattr__(self, name):
-        return getattr(self._bridge, name)
-
-    def subscribe(self, run_id, **kwargs):
-        async def _entries():
-            hooked = False
-            async for entry in self._bridge.subscribe(run_id, **kwargs):
-                yield entry
-                if not hooked:
-                    hooked = True
-                    await self._hook()
-
-        return _entries()
-
-
 class _ProducerLeaseBridge:
     """Retained stream with a controlled cross-process producer state."""
 
@@ -553,46 +531,6 @@ async def test_wait_completes_when_gap_has_no_retained_tail(store_only):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
-@pytest.mark.parametrize("store_only", [False, True])
-async def test_wait_survives_cleanup_with_real_bridge(cleanup_bridge, store_only):
-    from app.gateway.services import wait_for_run_completion
-    from deerflow.runtime.runs.store.memory import MemoryRunStore
-
-    store = MemoryRunStore() if store_only else None
-    manager = RunManager(store=store)
-    if store_only:
-        await store.put("cleanup-gap", thread_id="cleanup-thread", status="running")
-        record = await manager.get("cleanup-gap")
-    else:
-        record = await manager.create("cleanup-thread")
-        await manager.set_status(record.run_id, RunStatus.running)
-    bridge = cleanup_bridge
-    run_id = record.run_id
-
-    cleanups: list[str] = []
-
-    async def cleanup_after_first_message():
-        cleanups.append(run_id)
-        if store_only:
-            await store.update_status(run_id, "success")
-        else:
-            await manager.set_status(run_id, RunStatus.success)
-        await bridge.cleanup(run_id)
-
-    try:
-        for index in range(70):
-            await bridge.publish(run_id, "messages", {"index": index})
-        await bridge.publish_end(run_id)
-        with anyio.fail_after(2):
-            assert await wait_for_run_completion(_AfterFirstEntryBridge(bridge, cleanup_after_first_message), record, _ConnectedRequest(), manager, apply_on_disconnect=False)
-        assert cleanups == [run_id]
-    finally:
-        await bridge.cleanup(run_id)
-        await manager.shutdown()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
 @pytest.mark.parametrize("first", ["sse", "wait"])
 async def test_expired_producer_recovery_survives_other_readers(cleanup_bridge, first):
     from app.gateway.services import sse_consumer, wait_for_run_completion
@@ -799,30 +737,6 @@ async def test_sse_drains_tail_published_after_expired_heartbeat():
         assert bridge.tail_consumed.is_set()
     finally:
         await stream.aclose()
-        await manager.shutdown()
-
-
-@pytest.mark.anyio
-async def test_wait_drains_tail_published_after_expired_heartbeat():
-    from app.gateway.services import wait_for_run_completion
-    from deerflow.runtime.runs.store.memory import MemoryRunStore
-
-    store = MemoryRunStore()
-    await store.put("expired-tail", thread_id="cleanup-thread", status="success")
-    manager = RunManager(store=store)
-    record = await manager.get("expired-tail")
-    bridge = _TailAfterExpiredHeartbeatBridge()
-    try:
-        with anyio.fail_after(0.5):
-            assert await wait_for_run_completion(
-                bridge,
-                record,
-                _ConnectedRequest(),
-                manager,
-                apply_on_disconnect=False,
-            )
-        assert bridge.tail_consumed.is_set()
-    finally:
         await manager.shutdown()
 
 

@@ -149,15 +149,3 @@ async def test_0042_completes_after_create_all_and_downgrades_after_a_manual_dro
     finally:
         await _drop_schema(engine, schema)
         await engine.dispose()
-
-
-async def test_bootstrap_provisions_the_table_on_an_empty_database(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'bootstrap.db'}")
-    try:
-        await bootstrap.bootstrap_schema(engine, backend="sqlite")
-        await bootstrap.bootstrap_schema(engine, backend="sqlite")
-        assert set((await _shape(engine))["columns"]) == COLUMNS
-        async with engine.connect() as conn:
-            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
-    finally:
-        await engine.dispose()

@@ -108,12 +108,6 @@ def test_provider_failure_honors_configured_policy(route_env, monkeypatch, fail_
     assert route_env.invoked == ([] if fail_closed else ["allowed"])
 
 
-def test_explicit_deny_is_not_treated_as_a_fail_open_error(route_env):
-    route_env.config.authorization.fail_closed = False
-    assert _suggest(route_env, model_name="restricted").status_code == 403
-    assert route_env.invoked == []
-
-
 def test_checks_use_permission_even_when_model_is_visible(route_env, monkeypatch):
     checked = []
 

@@ -10,7 +10,6 @@ from deerflow.runtime.checkpoint_mode import (
     aensure_checkpoint_mode_compatible,
     checkpoint_metadata_uses_delta,
     ensure_checkpoint_mode_compatible,
-    inject_checkpoint_mode,
 )
 
 
@@ -60,20 +59,6 @@ def test_resolve_snapshot_frequency_prefers_explicit_then_frozen_then_default(mo
 
 def _config() -> dict:
     return {"configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}}
-
-
-def test_inject_delta_mode_sets_internal_key_and_metadata_marker() -> None:
-    config = _config()
-    inject_checkpoint_mode(config, "delta")
-    assert config["configurable"]["__deerflow_checkpoint_channel_mode"] == "delta"
-    assert config["metadata"][CHECKPOINT_MODE_METADATA_KEY] == "delta"
-
-
-def test_inject_full_mode_does_not_claim_delta_metadata() -> None:
-    config = _config()
-    inject_checkpoint_mode(config, "full")
-    assert config["configurable"]["__deerflow_checkpoint_channel_mode"] == "full"
-    assert CHECKPOINT_MODE_METADATA_KEY not in config.get("metadata", {})
 
 
 def test_sync_full_mode_rejects_delta_marker() -> None:

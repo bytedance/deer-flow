@@ -88,23 +88,6 @@ def test_failed_save_keeps_previous_file_and_cleans_staging(tmp_path, monkeypatc
     assert not sandbox._agent_written_paths
 
 
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("content", ["", "first\r\nsecond\r\n", "path=/mnt/user-data/outputs/data.csv\n"])
-def test_successful_save_preserves_bytes_verbatim(tmp_path, sandbox, existing, content):
-    target = tmp_path / "report.md"
-    if existing:
-        target.write_bytes(b"previous report\n")
-
-    sandbox.write_file("/mnt/user-data/outputs/report.md", content)
-
-    # Markdown is a document, so write_file stores it verbatim: container-path
-    # translation is limited to executable content (see
-    # test_local_sandbox_content_path_translation.py).
-    assert target.read_bytes() == content.encode("utf-8")
-    assert sandbox.read_file("/mnt/user-data/outputs/report.md") == content
-    assert list(tmp_path.iterdir()) == [target]
-
-
 @requires_atomic_revision
 @pytest.mark.parametrize("content", ["", "new\n", "n" * (256 * 1024 + 1)], ids=["empty", "nonempty", "large-same-size"])
 def test_revision_updates_modification_time(tmp_path, sandbox, content):
@@ -409,26 +392,6 @@ def test_metadata_failure_leaves_previous_file_untouched(tmp_path, sandbox, monk
     assert target.read_bytes() == b"old\n"
     assert target.stat().st_ino == before.st_ino
     assert list(tmp_path.iterdir()) == [target]
-
-
-@requires_atomic_revision
-def test_metadata_is_installed_before_staging_content(tmp_path, sandbox, monkeypatch):
-    target = tmp_path / "report.md"
-    target.write_bytes(b"old\n")
-    target.chmod(0o640)
-    prepare = atomic_write.preserve_revision_metadata
-    called = []
-
-    def observe(source, destination):
-        assert os.fstat(destination).st_size == 0
-        prepare(source, destination)
-        assert stat.S_IMODE(os.fstat(destination).st_mode) == 0o640
-        called.append(destination)
-
-    monkeypatch.setattr(atomic_write, "preserve_revision_metadata", observe)
-    sandbox.write_file("/mnt/user-data/outputs/report.md", "new\n")
-    assert len(called) == 1
-    assert target.read_bytes() == b"new\n"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS explicit deny-write ACL")

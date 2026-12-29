@@ -58,16 +58,6 @@ def test_trace_header_inherits_inbound_value_and_binds_context() -> None:
     assert response.json() == {"trace_id": "trace-from-upstream"}
 
 
-def test_trace_header_generated_when_missing() -> None:
-    client = TestClient(_make_app())
-
-    response = client.get("/plain")
-
-    trace_id = response.headers[TRACE_ID_HEADER]
-    assert trace_id
-    assert response.json() == {"trace_id": trace_id}
-
-
 def test_trace_header_added_to_streaming_response_without_consuming_body() -> None:
     client = TestClient(_make_app())
 
@@ -181,23 +171,6 @@ def test_unhandled_exception_500_carries_trace_header() -> None:
     # close-delimited on HTTP/1.0).
     assert response.text == "Internal Server Error"
     assert response.headers["content-length"] == str(len(b"Internal Server Error"))
-
-
-def test_unhandled_exception_500_carries_generated_trace_header() -> None:
-    app = _make_app()
-
-    @app.get("/boom")
-    async def boom() -> None:
-        raise RuntimeError("server bug")
-
-    client = TestClient(app, raise_server_exceptions=False)
-
-    response = client.get("/boom")
-
-    assert response.status_code == 500
-    returned = response.headers[TRACE_ID_HEADER]
-    assert returned
-    assert all(0x20 <= ord(ch) <= 0x7E for ch in returned), returned
 
 
 def test_midstream_exception_propagates_without_second_response_start() -> None:

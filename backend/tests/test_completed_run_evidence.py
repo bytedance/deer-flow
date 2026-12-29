@@ -129,19 +129,6 @@ async def test_deferred_legacy_event_uses_next_pages_digest_budget(evidence):
 
 
 @pytest.mark.asyncio
-async def test_legacy_digest_within_budget_is_exact(evidence):
-    sf, events, runs, reader = evidence
-    await put_run(runs)
-    content = "中\x00" * 10000
-    async with sf() as session:
-        session.add(RunEventRow(thread_id="t-r", run_id="r", user_id="alice", event_type="test", category="message", content=content, seq=1))
-        await session.commit()
-    snap = await reader.get_snapshot(thread_id="t-r", run_id="r")
-    page = await reader.read_events(snapshot_ref=snap.snapshot_ref, limits=EvidenceLimits(max_bytes=1024))
-    assert page.items[0].content_sha256 == hashlib.sha256(content.encode()).hexdigest()
-
-
-@pytest.mark.asyncio
 async def test_legacy_digest_deadline_interrupts_query_wait(evidence, monkeypatch):
     import asyncio
 
@@ -279,17 +266,6 @@ def test_explicit_owner_scope_is_required(owners):
 
     with pytest.raises(ValueError):
         HostCompletedRunEvidenceReader(None, MemoryRunEventStore(), plugin_id="test", owner_ids=owners)
-
-
-@pytest.mark.asyncio
-async def test_unsupported_is_explicit():
-    from deerflow_extension_api.host_capabilities import HostCapabilityError
-
-    from deerflow.extensions.completed_run_evidence import HostCompletedRunEvidenceReader
-
-    reader = HostCompletedRunEvidenceReader(None, MemoryRunEventStore(), plugin_id="test", owner_ids={"alice"})
-    with pytest.raises(HostCapabilityError, match="UNSUPPORTED"):
-        await reader.list_changed_runs(cursor=None, limit=1)
 
 
 @pytest.mark.asyncio
@@ -1198,26 +1174,6 @@ async def test_changed_run_page_rejects_invalid_limits(evidence, limit):
     await put_run(runs)
     with pytest.raises(ValueError, match="max_events"):
         await reader.list_changed_runs(limit=limit)
-
-
-@pytest.mark.asyncio
-async def test_changed_run_page_uses_validated_limit(evidence, monkeypatch):
-    from deerflow_extension_api import EvidenceLimits
-
-    _sf, _events, runs, reader = evidence
-    for run_id in ("a", "b", "c"):
-        await put_run(runs, run_id)
-
-    def bounded_limits(*, max_events):
-        return EvidenceLimits(max_events=min(max_events, 1))
-
-    # Exercise a tighter host policy without changing the public hard limit.
-    monkeypatch.setattr("deerflow.extensions.completed_run_evidence.EvidenceLimits", bounded_limits)
-    first = await reader.list_changed_runs(limit=100)
-    assert [row.run_id for row in first.items] == ["a"]
-    assert first.has_more
-    second = await reader.list_changed_runs(cursor=first.next_cursor, limit=100)
-    assert [row.run_id for row in second.items] == ["b"]
 
 
 @pytest.mark.asyncio

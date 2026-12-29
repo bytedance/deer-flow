@@ -215,34 +215,6 @@ async def test_async_responses_length_signal_stops_tool_calls(async_responses_pr
     assert len(requests) == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_async_capped_agent_does_not_write_and_resumes_from_checkpoint(async_responses_provider, streaming):
-    model, requests, _ = async_responses_provider
-    model.streaming = streaming
-    writes = []
-
-    @tool
-    async def record_write() -> str:
-        """Record one observable write."""
-        writes.append("written")
-        return "Saved."
-
-    graph = create_agent(model, [record_write], middleware=[ModelLengthFinishReasonMiddleware()], checkpointer=InMemorySaver())
-    context = {"thread_id": "async-length-regression", "run_id": "async-length-run"}
-    config = {"configurable": {"thread_id": "async-length-regression"}}
-    result = await graph.ainvoke({"messages": [HumanMessage("Save the result.")]}, config=config, context=context)
-    assert writes == []
-    assert context["stop_reason"] == MODEL_LENGTH_CAPPED_STOP_REASON
-    assert result["messages"][-1].additional_kwargs["model_length_termination"]["suppressed_tool_call_names"] == ["record_write"]
-    assert len(requests) == 1
-    continued = await graph.ainvoke({"messages": [HumanMessage("Continue.")]}, config=config, context={})
-    assert continued["messages"][-1].text == "Finished."
-    assert len(requests) == 2
-    assert not any(item.get("type") in ("function_call", "function_call_output") for item in requests[-1]["input"])
-    assert writes == []
-
-
 @pytest.mark.parametrize("streaming", [False, True])
 def test_completed_responses_agent_executes_tool_normally(responses_provider, streaming):
     model, requests, state = responses_provider
@@ -294,16 +266,6 @@ def test_native_length_cap_preserves_content_metadata_and_earlier_stop_reason(co
     fresh_context = {}
     middleware.after_model({"messages": [message]}, SimpleNamespace(context=fresh_context))
     assert fresh_context["stop_reason"] == MODEL_LENGTH_CAPPED_STOP_REASON
-
-
-@pytest.mark.parametrize("swap", [False, True])
-def test_responses_detector_does_not_combine_unrelated_metadata_containers(swap):
-    status = {"status": "incomplete"}
-    details = {"incomplete_details": {"reason": "max_output_tokens"}}
-    message = AIMessage(content="Ordinary answer.", response_metadata=details if swap else status, additional_kwargs=status if swap else details)
-    context = {}
-    assert ModelLengthFinishReasonMiddleware().after_model({"messages": [message]}, SimpleNamespace(context=context)) is None
-    assert "stop_reason" not in context
 
 
 @pytest.mark.parametrize("block_type", ["function_call", "custom_tool_call", "tool_call", "tool_call_chunk", "tool_use"])

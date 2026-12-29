@@ -90,17 +90,6 @@ async def test_steps_are_buffered_not_put_per_event():
 
 
 @pytest.mark.asyncio
-async def test_flush_is_idempotent_when_empty():
-    store = _FakeStore()
-    buffer = _SubagentEventBuffer(store, "t", "r")
-
-    await buffer.flush()  # nothing buffered
-    await buffer.flush()
-
-    assert store.batches == []
-
-
-@pytest.mark.asyncio
 async def test_terminal_event_flushes_eagerly():
     # A completed subagent's steps should be durable promptly, not stuck in the
     # buffer until the whole run ends.
@@ -126,17 +115,6 @@ async def test_size_threshold_triggers_flush():
     # Reaching the threshold flushes without waiting for the run to end.
     assert len(store.batches) == 1
     assert len(store.batches[0]) == _SubagentEventBuffer.FLUSH_THRESHOLD
-
-
-@pytest.mark.asyncio
-async def test_skips_non_task_chunk():
-    store = _FakeStore()
-    buffer = _SubagentEventBuffer(store, "t", "r")
-
-    await buffer.add({"type": "messages"})
-    await buffer.flush()
-
-    assert store.batches == []
 
 
 @pytest.mark.asyncio

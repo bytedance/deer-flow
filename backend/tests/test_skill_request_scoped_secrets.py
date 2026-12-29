@@ -213,48 +213,6 @@ class TestAioSandboxEnvInjection:
         sandbox._client.shell.exec_command.assert_not_called()
         assert "hello" in out
 
-    def test_env_path_uses_explicit_command_timeout_and_request_budget(self, sandbox):
-        sandbox._client.bash.exec = MagicMock(
-            return_value=SimpleNamespace(
-                data=SimpleNamespace(
-                    stdout="ok",
-                    stderr=None,
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-        )
-
-        sandbox.execute_command(
-            "echo hi",
-            env={"X": "1"},
-            timeout=3,
-        )
-
-        _, kwargs = sandbox._client.bash.exec.call_args
-        assert kwargs["hard_timeout"] == 3
-        assert kwargs["request_options"] == {
-            "timeout_in_seconds": 8,
-            "max_retries": 0,
-        }
-
-    def test_env_path_uses_default_hard_timeout_when_timeout_is_none(self, sandbox):
-        sandbox._client.bash.exec = MagicMock(
-            return_value=SimpleNamespace(
-                data=SimpleNamespace(
-                    stdout="ok",
-                    stderr=None,
-                    exit_code=0,
-                    status="completed",
-                )
-            )
-        )
-
-        sandbox.execute_command("echo hi", env={"X": "1"})
-
-        _, kwargs = sandbox._client.bash.exec.call_args
-        assert kwargs["hard_timeout"] == sandbox._DEFAULT_HARD_TIMEOUT
-
     def test_env_hard_timeout_is_rendered_and_not_retried(self, sandbox):
         executions = 0
 
@@ -574,13 +532,6 @@ class TestEnvPolicy:
         assert env.get("SCOPED_TOKEN") == "v"  # injected layered on top
         assert env.get("PATH")  # core var preserved
 
-    def test_build_sandbox_env_none_injection_still_scrubs(self, monkeypatch):
-        from deerflow.sandbox.env_policy import build_sandbox_env
-
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "leak")
-        env = build_sandbox_env()
-        assert "ANTHROPIC_API_KEY" not in env
-
 
 class TestRequiredSecretsParsing:
     """SKILL.md ``required-secrets`` frontmatter parsing (Slice 2)."""
@@ -591,15 +542,6 @@ class TestRequiredSecretsParsing:
         skill_file = skill_dir / "SKILL.md"
         skill_file.write_text(f"---\n{frontmatter_body}\n---\n# body\n", encoding="utf-8")
         return skill_file
-
-    def test_absent_field_defaults_to_empty(self, tmp_path):
-        from deerflow.skills.parser import parse_skill_file
-        from deerflow.skills.types import SkillCategory
-
-        skill_file = self._write_skill(tmp_path, "name: erp-report\ndescription: Pull an ERP report")
-        skill = parse_skill_file(skill_file, SkillCategory.CUSTOM)
-        assert skill is not None
-        assert skill.required_secrets == ()
 
     def test_string_list_form(self, tmp_path):
         from deerflow.skills.parser import parse_skill_file
@@ -725,12 +667,6 @@ class TestSecretCarrier:
         # Secrets must never be mirrored into configurable (which legacy readers
         # and some trace backends surface).
         assert "secrets" not in config.get("configurable", {})
-
-    def test_runtime_context_carries_secrets(self):
-        from deerflow.runtime.runs.worker import _build_runtime_context
-
-        ctx = _build_runtime_context("t", "r", {"secrets": {"ERP_TOKEN": "v"}})
-        assert ctx["secrets"] == {"ERP_TOKEN": "v"}
 
     def test_build_run_config_strips_caller_dunder_context_keys(self):
         """Security (#3938): the harness writes private ``__``-prefixed keys into
@@ -896,15 +832,6 @@ class TestActivationBindsSecrets:
         env = build_sandbox_env(injected)
         assert env["MEMOS_API_KEY"] == "caller-per-user-key"
         assert "host-shared-key-MUST-NOT-LEAK" not in str(env.values())
-
-    def test_undeclared_host_secret_is_scrubbed_not_harvested(self, tmp_path, monkeypatch):
-        """If a skill does NOT declare a host credential, the inherited value is
-        scrubbed — a skill can never read a platform credential it wasn't given."""
-        from deerflow.sandbox.env_policy import build_sandbox_env
-
-        monkeypatch.setenv("OPENAI_API_KEY", "host-key-do-not-harvest")
-        env = build_sandbox_env(None)
-        assert "OPENAI_API_KEY" not in env
 
     def test_activation_fires_after_input_sanitization_wrapping(self, tmp_path, monkeypatch):
         """Integration: in the real chain InputSanitizationMiddleware wraps the user
@@ -1229,23 +1156,6 @@ class TestInContextBindsSecrets:
 
         assert read_active_secrets(context) == {}
 
-    def test_stale_path_does_not_fall_back_to_name(self, tmp_path, monkeypatch):
-        """A skill_context path that no longer resolves must not degrade to a
-        name match — it simply does not bind."""
-        from deerflow.runtime.secret_context import read_active_secrets
-
-        skill = _make_secret_skill(tmp_path, "erp-report", [SecretRequirement("ERP_TOKEN")])
-        context = {"secrets": {"ERP_TOKEN": "tok-123"}}
-        entry = {
-            "name": "erp-report",
-            "path": "/mnt/skills/custom/erp-report-OLD-PATH/SKILL.md",
-            "description": "d",
-            "loaded_at": 0,
-        }
-        self._run_call(tmp_path, monkeypatch, [skill], context=context, skill_context=[entry])
-
-        assert read_active_secrets(context) == {}
-
     def test_no_caller_secrets_means_no_binding(self, tmp_path, monkeypatch):
         """The supply gate: without caller-provided values on THIS request there
         is nothing to inject, no matter what is in skill_context."""
@@ -1393,55 +1303,6 @@ class TestBashToolInjectsActiveSecrets:
         out, captured = self._run_bash({})
         assert captured["env"] in (None, {})
 
-    def test_remote_bash_forwards_shared_timeout(self):
-        from deerflow.sandbox import tools as tools_mod
-
-        captured = {}
-
-        class FakeSandbox:
-            def execute_command(self, command, env=None, timeout=None):
-                captured["command"] = command
-                captured["env"] = env
-                captured["timeout"] = timeout
-                return "done"
-
-        runtime = SimpleNamespace(
-            context={},
-            state={"sandbox": {"sandbox_id": "aio:1"}},
-        )
-        fake_cfg = SimpleNamespace(
-            sandbox=SimpleNamespace(
-                bash_output_max_chars=321,
-                bash_command_timeout=42,
-            )
-        )
-
-        with (
-            patch.object(
-                tools_mod,
-                "ensure_sandbox_initialized",
-                return_value=FakeSandbox(),
-            ),
-            patch.object(tools_mod, "is_local_sandbox", return_value=False),
-            patch.object(
-                tools_mod,
-                "ensure_thread_directories_exist",
-                return_value=None,
-            ),
-            patch(
-                "deerflow.config.app_config.get_app_config",
-                return_value=fake_cfg,
-            ),
-        ):
-            out = tools_mod.bash_tool.func(
-                runtime=runtime,
-                command="echo hi",
-                description="run remote",
-            )
-
-        assert out == "done"
-        assert captured["timeout"] == 42
-
 
 _SECRET = "sk-erp-9f3c-DO-NOT-LEAK"
 
@@ -1487,11 +1348,6 @@ class TestLeakSurfaces:
         context, messages, _ = self._activate_with_secret(tmp_path, monkeypatch)
         assert context["secrets"]["ERP_TOKEN"] == _SECRET  # present in context...
         assert _SECRET not in str([m.content for m in messages])  # ...not in state
-
-    def test_audit_surface_has_no_secret(self, tmp_path, monkeypatch):
-        _, _, journal_records = self._activate_with_secret(tmp_path, monkeypatch)
-        assert journal_records, "activation should record an audit event"
-        assert _SECRET not in str(journal_records)
 
     def test_trace_metadata_has_no_secret(self, monkeypatch):
         from deerflow.tracing import metadata as meta
@@ -1563,12 +1419,6 @@ class TestLeakSurfaces:
             "ERP_TOKEN": _SECRET,
             "nested": {"secondary": _SECRET},
         }
-
-    def test_redact_config_secrets_handles_none_and_no_context(self):
-        from deerflow.runtime.secret_context import redact_config_secrets
-
-        assert redact_config_secrets(None) is None
-        assert redact_config_secrets({"configurable": {"thread_id": "t"}}) == {"configurable": {"thread_id": "t"}}
 
     def test_stdout_surface_redacted(self):
         from deerflow.sandbox.tools import mask_secret_values

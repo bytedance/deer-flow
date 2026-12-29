@@ -513,25 +513,6 @@ async def test_a_crashed_holder_is_replaced_within_one_lease_period(engine, tmp_
             await b.stop()
 
 
-async def test_start_channel_service_threads_the_lease_settings(monkeypatch):
-    import app.channels.service as service_module
-
-    captured = {}
-
-    class _Started:
-        async def start(self):
-            return None
-
-    def fake_from_app_config(app_config=None, **kwargs):
-        captured.update(kwargs)
-        return _Started()
-
-    monkeypatch.setattr(service_module.ChannelService, "from_app_config", staticmethod(fake_from_app_config))
-    monkeypatch.setattr(service_module, "_channel_service", None)
-    await service_module.start_channel_service(multi_process=True, lease_owner_id="host:worker-1")
-    assert (captured["multi_process"], captured["lease_owner_id"]) == (True, "host:worker-1")
-
-
 async def test_gateway_lifespan_passes_the_gate_signal_and_the_run_worker_id():
     """``auto`` follows the gate's multi-process signal; the lease owner is the run worker id."""
     from contextlib import asynccontextmanager

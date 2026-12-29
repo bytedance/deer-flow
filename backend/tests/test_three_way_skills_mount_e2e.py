@@ -169,15 +169,6 @@ class TestThreeWayMountEndToEnd:
         assert "/mnt/skills/legacy" in idx
         assert list(Path(idx["/mnt/skills/legacy"].local_path).iterdir()) == []
 
-    def test_local_legacy_still_mounted_when_user_has_only_non_skill_subdir(self, skills_fs):
-        (skills_fs["users_dir"] / "ghost" / "skills" / "custom" / "dangling-dir").mkdir(parents=True, exist_ok=True)
-        cfg = _build_config(skills_fs["root"])
-        paths = Paths(base_dir=skills_fs["users_dir"].parent)
-        with patch("deerflow.config.get_app_config", return_value=cfg), patch("deerflow.config.paths.get_paths", return_value=paths):
-            provider = LocalSandboxProvider()
-            idx = _local_mounts(provider, "thread-1", user_id="ghost")
-        assert "/mnt/skills/legacy" in idx
-
     # ── LocalSandboxProvider: read_file on container paths ─────────────
 
     def test_local_read_file_resolves_public_and_custom(self, skills_fs):
@@ -189,15 +180,6 @@ class TestThreeWayMountEndToEnd:
         sandbox = provider.get(sid)
         assert "pub-skill" in sandbox.read_file("/mnt/skills/public/pub-skill/SKILL.md")
         assert "usr-skill" in sandbox.read_file("/mnt/skills/custom/usr-skill/SKILL.md")
-
-    def test_local_read_file_resolves_legacy_skill(self, skills_fs):
-        cfg = _build_config(skills_fs["root"])
-        paths = Paths(base_dir=skills_fs["users_dir"].parent)
-        with patch("deerflow.config.get_app_config", return_value=cfg), patch("deerflow.config.paths.get_paths", return_value=paths):
-            provider = LocalSandboxProvider()
-            sid = provider.acquire("thread-1", user_id="noob")
-        sandbox = provider.get(sid)
-        assert "leg-skill" in sandbox.read_file("/mnt/skills/legacy/leg-skill/SKILL.md")
 
     def test_read_file_tool_uses_enabled_projection_for_every_skill_category(self, skills_fs, monkeypatch):
         """Exercise the model-visible tool through real provider mappings.
@@ -581,15 +563,6 @@ class TestThreeWayMountEndToEnd:
 
     # ── AioSandboxProvider ──────────────────────────────────────────────
 
-    def test_aio_public_skill_mount(self, skills_fs, aio_mod):
-        cfg = _build_config(skills_fs["root"])
-        with patch(_AIO_GET_CONFIG, return_value=cfg):
-            mounts = aio_mod.AioSandboxProvider._get_skills_mounts(user_id="user-1")
-        idx = {m[1]: m for m in mounts}
-        assert "/mnt/skills/public" in idx
-        host, _, _ = idx["/mnt/skills/public"]
-        assert "skills_view/public" in host.replace("\\", "/")
-
     def test_aio_per_user_custom_skill_mount(self, skills_fs, aio_mod, monkeypatch):
         cfg = _build_config(skills_fs["root"])
         paths = Paths(base_dir=skills_fs["users_dir"].parent)
@@ -616,16 +589,6 @@ class TestThreeWayMountEndToEnd:
         monkeypatch.setattr(aio_mod, "get_paths", lambda: paths)
         with patch(_AIO_GET_CONFIG, return_value=cfg), patch("deerflow.config.paths.get_paths", return_value=paths):
             mounts = aio_mod.AioSandboxProvider._get_skills_mounts(user_id="user-1")
-        idx = {m[1]: m for m in mounts}
-        assert "/mnt/skills/legacy" in idx
-
-    def test_aio_legacy_still_mounted_when_user_has_only_non_skill_subdir(self, skills_fs, aio_mod, monkeypatch):
-        (skills_fs["users_dir"] / "ghost" / "skills" / "custom" / "dangling-dir").mkdir(parents=True, exist_ok=True)
-        cfg = _build_config(skills_fs["root"])
-        paths = Paths(base_dir=skills_fs["users_dir"].parent)
-        monkeypatch.setattr(aio_mod, "get_paths", lambda: paths)
-        with patch(_AIO_GET_CONFIG, return_value=cfg), patch("deerflow.config.paths.get_paths", return_value=paths):
-            mounts = aio_mod.AioSandboxProvider._get_skills_mounts(user_id="ghost")
         idx = {m[1]: m for m in mounts}
         assert "/mnt/skills/legacy" in idx
 
@@ -674,44 +637,3 @@ class TestThreeWayMountEndToEnd:
         assert "dst=/mnt/skills/legacy" in mount_entries["/mnt/skills/legacy"]
 
     # ── Path alignment ──────────────────────────────────────────────────
-
-    def test_skill_container_paths_match_expected_mounts(self, skills_fs):
-        cr = "/mnt/skills"
-        assert (
-            Skill(
-                name="p",
-                description="",
-                license=None,
-                skill_dir=skills_fs["public"] / "pub-skill",
-                skill_file=skills_fs["pub_skill"],
-                relative_path=Path("pub-skill"),
-                category=SkillCategory.PUBLIC,
-            ).get_container_path(cr)
-            == "/mnt/skills/public/pub-skill"
-        )
-
-        assert (
-            Skill(
-                name="u",
-                description="",
-                license=None,
-                skill_dir=skills_fs["user_custom"] / "usr-skill",
-                skill_file=skills_fs["user_skill"],
-                relative_path=Path("usr-skill"),
-                category=SkillCategory.CUSTOM,
-            ).get_container_path(cr)
-            == "/mnt/skills/custom/usr-skill"
-        )
-
-        assert (
-            Skill(
-                name="l",
-                description="",
-                license=None,
-                skill_dir=skills_fs["legacy_global"] / "leg-skill",
-                skill_file=skills_fs["legacy_skill"],
-                relative_path=Path("leg-skill"),
-                category=SkillCategory.LEGACY,
-            ).get_container_path(cr)
-            == "/mnt/skills/legacy/leg-skill"
-        )

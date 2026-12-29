@@ -128,16 +128,6 @@ def test_initialize_existing_regular_user_email_reports_email_conflict(client):
 # ── Endpoint is public (no cookie required) ───────────────────────────────
 
 
-def test_initialize_accessible_without_cookie(client):
-    """No access_token cookie needed for /initialize."""
-    resp = client.post(
-        "/api/v1/auth/initialize",
-        json=_init_payload(),
-        cookies={},
-    )
-    assert resp.status_code == 201
-
-
 # ── Password validation ───────────────────────────────────────────────────
 
 
@@ -167,14 +157,6 @@ def test_setup_status_before_initialization(client):
     resp = client.get("/api/v1/auth/setup-status")
     assert resp.status_code == 200
     assert resp.json()["needs_setup"] is True
-
-
-def test_setup_status_after_initialization(client):
-    """setup-status returns needs_setup=False after /initialize succeeds."""
-    client.post("/api/v1/auth/initialize", json=_init_payload())
-    resp = client.get("/api/v1/auth/setup-status")
-    assert resp.status_code == 200
-    assert resp.json()["needs_setup"] is False
 
 
 def test_setup_status_true_when_only_regular_user_exists(client):

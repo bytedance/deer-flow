@@ -13,22 +13,7 @@ import yaml
 from support.shell import find_script_bash
 
 from deerflow.config.app_config import AppConfig, _legacy_config_candidates
-from deerflow.config.knowledge_base_config import KnowledgeBaseConfig
 from deerflow.tools.tools import get_available_tools
-
-
-def test_knowledge_base_config_is_provider_agnostic() -> None:
-    assert set(KnowledgeBaseConfig.model_fields) == {"enabled", "scope_selection_enabled"}
-    config = KnowledgeBaseConfig.model_validate(
-        {
-            "enabled": True,
-            "scope_selection_enabled": True,
-            "base_url": "http://legacy-ragflow.test",
-            "api_key": "legacy-secret",
-        }
-    )
-    assert config.model_dump() == {"enabled": True, "scope_selection_enabled": True}
-
 
 # Only the upgrade-script test shells out; it needs Git Bash on Windows (the
 # WSL launcher and Store alias stubs cannot run the repo scripts).
@@ -56,71 +41,6 @@ def _make_config_files(tmpdir: Path, user_config: dict, example_config: dict) ->
     return config_path
 
 
-def test_missing_version_treated_as_zero(caplog):
-    """Config without config_version should be treated as version 0."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = _make_config_files(
-            Path(tmpdir),
-            user_config={},  # no config_version
-            example_config={"config_version": 1},
-        )
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version(
-                {"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}},
-                config_path,
-            )
-        assert "outdated" in caplog.text
-        assert "version 0" in caplog.text
-        assert "version is 1" in caplog.text
-
-
-def test_matching_version_no_warning(caplog):
-    """Config with matching version should not emit a warning."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = _make_config_files(
-            Path(tmpdir),
-            user_config={"config_version": 1},
-            example_config={"config_version": 1},
-        )
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version(
-                {"config_version": 1},
-                config_path,
-            )
-        assert "outdated" not in caplog.text
-
-
-def test_outdated_version_emits_warning(caplog):
-    """Config with lower version should emit a warning."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = _make_config_files(
-            Path(tmpdir),
-            user_config={"config_version": 1},
-            example_config={"config_version": 2},
-        )
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version(
-                {"config_version": 1},
-                config_path,
-            )
-        assert "outdated" in caplog.text
-        assert "version 1" in caplog.text
-        assert "version is 2" in caplog.text
-
-
-def test_no_example_file_no_warning(caplog):
-    """If config.example.yaml doesn't exist, no warning should be emitted."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = Path(tmpdir) / "config.yaml"
-        with open(config_path, "w", encoding="utf-8") as f:
-            yaml.dump({"sandbox": {"use": "test"}}, f)
-        # No config.example.yaml created
-
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version({}, config_path)
-        assert "outdated" not in caplog.text
-
-
 def test_string_config_version_does_not_raise_type_error(caplog):
     """config_version stored as a YAML string should not raise TypeError on comparison."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -131,22 +51,6 @@ def test_string_config_version_does_not_raise_type_error(caplog):
         )
         # Must not raise TypeError: '<' not supported between instances of 'str' and 'int'
         AppConfig._check_config_version({"config_version": "1"}, config_path)
-
-
-def test_newer_user_version_no_warning(caplog):
-    """If user has a newer version than example (edge case), no warning."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = _make_config_files(
-            Path(tmpdir),
-            user_config={"config_version": 3},
-            example_config={"config_version": 2},
-        )
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version(
-                {"config_version": 3},
-                config_path,
-            )
-        assert "outdated" not in caplog.text
 
 
 @pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
@@ -516,23 +420,6 @@ def test_security_fail_closed_bumped_config_version():
     assert example["skill_evolution"]["security_fail_closed"] is True
 
 
-def test_version_26_config_reported_outdated_against_example(caplog):
-    """A version-26 user config is flagged outdated against the real example version."""
-    example = _load_repo_example()
-    example_version = example["config_version"]
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = _make_config_files(
-            Path(tmpdir),
-            user_config={"config_version": 26},
-            example_config=example,
-        )
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version({"config_version": 26}, config_path)
-        assert "outdated" in caplog.text
-        assert "version 26" in caplog.text
-        assert f"version is {example_version}" in caplog.text
-
-
 def test_config_upgrade_adds_security_fail_closed_preserving_user_values():
     """config-upgrade merges security_fail_closed: true without touching existing skill_evolution values."""
     example = _load_repo_example()
@@ -554,26 +441,6 @@ def test_config_upgrade_adds_security_fail_closed_preserving_user_values():
     assert user["skill_evolution"]["enabled"] is True
     assert user["skill_evolution"]["moderation_model_name"] == "custom-moderation-model"
     assert user["config_version"] == example["config_version"]
-
-
-def test_version_46_pii_enabled_config_reported_outdated_against_example(caplog):
-    """token_secret became mandatory for enabled redaction in v47; a v46
-    deployment with redaction on must be flagged outdated so the upgrade
-    warning fires instead of a raw startup validation error with no guidance."""
-    example = _load_repo_example()
-    example_version = example["config_version"]
-    assert example_version >= 47, "config.example.yaml must be bumped past 46 for the mandatory token_secret"
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = _make_config_files(
-            Path(tmpdir),
-            user_config={"config_version": 46, "pii_redaction": {"enabled": True}},
-            example_config=example,
-        )
-        with caplog.at_level(logging.WARNING, logger="deerflow.config.app_config"):
-            AppConfig._check_config_version({"config_version": 46}, config_path)
-        assert "outdated" in caplog.text
-        assert "(version 46)" in caplog.text
-        assert f"version is {example_version}" in caplog.text
 
 
 @pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")

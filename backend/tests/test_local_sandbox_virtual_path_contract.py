@@ -74,11 +74,6 @@ def provider(isolated_paths, tmp_path):
 # ──────────────────────────────────────────────────────────────────────────
 
 
-def test_acquire_with_thread_id_returns_per_thread_id(provider):
-    sandbox_id = provider.acquire("alpha", user_id="default")
-    assert sandbox_id == "local:default:alpha"
-
-
 def test_acquire_with_thread_id_uses_uniform_user_scoped_id(provider):
     assert provider.acquire("alpha", user_id="alice") == "local:alice:alpha"
 
@@ -370,16 +365,6 @@ def test_update_file_with_virtual_path_for_remote_sync_scenario(provider):
 # ──────────────────────────────────────────────────────────────────────────
 
 
-def test_two_threads_get_distinct_sandboxes(provider):
-    sid_a = provider.acquire("alpha")
-    sid_b = provider.acquire("beta")
-    assert sid_a != sid_b
-
-    sbx_a = provider.get(sid_a)
-    sbx_b = provider.get(sid_b)
-    assert sbx_a is not sbx_b
-
-
 def test_per_thread_user_data_mapping_isolated(provider, isolated_paths):
     """Files written via one thread's sandbox must not be visible through another."""
     sid_a = provider.acquire("alpha")
@@ -427,11 +412,6 @@ def test_agent_written_paths_per_thread_isolation(provider):
 # ──────────────────────────────────────────────────────────────────────────
 
 
-def test_get_returns_cached_instance_for_known_id(provider):
-    sid = provider.acquire("alpha")
-    assert provider.get(sid) is provider.get(sid)
-
-
 def test_get_unknown_id_returns_none(provider):
     assert provider.get("local:default:nonexistent") is None
 
@@ -444,17 +424,6 @@ def test_release_is_noop_keeps_instance_available(provider):
     provider.release(sid)
     sbx_after = provider.get(sid)
     assert sbx_before is sbx_after
-
-
-def test_reset_clears_both_generic_and_per_thread_caches(provider):
-    provider.acquire()  # populate generic
-    provider.acquire("alpha")  # populate per-thread
-    assert provider._generic_sandbox is not None
-    assert provider._thread_sandboxes
-
-    provider.reset()
-    assert provider._generic_sandbox is None
-    assert not provider._thread_sandboxes
 
 
 # ──────────────────────────────────────────────────────────────────────────

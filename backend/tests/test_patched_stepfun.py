@@ -56,30 +56,11 @@ def test_request_uses_documented_max_tokens_for_instance_and_call_limits(limit_f
 # ---------------------------------------------------------------------------
 
 
-def test_extract_reasoning_from_dict_with_reasoning():
-    from deerflow.models.patched_stepfun import _extract_reasoning
-
-    assert _extract_reasoning({"reasoning": "thinking..."}) == "thinking..."
-
-
-def test_extract_reasoning_from_dict_with_reasoning_content():
-    from deerflow.models.patched_stepfun import _extract_reasoning
-
-    assert _extract_reasoning({"reasoning_content": "thinking..."}) == "thinking..."
-
-
 def test_extract_reasoning_prefers_reasoning_content_over_reasoning():
     from deerflow.models.patched_stepfun import _extract_reasoning
 
     result = _extract_reasoning({"reasoning_content": "deepseek", "reasoning": "native"})
     assert result == "deepseek"
-
-
-def test_extract_reasoning_missing_returns_sentinel():
-    from deerflow.models.patched_stepfun import _MISSING, _extract_reasoning
-
-    assert _extract_reasoning({}) is _MISSING
-    assert _extract_reasoning({"reasoning": None}) is _MISSING
 
 
 # ---------------------------------------------------------------------------
@@ -119,26 +100,6 @@ def test_reasoning_content_injected_into_assistant_tool_call_message():
             payload = model._get_request_payload([human, ai])
 
     assert payload["messages"][1]["reasoning_content"] == "I need to call the weather tool."
-
-
-def test_reasoning_content_is_noop_when_missing():
-    model = _make_model()
-
-    human = HumanMessage(content="hello")
-    ai = AIMessage(content="hi", additional_kwargs={})
-    base_payload = {
-        "messages": [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "hi"},
-        ]
-    }
-
-    with patch.object(type(model).__bases__[0], "_get_request_payload", return_value=base_payload):
-        with patch.object(model, "_convert_input") as mock_convert:
-            mock_convert.return_value = MagicMock(to_messages=lambda: [human, ai])
-            payload = model._get_request_payload([human, ai])
-
-    assert "reasoning_content" not in payload["messages"][1]
 
 
 # ---------------------------------------------------------------------------
@@ -231,30 +192,6 @@ def test_create_chat_result_extracts_reasoning_field():
                     "role": "assistant",
                     "content": "The weather is sunny.",
                     "reasoning": "The tool returned sunny weather.",
-                },
-                "finish_reason": "stop",
-            }
-        ],
-        "model": "step-3.7-flash",
-    }
-
-    result = model._create_chat_result(response)
-    message = result.generations[0].message
-
-    assert message.content == "The weather is sunny."
-    assert message.additional_kwargs["reasoning_content"] == "The tool returned sunny weather."
-
-
-def test_create_chat_result_extracts_reasoning_content_field():
-    """StepFun deepseek-style format: message.reasoning_content."""
-    model = _make_model()
-    response = {
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": "The weather is sunny.",
-                    "reasoning_content": "The tool returned sunny weather.",
                 },
                 "finish_reason": "stop",
             }

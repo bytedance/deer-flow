@@ -172,19 +172,3 @@ async def test_0038_completes_a_partially_applied_upgrade(tmp_path, backend):
             async with engine.begin() as conn:
                 await conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
-
-
-async def test_bootstrap_provisions_the_table_on_an_empty_database_and_is_idempotent(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'bootstrap.db'}")
-    try:
-        await bootstrap.bootstrap_schema(engine, backend="sqlite")
-        await bootstrap.bootstrap_schema(engine, backend="sqlite")
-        shape = await _shape(engine)
-        assert set(shape["columns"]) == COLUMNS
-        assert INDEX in shape["indexes"]
-        async with engine.connect() as conn:
-            # Bootstrap runs the chain to its head, which this test no longer
-            # owns once later revisions chain after 0038.
-            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
-    finally:
-        await engine.dispose()

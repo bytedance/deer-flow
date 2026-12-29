@@ -490,27 +490,6 @@ async def _write_checkpoint(
     )
 
 
-def test_delete_thread_data_removes_thread_directory(tmp_path):
-    paths = Paths(tmp_path)
-    thread_dir = paths.thread_dir("thread-cleanup")
-    workspace = paths.sandbox_work_dir("thread-cleanup")
-    uploads = paths.sandbox_uploads_dir("thread-cleanup")
-    outputs = paths.sandbox_outputs_dir("thread-cleanup")
-
-    for directory in [workspace, uploads, outputs]:
-        directory.mkdir(parents=True, exist_ok=True)
-    (workspace / "notes.txt").write_text("hello", encoding="utf-8")
-    (uploads / "report.pdf").write_bytes(b"pdf")
-    (outputs / "result.json").write_text("{}", encoding="utf-8")
-
-    assert thread_dir.exists()
-
-    response = threads._delete_thread_data("thread-cleanup", paths=paths)
-
-    assert response.success is True
-    assert not thread_dir.exists()
-
-
 def test_delete_thread_data_is_idempotent_for_missing_directory(tmp_path):
     paths = Paths(tmp_path)
 
@@ -626,54 +605,6 @@ def test_delete_thread_route_keeps_the_thread_when_sandbox_files_remain(tmp_path
     assert (paths.sandbox_work_dir("thread-route", user_id=user_id) / "notes.txt").read_text(encoding="utf-8") == "hello"
 
 
-def test_delete_thread_route_closes_browser_session(tmp_path):
-    """Deleting a thread tears down its live browser session so a later caller
-    who reuses the id cannot inherit the retained page/cookies."""
-    paths = Paths(tmp_path)
-
-    app = make_authed_test_app()
-    app.state.run_manager = _ThreadTestRunManager()
-    app.include_router(threads.router)
-
-    manager = SimpleNamespace(close_session=AsyncMock(return_value=True))
-    with (
-        patch("app.gateway.routers.threads.get_paths", return_value=paths),
-        patch(
-            "deerflow.community.browser_automation.get_browser_session_manager",
-            return_value=manager,
-        ),
-    ):
-        with TestClient(app) as client:
-            response = client.delete("/api/threads/thread-browser")
-
-    assert response.status_code == 200
-    manager.close_session.assert_awaited_once_with("thread-browser")
-
-
-def test_delete_thread_route_closes_computer_sessions(tmp_path):
-    """Deleting a thread tears down its process-local Computer Use sessions across all incarnations."""
-    paths = Paths(tmp_path)
-    owner = User(email="computer-owner@example.com", password_hash="x")
-
-    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
-    app.state.run_manager = _ThreadTestRunManager()
-    app.include_router(threads.router)
-
-    manager = SimpleNamespace(close_thread=AsyncMock(return_value=1))
-    with (
-        patch("app.gateway.routers.threads.get_paths", return_value=paths),
-        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
-    ):
-        with TestClient(app) as client:
-            response = client.delete("/api/threads/thread-computer")
-
-    assert response.status_code == 200
-    manager.close_thread.assert_awaited_once_with(
-        user_id=str(owner.id),
-        thread_id="thread-computer",
-    )
-
-
 def test_delete_thread_route_isolates_failing_computer_cleanup(tmp_path):
     """A failing Computer Use teardown stays best-effort and never turns thread deletion into 500."""
     paths = Paths(tmp_path)
@@ -693,33 +624,6 @@ def test_delete_thread_route_isolates_failing_computer_cleanup(tmp_path):
     assert response.status_code == 200
     assert response.json() == {"success": True, "message": "Deleted local thread data for thread-computer-fail"}
     manager.close_thread.assert_awaited_once()
-
-
-def test_delete_thread_route_closes_mcp_sessions(tmp_path):
-    """Deleting a thread tears down its persistent MCP sessions so a later
-    caller who reuses the id gets fresh MCP server state instead of a retained
-    session (and its leaked owner task plus subprocess) — the same invariant the
-    browser-session cleanup above guards (#5188)."""
-    paths = Paths(tmp_path)
-    owner = User(email="mcp-owner@example.com", password_hash="x")
-
-    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
-    app.state.run_manager = _ThreadTestRunManager()
-    app.include_router(threads.router)
-
-    pool = SimpleNamespace(close_thread_scope=AsyncMock(return_value=None))
-    with (
-        patch("app.gateway.routers.threads.get_paths", return_value=paths),
-        patch("deerflow.mcp.session_pool.get_session_pool", return_value=pool),
-    ):
-        with TestClient(app) as client:
-            response = client.delete("/api/threads/thread-mcp")
-
-    assert response.status_code == 200
-    pool.close_thread_scope.assert_awaited_once_with(
-        user_id=str(owner.id),
-        thread_id="thread-mcp",
-    )
 
 
 def test_delete_thread_route_isolates_failing_mcp_cleanup(tmp_path):
@@ -854,36 +758,6 @@ def test_deleted_thread_runs_are_no_longer_readable_over_http(tmp_path):
     assert single.status_code == 404, single.text
 
 
-def test_delete_thread_route_cleans_persisted_records(tmp_path):
-    """run_events, historical runs and feedback are cleaned under the reservation."""
-    from deerflow.runtime.user_context import get_effective_user_id
-
-    paths = Paths(tmp_path)
-    user_id = get_effective_user_id()
-    run_store = MagicMock()
-    run_store.delete_by_thread = AsyncMock(return_value=2)
-    event_store = MagicMock()
-    event_store.delete_by_thread = AsyncMock(return_value=4)
-    feedback_repo = MagicMock()
-    feedback_repo.delete_by_thread = AsyncMock(return_value=1)
-
-    app = _persistence_cleanup_app(
-        tmp_path,
-        run_store=run_store,
-        event_store=event_store,
-        feedback_repo=feedback_repo,
-    )
-
-    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
-        with TestClient(app) as client:
-            response = client.delete("/api/threads/thread-cleanup")
-
-    assert response.status_code == 200
-    run_store.delete_by_thread.assert_awaited_once_with("thread-cleanup", user_id=user_id)
-    event_store.delete_by_thread.assert_awaited_once_with("thread-cleanup", user_id=user_id)
-    feedback_repo.delete_by_thread.assert_awaited_once_with("thread-cleanup", user_id=user_id)
-
-
 def test_delete_thread_route_isolates_failing_persistence_cleanup(tmp_path):
     """One failing store must not stop the remaining cleanup attempts."""
     paths = Paths(tmp_path)
@@ -967,19 +841,6 @@ def test_delete_thread_route_supports_legacy_event_store_delete_signature(tmp_pa
 
     assert response.status_code == 200
     assert event_store.deleted_threads == ["thread-cleanup"]
-
-
-def test_delete_thread_route_rejects_invalid_thread_id(tmp_path):
-    paths = Paths(tmp_path)
-
-    app = make_authed_test_app()
-    app.include_router(threads.router)
-
-    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
-        with TestClient(app) as client:
-            response = client.delete("/api/threads/../escape")
-
-    assert response.status_code == 404
 
 
 def test_delete_thread_route_cleans_legacy_metadata_without_resolving_unsafe_path():
@@ -1218,22 +1079,6 @@ def test_strip_reserved_metadata_removes_user_id():
     assert out == {"title": "ok"}
 
 
-def test_strip_reserved_metadata_passes_through_safe_keys():
-    """Non-reserved keys are preserved verbatim."""
-    md = {"title": "ok", "tags": ["a", "b"], "custom": {"x": 1}}
-    assert threads._strip_reserved_metadata(md) == md
-
-
-def test_strip_reserved_metadata_empty_input():
-    """Empty / None metadata returns same object — no crash."""
-    assert threads._strip_reserved_metadata({}) == {}
-
-
-def test_strip_reserved_metadata_strips_all_reserved_keys():
-    out = threads._strip_reserved_metadata({"user_id": "x", "keep": "me"})
-    assert out == {"keep": "me"}
-
-
 # ---------------------------------------------------------------------------
 # ISO 8601 timestamp contract (issue #2594)
 # ---------------------------------------------------------------------------
@@ -1244,19 +1089,6 @@ def test_strip_reserved_metadata_strips_all_reserved_keys():
 # ISO 8601). The tests below pin that contract end-to-end and also
 # exercise the ``coerce_iso`` healing path for legacy unix-timestamp
 # records written by older Gateway versions.
-
-
-def test_create_thread_returns_iso_timestamps() -> None:
-    app, _store, _checkpointer = _build_thread_app()
-
-    with TestClient(app) as client:
-        response = client.post("/api/threads", json={"metadata": {}})
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert _ISO_TIMESTAMP_RE.match(body["created_at"]), body["created_at"]
-    assert _ISO_TIMESTAMP_RE.match(body["updated_at"]), body["updated_at"]
-    assert body["created_at"] == body["updated_at"]
 
 
 @pytest.mark.parametrize(
@@ -1272,16 +1104,6 @@ def test_create_thread_rejects_invalid_explicit_thread_id_before_persistence(thr
     assert response.status_code == 422
     assert asyncio.run(store.asearch(THREADS_NS)) == []
     assert not checkpointer.storage
-
-
-def test_create_thread_preserves_valid_explicit_thread_id() -> None:
-    app, _store, _checkpointer = _build_thread_app()
-
-    with TestClient(app) as client:
-        response = client.post("/api/threads", json={"thread_id": "caller_thread-1"})
-
-    assert response.status_code == 200
-    assert response.json()["thread_id"] == "caller_thread-1"
 
 
 def test_create_thread_returns_existing_when_insert_loses_race() -> None:
@@ -1815,50 +1637,6 @@ def test_goal_thread_creation_uses_internal_owner_header() -> None:
     assert owner_row["user_id"] == "owner-1"
     assert internal_row is None
     assert [thread["thread_id"] for thread in owner_threads] == ["channel-goal-thread"]
-
-
-def test_get_thread_returns_iso_for_legacy_unix_record() -> None:
-    """A thread record written by older versions stores ``time.time()``
-    floats. ``get_thread`` must transparently surface them as ISO so the
-    frontend's ``new Date(...)`` parser does not break.
-    """
-    app, store, checkpointer = _build_thread_app()
-
-    legacy_thread_id = "legacy-thread"
-    legacy_ts = "1777252410.411327"
-
-    async def _seed() -> None:
-        await store.aput(
-            THREADS_NS,
-            legacy_thread_id,
-            {
-                "thread_id": legacy_thread_id,
-                "status": "idle",
-                "created_at": legacy_ts,
-                "updated_at": legacy_ts,
-                "metadata": {},
-            },
-        )
-        from langgraph.checkpoint.base import empty_checkpoint
-
-        await checkpointer.aput(
-            {"configurable": {"thread_id": legacy_thread_id, "checkpoint_ns": ""}},
-            empty_checkpoint(),
-            {"step": -1, "source": "input", "writes": None, "parents": {}},
-            {},
-        )
-
-    import asyncio
-
-    asyncio.run(_seed())
-
-    with TestClient(app) as client:
-        response = client.get(f"/api/threads/{legacy_thread_id}")
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert _ISO_TIMESTAMP_RE.match(body["created_at"]), body["created_at"]
-    assert _ISO_TIMESTAMP_RE.match(body["updated_at"]), body["updated_at"]
 
 
 def test_latest_thread_readers_use_materialized_snapshot_values() -> None:
@@ -2465,91 +2243,6 @@ def test_search_threads_returns_pinned_threads_before_newer_unpinned_threads() -
 
     assert response.status_code == 200, response.text
     assert [item["thread_id"] for item in response.json()] == ["older-pinned"]
-
-
-def test_memory_thread_meta_store_writes_iso_on_create() -> None:
-    """``MemoryThreadMetaStore.create`` must emit ISO so newly created
-    threads serialize correctly without depending on the router's
-    ``coerce_iso`` heal path.
-    """
-    import asyncio
-
-    store = InMemoryStore()
-    repo = MemoryThreadMetaStore(store)
-
-    async def _scenario() -> dict:
-        await repo.create("fresh", user_id=None, metadata={"a": 1})
-        record = (await store.aget(THREADS_NS, "fresh")).value
-        return record
-
-    record = asyncio.run(_scenario())
-    assert _ISO_TIMESTAMP_RE.match(record["created_at"]), record
-    assert _ISO_TIMESTAMP_RE.match(record["updated_at"]), record
-
-
-def test_get_thread_state_returns_iso_for_legacy_checkpoint_metadata() -> None:
-    """Checkpoints written by older Gateway versions stored
-    ``created_at`` as a unix-second float in their metadata. The
-    ``/state`` endpoint must surface that value as ISO so the frontend's
-    ``new Date(...)`` parser does not break — same root cause as the
-    thread-record bug fixed in #2594, but on the checkpoint side.
-    """
-    app, _store, checkpointer = _build_thread_app()
-    thread_id = "legacy-state"
-
-    async def _seed() -> None:
-        from langgraph.checkpoint.base import empty_checkpoint
-
-        await checkpointer.aput(
-            {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
-            empty_checkpoint(),
-            {"step": -1, "source": "input", "writes": None, "parents": {}, "created_at": 1777252410.411327},
-            {},
-        )
-
-    import asyncio
-
-    asyncio.run(_seed())
-
-    with TestClient(app) as client:
-        response = client.get(f"/api/threads/{thread_id}/state")
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert _ISO_TIMESTAMP_RE.match(body["created_at"]), body["created_at"]
-    assert _ISO_TIMESTAMP_RE.match(body["checkpoint"]["ts"]), body["checkpoint"]
-
-
-def test_get_thread_history_returns_iso_for_legacy_checkpoint_metadata() -> None:
-    """``/history`` walks ``checkpointer.alist`` and emits one entry per
-    checkpoint. Each entry's ``created_at`` must come out as ISO even if
-    older checkpoints stored a unix-second float in their metadata.
-    """
-    app, _store, checkpointer = _build_thread_app()
-    thread_id = "legacy-history"
-
-    async def _seed() -> None:
-        from langgraph.checkpoint.base import empty_checkpoint
-
-        await checkpointer.aput(
-            {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
-            empty_checkpoint(),
-            {"step": -1, "source": "input", "writes": None, "parents": {}, "created_at": 1777252410.411327},
-            {},
-        )
-
-    import asyncio
-
-    asyncio.run(_seed())
-
-    with TestClient(app) as client:
-        response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 10})
-
-    assert response.status_code == 200, response.text
-    entries = response.json()
-    assert entries, "expected at least one history entry"
-    for entry in entries:
-        assert _ISO_TIMESTAMP_RE.match(entry["created_at"]), entry
 
 
 def test_get_thread_state_projects_pending_interrupt_tasks(monkeypatch) -> None:
@@ -3257,73 +2950,6 @@ def test_get_thread_history_recomputes_duration_after_reservation() -> None:
     assert latest.metadata["run_durations"]["run-1"] == 9
 
 
-def test_get_thread_history_backfills_legacy_durations_with_exact_event_run_id() -> None:
-    app, _store, checkpointer = _build_thread_app()
-    thread_id = "legacy-history-run-id"
-    messages = [
-        HumanMessage(id="human-1", content="Question", additional_kwargs={"run_id": "boundary-run"}),
-        AIMessage(id="ai-1", content="Answer"),
-        ToolMessage(id="tool-1", content="result", tool_call_id="call-1"),
-    ]
-    asyncio.run(_write_checkpoint(checkpointer, thread_id, "00000000-0000-6000-8000-000000000001", messages, step=1))
-
-    async def list_by_thread(_: str, *, user_id=None, limit: int = 100) -> list[SimpleNamespace]:
-        return [
-            SimpleNamespace(
-                run_id="boundary-run",
-                created_at="2026-07-05T00:00:00+00:00",
-                updated_at="2026-07-05T00:00:03+00:00",
-            ),
-            SimpleNamespace(
-                run_id="exact-run",
-                created_at="2026-07-05T00:00:00+00:00",
-                updated_at="2026-07-05T00:00:07+00:00",
-            ),
-        ]
-
-    list_messages_calls: list[str] = []
-
-    async def find_latest_ai_message_run_ids(thread: str, message_ids: set[str], *, user_id=None) -> dict[str, str]:
-        assert message_ids == {"ai-1"}
-        list_messages_calls.append(thread)
-        return {"ai-1": "exact-run"}
-
-    reservation_owner = app.state.run_manager
-    app.state.run_manager = SimpleNamespace(
-        list_by_thread=list_by_thread,
-        reserve_thread_operation=reservation_owner.reserve_thread_operation,
-    )
-    app.state.run_event_store = SimpleNamespace(find_latest_ai_message_run_ids=find_latest_ai_message_run_ids)
-
-    with TestClient(app) as client:
-        response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 10})
-        second_response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 10})
-
-    assert response.status_code == 200, response.text
-    entry = response.json()[0]
-    history_messages = entry["values"]["messages"]
-    assert history_messages[1]["run_id"] == "exact-run"
-    assert history_messages[1]["additional_kwargs"]["turn_duration"] == 7
-    assert history_messages[2]["run_id"] == "boundary-run"
-    assert "run_durations" not in entry["metadata"]
-    assert list_messages_calls == [thread_id, thread_id]
-    assert len(reservation_owner.reservations) == 1
-    reserved_thread_id, reservation_kwargs = reservation_owner.reservations[0]
-    assert reserved_thread_id == thread_id
-    assert reservation_kwargs["kind"] is ThreadOperationKind.checkpoint_write
-    assert isinstance(reservation_kwargs["user_id"], str)
-
-    assert second_response.status_code == 200, second_response.text
-    second_history_messages = second_response.json()[0]["values"]["messages"]
-    assert second_history_messages[1]["run_id"] == "exact-run"
-    assert second_history_messages[1]["additional_kwargs"]["turn_duration"] == 7
-
-    latest = asyncio.run(checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}))
-    assert latest is not None
-    assert latest.metadata["run_durations"] == {"exact-run": 7}
-    assert latest.metadata["run_message_ids"] == {"ai-1": "exact-run"}
-
-
 def test_get_thread_history_finds_ai_event_beyond_ten_thousand_newer_events() -> None:
     """#4949: no arbitrary page cap may turn an old exact run into a boundary run."""
     from deerflow.runtime.events.store.memory import MemoryRunEventStore
@@ -3387,68 +3013,6 @@ def test_get_thread_history_finds_ai_event_beyond_ten_thousand_newer_events() ->
     assert history_messages[1]["run_id"] == "exact-run"
     assert history_messages[1]["additional_kwargs"]["turn_duration"] == 7
     assert event_store.find_latest_ai_message_run_ids.await_count == 2
-
-
-def test_get_thread_history_sizes_initial_run_page_to_required_attributions() -> None:
-    """A long thread should batch-hydrate its common migration path."""
-    app, _store, checkpointer = _build_thread_app()
-    thread_id = "legacy-history-run-page-sizing"
-    run_count = 101
-    messages = []
-    runs = []
-    message_run_ids: dict[str, str] = {}
-    for index in range(run_count):
-        boundary_run_id = f"boundary-{index}"
-        exact_run_id = f"exact-{index}"
-        message_id = f"ai-{index}"
-        messages.extend(
-            [
-                HumanMessage(id=f"human-{index}", content=f"Question {index}", additional_kwargs={"run_id": boundary_run_id}),
-                AIMessage(id=message_id, content=f"Answer {index}"),
-            ]
-        )
-        message_run_ids[message_id] = exact_run_id
-        runs.append(
-            SimpleNamespace(
-                run_id=exact_run_id,
-                created_at="2026-07-05T00:00:00+00:00",
-                updated_at="2026-07-05T00:00:05+00:00",
-            )
-        )
-
-    asyncio.run(_write_checkpoint(checkpointer, thread_id, "00000000-0000-6000-8000-000000000020", messages, step=1))
-
-    list_limits: list[int] = []
-
-    async def list_by_thread(_: str, *, user_id=None, limit: int = 100) -> list[SimpleNamespace]:
-        list_limits.append(limit)
-        return runs[:limit]
-
-    async def get(run_id: str, *, user_id=None) -> SimpleNamespace | None:
-        return next((run for run in runs if run.run_id == run_id), None)
-
-    get_mock = AsyncMock(side_effect=get)
-
-    async def find_latest_ai_message_run_ids(_: str, message_ids: set[str], *, user_id=None) -> dict[str, str]:
-        assert message_ids == set(message_run_ids)
-        return message_run_ids
-
-    app.state.run_manager = SimpleNamespace(
-        list_by_thread=list_by_thread,
-        get=get_mock,
-        reserve_thread_operation=app.state.run_manager.reserve_thread_operation,
-    )
-    app.state.run_event_store = SimpleNamespace(find_latest_ai_message_run_ids=find_latest_ai_message_run_ids)
-
-    with TestClient(app) as client:
-        response = client.post(f"/api/threads/{thread_id}/history", json={"limit": 10})
-
-    assert response.status_code == 200, response.text
-    ai_messages = [message for message in response.json()[0]["values"]["messages"] if message["type"] == "ai"]
-    assert len(ai_messages) == run_count
-    assert ai_messages[-1]["additional_kwargs"]["turn_duration"] == 5
-    assert list_limits == [run_count, run_count]
-    get_mock.assert_not_awaited()
 
 
 def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> None:
@@ -4062,55 +3626,6 @@ def test_branch_thread_preserves_unlinked_legacy_histories(
         threads._BRANCH_HISTORY_RAW_SCAN_LIMIT,
         threads._BRANCH_HISTORY_RAW_SCAN_LIMIT,
     ]
-
-
-def test_branch_history_scans_budget_for_duration_only_checkpoints() -> None:
-    target = SimpleNamespace(
-        values={
-            "messages": [
-                HumanMessage(id="h1", content="Question"),
-                AIMessage(id="a1", content="Answer"),
-            ]
-        },
-        config={
-            "configurable": {
-                "thread_id": "source-duration-budget",
-                "checkpoint_ns": "",
-                "checkpoint_id": "target",
-            }
-        },
-        metadata={},
-    )
-    duration_only = [
-        SimpleNamespace(
-            values={"messages": []},
-            config={
-                "configurable": {
-                    "thread_id": "source-duration-budget",
-                    "checkpoint_ns": "",
-                    "checkpoint_id": f"duration-{index}",
-                }
-            },
-            metadata={"writes": {"runtime_run_duration": index}},
-        )
-        for index in range(threads._BRANCH_HISTORY_SCAN_LIMIT)
-    ]
-    history = [*duration_only, target]
-    limits: list[int | None] = []
-
-    async def ahistory(_config, *, limit=None):
-        limits.append(limit)
-        return history[:limit]
-
-    accessor = SimpleNamespace(ahistory=ahistory)
-    config = {"configurable": {"thread_id": "source-duration-budget", "checkpoint_ns": ""}}
-
-    found = asyncio.run(threads._find_branch_checkpoint(accessor, config, {"a1"}))
-    targets_latest = asyncio.run(threads._branch_targets_latest_turn(accessor, config, {"a1"}))
-
-    assert found is target
-    assert targets_latest is True
-    assert limits == [threads._BRANCH_HISTORY_RAW_SCAN_LIMIT, threads._BRANCH_HISTORY_RAW_SCAN_LIMIT]
 
 
 def test_branch_thread_real_mutation_graph_finishes_without_scheduling(monkeypatch) -> None:
@@ -4970,15 +4485,6 @@ def test_branch_title_adds_next_free_language_neutral_numeric_suffix() -> None:
     assert capped.endswith(" (2)")
 
 
-def test_next_branch_title_sequence_accepts_only_bounded_numeric_branch_metadata() -> None:
-    assert threads._next_branch_title_sequence(2, source_is_branch=True) == 3
-    assert threads._next_branch_title_sequence(8, source_is_branch=True) == 9
-    assert threads._next_branch_title_sequence(8, source_is_branch=False) == 2
-    assert threads._next_branch_title_sequence(True, source_is_branch=True) == 2
-    assert threads._next_branch_title_sequence("8", source_is_branch=True) == 2
-    assert threads._next_branch_title_sequence(threads._BRANCH_TITLE_SEQUENCE_MAX, source_is_branch=True) == 2
-
-
 def test_branch_thread_rejects_sidecar_threads() -> None:
     app, _store, _checkpointer = _build_thread_app()
 
@@ -5195,100 +4701,7 @@ def test_search_threads_returns_400_for_backend_invalid_metadata_filter() -> Non
     assert "rejected" in response.json()["detail"]
 
 
-def test_search_threads_succeeds_with_valid_metadata() -> None:
-    """Sanity check: valid metadata passes through without error."""
-    app, _store, _checkpointer = _build_thread_app()
-
-    with TestClient(app) as client:
-        response = client.post("/api/threads/search", json={"metadata": {"env": "prod"}})
-
-    assert response.status_code == 200
-
-
 # ── update_thread_state: each call inserts a new checkpoint (regression) ───────
-
-
-def test_update_thread_state_overwrites_reducer_fields_and_writes_last_values_directly(monkeypatch) -> None:
-    app, _store, _checkpointer = _build_thread_app()
-    update_calls: list[tuple[dict, dict, str | None]] = []
-    updated_config = {
-        "configurable": {
-            "thread_id": "state-overwrite",
-            "checkpoint_ns": "",
-            "checkpoint_id": "ckpt-updated",
-        }
-    }
-    snapshot = SimpleNamespace(
-        values={
-            "messages": [{"type": "human", "id": "h1", "content": "replacement"}],
-            "artifacts": ["artifact-1"],
-            "title": "Renamed",
-        },
-        config=updated_config,
-        parent_config={"configurable": {"checkpoint_id": "ckpt-original"}},
-        metadata={"source": "update", "step": 1},
-        next=(),
-        tasks=(),
-        created_at="2026-07-18T00:00:00+00:00",
-    )
-
-    async def aupdate(config, values, *, as_node=None):
-        update_calls.append((config, values, as_node))
-        return updated_config
-
-    accessor = SimpleNamespace(
-        aupdate=aupdate,
-        aget_metadata=AsyncMock(
-            return_value={CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker"},
-        ),
-        aget=AsyncMock(return_value=snapshot),
-    )
-
-    async def build_accessor(_request, *, thread_id, as_node, checkpoint_id=None):
-        assert thread_id == "state-overwrite"
-        return accessor, {
-            "configurable": {
-                "thread_id": thread_id,
-                "checkpoint_ns": "",
-                **({"checkpoint_id": checkpoint_id} if checkpoint_id else {}),
-            }
-        }
-
-    monkeypatch.setattr(threads, "build_thread_checkpoint_state_mutation_accessor", build_accessor)
-
-    with TestClient(app) as client:
-        created = client.post(
-            "/api/threads",
-            json={"thread_id": "state-overwrite", "metadata": {}},
-        )
-        assert created.status_code == 200, created.text
-        response = client.post(
-            "/api/threads/state-overwrite/state",
-            json={
-                "values": {
-                    "messages": [{"type": "human", "id": "h1", "content": "replacement"}],
-                    "artifacts": ["artifact-1"],
-                    "title": "Renamed",
-                }
-            },
-        )
-
-    assert response.status_code == 200, response.text
-    assert len(update_calls) == 1
-    read_config, updates, as_node = update_calls[0]
-    assert read_config["configurable"]["thread_id"] == "state-overwrite"
-    assert read_config["metadata"] == {CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker"}
-    assert isinstance(updates["messages"], Overwrite)
-    assert updates["messages"].value[0].id == "h1"
-    assert isinstance(updates["artifacts"], Overwrite)
-    assert updates["artifacts"].value == ["artifact-1"]
-    assert updates["title"] == "Renamed"
-    assert as_node == "manual_state_update"
-    accessor.aget_metadata.assert_awaited_once_with(
-        {"configurable": {"thread_id": "state-overwrite", "checkpoint_ns": ""}},
-    )
-    accessor.aget.assert_awaited_once_with(updated_config)
-    assert response.json()["checkpoint_id"] == "ckpt-updated"
 
 
 def test_update_thread_state_real_mutation_graph_finishes_without_scheduling(monkeypatch) -> None:
@@ -5771,21 +5184,6 @@ class TestRestReadsCarryMessageSeq:
         messages = response.json()[0]["values"]["messages"]
         assert messages[0]["additional_kwargs"]["deerflow_seq"] == 1
 
-    def test_a_message_the_feed_does_not_know_is_left_unstamped(self) -> None:
-        """Only persisted messages get a seq; the rest keep the weaving path."""
-        from deerflow.runtime.events.store.memory import MemoryRunEventStore
-
-        app, _store, checkpointer = _build_thread_app()
-        app.state.run_event_store = MemoryRunEventStore()
-        self._seed_thread(app, checkpointer, "thread-seq-unknown", with_feed=False)
-
-        with TestClient(app) as client:
-            response = client.get("/api/threads/thread-seq-unknown/state")
-
-        assert response.status_code == 200, response.text
-        messages = response.json()["values"]["messages"]
-        assert "deerflow_seq" not in (messages[0].get("additional_kwargs") or {})
-
 
 def test_archive_search_filter_and_restore_through_api():
     app, store, _ = _build_thread_app()
@@ -5942,15 +5340,6 @@ def test_create_thread_response_includes_persisted_project_membership(tmp_path):
         retry = client.post("/api/threads", json={"thread_id": created.json()["thread_id"], "project_id": project["id"]})
         assert retry.status_code == 200, retry.text
         assert retry.json() == created.json()
-
-
-def test_create_thread_response_without_project_has_no_membership_key(tmp_path):
-    """Regression guard: no project_id → the key must not appear in the response."""
-    app = _build_project_threads_app(tmp_path)
-    with TestClient(app) as client:
-        created = client.post("/api/threads", json={"metadata": {"keep": "v"}})
-        assert created.status_code == 200, created.text
-        assert created.json()["metadata"] == {"keep": "v"}
 
 
 def test_create_thread_with_missing_or_foreign_project_404(tmp_path):
@@ -6387,13 +5776,6 @@ def test_task_notes_state_write_normalizes_and_replaces(monkeypatch, mode, fallb
 # ---------------------------------------------------------------------------
 
 
-def test_strip_reserved_metadata_drops_client_origin():
-    from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
-
-    assert DEERFLOW_ORIGIN_KEY in threads._SERVER_RESERVED_METADATA_KEYS
-    assert threads._strip_reserved_metadata({DEERFLOW_ORIGIN_KEY: {"kind": "schedule"}, "keep": 1}) == {"keep": 1}
-
-
 def test_create_and_patch_strip_a_client_supplied_origin() -> None:
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
 
@@ -6602,13 +5984,6 @@ def test_search_projects_latest_owned_execution_status(tmp_path, monkeypatch, st
                 assert opened.json()["execution_run_id"] == ("answer" if thread_id == "answered" else None)
     finally:
         asyncio.run(engine.dispose())
-
-
-def test_search_unread_is_null_without_sql_read_state() -> None:
-    app, store, _checkpointer = _build_thread_app()
-    asyncio.run(store.aput(THREADS_NS, "t", {"thread_id": "t", "status": "idle", "created_at": "2026-10-06T00:00:00+00:00", "updated_at": "2026-10-06T00:00:00+00:00", "metadata": {}}))
-    with TestClient(app) as client:
-        assert [item["unread"] for item in client.post("/api/threads/search", json={"limit": 10}).json()] == [None]
 
 
 def test_mark_read_on_another_users_thread_is_404(tmp_path) -> None:

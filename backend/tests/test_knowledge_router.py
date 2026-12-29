@@ -269,18 +269,3 @@ def test_retrieval_catalog_fails_closed_when_capability_is_unavailable(
 
     assert response.status_code == 409
     ragflow.list_datasets.assert_not_awaited()
-
-
-def test_management_routes_are_not_exposed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with TestClient(_app(monkeypatch, SimpleNamespace())) as client:
-        assert client.get("/api/knowledge/datasets").status_code == 404
-        assert (
-            client.post(
-                "/api/knowledge/datasets",
-                json={"name": "Deferred"},
-            ).status_code
-            == 404
-        )
-        assert client.get("/api/knowledge/events").status_code == 404

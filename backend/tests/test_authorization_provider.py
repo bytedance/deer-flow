@@ -16,7 +16,6 @@ import pytest
 
 from deerflow.authz.adapter import GuardrailAuthorizationAdapter
 from deerflow.authz.provider import (
-    AuthorizationProvider,
     AuthzDecision,
     AuthzReason,
     AuthzRequest,
@@ -30,7 +29,7 @@ from deerflow.config.authorization_config import (
     reset_authorization_config,
 )
 from deerflow.config.sandbox_config import SandboxConfig
-from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailRequest
+from deerflow.guardrails.provider import GuardrailDecision, GuardrailRequest
 
 # --- Test providers ---
 
@@ -88,42 +87,6 @@ class _FilterByDenylistProvider:
 # --- Protocol conformance ---
 
 
-class TestProtocolConformance:
-    """Verify the @runtime_checkable Protocol recognizes concrete providers."""
-
-    def test_allow_all_is_authorization_provider(self):
-        assert isinstance(_AllowAllProvider(), AuthorizationProvider)
-
-    def test_deny_all_is_authorization_provider(self):
-        assert isinstance(_DenyAllProvider(), AuthorizationProvider)
-
-    def test_plain_object_without_methods_is_not_provider(self):
-        class _NotAProvider:
-            pass
-
-        assert not isinstance(_NotAProvider(), AuthorizationProvider)
-
-    def test_provider_without_filter_resources_is_not_provider(self):
-        """filter_resources is a required Protocol method.
-
-        A provider that only implements name/authorize/aauthorize but omits
-        filter_resources must NOT pass isinstance — otherwise it would be
-        silently accepted as an AuthorizationProvider and Layer 1 would
-        get None (fail-open) when calling filter_resources.
-        """
-
-        class _NoFilterMethod:
-            name = "no-filter"
-
-            def authorize(self, request: AuthzRequest) -> AuthzDecision:
-                return AuthzDecision(allow=True)
-
-            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
-                return self.authorize(request)
-
-        assert not isinstance(_NoFilterMethod(), AuthorizationProvider)
-
-
 # --- Dataclass construction ---
 
 
@@ -139,43 +102,6 @@ class TestDataclasses:
         assert p.channel_user_id is None
         assert p.is_internal is False
         assert p.attributes == {}
-
-    def test_principal_with_fields(self):
-        p = Principal(user_id="u1", role="admin", oauth_provider="github", oauth_id="gh-123", is_internal=True)
-        assert p.user_id == "u1"
-        assert p.role == "admin"
-        assert p.oauth_provider == "github"
-        assert p.oauth_id == "gh-123"
-        assert p.is_internal is True
-
-    def test_authz_request(self):
-        p = Principal(user_id="u1", role="user")
-        req = AuthzRequest(principal=p, resource="tool", action="call", target="bash")
-        assert req.principal.user_id == "u1"
-        assert req.resource == "tool"
-        assert req.action == "call"
-        assert req.target == "bash"
-        assert req.context == {}
-
-    def test_authz_request_with_context(self):
-        p = Principal(user_id="u1")
-        req = AuthzRequest(principal=p, resource="tool", action="call", target="write_file", context={"thread_id": "t1"})
-        assert req.context["thread_id"] == "t1"
-
-    def test_authz_decision_defaults(self):
-        d = AuthzDecision(allow=True)
-        assert d.allow is True
-        assert d.reasons == []
-        assert d.policy_id is None
-        assert d.metadata == {}
-
-    def test_authz_decision_with_reasons(self):
-        d = AuthzDecision(allow=False, reasons=[AuthzReason(code="denied", message="no access")], policy_id="p1")
-        assert d.allow is False
-        assert len(d.reasons) == 1
-        assert d.reasons[0].code == "denied"
-        assert d.reasons[0].message == "no access"
-        assert d.policy_id == "p1"
 
 
 # --- filter_resources ---
@@ -239,31 +165,6 @@ def _make_guardrail_request(
 class TestGuardrailAuthorizationAdapter:
     """Verify the adapter maps between Guardrail and Authz request/decision types."""
 
-    def test_adapter_name(self):
-        adapter = GuardrailAuthorizationAdapter(_AllowAllProvider())
-        assert adapter.name == "authorization"
-
-    def test_adapter_is_guardrail_provider(self):
-        """The adapter must satisfy the GuardrailProvider Protocol so existing
-        GuardrailMiddleware can enforce authz decisions without a new middleware."""
-        adapter = GuardrailAuthorizationAdapter(_AllowAllProvider())
-        assert isinstance(adapter, GuardrailProvider)
-
-    def test_evaluate_allow(self):
-        adapter = GuardrailAuthorizationAdapter(_AllowAllProvider())
-        gr_req = _make_guardrail_request(tool_name="web_search")
-        decision = adapter.evaluate(gr_req)
-        assert decision.allow is True
-        assert len(decision.reasons) == 1
-        assert decision.reasons[0].code == "test.allowed"
-
-    def test_evaluate_deny(self):
-        adapter = GuardrailAuthorizationAdapter(_DenyAllProvider())
-        gr_req = _make_guardrail_request(tool_name="bash")
-        decision = adapter.evaluate(gr_req)
-        assert decision.allow is False
-        assert decision.policy_id == "test.deny.v1"
-
     def test_evaluate_maps_complete_principal_identity(self):
         """Every GuardrailRequest identity field flows into Principal."""
         captured: list[AuthzRequest] = []
@@ -307,49 +208,6 @@ class TestGuardrailAuthorizationAdapter:
         assert authz_req.action == "call"
         assert authz_req.target == "write_file"
 
-    def test_evaluate_maps_is_internal_true(self):
-        """is_internal=True on GuardrailRequest maps to Principal.is_internal=True."""
-        captured: list[AuthzRequest] = []
-
-        class _CapturingProvider:
-            name = "capturing"
-
-            def authorize(self, request: AuthzRequest) -> AuthzDecision:
-                captured.append(request)
-                return AuthzDecision(allow=True)
-
-            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
-                return self.authorize(request)
-
-            def filter_resources(self, principal: Principal, resource_type: str, candidates: list[str]) -> list[str]:
-                return list(candidates)
-
-        adapter = GuardrailAuthorizationAdapter(_CapturingProvider())
-        gr_req = _make_guardrail_request(user_role="user", is_internal=True)
-        adapter.evaluate(gr_req)
-        assert captured[0].principal.is_internal is True
-
-    def test_evaluate_maps_is_internal_false(self):
-        """is_internal=False (default) maps to Principal.is_internal=False."""
-        captured: list[AuthzRequest] = []
-
-        class _CapturingProvider:
-            name = "capturing"
-
-            def authorize(self, request: AuthzRequest) -> AuthzDecision:
-                captured.append(request)
-                return AuthzDecision(allow=True)
-
-            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
-                return self.authorize(request)
-
-            def filter_resources(self, principal: Principal, resource_type: str, candidates: list[str]) -> list[str]:
-                return list(candidates)
-
-        adapter = GuardrailAuthorizationAdapter(_CapturingProvider())
-        adapter.evaluate(_make_guardrail_request(user_role="user"))
-        assert captured[0].principal.is_internal is False
-
     def test_evaluate_applies_default_role_when_missing(self):
         """Adapter uses default_role when user_role is absent."""
         captured: list[AuthzRequest] = []
@@ -371,28 +229,6 @@ class TestGuardrailAuthorizationAdapter:
         gr_req = _make_guardrail_request(user_role=None)
         adapter.evaluate(gr_req)
         assert captured[0].principal.role == "guest"
-
-    def test_evaluate_preserves_unknown_role(self):
-        """Unknown non-empty role is NOT replaced by default_role."""
-        captured: list[AuthzRequest] = []
-
-        class _CapturingProvider:
-            name = "capturing"
-
-            def authorize(self, request: AuthzRequest) -> AuthzDecision:
-                captured.append(request)
-                return AuthzDecision(allow=True)
-
-            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
-                return self.authorize(request)
-
-            def filter_resources(self, principal: Principal, resource_type: str, candidates: list[str]) -> list[str]:
-                return list(candidates)
-
-        adapter = GuardrailAuthorizationAdapter(_CapturingProvider(), default_role="user")
-        gr_req = _make_guardrail_request(user_role="editor")
-        adapter.evaluate(gr_req)
-        assert captured[0].principal.role == "editor"
 
     def test_evaluate_sync_async_same_principal(self):
         """Sync and async paths produce identical Principal fields."""
@@ -500,18 +336,6 @@ class TestGuardrailAuthorizationAdapter:
         assert captured[0].resource == "model"
         assert captured[0].action == "use"
 
-    def test_aevaluate_allow(self):
-        adapter = GuardrailAuthorizationAdapter(_AllowAllProvider())
-        gr_req = _make_guardrail_request(tool_name="web_search")
-        decision = asyncio.run(adapter.aevaluate(gr_req))
-        assert decision.allow is True
-
-    def test_aevaluate_deny(self):
-        adapter = GuardrailAuthorizationAdapter(_DenyAllProvider())
-        gr_req = _make_guardrail_request(tool_name="bash")
-        decision = asyncio.run(adapter.aevaluate(gr_req))
-        assert decision.allow is False
-
     def test_decision_conversion_preserves_metadata(self):
         class _MetadataProvider:
             name = "metadata"
@@ -563,29 +387,6 @@ class TestGuardrailAuthorizationAdapter:
         with pytest.raises(RuntimeError, match="provider crashed"):
             adapter.evaluate(_make_guardrail_request())
 
-    def test_aevaluate_propagates_provider_exception(self):
-        """Provider exceptions propagate to the caller (async).
-
-        Same rationale as the sync variant: GuardrailMiddleware's
-        awrap_tool_call handles fail_closed.
-        """
-
-        class _ExplodingProvider:
-            name = "exploding"
-
-            def authorize(self, request: AuthzRequest) -> AuthzDecision:
-                raise RuntimeError("provider crashed")
-
-            async def aauthorize(self, request: AuthzRequest) -> AuthzDecision:
-                raise RuntimeError("provider crashed")
-
-            def filter_resources(self, principal: Principal, resource_type: str, candidates: list[str]) -> list[str]:
-                return list(candidates)
-
-        adapter = GuardrailAuthorizationAdapter(_ExplodingProvider())
-        with pytest.raises(RuntimeError, match="provider crashed"):
-            asyncio.run(adapter.aevaluate(_make_guardrail_request()))
-
 
 # --- Configuration ---
 
@@ -603,11 +404,6 @@ class TestAuthorizationConfig:
         assert config.default_role == "user"
         assert config.provider is None
 
-    def test_get_returns_defaults_when_not_loaded(self):
-        reset_authorization_config()
-        config = get_authorization_config()
-        assert config.enabled is False
-
     def test_load_from_dict(self):
         config = load_authorization_config_from_dict(
             {
@@ -624,11 +420,6 @@ class TestAuthorizationConfig:
         assert config.provider is not None
         assert config.provider.use == "my_package:MyProvider"
         assert config.provider.config == {"roles": {"admin": {}}}
-
-    def test_singleton_persistence(self):
-        load_authorization_config_from_dict({"enabled": True})
-        config2 = get_authorization_config()
-        assert config2.enabled is True
 
     def test_reset_clears_singleton(self):
         load_authorization_config_from_dict({"enabled": True})

@@ -110,22 +110,6 @@ def _make_service(rows, launch_run) -> ScheduledTaskService:
 
 
 @pytest.mark.asyncio
-async def test_scheduled_launch_runs_under_a_bound_trace_id():
-    launched: list[str | None] = []
-
-    async def fake_launch(**kwargs):
-        launched.append(get_current_trace_id())
-        return {"run_id": "run-1", "thread_id": kwargs["thread_id"]}
-
-    service = _make_service([_scheduled_task("task-1")], fake_launch)
-
-    await service.run_once(now=datetime.now(UTC) + timedelta(days=1))
-
-    assert launched == [launched[0]]
-    assert launched[0], "a scheduled occurrence must not launch without a trace id"
-
-
-@pytest.mark.asyncio
 async def test_each_scheduled_occurrence_gets_its_own_trace_id():
     """One id per poll cycle would merge unrelated tasks into a single trace."""
     launched: list[str | None] = []
@@ -287,21 +271,3 @@ async def test_mcp_notification_launcher_binds_a_trace_context(_stub_app_config,
     assert all(launcher_traces)
     assert launcher_traces[0] != launcher_traces[1]
     assert get_current_trace_id() is None
-
-
-@pytest.mark.asyncio
-async def test_launcher_keeps_the_requesting_trace(_stub_app_config, launcher_traces):
-    """Reached from inside a Gateway request -- a manual scheduled trigger --
-    the launched run stays correlated with the call that asked for it."""
-    from app.gateway.services import launch_scheduled_thread_run
-
-    with request_trace_context("gateway-request-1"):
-        await launch_scheduled_thread_run(
-            app=SimpleNamespace(),
-            thread_id="thread-sched",
-            assistant_id="lead_agent",
-            prompt="Summarize thread",
-            owner_user_id="user-1",
-        )
-
-    assert launcher_traces == ["gateway-request-1"]

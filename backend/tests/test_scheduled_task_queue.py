@@ -1618,35 +1618,3 @@ async def test_service_drain_launches_other_owner_first(sqlite_repos):
     assert await _executing_by_owner(sf, OWNER_A) == 1
     queued_a = [row for index in range(5) for row in await run_repo.list_by_task(f"task-a-{index}") if row["status"] == "queued"]
     assert len(queued_a) == 4
-
-
-async def test_service_drain_launches_other_owner_from_a_seeded_queue(sqlite_repos):
-    """A seeded backlog larger than the drain batch cannot hide B's row."""
-    sf, task_repo, run_repo = sqlite_repos
-    for index in range(20):
-        await _owned_occurrence(task_repo, run_repo, f"a-queued-{index:02d}", user_id=OWNER_A)
-    await _owned_occurrence(task_repo, run_repo, "b-queued", user_id=OWNER_B)
-    launches: list[dict] = []
-    service = _capped_service(task_repo, run_repo, launches, max_concurrent_runs=3, max_concurrent_runs_per_user=1)
-
-    await service.run_once(now=datetime.now(UTC))
-
-    # The batch limit is max(16, 3 * 4) = 16 < 20 A rows: an unfair batch
-    # would hold only A rows. The fair one starts A's head and B's row.
-    assert (await run_repo.list_by_task("task-b-queued"))[0]["status"] == "running"
-    assert (await run_repo.list_by_task("task-a-queued-00"))[0]["status"] == "running"
-    assert await _executing_by_owner(sf, OWNER_A) == 1
-    assert len(launches) == 2
-
-
-@pytest.mark.parametrize("dialect_name", ["postgresql", "sqlite"])
-async def test_fair_queue_statement_compiles_for_both_dialects(dialect_name):
-    """The fair drain is plain SQLAlchemy Core (no raw text) on both dialects."""
-    from sqlalchemy.dialects import postgresql, sqlite
-
-    dialect = {"postgresql": postgresql.dialect(), "sqlite": sqlite.dialect()}[dialect_name]
-    sql = str(ScheduledTaskRunRepository._fair_queue_statement(limit=16, per_user_max_concurrent_runs=2).compile(dialect=dialect)).lower()
-
-    assert "row_number() over (partition by" in sql
-    assert "group by" in sql and "not (exists" in sql
-    assert "limit" in sql

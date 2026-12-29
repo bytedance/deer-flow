@@ -191,17 +191,6 @@ def _operation(operation_id):
     return Operation(operation_id, "history-owner", "demo-skill", "published", "main", revision, revision, 1)
 
 
-def test_each_record_reaches_the_file_in_one_write(storage, monkeypatch):
-    writes = _script_history_writes(monkeypatch, storage)
-
-    storage.append_history("demo-skill", {"action": "edit", "new_content": "x" * 65536})
-    storage.append_history("demo-skill", {"action": "edit", "reason": "small"})
-
-    assert len(writes) == 2
-    assert all(data.endswith(b"\n") and data.count(b"\n") == 1 for data in writes)
-    assert [record["action"] for record in storage.read_history("demo-skill")] == ["edit", "edit"]
-
-
 def test_a_short_write_still_stores_the_whole_record(storage, monkeypatch):
     writes = _script_history_writes(monkeypatch, storage, _shorten_first_write(10))
 

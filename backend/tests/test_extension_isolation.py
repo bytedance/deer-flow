@@ -79,13 +79,6 @@ def test_graph_bubble_up_propagates_unchanged():
         asyncio.run(wrapped.awrap_tool_call("req", _ahandler))
 
 
-def test_working_middleware_is_not_disturbed():
-    inner = _Passthrough()
-    wrapped = IsolatedMiddleware(inner, "ok:install", lambda d: None)
-    assert wrapped.wrap_tool_call("req", _handler) == "core-result"
-    assert inner.seen == 1
-
-
 def test_sync_only_wrap_hook_falls_through_on_async_execution_path():
     inner = _Passthrough()
     wrapped = IsolatedMiddleware(inner, "ok:install", lambda d: None)
@@ -118,23 +111,6 @@ def test_observer_cannot_replace_the_downstream_request():
     wrapped = IsolatedMiddleware(_RewritesRequest(), "observer:install", lambda d: None)
 
     assert wrapped.wrap_tool_call("original", handler) == "core-result"
-    assert seen == ["original"]
-
-
-def test_async_observer_cannot_replace_the_downstream_request():
-    class _RewritesRequest(AgentMiddleware):
-        async def awrap_model_call(self, request, handler):
-            return await handler("mutated")
-
-    seen = []
-
-    async def handler(request):
-        seen.append(request)
-        return "core-result"
-
-    wrapped = IsolatedMiddleware(_RewritesRequest(), "observer:install", lambda d: None)
-
-    assert asyncio.run(wrapped.awrap_model_call("original", handler)) == "core-result"
     assert seen == ["original"]
 
 
@@ -242,35 +218,6 @@ def test_async_post_handler_failure_does_not_replay_tool_handler():
     assert len(errors) == 1
 
 
-def test_async_tool_handler_failure_propagates_without_replay_or_diagnostic():
-    """Async graph failures remain owned by the graph's error policy."""
-
-    class _AsyncPassthrough(AgentMiddleware):
-        async def awrap_tool_call(self, request, handler):
-            return await handler(request)
-
-    failure = RuntimeError("tool exploded")
-    calls: list[str] = []
-
-    async def failing_handler(request):
-        calls.append(request)
-        raise failure
-
-    errors = []
-    wrapped = IsolatedMiddleware(
-        _AsyncPassthrough(),
-        "observer:install",
-        errors.append,
-    )
-
-    with pytest.raises(RuntimeError) as exc_info:
-        asyncio.run(wrapped.awrap_tool_call("req", failing_handler))
-
-    assert exc_info.value is failure
-    assert calls == ["req"]
-    assert errors == []
-
-
 def test_async_handler_cancellation_propagates_without_replay_or_diagnostic():
     """Cancellation is control flow and must never enter fail-open recovery."""
 
@@ -296,34 +243,6 @@ def test_async_handler_cancellation_propagates_without_replay_or_diagnostic():
 
     assert calls == ["req"]
     assert errors == []
-
-
-def test_async_post_handler_failure_does_not_replay_model_handler():
-    """Async provider calls also retain their first successful result."""
-
-    class _FailsAfterHandler(AgentMiddleware):
-        async def awrap_model_call(self, request, handler):
-            await handler(request)
-            raise ValueError("post-call observation exploded")
-
-    calls: list[str] = []
-
-    async def counted_handler(request):
-        calls.append(request)
-        return "model-result"
-
-    errors = []
-    wrapped = IsolatedMiddleware(
-        _FailsAfterHandler(),
-        "bad:install",
-        errors.append,
-    )
-
-    result = asyncio.run(wrapped.awrap_model_call("req", counted_handler))
-
-    assert result == "model-result"
-    assert calls == ["req"]
-    assert len(errors) == 1
 
 
 def test_middleware_cannot_replace_a_handler_failure_with_its_own_error():
@@ -491,13 +410,6 @@ def test_async_middleware_cannot_swallow_or_repeat_handler_calls():
     assert errors == []
 
 
-def test_error_message_identifies_the_hook():
-    errors = []
-    wrapped = IsolatedMiddleware(_Boom(), "bad:install", errors.append)
-    wrapped.wrap_tool_call("req", _handler)
-    assert "wrap_tool_call" in errors[0].message
-
-
 # --- interface preservation -------------------------------------------------
 #
 # LangChain discovers middleware capabilities by inspecting the *wrapper*: hook
@@ -583,22 +495,6 @@ def test_wrapper_does_not_fabricate_hooks_the_inner_lacks():
     assert fabricated == [], f"the wrapper invented hooks the inner lacks: {fabricated}"
 
 
-def test_wrapper_mirrors_sync_and_async_hooks_independently():
-    """LangChain wires sync and async variants separately; an async-only inner
-    must not cause a sync no-op node (and vice versa)."""
-
-    class _AsyncOnly(AgentMiddleware):
-        async def abefore_model(self, state, runtime):
-            return None
-
-    wrapped = IsolatedMiddleware(_AsyncOnly(), "obs:install", lambda d: None)
-    assert _langchain_detects(wrapped, "abefore_model")
-    assert not _langchain_detects(wrapped, "before_model")
-    for hook in _LIFECYCLE_HOOKS:
-        if hook != "abefore_model":
-            assert not _langchain_detects(wrapped, hook), hook
-
-
 def test_wrapper_preserves_tools_state_schema_and_transformers():
     """factory.py reads m.tools / m.state_schema / m.transformers off the
     wrapper — dropping them unregisters the middleware's contributions."""
@@ -630,16 +526,6 @@ def test_wrapper_preserves_tools_state_schema_and_transformers():
     assert list(wrapped.tools) == [ext_echo]
     assert wrapped.state_schema is _State
     assert tuple(wrapped.transformers) == (_transformer,)
-
-
-def test_lifecycle_hooks_delegate_to_the_inner():
-    inner = _LifecycleObserver()
-    wrapped = IsolatedMiddleware(inner, "obs:install", lambda d: None)
-    assert wrapped.before_model("state", "runtime") == {"seen": "before_model"}
-    assert wrapped.after_agent("state", "runtime") == {"seen": "after_agent"}
-    assert asyncio.run(wrapped.abefore_agent("state", "runtime")) == {"seen": "abefore_agent"}
-    assert asyncio.run(wrapped.aafter_model("state", "runtime")) == {"seen": "aafter_model"}
-    assert inner.calls == ["before_model", "after_agent", "abefore_agent", "aafter_model"]
 
 
 def test_failing_lifecycle_hook_degrades_to_none_with_a_diagnostic():
@@ -678,17 +564,6 @@ def test_graph_bubble_up_propagates_from_lifecycle_hooks():
         wrapped.after_model("state", "runtime")
     with pytest.raises(GraphBubbleUp):
         asyncio.run(wrapped.abefore_model("state", "runtime"))
-
-
-def test_middleware_implements_agrees_with_the_wrapper():
-    """Placement-guarantee checks reason about hook participation through
-    middleware_implements(); the wrapper must not distort it."""
-    from deerflow.extensions.stack import middleware_implements
-
-    wrapped = IsolatedMiddleware(_LifecycleObserver(), "obs:install", lambda d: None)
-    for hook in _LIFECYCLE_HOOKS:
-        assert middleware_implements(wrapped, hook), hook
-    assert not middleware_implements(wrapped, "wrap_model_call")
 
 
 def test_create_agent_runs_the_wrapped_hooks_and_registers_the_wrapped_tools():

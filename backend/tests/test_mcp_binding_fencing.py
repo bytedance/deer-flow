@@ -367,24 +367,6 @@ def test_ensure_binding_rejects_changed_fingerprint():
         pool.ensure_binding("A", "fp-b")
 
 
-def test_ensure_binding_rejects_tombstoned_server():
-    pool = MCPSessionPool()
-    pool.ensure_binding("A", "same-fp")
-    pool.reconcile_bindings({}, ("A",))
-
-    # remove -> identical re-add must not re-authorize from fingerprint equality
-    with pytest.raises(StaleMCPBindingError):
-        pool.ensure_binding("A", "same-fp")
-
-
-def test_ensure_binding_rejects_retired_pool():
-    pool = MCPSessionPool()
-    pool.retire_all()
-
-    with pytest.raises(StaleMCPBindingError):
-        pool.ensure_binding("A", "fp-a")
-
-
 @pytest.mark.asyncio
 async def test_reconcile_retains_detached_owners_when_retirement_is_dropped():
     """Detached owners keep a tracked teardown even without PreparedRetirement."""

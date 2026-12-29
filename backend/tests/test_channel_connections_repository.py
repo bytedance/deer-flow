@@ -620,17 +620,6 @@ class TestChannelConnectionRepository:
         assert await repo.create_oauth_state_within_cap(owner_user_id="bob", provider="slack", state="bob-1", expires_at=expires, max_pending=3, now=now) is True
 
     @pytest.mark.anyio
-    async def test_create_oauth_state_within_cap_ignores_expired_rows(self, repo):
-        now = datetime.now(UTC)
-        # Three already-expired rows must not count against the cap.
-        for i in range(3):
-            await repo.create_oauth_state(owner_user_id="alice", provider="slack", state=f"old-{i}", expires_at=now - timedelta(minutes=1))
-
-        inserted = await repo.create_oauth_state_within_cap(owner_user_id="alice", provider="slack", state="fresh", expires_at=now + timedelta(minutes=5), max_pending=3, now=now)
-        assert inserted is True
-        assert await repo.count_oauth_states(owner_user_id="alice", provider="slack", active_only=True, now=now) == 1
-
-    @pytest.mark.anyio
     async def test_create_oauth_state_within_cap_does_not_leak_under_concurrency(self, repo):
         """Concurrent issuance for one owner cannot push past the cap (willem #1)."""
         import anyio

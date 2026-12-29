@@ -36,14 +36,6 @@ def test_blob_without_mime_type_degrades_to_octet_stream():
     assert lc_content[1]["base64"] == BLOB
 
 
-def test_text_blocks_survive_the_fallback():
-    lc_content, _artifact = _convert_call_tool_result(_result(None))
-
-    assert [block["type"] for block in lc_content] == ["text", "file"]
-    assert lc_content[0]["text"] == "here is your report"
-    assert lc_content[1]["mime_type"] == "application/octet-stream"
-
-
 def test_declared_non_image_mime_type_is_preserved():
     lc_content, _artifact = _convert_call_tool_result(_result("application/pdf"))
 

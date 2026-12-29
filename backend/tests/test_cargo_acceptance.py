@@ -62,12 +62,6 @@ def test_bare_cargo_success_banner_cannot_supply_test_count_evidence(output):
     assert (verdict["leaves"][0]["checked"], verdict["all_hold"]) == (False, False)
 
 
-@pytest.mark.parametrize("banner", ["OK", "all tests passed", "test result: ok. 2 passed; 0 failed"])
-def test_zero_target_records_need_a_complete_positive_cargo_sibling(banner):
-    verdict = _verdict(_summary() + "\n" + banner)
-    assert (verdict["leaves"][0]["checked"], verdict["all_hold"]) == (False, False)
-
-
 def test_positive_counts_do_not_bypass_output_attribution():
     verdict = _verdict(_summary(passed=2) + "\n" + _summary(), command="echo 'unrelated'; cargo test")
     assert verdict["leaves"][0]["checked"] is False

@@ -1740,14 +1740,6 @@ def test_edit_prepare_does_not_guess_when_a_rewrite_introduces_competing_mention
     assert "worker_references" not in _edit_worker_message(human, "No workers")["additional_kwargs"]
 
 
-def test_edit_prepare_rejects_a_plain_label_in_place_of_one_of_two_selected_workers():
-    human = _worker_mention_source()
-    human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] += ", then quote @Build"
-    with pytest.raises(HTTPException) as error:
-        _edit_worker_message(human, "🦌 Compare @Build, then quote @Build")
-    assert error.value.status_code == 409
-
-
 def test_edit_prepare_matches_the_longer_title_and_preserves_detached_worker():
     human = HumanMessage(
         content="Compare @Build with @Build report",

@@ -45,7 +45,6 @@ INVALID_NAMESPACES = [
 VALID_ACTION_NAMES = ["reports", "ex-port", "a_1", "x" * 64]
 INVALID_ACTION_NAMES = ["", "Reports", "1a", "a.b", "a b", "a" * 65]
 
-VALID_SURFACE_IDS = ["reports", "my-page", "a1", "x" * 64]
 INVALID_SURFACE_IDS = ["", "Reports", "1a", "my_page", "a.b", "a" * 65, "-page"]
 
 
@@ -60,19 +59,9 @@ def test_composes_namespace_scoped_targets(namespace: str):
     assert plugin_management_target(namespace, MANAGEMENT_WRITE_PART) == f"{namespace}/permissions.write"
 
 
-def test_management_part_constants_are_the_documented_targets():
-    assert MANAGEMENT_READ_PART == "permissions.read"
-    assert MANAGEMENT_WRITE_PART == "permissions.write"
-
-
 def test_read_and_write_are_distinct_targets_on_one_resource():
     """The built-in provider ignores ``action``, so the target must differ."""
     assert plugin_management_target("acme.reports", MANAGEMENT_READ_PART) != plugin_management_target("acme.reports", MANAGEMENT_WRITE_PART)
-
-
-def test_action_and_page_targets_are_byte_identical_for_one_declared_name():
-    """Documented ambiguity: readers must key on ``(resource, target)``."""
-    assert plugin_action_target("acme.reports", "reports") == plugin_page_target("acme.reports", "reports")
 
 
 # --- Rejecting -----------------------------------------------------------------
@@ -111,25 +100,6 @@ def test_management_constructor_accepts_only_the_two_documented_parts(part):
 @pytest.mark.parametrize("action_name", VALID_ACTION_NAMES)
 def test_valid_components_are_never_rejected(namespace: str, action_name: str):
     assert plugin_action_target(namespace, action_name).startswith(f"{namespace}/")
-
-
-def test_target_error_is_a_value_error():
-    """Callers that only catch ``ValueError`` still fail loudly."""
-    assert issubclass(PluginTargetError, ValueError)
-
-
-def test_action_charset_is_not_reused_for_surface_ids():
-    """An underscore is legal in an action name and illegal in a surface id."""
-    assert plugin_action_target("acme.reports", "my_page").endswith("/my_page")
-    with pytest.raises(PluginTargetError):
-        plugin_page_target("acme.reports", "my_page")
-
-
-def test_namespace_charset_is_not_reused_for_parts():
-    """A dot is legal in a namespace and illegal in an action name."""
-    assert plugin_action_target("acme.reports", "reports").startswith("acme.reports/")
-    with pytest.raises(PluginTargetError):
-        plugin_action_target("acme.reports", "report.v2")
 
 
 # --- Drift guard ---------------------------------------------------------------

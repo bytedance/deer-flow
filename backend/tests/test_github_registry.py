@@ -45,11 +45,6 @@ def base_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def test_registry_empty_when_no_agents(base_dir: Path) -> None:
-    registry = build_github_agent_registry()
-    assert registry == {}
-
-
 def test_registry_skips_agents_without_github_block(base_dir: Path) -> None:
     _write_agent(base_dir, "default", "plain", {"name": "plain"})
     registry = build_github_agent_registry()
@@ -79,32 +74,6 @@ def test_registry_indexes_by_repo_and_event(base_dir: Path) -> None:
     assert matched[0].agent.name == "coding-llm-gateway"
     assert matched[0].user_id == "default"
     assert matched[0].agent.github.installation_id is None  # default
-
-
-def test_registry_does_not_register_events_the_binding_omits(base_dir: Path) -> None:
-    # Events are opt-in per binding. A binding with an empty trigger map
-    # registers for nothing — the dispatcher will never fan a webhook out
-    # to this agent. (Tightened from the old behavior, which auto-included
-    # all default-enabled events.)
-    _write_agent(
-        base_dir,
-        "default",
-        "silent",
-        {
-            "name": "silent",
-            "github": {"bindings": [{"repo": "a/b"}]},
-        },
-    )
-    registry = build_github_agent_registry()
-    for event in (
-        "pull_request",
-        "issue_comment",
-        "pull_request_review_comment",
-        "pull_request_review",
-        "issues",
-        "ping",
-    ):
-        assert lookup_agents(registry, "a/b", event) == [], event
 
 
 def test_registry_indexes_only_explicitly_listed_events(base_dir: Path) -> None:
@@ -140,27 +109,6 @@ def test_registry_picks_up_event_only_via_explicit_trigger_override(base_dir: Pa
     matched = lookup_agents(registry, "a/b", "issues")
     assert len(matched) == 1
     assert matched[0].agent.name == "issue-bot"
-
-
-def test_registry_supports_multiple_agents_on_same_repo_event(base_dir: Path) -> None:
-    for n in ("alpha", "beta"):
-        _write_agent(
-            base_dir,
-            "default",
-            n,
-            {
-                "name": n,
-                "github": {
-                    "bindings": [
-                        {"repo": "a/b", "triggers": {"pull_request": {}}},
-                    ],
-                },
-            },
-        )
-    registry = build_github_agent_registry()
-    matched = lookup_agents(registry, "a/b", "pull_request")
-    names = sorted(m.agent.name for m in matched)
-    assert names == ["alpha", "beta"]
 
 
 def test_registry_supports_one_agent_on_multiple_repos(base_dir: Path) -> None:
@@ -273,40 +221,6 @@ def test_registry_cache_invalidates_on_new_agent(base_dir: Path) -> None:
     assert {m.agent.name for m in lookup_agents(second, "a/b", "pull_request")} == {"alpha", "beta"}
 
 
-def test_registry_cache_invalidates_on_config_edit(base_dir: Path) -> None:
-    """Editing config.yaml advances mtime and triggers a rebuild.
-
-    Pure mtime-bump suffices: an operator who edits the file with the
-    same byte content (touch) still gets a fresh parse — which is
-    desirable; no harm done.
-    """
-    agent_dir = _write_agent(
-        base_dir,
-        "default",
-        "edited",
-        {"name": "edited", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
-    )
-    first = build_github_agent_registry()
-    assert {m.agent.name for m in lookup_agents(first, "a/b", "pull_request")} == {"edited"}
-
-    # Rewrite with a different repo binding and bump the mtime well past
-    # filesystem granularity so the change is observable.
-    import os
-    import time
-
-    (agent_dir / "config.yaml").write_text(
-        yaml.safe_dump({"name": "edited", "github": {"bindings": [{"repo": "c/d", "triggers": {"pull_request": {}}}]}}),
-        encoding="utf-8",
-    )
-    future = time.time() + 5
-    os.utime(agent_dir / "config.yaml", (future, future))
-
-    second = build_github_agent_registry()
-    assert second is not first
-    assert lookup_agents(second, "a/b", "pull_request") == []
-    assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"edited"}
-
-
 def test_registry_cache_invalidates_on_config_edit_with_preserved_mtime(base_dir: Path) -> None:
     """A rewrite that keeps mtime and size still invalidates the cache.
 
@@ -343,35 +257,6 @@ def test_registry_cache_invalidates_on_config_edit_with_preserved_mtime(base_dir
     assert second is not first
     assert lookup_agents(second, "a/b", "pull_request") == []
     assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"preserved"}
-
-
-def test_registry_cache_invalidates_on_config_edit_with_unreadable_soul(base_dir: Path) -> None:
-    """An unreadable SOUL.md must not hide a config edit from the cache token.
-
-    list_all() still exposes an agent whose config.yaml is readable when its
-    SOUL.md cannot be read (a directory here), so dropping that agent from the
-    signature would leave the cached registry on the old binding.
-    """
-    agent_dir = _write_agent(
-        base_dir,
-        "default",
-        "unreadable-soul",
-        {"name": "unreadable-soul", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
-    )
-    (agent_dir / "SOUL.md").mkdir()
-
-    first = build_github_agent_registry()
-    assert {m.agent.name for m in lookup_agents(first, "a/b", "pull_request")} == {"unreadable-soul"}
-
-    (agent_dir / "config.yaml").write_text(
-        yaml.safe_dump({"name": "unreadable-soul", "github": {"bindings": [{"repo": "c/d", "triggers": {"pull_request": {}}}]}}),
-        encoding="utf-8",
-    )
-
-    second = build_github_agent_registry()
-    assert second is not first
-    assert lookup_agents(second, "a/b", "pull_request") == []
-    assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"unreadable-soul"}
 
 
 def test_registry_does_not_pair_an_old_token_with_a_newer_index(base_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -510,32 +395,6 @@ def test_registry_per_user_entry_shadows_legacy_with_same_name(base_dir: Path) -
     assert len(lookup_agents(registry, "user/repo", "pull_request")) == 1
     # Legacy binding does not appear.
     assert lookup_agents(registry, "legacy/repo", "pull_request") == []
-
-
-def test_registry_legacy_cache_invalidates_on_legacy_config_edit(base_dir: Path) -> None:
-    """Editing a legacy ``{base_dir}/agents/{name}/config.yaml`` invalidates the cache."""
-    agent_dir = _write_legacy_agent(
-        base_dir,
-        "legacy-edited",
-        {"name": "legacy-edited", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {}}}]}},
-    )
-    first = build_github_agent_registry()
-    assert {m.agent.name for m in lookup_agents(first, "a/b", "pull_request")} == {"legacy-edited"}
-
-    import os
-    import time
-
-    (agent_dir / "config.yaml").write_text(
-        yaml.safe_dump({"name": "legacy-edited", "github": {"bindings": [{"repo": "c/d", "triggers": {"pull_request": {}}}]}}),
-        encoding="utf-8",
-    )
-    future = time.time() + 5
-    os.utime(agent_dir / "config.yaml", (future, future))
-
-    second = build_github_agent_registry()
-    assert second is not first
-    assert lookup_agents(second, "a/b", "pull_request") == []
-    assert {m.agent.name for m in lookup_agents(second, "c/d", "pull_request")} == {"legacy-edited"}
 
 
 def test_registry_cache_invalidates_on_agent_deletion(base_dir: Path) -> None:

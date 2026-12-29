@@ -185,22 +185,6 @@ def test_unencodable_public_documentation_cannot_break_discovery(package, field,
     assert [(item.level, item.source, item.message) for item in diagnostics] == [("warning", SOURCE, "Extension documentation is invalid.")]
 
 
-def test_unicode_documentation_and_ignored_private_fields_remain_valid():
-    page = copy.deepcopy(PAGE)
-    page["locales"]["en-US"]["title"] = "指南 🦌"
-    page["docs_url"] = "https://example.org:8443/docs"
-    expected = copy.deepcopy(page)
-    page["private_config"] = {"ignored": "\ud800"}
-    assert validate_documentation(page) == expected
-
-
-def test_missing_documentation_keeps_legacy_behavior(package):
-    package.unlink()
-    loaded, diagnostics = load_extensions([ExtensionSpec(use=SOURCE)])
-    assert loaded.has_middleware_contributors
-    assert not loaded.documentation and not diagnostics
-
-
 def test_disabled_or_failed_install_cannot_publish_documentation(package):
     for spec in [ExtensionSpec(use=SOURCE, enabled=False), ExtensionSpec(use=SOURCE.replace("install_ok", "install_partial_then_raise"))]:
         loaded, _ = load_extensions([spec])

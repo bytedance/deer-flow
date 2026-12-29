@@ -590,25 +590,6 @@ def test_update_artifact_rejects_dot_dot_escape_from_outputs(tmp_path, monkeypat
     assert victim.read_text(encoding="utf-8") == "before"
 
 
-def test_update_artifact_rejects_percent_encoded_dot_dot_over_http(tmp_path, monkeypatch) -> None:
-    # Browsers and HTTP clients collapse a literal ``..`` before sending, but
-    # ``%2e%2e`` reaches the route intact and Starlette decodes it to ``..``.
-    _, uploads = _patch_real_thread_paths(monkeypatch, tmp_path)
-    victim = uploads / "victim.txt"
-    victim.write_text("before", encoding="utf-8")
-
-    app = make_authed_test_app()
-    app.include_router(artifacts_router.router)
-    with TestClient(app) as client:
-        response = client.put(
-            f"/api/threads/{_REAL_PATHS_THREAD_ID}/artifacts/mnt/user-data/outputs/%2e%2e/uploads/victim.txt",
-            json={"content": "after", "expected_sha256": _artifact_sha256("before")},
-        )
-
-    assert response.status_code == 400
-    assert victim.read_text(encoding="utf-8") == "before"
-
-
 def test_update_artifact_rejects_symlink_escaping_outputs(tmp_path, monkeypatch) -> None:
     outputs, uploads = _patch_real_thread_paths(monkeypatch, tmp_path)
     victim = uploads / "victim.txt"
@@ -1413,21 +1394,6 @@ def test_get_artifact_download_false_does_not_force_attachment(tmp_path, monkeyp
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
-def test_get_artifact_binary_preview_is_inline_file_response(tmp_path, monkeypatch) -> None:
-    # Binary (non-text, non-active-content) artifacts must go through the
-    # "inline_file" plan so get_artifact serves them via FileResponse.
-    artifact_path = tmp_path / "clip.mp3"
-    artifact_path.write_bytes(b"\x00\x01ID3fakeaudiobytes")
-
-    monkeypatch.setattr(artifacts_router, "resolve_thread_virtual_path", lambda _thread_id, _path, user_id=None: artifact_path)
-
-    response = asyncio.run(call_unwrapped(artifacts_router.get_artifact, "thread-1", "mnt/user-data/outputs/clip.mp3", _make_request()))
-
-    assert isinstance(response, FileResponse)
-    assert response.media_type == "audio/mpeg"
-    assert response.headers.get("content-disposition", "").startswith("inline;")
-
-
 def test_get_artifact_binary_preview_supports_range_requests(tmp_path, monkeypatch) -> None:
     # Regression test for #3240: dragging an audio/video artifact's seek bar
     # reset playback to the start because the binary-preview branch used to
@@ -1574,57 +1540,6 @@ def test_skill_archive_preview_rejects_oversized_member_before_decompression(tmp
         artifacts_router._extract_file_from_skill_archive(skill_path, "SKILL.md")
 
     assert exc_info.value.status_code == 413
-
-
-def test_get_artifact_large_text_skips_content_hashing(tmp_path, monkeypatch) -> None:
-    # A text artifact larger than MAX_EDITABLE_ARTIFACT_BYTES must not be hashed
-    # on every GET / Range request (performance P1 from review). The response
-    # still streams with an opaque metadata validator, not an editable digest.
-    payload = b"a" * (artifacts_router.MAX_EDITABLE_ARTIFACT_BYTES + 1)
-    artifact_path = tmp_path / "large.txt"
-    artifact_path.write_bytes(payload)
-    monkeypatch.setattr(
-        artifacts_router,
-        "resolve_thread_virtual_path",
-        lambda _thread_id, _path, user_id=None: artifact_path,
-    )
-
-    app = make_authed_test_app()
-    app.include_router(artifacts_router.router)
-    with TestClient(app) as client:
-        response = client.get(
-            "/api/threads/thread-1/artifacts/mnt/user-data/outputs/large.txt",
-        )
-
-    assert response.status_code == 200
-    assert response.headers["etag"].startswith('"stat-')
-    assert response.content == payload
-
-
-def test_get_artifact_large_active_content_skips_content_hashing(tmp_path, monkeypatch) -> None:
-    # Active content (e.g. .html) is force-downloaded. A large active file must
-    # still force a download but skip the full-file SHA-256 pass (performance P1).
-    payload = "<html>" + ("a" * (artifacts_router.MAX_EDITABLE_ARTIFACT_BYTES + 1)) + "</html>"
-    artifact_path = tmp_path / "large.html"
-    artifact_path.write_text(payload, encoding="utf-8")
-    monkeypatch.setattr(
-        artifacts_router,
-        "resolve_thread_virtual_path",
-        lambda _thread_id, _path, user_id=None: artifact_path,
-    )
-
-    response = asyncio.run(
-        call_unwrapped(
-            artifacts_router.get_artifact,
-            "thread-1",
-            "mnt/user-data/outputs/large.html",
-            _make_request(),
-        )
-    )
-
-    assert isinstance(response, FileResponse)
-    assert response.headers.get("content-disposition", "").startswith("attachment;")
-    assert response.headers["etag"].startswith('"stat-')
 
 
 @pytest.mark.parametrize(

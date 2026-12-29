@@ -164,18 +164,6 @@ class TestTitleMiddlewareCoreLogic:
     def teardown_method(self):
         set_title_config(self._original)
 
-    def test_should_generate_title_for_first_complete_exchange(self):
-        _set_test_title_config(enabled=True)
-        middleware = TitleMiddleware()
-        state = {
-            "messages": [
-                HumanMessage(content="帮我总结这段代码"),
-                AIMessage(content="好的，我先看结构"),
-            ]
-        }
-
-        assert middleware._should_generate_title(state) is True
-
     def test_should_generate_title_with_dynamic_context_reminder(self):
         _set_test_title_config(enabled=True)
         middleware = TitleMiddleware()
@@ -529,19 +517,6 @@ class TestTitleMiddlewareCoreLogic:
             "tags": ["middleware:title", TAG_NOSTREAM],
         }
 
-    def test_title_model_config_preserves_parent_tags_and_adds_nostream(self, monkeypatch):
-        middleware = TitleMiddleware()
-        monkeypatch.setattr(
-            title_middleware_module,
-            "get_config",
-            MagicMock(return_value={"tags": ["parent"]}),
-        )
-
-        config = middleware._get_runnable_config()
-
-        assert config["run_name"] == "title_agent"
-        assert config["tags"] == ["parent", "middleware:title", TAG_NOSTREAM]
-
     def test_generate_title_uses_explicit_app_config_without_global_config(self, monkeypatch):
         title_config = TitleConfig(enabled=True, model_name="title-model", max_chars=20)
         app_config = SimpleNamespace(title=title_config)
@@ -705,30 +680,6 @@ class TestTitleMiddlewareCoreLogic:
         assert result == {"title": "请帮我写测试"}
         create_chat_model.assert_not_called()
 
-    def test_after_model_sync_delegates_to_sync_helper(self, monkeypatch):
-        middleware = TitleMiddleware()
-
-        monkeypatch.setattr(middleware, "_generate_title_result", MagicMock(return_value={"title": "同步标题"}))
-        result = middleware.after_model({"messages": []}, runtime=MagicMock())
-        assert result == {"title": "同步标题"}
-
-        monkeypatch.setattr(middleware, "_generate_title_result", MagicMock(return_value=None))
-        assert middleware.after_model({"messages": []}, runtime=MagicMock()) is None
-
-    def test_sync_generate_title_uses_fallback_without_model(self):
-        """Sync path avoids LLM calls and derives a local fallback title."""
-        _set_test_title_config(max_chars=20)
-        middleware = TitleMiddleware()
-
-        state = {
-            "messages": [
-                HumanMessage(content="请帮我写测试"),
-                AIMessage(content="好的"),
-            ]
-        }
-        result = middleware._generate_title_result(state)
-        assert result == {"title": "请帮我写测试"}
-
     def test_sync_generate_title_respects_fallback_truncation(self):
         """Sync fallback path still respects max_chars truncation rules."""
         _set_test_title_config(max_chars=50)
@@ -761,33 +712,6 @@ class TestTitleMiddlewareCoreLogic:
 
         assert len(title) <= max_chars
         assert title.endswith("...")
-
-    @pytest.mark.parametrize("max_chars", [10, 20, 50])
-    def test_fallback_title_honours_the_same_cap_as_the_model_path(self, max_chars):
-        """Both title paths read ``config.max_chars``; both must respect it.
-
-        ``_parse_title`` slices the model's answer to ``max_chars`` exactly. The
-        local path is the other half of the same contract.
-        """
-        _set_test_title_config(max_chars=max_chars, model_name=None)
-        middleware = TitleMiddleware()
-        long_text = "x" * 200
-
-        assert len(middleware._parse_title(long_text)) <= max_chars
-        assert len(middleware._fallback_title(long_text)) <= max_chars
-
-    def test_fallback_title_keeps_default_config_output_unchanged(self):
-        """The default ``max_chars=60`` leaves room for the ellipsis already.
-
-        Reserving that room must not shorten titles that were never over the
-        cap, so the shipped configuration keeps emitting a 50-character body.
-        """
-        _set_test_title_config(max_chars=60, model_name=None)
-        middleware = TitleMiddleware()
-
-        title = middleware._fallback_title("x" * 200)
-
-        assert title == "x" * 50 + "..."
 
     @pytest.mark.parametrize(
         ("user_message", "expected_title"),

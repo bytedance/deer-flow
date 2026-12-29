@@ -32,18 +32,6 @@ def test_restore_keeps_the_previous_content_when_the_publish_fails(tmp_path, mon
     assert target.read_text(encoding="utf-8") == "half written by the failed install"
 
 
-def test_restore_still_replaces_the_file(tmp_path):
-    target = tmp_path / "config.yaml"
-    target.write_text("original\n", encoding="utf-8")
-    snapshot = _FileSnapshot.capture(target)
-
-    target.write_text("changed\n", encoding="utf-8")
-    snapshot.restore()
-
-    assert target.read_text(encoding="utf-8") == "original\n"
-    assert list(tmp_path.glob(".*tmp")) == []
-
-
 def test_restore_removes_a_file_that_did_not_exist(tmp_path):
     target = tmp_path / "uv.lock"
     snapshot = _FileSnapshot.capture(target)

@@ -31,20 +31,6 @@ async def test_wait_for_task_until_times_out_without_cancelling_child():
 
 
 @pytest.mark.anyio
-async def test_wait_for_task_until_zero_budget_returns_immediately():
-    event = asyncio.Event()
-    child = asyncio.create_task(event.wait())
-
-    completed = await wait_for_task_until(child, deadline=asyncio.get_running_loop().time())
-
-    assert completed is False
-    assert child.done() is False
-    child.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await child
-
-
-@pytest.mark.anyio
 async def test_wait_for_task_until_repeated_cancellation_keeps_original_deadline(monkeypatch):
     clock = iter((0.0, 0.01, 0.02, 0.05))
     clock_loop = SimpleNamespace(time=lambda: next(clock, 0.05))

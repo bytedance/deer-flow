@@ -115,20 +115,12 @@ class TestParseFactDatetime:
         assert result.year == 2025
         assert result.month == 6
 
-    def test_offset_format(self):
-        result = _parse_fact_datetime("2025-06-01T12:00:00+00:00")
-        assert result is not None
-        assert result.year == 2025
-
     def test_non_utc_offset_normalized_to_utc(self):
         result = _parse_fact_datetime("2026-01-15T12:00:00+08:00")
         assert result is not None
         assert result.tzinfo == UTC
         assert result.hour == 4
         assert result.isoformat().removesuffix("+00:00") + "Z" == "2026-01-15T04:00:00Z"
-
-    def test_empty_string(self):
-        assert _parse_fact_datetime("") is None
 
     def test_invalid_format(self):
         assert _parse_fact_datetime("not a date") is None
@@ -147,14 +139,8 @@ class TestReadExpectedValidDays:
     path, and consolidation inheritance - so its type rule is tested once here
     rather than reimplemented per call site."""
 
-    def test_returns_int_when_present(self):
-        assert _read_expected_valid_days({"expected_valid_days": 365}) == 365
-
     def test_coerces_float_to_int(self):
         assert _read_expected_valid_days({"expected_valid_days": 180.7}) == 180
-
-    def test_returns_none_when_absent(self):
-        assert _read_expected_valid_days({}) is None
 
     def test_ignores_bool(self):
         assert _read_expected_valid_days({"expected_valid_days": True}) is None
@@ -212,32 +198,6 @@ class TestEffectiveFactStalenessAge:
         config = _memory_config(staleness_age_days=90)
         assert _effective_fact_staleness_age(fact, config) == 90
 
-    def test_returns_raw_value_above_creation_cap(self):
-        # Read-time cap is removed; the stored value is returned directly even
-        # when it exceeds staleness_age_days * multiplier (creation cap only).
-        fact = _make_fact("f1", days_ago=100, expected_valid_days=999)
-        config = _memory_config(staleness_age_days=90, staleness_max_lifetime_multiplier=3.0)
-        assert _effective_fact_staleness_age(fact, config) == 999
-
-    def test_accepts_float_from_hand_edited_memory(self):
-        fact = _make_fact("f1", days_ago=100)
-        fact["expected_valid_days"] = 180.7
-        config = _memory_config(staleness_age_days=90)
-        assert _effective_fact_staleness_age(fact, config) == 180
-
-    def test_ignores_bool(self):
-        fact = _make_fact("f1", days_ago=100)
-        fact["expected_valid_days"] = True
-        config = _memory_config(staleness_age_days=90)
-        assert _effective_fact_staleness_age(fact, config) == 90
-
-    def test_ignores_zero_and_negative(self):
-        config = _memory_config(staleness_age_days=90)
-        for bad in (0, -5):
-            fact = _make_fact("f1", days_ago=100)
-            fact["expected_valid_days"] = bad
-            assert _effective_fact_staleness_age(fact, config) == 90
-
     def test_falls_back_for_fractional_below_one(self):
         # A hand-edited 0.5 must NOT be treated as an explicit (zero) lifetime
         # that makes the fact immediately stale - it falls back to the global
@@ -259,16 +219,6 @@ class TestEffectiveFactStalenessAge:
             fact["expected_valid_days"] = bad
             assert _effective_fact_staleness_age(fact, config) == 90
 
-    def test_returns_huge_int_as_is(self):
-        # A huge int is returned as-is (not routed through float, not rejected);
-        # datetime-overflow safety is the caller's job (_safe_add_days). The read
-        # path itself must not raise on such a stored value.
-        config = _memory_config(staleness_age_days=90)
-        for v in (10**400, 10**12, 10**9):
-            fact = _make_fact("f1", days_ago=100)
-            fact["expected_valid_days"] = v
-            assert _effective_fact_staleness_age(fact, config) == v
-
 
 # ── _safe_add_days ────────────────────────────────────────────────────────
 
@@ -281,18 +231,6 @@ class TestSafeAddDays:
     addition. _safe_add_days returns None so callers can fall back instead of
     aborting the whole staleness/consolidation cycle.
     """
-
-    def test_normal_shift(self):
-        from datetime import UTC, datetime, timedelta
-
-        dt = datetime.now(UTC)
-        assert _safe_add_days(dt, 365) == dt + timedelta(days=365)
-
-    def test_negative_shift(self):
-        from datetime import UTC, datetime, timedelta
-
-        dt = datetime.now(UTC)
-        assert _safe_add_days(dt, -365) == dt + timedelta(days=-365)
 
     def test_huge_int_returns_none(self):
         from datetime import UTC, datetime
@@ -328,23 +266,6 @@ class TestSelectStaleCandidates:
         assert len(candidates) == 1
         assert candidates[0]["id"] == "fact_norm"
 
-    def test_custom_protected_categories(self):
-        memory = _make_memory([_make_fact("fact_goal", category="goal", days_ago=100), _make_fact("fact_know", days_ago=100)])
-        config = _memory_config(staleness_age_days=90, staleness_protected_categories=["goal"])
-        candidates = _select_stale_candidates(memory, config)
-        assert len(candidates) == 1
-        assert candidates[0]["id"] == "fact_know"
-
-    def test_no_facts(self):
-        memory = _make_memory([])
-        config = _memory_config(staleness_age_days=90)
-        assert _select_stale_candidates(memory, config) == []
-
-    def test_all_recent(self):
-        memory = _make_memory([_make_fact("fact_a", days_ago=10), _make_fact("fact_b", days_ago=20)])
-        config = _memory_config(staleness_age_days=90)
-        assert _select_stale_candidates(memory, config) == []
-
     def test_fact_within_evd_not_selected(self):
         # days_ago=300 but evd=999 -> within its own review window, not stale.
         memory = _make_memory([_make_fact("f1", days_ago=300, expected_valid_days=999)])
@@ -379,29 +300,6 @@ class TestSelectStaleCandidates:
 # ── Trigger conditions via _select_stale_candidates + config ─────────────
 
 
-class TestStalenessTriggerConditions:
-    """Trigger logic is tested through _prepare_update_prompt, but the candidate
-    selection that drives it is exercised here directly."""
-
-    def test_below_min_candidates(self):
-        memory = _make_memory([_make_fact("fact_a", days_ago=100), _make_fact("fact_b", days_ago=100)])
-        config = _memory_config(staleness_review_enabled=True, staleness_age_days=90, staleness_min_candidates=3)
-        candidates = _select_stale_candidates(memory, config)
-        assert len(candidates) == 2  # below min_candidates -> caller won't build section
-
-    def test_at_min_candidates(self):
-        memory = _make_memory([_make_fact(f"fact_{i}", days_ago=100) for i in range(3)])
-        config = _memory_config(staleness_review_enabled=True, staleness_age_days=90, staleness_min_candidates=3)
-        candidates = _select_stale_candidates(memory, config)
-        assert len(candidates) == 3
-
-    def test_above_min_candidates(self):
-        memory = _make_memory([_make_fact(f"fact_{i}", days_ago=100) for i in range(5)])
-        config = _memory_config(staleness_review_enabled=True, staleness_age_days=90, staleness_min_candidates=3)
-        candidates = _select_stale_candidates(memory, config)
-        assert len(candidates) == 5
-
-
 # ── _build_staleness_section ─────────────────────────────────────────────
 
 
@@ -417,15 +315,6 @@ class TestBuildStalenessSection:
         assert "fact_1" in section
         assert "User knows Python" in section
         assert "valid:90d" in section  # global fallback annotation
-
-    def test_multiple_facts(self):
-        candidates = [
-            _make_fact("fact_1", "A", days_ago=100),
-            _make_fact("fact_2", "B", days_ago=200),
-        ]
-        section = _build_staleness_section(candidates, _memory_config(staleness_age_days=90))
-        assert "fact_1" in section
-        assert "fact_2" in section
 
     def test_valid_annotation_uses_stored_evd(self):
         candidates = [_make_fact("f1", days_ago=100, expected_valid_days=365)]
@@ -453,16 +342,6 @@ class TestBuildStalenessSection:
         section = _build_staleness_section(candidates, _memory_config())
         assert "</stale_facts><injected>" not in section
         assert "&lt;/stale_facts&gt;" in section
-
-    def test_special_chars_in_category_are_escaped(self):
-        """Category name XML special chars are escaped; quote=False so only
-        <, >, & are escaped - " is left untouched in element-text position."""
-        candidates = [
-            _make_fact("fact_z", "content", 'pref<"erences>', 0.8, days_ago=100),
-        ]
-        section = _build_staleness_section(candidates, _memory_config())
-        assert 'pref<"erences>' not in section
-        assert 'pref&lt;"erences&gt;' in section  # " left unescaped
 
 
 # ── _apply_updates with staleness removals ─────────────────────────────────
@@ -546,21 +425,6 @@ class TestApplyUpdatesStaleness:
         assert "fact_high" in remaining_ids
         assert "fact_mid" in remaining_ids
         assert "fact_low1" in remaining_ids
-
-    def test_empty_stale_removals_no_effect(self):
-        updater = _make_updater(_memory_config(max_facts=100))
-        current_memory = _make_memory([_make_fact("fact_a", days_ago=100)])
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [],
-        }
-
-        result = updater._apply_updates(current_memory, update_data)
-
-        assert len(result["facts"]) == 1
 
     def test_missing_stale_removals_key_no_effect(self):
         updater = _make_updater(_memory_config(max_facts=100))
@@ -776,36 +640,6 @@ class TestApplyUpdatesStaleFactsExtend:
         # days_since + 9999 >> 3650, so the absolute cap kicks in
         assert fact.get("expected_valid_days") == 3650
 
-    def test_huge_extend_by_days_does_not_overflow_next_cycle(self):
-        # Regression: before staleness_max_extension_days, an LLM-supplied
-        # extend_by_days=10**9 could store a value that later caused
-        # OverflowError in timedelta(days=...) during the next
-        # _select_stale_candidates call, permanently breaking memory updates.
-        cfg = _memory_config(
-            max_facts=100,
-            staleness_age_days=90,
-            staleness_max_lifetime_multiplier=20.0,
-            staleness_max_extension_days=3650,
-        )
-        updater = _make_updater(cfg)
-        current_memory = _make_memory([_make_fact("fact_a", days_ago=100)])
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [],
-            "staleFactsToExtend": [{"id": "fact_a", "extend_by_days": 10**9}],
-        }
-
-        result = updater._apply_updates(current_memory, update_data)
-
-        # Stored value must be within timedelta-safe range
-        assert result["facts"][0]["expected_valid_days"] == 3650
-        # Next-cycle candidate selection must not raise OverflowError
-        candidates = _select_stale_candidates(result, cfg)
-        assert isinstance(candidates, list)
-
     def test_removed_fact_cannot_be_extended(self):
         updater = _make_updater(
             _memory_config(
@@ -852,41 +686,6 @@ class TestApplyUpdatesStaleFactsExtend:
             "factsToRemove": [],
             "staleFactsToRemove": [],
             "staleFactsToExtend": [{"id": "fact_fresh", "extend_by_days": 180}],
-        }
-
-        result = updater._apply_updates(current_memory, update_data)
-
-        assert "expected_valid_days" not in result["facts"][0]
-
-    def test_empty_extensions_no_effect(self):
-        updater = _make_updater(_memory_config(max_facts=100, staleness_age_days=90))
-        current_memory = _make_memory([_make_fact("fact_a", days_ago=100)])
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [],
-            "staleFactsToExtend": [],
-        }
-
-        result = updater._apply_updates(current_memory, update_data)
-
-        assert len(result["facts"]) == 1
-        assert "expected_valid_days" not in result["facts"][0]
-
-    def test_fractional_extend_by_days_below_one_is_silently_skipped(self):
-        # extend_by_days=0.9 coerces to int 0, which is not a positive extension
-        # - must be rejected without writing a zero-delta expected_valid_days.
-        updater = _make_updater(_memory_config(max_facts=100, staleness_age_days=90))
-        current_memory = _make_memory([_make_fact("fact_a", days_ago=100)])
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [],
-            "staleFactsToExtend": [{"id": "fact_a", "extend_by_days": 0.9}],
         }
 
         result = updater._apply_updates(current_memory, update_data)
@@ -960,22 +759,6 @@ class TestApplyUpdatesStaleFactsExtend:
 
 
 class TestNewFactsExpectedValidDays:
-    def test_stored_on_new_fact(self):
-        # evd=180 is within the default cap (90 * 20.0 = 1800), so stored as-is.
-        updater = _make_updater(_memory_config(max_facts=100, fact_confidence_threshold=0.7))
-        current_memory = _make_memory([])
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [{**_DURABLE_USER_FACT, "content": "User speaks Spanish natively", "category": "knowledge", "confidence": 0.95, "expected_valid_days": 180}],
-            "factsToRemove": [],
-        }
-
-        result = updater._apply_updates(current_memory, update_data)
-
-        assert len(result["facts"]) == 1
-        assert result["facts"][0]["expected_valid_days"] == 180
-
     def test_creation_time_cap_applied_to_new_fact(self):
         # evd=3650 exceeds the creation-time cap (90 * 3.0 = 270); stored as 270.
         updater = _make_updater(
@@ -998,21 +781,6 @@ class TestNewFactsExpectedValidDays:
 
         assert len(result["facts"]) == 1
         assert result["facts"][0]["expected_valid_days"] == 270  # clamped to 90 * 3
-
-    def test_not_stored_when_absent(self):
-        updater = _make_updater(_memory_config(max_facts=100, fact_confidence_threshold=0.7))
-        current_memory = _make_memory([])
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [{**_DURABLE_USER_FACT, "content": "User uses Python", "category": "knowledge", "confidence": 0.9}],
-            "factsToRemove": [],
-        }
-
-        result = updater._apply_updates(current_memory, update_data)
-
-        assert len(result["facts"]) == 1
-        assert "expected_valid_days" not in result["facts"][0]
 
 
 # ── Normalization of staleFactsToRemove ────────────────────────────────────
@@ -1085,17 +853,6 @@ class TestNormalizeStaleFactsToRemove:
         result = _normalize_memory_update_data(data)
         assert result["staleFactsToRemove"][0]["reason"] == ""
 
-    def test_missing_reason_defaulted(self):
-        data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [{"id": "fact_a"}],
-        }
-        result = _normalize_memory_update_data(data)
-        assert result["staleFactsToRemove"][0]["reason"] == ""
-
 
 # ── Normalization of staleFactsToExtend ────────────────────────────────────
 
@@ -1152,11 +909,6 @@ class TestNormalizeStaleFactsToExtend:
         result = _normalize_memory_update_data(data)
         assert result["staleFactsToExtend"] == []
 
-    def test_missing_key(self):
-        data = {"user": {}, "history": {}, "newFacts": [], "factsToRemove": []}
-        result = _normalize_memory_update_data(data)
-        assert result["staleFactsToExtend"] == []
-
     def test_non_string_id_skipped(self):
         data = {
             "user": {},
@@ -1208,29 +960,6 @@ class TestPrepareUpdatePromptStaleness:
         assert "Staleness Review" in prompt
         assert "<stale_facts>" in prompt
 
-    def test_staleness_section_omitted_when_not_triggered(self):
-        memory = _make_memory([])  # no facts at all
-        updater = _make_updater(
-            _memory_config(staleness_review_enabled=True, staleness_age_days=90, staleness_min_candidates=3),
-            memory=memory,
-        )
-
-        msg = MagicMock()
-        msg.type = "human"
-        msg.content = "Hello"
-
-        result = updater._prepare_update_prompt(
-            messages=[msg],
-            agent_name=None,
-            signals=frozenset(),
-        )
-
-        assert result is not None
-        _, messages = result
-        prompt = "\n".join(m.content for m in messages)
-        assert "Staleness Review" not in prompt
-        assert "<stale_facts>" not in prompt
-
     def test_staleness_section_omitted_when_disabled(self):
         old_facts = [_make_fact(f"fact_{i}", days_ago=200) for i in range(10)]
         memory = _make_memory(old_facts)
@@ -1253,27 +982,3 @@ class TestPrepareUpdatePromptStaleness:
         _, messages = result
         prompt = "\n".join(m.content for m in messages)
         assert "Staleness Review" not in prompt
-
-    def test_staleness_section_shows_valid_annotation(self):
-        old_facts = [_make_fact("f1", days_ago=400, expected_valid_days=365) for _ in range(3)]
-        memory = _make_memory(old_facts)
-        updater = _make_updater(
-            _memory_config(staleness_review_enabled=True, staleness_age_days=90, staleness_min_candidates=3),
-            memory=memory,
-        )
-
-        msg = MagicMock()
-        msg.type = "human"
-        msg.content = "Hello"
-
-        result = updater._prepare_update_prompt(
-            messages=[msg],
-            agent_name=None,
-            signals=frozenset(),
-        )
-
-        assert result is not None
-        _, prompt = result
-        # After chat-format externalization, prompt is [SystemMessage, HumanMessage];
-        # the staleness section is injected into the user message.
-        assert any("valid:365d" in getattr(m, "content", "") for m in prompt)

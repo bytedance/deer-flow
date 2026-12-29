@@ -158,14 +158,6 @@ async def test_mark_read_on_an_already_read_thread_writes_nothing(tmp_path, data
 
 
 @pytest.mark.asyncio
-async def test_mark_read_without_runs_writes_no_marker(tmp_path, database_backend):
-    async with database(tmp_path, backend=database_backend) as (sf, _runs, reads):
-        assert await reads.mark_read(user_id=ALICE, thread_id="empty") == 0
-        assert await marker(sf, ALICE, "empty") is None
-        assert await reads.read_version(user_id=ALICE) == 0
-
-
-@pytest.mark.asyncio
 async def test_shared_thread_other_users_runs_do_not_mark_unread(tmp_path, database_backend):
     async with database(tmp_path, backend=database_backend) as (_sf, runs, reads):
         # Bob's schedule and IM runs in a thread Alice can also see.

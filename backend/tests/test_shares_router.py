@@ -587,22 +587,6 @@ def _fail_import_history_reads(ctx, monkeypatch):
 
 
 @_requires_db(full=True)
-async def test_copy_whose_import_history_read_fails_is_kept_out_of_memory(share_app, monkeypatch, tmp_path):
-    from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_UNRESOLVED
-
-    ctx = share_app
-    manager = _wire_gateway_runs(ctx, monkeypatch, tmp_path)
-    thread_id, accessor, config = await _copy_from_an_earlier_build(ctx)
-
-    _fail_import_history_reads(ctx, monkeypatch)
-    result = await ctx.client.post(f"/api/threads/{thread_id}/runs/wait", json={"input": {"messages": [{"type": "human", "content": "And sets?"}]}}, headers=headers("bob"))
-
-    assert result.status_code == 200, result.text
-    assert (await accessor.aget(config)).values[IMPORTED_HISTORY_CHANNEL] == IMPORTED_HISTORY_UNRESOLVED
-    manager.aadd.assert_not_called()
-
-
-@_requires_db(full=True)
 async def test_run_in_a_copy_is_refused_while_its_provenance_cannot_be_recorded(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 

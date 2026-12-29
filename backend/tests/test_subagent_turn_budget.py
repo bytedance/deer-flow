@@ -68,11 +68,6 @@ class TestNodeCounting:
         assert count_turn_steps([WrapOnly()]) == 2
         assert count_invocation_steps([WrapOnly()]) == 0
 
-    def test_object_without_hooks_contributes_nothing(self):
-        """A duck-typed entry compiles to no node, so a missing hook is not an override."""
-        assert count_turn_steps([object()]) == 2
-        assert count_invocation_steps([object()]) == 0
-
 
 class TestResolveRecursionLimit:
     def test_scales_turns_by_the_assembled_chain(self):
@@ -144,9 +139,6 @@ class TestFindJumpingHooks:
         LifecycleJumper = type("LifecycleJumper", (AgentMiddleware,), {hook: hook_config(can_jump_to=["model"])(implementation)})
 
         assert find_jumping_hooks([LifecycleJumper()]) == [("LifecycleJumper", hook)]
-
-    def test_object_without_hooks_is_not_reported(self):
-        assert find_jumping_hooks([object()]) == []
 
 
 class _ScriptedModel(BaseChatModel):

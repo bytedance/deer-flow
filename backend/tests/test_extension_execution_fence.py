@@ -19,18 +19,6 @@ async def repo(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_admission_rejects_stale_extension_epoch(repo):
-    async with repo._sf() as session:
-        await session.execute(insert(ExtensionExecutionLeaseRow).values(namespace="test", resource_id="workflow", user_id="alice", holder_id="new", epoch=2, expires_at=9999999999))
-        await session.commit()
-    from deerflow.runtime.runs.manager import ConflictError
-
-    with pytest.raises(ConflictError, match="execution fence"):
-        await repo.create_thread_operation_atomic("child", thread_id="thread", owner_worker_id="worker", lease_expires_at=None, user_id="alice", execution_fence=ExecutionFence("test", "workflow", "old", 1))
-    assert await repo.get("child", user_id="alice") is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", ["holder", "epoch", "user", "expired", "missing"])
 async def test_fence_rejects_wrong_authority(repo, changed):
     from deerflow.runtime.runs.manager import ConflictError

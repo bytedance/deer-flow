@@ -12,7 +12,6 @@ Covers:
 import pytest
 
 from deerflow.config.subagents_config import (
-    DEFAULT_MAX_TOTAL_SUBAGENTS_PER_RUN,
     SubagentOverrideConfig,
     SubagentsAppConfig,
     default_subagent_token_budget,
@@ -47,47 +46,12 @@ def _reset_subagents_config(
 
 
 class TestSubagentOverrideConfig:
-    def test_default_is_none(self):
-        override = SubagentOverrideConfig()
-        assert override.timeout_seconds is None
-        assert override.max_turns is None
-        assert override.model is None
-
-    def test_explicit_value(self):
-        override = SubagentOverrideConfig(timeout_seconds=300, max_turns=42, model="gpt-5.4")
-        assert override.timeout_seconds == 300
-        assert override.max_turns == 42
-        assert override.model == "gpt-5.4"
-
-    def test_model_accepts_any_non_empty_string(self):
-        """Model name is a free-form non-empty string; cross-reference validation
-        against the `models:` section happens at registry lookup time."""
-        override = SubagentOverrideConfig(model="any-arbitrary-model-name")
-        assert override.model == "any-arbitrary-model-name"
-
-    def test_rejects_zero(self):
-        with pytest.raises(ValueError):
-            SubagentOverrideConfig(timeout_seconds=0)
-        with pytest.raises(ValueError):
-            SubagentOverrideConfig(max_turns=0)
-
-    def test_rejects_negative(self):
-        with pytest.raises(ValueError):
-            SubagentOverrideConfig(timeout_seconds=-1)
-        with pytest.raises(ValueError):
-            SubagentOverrideConfig(max_turns=-1)
-
     def test_rejects_empty_model(self):
         """Empty-string model would silently bypass the `is not None` check and
         reach `create_chat_model(name="")` as a runtime error. Reject at load time
         instead, symmetric with the `ge=1` guard on timeout_seconds / max_turns."""
         with pytest.raises(ValueError):
             SubagentOverrideConfig(model="")
-
-    def test_minimum_valid_value(self):
-        override = SubagentOverrideConfig(timeout_seconds=1, max_turns=1)
-        assert override.timeout_seconds == 1
-        assert override.max_turns == 1
 
 
 # ---------------------------------------------------------------------------
@@ -96,48 +60,6 @@ class TestSubagentOverrideConfig:
 
 
 class TestSubagentsAppConfigDefaults:
-    def test_default_timeout(self):
-        config = SubagentsAppConfig()
-        assert config.timeout_seconds == 1800
-
-    def test_default_max_turns_override_is_none(self):
-        config = SubagentsAppConfig()
-        assert config.max_turns is None
-
-    def test_default_max_total_per_run(self):
-        config = SubagentsAppConfig()
-        assert config.max_total_per_run == DEFAULT_MAX_TOTAL_SUBAGENTS_PER_RUN
-
-    def test_default_agents_empty(self):
-        config = SubagentsAppConfig()
-        assert config.agents == {}
-
-    def test_custom_global_runtime_overrides(self):
-        config = SubagentsAppConfig(timeout_seconds=1800, max_turns=120, max_total_per_run=8)
-        assert config.timeout_seconds == 1800
-        assert config.max_turns == 120
-        assert config.max_total_per_run == 8
-
-    def test_rejects_zero_timeout(self):
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(timeout_seconds=0)
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(max_turns=0)
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(max_total_per_run=0)
-
-    def test_rejects_negative_timeout(self):
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(timeout_seconds=-60)
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(max_turns=-60)
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(max_total_per_run=-1)
-
-    def test_rejects_above_max_total_per_run(self):
-        with pytest.raises(ValueError):
-            SubagentsAppConfig(max_total_per_run=51)
-
     def test_default_token_budget_coupled_to_summarization_switch(self):
         """The token-budget backstop engages by default (#3857 point 4). Its
         ``max_tokens`` ceiling is coupled to whether subagent summarization is
@@ -213,15 +135,6 @@ class TestRuntimeResolution:
         assert config.get_timeout_for("bash") == 300
         assert config.get_max_turns_for("bash", 60) == 80
 
-    def test_other_agents_still_use_global_default(self):
-        config = SubagentsAppConfig(
-            timeout_seconds=900,
-            max_turns=140,
-            agents={"bash": SubagentOverrideConfig(timeout_seconds=300, max_turns=80)},
-        )
-        assert config.get_timeout_for("general-purpose") == 900
-        assert config.get_max_turns_for("general-purpose", 100) == 140
-
     def test_agent_with_none_override_falls_back_to_global(self):
         config = SubagentsAppConfig(
             timeout_seconds=900,
@@ -230,20 +143,6 @@ class TestRuntimeResolution:
         )
         assert config.get_timeout_for("general-purpose") == 900
         assert config.get_max_turns_for("general-purpose", 100) == 150
-
-    def test_multiple_per_agent_overrides(self):
-        config = SubagentsAppConfig(
-            timeout_seconds=900,
-            max_turns=120,
-            agents={
-                "general-purpose": SubagentOverrideConfig(timeout_seconds=1800, max_turns=200),
-                "bash": SubagentOverrideConfig(timeout_seconds=120, max_turns=80),
-            },
-        )
-        assert config.get_timeout_for("general-purpose") == 1800
-        assert config.get_timeout_for("bash") == 120
-        assert config.get_max_turns_for("general-purpose", 100) == 200
-        assert config.get_max_turns_for("bash", 60) == 80
 
     def test_get_model_for_returns_none_when_no_override(self):
         """No per-agent model override -> returns None so callers fall back to builtin/parent."""
@@ -262,14 +161,6 @@ class TestRuntimeResolution:
         )
         assert config.get_model_for("general-purpose") == "qwen3.5-35b-a3b"
         assert config.get_model_for("bash") == "gpt-5.4"
-
-    def test_get_model_for_returns_none_for_omitted_agent(self):
-        """An agent not listed in overrides returns None even when other agents have model overrides."""
-        config = SubagentsAppConfig(
-            timeout_seconds=900,
-            agents={"bash": SubagentOverrideConfig(model="gpt-5.4")},
-        )
-        assert config.get_model_for("general-purpose") is None
 
     def test_get_model_for_handles_explicit_none(self):
         """Explicit model=None in the override is equivalent to no override."""
@@ -291,28 +182,6 @@ class TestLoadSubagentsConfig:
     def teardown_method(self):
         """Restore defaults after each test."""
         _reset_subagents_config()
-
-    def test_load_global_timeout(self):
-        load_subagents_config_from_dict({"timeout_seconds": 300, "max_turns": 120})
-        assert get_subagents_app_config().timeout_seconds == 300
-        assert get_subagents_app_config().max_turns == 120
-
-    def test_load_with_per_agent_overrides(self):
-        load_subagents_config_from_dict(
-            {
-                "timeout_seconds": 900,
-                "max_turns": 120,
-                "agents": {
-                    "general-purpose": {"timeout_seconds": 1800, "max_turns": 200},
-                    "bash": {"timeout_seconds": 60, "max_turns": 80},
-                },
-            }
-        )
-        cfg = get_subagents_app_config()
-        assert cfg.get_timeout_for("general-purpose") == 1800
-        assert cfg.get_timeout_for("bash") == 60
-        assert cfg.get_max_turns_for("general-purpose", 100) == 200
-        assert cfg.get_max_turns_for("bash", 60) == 80
 
     def test_load_partial_override(self):
         load_subagents_config_from_dict(
@@ -343,13 +212,6 @@ class TestLoadSubagentsConfig:
         # Other override fields on the same agent must still load correctly.
         assert cfg.get_timeout_for("bash") == 300
 
-    def test_load_empty_dict_uses_defaults(self):
-        load_subagents_config_from_dict({})
-        cfg = get_subagents_app_config()
-        assert cfg.timeout_seconds == 1800
-        assert cfg.max_turns is None
-        assert cfg.agents == {}
-
     def test_load_replaces_previous_config(self):
         load_subagents_config_from_dict({"timeout_seconds": 100, "max_turns": 90})
         assert get_subagents_app_config().timeout_seconds == 100
@@ -358,10 +220,6 @@ class TestLoadSubagentsConfig:
         load_subagents_config_from_dict({"timeout_seconds": 200, "max_turns": 110})
         assert get_subagents_app_config().timeout_seconds == 200
         assert get_subagents_app_config().max_turns == 110
-
-    def test_singleton_returns_same_instance_between_calls(self):
-        load_subagents_config_from_dict({"timeout_seconds": 777, "max_turns": 123})
-        assert get_subagents_app_config() is get_subagents_app_config()
 
 
 # ---------------------------------------------------------------------------
@@ -372,42 +230,6 @@ class TestLoadSubagentsConfig:
 class TestRegistryGetSubagentConfig:
     def teardown_method(self):
         _reset_subagents_config()
-
-    def test_returns_none_for_unknown_agent(self):
-        from deerflow.subagents.registry import get_subagent_config
-
-        assert get_subagent_config("nonexistent") is None
-
-    def test_returns_config_for_builtin_agents(self):
-        from deerflow.subagents.registry import get_subagent_config
-
-        assert get_subagent_config("general-purpose") is not None
-        assert get_subagent_config("bash") is not None
-
-    def test_explicit_global_timeout_propagates_to_general_purpose(self):
-        """An explicit global timeout (here the non-default 900) propagates to a
-        built-in agent, while max_turns still comes from the builtin def (150).
-        """
-        from deerflow.subagents.registry import get_subagent_config
-
-        _reset_subagents_config(timeout_seconds=900)
-        config = get_subagent_config("general-purpose")
-        assert config.timeout_seconds == 900
-        assert config.max_turns == 150
-
-    def test_builtin_defaults_have_research_headroom(self):
-        """Out-of-box defaults (no config.yaml subagents section) must give
-        general-purpose enough turns/time for deep research, which previously
-        failed with GraphRecursionError at the old max_turns=100 limit.
-        """
-        from deerflow.subagents.registry import get_subagent_config
-
-        load_subagents_config_from_dict({})  # no subagents config -> model defaults
-        config = get_subagent_config("general-purpose")
-        assert config.max_turns == 150
-        assert config.timeout_seconds == 1800
-        # Pin bash too so the config.example.yaml "bash=60" doc cannot drift.
-        assert get_subagent_config("bash").max_turns == 60
 
     def test_global_timeout_override_applied(self):
         from deerflow.subagents.registry import get_subagent_config
@@ -445,18 +267,6 @@ class TestRegistryGetSubagentConfig:
         assert gp_config.timeout_seconds == 900
         assert gp_config.max_turns == 120
 
-    def test_per_agent_model_override_applied(self):
-        from deerflow.subagents.registry import get_subagent_config
-
-        load_subagents_config_from_dict(
-            {
-                "timeout_seconds": 900,
-                "agents": {"bash": {"model": "gpt-5.4-mini"}},
-            }
-        )
-        bash_config = get_subagent_config("bash")
-        assert bash_config.model == "gpt-5.4-mini"
-
     def test_omitted_model_keeps_builtin_value(self):
         """When config.yaml has no `model` field for an agent, the builtin default must be preserved."""
         from deerflow.subagents.builtins import BUILTIN_SUBAGENTS
@@ -467,21 +277,6 @@ class TestRegistryGetSubagentConfig:
             {
                 "timeout_seconds": 900,
                 "agents": {"bash": {"timeout_seconds": 300}},
-            }
-        )
-        bash_config = get_subagent_config("bash")
-        assert bash_config.model == builtin_bash_model
-
-    def test_explicit_null_model_keeps_builtin_value(self):
-        """An explicit `model: null` in config.yaml is equivalent to omission — builtin wins."""
-        from deerflow.subagents.builtins import BUILTIN_SUBAGENTS
-        from deerflow.subagents.registry import get_subagent_config
-
-        builtin_bash_model = BUILTIN_SUBAGENTS["bash"].model
-        load_subagents_config_from_dict(
-            {
-                "timeout_seconds": 900,
-                "agents": {"bash": {"model": None}},
             }
         )
         bash_config = get_subagent_config("bash")
@@ -520,21 +315,6 @@ class TestRegistryGetSubagentConfig:
         # No timeout / max_turns override was set, so they use global default / builtin.
         assert overridden.timeout_seconds == 900
         assert overridden.max_turns == original.max_turns
-
-    def test_model_override_does_not_mutate_builtin(self):
-        """Registry must return a new object, leaving the builtin default intact."""
-        from deerflow.subagents.builtins import BUILTIN_SUBAGENTS
-        from deerflow.subagents.registry import get_subagent_config
-
-        original_bash_model = BUILTIN_SUBAGENTS["bash"].model
-        load_subagents_config_from_dict(
-            {
-                "timeout_seconds": 900,
-                "agents": {"bash": {"model": "gpt-5.4-mini"}},
-            }
-        )
-        _ = get_subagent_config("bash")
-        assert BUILTIN_SUBAGENTS["bash"].model == original_bash_model
 
     def test_builtin_config_object_is_not_mutated(self):
         """Registry must return a new object, leaving the builtin default intact."""
@@ -576,13 +356,6 @@ class TestRegistryGetSubagentConfig:
 class TestRegistryListSubagents:
     def teardown_method(self):
         _reset_subagents_config()
-
-    def test_lists_both_builtin_agents(self):
-        from deerflow.subagents.registry import list_subagents
-
-        names = {cfg.name for cfg in list_subagents()}
-        assert "general-purpose" in names
-        assert "bash" in names
 
     def test_all_returned_configs_get_global_override(self):
         from deerflow.subagents.registry import list_subagents

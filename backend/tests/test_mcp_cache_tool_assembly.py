@@ -52,31 +52,6 @@ def _make_config():
     )
 
 
-def test_tool_assembly_refreshes_cache_when_no_server_is_enabled(monkeypatch):
-    from deerflow.config.extensions_config import ExtensionsConfig
-
-    monkeypatch.setattr("deerflow.tools.tools.get_app_config", lambda: _make_config())
-    monkeypatch.setattr(
-        "deerflow.tools.tools.resolve_variable",
-        lambda use, _: SimpleNamespace(name="bash" if "bash" in use else "ls"),
-    )
-    monkeypatch.setattr(
-        ExtensionsConfig,
-        "from_file",
-        classmethod(lambda cls, config_path=None: ExtensionsConfig(mcp_servers={}, skills={})),
-    )
-
-    calls: list[str] = []
-    monkeypatch.setattr(
-        "deerflow.mcp.cache.refresh_mcp_cache_if_active",
-        lambda: calls.append("refresh") or False,
-    )
-
-    get_available_tools(include_mcp=True, subagent_enabled=False)
-
-    assert calls == ["refresh"]
-
-
 def test_tool_assembly_does_not_leak_credentials_on_malformed_config(monkeypatch, tmp_path, caplog):
     """A malformed config must not echo resolved $VAR secrets into the log."""
     cfg = tmp_path / "extensions_config.json"

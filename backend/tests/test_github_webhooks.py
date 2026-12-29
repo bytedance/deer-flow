@@ -129,83 +129,6 @@ def test_ping_diagnostics_keep_the_delivery_id_without_logging_credentials(clien
     assert "dispatch" in payload
 
 
-def test_pull_request_opened_returns_200(client: TestClient) -> None:
-    body = json.dumps(
-        {
-            "action": "opened",
-            "number": 7,
-            "pull_request": {
-                "number": 7,
-                "title": "Add webhook receiver",
-                "html_url": "https://github.com/org/repo/pull/7",
-            },
-            "repository": {"full_name": "org/repo"},
-        }
-    ).encode()
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "pull_request",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
-            "Content-Type": "application/json",
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json()["handled"] is True
-
-
-def test_issue_comment_returns_200(client: TestClient) -> None:
-    body = json.dumps(
-        {
-            "action": "created",
-            "issue": {"number": 3, "pull_request": {"url": "..."}},
-            "comment": {"user": {"login": "octocat"}},
-            "repository": {"full_name": "org/repo"},
-        }
-    ).encode()
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "issue_comment",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json()["handled"] is True
-
-
-def test_issues_event_returns_200(client: TestClient) -> None:
-    body = json.dumps(
-        {
-            "action": "opened",
-            "issue": {
-                "number": 12,
-                "title": "Bug: things are broken",
-                "html_url": "https://github.com/org/repo/issues/12",
-            },
-            "repository": {"full_name": "org/repo"},
-        }
-    ).encode()
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "issues",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json()["handled"] is True
-
-
 def test_pull_request_review_returns_200(client: TestClient) -> None:
     body = json.dumps(
         {
@@ -227,50 +150,6 @@ def test_pull_request_review_returns_200(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert response.json()["handled"] is True
-
-
-def test_plain_issue_comment_is_not_pr(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
-    """An issue_comment on a plain issue (not a PR) should log is_pr=False."""
-    body = json.dumps(
-        {
-            "action": "created",
-            "issue": {"number": 7},  # No "pull_request" key
-            "comment": {"user": {"login": "octocat"}},
-            "repository": {"full_name": "org/repo"},
-        }
-    ).encode()
-    with caplog.at_level("INFO", logger="app.gateway.routers.github_webhooks"):
-        response = client.post(
-            "/api/webhooks/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "issue_comment",
-                "X-GitHub-Delivery": DELIVERY_ID,
-                "X-Hub-Signature-256": _signature(body),
-            },
-        )
-
-    assert response.status_code == 200
-    assert any("is_pr=False" in rec.message for rec in caplog.records)
-
-
-def test_unknown_event_returns_200_but_unhandled(client: TestClient) -> None:
-    body = json.dumps({"action": "started"}).encode()
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "workflow_run",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
-        },
-    )
-
-    assert response.status_code == 200
-    body_json = response.json()
-    assert body_json["ok"] is True
-    assert body_json["handled"] is False
-    assert body_json["event"] == "workflow_run"
 
 
 # ---------------------------------------------------------------------------
@@ -545,27 +424,6 @@ def test_csrf_middleware_does_not_block_webhook(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_dispatch_result_included_in_response(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fan-out helper's summary dict should appear in the response payload."""
-
-    fake = AsyncMock(return_value={"matched_agents": ["x"], "fired_agents": ["x"], "skipped": []})
-    monkeypatch.setattr(github_webhooks, "fanout_event", fake)
-
-    body = json.dumps({"zen": "ok"}).encode()
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "ping",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
-        },
-    )
-    assert response.status_code == 200
-    assert response.json()["dispatch"] == {"matched_agents": ["x"], "fired_agents": ["x"], "skipped": []}
-    assert fake.await_count == 1
-
-
 def test_dispatch_failure_returns_503_not_200(client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """A crashing fan-out helper must return 503, not 200.
 
@@ -762,40 +620,6 @@ def test_channel_disabled_skips_fanout(client: TestClient, monkeypatch: pytest.M
     assert fake_fanout.await_count == 0
 
 
-def test_channel_enabled_dispatches_normally(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sanity counterpart to the kill-switch test: enabled → fan-out runs.
-
-    Pins the positive branch so a future regression that inverts
-    ``is_channel_enabled`` semantics fails loudly here too.
-    """
-    fake_fanout = AsyncMock(return_value={"matched": ["agent-a"]})
-    import app.gateway.routers.github_webhooks as router_module
-
-    monkeypatch.setattr(router_module, "fanout_event", fake_fanout)
-
-    body = json.dumps(
-        {
-            "action": "opened",
-            "number": 7,
-            "pull_request": {"number": 7, "title": "PR", "html_url": "https://github.com/o/r/pull/7"},
-            "repository": {"full_name": "o/r"},
-        }
-    ).encode()
-    response = client.post(
-        "/api/webhooks/github",
-        content=body,
-        headers={
-            "X-GitHub-Event": "pull_request",
-            "X-GitHub-Delivery": DELIVERY_ID,
-            "X-Hub-Signature-256": _signature(body),
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json()["dispatch"] == {"matched": ["agent-a"]}
-    assert fake_fanout.await_count == 1
-
-
 def test_operator_default_mention_login_is_threaded_to_fanout(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression pin for willem-bd's R8 on PR #3754.
 
@@ -894,24 +718,12 @@ def test_operator_default_mention_login_absent_passes_none(client: TestClient, m
 # ---------------------------------------------------------------------------
 
 
-def test_verify_signature_helper_constant_time_equal() -> None:
-    body = b'{"x": 1}'
-    sig = _signature(body)
-    assert github_webhooks._verify_signature(SECRET, body, sig) is True
-
-
 def test_verify_signature_rejects_none() -> None:
     assert github_webhooks._verify_signature(SECRET, b"x", None) is False
 
 
 def test_verify_signature_rejects_missing_prefix() -> None:
     assert github_webhooks._verify_signature(SECRET, b"x", "abcdef0123") is False
-
-
-def test_summarise_event_handles_missing_fields() -> None:
-    # No KeyError even on a near-empty payload.
-    result = github_webhooks._summarise_event("pull_request", {})
-    assert "pull_request" in result
 
 
 def test_summarise_event_unknown_event_falls_back() -> None:

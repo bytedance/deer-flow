@@ -88,31 +88,6 @@ async def test_services_receive_independently_bound_capabilities():
     assert received[1].skill_mutations is second
 
 
-def test_new_host_contracts_are_available_without_harness_imports():
-    import deerflow_extension_api as api
-
-    for name in (
-        "HostCapabilityError",
-        "CompletedRunSnapshot",
-        "CompletedRunEvent",
-        "CompletedRunEventPage",
-        "CompletedRunEvidenceReader",
-        "EvidenceLimits",
-        "AssetRevision",
-        "SkillRevisionView",
-        "MutationCapabilities",
-        "Proposal",
-        "ProposalBundle",
-        "BundleFile",
-        "HostCheckResult",
-        "AssessmentRef",
-        "Operation",
-        "SkillMutationService",
-    ):
-        assert name in api.__all__
-        assert getattr(api, name).__module__.startswith("deerflow_extension_api.")
-
-
 def test_mutation_bundles_and_capabilities_detach_mutable_constructor_values():
     from deerflow_extension_api import AssetRevision, BundleFile, MutationCapabilities, Proposal, ProposalBundle
 

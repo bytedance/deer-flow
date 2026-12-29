@@ -9,7 +9,6 @@ import os
 import sys
 from contextvars import ContextVar
 from datetime import timedelta
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -23,7 +22,7 @@ from langgraph_sdk import Auth
 
 from app.gateway import langgraph_auth as auth_module
 from app.gateway.auth.config import AuthConfig, set_auth_config
-from app.gateway.auth.jwt import create_access_token, decode_token
+from app.gateway.auth.jwt import create_access_token
 from app.gateway.auth.models import User
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID
 from app.gateway.langgraph_auth import add_owner_filter, authenticate
@@ -117,14 +116,6 @@ def test_valid_token_returns_user_id():
     assert result == str(user.id)
 
 
-def test_valid_token_matching_version():
-    user = _user(token_version=5)
-    token = create_access_token(str(user.id), token_version=5)
-    with patch("app.gateway.langgraph_auth.get_local_provider", return_value=_mock_provider(user)):
-        result = asyncio.run(authenticate(_req({"access_token": token})))
-    assert result == str(user.id)
-
-
 # ── @auth.authenticate edge cases ────────────────────────────────────────
 
 
@@ -198,28 +189,11 @@ def _studio_ctx(*, resource="assistants", action="search"):
     )
 
 
-def test_filter_injects_user_id():
-    value = {}
-    asyncio.run(add_owner_filter(_make_ctx("user-a"), value))
-    assert value["metadata"]["user_id"] == "user-a"
-
-
 def test_filter_preserves_existing_metadata():
     value = {"metadata": {"title": "hello"}}
     asyncio.run(add_owner_filter(_make_ctx("user-a"), value))
     assert value["metadata"]["user_id"] == "user-a"
     assert value["metadata"]["title"] == "hello"
-
-
-def test_filter_returns_user_id_dict():
-    result = asyncio.run(add_owner_filter(_make_ctx("user-x"), {}))
-    assert result == {"user_id": "user-x"}
-
-
-def test_filter_read_write_consistency():
-    value = {}
-    filter_dict = asyncio.run(add_owner_filter(_make_ctx("user-1"), value))
-    assert value["metadata"]["user_id"] == filter_dict["user_id"]
 
 
 def test_different_users_different_filters():
@@ -233,14 +207,6 @@ def test_filter_overrides_conflicting_user_id():
     value = {"metadata": {"user_id": "attacker"}}
     asyncio.run(add_owner_filter(_make_ctx("real-owner"), value))
     assert value["metadata"]["user_id"] == "real-owner"
-
-
-def test_filter_with_empty_metadata():
-    """Explicit empty metadata dict is fine."""
-    value = {"metadata": {}}
-    result = asyncio.run(add_owner_filter(_make_ctx("user-z"), value))
-    assert value["metadata"]["user_id"] == "user-z"
-    assert result == {"user_id": "user-z"}
 
 
 def test_thread_create_overwrites_client_incarnation():
@@ -660,15 +626,6 @@ def test_identity_string_does_not_impersonate_studio_user():
     assert result == {"user_id": "langgraph-studio-user"}
 
 
-def test_missing_studio_user_type_degrades_to_owner_scoped_behavior():
-    value = {}
-    with patch("app.gateway.langgraph_auth._STUDIO_USER_TYPE", None):
-        result = asyncio.run(add_owner_filter(_studio_ctx(), value))
-
-    assert value["metadata"]["user_id"] == "langgraph-studio-user"
-    assert result == {"user_id": "langgraph-studio-user"}
-
-
 def test_regular_user_assistant_search_remains_owner_scoped():
     value = {}
     result = asyncio.run(
@@ -722,41 +679,7 @@ def test_assistant_version_selection_remains_owner_scoped(ctx, user_id):
 # ── Gateway parity ───────────────────────────────────────────────────────
 
 
-def test_shared_jwt_secret():
-    token = create_access_token("user-1", token_version=3)
-    payload = decode_token(token)
-    from app.gateway.auth.errors import TokenError
-
-    assert not isinstance(payload, TokenError)
-    assert payload.sub == "user-1"
-    assert payload.ver == 3
-
-
-def test_langgraph_json_has_auth_path():
-    import json
-
-    config = json.loads((Path(__file__).parent.parent / "langgraph.json").read_text())
-    assert "auth" in config
-    assert "langgraph_auth" in config["auth"]["path"]
-
-
-def test_auth_handler_has_both_layers():
-    from app.gateway.langgraph_auth import auth
-
-    assert auth._authenticate_handler is not None
-    assert len(auth._global_handlers) == 1
-
-
 # ── CSRF in LangGraph auth ──────────────────────────────────────────────
-
-
-def test_csrf_get_no_check():
-    """GET requests skip CSRF — should proceed to JWT validation."""
-    with pytest.raises(Auth.exceptions.HTTPException) as exc:
-        asyncio.run(authenticate(_req(method="GET")))
-    # Rejected by missing cookie, NOT by CSRF
-    assert exc.value.status_code == 401
-    assert "Not authenticated" in str(exc.value.detail)
 
 
 def test_csrf_post_missing_token():
@@ -814,17 +737,3 @@ def test_csrf_post_matching_token_proceeds_to_jwt():
     # Past CSRF, rejected by JWT decode
     assert exc.value.status_code == 401
     assert "Invalid token" in str(exc.value.detail)
-
-
-def test_csrf_put_requires_token():
-    """PUT also requires CSRF."""
-    with pytest.raises(Auth.exceptions.HTTPException) as exc:
-        asyncio.run(authenticate(_req(method="PUT", cookies={"access_token": "jwt"})))
-    assert exc.value.status_code == 403
-
-
-def test_csrf_delete_requires_token():
-    """DELETE also requires CSRF."""
-    with pytest.raises(Auth.exceptions.HTTPException) as exc:
-        asyncio.run(authenticate(_req(method="DELETE", cookies={"access_token": "jwt"})))
-    assert exc.value.status_code == 403

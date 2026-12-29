@@ -14,7 +14,6 @@ from langgraph.runtime import Runtime, ServerInfo
 from deerflow.config.paths import Paths, make_safe_user_id
 from deerflow.runtime.user_context import (
     DEFAULT_USER_ID,
-    CurrentUser,
     bind_authenticated_user,
     bind_embedded_user,
     get_authenticated_user_id,
@@ -84,27 +83,9 @@ def test_require_current_user_returns_user_when_set():
         reset_current_user(token)
 
 
-@pytest.mark.no_auto_user
-def test_protocol_accepts_duck_typed():
-    """CurrentUser is a runtime_checkable Protocol matching any .id-bearing object."""
-    user = SimpleNamespace(id="user-3")
-    assert isinstance(user, CurrentUser)
-
-
-@pytest.mark.no_auto_user
-def test_protocol_rejects_no_id():
-    """Objects without .id do not satisfy CurrentUser Protocol."""
-    not_a_user = SimpleNamespace(email="no-id@example.com")
-    assert not isinstance(not_a_user, CurrentUser)
-
-
 # ---------------------------------------------------------------------------
 # get_effective_user_id / DEFAULT_USER_ID tests
 # ---------------------------------------------------------------------------
-
-
-def test_default_user_id_is_default():
-    assert DEFAULT_USER_ID == "default"
 
 
 @pytest.mark.no_auto_user

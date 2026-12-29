@@ -14,11 +14,6 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
-def anyio_backend():
-    return "asyncio"
-
-
-@pytest.fixture
 async def rig(monkeypatch):
     loop = asyncio.get_running_loop()
     now = [1000.0]  # Exact origin keeps simulated budget arithmetic reproducible.
@@ -126,21 +121,6 @@ async def test_changing_hints_and_connection_failure(rig):
     assert [call.kwargs["timeout"] for call in rig.post.await_args_list] == [10, 10, 10, 9, 5]
 
 
-@pytest.mark.parametrize("during_sleep", [True, False])
-async def test_cancellation(rig, monkeypatch, during_sleep):
-    async def cancel(*args, **kwargs):
-        raise asyncio.CancelledError
-
-    if during_sleep:
-        rig.post.return_value = response(429, "7")
-        monkeypatch.setattr(asyncio, "sleep", cancel)
-    else:
-        rig.post.side_effect = cancel
-    with pytest.raises(asyncio.CancelledError):
-        await jina_client.JinaClient().crawl("https://example.com", max_retries=2)
-    assert rig.post.await_count == 1
-
-
 async def test_web_fetch_integration(rig, monkeypatch):
     config = SimpleNamespace(model_extra={"max_retries": 1, "retry_budget_seconds": 8, "proxy": "http://proxy:8080", "trust_env": False, "timeout": 6})
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda name: config))
@@ -159,13 +139,6 @@ async def test_non_ascii_or_non_http_whitespace(value):
     assert jina_client._retry_after(value) is None
 
 
-async def test_obsolete_year_window(rig):
-    # At the fixture's 1994 wall time, 00 means 2000, not 1900.
-    assert jina_client._retry_after("Saturday, 01-Jan-00 00:00:00 GMT") > 0
-    assert jina_client._retry_after("Sunday, 06-Nov-94 08:49:44 GMT") == 7
-    assert jina_client._retry_after("Monday, 01-Jan-45 00:00:00 GMT") == 0
-
-
 async def test_local_pacing_cannot_fit_hinted_budget(rig):
     rig.post.return_value = response(503, "0")
     assert "status 503" in await jina_client.JinaClient().crawl("https://example.com", max_retries=1, retry_budget_seconds=0.25)
@@ -178,13 +151,6 @@ async def test_later_429_without_hint_is_terminal(rig):
     assert "status 429" in await jina_client.JinaClient().crawl("https://example.com", max_retries=3)
     assert rig.waits == [7]
     assert rig.post.await_count == 2
-
-
-async def test_future_date_cannot_fit_budget(rig):
-    rig.post.return_value = response(503, "Sun, 06 Nov 1994 08:49:47 GMT")
-    assert "status 503" in await jina_client.JinaClient().crawl("https://example.com", max_retries=1, retry_budget_seconds=10)
-    assert rig.post.await_count == 1
-    assert not rig.waits
 
 
 async def test_oversleep_does_not_send_after_deadline(rig, monkeypatch):

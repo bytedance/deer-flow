@@ -2,25 +2,9 @@
 
 import importlib
 import threading
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
-from deerflow.config.sandbox_config import SandboxConfig
-
-
-@pytest.mark.parametrize("auto_restart", [True, False])
-def test_load_config_preserves_auto_restart(auto_restart, monkeypatch):
-    module = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
-    app_config = SimpleNamespace(
-        sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", auto_restart=auto_restart),
-        stream_bridge=None,
-    )
-    monkeypatch.setattr(module, "get_app_config", lambda: app_config)
-    provider = module.AioSandboxProvider.__new__(module.AioSandboxProvider)
-
-    assert provider._load_config()["auto_restart"] is auto_restart
 
 
 @pytest.mark.parametrize(

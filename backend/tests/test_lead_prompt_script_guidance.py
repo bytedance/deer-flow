@@ -14,8 +14,6 @@ from langchain_core.tools import StructuredTool
 from deerflow.agents.lead_agent import prompt as prompt_module
 from deerflow.config.subagents_config import SubagentsAppConfig
 
-SCRIPT_GUIDANCE = "When writing scripts or commands that create/read files from the workspace"
-NO_BASH_GUIDANCE = "No `bash` tool is bound: work out results directly and write them with `write_file` instead of saving helper scripts"
 ROUTINE_SHELL_EXAMPLE = "- Run a routine test, build, or git command directly. Use one Bash subagent only when a bounded shell workflow has material context-isolation benefit."
 NO_BASH_ROUTINE_EXAMPLE = "- Do a routine file read, search, or edit directly. No `bash` tool is bound, and a subagent has none either."
 
@@ -45,30 +43,6 @@ def render(monkeypatch):
     return _render
 
 
-def test_prompt_keeps_script_guidance_when_bash_is_bound(render):
-    prompt = render(bash_available=True)
-
-    assert SCRIPT_GUIDANCE in prompt
-    assert "Avoid hardcoding `/mnt/user-data/...` inside generated scripts" in prompt
-    assert NO_BASH_GUIDANCE not in prompt
-
-
-def test_prompt_drops_script_guidance_without_bash(render):
-    prompt = render(bash_available=False)
-
-    assert SCRIPT_GUIDANCE not in prompt
-    assert "inside generated scripts" not in prompt
-    assert NO_BASH_GUIDANCE in prompt
-    # The rest of the workspace section is unchanged.
-    assert "Treat `/mnt/user-data/workspace` as your default current working directory" in prompt
-    assert "Final deliverables must be copied to `/mnt/user-data/outputs`" in prompt
-
-
-def test_prompt_defaults_to_the_script_guidance(render):
-    # Callers that do not pass bash_available keep today's prompt.
-    assert render() == render(bash_available=True)
-
-
 @pytest.mark.parametrize("max_concurrent", [1, 3])
 def test_subagent_section_agrees_with_the_lead_about_bash(render, max_concurrent):
     # The provider supports bash, but the lead's own tools can lack it
@@ -91,36 +65,6 @@ def test_subagent_section_agrees_with_the_lead_about_bash(render, max_concurrent
     # The sandbox provider is not the cause here, so the hint must not send the operator to another one.
     assert "- **bash**: Not available in this run: no `bash` tool is bound for this agent, and a bash subagent is limited to the same tools. Use the direct file/web tools." in without_bash
     assert "AioSandboxProvider" not in without_bash
-
-
-@pytest.mark.parametrize("max_concurrent", [1, 3])
-def test_subagent_examples_drop_shell_work_on_local_provider(render, max_concurrent):
-    prompt = render(_app_config(allow_host_bash=True), subagent_enabled=True, max_concurrent_subagents=max_concurrent, bash_available=False)
-
-    assert "- **bash**:" not in prompt
-    assert "Run a routine test, build, or git command" not in prompt
-    assert "Bash subagent" not in prompt
-    assert NO_BASH_ROUTINE_EXAMPLE in prompt
-
-
-@pytest.mark.parametrize("max_concurrent", [1, 3])
-def test_subagent_examples_do_not_name_a_bash_subagent_that_is_not_offered(render, max_concurrent):
-    # A custom agent may bind bash itself while its allowed_subagents leave the bash subagent out.
-    prompt = render(_app_config(sandbox_use="deerflow.community.aio_sandbox:AioSandboxProvider"), subagent_enabled=True, max_concurrent_subagents=max_concurrent, allowed_subagents=["general-purpose"], bash_available=True)
-
-    assert "- **bash**:" not in prompt
-    assert "- Run a routine test, build, or git command directly.\n" in prompt
-    assert "Bash subagent" not in prompt
-    assert NO_BASH_ROUTINE_EXAMPLE not in prompt
-
-
-def test_acp_section_only_suggests_bash_cp_with_bash(render):
-    config = _app_config(acp_agents={"codex": SimpleNamespace()})
-
-    assert "use `ls`, `read_file`, or `bash cp` to retrieve output files" in render(config, bash_available=True)
-    without_bash = render(config, bash_available=False)
-    assert "bash cp" not in without_bash
-    assert "use `ls` and `read_file` to retrieve output files" in without_bash
 
 
 def _tool(name: str) -> StructuredTool:

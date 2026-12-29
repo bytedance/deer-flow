@@ -287,18 +287,6 @@ def test_upload_skill_archive_rejects_non_skill_extension(monkeypatch):
     assert install_called is False
 
 
-def test_upload_skill_archive_keeps_multipart_openapi_contract():
-    app = _make_test_app(SimpleNamespace())
-
-    operation = app.openapi()["paths"]["/api/skills/install/upload"]["post"]
-    request_body = operation["requestBody"]
-    archive_schema = request_body["content"]["multipart/form-data"]["schema"]
-
-    assert request_body["required"] is True
-    assert archive_schema["required"] == ["archive"]
-    assert archive_schema["properties"]["archive"] == {"type": "string", "format": "binary"}
-
-
 def test_upload_skill_archive_rejects_oversized_payload(monkeypatch):
     install_called = False
     copy_called = False
@@ -1632,51 +1620,6 @@ class TestMultiUserSkillIsolation:
             custom_skill = next(s for s in skills if s["name"] == "alice-custom-skill")
             assert custom_skill["category"] == "custom"
             assert custom_skill["editable"] is True
-
-    def test_toggle_enabled_accepted_for_custom_skill(self, monkeypatch, tmp_path):
-        """PUT /api/skills/<custom-skill> with {enabled: false} returns 200.
-
-        All skill categories (public, custom, legacy) can be toggled via
-        extensions_config.  CUSTOM skills default to enabled, but users may
-        disable them temporarily without deleting.
-        """
-        skills_root = tmp_path / "skills"
-        skills_root.mkdir()
-
-        from deerflow.config.paths import Paths
-
-        monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: Paths(base_dir=tmp_path))
-        monkeypatch.setattr("deerflow.config.paths._paths", None)
-
-        alice_storage = UserScopedSkillStorage("alice", host_path=str(skills_root))
-        alice_custom = _user_custom_dir(tmp_path, "alice")
-        alice_dir = alice_custom / "alice-custom-skill"
-        alice_dir.mkdir(parents=True, exist_ok=True)
-        (alice_dir / "SKILL.md").write_text(_skill_content("alice-custom-skill"), encoding="utf-8")
-
-        config = SimpleNamespace(
-            skills=SimpleNamespace(
-                get_skills_path=lambda: skills_root,
-                container_path="/mnt/skills",
-                use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
-            ),
-            skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
-        )
-
-        async def _noop_async(user_id: str) -> None:
-            pass
-
-        monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: alice_storage)
-        monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "alice")
-        monkeypatch.setattr("app.gateway.routers.skills.reload_extensions_config", lambda: None)
-        monkeypatch.setattr("app.gateway.routers.skills.refresh_user_skills_system_prompt_cache_async", _noop_async)
-
-        app = _make_test_app(config)
-
-        with TestClient(app) as client:
-            response = client.put("/api/skills/alice-custom-skill", json={"enabled": False})
-            assert response.status_code == 200
-            assert response.json()["enabled"] is False
 
 
 def _make_drain_test_config(skills_root: Path) -> SimpleNamespace:

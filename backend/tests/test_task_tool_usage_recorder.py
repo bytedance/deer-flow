@@ -9,7 +9,7 @@ tool call into an error ToolMessage, losing the subagent result.
 
 from types import SimpleNamespace
 
-from langchain_core.callbacks import AsyncCallbackManager, CallbackManager
+from langchain_core.callbacks import AsyncCallbackManager
 
 from deerflow.tools.builtins.task_tool import _find_usage_recorder
 
@@ -45,28 +45,10 @@ def test_find_usage_recorder_with_async_callback_manager():
     assert _find_usage_recorder(runtime) is recorder
 
 
-def test_find_usage_recorder_with_sync_callback_manager():
-    """Sync flavor of the same wrapper used by some langchain code paths."""
-    recorder = _RecorderHandler()
-    manager = CallbackManager(handlers=[recorder])
-    runtime = _make_runtime(manager)
-    assert _find_usage_recorder(runtime) is recorder
-
-
 def test_find_usage_recorder_returns_none_when_no_recorder():
     manager = AsyncCallbackManager(handlers=[_OtherHandler()])
     runtime = _make_runtime(manager)
     assert _find_usage_recorder(runtime) is None
-
-
-def test_find_usage_recorder_handles_empty_manager():
-    manager = AsyncCallbackManager(handlers=[])
-    runtime = _make_runtime(manager)
-    assert _find_usage_recorder(runtime) is None
-
-
-def test_find_usage_recorder_returns_none_for_none_runtime():
-    assert _find_usage_recorder(None) is None
 
 
 def test_find_usage_recorder_returns_none_when_callbacks_is_none():

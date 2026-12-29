@@ -16,7 +16,6 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.managed_models import ManagedModel
 from deerflow.models.factory import create_chat_model
 from deerflow.models.patched_deepseek import PatchedChatDeepSeek
-from deerflow.models.reasoning import resolve_reasoning_contract, resolve_reasoning_request
 
 _MODELS = ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
 _OMITTED = {"temperature", "top_p", "n", "presence_penalty", "frequency_penalty", "thinking"}
@@ -83,22 +82,6 @@ async def _call(model, mode, messages=None, **kwargs):
             result = chunk if result is None else result + chunk
     assert result is not None
     return result
-
-
-@pytest.mark.parametrize("model_id", _MODELS)
-def test_exact_presets_declare_required_thinking_and_native_effort(model_id):
-    profile = _profile(model_id)
-    assert profile.use == "deerflow.models.patched_deepseek:PatchedChatDeepSeek"
-    assert profile.supports_vision and profile.supports_thinking and profile.supports_reasoning_effort
-    contract = resolve_reasoning_contract(profile)
-    assert (contract.thinking, contract.dialect, contract.history) == ("required", "none", "preserve")
-    assert contract.effort.values == ("low", "high", "max")
-    assert contract.effort.default == "max"
-    assert dict(contract.effort.aliases) == {}
-    resolved = resolve_reasoning_request(contract, thinking_enabled=False, reasoning_effort=None)
-    assert resolved.thinking_enabled and resolved.reasoning_effort == "max"
-    assert "thinking_forced_on" in resolved.adjustments
-    assert profile.when_thinking_disabled is None
 
 
 @pytest.mark.asyncio

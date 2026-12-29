@@ -91,18 +91,6 @@ class TestResolveToolSettings:
 
                 assert _resolve_tool_settings("web_search")[0] is None
 
-    def test_reads_the_named_tools_config_block(self):
-        """web_fetch must read the web_fetch block, not web_search (multi-engine flows)."""
-        with patch("deerflow.community.groundroute.tools.get_app_config") as mock:
-            mock.return_value = _per_tool_config(
-                web_search={"api_key": "search-key"},
-                web_fetch={"api_key": "fetch-key"},
-            )
-            from deerflow.community.groundroute.tools import _resolve_tool_settings
-
-            assert _resolve_tool_settings("web_search")[0] == "search-key"
-            assert _resolve_tool_settings("web_fetch")[0] == "fetch-key"
-
 
 class TestWebSearchTool:
     @pytest.mark.anyio
@@ -230,20 +218,6 @@ class TestWebSearchTool:
         assert "GROUNDROUTE_API_KEY" in parsed["error"]
 
     @pytest.mark.anyio
-    async def test_missing_api_key_logs_warning_once(self, mock_config_no_key, caplog):
-        import logging
-
-        with patch.dict("os.environ", {}, clear=True):
-            from deerflow.community.groundroute.tools import web_search_tool
-
-            with caplog.at_level(logging.WARNING, logger="deerflow.community.groundroute.tools"):
-                await web_search_tool.ainvoke({"query": "q1"})
-                await web_search_tool.ainvoke({"query": "q2"})
-
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-
-    @pytest.mark.anyio
     async def test_http_error_returns_structured_error(self, mock_config_with_key):
         mock_resp = MagicMock()
         mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError("402", request=MagicMock(), response=MagicMock(status_code=402, text="Payment Required"))
@@ -331,18 +305,6 @@ class TestWebFetchTool:
 
         assert "error" in parsed
         assert "GROUNDROUTE_API_KEY" in parsed["error"]
-
-    @pytest.mark.anyio
-    async def test_fetch_no_results_returns_error_string(self, mock_config_with_key):
-        patcher, _ = _patch_post(_make_search_response({"results": []}))
-        try:
-            from deerflow.community.groundroute.tools import web_fetch_tool
-
-            result = await web_fetch_tool.ainvoke({"url": "https://ex.com"})
-        finally:
-            patcher.stop()
-
-        assert result == "Error: No results found"
 
 
 def test_coerce_max_results_inf_falls_back_to_default():

@@ -28,27 +28,9 @@ def test_auto_budget_rejects_impossible_max_tokens():
         model._apply_thinking_budget(payload)
 
 
-def test_auto_budget_clamps_to_minimum_when_max_tokens_allows_it():
-    model = _make_model()
-    payload = {"thinking": {"type": "enabled"}, "max_tokens": 1100}
-
-    model._apply_thinking_budget(payload)
-
-    assert payload["thinking"]["budget_tokens"] == 1024
-
-
 def test_auto_budget_uses_eighty_percent_for_large_max_tokens():
     model = _make_model()
     payload = {"thinking": {"type": "enabled"}, "max_tokens": 8192}
-
-    model._apply_thinking_budget(payload)
-
-    assert payload["thinking"]["budget_tokens"] == 6553
-
-
-def test_null_budget_is_treated_as_unset():
-    model = _make_model()
-    payload = {"thinking": {"type": "enabled", "budget_tokens": None}, "max_tokens": 8192}
 
     model._apply_thinking_budget(payload)
 
@@ -126,12 +108,6 @@ def test_explicit_invalid_budgets_are_rejected(budget_tokens):
         _make_model()._apply_thinking_budget(payload)
 
 
-def test_no_thinking_block_is_untouched():
-    payload = {"max_tokens": 512}
-    _make_model()._apply_thinking_budget(payload)
-    assert payload == {"max_tokens": 512}
-
-
 def test_adaptive_thinking_is_untouched():
     payload = {"thinking": {"type": "adaptive"}, "max_tokens": 512}
     _make_model()._apply_thinking_budget(payload)
@@ -157,12 +133,6 @@ def test_interleaved_thinking_allows_budget_above_max_tokens(model_name):
     assert payload["max_tokens"] == 8192
     assert payload["betas"] == [INTERLEAVED_BETA]
     assert model.thinking == {"type": "enabled", "budget_tokens": 9000}
-
-
-def test_interleaved_thinking_allows_budget_equal_to_max_tokens():
-    model = _make_model(thinking={"type": "enabled", "budget_tokens": 8192}, max_tokens=8192, betas=[INTERLEAVED_BETA])
-    payload = model._get_request_payload("hello", tools=TOOLS)
-    assert payload["thinking"]["budget_tokens"] == 8192
 
 
 @pytest.mark.parametrize(

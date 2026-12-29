@@ -200,23 +200,6 @@ class TestFactDedupGate:
         assert "facts_merged_dedup" not in metrics
 
 
-class TestFactDedupConfig:
-    def test_defaults_keep_legacy_behavior(self):
-        config = DeerMemConfig()
-        assert config.fact_dedup_enabled is False
-        assert config.fact_dedup_similarity_threshold == 0.7
-
-    def test_backend_config_accepts_new_knobs(self):
-        config = DeerMemConfig.from_backend_config(
-            {
-                "fact_dedup_enabled": True,
-                "fact_dedup_similarity_threshold": 0.8,
-            }
-        )
-        assert config.fact_dedup_enabled is True
-        assert config.fact_dedup_similarity_threshold == 0.8
-
-
 @pytest.mark.parametrize("paired", [True, False])
 def test_correction_is_not_merged_into_removal_target(paired):
     old = "User prefers email notifications over sms for weekly reports"

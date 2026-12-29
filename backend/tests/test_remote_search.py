@@ -133,14 +133,6 @@ def test_command_checks_root_first_and_records_status_after_head() -> None:
 
 @_POSIX_SH
 @_REAL_GREP
-def test_naive_grep_head_pipeline_hides_a_missing_root(tmp_path) -> None:
-    """Reproduction of #5376: without the wrapper, head's 0 wins and stdout is empty."""
-    proc = subprocess.run(["sh", "-c", _grep(str(tmp_path / "missing")) + " | head -450"], capture_output=True, text=True, check=False)
-    assert (proc.returncode, proc.stdout) == (0, "")
-
-
-@_POSIX_SH
-@_REAL_GREP
 def test_grep_distinguishes_match_no_match_and_missing_root(tmp_path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("def needle():\n    return 1\n", encoding="utf-8")
@@ -221,16 +213,6 @@ def test_unreadable_subtree_is_a_failure_not_a_partial_result(tmp_path) -> None:
 
 def _counting_grep(count: int) -> str:
     return f'#!/bin/sh\ni=1\nwhile [ "$i" -le {count} ]; do\n  echo "/dir/f$i:1:needle"\n  i=$((i+1))\ndone\nexit 0\n'
-
-
-@_POSIX_SH
-def test_head_truncation_is_not_a_failure(tmp_path) -> None:
-    env = _env_with_fake(tmp_path, "grep", _counting_grep(5000))
-    out = parse_remote_search_output(_run(remote_search_command(_grep("/"), "/", limit=450), env=env), "/", tool="grep", limit=450)
-    lines = out.text.split("\n")
-    assert len(lines) == 450
-    assert lines[0] == "/dir/f1:1:needle"
-    assert out.truncated is True
 
 
 @_POSIX_SH

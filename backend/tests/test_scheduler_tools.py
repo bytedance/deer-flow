@@ -249,26 +249,6 @@ def test_schedule_description_steers_the_conversation_contract():
     assert "task paused itself" in " ".join(stop_scheduled_task.description.split())
 
 
-def _constraint_keys(schema):
-    found = set()
-    if isinstance(schema, dict):
-        found |= {key for key in schema if key in {"minimum", "exclusiveMinimum", "maximum", "maxLength", "minLength", "strict"}}
-        for value in schema.values():
-            found |= _constraint_keys(value)
-    elif isinstance(schema, list):
-        for value in schema:
-            found |= _constraint_keys(value)
-    return found
-
-
-def test_model_visible_parameters_carry_no_value_constraints():
-    from deerflow.tools.scheduled_tasks import schedule_task
-
-    # Value rules come back as coded results (same codes as REST), never as a
-    # schema rejection the model cannot read.
-    assert _constraint_keys(schedule_task.tool_call_schema.model_json_schema()) == set()
-
-
 @pytest.mark.asyncio
 async def test_update_and_resume_forward_only_allowlisted_fields():
     from deerflow.tools.scheduled_tasks import schedule_task

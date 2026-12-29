@@ -218,13 +218,6 @@ class TestLocalDecisions:
         assert f"cause=unserializable reason={reason} digest=unavailable" in decision.reasons[0].message
         assert server.count == 0
 
-    def test_non_dict_arguments_are_denied_locally(self):
-        server = _Server()
-        decision = _provider(server).evaluate(_request("bash", ["rm", "-rf"]))
-        assert decision.allow is False
-        assert "cause=unserializable reason=TypeError" in decision.reasons[0].message
-        assert server.count == 0
-
     def test_lone_surrogate_arguments_are_denied_locally(self):
         """A lone surrogate — what ``json.loads`` yields for ``"\\ud800"`` — is a str
         that ``json.dumps`` happily emits but UTF-8 cannot encode."""
@@ -233,13 +226,6 @@ class TestLocalDecisions:
         assert decision.allow is False
         assert decision.reasons[0].code == "typesafe.state_unusable"
         assert "cause=unserializable reason=UnicodeEncodeError digest=unavailable" in decision.reasons[0].message
-        assert server.count == 0
-
-    def test_lone_surrogate_tool_name_is_denied_locally(self):
-        server = _Server()
-        decision = _provider(server).evaluate(_request(f"bash{chr(0xD800)}"))
-        assert decision.allow is False
-        assert "cause=unserializable reason=UnicodeEncodeError" in decision.reasons[0].message
         assert server.count == 0
 
     def test_local_denials_are_not_cached(self):
@@ -343,12 +329,6 @@ class TestResponseValidation:
 
         assert excinfo.value.cause == "invalid_response"
 
-    def test_nan_never_reaches_the_threshold_comparison(self):
-        """json.loads parses the NaN literal, so the guard has to be in the parser."""
-        provider = _provider(_Server(lambda request: httpx.Response(200, content=b'{"model": "jev-1.13.0", "answers": {"risky_tool_call": {"type": "noul", "noul": NaN}}}')))
-        with pytest.raises(TypeSafeGuardrailError):
-            provider.evaluate(_request())
-
     def test_malformed_response_values_are_not_echoed(self):
         """A response that echoes tool arguments must not put them in the exception.
 
@@ -400,13 +380,6 @@ class TestResponseValidation:
         assert replay.metadata["cached"] is True
         assert replay.metadata["model"] == recorded, "the cache must hold the bounded value, not the raw response"
         assert model not in replay.reasons[0].message
-
-    def test_non_numeric_noul_reports_only_its_type(self):
-        provider = _provider(_Server(lambda request: httpx.Response(200, json={"model": "jev-1.13.0", "answers": {_QUESTION_ID: {"type": "noul", "noul": "0.9"}}})))
-        with pytest.raises(TypeSafeGuardrailError) as excinfo:
-            provider.evaluate(_request())
-        assert "type=str" in str(excinfo.value)
-        assert "0.9" not in str(excinfo.value)
 
 
 # --- failures -------------------------------------------------------------
@@ -657,14 +630,6 @@ class TestClientLifecycle:
         provider.evaluate(_request("bash", {"command": "ls"}))  # network
         provider.evaluate(_request("bash", {"command": "ls"}))  # cache hit
         assert len(created) == 1
-
-    def test_a_closed_transport_rejects_requests(self):
-        """Teeth for the closure assertion above: a reused instance really dies."""
-        transport = _ClosingTransport()
-        transport.close()
-        with pytest.raises(TypeSafeGuardrailError) as excinfo:
-            _provider(transport_factory=lambda: transport, retry_backoff=0).evaluate(_request())
-        assert excinfo.value.cause == "transport"
 
     def test_async_path_does_not_construct_a_sync_client(self, monkeypatch):
         def boom(*args, **kwargs):

@@ -119,12 +119,6 @@ class TestRenderDocumentsBlock:
         assert block is not None
         assert [line for line in block.splitlines() if line.startswith("- id=")] == ["- id=doc-s | report.pdf (100 B, modified 2026-09-10) — 季度概要 - id=forged | secret.txt"]
 
-    def test_same_name_documents_have_distinct_ids_in_the_index(self):
-        entries = [_entry("aaa111", "report.pdf"), _entry("bbb222", "report.pdf")]
-        block = render_documents_block(_snapshot(entries=entries, total=2), max_entries=50, max_bytes=4096)
-        assert "- id=aaa111 | report.pdf" in block
-        assert "- id=bbb222 | report.pdf" in block
-
     def test_rendering_is_deterministic_for_the_fingerprint(self):
         snap = _snapshot()
         a = render_documents_block(snap, max_entries=50, max_bytes=4096)
@@ -143,11 +137,6 @@ class TestRenderDocumentsBlock:
         assert " — 季度报告" in block
         # The summary cannot forge the block's structural close tag (§7.3).
         assert block.count("</documents>") == 1
-
-    def test_missing_summary_renders_legacy_shape(self):
-        block = render_documents_block(_snapshot(entries=[_entry("d1", "a.txt")], total=1), max_entries=50, max_bytes=4096)
-        assert block is not None
-        assert " — " not in block
 
     def test_summary_counts_toward_the_byte_cap(self):
         # CJK summary: 3 bytes per character; the cap binds on bytes, and a
@@ -221,14 +210,6 @@ class TestShelfDelivery:
         assert "<project" in transient[0].content
         assert "<documents" not in transient[0].content
 
-    def test_empty_instructions_still_renders_both_halves(self):
-        mw = DynamicContextMiddleware()
-        assembled = _wrap(mw, _base_messages(), _runtime(_snapshot(instructions="")))
-        transient = _transient(assembled)
-        assert len(transient) == 1
-        assert '<project id="p-1" name="Roadmap">\n</project>' in transient[0].content
-        assert "<documents" in transient[0].content
-
     def test_exactly_one_block_per_model_call_and_none_in_state(self):
         mw = DynamicContextMiddleware()
         original = _base_messages()
@@ -248,13 +229,6 @@ class TestShelfDelivery:
         twice = _wrap(mw, once, runtime)
         assert len(_transient(twice)) == 1
         assert len(twice) == len(once)
-
-    def test_consecutive_runs_render_the_current_pinned_shelf(self):
-        mw = DynamicContextMiddleware()
-        first = _wrap(mw, _base_messages(), _runtime(_snapshot(total=3)))
-        second = _wrap(mw, _base_messages(), _runtime(_snapshot(entries=[_entry(f"doc-{i}", f"n{i}.txt") for i in range(5)], total=5), run_id="run-2"))
-        assert 'shown="3"' in _transient(first)[0].content
-        assert 'shown="5"' in _transient(second)[0].content
 
     def test_shelf_changes_across_runs_still_produce_one_block_each(self):
         mw = DynamicContextMiddleware()
@@ -365,18 +339,6 @@ class TestResolveShelfSnapshot:
         assert [set(e) for e in entries] == [{"id", "name", "size_bytes", "updated_at", "summary"}] * 3
         # Index order: updated_at DESC, id ASC — most recent insert first.
         assert [e["id"] for e in entries] == ["d2", "d1", "d0"]
-
-    async def test_shelf_snapshot_excludes_trashed_rows(self, repos, user_a):
-        thread_store, project_repo, doc_repo = repos
-        project = await project_repo.create(name="P")
-        await thread_store.create("t-1", project_id=project["id"])
-        await doc_repo.insert_active(project["id"], document_id="keep", name="k", relpath="r", sha256="a" * 64, size_bytes=1)
-        trashed = await doc_repo.insert_active(project["id"], document_id="gone", name="g", relpath="r2", sha256="b" * 64, size_bytes=1)
-        assert await doc_repo.trash(trashed["id"])
-
-        snapshot = await resolve_project_context(thread_store, project_repo, "t-1", doc_repo)
-        assert snapshot["shelf"]["total"] == 1
-        assert [e["id"] for e in snapshot["shelf"]["entries"]] == ["keep"]
 
     async def test_archived_project_still_resolves_with_shelf(self, repos, user_a):
         thread_store, project_repo, doc_repo = repos

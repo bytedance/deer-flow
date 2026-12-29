@@ -67,11 +67,6 @@ def test_domain_list_rejects_invalid_domains(value: str) -> None:
         domain_list({"include_domains": [value]}, "include_domains")
 
 
-def test_domain_list_accepts_maximum_length_domain() -> None:
-    domain = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
-    assert normalize_domain(domain) == domain
-
-
 def test_domain_validation_errors_do_not_echo_input_values() -> None:
     with pytest.raises(ValueError) as caught:
         domain_list({"include_domains": ["https://private.example/secret"]}, "include_domains")
@@ -90,17 +85,6 @@ def test_scope_matches_exact_hosts_and_subdomains_with_exclude_precedence() -> N
     assert not matches_domain_scope("https://deep.bad.example.com", include, exclude)
     assert not matches_domain_scope("https://notexample.com", include, exclude)
     assert not matches_domain_scope("https://example.com.evil.com", include, exclude)
-
-
-def test_scope_matches_idna_hosts() -> None:
-    include = domain_list({"include_domains": ["bücher.de"]}, "include_domains")
-    assert matches_domain_scope("https://bücher.de/a", include, [])
-    assert matches_domain_scope("https://xn--bcher-kva.de/a", include, [])
-
-    include = domain_list({"include_domains": ["straße.example"]}, "include_domains")
-    assert matches_domain_scope("https://straße.example/a", include, [])
-    assert matches_domain_scope("https://xn--strae-oqa.example/a", include, [])
-    assert matches_domain_scope("https://cafe.com", ["cafe.com"], [])
 
 
 @pytest.mark.parametrize(

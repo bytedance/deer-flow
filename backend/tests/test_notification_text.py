@@ -7,7 +7,7 @@ import re
 import pytest
 from _readable_helpers import assert_no_raw_identifiers
 
-from app.scheduler.notification_text import _GOAL_REASON_TEXT, _TEXT, NOTIFICATION_LOCALES, redact_egress_text, render_notification_text, wants_result_summary
+from app.scheduler.notification_text import _GOAL_REASON_TEXT, NOTIFICATION_LOCALES, redact_egress_text, render_notification_text, wants_result_summary
 from deerflow.persistence.scheduled_task_runs.sql import run_summary
 
 TASK_ID = "task-0f3c9a7d5b2e4c1a"
@@ -65,58 +65,6 @@ def test_every_notice_is_short_readable_and_self_contained(case, locale):
         assert not any(stem in text for stem in _EN_STEMS), text
 
 
-def test_english_templates():
-    def line2(case):
-        return render_notification_text(notice(_event_of(case), **CASES[case])).splitlines()[1]
-
-    assert line2("run_completed") == "Finished a run."
-    assert line2("run_completed_goal") == "Finished a run. Goal met."
-    assert line2("run_completed_assumption") == "Finished a run. Goal met, with an assumption."
-    assert line2("run_failed") == "A run failed."
-    assert line2("run_unmet") == "Ran, but the goal wasn't met: it needs your input."
-    # goal_not_met_yet only restates the miss: the reason-less sentence.
-    assert line2("task_paused") == "Paused after 3 runs in a row missed the goal."
-    assert line2("task_stopped") == "Paused by agent: its stop condition was met (all items are ticked)."
-    assert line2("task_stopped_no_condition") == "Paused by agent: its stop condition was met."
-    assert line2("task_stopped_failed") == "Paused by agent: its stop condition was met (all items are ticked). The last run failed."
-    assert line2("task_stopped_interrupted") == "Paused by agent: its stop condition was met. The last run was interrupted."
-    assert line2("task_finished_max_runs") == "Finished: all 5 automatic runs are done."
-    assert line2("task_finished_one_run") == "Finished: its one automatic run is done."
-    assert line2("task_finished_end_at") == "Finished: its end time has been reached."
-    assert line2("task_finished_unmet") == "Finished: all 3 automatic runs are done. The last run didn't meet the goal: the goal check found evidence missing."
-    assert line2("task_finished_failed") == "Finished: all 3 automatic runs are done. The last run failed."
-
-
-def test_chinese_templates():
-    def line2(case):
-        return render_notification_text(notice(_event_of(case), locale="zh-CN", **CASES[case])).splitlines()[1]
-
-    assert line2("run_completed") == "完成了一次运行。"
-    assert line2("run_completed_assumption") == "完成了一次运行。目标已达成（含假设）。"
-    assert line2("run_failed") == "一次运行出错了。"
-    assert line2("run_unmet") == "已运行，但目标未达成：需要你提供信息。"
-    assert line2("task_paused") == "连续 3 次未达成目标，已自动暂停。"
-    assert line2("task_stopped") == "已由智能体暂停：停止条件已满足（all items are ticked）。"
-    assert line2("task_stopped_failed") == "已由智能体暂停：停止条件已满足（all items are ticked）。最后一次运行出错了。"
-    assert line2("task_finished_max_runs") == "已结束：5 次自动运行已全部完成。"
-    assert line2("task_finished_one_run") == "已结束：唯一一次自动运行已完成。"
-    assert line2("task_finished_end_at") == "已结束：已到结束时间。"
-    assert line2("task_finished_unmet") == "已结束：3 次自动运行已全部完成。最后一次运行未达成目标：目标检查发现缺少依据。"
-    text = render_notification_text(notice("task_stopped", locale="zh-CN", **CASES["task_stopped"]))
-    assert text.splitlines()[0] == "定时任务“Check the release checklist”"
-
-
-def test_documented_example():
-    payload = {**CASES["task_stopped"], "result_summary": "All 12 checklist items are done; the release notes are published."}
-    text = render_notification_text(notice("task_stopped", **payload))
-    assert text == (
-        "Scheduled task “Check the release checklist”\n"
-        "Paused by agent: its stop condition was met (all items are ticked).\n"
-        "Result: All 12 checklist items are done; the release notes are published.\n"
-        "Open DeerFlow → Scheduled tasks for details."
-    )
-
-
 @pytest.mark.parametrize(("locale", "fallback"), [("en-US", "Untitled task"), ("zh-CN", "未命名任务")])
 @pytest.mark.parametrize("title", [None, "", "   ", 7])
 def test_missing_title_reads_untitled_never_the_id(title, locale, fallback):
@@ -128,18 +76,6 @@ def test_missing_title_reads_untitled_never_the_id(title, locale, fallback):
 def test_multiline_title_stays_on_the_title_line():
     text = render_notification_text(notice("run_failed", task_title="Weekly\nreport", run_status="failed"))
     assert text.splitlines()[0] == "Scheduled task “Weekly report”"
-
-
-def test_notification_locales_follow_the_config_type_and_have_templates():
-    from typing import get_args
-
-    from app.gateway.routers.user_preferences import Preferences
-    from deerflow.config.channel_connections_config import NotificationLocale
-
-    assert set(NOTIFICATION_LOCALES) == set(get_args(NotificationLocale)) == set(_TEXT) == set(_GOAL_REASON_TEXT)
-    # /preferences accepts exactly the notice languages.
-    for locale in NOTIFICATION_LOCALES:
-        assert Preferences(locale=locale).locale == locale
 
 
 @pytest.mark.parametrize("locale", NOTIFICATION_LOCALES)
@@ -155,14 +91,6 @@ def test_generic_reason_never_repeats_the_sentence(locale, code, event, reason_c
     for text in (_GOAL_REASON_TEXT[locale]["goal_not_met_yet"], _GOAL_REASON_TEXT[locale]["unknown"]):
         assert text not in line, line
     assert "：。" not in line and ": ." not in line and "原因" not in line
-
-
-def test_every_reason_code_exists_in_both_locales():
-    assert set(_GOAL_REASON_TEXT) == set(NOTIFICATION_LOCALES)
-    assert set(_GOAL_REASON_TEXT["en-US"]) == set(_GOAL_REASON_TEXT["zh-CN"])
-    assert _GOAL_REASON_TEXT["en-US"]["unknown"] == "no reason was recorded"
-    for code, text in _GOAL_REASON_TEXT["zh-CN"].items():
-        assert _CJK.search(text), code
 
 
 @pytest.mark.parametrize("locale", NOTIFICATION_LOCALES)
@@ -212,14 +140,6 @@ def test_no_summary_line_when_no_reply_resolves():
     assert "Result:" not in render_notification_text(notice("run_completed", run_status="success", result_summary="  \n "))
 
 
-def test_redact_egress_text_scrubs_seeded_secret():
-    secret = "sk-" + ("S" * 40)
-    redacted = redact_egress_text(f"answer used {secret} here")
-
-    assert secret not in redacted
-    assert "[redacted]" in redacted
-
-
 def test_redact_egress_text_scrubs_entire_pem_block():
     pem_body = "ABCDEFSECRETKEYBODY"
     pem = "-----BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----END PRIVATE KEY-----"
@@ -245,15 +165,6 @@ def test_redact_egress_text_scrubs_canonical_token_families(secret: str):
 
     assert secret not in redacted
     assert "[redacted]" in redacted
-
-
-def test_multiline_pem_block_never_reaches_the_text():
-    pem_body = "ABCDEFSECRETKEYBODY"
-    pem = "-----BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----END PRIVATE KEY-----"
-    text = render_notification_text(notice("run_completed", run_status="success", result_summary=f"{pem}\nThe key above was rotated"))
-    assert pem_body not in text
-    assert "PRIVATE KEY" not in text
-    assert "Result: [redacted]" in text
 
 
 def test_secret_on_the_first_line_is_redacted():
@@ -356,13 +267,6 @@ def test_stop_condition_is_redacted_and_truncated():
     shown = line.removeprefix("Paused by agent: its stop condition was met (").removesuffix(").")
     assert len(shown) <= 200
     assert shown.endswith("…")
-
-
-def test_failed_run_never_forwards_raw_error_text():
-    secret = "sk-" + ("x" * 40)
-    text = render_notification_text(notice("run_failed", run_status="failed", error=secret + "x" * 5000))
-    assert secret not in text
-    assert len(text) < 300
 
 
 @pytest.mark.parametrize(

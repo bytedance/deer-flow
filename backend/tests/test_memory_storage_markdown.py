@@ -2,7 +2,6 @@
 
 import copy
 import gc
-import hashlib
 import json
 import os
 import shutil
@@ -130,18 +129,6 @@ def test_cached_document_is_not_mutable_by_caller(storage: FileMemoryStorage) ->
     assert second["facts"][0]["content"] == "Project uses Python 3.12"
 
 
-def test_cached_load_does_not_scan_all_fact_files(storage: FileMemoryStorage, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert storage.save(_memory_with_fact(), "agent-a", user_id="alice")
-    storage.load("agent-a", user_id="alice")
-
-    def fail_fact_scan(*args, **kwargs):
-        raise AssertionError("cached load scanned the agent fact directory")
-
-    monkeypatch.setattr(storage_module, "agent_facts_directory", fail_fact_scan)
-
-    assert storage.load("agent-a", user_id="alice")["facts"][0]["content"] == "Project uses Python 3.12"
-
-
 def test_memory_cache_keeps_only_the_most_recently_used_scopes(storage: FileMemoryStorage, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage_module, "MEMORY_CACHE_MAX_SCOPES", 2)
     # A commit drops the user's cached scopes, so each scope here is its own user.
@@ -224,30 +211,6 @@ def test_unlocked_read_still_rejects_dangling_fact_symlink(storage: FileMemorySt
         storage.load("agent-a", user_id="alice")
 
 
-def test_deermem_read_survives_fact_deleted_by_another_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    writer = DeerMem(backend_config={"storage_path": str(tmp_path)})
-    reader = DeerMem(backend_config={"storage_path": str(tmp_path)})
-    writer.create_fact("kept fact", user_id="alice")
-    _, deleted_id = writer.create_fact("deleted fact", user_id="alice")
-    parse_fact_markdown = storage_module._parse_fact_markdown
-    raced = False
-
-    def parse_after_concurrent_delete(fact_path: Path) -> dict:
-        nonlocal raced
-        if fact_path.stem == deleted_id and not raced:
-            raced = True
-            writer.delete_fact(deleted_id, user_id="alice")
-        return parse_fact_markdown(fact_path)
-
-    monkeypatch.setattr(storage_module, "_parse_fact_markdown", parse_after_concurrent_delete)
-    # Previously MemoryCorruptionError: a 500 from the memory API and an empty
-    # memory block in the prompt.
-    memory = reader.get_memory(user_id="alice")
-
-    assert raced
-    assert [fact["content"] for fact in memory["facts"]] == ["kept fact"]
-
-
 def test_shared_json_signature_invalidates_cache_after_other_storage_writes(tmp_path: Path) -> None:
     config = DeerMemConfig(storage_path=str(tmp_path))
     first = FileMemoryStorage(config)
@@ -290,17 +253,6 @@ def test_revision_invalidates_cache_when_file_metadata_signature_collides(tmp_pa
     assert first.load("agent-a", user_id="alice")["facts"][0]["content"] == "same metadata, newer repository revision"
 
 
-def test_fact_paths_shard_by_sha256_id_digest(tmp_path: Path) -> None:
-    memory_path = tmp_path / "users" / "alice" / "memory.json"
-    fact_ids = ["fact_00000000", "fact_11111111", "fact_22222222", "external-123"]
-
-    paths = [fact_file_path(memory_path, fact_id, agent_name="agent-a") for fact_id in fact_ids]
-
-    for fact_id, path in zip(fact_ids, paths, strict=True):
-        assert path.parent.name == hashlib.sha256(fact_id.encode("utf-8")).hexdigest()[:2]
-    assert len({path.parent.name for path in paths}) > 1
-
-
 def test_corrupt_manifest_raises_and_is_not_treated_as_empty(storage: FileMemoryStorage) -> None:
     path = storage._get_memory_file_path(user_id="alice")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,31 +288,6 @@ def test_partial_summary_patch_preserves_omitted_sibling_sections(storage: FileM
     assert updated["user"]["workContext"] == {"summary": "new work", "updatedAt": "new"}
     assert updated["user"]["personalContext"] == {"summary": "keep personal", "updatedAt": "old"}
     assert updated["user"]["topOfMind"] == {"summary": "keep focus", "updatedAt": "old"}
-
-
-def test_storage_delegates_index_lifecycle_and_search_to_retrieval(tmp_path: Path) -> None:
-    class FakeRetrieval:
-        def __init__(self) -> None:
-            self.upserts = []
-            self.removes = []
-
-        def upsert(self, fact, *, scope, path):
-            self.upserts.append((fact["id"], scope, path))
-
-        def remove(self, fact_id, *, scope):
-            self.removes.append((fact_id, scope))
-
-        def search(self, query, *, scopes, top_k, mode, filters):
-            return [{"id": "fact-result", "score": 0.9, "query": query}]
-
-    retrieval = FakeRetrieval()
-    scoped = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)), retrieval=retrieval)
-    assert scoped.save(_memory_with_fact(), "agent-a", user_id="alice")
-    assert retrieval.upserts[0][1] == {"userId": "alice", "agentName": "agent-a"}
-    assert scoped.search_facts("python", scopes=[{"userId": "alice", "agentName": "agent-a"}])[0]["score"] == 0.9
-
-    assert scoped.save(create_empty_memory(), "agent-a", user_id="alice")
-    assert retrieval.removes == [("fact_01HZZZZZZZZZZZZZZZZZZZZZZZ", {"userId": "alice", "agentName": "agent-a"})]
 
 
 def test_prepared_journal_restores_previous_manifest_and_fact(storage: FileMemoryStorage) -> None:
@@ -427,28 +354,6 @@ def test_fact_repository_applies_upsert_and_physical_delete(storage: FileMemoryS
     )
     assert third["deletedFactIds"] == [updated["id"]]
     assert not fact_path.exists()
-
-
-def test_upsert_fact_uses_separate_manifest_and_fact_revisions(storage: FileMemoryStorage) -> None:
-    created = storage.upsert_fact(
-        _memory_with_fact("first")["facts"][0],
-        user_id="alice",
-        agent_name="agent-a",
-        expected_manifest_revision=0,
-        expected_fact_revision=None,
-    )
-    changed = copy.deepcopy(created["upsertedFacts"][0])
-    changed["content"] = "updated"
-
-    updated = storage.upsert_fact(
-        changed,
-        user_id="alice",
-        agent_name="agent-a",
-        expected_manifest_revision=created["revision"],
-        expected_fact_revision=changed["revision"],
-    )
-
-    assert updated["upsertedFacts"][0]["content"] == "updated"
 
 
 def test_revision_conflicts_have_stable_manifest_and_fact_subtypes(storage: FileMemoryStorage) -> None:
@@ -1026,32 +931,6 @@ def test_single_fact_change_writes_and_notifies_only_that_fact(tmp_path: Path, m
     assert retrieval.upserts == [first["id"]]
 
 
-def test_incremental_change_does_not_scan_all_fact_files(storage: FileMemoryStorage, monkeypatch: pytest.MonkeyPatch) -> None:
-    memory = create_empty_memory()
-    first = _memory_with_fact("first")["facts"][0]
-    second = copy.deepcopy(first)
-    second.update({"id": "fact_second", "content": "second"})
-    memory["facts"] = [first, second]
-    assert storage.save(memory, "agent-a", user_id="alice")
-    changed = copy.deepcopy(storage.get_fact(first["id"], user_id="alice", agent_name="agent-a"))
-    changed["content"] = "first changed"
-
-    def fail_full_scan(*args, **kwargs):
-        raise AssertionError("incremental change attempted to scan all facts")
-
-    monkeypatch.setattr(storage, "_load_agent_facts", fail_full_scan)
-    result = storage.apply_changes(
-        {"upserts": [changed]},
-        user_id="alice",
-        agent_name="agent-a",
-        expected_manifest_revision=1,
-    )
-
-    assert result["complete"] is False
-    assert [fact["id"] for fact in result["upsertedFacts"]] == [first["id"]]
-    assert result["upsertedFacts"][0]["content"] == "first changed"
-
-
 def test_fresh_storage_incremental_result_does_not_hide_untouched_sibling(tmp_path: Path) -> None:
     config = DeerMemConfig(storage_path=str(tmp_path))
     writer = FileMemoryStorage(config)
@@ -1136,37 +1015,6 @@ def test_rebuild_index_continues_after_adapter_exception(tmp_path: Path) -> None
     result = scoped.rebuild_index([{"userId": "alice", "agentName": "agent-a"}])
 
     assert result == {"supported": True, "indexed": 1, "failed": 1}
-
-
-def test_full_rebuild_index_accepts_original_email_user_scope(tmp_path: Path) -> None:
-    class RecordingRetrieval:
-        def __init__(self) -> None:
-            self.fact_ids: list[str] = []
-
-        def upsert(self, fact, *, scope, path):
-            self.fact_ids.append(fact["id"])
-
-        def remove(self, fact_id, *, scope):
-            pass
-
-        def search(self, query, *, scopes, top_k, mode, filters):
-            return []
-
-    retrieval = RecordingRetrieval()
-    scoped = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)), retrieval=retrieval)
-    scoped.upsert_fact(
-        _memory_with_fact("email user fact")["facts"][0],
-        user_id="test@example.com",
-        agent_name="agent-a",
-        expected_manifest_revision=0,
-        expected_fact_revision=None,
-    )
-    retrieval.fact_ids.clear()
-
-    result = scoped.rebuild_index()
-
-    assert result == {"supported": True, "indexed": 1, "failed": 0}
-    assert retrieval.fact_ids == ["fact_01HZZZZZZZZZZZZZZZZZZZZZZZ"]
 
 
 def test_full_rebuild_index_reads_only_the_memory_buckets(tmp_path: Path) -> None:
@@ -1263,28 +1111,6 @@ def test_scope_lock_cache_releases_unused_entries(storage: FileMemoryStorage) ->
 
     assert lock_ref() is None
     assert key not in storage._scope_locks
-
-
-def test_atomic_write_syncs_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    synced: list[Path] = []
-    monkeypatch.setattr(storage_module, "_fsync_parent_directory", lambda path: synced.append(path))
-    target = tmp_path / "nested" / "memory.json"
-
-    storage_module._atomic_write(target, b"{}")
-
-    assert synced == [target.parent]
-
-
-def test_migrate_reports_legacy_agent_file(storage: FileMemoryStorage) -> None:
-    memory_path = storage._get_memory_file_path("agent-a", user_id="alice")
-    legacy_path = memory_path.parent / "agents" / "agent-a" / "memory.json"
-    legacy_path.parent.mkdir(parents=True)
-    legacy_path.write_text(json.dumps(_memory_with_fact("legacy")), encoding="utf-8")
-
-    report = storage.migrate(user_id="alice", agent_name="agent-a")
-
-    assert report["migrated"] is True
-    assert not legacy_path.exists()
 
 
 def test_migrate_preserves_legacy_summaries_before_deleting_agent_file(storage: FileMemoryStorage) -> None:

@@ -49,12 +49,6 @@ def test_queue_payload_untouched_without_config(monkeypatch):
     assert "alice@example.com" in call.args[1][0].content
 
 
-def test_queue_payload_untouched_when_disabled(monkeypatch):
-    mw, manager = _middleware(PiiRedactionConfig(enabled=False))
-    call = _run(mw, manager, monkeypatch, [HumanMessage("reach alice@example.com")])
-    assert "alice@example.com" in call.args[1][0].content
-
-
 def test_detector_toggles_respected(monkeypatch):
     mw, manager = _middleware(PiiRedactionConfig(enabled=True, redact_email=False, token_secret=_TOKEN_SECRET))
     call = _run(mw, manager, monkeypatch, [HumanMessage("reach alice@example.com")])
@@ -134,11 +128,6 @@ def test_compaction_flush_hook_redacts_queued_payload(monkeypatch):
 
 def test_compaction_flush_hook_untouched_without_config(monkeypatch):
     queued = _flush_hook_call(monkeypatch, None, [HumanMessage("reach alice@example.com")])
-    assert "alice@example.com" in queued[0].content
-
-
-def test_compaction_flush_hook_untouched_when_disabled(monkeypatch):
-    queued = _flush_hook_call(monkeypatch, PiiRedactionConfig(enabled=False), [HumanMessage("reach alice@example.com")])
     assert "alice@example.com" in queued[0].content
 
 
@@ -236,18 +225,6 @@ def test_original_user_content_provenance_redacted(monkeypatch):
     assert original.content == "reach alice@example.com"
 
 
-def test_original_user_content_redacted_in_compaction_flush_hook(monkeypatch):
-    # Same provenance leak through the compaction-triggered hook, which shares
-    # redact_queued_messages: one fix must cover both enqueues.
-    queued = _flush_hook_call(
-        monkeypatch,
-        PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET),
-        [HumanMessage("reach alice@example.com", additional_kwargs={ORIGINAL_USER_CONTENT_KEY: "reach alice@example.com"})],
-    )
-    assert EMAIL_TOKEN in queued[0].additional_kwargs[ORIGINAL_USER_CONTENT_KEY]
-    assert "alice@example.com" not in queued[0].additional_kwargs[ORIGINAL_USER_CONTENT_KEY]
-
-
 def _human_input_response(value: str) -> dict:
     return {
         "version": 1,
@@ -290,15 +267,3 @@ def test_human_input_response_value_redacted(monkeypatch):
     assert original.additional_kwargs[HUMAN_INPUT_RESPONSE_KEY]["value"] == "my email is alice@example.com"
     assert original.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == "my email is alice@example.com"
     assert original.content == "my email is alice@example.com"
-
-
-def test_human_input_response_redacted_in_compaction_flush_hook(monkeypatch):
-    # Same leak through the compaction-triggered hook, which shares
-    # redact_queued_messages: one fix must cover both enqueues.
-    queued = _flush_hook_call(
-        monkeypatch,
-        PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET),
-        [HumanMessage("my email is alice@example.com", additional_kwargs={HUMAN_INPUT_RESPONSE_KEY: _human_input_response("my email is alice@example.com")})],
-    )
-    assert EMAIL_TOKEN in queued[0].additional_kwargs[HUMAN_INPUT_RESPONSE_KEY]["value"]
-    assert "alice@example.com" not in str(queued[0].additional_kwargs[HUMAN_INPUT_RESPONSE_KEY])

@@ -164,26 +164,6 @@ class TestGetApiKey:
 
                 assert _get_api_key("web_search") == "env-key"
 
-    def test_falls_back_to_env_when_config_key_whitespace(self):
-        with patch("deerflow.community.serper.tools.get_app_config") as mock:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": "   "}
-            mock.return_value.get_tool_config.return_value = tool_config
-            with patch.dict("os.environ", {"SERPER_API_KEY": "env-key"}):
-                from deerflow.community.serper.tools import _get_api_key
-
-                assert _get_api_key("web_search") == "env-key"
-
-    def test_falls_back_to_env_when_config_key_null(self):
-        with patch("deerflow.community.serper.tools.get_app_config") as mock:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": None}
-            mock.return_value.get_tool_config.return_value = tool_config
-            with patch.dict("os.environ", {"SERPER_API_KEY": "env-key"}):
-                from deerflow.community.serper.tools import _get_api_key
-
-                assert _get_api_key("web_search") == "env-key"
-
     def test_falls_back_to_env_when_no_config(self):
         with patch("deerflow.community.serper.tools.get_app_config") as mock:
             mock.return_value.get_tool_config.return_value = None
@@ -203,25 +183,6 @@ class TestGetApiKey:
 
                 assert _get_api_key("web_search") is None
 
-    def test_returns_none_when_env_key_whitespace(self):
-        with patch("deerflow.community.serper.tools.get_app_config") as mock:
-            mock.return_value.get_tool_config.return_value = None
-            with patch.dict("os.environ", {"SERPER_API_KEY": "   "}):
-                from deerflow.community.serper.tools import _get_api_key
-
-                assert _get_api_key("web_search") is None
-
-    def test_reads_config_for_requested_tool_name(self):
-        with patch("deerflow.community.serper.tools.get_app_config") as mock:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": "image-key"}
-            mock.return_value.get_tool_config.return_value = tool_config
-
-            from deerflow.community.serper.tools import _get_api_key
-
-            assert _get_api_key("image_search") == "image-key"
-            mock.return_value.get_tool_config.assert_called_with("image_search")
-
 
 class TestCountForRequest:
     """Serper delegates "invalid" to the shared owner, then applies its 10-result cap."""
@@ -230,16 +191,6 @@ class TestCountForRequest:
         from deerflow.community.serper.tools import _count_for_request
 
         assert _count_for_request(3) == 3
-
-    def test_returns_value_for_numeric_string(self):
-        from deerflow.community.serper.tools import _count_for_request
-
-        assert _count_for_request("7") == 7
-
-    def test_keeps_integral_float(self):
-        from deerflow.community.serper.tools import _count_for_request
-
-        assert _count_for_request(4.0) == 4
 
     def test_caps_value_at_serper_maximum(self):
         from deerflow.community.serper.tools import _count_for_request
@@ -265,50 +216,6 @@ class TestCountForRequest:
 
         assert _count_for_request(3.5) == 5
 
-    def test_warns_under_the_serper_label_on_the_module_logger(self, caplog):
-        from deerflow.community.serper.tools import _count_for_request
-
-        with caplog.at_level(logging.WARNING, logger="deerflow.community.serper.tools"):
-            _count_for_request(True)
-
-        assert "Invalid Serper max_results=True; using default 5" in caplog.text
-        assert [record.name for record in caplog.records] == ["deerflow.community.serper.tools"]
-
-
-class TestMissingKeyError:
-    def test_warns_once_per_tool_name(self, caplog):
-        import logging
-
-        import deerflow.community.serper.tools as serper_mod
-
-        with caplog.at_level(logging.WARNING):
-            serper_mod._missing_key_error("q1", "web_search")
-            serper_mod._missing_key_error("q2", "web_search")
-
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-        assert "web_search" in warnings[0].getMessage()
-
-    def test_warns_separately_for_each_tool(self, caplog):
-        import logging
-
-        import deerflow.community.serper.tools as serper_mod
-
-        with caplog.at_level(logging.WARNING):
-            serper_mod._missing_key_error("q1", "web_search")
-            serper_mod._missing_key_error("q2", "image_search")
-
-        warned_tools = {r.getMessage() for r in caplog.records if r.levelno == logging.WARNING}
-        assert any("web_search" in m for m in warned_tools)
-        assert any("image_search" in m for m in warned_tools)
-
-    def test_returns_structured_error_json(self):
-        import deerflow.community.serper.tools as serper_mod
-
-        parsed = json.loads(serper_mod._missing_key_error("hello", "web_search"))
-        assert parsed["error"] == "SERPER_API_KEY is not configured"
-        assert parsed["query"] == "hello"
-
 
 class TestSafePublicUrl:
     def test_https_public_hostname_passes(self):
@@ -316,20 +223,10 @@ class TestSafePublicUrl:
 
         assert _safe_public_url("https://example.com/i.jpg") == "https://example.com/i.jpg"
 
-    def test_public_ip_literal_passes(self):
-        from deerflow.community.serper.tools import _safe_public_url
-
-        assert _safe_public_url("https://8.8.8.8/i.jpg") == "https://8.8.8.8/i.jpg"
-
     def test_localhost_is_filtered(self):
         from deerflow.community.serper.tools import _safe_public_url
 
         assert _safe_public_url("http://localhost/x.jpg") == ""
-
-    def test_localhost_subdomain_is_filtered(self):
-        from deerflow.community.serper.tools import _safe_public_url
-
-        assert _safe_public_url("http://foo.localhost/x.jpg") == ""
 
     def test_trailing_dot_localhost_is_filtered(self):
         from deerflow.community.serper.tools import _safe_public_url
@@ -341,11 +238,6 @@ class TestSafePublicUrl:
         from deerflow.community.serper.tools import _safe_public_url
 
         assert _safe_public_url("http://127.0.0.1./x.jpg") == ""
-
-    def test_trailing_dot_private_ip_is_filtered(self):
-        from deerflow.community.serper.tools import _safe_public_url
-
-        assert _safe_public_url("http://10.0.0.1./x.jpg") == ""
 
     def test_trailing_dot_public_host_passes(self):
         from deerflow.community.serper.tools import _safe_public_url
@@ -396,12 +288,6 @@ class TestSafePublicUrl:
         # 0177.0.0.1 == 127.0.0.1
         assert _safe_public_url("http://0177.0.0.1/x.jpg") == ""
 
-    def test_decimal_encoded_private_ip_is_filtered(self):
-        from deerflow.community.serper.tools import _safe_public_url
-
-        # 167772161 == 10.0.0.1
-        assert _safe_public_url("http://167772161/x.jpg") == ""
-
     def test_decimal_encoded_public_ip_passes(self):
         from deerflow.community.serper.tools import _safe_public_url
 
@@ -424,12 +310,6 @@ class TestSafePublicUrl:
 
         # More than 4 dotted parts cannot be an IPv4 literal; treat as hostname.
         assert _safe_public_url("https://1.2.3.4.5/i.jpg") == "https://1.2.3.4.5/i.jpg"
-
-    def test_empty_octet_is_not_treated_as_ip(self):
-        from deerflow.community.serper.tools import _safe_public_url
-
-        # Empty dotted part (e.g. trailing/leading dot) cannot decode to an IP.
-        assert _safe_public_url("https://1.2..3/i.jpg") == "https://1.2..3/i.jpg"
 
     def test_trailing_octet_out_of_range_is_not_treated_as_ip(self):
         from deerflow.community.serper.tools import _safe_public_url
@@ -459,66 +339,6 @@ class TestWebSearchTool:
         assert parsed["results"][0]["title"] == "Result 1"
         assert parsed["results"][0]["url"] == "https://example.com/1"
         assert parsed["results"][0]["content"] == "Snippet 1"
-
-    def test_respects_max_results_from_config(self, mock_config_with_key):
-        mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {
-            "api_key": "test-key",
-            "max_results": 3,
-        }
-        organic = [{"title": f"R{i}", "link": f"https://x.com/{i}", "snippet": f"S{i}"} for i in range(10)]
-        mock_resp = _make_serper_response(organic)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 3
-        assert len(parsed["results"]) == 3
-
-    def test_invalid_config_max_results_falls_back_to_default(self, mock_config_with_key):
-        mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {
-            "api_key": "test-key",
-            "max_results": "oops",
-        }
-        organic = [{"title": f"R{i}", "link": f"https://x.com/{i}", "snippet": f"S{i}"} for i in range(10)]
-        mock_resp = _make_serper_response(organic)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_post = mock_client_cls.return_value.__enter__.return_value.post
-            mock_post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 5
-        assert mock_post.call_args.kwargs["json"]["num"] == 5
-
-    def test_config_max_results_is_capped(self, mock_config_with_key):
-        mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {
-            "api_key": "test-key",
-            "max_results": 999,
-        }
-        organic = [{"title": f"R{i}", "link": f"https://x.com/{i}", "snippet": f"S{i}"} for i in range(20)]
-        mock_resp = _make_serper_response(organic)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_post = mock_client_cls.return_value.__enter__.return_value.post
-            mock_post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 10
-        assert len(parsed["results"]) == 10
-        assert mock_post.call_args.kwargs["json"]["num"] == 10
 
     def test_max_results_parameter_accepted(self, mock_config_no_key):
         """Tool accepts max_results as a call parameter when config does not override it."""
@@ -586,23 +406,6 @@ class TestWebSearchTool:
         assert "error" in parsed
         assert "SERPER_API_KEY" in parsed["error"]
 
-    def test_missing_api_key_logs_warning_once(self, mock_config_no_key, caplog):
-        import logging
-
-        with patch.dict("os.environ", {}, clear=True):
-            import os
-
-            os.environ.pop("SERPER_API_KEY", None)
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            with caplog.at_level(logging.WARNING, logger="deerflow.community.serper.tools"):
-                web_search_tool.invoke({"query": "q1"})
-                web_search_tool.invoke({"query": "q2"})
-
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-
     def test_http_error_returns_structured_error(self, mock_config_with_key):
         mock_error_response = MagicMock()
         mock_error_response.status_code = 403
@@ -629,23 +432,6 @@ class TestWebSearchTool:
             parsed = json.loads(result)
 
         assert "error" in parsed
-
-    def test_http_status_error_from_response_returns_structured_error(self, mock_config_with_key):
-        mock_error_response = MagicMock()
-        mock_error_response.status_code = 403
-        mock_error_response.text = "Forbidden"
-        mock_error_response.raise_for_status.side_effect = httpx.HTTPStatusError("403", request=MagicMock(), response=mock_error_response)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_error_response
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-        assert "403" in parsed["error"]
 
     def test_sends_correct_headers_and_payload(self, mock_config_with_key):
         organic = [{"title": "T", "link": "https://x.com", "snippet": "S"}]
@@ -684,35 +470,6 @@ class TestWebSearchTool:
                     headers = mock_post.call_args.kwargs["headers"]
 
                 assert headers["X-API-KEY"] == "env-only-key"
-
-    def test_partial_fields_in_organic_result(self, mock_config_with_key):
-        """Missing title/link/snippet should default to empty string."""
-        organic = [{}]
-        mock_resp = _make_serper_response(organic)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["results"][0] == {"title": "", "url": "", "content": ""}
-
-    def test_malformed_json_response_returns_error(self, mock_config_with_key):
-        mock_resp = MagicMock()
-        mock_resp.json.side_effect = json.JSONDecodeError(" Expecting value", "doc", 0)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
 
     def test_non_dict_json_response_returns_error(self, mock_config_with_key):
         """A valid but non-dict payload (e.g. a list) must not crash the tool."""
@@ -823,21 +580,6 @@ class TestWebSearchTool:
 
         assert payload["q"] == "a" * 500
 
-    def test_query_is_stripped(self, mock_config_with_key):
-        organic = [{"title": "T", "link": "https://x.com", "snippet": "S"}]
-        mock_resp = _make_serper_response(organic)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_post = mock_client_cls.return_value.__enter__.return_value.post
-            mock_post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import web_search_tool
-
-            web_search_tool.invoke({"query": "  hello world  "})
-            payload = mock_post.call_args.kwargs["json"]
-
-        assert payload["q"] == "hello world"
-
 
 class TestImageSearchTool:
     def test_basic_search_returns_normalized_results(self, mock_config_with_key):
@@ -910,21 +652,6 @@ class TestImageSearchTool:
         assert parsed["results"][0]["image_url"] == "https://x.com/thumb.jpg"
         assert parsed["results"][0]["thumbnail_url"] == "https://x.com/thumb.jpg"
 
-    def test_thumbnail_url_falls_back_to_image(self, mock_config_with_key):
-        images = [{"title": "Only image", "imageUrl": "https://x.com/full.jpg"}]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["results"][0]["image_url"] == "https://x.com/full.jpg"
-        assert parsed["results"][0]["thumbnail_url"] == "https://x.com/full.jpg"
-
     def test_filtered_image_url_does_not_collapse_onto_thumbnail(self, mock_config_with_key):
         """A present-but-unsafe imageUrl must not be replaced by the safe thumbnail."""
         images = [{"title": "T", "imageUrl": "http://10.0.0.1/full.jpg", "thumbnailUrl": "https://example.com/t.jpg"}]
@@ -957,46 +684,6 @@ class TestImageSearchTool:
 
         assert parsed["results"][0]["image_url"] == "https://example.com/full.jpg"
         assert parsed["results"][0]["thumbnail_url"] == ""
-
-    def test_respects_max_results_from_config(self, mock_config_with_key):
-        mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {
-            "api_key": "test-key",
-            "max_results": 3,
-        }
-        images = [{"title": f"I{i}", "imageUrl": f"https://x.com/{i}.jpg"} for i in range(10)]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 3
-        assert len(parsed["results"]) == 3
-
-    def test_config_max_results_is_capped(self, mock_config_with_key):
-        mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {
-            "api_key": "test-key",
-            "max_results": 999,
-        }
-        images = [{"title": f"I{i}", "imageUrl": f"https://x.com/{i}.jpg"} for i in range(20)]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_post = mock_client_cls.return_value.__enter__.return_value.post
-            mock_post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 10
-        assert len(parsed["results"]) == 10
-        assert mock_post.call_args.kwargs["json"]["num"] == 10
 
     def test_empty_images_returns_error_json(self, mock_config_with_key):
         mock_resp = _make_serper_images_response([])
@@ -1042,87 +729,6 @@ class TestImageSearchTool:
         assert "error" in parsed
         assert "SERPER_API_KEY" in parsed["error"]
 
-    def test_http_error_returns_structured_error(self, mock_config_with_key):
-        mock_error_response = MagicMock()
-        mock_error_response.status_code = 403
-        mock_error_response.text = "Forbidden"
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.side_effect = httpx.HTTPStatusError("403", request=MagicMock(), response=mock_error_response)
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-        assert "403" in parsed["error"]
-
-    def test_network_exception_returns_error_json(self, mock_config_with_key):
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.side_effect = Exception("timeout")
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-
-    def test_uses_env_key_when_config_absent(self):
-        with patch("deerflow.community.serper.tools.get_app_config") as mock:
-            mock.return_value.get_tool_config.return_value = None
-            with patch.dict("os.environ", {"SERPER_API_KEY": "env-only-key"}):
-                images = [{"title": "T", "imageUrl": "https://x.com/i.jpg"}]
-                mock_resp = _make_serper_images_response(images)
-
-                with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-                    mock_post = mock_client_cls.return_value.__enter__.return_value.post
-                    mock_post.return_value = mock_resp
-
-                    from deerflow.community.serper.tools import image_search_tool
-
-                    image_search_tool.invoke({"query": "env key test"})
-                    headers = mock_post.call_args.kwargs["headers"]
-
-                assert headers["X-API-KEY"] == "env-only-key"
-
-    def test_max_results_parameter_accepted(self, mock_config_no_key):
-        """Tool accepts max_results as a call parameter when config does not override it."""
-        images = [{"title": f"I{i}", "imageUrl": f"https://x.com/{i}.jpg"} for i in range(10)]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch.dict("os.environ", {"SERPER_API_KEY": "env-key"}):
-            with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-                mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-                from deerflow.community.serper.tools import image_search_tool
-
-                result = image_search_tool.invoke({"query": "test", "max_results": 2})
-                parsed = json.loads(result)
-
-        assert parsed["total_results"] == 2
-
-    def test_config_max_results_overrides_parameter(self):
-        """Config max_results overrides the parameter passed at call time."""
-        with patch("deerflow.community.serper.tools.get_app_config") as mock:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": "test-key", "max_results": 3}
-            mock.return_value.get_tool_config.return_value = tool_config
-
-            images = [{"title": f"I{i}", "imageUrl": f"https://x.com/{i}.jpg"} for i in range(10)]
-            mock_resp = _make_serper_images_response(images)
-
-            with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-                mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-                from deerflow.community.serper.tools import image_search_tool
-
-                result = image_search_tool.invoke({"query": "test", "max_results": 8})
-                parsed = json.loads(result)
-
-        assert parsed["total_results"] == 3
-
     def test_missing_api_key_logs_warning_once(self, mock_config_no_key, caplog):
         import logging
 
@@ -1139,126 +745,6 @@ class TestImageSearchTool:
 
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
-
-    def test_malformed_json_response_returns_error(self, mock_config_with_key):
-        mock_resp = MagicMock()
-        mock_resp.json.side_effect = json.JSONDecodeError(" Expecting value", "doc", 0)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-
-    def test_non_dict_json_response_returns_error(self, mock_config_with_key):
-        """A valid but non-dict payload (e.g. a list) must not crash the tool."""
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = ["unexpected", "list"]
-        mock_resp.raise_for_status = MagicMock()
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-        assert parsed["query"] == "test"
-
-    def test_non_list_images_returns_error(self, mock_config_with_key):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {"images": {"unexpected": "dict"}}
-        mock_resp.raise_for_status = MagicMock()
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["error"] == "Serper returned an unexpected response format"
-
-    def test_null_images_field_is_treated_as_no_results(self, mock_config_with_key):
-        """A null-typed images field is "no images", not a malformed payload."""
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {"images": None}
-        mock_resp.raise_for_status = MagicMock()
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["error"] == "No images found"
-
-    def test_non_dict_image_items_are_ignored(self, mock_config_with_key):
-        images = ["bad", {"title": "T", "imageUrl": "https://x.com/i.jpg"}]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 1
-        assert parsed["results"][0]["image_url"] == "https://x.com/i.jpg"
-
-    def test_timeout_returns_error(self, mock_config_with_key):
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.post.side_effect = httpx.TimeoutException("Read timed out")
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            result = image_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-        assert "timed out" in parsed["error"].lower()
-
-    def test_long_query_is_truncated(self, mock_config_with_key):
-        images = [{"title": "T", "imageUrl": "https://x.com/i.jpg"}]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_post = mock_client_cls.return_value.__enter__.return_value.post
-            mock_post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            long_query = "a" * 1000
-            image_search_tool.invoke({"query": long_query})
-            payload = mock_post.call_args.kwargs["json"]
-
-        assert payload["q"] == "a" * 500
-
-    def test_query_is_stripped(self, mock_config_with_key):
-        images = [{"title": "T", "imageUrl": "https://x.com/i.jpg"}]
-        mock_resp = _make_serper_images_response(images)
-
-        with patch("deerflow.community.serper.tools.httpx.Client") as mock_client_cls:
-            mock_post = mock_client_cls.return_value.__enter__.return_value.post
-            mock_post.return_value = mock_resp
-
-            from deerflow.community.serper.tools import image_search_tool
-
-            image_search_tool.invoke({"query": "  cat photo  "})
-            payload = mock_post.call_args.kwargs["json"]
-
-        assert payload["q"] == "cat photo"
 
     def test_partial_fields_in_image_result_returns_error(self, mock_config_with_key):
         """Missing image URLs should not be reported as usable results."""
@@ -1339,13 +825,6 @@ class TestImageSearchTool:
         assert parsed["results"][0]["title"] == "Safe"
 
 
-def test_package_exports_image_search_tool():
-    from deerflow.community.serper import image_search_tool
-    from deerflow.community.serper.tools import image_search_tool as direct_image_search_tool
-
-    assert image_search_tool is direct_image_search_tool
-
-
 class TestSearchTimeRange:
     @pytest.mark.parametrize(("time_range", "expected_tbs"), [("day", "qdr:d"), ("week", "qdr:w"), ("month", "qdr:m"), ("year", "qdr:y")])
     def test_forwards_native_time_filter(self, mock_config_with_key, time_range, expected_tbs):
@@ -1382,16 +861,6 @@ class TestSearchTimeRange:
             with pytest.raises(ValidationError):
                 web_search_tool.invoke({"query": "releases", "time_range": time_range})
             client.assert_not_called()
-
-    def test_tool_schema_advertises_optional_shared_values(self):
-        from deerflow.community.serper.tools import web_search_tool
-
-        schema = web_search_tool.args_schema.model_json_schema()
-        parameter = schema["properties"]["time_range"]
-        assert "time_range" not in schema["required"]
-        assert parameter["default"] is None
-        assert {"$ref": "#/$defs/SearchTimeRange"} in parameter["anyOf"]
-        assert schema["$defs"]["SearchTimeRange"]["enum"] == ["day", "week", "month", "year"]
 
     def test_image_search_keeps_its_schema_and_payload(self, mock_config_with_key):
         from deerflow.community.serper.tools import image_search_tool

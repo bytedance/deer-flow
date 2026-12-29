@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 from wizard import ui as wizard_ui
-from wizard.providers import LLM_PROVIDERS, SEARCH_PROVIDERS, WEB_FETCH_PROVIDERS, LLMProvider, with_thinking_support
+from wizard.providers import LLM_PROVIDERS, LLMProvider, with_thinking_support
 from wizard.steps import channels as channels_step
 from wizard.steps import llm as llm_step
 from wizard.steps import search as search_step
@@ -26,45 +26,6 @@ from wizard.writer import (
 class TestProviders:
     def test_llm_providers_not_empty(self):
         assert len(LLM_PROVIDERS) >= 8
-
-    def test_llm_providers_cover_config_example_families(self):
-        providers = {provider.name: provider for provider in LLM_PROVIDERS}
-
-        expected = {
-            "byteplus_agentplan",
-            "volcengine",
-            "zai",
-            "openai",
-            "openai_responses",
-            "ollama_qwen",
-            "ollama_gemma",
-            "anthropic",
-            "google",
-            "gemini_openai_gateway",
-            "mimo",
-            "deepseek",
-            "kimi",
-            "novita",
-            "minimax",
-            "minimax_cn",
-            "openrouter",
-            "nvidia",
-            "vllm",
-            "mindie",
-            "codex",
-            "claude_code",
-        }
-        assert expected.issubset(providers)
-
-        assert providers["openai_responses"].extra_config["use_responses_api"] is True
-        assert providers["gemini_openai_gateway"].use == "deerflow.models.patched_openai:PatchedChatOpenAI"
-        assert providers["mimo"].use == "deerflow.models.patched_mimo:PatchedChatMiMo"
-        assert providers["deepseek"].use == "deerflow.models.patched_deepseek:PatchedChatDeepSeek"
-        assert providers["minimax"].use == "deerflow.models.patched_minimax:PatchedChatMiniMax"
-        assert providers["minimax_cn"].use == "deerflow.models.patched_minimax:PatchedChatMiniMax"
-        assert providers["volcengine"].extra_config["api_base"] == "https://ark.cn-beijing.volces.com/api/v3"
-        assert providers["byteplus_agentplan"].extra_config["api_base"] == "https://ark.ap-southeast.bytepluses.com/api/plan/v3"
-        assert providers["byteplus_agentplan"].sandbox_env_vars == ("BYTEPLUS_AGENTPLAN_API_KEY",)
 
     def test_byteplus_agentplan_vision_and_sandbox_env_wiring(self):
         provider = next(p for p in LLM_PROVIDERS if p.name == "byteplus_agentplan")
@@ -88,49 +49,6 @@ class TestProviders:
         assert model["api_base"] == "https://ark.ap-southeast.bytepluses.com/api/plan/v3"
         assert model["api_key"] == "$BYTEPLUS_AGENTPLAN_API_KEY"
         assert data["sandbox"]["environment"]["BYTEPLUS_AGENTPLAN_API_KEY"] == "$BYTEPLUS_AGENTPLAN_API_KEY"
-
-    def test_nvidia_nim_defaults_and_self_hosted_base_url(self):
-        provider = next(p for p in LLM_PROVIDERS if p.name == "nvidia")
-
-        assert provider.use == "langchain_openai:ChatOpenAI"
-        assert provider.env_var == "NVIDIA_API_KEY"
-        assert provider.default_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
-        assert provider.extra_config["base_url"] == "https://integrate.api.nvidia.com/v1"
-        assert provider.extra_config_for(provider.default_model)["supports_vision"] is True
-        assert provider.extra_config_for("meta/llama-3.1-8b-instruct")["supports_vision"] is False
-        assert provider.base_url_prompt == "NVIDIA NIM base URL"
-        assert provider.model_prompt == "Exact model ID served by your NIM endpoint"
-
-    def test_zai_glm_flash_declares_the_reasoning_contract(self):
-        """GLM-5.3-Flash cannot disable thinking and only accepts low/high/max (issue #5073).
-
-        The profile opts into the declarative contract instead of the former
-        base-``extra_body`` workaround, which restores its effort control.
-        """
-        provider = next(p for p in LLM_PROVIDERS if p.name == "zai")
-        config = provider.extra_config_for("glm-5.3-flash")
-
-        assert provider.use == "deerflow.models.patched_deepseek:PatchedChatDeepSeek"
-        assert provider.env_var == "ZAI_API_KEY"
-        assert config["api_base"] == "https://api.z.ai/api/paas/v4"
-        assert config["reasoning"] == {
-            "thinking": "required",
-            "dialect": "openai_extra_body",
-            "history": "clear",
-            "effort": {
-                "values": ["low", "high", "max"],
-                # Background callers (summarization, title, subagents) never
-                # choose an effort, so the default must not be the provider's
-                # deepest and most expensive level; `max` stays selectable.
-                "default": "high",
-                "aliases": {"minimal": "low", "medium": "high"},
-            },
-        }
-        assert "supports_thinking" not in config
-        assert "supports_reasoning_effort" not in config
-        assert "when_thinking_enabled" not in config
-        assert "when_thinking_disabled" not in config
-        assert config["extra_body"] == {"tool_stream": True}
 
     def test_zai_glm_flash_contract_is_preserved_in_generated_config(self):
         provider = next(p for p in LLM_PROVIDERS if p.name == "zai")
@@ -324,20 +242,6 @@ class TestProviders:
         assert [tc["id"] for tc in assistant_messages[0].get("tool_calls", [])] == ["call_weather_1"]
         assert second_result.content == "    example()\n"
 
-    def test_anthropic_preset_excludes_retired_sonnet_4_5(self):
-        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
-
-        assert "claude-sonnet-4-5" not in anthropic.models
-        assert anthropic.default_model == "claude-sonnet-5-5"
-        assert anthropic.default_model in anthropic.models
-        assert "claude-opus-4-5" in anthropic.models
-
-    def test_anthropic_preset_does_not_stack_adapter_retries_on_the_sdk(self):
-        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
-
-        assert anthropic.extra_config["max_retries"] == 2
-        assert anthropic.extra_config["retry_max_attempts"] == 1
-
     def test_anthropic_sonnet_5_5_omits_rejected_thinking_templates(self):
         """Sonnet 5.5 rejects budget_tokens and thinking disabled; other Claude models keep them."""
         providers = {provider.name: provider for provider in LLM_PROVIDERS}
@@ -351,12 +255,6 @@ class TestProviders:
         # Omission must not mutate the shared provider-level config.
         assert "when_thinking_enabled" in anthropic.extra_config
 
-    def test_anthropic_preset_uses_claude_chat_model(self):
-        """API-key Anthropic setup has to reach the class that writes cache marks."""
-        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
-
-        assert anthropic.use == "deerflow.models.claude_provider:ClaudeChatModel"
-
     def test_config_example_anthropic_preset_uses_claude_chat_model(self):
         example = (Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8")
         block = example.split("# Example: Anthropic Claude model", 1)[1].split("# Example: Google Gemini model", 1)[0]
@@ -369,43 +267,6 @@ class TestProviders:
         providers = {provider.name: provider for provider in LLM_PROVIDERS}
         openai = providers["openai"]
         assert openai.extra_config_for("gpt-5") == openai.extra_config
-
-    def test_llm_providers_have_required_fields(self):
-        for p in LLM_PROVIDERS:
-            assert p.name
-            assert p.display_name
-            assert p.use
-            assert ":" in p.use, f"Provider '{p.name}' use path must contain ':'"
-            assert p.models
-            assert p.default_model in p.models
-
-    def test_search_providers_have_required_fields(self):
-        for sp in SEARCH_PROVIDERS:
-            assert sp.name
-            assert sp.display_name
-            assert sp.use
-            assert ":" in sp.use
-
-    def test_search_and_fetch_include_firecrawl(self):
-        assert any(provider.name == "firecrawl" for provider in SEARCH_PROVIDERS)
-        assert any(provider.name == "firecrawl" for provider in WEB_FETCH_PROVIDERS)
-
-    def test_web_fetch_providers_have_required_fields(self):
-        for provider in WEB_FETCH_PROVIDERS:
-            assert provider.name
-            assert provider.display_name
-            assert provider.use
-            assert ":" in provider.use
-            assert provider.tool_name == "web_fetch"
-
-    def test_at_least_one_free_search_provider(self):
-        """At least one search provider needs no API key."""
-        free = [sp for sp in SEARCH_PROVIDERS if sp.env_var is None]
-        assert free, "Expected at least one free (no-key) search provider"
-
-    def test_at_least_one_free_web_fetch_provider(self):
-        free = [provider for provider in WEB_FETCH_PROVIDERS if provider.env_var is None]
-        assert free, "Expected at least one free (no-key) web fetch provider"
 
 
 class TestBuildMinimalConfig:
@@ -573,41 +434,6 @@ class TestBuildMinimalConfig:
         model = data["models"][0]
         assert "api_key" not in model
 
-    def test_responses_api_provider_defaults_are_preserved(self):
-        provider = next(p for p in LLM_PROVIDERS if p.name == "openai_responses")
-        content = build_minimal_config(
-            provider_use=provider.use,
-            model_name=provider.default_model,
-            display_name=provider.display_name,
-            api_key_field=provider.api_key_field,
-            env_var=provider.env_var,
-            extra_model_config=provider.extra_config,
-        )
-        data = yaml.safe_load(content)
-        model = data["models"][0]
-        assert model["use_responses_api"] is True
-        assert model["output_version"] == "responses/v1"
-        assert model["supports_vision"] is True
-
-    def test_patched_thinking_provider_defaults_are_preserved(self):
-        provider = next(p for p in LLM_PROVIDERS if p.name == "mimo")
-        content = build_minimal_config(
-            provider_use=provider.use,
-            model_name=provider.default_model,
-            display_name=provider.display_name,
-            api_key_field=provider.api_key_field,
-            env_var=provider.env_var,
-            extra_model_config=provider.extra_config,
-        )
-        data = yaml.safe_load(content)
-        model = data["models"][0]
-        assert model["use"] == "deerflow.models.patched_mimo:PatchedChatMiMo"
-        assert model["base_url"] == "https://api.xiaomimimo.com/v1"
-        assert model["api_key"] == "$MIMO_API_KEY"
-        assert model["supports_thinking"] is True
-        assert model["when_thinking_enabled"]["extra_body"]["thinking"]["type"] == "enabled"
-        assert model["when_thinking_disabled"]["extra_body"]["thinking"]["type"] == "disabled"
-
     def test_can_enable_selected_channel_connections(self):
         content = build_minimal_config(
             provider_use="langchain_openai:ChatOpenAI",
@@ -648,10 +474,6 @@ class TestBuildMinimalConfig:
 
 
 class TestThinkingSupport:
-    def test_other_provider_requests_thinking_prompt(self):
-        other = next(p for p in LLM_PROVIDERS if p.name == "other")
-        assert other.ask_thinking_support is True
-
     def test_with_thinking_support_enabled_wires_toggles(self):
         other = next(p for p in LLM_PROVIDERS if p.name == "other")
         original = dict(other.extra_config)

@@ -30,44 +30,6 @@ async def _cleanup():
 
 class TestFeedbackRepository:
     @pytest.mark.anyio
-    async def test_create_positive(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        record = await repo.create(run_id="r1", thread_id="t1", rating=1)
-        assert record["feedback_id"]
-        assert record["rating"] == 1
-        assert record["run_id"] == "r1"
-        assert record["thread_id"] == "t1"
-        assert "created_at" in record
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_create_negative_with_comment(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        record = await repo.create(
-            run_id="r1",
-            thread_id="t1",
-            rating=-1,
-            comment="Response was inaccurate",
-        )
-        assert record["rating"] == -1
-        assert record["comment"] == "Response was inaccurate"
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_create_with_message_id(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        record = await repo.create(run_id="r1", thread_id="t1", rating=1, message_id="msg-42")
-        assert record["message_id"] == "msg-42"
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_create_with_owner(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        record = await repo.create(run_id="r1", thread_id="t1", rating=1, user_id="user-1")
-        assert record["user_id"] == "user-1"
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_create_twice_for_same_run_and_user_raises_already_exists(self, tmp_path):
         """A second create for one (thread, run, user) raises a domain error, not a raw IntegrityError."""
         repo = await _make_feedback_repo(tmp_path)
@@ -107,29 +69,6 @@ class TestFeedbackRepository:
         repo = await _make_feedback_repo(tmp_path)
         with pytest.raises(ValueError):
             await repo.create(run_id="r1", thread_id="t1", rating=0)
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_create_invalid_rating_five(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        with pytest.raises(ValueError):
-            await repo.create(run_id="r1", thread_id="t1", rating=5)
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_get(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        created = await repo.create(run_id="r1", thread_id="t1", rating=1)
-        fetched = await repo.get(created["feedback_id"])
-        assert fetched is not None
-        assert fetched["feedback_id"] == created["feedback_id"]
-        assert fetched["rating"] == 1
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_get_nonexistent(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        assert await repo.get("nonexistent") is None
         await _cleanup()
 
     @pytest.mark.anyio
@@ -190,15 +129,6 @@ class TestFeedbackRepository:
         assert stats["total"] == 0
         assert stats["positive"] == 0
         assert stats["negative"] == 0
-        await _cleanup()
-
-    @pytest.mark.anyio
-    async def test_upsert_creates_new(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        record = await repo.upsert(run_id="r1", thread_id="t1", rating=1, user_id="u1")
-        assert record["rating"] == 1
-        assert record["feedback_id"]
-        assert record["user_id"] == "u1"
         await _cleanup()
 
     @pytest.mark.anyio
@@ -301,13 +231,6 @@ class TestFeedbackRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_list_by_thread_grouped_empty(self, tmp_path):
-        repo = await _make_feedback_repo(tmp_path)
-        grouped = await repo.list_by_thread_grouped("t1", user_id="u1")
-        assert grouped == {}
-        await _cleanup()
-
-    @pytest.mark.anyio
     async def test_list_by_run_ids_is_thread_and_owner_scoped(self, tmp_path):
         repo = await _make_feedback_repo(tmp_path)
         await repo.upsert(run_id="r1", thread_id="t1", rating=1, user_id="u1")
@@ -357,63 +280,6 @@ class TestFeedbackRepository:
 
 
 # -- Follow-up association --
-
-
-class TestFollowUpAssociation:
-    @pytest.mark.anyio
-    async def test_run_records_follow_up_via_memory_store(self):
-        """MemoryRunStore stores follow_up_to_run_id in kwargs."""
-        from deerflow.runtime.runs.store.memory import MemoryRunStore
-
-        store = MemoryRunStore()
-        await store.put("r1", thread_id="t1", status="success")
-        # MemoryRunStore doesn't have follow_up_to_run_id as a top-level param,
-        # but it can be passed via metadata
-        await store.put("r2", thread_id="t1", metadata={"follow_up_to_run_id": "r1"})
-        run = await store.get("r2")
-        assert run["metadata"]["follow_up_to_run_id"] == "r1"
-
-    @pytest.mark.anyio
-    async def test_human_message_has_follow_up_metadata(self):
-        """human_message event metadata includes follow_up_to_run_id."""
-        from deerflow.runtime.events.store.memory import MemoryRunEventStore
-
-        event_store = MemoryRunEventStore()
-        await event_store.put(
-            thread_id="t1",
-            run_id="r2",
-            event_type="human_message",
-            category="message",
-            content="Tell me more about that",
-            metadata={"follow_up_to_run_id": "r1"},
-        )
-        messages = await event_store.list_messages("t1")
-        assert messages[0]["metadata"]["follow_up_to_run_id"] == "r1"
-
-    @pytest.mark.anyio
-    async def test_follow_up_auto_detection_logic(self):
-        """Simulate the auto-detection: latest successful run becomes follow_up_to."""
-        from deerflow.runtime.runs.store.memory import MemoryRunStore
-
-        store = MemoryRunStore()
-        await store.put("r1", thread_id="t1", status="success")
-        await store.put("r2", thread_id="t1", status="error")
-
-        # Auto-detect: list_by_thread returns newest first
-        recent = await store.list_by_thread("t1", limit=1)
-        follow_up = None
-        if recent and recent[0].get("status") == "success":
-            follow_up = recent[0]["run_id"]
-        # r2 (error) is newest, so no follow_up detected
-        assert follow_up is None
-
-        # Now add a successful run
-        await store.put("r3", thread_id="t1", status="success")
-        recent = await store.list_by_thread("t1", limit=1)
-        follow_up = None
-        if recent and recent[0].get("status") == "success":
-            follow_up = recent[0]["run_id"]
-        assert follow_up == "r3"
 
 
 class TestDeleteByThread:

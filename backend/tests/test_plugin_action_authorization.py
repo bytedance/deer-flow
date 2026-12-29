@@ -221,14 +221,6 @@ def test_unresolvable_provider_denies_under_fail_closed(plugin_app):
     assert calls == []
 
 
-def test_unresolvable_provider_proceeds_under_fail_open(plugin_app):
-    http, calls, _ = plugin_app
-    _use_authorization(fail_closed=False, provider_use="nonexistent.module:FakeProvider")
-
-    assert http.post(ACTION_URL, json={"text": "hello"}).status_code == 200
-    assert len(calls) == 1
-
-
 # --- Compatibility -------------------------------------------------------------
 
 

@@ -12,11 +12,6 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
-def anyio_backend():
-    return "asyncio"
-
-
-@pytest.fixture
 def transport(monkeypatch):
     monkeypatch.setenv("JINA_API_KEY", "sentinel-key")
     original = httpx.AsyncClient
@@ -91,13 +86,6 @@ async def test_validation_and_limit(transport, caplog, options, reason, attempts
     assert (await jina.JinaClient().crawl("https://example.invalid", **options)).startswith("Error:")
     assert len(summaries(caplog)) == 1
     assert f"reason={reason} attempts={attempts}" in summaries(caplog)[0]
-
-
-async def test_info_quiet(transport, caplog):
-    transport(lambda request: httpx.Response(200, text="ok"))
-    caplog.set_level(logging.INFO, logger=jina.__name__)
-    assert await jina.JinaClient().crawl("https://example.invalid") == "ok"
-    assert summaries(caplog) == []
 
 
 @pytest.mark.parametrize("backoff", [False, True])

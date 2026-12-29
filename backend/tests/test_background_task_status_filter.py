@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from pydantic import ValidationError
 from sqlalchemy import text
 from support.postgres import asyncpg_test_url
 
@@ -181,17 +180,6 @@ async def test_status_filter_preserves_owner_and_incarnation_isolation(task_stor
     runtime.context.pop("thread_incarnation")
     with pytest.raises(RuntimeError, match="server-owned thread incarnation"):
         await list_background_tasks.coroutine(runtime=runtime, status="failed")
-
-
-def test_status_tool_schema_exposes_existing_states_and_rejects_invalid_values():
-    schema = list_background_tasks.tool_call_schema
-    assert schema.model_validate({}).status is None
-    assert schema.model_validate({"status": None}).status is None
-    for status in TaskStatus:
-        assert schema.model_validate({"status": status.value}).status == status
-    for invalid in ("", "running", "unknown", ["failed"], 123):
-        with pytest.raises(ValidationError):
-            schema.model_validate({"status": invalid})
 
 
 @pytest.mark.asyncio

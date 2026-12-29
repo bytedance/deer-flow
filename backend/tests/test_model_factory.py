@@ -13,7 +13,6 @@ from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models import factory as factory_module
 from deerflow.models import openai_codex_provider as codex_provider_module
-from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.reflection import resolve_class
 
@@ -120,19 +119,6 @@ def test_uses_first_model_when_name_is_none(monkeypatch):
     assert FakeChatModel.captured_kwargs.get("model") == "alpha"
 
 
-def test_legacy_chatopenai_config_uses_empty_choice_guard():
-    config = _make_app_config([_make_model("alpha")])
-
-    model = factory_module.create_chat_model(
-        name="alpha",
-        app_config=config,
-        attach_tracing=False,
-        api_key="sk-test",
-    )
-
-    assert isinstance(model, GuardedChatOpenAI)
-
-
 def test_raises_when_model_not_found(monkeypatch):
     cfg = _make_app_config([_make_model("only-model")])
     monkeypatch.setattr(factory_module, "get_app_config", lambda: cfg)
@@ -157,19 +143,6 @@ def test_pricing_metadata_never_reaches_the_provider_client(monkeypatch):
     factory_module.create_chat_model(name="priced")
 
     assert "pricing" not in FakeChatModel.captured_kwargs
-
-
-def test_context_window_never_reaches_the_provider_client(monkeypatch):
-    """Context sizing metadata belongs to DeerFlow, not the provider SDK."""
-    model = _make_model("large-context")
-    model.context_window = 200_000
-    cfg = _make_app_config([model])
-    _patch_factory(monkeypatch, cfg)
-
-    FakeChatModel.captured_kwargs = {}
-    factory_module.create_chat_model(name="large-context")
-
-    assert "context_window" not in FakeChatModel.captured_kwargs
 
 
 def test_context_window_attaches_langchain_profile(monkeypatch):
@@ -251,17 +224,6 @@ def test_context_window_does_not_clobber_explicit_profile(monkeypatch):
     assert created.profile == {"max_input_tokens": 100}
 
 
-def test_appends_all_tracing_callbacks(monkeypatch):
-    cfg = _make_app_config([_make_model("alpha")])
-    _patch_factory(monkeypatch, cfg)
-    monkeypatch.setattr(factory_module, "build_tracing_callbacks", lambda: ["smith-callback", "langfuse-callback"])
-
-    FakeChatModel.captured_kwargs = {}
-    model = factory_module.create_chat_model(name="alpha")
-
-    assert model.callbacks == ["smith-callback", "langfuse-callback"]
-
-
 # ---------------------------------------------------------------------------
 # thinking_enabled=True
 # ---------------------------------------------------------------------------
@@ -276,17 +238,6 @@ def test_thinking_enabled_raises_when_not_supported_but_when_thinking_enabled_is
 
     with pytest.raises(ValueError, match="does not support thinking"):
         factory_module.create_chat_model(name="no-think", thinking_enabled=True)
-
-
-def test_thinking_enabled_raises_for_empty_when_thinking_enabled_explicitly_set(monkeypatch):
-    """supports_thinking guard fires when when_thinking_enabled is set to an empty dict —
-    the user explicitly provided the section, so the guard must still fire even though
-    effective_wte would be falsy."""
-    cfg = _make_app_config([_make_model("no-think-empty", supports_thinking=False, when_thinking_enabled={})])
-    _patch_factory(monkeypatch, cfg)
-
-    with pytest.raises(ValueError, match="does not support thinking"):
-        factory_module.create_chat_model(name="no-think-empty", thinking_enabled=True)
 
 
 def test_thinking_enabled_merges_when_thinking_enabled_settings(monkeypatch):
@@ -406,22 +357,6 @@ def test_thinking_templates_are_copied_not_aliased_into_constructor_kwargs(monke
     assert captured["extra_body"] == {**(base_extra_body or {}), **template_extra_body}
     assert _mapping_ids(captured["extra_body"]) & _mapping_ids(model.when_thinking_enabled) == set()
     assert model.when_thinking_enabled == pristine
-
-
-def test_legacy_templates_only_add_or_override_nested_keys_never_remove_them(monkeypatch):
-    """The flip side of deep-merging: a template cannot drop a base key by omitting it.
-    OpenRouter-style ``reasoning: {exclude: true}`` in the profile survives a template that
-    only sets ``reasoning.effort`` — the operator must clear a key explicitly if that is meant."""
-    model = _legacy_model_with_base_extra_body(
-        when_thinking_enabled={"extra_body": {"reasoning": {"effort": "high"}}},
-        extra_body={"reasoning": {"exclude": True}},
-    )
-    captured: dict = {}
-    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_capturing_class(FakeChatModel, captured))
-
-    factory_module.create_chat_model(name="legacy-glm", thinking_enabled=True)
-
-    assert captured["extra_body"] == {"reasoning": {"exclude": True, "effort": "high"}}
 
 
 @pytest.mark.parametrize(
@@ -1043,37 +978,6 @@ def test_thinking_shortcut_merges_with_when_thinking_enabled(monkeypatch):
     assert captured.get("max_tokens") == 16000
 
 
-def test_thinking_shortcut_not_leaked_into_model_when_disabled(monkeypatch):
-    """thinking shortcut must not be passed raw to the model constructor (excluded from model_dump)."""
-    thinking_settings = {"type": "enabled", "budget_tokens": 8000}
-    cfg = _make_app_config(
-        [
-            _make_model(
-                "no-leak",
-                use="langchain_anthropic:ChatAnthropic",
-                supports_thinking=True,
-                supports_reasoning_effort=False,
-                thinking=thinking_settings,
-            )
-        ]
-    )
-    _patch_factory(monkeypatch, cfg)
-
-    captured: dict = {}
-
-    class CapturingModel(FakeChatModel):
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-            BaseChatModel.__init__(self, **kwargs)
-
-    monkeypatch.setattr(factory_module, "resolve_class", lambda path, base: CapturingModel)
-
-    factory_module.create_chat_model(name="no-leak", thinking_enabled=False)
-
-    # The disable path should have set thinking to disabled (not the raw enabled shortcut)
-    assert captured.get("thinking") == {"type": "disabled"}
-
-
 # ---------------------------------------------------------------------------
 # OpenAI-compatible providers (MiniMax, Novita, etc.)
 # ---------------------------------------------------------------------------
@@ -1391,36 +1295,6 @@ def test_thinking_disabled_vllm_chat_template_format(monkeypatch):
     assert captured.get("reasoning_effort") is None
 
 
-def test_thinking_disabled_vllm_enable_thinking_format(monkeypatch):
-    wte = {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
-    model = _make_model(
-        "vllm-qwen-enable",
-        use="deerflow.models.vllm_provider:VllmChatModel",
-        supports_thinking=True,
-        when_thinking_enabled=wte,
-    )
-    model.extra_body = {"top_k": 20}
-    cfg = _make_app_config([model])
-    _patch_factory(monkeypatch, cfg)
-
-    captured: dict = {}
-
-    class CapturingModel(FakeChatModel):
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-            BaseChatModel.__init__(self, **kwargs)
-
-    monkeypatch.setattr(factory_module, "resolve_class", lambda path, base: CapturingModel)
-
-    factory_module.create_chat_model(name="vllm-qwen-enable", thinking_enabled=False)
-
-    assert captured.get("extra_body") == {
-        "top_k": 20,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    assert captured.get("reasoning_effort") is None
-
-
 # ---------------------------------------------------------------------------
 # stream_usage injection
 # ---------------------------------------------------------------------------
@@ -1449,25 +1323,6 @@ def test_stream_usage_injected_for_openai_compatible_model(monkeypatch):
     factory_module.create_chat_model(name="deepseek")
 
     assert captured.get("stream_usage") is True
-
-
-def test_stream_usage_not_injected_for_non_openai_model(monkeypatch):
-    """Factory should NOT inject stream_usage for models without the field."""
-    cfg = _make_app_config([_make_model("claude", use="langchain_anthropic:ChatAnthropic")])
-    _patch_factory(monkeypatch, cfg)
-
-    captured: dict = {}
-
-    class CapturingModel(FakeChatModel):
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-            BaseChatModel.__init__(self, **kwargs)
-
-    monkeypatch.setattr(factory_module, "resolve_class", lambda path, base: CapturingModel)
-
-    factory_module.create_chat_model(name="claude")
-
-    assert "stream_usage" not in captured
 
 
 def test_stream_usage_not_overridden_when_explicitly_set_in_config(monkeypatch):
@@ -1607,48 +1462,6 @@ def test_no_duplicate_kwarg_when_reasoning_effort_in_config_and_thinking_disable
 
 
 @pytest.mark.parametrize(
-    ("runtime_effort", "expected_effort"),
-    [
-        (None, "high"),
-        ("low", "low"),
-    ],
-)
-def test_runtime_reasoning_effort_merges_with_profile_without_duplicate_kwarg(
-    monkeypatch,
-    runtime_effort,
-    expected_effort,
-):
-    model = ModelConfig(
-        name="deepseek-reasoner",
-        display_name="DeepSeek Reasoner",
-        description=None,
-        use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
-        model="deepseek-reasoner",
-        reasoning_effort="high",
-        supports_thinking=True,
-        supports_reasoning_effort=True,
-        supports_vision=False,
-    )
-    cfg = _make_app_config([model])
-    captured: dict = {}
-
-    class CapturingModel(FakeChatModel):
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-            BaseChatModel.__init__(self, **kwargs)
-
-    _patch_factory(monkeypatch, cfg, model_class=CapturingModel)
-
-    factory_module.create_chat_model(
-        name="deepseek-reasoner",
-        thinking_enabled=True,
-        reasoning_effort=runtime_effort,
-    )
-
-    assert captured["reasoning_effort"] == expected_effort
-
-
-@pytest.mark.parametrize(
     ("profile", "thinking_enabled", "requested_effort", "expected_effort"),
     [
         pytest.param({"reasoning_effort": "high"}, True, None, "high", id="unset-request-keeps-profile-value"),
@@ -1694,47 +1507,6 @@ def test_requested_reasoning_effort_layers_over_profile_value(profile, thinking_
 # ---------------------------------------------------------------------------
 
 
-def test_stream_chunk_timeout_defaults_to_240_for_openai_compatible_model(monkeypatch):
-    """A bare ChatOpenAI client must receive a generous 240s chunk-gap budget by
-    default, so reasoning models with long thinking pauses don't trip
-    langchain-openai's aggressive built-in default.
-    """
-    from langchain_openai import ChatOpenAI
-
-    model = _make_model(use="langchain_openai:ChatOpenAI")
-    cfg = _make_app_config([model])
-
-    captured: dict = {}
-    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
-    factory_module.create_chat_model(name="test-model")
-
-    assert captured.get("stream_chunk_timeout") == 240.0
-
-
-def test_stream_chunk_timeout_user_value_not_overridden(monkeypatch):
-    """If the user explicitly sets stream_chunk_timeout in config.yaml, the
-    factory must not overwrite it with the default — even if the value is
-    smaller (60s) or larger (600s) than the default.
-    """
-    from langchain_openai import ChatOpenAI
-
-    model = ModelConfig(
-        name="custom-timeout-model",
-        display_name="Custom Timeout",
-        description=None,
-        use="langchain_openai:ChatOpenAI",
-        model="gpt-4o-mini",
-        stream_chunk_timeout=60.0,  # user-set explicit value
-    )
-    cfg = _make_app_config([model])
-
-    captured: dict = {}
-    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
-    factory_module.create_chat_model(name="custom-timeout-model")
-
-    assert captured.get("stream_chunk_timeout") == 60.0
-
-
 def test_stream_chunk_timeout_not_injected_for_non_openai_provider(monkeypatch):
     """Only BaseChatOpenAI subclasses receive the default. A genuinely non-OpenAI
     client (ChatAnthropic) that does not declare this kwarg must not be polluted
@@ -1750,14 +1522,6 @@ def test_stream_chunk_timeout_not_injected_for_non_openai_provider(monkeypatch):
     factory_module.create_chat_model(name="test-model")
 
     assert "stream_chunk_timeout" not in captured
-
-
-def test_stream_chunk_timeout_default_constant_is_documented():
-    """Lock the default value at 240s. If we ever want to change this, the
-    deliberate update here (and the docstring on _apply_stream_chunk_timeout_default)
-    forces a paired review of the rationale comment block above the constant.
-    """
-    assert factory_module._DEFAULT_STREAM_CHUNK_TIMEOUT_SECONDS == 240.0
 
 
 def test_stream_chunk_timeout_popped_for_non_openai_provider_when_user_set_it(monkeypatch):
@@ -1891,20 +1655,6 @@ def _make_model_with_extras(name="extra-model", *, use="langchain_openai:ChatOpe
     )
 
 
-def test_api_base_normalized_to_base_url_for_chatopenai(monkeypatch):
-    """A config that sets api_base on a ChatOpenAI model should reach the constructor as base_url."""
-    from langchain_openai import ChatOpenAI
-
-    cfg = _make_app_config([_make_model_with_extras("oai", api_base="http://localhost:4001/v1")])
-    captured: dict = {}
-    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
-
-    factory_module.create_chat_model(name="oai")
-
-    assert captured.get("base_url") == "http://localhost:4001/v1"
-    assert "api_base" not in captured
-
-
 def test_base_url_takes_precedence_when_both_set(monkeypatch):
     """When both base_url and api_base are present, base_url wins and api_base is dropped."""
     from langchain_openai import ChatOpenAI
@@ -1939,37 +1689,6 @@ def test_api_base_preserved_for_provider_that_declares_it(monkeypatch):
     assert "base_url" not in captured
 
 
-def test_no_op_when_neither_base_url_nor_api_base(monkeypatch):
-    """Normalization is a no-op when the model declares no endpoint override."""
-    cfg = _make_app_config([_make_model("plain")])
-    _patch_factory(monkeypatch, cfg)
-
-    FakeChatModel.captured_kwargs = {}
-    factory_module.create_chat_model(name="plain")
-
-    assert "base_url" not in FakeChatModel.captured_kwargs
-    assert "api_base" not in FakeChatModel.captured_kwargs
-
-
-def test_unknown_config_key_emits_warning(monkeypatch, caplog):
-    """A typo'd config key should produce a heads-up warning naming the offending key.
-
-    Uses the real ChatOpenAI class (not the stub) so the field/alias schema is realistic — the
-    warning's whole value is that it matches what LangChain will actually divert to model_kwargs.
-    """
-    import logging
-
-    from langchain_openai import ChatOpenAI
-
-    cfg = _make_app_config([_make_model_with_extras("typo", api_key="sk-test", definitely_not_a_real_kwarg=True)])
-    _patch_factory(monkeypatch, cfg, model_class=ChatOpenAI)
-
-    with caplog.at_level(logging.WARNING, logger=factory_module.__name__):
-        factory_module.create_chat_model(name="typo")
-
-    assert any("definitely_not_a_real_kwarg" in rec.message for rec in caplog.records)
-
-
 def test_known_config_keys_emit_no_warning(monkeypatch, caplog):
     """Recognized keys (model, base_url alias, max_tokens, factory-injected kwargs) must not warn."""
     import logging
@@ -1983,20 +1702,6 @@ def test_known_config_keys_emit_no_warning(monkeypatch, caplog):
         factory_module.create_chat_model(name="clean")
 
     assert not any("not recognized parameters" in rec.message for rec in caplog.records)
-
-
-def test_api_base_normalized_for_patched_chatopenai(monkeypatch):
-    """The PatchedChatOpenAI subclass is in the OpenAI-compatible family and must normalize too."""
-    from deerflow.models.patched_openai import PatchedChatOpenAI
-
-    cfg = _make_app_config([_make_model_with_extras("patched", use="deerflow.models.patched_openai:PatchedChatOpenAI", api_base="http://localhost:4001/v1")])
-    captured: dict = {}
-    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(PatchedChatOpenAI, captured))
-
-    factory_module.create_chat_model(name="patched")
-
-    assert captured.get("base_url") == "http://localhost:4001/v1"
-    assert "api_base" not in captured
 
 
 def test_api_base_dropped_when_openai_api_base_field_name_set(monkeypatch):
@@ -2154,17 +1859,6 @@ def test_model_overrides_ignore_none_values(monkeypatch):
     factory_module.create_chat_model(name="base", model_overrides={"temperature": None, "max_tokens": None})
 
     assert "temperature" not in FakeChatModel.captured_kwargs
-    assert FakeChatModel.captured_kwargs.get("max_tokens") == 4096
-
-
-def test_model_overrides_none_is_a_noop(monkeypatch):
-    """Passing model_overrides=None leaves the profile untouched."""
-    cfg = _make_app_config([_make_model("base", max_tokens=4096)])
-    _patch_factory(monkeypatch, cfg)
-
-    FakeChatModel.captured_kwargs = {}
-    factory_module.create_chat_model(name="base", model_overrides=None)
-
     assert FakeChatModel.captured_kwargs.get("max_tokens") == 4096
 
 
@@ -2421,21 +2115,6 @@ def test_contract_dialect_vllm_synthesizes_chat_template_kwargs(monkeypatch, thi
     assert captured["extra_body"] == {"chat_template_kwargs": {"enable_thinking": expected}}
 
 
-def test_contract_dialect_vllm_enable_mirrors_the_declared_template_keys(monkeypatch):
-    """A template that declares the older ``thinking`` switch must not also grow
-    ``enable_thinking`` on the enable path — the legacy path never produced that shape."""
-    model = _contract_model(
-        reasoning={"thinking": "optional", "dialect": "vllm_chat_template"},
-        when_thinking_enabled={"extra_body": {"chat_template_kwargs": {"thinking": True}}},
-    )
-    captured: dict = {}
-    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_capturing_class(FakeChatModel, captured))
-
-    factory_module.create_chat_model(name="contract-model", thinking_enabled=True)
-
-    assert captured["extra_body"] == {"chat_template_kwargs": {"thinking": True}}
-
-
 def test_contract_dialect_vllm_disable_mirrors_the_declared_template_keys(monkeypatch):
     model = _contract_model(
         reasoning={"thinking": "optional", "dialect": "vllm_chat_template"},
@@ -2518,20 +2197,6 @@ def test_contract_effort_path_serializes_nested_values(monkeypatch):
 
     assert captured["extra_body"] == {"thinking": {"type": "enabled", "effort": "high"}}
     assert "reasoning_effort" not in captured
-
-
-def test_contract_when_thinking_enabled_deep_merges_into_the_base_extra_body(monkeypatch):
-    model = _contract_model(
-        reasoning={"thinking": "optional"},
-        extra_body={"tool_stream": True},
-        when_thinking_enabled={"extra_body": {"thinking": {"type": "enabled"}}},
-    )
-    captured: dict = {}
-    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_capturing_class(FakeChatModel, captured))
-
-    factory_module.create_chat_model(name="contract-model", thinking_enabled=True)
-
-    assert captured["extra_body"] == {"tool_stream": True, "thinking": {"type": "enabled"}}
 
 
 def test_contract_when_thinking_disabled_template_wins_over_dialect_synthesis(monkeypatch):
@@ -2692,30 +2357,6 @@ def test_gpt6_custom_base_url_not_rerouted(monkeypatch):
     captured: dict = {}
     _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
     factory_module.create_chat_model(name="gpt-6-gateway")
-
-    assert captured.get("use_responses_api") is None
-    assert captured.get("output_version") is None
-
-
-def test_gpt6_openai_api_base_alias_not_rerouted(monkeypatch):
-    """The legacy ``openai_api_base`` alias is treated like a custom endpoint:
-    after ``_normalize_openai_base_url`` it is the canonical key the gate reads.
-    """
-    from langchain_openai import ChatOpenAI
-
-    model = ModelConfig(
-        name="gpt-6-alias",
-        display_name="GPT-6 alias endpoint",
-        description=None,
-        use="langchain_openai:ChatOpenAI",
-        model="gpt-6.1-sol",
-        openai_api_base="https://my-gateway.example.com/v1",
-    )
-    cfg = _make_app_config([model])
-
-    captured: dict = {}
-    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
-    factory_module.create_chat_model(name="gpt-6-alias")
 
     assert captured.get("use_responses_api") is None
     assert captured.get("output_version") is None

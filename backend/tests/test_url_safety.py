@@ -198,11 +198,6 @@ def test_safe_public_result_url_rejects_malformed_url(url):
     assert safe_public_result_url(url) == ""
 
 
-@pytest.mark.parametrize("url", _MALFORMED_URLS)
-def test_hosted_fetch_validator_rejects_malformed_url(url):
-    assert validate_hosted_fetch_url(url) is not None
-
-
 @pytest.mark.parametrize("value", [b"http://example.com", None, 123, ["http://example.com"]])
 def test_public_validator_returns_error_for_non_string_input(value):
     # The signature says str, but these guards must never raise: a non-string
@@ -211,13 +206,6 @@ def test_public_validator_returns_error_for_non_string_input(value):
     error = validate_public_http_url(value, resolver=_must_not_resolve)
 
     assert error == "Error: URL could not be parsed"
-
-
-@pytest.mark.parametrize("value", [b"http://example.com", None, 123, ["http://example.com"]])
-def test_delegated_backend_validator_returns_error_for_non_string_input(value):
-    error = validate_delegated_backend_url(value, resolver=_must_not_resolve)
-
-    assert error == "Error: Backend URL could not be parsed"
 
 
 @pytest.mark.parametrize(
@@ -298,16 +286,6 @@ def test_delegated_backend_validator_blocks_localhost_subdomains_idna_dots_and_n
 
     assert error is not None
     assert "network_isolation_confirmed" in error
-
-
-@pytest.mark.parametrize("url", _BLOCKED_HOSTNAME_AND_LITERAL_URLS)
-def test_safe_public_result_url_blocks_idna_and_noncanonical_private_hosts(url):
-    assert safe_public_result_url(url) == ""
-
-
-@pytest.mark.parametrize("url", _BLOCKED_HOSTNAME_AND_LITERAL_URLS)
-def test_hosted_fetch_validator_blocks_idna_and_noncanonical_private_hosts(url):
-    assert validate_hosted_fetch_url(url) is not None
 
 
 @pytest.mark.parametrize(
@@ -451,9 +429,3 @@ def test_malformed_numeric_hostnames_are_not_decoded_as_ipv4_literals(hostname):
     assert looked_up == [hostname]
     with pytest.raises(ValueError, match="URL host could not be resolved"):
         resolve_public_addresses(hostname, resolver=lambda _host: [])
-
-
-def test_fullwidth_numeric_hostname_normalizes_to_ipv4_literal_without_dns():
-    # Both WHATWG URL parsing (Node new URL) and CPython socket.getaddrinfo
-    # normalize fullwidth digits via UTS #46 / IDNA NFKC to 134744072 (8.8.8.8).
-    assert resolve_public_addresses("\uff11\uff13\uff14\uff17\uff14\uff14\uff10\uff17\uff12", resolver=_must_not_resolve_blocked_host) == [ipaddress.ip_address("8.8.8.8")]

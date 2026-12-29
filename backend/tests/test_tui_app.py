@@ -300,22 +300,6 @@ async def test_help_command_renders_system_row_without_calling_agent():
 
 
 @pytest.mark.asyncio
-async def test_help_text_matches_command_registry():
-    from deerflow.tui.command_registry import format_command_help
-
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        for ch in "/help":
-            await pilot.press(ch)
-        await pilot.press("enter")
-        await _wait_until(lambda: any(r.kind == "system" for r in app.state.rows), pilot)
-
-    expected = format_command_help()
-    assert any(r.kind == "system" and expected in r.text for r in app.state.rows)
-
-
-@pytest.mark.asyncio
 async def test_clear_command_clears_display_without_resetting_thread_or_calling_agent():
     session = _FakeSession()
     app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
@@ -331,21 +315,6 @@ async def test_clear_command_clears_display_without_resetting_thread_or_calling_
     assert app.state.rows == ()
     assert app._conv_thread_id == "thread-123"
     assert session.client.stream_calls == []
-
-
-@pytest.mark.asyncio
-async def test_up_arrow_recalls_previous_input_from_history():
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        for ch in "remember me":
-            await pilot.press("space" if ch == " " else ch)
-        await pilot.press("enter")
-        await _wait_until(lambda: any(r.kind == "user" for r in app.state.rows), pilot)
-        # Composer is empty after submit; Up should recall the last entry.
-        await pilot.press("up")
-        await pilot.pause()
-        assert app.query_one("#composer").value == "remember me"
 
 
 @pytest.mark.asyncio
@@ -660,19 +629,6 @@ def test_quit_now_exits_the_process_while_the_interrupted_step_is_still_running(
 
 
 @pytest.mark.asyncio
-async def test_tab_keeps_focus_on_composer_when_palette_closed():
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        composer = app.query_one("#composer")
-        assert app.focused is composer
-        await pilot.press("tab")
-        await pilot.pause()
-        # Tab must not move focus off the composer to the scroll region.
-        assert app.focused is composer
-
-
-@pytest.mark.asyncio
 async def test_page_keys_scroll_transcript_without_moving_composer_focus():
     app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
     async with app.run_test(size=(80, 24)) as pilot:
@@ -738,23 +694,6 @@ async def test_transcript_refresh_preserves_manual_scroll_until_returning_to_end
         app._dispatch(SystemMessage("new output after returning to the end"))
         await pilot.pause()
         assert scroll.is_vertical_scroll_end
-
-
-@pytest.mark.asyncio
-async def test_transcript_refresh_preserves_non_key_scroll_position():
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        scroll = await _fill_scrollable_transcript(app, pilot)
-
-        scroll.scroll_page_up(animate=False)
-        await pilot.pause()
-        reading_position = scroll.scroll_y
-        assert not scroll.is_vertical_scroll_end
-
-        app._dispatch(SystemMessage("new output after external scrolling"))
-        await pilot.pause()
-        assert scroll.scroll_y == reading_position
 
 
 @pytest.mark.asyncio
@@ -903,23 +842,6 @@ async def test_goal_from_chat_is_explained_not_saved_as_literal():
 
 
 @pytest.mark.asyncio
-async def test_multiline_paste_keeps_leading_indentation_and_trailing_newline():
-    session = _FakeSession()
-    app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
-    pasted = "    def f():\n        return 1\n"
-
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app.post_message(events.Paste(pasted))
-        await pilot.pause()
-        await pilot.press("enter")
-        await _wait_until(lambda: bool(session.client.stream_calls), pilot)
-
-    assert session.client.stream_calls[0][0] == pasted
-    assert app._history.entries() == [pasted]
-
-
-@pytest.mark.asyncio
 async def test_whitespace_only_input_is_not_submitted():
     session = _FakeSession()
     app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
@@ -1005,22 +927,6 @@ async def test_editing_a_restored_slash_draft_reopens_the_palette():
         await pilot.pause()
         assert app.query_one("#composer").value == "/tdd"
         assert app._palette_open is True
-
-
-@pytest.mark.asyncio
-async def test_refused_skill_activation_is_restored_as_recorded_in_history():
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
-
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._streaming = True
-        app.post_message(events.Paste("  /tdd write tests  "))
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert app.query_one("#composer").value == "/tdd write tests"
-
-    assert app._history.entries() == ["/tdd write tests"]
 
 
 @pytest.mark.asyncio

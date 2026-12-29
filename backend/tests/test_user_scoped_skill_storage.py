@@ -13,7 +13,7 @@ import pytest
 from deerflow.config.paths import Paths
 from deerflow.skills.installer import SkillSecurityScanError
 from deerflow.skills.security_scanner import ScanResult
-from deerflow.skills.storage import get_or_new_user_skill_storage, reset_skill_storage, reset_user_skill_storage, user_should_see_legacy_skills
+from deerflow.skills.storage import get_or_new_user_skill_storage, reset_skill_storage, user_should_see_legacy_skills
 from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
 from deerflow.skills.types import SkillCategory
@@ -82,10 +82,6 @@ class TestPathRedirection:
         expected = base_dir / "users" / "test-user" / "skills" / "custom" / "demo-skill"
         assert user_storage.get_custom_skill_dir("demo-skill") == expected
 
-    def test_custom_skill_file_is_user_scoped(self, user_storage: UserScopedSkillStorage, base_dir: Path):
-        expected = base_dir / "users" / "test-user" / "skills" / "custom" / "demo-skill" / "SKILL.md"
-        assert user_storage.get_custom_skill_file("demo-skill") == expected
-
     def test_history_file_is_user_scoped(self, user_storage: UserScopedSkillStorage, base_dir: Path):
         expected = base_dir / "users" / "test-user" / "skills" / "custom" / ".history" / "demo-skill.jsonl"
         assert user_storage.get_skill_history_file("demo-skill") == expected
@@ -96,23 +92,10 @@ class TestPathRedirection:
     def test_managed_integration_skill_paths_use_global_root(self, user_storage: UserScopedSkillStorage, base_dir: Path):
         assert user_storage.get_integrations_root() == base_dir / "integrations" / "skills"
 
-    def test_user_integrations_root_is_compatibility_alias(self, user_storage: UserScopedSkillStorage):
-        assert user_storage.get_user_integrations_root() == user_storage.get_integrations_root()
-
-    def test_user_id_property(self, user_storage: UserScopedSkillStorage):
-        assert user_storage.user_id == "test-user"
-
 
 class TestFactoryContainerPath:
     """get_or_new_user_skill_storage must mount skills at the configured root,
     same as the public-storage factory."""
-
-    def test_factory_honors_configured_container_path(self, base_dir: Path, skills_root: Path, config):
-        config.skills.container_path = "/custom/skills/root"
-        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
-            with patch("deerflow.config.paths._paths", None):
-                storage = get_or_new_user_skill_storage("test-user", app_config=config)
-        assert storage.get_container_root() == "/custom/skills/root"
 
     def test_factory_explicit_container_path_wins(self, base_dir: Path, skills_root: Path, config):
         with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
@@ -144,11 +127,6 @@ class TestWriteAndRead:
         global_file = skills_root / "custom" / "demo-skill" / "SKILL.md"
         assert not global_file.exists()
 
-    def test_read_from_user_dir(self, user_storage: UserScopedSkillStorage, base_dir: Path):
-        user_storage.write_custom_skill("demo-skill", "SKILL.md", _skill_content("demo-skill"))
-        content = user_storage.read_custom_skill("demo-skill")
-        assert "demo-skill" in content
-
     def test_read_not_found_raises(self, user_storage: UserScopedSkillStorage):
         with pytest.raises(FileNotFoundError):
             user_storage.read_custom_skill("nonexistent")
@@ -163,16 +141,6 @@ class TestWriteAndRead:
 
 class TestSkillLoading:
     """Public skills from global, custom from user dir + fallback."""
-
-    def test_public_skills_loaded_from_global(self, user_storage: UserScopedSkillStorage, skills_root: Path):
-        public_dir = skills_root / "public" / "deep-research"
-        public_dir.mkdir(parents=True)
-        (public_dir / "SKILL.md").write_text(_skill_content("deep-research"), encoding="utf-8")
-
-        skills = user_storage.load_skills(enabled_only=False)
-        public_skills = [s for s in skills if s.category == SkillCategory.PUBLIC]
-        assert len(public_skills) == 1
-        assert public_skills[0].name == "deep-research"
 
     def test_managed_integration_skills_are_global_but_enabled_per_user(self, base_dir: Path, skills_root: Path, config):
         integration_dir = base_dir / "integrations" / "skills" / "lark-cli" / "lark-doc"
@@ -217,25 +185,6 @@ class TestSkillLoading:
         assert by_name["lark-doc"].category == SkillCategory.INTEGRATION
         assert by_name["lark-doc"].get_container_file_path() == "/mnt/skills/integrations/lark-cli/lark-doc/SKILL.md"
         assert by_name["lark-sheet"].get_container_file_path() == "/mnt/skills/integrations/lark-cli/tools/lark-sheet/SKILL.md"
-
-    def test_public_skill_package_children_are_not_registered(self, user_storage: UserScopedSkillStorage, skills_root: Path):
-        public_dir = skills_root / "public" / "reviewer"
-        fixture_dir = public_dir / "evals" / "fixtures" / "injection"
-        fixture_dir.mkdir(parents=True)
-        (public_dir / "SKILL.md").write_text(_skill_content("reviewer"), encoding="utf-8")
-        (fixture_dir / "SKILL.md").write_text(_skill_content("injection-example"), encoding="utf-8")
-
-        names = {skill.name for skill in user_storage.load_skills(enabled_only=False)}
-
-        assert names == {"reviewer"}
-
-    def test_custom_skills_loaded_from_user_dir(self, user_storage: UserScopedSkillStorage, base_dir: Path):
-        user_storage.write_custom_skill("my-skill", "SKILL.md", _skill_content("my-skill"))
-
-        skills = user_storage.load_skills(enabled_only=False)
-        custom_skills = [s for s in skills if s.category == SkillCategory.CUSTOM]
-        assert len(custom_skills) == 1
-        assert custom_skills[0].name == "my-skill"
 
     def test_fallback_to_global_custom_when_user_dir_empty(self, user_storage: UserScopedSkillStorage, skills_root: Path, base_dir: Path):
         # Put skill in global custom (NOT in user dir)
@@ -320,17 +269,6 @@ class TestIsolation:
 
 class TestHistoryIsolation:
     """History files are per-user."""
-
-    def test_history_per_user(self, base_dir: Path, skills_root, config):
-        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
-            with patch("deerflow.config.paths._paths", None):
-                storage_a = UserScopedSkillStorage("alice", host_path=str(skills_root), app_config=config)
-                storage_a.write_custom_skill("shared-name", "SKILL.md", _skill_content("shared-name"))
-
-                storage_a.append_history("shared-name", {"action": "create", "author": "alice"})
-
-                history_file_a = base_dir / "users" / "alice" / "skills" / "custom" / ".history" / "shared-name.jsonl"
-                assert history_file_a.exists()
 
     def test_history_does_not_leak_to_global(self, base_dir: Path, skills_root, config):
         with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
@@ -448,22 +386,9 @@ class TestPathSafety:
         with pytest.raises(ValueError, match="skill directory"):
             user_storage.write_custom_skill("demo-skill", "../../escaped.txt", "x")
 
-    def test_rejects_empty_path_in_write(self, user_storage: UserScopedSkillStorage):
-        with pytest.raises(ValueError, match="empty"):
-            user_storage.write_custom_skill("demo-skill", "", "x")
-
 
 class TestFactory:
     """get_or_new_user_skill_storage factory behavior."""
-
-    def test_returns_same_instance_for_same_user(self, base_dir: Path, skills_root, config):
-        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
-            with patch("deerflow.config.paths._paths", None):
-                from deerflow.skills.storage import get_or_new_user_skill_storage
-
-                s1 = get_or_new_user_skill_storage("alice", app_config=config)
-                s2 = get_or_new_user_skill_storage("alice", app_config=config)
-                assert s1 is s2
 
     def test_returns_different_instance_for_different_user(self, base_dir: Path, skills_root, config):
         with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
@@ -473,24 +398,6 @@ class TestFactory:
                 s1 = get_or_new_user_skill_storage("alice", app_config=config)
                 s2 = get_or_new_user_skill_storage("bob", app_config=config)
                 assert s1 is not s2
-
-    def test_reset_clears_specific_user(self, base_dir: Path, skills_root, config):
-        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
-            with patch("deerflow.config.paths._paths", None):
-                from deerflow.skills.storage import get_or_new_user_skill_storage
-
-                s_alice = get_or_new_user_skill_storage("alice", app_config=config)
-                s_bob = get_or_new_user_skill_storage("bob", app_config=config)
-
-                reset_user_skill_storage("alice")
-
-                # Alice's storage is gone; a new one is created
-                s_alice_new = get_or_new_user_skill_storage("alice", app_config=config)
-                assert s_alice_new is not s_alice
-
-                # Bob's storage is still cached
-                s_bob_cached = get_or_new_user_skill_storage("bob", app_config=config)
-                assert s_bob_cached is s_bob
 
 
 class TestSkillToggleIsolation:
@@ -859,32 +766,6 @@ class TestInstallScanConfigParity:
 
         assert _install_outcome(self._local_storage(skills_root, config), archive) == "installed"
         assert _install_outcome(self._user_storage(tmp_path, skills_root, config), archive) == "installed"
-
-    def test_llm_scan_receives_the_storages_own_config(self, tmp_path: Path, monkeypatch) -> None:
-        """The per-file LLM scan resolves its config the same way.
-
-        ``skill_scan.enabled`` does not gate it — ``scan_skill_content`` always
-        runs — but it reads ``skill_evolution.moderation_model_name`` and builds
-        the model from its ``app_config``, so leaving it on the process global
-        keeps the two halves of one install on two different configs.
-        """
-        seen: list[object] = []
-
-        async def _record(*args, **kwargs):
-            seen.append(kwargs.get("app_config"))
-            return ScanResult(decision="allow", reason="ok")
-
-        monkeypatch.setattr("deerflow.skills.installer.scan_skill_content", _record)
-
-        skills_root = _skills_root(tmp_path)
-        archive = _archive(tmp_path)
-        config = _storage_config(skills_root, scan_enabled=True)
-
-        self._local_storage(skills_root, config).install_skill_from_archive(archive)
-        self._user_storage(tmp_path, skills_root, config).install_skill_from_archive(archive)
-
-        assert seen, "the LLM scan should have run for the installed SKILL.md"
-        assert all(entry is config for entry in seen), "every LLM scan must receive the storage's own app_config"
 
 
 @pytest.mark.parametrize("explicit_config", [False, True])

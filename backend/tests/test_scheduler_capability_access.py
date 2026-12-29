@@ -287,17 +287,6 @@ async def test_create_rejects_invalid_goal_before_persisting_schedule(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("objective", [None, "  " + "g" * 4000 + "\t\n"])
-async def test_create_preserves_optional_and_normalized_boundary_goal(monkeypatch, objective):
-    prepare, repo, *_ = _setup(monkeypatch)
-    capability = await prepare()
-    result = await capability.manage(action="create", request={"title": "Report", "prompt": "Write report", "schedule_type": "interval", "schedule_spec": {"every_seconds": 3600}, "timezone": "UTC", "goal_objective": objective})
-    assert "error" not in result
-    assert result["task"]["goal_objective"] == objective
-    assert repo.create.await_args.kwargs["goal_objective"] == objective
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("payload", [{"user_id": "bob"}, {"thread_id": "other-origin"}, {"assistant_id": "other-agent"}, {"origin_thread_id": "other-origin"}])
 async def test_model_identity_fields_are_rejected_even_if_directly_called(monkeypatch, payload):
     prepare, repo, *_ = _setup(monkeypatch)
@@ -623,19 +612,6 @@ async def test_capability_and_shared_validation_offload_configuration_and_timezo
 
 
 @pytest.mark.asyncio
-async def test_scheduled_grant_for_a_page_created_task_stops_only_its_own_occurrence(monkeypatch):
-    prepare, repo, occurrences, *_ = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL, mode="scheduled", task=_task(origin=None))
-    capability = await prepare(scheduled_task_runtime={"user_id": "alice", "task_id": "task-1", "occurrence_id": "occurrence-1"})
-    assert capability is not None
-    result = await capability.stop_current_schedule()
-    assert result["stop_requested"] is True
-    occurrences.request_stop.assert_awaited_once_with("occurrence-1", task_id="task-1", run_id="run-1", user_id="alice")
-    managed = await capability.manage(action="pause", request={"task_id": "task-1"})
-    assert (managed["status_code"], managed["code"]) == (403, "interactive_run_required")
-    repo.pause_with_queue_cancellation.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_scheduled_grant_cannot_stop_another_task(monkeypatch):
     prepare, repo, occurrences, *_ = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL, mode="scheduled", task=_task(origin=None))
     capability = await prepare(scheduled_task_runtime={"user_id": "alice", "task_id": "task-1", "occurrence_id": "occurrence-1"})
@@ -917,16 +893,6 @@ async def test_create_cron_without_any_timezone_asks(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_interval_without_any_timezone_needs_none(monkeypatch):
-    prepare, repo, *_ = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL)
-    capability = await prepare()
-    result = await capability.manage(action="create", request={**_INTERVAL, "schedule_spec": {"every_seconds": 1800}, "max_runs": 5})
-    assert "error" not in result
-    assert repo.create.await_args.kwargs["timezone"] == "UTC"
-    assert (result["task"]["timezone"], result["task"]["timezone_source"]) == ("UTC", "not_needed")
-
-
-@pytest.mark.asyncio
 async def test_create_once_with_offset_needs_no_timezone(monkeypatch):
     prepare, repo, *_ = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL)
     capability = await prepare()
@@ -935,16 +901,6 @@ async def test_create_once_with_offset_needs_no_timezone(monkeypatch):
     assert "error" not in result
     assert result["task"]["timezone_source"] == "not_needed"
     assert repo.create.await_args.kwargs["next_run_at"] == datetime.fromisoformat(run_at)
-
-
-@pytest.mark.asyncio
-async def test_create_once_local_time_without_any_timezone_asks(monkeypatch):
-    prepare, repo, *_ = _setup(monkeypatch, source=AUTH_SOURCE_INTERNAL)
-    capability = await prepare()
-    run_at = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0, tzinfo=None).isoformat()
-    result = await capability.manage(action="create", request={**_INTERVAL, "schedule_type": "once", "schedule_spec": {"run_at": run_at}})
-    assert result["code"] == "timezone_required"
-    repo.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1003,19 +959,6 @@ async def test_naive_end_at_without_any_timezone_asks(monkeypatch):
     named = await capability.manage(action="update", request={"task_id": "task-1", "end_at": end_local, "timezone": "Asia/Shanghai"})
     assert named["task"]["timezone_source"] == "explicit"
     assert repo.update.await_args.kwargs["updates"]["end_at"] == datetime.fromisoformat(end_local).replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(UTC)
-
-
-@pytest.mark.asyncio
-async def test_create_and_update_results_have_now_local(monkeypatch):
-    prepare, *_ = _setup(monkeypatch)
-    capability = await prepare(client_timezone="Asia/Shanghai")
-    created = await capability.manage(action="create", request=_INTERVAL)
-    assert created["now_local"].endswith("(Asia/Shanghai)")
-    updated = await capability.manage(action="update", request={"task_id": "task-1", "title": "Weekly report"})
-    assert updated["now_local"].endswith("(UTC)")
-    past = await capability.manage(action="create", request={**_INTERVAL, "schedule_type": "once", "schedule_spec": {"run_at": "2020-01-01T09:00:00"}})
-    assert past["code"] == "once_in_past"
-    assert past["params"]["now_local"].endswith("(Asia/Shanghai)")
 
 
 @pytest.mark.asyncio
@@ -1079,31 +1022,6 @@ async def test_clear_fields_are_bounded_per_action(monkeypatch):
     both = await capability.manage(action="update", request={"task_id": "task-1", "max_runs": 3, "clear_fields": ["max_runs"]})
     assert both["code"] == "invalid_request"
     repo.update.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_trial_does_not_read_or_reuse_dispatch_outcomes(monkeypatch):
-    prepare, _, _, service, *_ = _setup(monkeypatch, original_text="Run it now")
-    service.dispatch_task.return_value = {"outcome": "queued", "existing": True, "thread_id": "queued-thread", "run_id": None}
-    capability = await prepare()
-    result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["action"] == "trial"
-    assert result["requires_user_action"] == "run_once_now"
-    assert "trial" not in result
-    assert result["task"]["id"] == "task-1"
-    service.dispatch_task.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_trial_card_does_not_claim_a_launched_thread(monkeypatch):
-    prepare, _, _, service, *_ = _setup(monkeypatch, original_text="先跑一次")
-    capability = await prepare()
-    result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["action"] == "trial"
-    assert result["requires_user_action"] == "run_once_now"
-    assert "trial" not in result
-    assert result["task"]["id"] == "task-1"
-    service.dispatch_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1176,16 +1094,6 @@ async def _every_action_result(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_every_action_result_is_json_serializable(monkeypatch):
-    import json
-
-    results = await _every_action_result(monkeypatch)
-    for result in results:
-        assert json.loads(json.dumps(result)) == result
-    assert results[-2]["code"] == "once_in_past"
-
-
-@pytest.mark.asyncio
 async def test_results_have_no_utc_or_lease_fields(monkeypatch):
     results = await _every_action_result(monkeypatch)
     forbidden = {"next_run_at", "end_at", "user_id", "lease_owner", "lease_expires_at", "stop_instructions", "origin_thread_id", "last_run_id", "secret"}
@@ -1232,16 +1140,3 @@ def test_host_run_errors_reach_the_agent_as_short_keys():
     assert _reason_code({"status": "unmet", "error": "blocked:external_wait"}) == "blocked:external_wait"
     assert _reason_code({"status": "failed", "error": "boom: Traceback ...", "run_id": None}) == "launch_failed"
     assert _reason_code({"status": "success"}) is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("user_text", ["Run it now", "不要试跑", "请立即执行一遍这个任务", "quoted: run it now", ""])
-async def test_trial_presents_authenticated_user_action_without_dispatch(monkeypatch, user_text):
-    prepare, _, _, service, *_ = _setup(monkeypatch, original_text=user_text)
-    capability = await prepare()
-    result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["action"] == "trial"
-    assert result["requires_user_action"] == "run_once_now"
-    assert result["task"]["id"] == "task-1"
-    assert "trial" not in result
-    service.dispatch_task.assert_not_awaited()

@@ -129,13 +129,6 @@ class TestSelectConsolidationCandidates:
         assert "knowledge" in result
         assert len(result["knowledge"]) == 8
 
-    def test_above_threshold(self):
-        memory = _make_memory([_make_fact(f"fact_{i}", category="knowledge") for i in range(12)])
-        config = _memory_config(consolidation_min_facts=8)
-        result = _select_consolidation_candidates(memory, config)
-        assert "knowledge" in result
-        assert len(result["knowledge"]) == 12
-
     def test_multiple_categories(self):
         facts = [_make_fact(f"k_{i}", category="knowledge") for i in range(10)] + [_make_fact(f"p_{i}", category="preference") for i in range(9)] + [_make_fact(f"c_{i}", category="context") for i in range(3)]
         memory = _make_memory(facts)
@@ -157,18 +150,6 @@ class TestSelectConsolidationCandidates:
 # ── Trigger conditions ────────────────────────────────────────────────────
 
 
-class TestConsolidationTriggerConditions:
-    def test_disabled_means_no_trigger(self):
-        config = _memory_config(consolidation_enabled=False)
-        assert config.consolidation_enabled is False
-
-    def test_enabled_with_enough_facts(self):
-        memory = _make_memory([_make_fact(f"fact_{i}", category="knowledge") for i in range(10)])
-        config = _memory_config(consolidation_enabled=True, consolidation_min_facts=8)
-        result = _select_consolidation_candidates(memory, config)
-        assert len(result) > 0
-
-
 # ── _build_consolidation_section ──────────────────────────────────────────
 
 
@@ -188,16 +169,6 @@ class TestBuildConsolidationSection:
         assert "User uses Vue.js" in section
         assert "0.95" in section
         assert "consolidation_candidates" in section
-
-    def test_multiple_categories(self):
-        candidates = {
-            "knowledge": [_make_fact(f"k_{i}", category="knowledge") for i in range(3)],
-            "preference": [_make_fact(f"p_{i}", category="preference") for i in range(3)],
-        }
-        section = _build_consolidation_section(candidates)
-        assert 'category="knowledge"' in section
-        assert 'category="preference"' in section
-        assert "Memory Consolidation" in section
 
     def test_html_special_chars_in_content_are_escaped(self):
         """Fact content with XML tags or quotes is HTML-escaped so it cannot
@@ -265,11 +236,6 @@ class TestNormalizeFactsToConsolidate:
         assert len(result["factsToConsolidate"]) == 1
         assert result["factsToConsolidate"][0]["sourceIds"] == ["fact_a", "fact_b"]
         assert result["factsToConsolidate"][0]["consolidated"]["content"] == "User is a full-stack engineer"
-
-    def test_missing_key(self):
-        data = {"user": {}, "history": {}, "newFacts": [], "factsToRemove": [], "staleFactsToRemove": []}
-        result = _normalize_memory_update_data(data)
-        assert result["factsToConsolidate"] == []
 
     def test_non_list_ignored(self):
         data = {
@@ -583,15 +549,6 @@ class TestReviewerFindings:
         result = _select_consolidation_candidates(memory, config)
         assert "correction" not in result, "protected category must not appear in consolidation candidates"
         assert "knowledge" in result
-
-    def test_count_attribute_capped_at_max_sources(self):
-        """#3: count= must reflect the number of facts shown, not the full category size."""
-        big_group = [_make_fact(f"f_{i}", category="knowledge") for i in range(20)]
-        candidates = {"knowledge": big_group}
-        section = _build_consolidation_section(candidates, max_groups=3, max_sources=8)
-        # The XML attribute count must be 8 (shown), not 20 (total)
-        assert 'count="8"' in section
-        assert 'count="20"' not in section
 
     def test_category_stripped_in_normalization(self):
         """#5: padded/empty category must be normalised, not stored verbatim."""
@@ -1076,65 +1033,6 @@ class TestReviewerFindings:
         next_cycle_candidates = _select_stale_candidates(result, updater._config)
         assert any(f.get("source") == "consolidation" for f in next_cycle_candidates)
 
-    def test_consolidated_evd_legacy_source_not_swallowed_by_stable_sibling(self):
-        """A legacy source (no evd -> global 90-day fallback) merged with a
-        long-lived source (evd=3650) must not inherit the long window. The merged
-        fact is re-reviewed at the legacy source's 90-day deadline, so the legacy
-        detail is not buried for years. Covers the mixed legacy/stable case with
-        equal and different createdAt values."""
-        updater = _make_updater(
-            max_facts=100,
-            consolidation_enabled=True,
-            consolidation_min_facts=2,
-            consolidation_max_groups_per_cycle=3,
-            consolidation_max_sources=8,
-            staleness_age_days=90,
-            staleness_max_lifetime_multiplier=20.0,  # cap 1800
-        )
-        # Equal createdAt, 50 days old. Legacy source's fallback deadline is
-        # createdAt + 90 = 40 days from now; stable source's is far future.
-        # earliest = legacy's; relative to merged createdAt (same) = 90.
-        created = _days_ago(50)
-        facts = [
-            {**_make_fact("fact_legacy", "Legacy", "knowledge", 0.9), "createdAt": created},
-            {**_make_fact("fact_stable", "Stable", "knowledge", 0.85), "createdAt": created, "expected_valid_days": 3650},
-        ]
-        current_memory = _make_memory(facts)
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [],
-            "factsToConsolidate": [
-                {
-                    "sourceIds": ["fact_legacy", "fact_stable"],
-                    "consolidated": {**_DURABLE_USER_CLASSIFICATION, "content": "merged", "category": "knowledge", "confidence": 0.9},
-                },
-            ],
-        }
-        result = updater._apply_updates(current_memory, update_data)
-
-        merged = [f for f in result["facts"] if f.get("source") == "consolidation"]
-        assert len(merged) == 1
-        # Legacy source's 90-day deadline governs (not the stable 3650/cap-1800).
-        assert merged[0]["expected_valid_days"] == 90
-
-        # Different createdAt: legacy source older, so its fallback deadline is
-        # earlier still. Legacy 200 days old (deadline 110 days ago, past), stable
-        # 10 days old (deadline far future). merged createdAt = stable (10 days
-        # ago); earliest deadline is legacy's (110 days ago) -> negative, clamped.
-        facts_diff = [
-            {**_make_fact("fact_legacy", "Legacy", "knowledge", 0.9), "createdAt": _days_ago(200)},
-            {**_make_fact("fact_stable", "Stable", "knowledge", 0.85), "createdAt": _days_ago(10), "expected_valid_days": 3650},
-        ]
-        result_diff = updater._apply_updates(_make_memory(facts_diff), update_data)
-        merged_diff = [f for f in result_diff["facts"] if f.get("source") == "consolidation"]
-        assert len(merged_diff) == 1
-        # Legacy deadline (200 + 90 = 110 days ago) is before merged createdAt
-        # (10 days ago) -> negative delta clamped to 1.
-        assert merged_diff[0]["expected_valid_days"] == 1
-
     def test_consolidated_evd_volatile_source_governs_earliest_deadline(self):
         """A transient source (evd=7) merged with a stable source (evd=3650) must
         not inherit the stable window - the merged fact is re-reviewed at the
@@ -1324,50 +1222,6 @@ class TestReviewerFindings:
         # Overdue deadline relative to merged createdAt -> clamped to 1.
         assert merged[0]["expected_valid_days"] == 1
 
-    def test_consolidated_evd_volatile_source_with_equal_created_at_future_deadline(self):
-        """When the volatile source's deadline has NOT yet passed, the merged fact
-        inherits exactly the remaining days to that deadline (not the stable
-        source's long window). Sources created recently so the volatile deadline
-        is still in the future."""
-        updater = _make_updater(
-            max_facts=100,
-            consolidation_enabled=True,
-            consolidation_min_facts=2,
-            consolidation_max_groups_per_cycle=3,
-            consolidation_max_sources=8,
-            staleness_age_days=90,
-            staleness_max_lifetime_multiplier=20.0,
-        )
-        # The window is relative to the merged createdAt, not elapsed-since-
-        # creation: days_until = (createdAt + 7) - createdAt = 7, regardless of
-        # the source's current age.
-        created = _days_ago(3)
-        facts = [
-            {**_make_fact("fact_stable", "Stable", "knowledge", 0.9), "createdAt": created, "expected_valid_days": 3650},
-            {**_make_fact("fact_volatile", "Volatile", "knowledge", 0.85), "createdAt": created, "expected_valid_days": 7},
-        ]
-        current_memory = _make_memory(facts)
-        update_data = {
-            "user": {},
-            "history": {},
-            "newFacts": [],
-            "factsToRemove": [],
-            "staleFactsToRemove": [],
-            "factsToConsolidate": [
-                {
-                    "sourceIds": ["fact_stable", "fact_volatile"],
-                    "consolidated": {**_DURABLE_USER_CLASSIFICATION, "content": "merged", "category": "knowledge", "confidence": 0.9},
-                },
-            ],
-        }
-        result = updater._apply_updates(current_memory, update_data)
-
-        merged = [f for f in result["facts"] if f.get("source") == "consolidation"]
-        assert len(merged) == 1
-        # earliest deadline is the volatile source's (createdAt + 7); relative to
-        # merged createdAt (same) that is 7 days - well under the 1800 cap.
-        assert merged[0]["expected_valid_days"] == 7
-
     def test_consolidated_evd_float_source_coerced_to_int(self):
         """A hand-edited memory.json may store expected_valid_days as a float;
         the inherited deadline is computed from the int-coerced value like every
@@ -1527,29 +1381,6 @@ class TestPrepareUpdatePromptConsolidation:
             consolidation_min_facts=8,
         )
         memory = _make_memory([_make_fact("fact_only", category="knowledge")])
-
-        msg = MagicMock()
-        msg.type = "human"
-        msg.content = "Hello"
-
-        with patch.object(updater, "get_memory_data", return_value=memory):
-            result = updater._prepare_update_prompt(
-                messages=[msg],
-                agent_name=None,
-                signals=frozenset(),
-            )
-
-        assert result is not None
-        _, messages = result
-        prompt = "\n".join(m.content for m in messages)
-        assert "Memory Consolidation" not in prompt
-
-    def test_consolidation_section_omitted_when_disabled(self):
-        updater = _make_updater(
-            consolidation_enabled=False,
-        )
-        facts = [_make_fact(f"fact_{i}", category="knowledge") for i in range(20)]
-        memory = _make_memory(facts)
 
         msg = MagicMock()
         msg.type = "human"

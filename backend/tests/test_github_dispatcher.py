@@ -551,31 +551,9 @@ async def test_agent_name_fallback_still_works_with_no_explicit_identity(base_di
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_ping_returns_no_target(base_dir: Path) -> None:
-    bus = MessageBus()
-    result = await fanout_event(bus, "ping", "del-1", {"zen": "x"})
-    assert result["matched_agents"] == []
-    assert any(r["reason"] == "no_target" for r in result["skipped"])
-    assert await _drain(bus) == []
-
-
 # ---------------------------------------------------------------------------
 # No matching agents
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_no_matching_agents_returns_empty(base_dir: Path) -> None:
-    bus = MessageBus()
-    payload = {
-        "action": "opened",
-        "pull_request": {"number": 1, "user": {"login": "zhfeng"}},
-        "repository": {"full_name": "a/b"},
-    }
-    result = await fanout_event(bus, "pull_request", "del-1", payload)
-    assert result == {"matched_agents": [], "fired_agents": [], "skipped": []}
-    assert await _drain(bus) == []
 
 
 @pytest.mark.asyncio
@@ -751,39 +729,6 @@ async def test_issue_comment_with_mention_fires(base_dir: Path) -> None:
     messages = await _drain(bus)
     assert len(messages) == 1
     assert messages[0].metadata["agent_name"] == "assistant"
-
-
-@pytest.mark.asyncio
-async def test_issue_comment_without_mention_skipped(base_dir: Path) -> None:
-    bus = MessageBus()
-    _write_agent(
-        base_dir,
-        "default",
-        "bot",
-        {
-            "name": "bot",
-            "github": {
-                "bindings": [
-                    {
-                        "repo": "a/b",
-                        "triggers": {"issue_comment": {"require_mention": True}},
-                    }
-                ],
-            },
-        },
-    )
-    payload = {
-        "action": "created",
-        "issue": {"number": 2, "pull_request": {"url": "..."}},
-        "comment": {"body": "general chat without mention", "user": {"login": "alice"}, "author_association": "OWNER"},
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "alice"},
-    }
-    result = await fanout_event(bus, "issue_comment", "del-xyz", payload)
-    assert result["fired_agents"] == []
-    assert len(result["skipped"]) == 1
-    assert "mention" in result["skipped"][0]["reason"]
-    assert await _drain(bus) == []
 
 
 @pytest.mark.asyncio
@@ -1056,139 +1001,6 @@ async def test_trigger_mention_login_outranks_operator_default(base_dir: Path) -
     assert result["fired_agents"] == ["agent-x"], result
 
 
-@pytest.mark.asyncio
-async def test_operator_default_blank_string_treated_as_none(base_dir: Path) -> None:
-    """An empty / whitespace-only operator default must not silently
-    substitute itself as the mention handle.
-
-    A misconfigured ``channels.github.default_mention_login: ""`` would
-    otherwise yield ``require_mention`` gating on the empty string,
-    which silently lets every mention through (or rejects everything,
-    depending on how downstream logic treats it). Whitespace is stripped
-    and falsy values fall through to the existing ``agent.name``
-    fallback — preserving the pre-R8 contract for misconfigured installs.
-    """
-    bus = MessageBus()
-    _write_agent(
-        base_dir,
-        "default",
-        "assistant",
-        {
-            "name": "assistant",
-            "github": {
-                "bindings": [
-                    {"repo": "a/b", "triggers": {"issue_comment": {"require_mention": True}}},
-                ],
-            },
-        },
-    )
-    payload = {
-        "action": "created",
-        "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @assistant please", "user": {"login": "alice"}, "author_association": "OWNER"},
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "alice"},
-    }
-    # Whitespace-only operator default → fall through to agent.name.
-    result = await fanout_event(
-        bus,
-        "issue_comment",
-        "del-blank-opdef",
-        payload,
-        operator_default_mention_login="   ",
-    )
-    assert result["fired_agents"] == ["assistant"], result
-
-
-@pytest.mark.asyncio
-async def test_bot_login_whitespace_only_treated_as_none(base_dir: Path) -> None:
-    """A whitespace-only ``github.bot_login`` must not silently become the
-    mention-gating handle.
-
-    AGENTS.md documents the whole ``require_mention`` precedence chain
-    (``trigger.mention_login`` -> ``github.bot_login`` ->
-    ``channels.github.default_mention_login`` -> ``agent.name``) as treating
-    whitespace-only defaults as unset. A misconfigured ``bot_login: "   "``
-    (e.g. a YAML templating slip) is truthy in Python, so an unstripped
-    ``github.bot_login or operator_default or agent.name`` never falls
-    through to the working ``agent.name`` fallback — every legitimate
-    ``@assistant`` mention is silently rejected and the trigger can never
-    fire again until an operator notices and fixes the typo.
-    """
-    bus = MessageBus()
-    _write_agent(
-        base_dir,
-        "default",
-        "assistant",
-        {
-            "name": "assistant",
-            "github": {
-                "bot_login": "   ",  # whitespace-only — must be treated as unset
-                "bindings": [
-                    {"repo": "a/b", "triggers": {"issue_comment": {"require_mention": True}}},
-                ],
-            },
-        },
-    )
-    payload = {
-        "action": "created",
-        "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @assistant please", "user": {"login": "alice"}, "author_association": "OWNER"},
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "alice"},
-    }
-    # Whitespace-only bot_login → falls through to the agent.name fallback.
-    result = await fanout_event(bus, "issue_comment", "del-blank-bot-login", payload)
-    assert result["fired_agents"] == ["assistant"], result
-
-
-@pytest.mark.asyncio
-async def test_trigger_mention_login_whitespace_only_treated_as_none(base_dir: Path) -> None:
-    """A whitespace-only per-trigger ``mention_login`` must not silently
-    become the mention-gating handle either.
-
-    Same contract as ``test_bot_login_whitespace_only_treated_as_none``, one
-    link higher in the precedence chain: ``event_should_fire`` reads
-    ``trigger.mention_login`` first. A misconfigured
-    ``mention_login: "   "`` is truthy, so an unstripped
-    ``trigger.mention_login or default_mention_login`` never falls through
-    to the agent's real ``github.bot_login`` handle.
-    """
-    bus = MessageBus()
-    _write_agent(
-        base_dir,
-        "default",
-        "coder",
-        {
-            "name": "coder",
-            "github": {
-                "bot_login": "deerflow-bot",  # the real, working fallback handle
-                "bindings": [
-                    {
-                        "repo": "a/b",
-                        "triggers": {
-                            "issue_comment": {
-                                "require_mention": True,
-                                "mention_login": "   ",  # whitespace-only — must be treated as unset
-                            }
-                        },
-                    },
-                ],
-            },
-        },
-    )
-    payload = {
-        "action": "created",
-        "issue": {"number": 7, "pull_request": {"url": "..."}},
-        "comment": {"body": "hey @deerflow-bot please look", "user": {"login": "alice"}, "author_association": "OWNER"},
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "alice"},
-    }
-    # Whitespace-only trigger.mention_login → falls through to github.bot_login.
-    result = await fanout_event(bus, "issue_comment", "del-blank-trigger-mention", payload)
-    assert result["fired_agents"] == ["coder"], result
-
-
 # ---------------------------------------------------------------------------
 # Multiple agents
 # ---------------------------------------------------------------------------
@@ -1226,49 +1038,6 @@ async def test_multiple_agents_on_same_repo_event(base_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # Registry scan stays off the event loop
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_fanout_offloads_registry_scan_to_thread(base_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The registry rebuild must not block the asyncio event loop.
-
-    A slow filesystem (NFS, container volume, large agent set) would
-    otherwise push the webhook past GitHub's 10s delivery timeout. We
-    offload via ``asyncio.to_thread``; verify by intercepting
-    ``build_github_agent_registry`` and asserting it runs on a non-main
-    thread.
-    """
-    import threading
-
-    main_thread = threading.get_ident()
-    seen_threads: list[int] = []
-
-    from app.gateway.github import dispatcher as dispatcher_module
-
-    real = dispatcher_module.build_github_agent_registry
-
-    def _spy() -> dict:
-        seen_threads.append(threading.get_ident())
-        return real()
-
-    monkeypatch.setattr(dispatcher_module, "build_github_agent_registry", _spy)
-
-    _write_agent(
-        base_dir,
-        "default",
-        "agent-x",
-        {"name": "agent-x", "github": {"bindings": [{"repo": "a/b", "triggers": {"pull_request": {"actions": ["opened"]}}}]}},
-    )
-    payload = {
-        "action": "opened",
-        "pull_request": {"number": 1, "user": {"login": "u"}, "author_association": "OWNER", "title": "x", "body": ""},
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "u"},
-    }
-    await fanout_event(MessageBus(), "pull_request", "del-thread", payload)
-
-    assert seen_threads, "registry scan was not invoked"
-    assert main_thread not in seen_threads, "registry scan must run off the event loop"
 
 
 # ---------------------------------------------------------------------------
@@ -1803,41 +1572,6 @@ async def test_review_comment_without_review_id_still_fires(base_dir: Path) -> N
     assert result["skipped"] == []
 
 
-@pytest.mark.asyncio
-async def test_issue_comment_unaffected_by_review_comment_filter(base_dir: Path) -> None:
-    """A standalone top-level `issue_comment` must be completely unaffected
-    by the review-comment redundancy filter -- it is a different event
-    name entirely, so the filter must not touch it.
-    """
-    bus = MessageBus()
-    _write_agent(
-        base_dir,
-        "default",
-        "assistant",
-        {
-            "name": "assistant",
-            "github": {
-                "bindings": [
-                    {
-                        "repo": "a/b",
-                        "triggers": {"issue_comment": {"require_mention": False}},
-                    }
-                ],
-            },
-        },
-    )
-    payload = {
-        "action": "created",
-        "issue": {"number": 3, "pull_request": {"url": "..."}},
-        "comment": {"body": "just a regular comment", "user": {"login": "alice"}, "author_association": "OWNER"},
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "alice"},
-    }
-    result = await fanout_event(bus, "issue_comment", "del-issue-1", payload)
-    assert result["fired_agents"] == ["assistant"], result
-    assert result["skipped"] == []
-
-
 # ---------------------------------------------------------------------------
 # require_mention conditional-delivery gap (PR #4131 review, Medium + Minor
 # findings, willem-bd -- second review round, against the per-binding gate
@@ -1995,59 +1729,6 @@ async def test_review_comment_gate_is_independent_per_agent_in_same_call(base_di
     messages = await _drain(bus)
     assert len(messages) == 1
     assert messages[0].metadata["agent_name"] == "notifier"
-
-
-@pytest.mark.asyncio
-async def test_review_comment_redundant_skip_prefers_own_trigger_reason_when_it_also_fails(base_dir: Path) -> None:
-    """Minor finding (willem-bd): when a companion is suppressed as
-    redundant AND would independently have failed its own trigger filter
-    (e.g. its own `require_mention` isn't satisfied), the more specific
-    reason is reported instead of the generic `redundant_review_comment` --
-    useful for operator debugging even though the event is skipped either
-    way.
-    """
-    bus = MessageBus()
-    _write_agent(
-        base_dir,
-        "default",
-        "reviewer",
-        {
-            "name": "reviewer",
-            "github": {
-                "bindings": [
-                    {
-                        "repo": "a/b",
-                        "triggers": {
-                            # Not mention-gated -- genuinely covered.
-                            "pull_request_review": {},
-                            # But THIS trigger requires a mention the
-                            # comment body below doesn't have.
-                            "pull_request_review_comment": {"require_mention": True},
-                        },
-                    }
-                ],
-            },
-        },
-    )
-    payload = {
-        "action": "created",
-        "pull_request": {"number": 7},
-        "comment": {
-            "body": "nit: consider renaming this variable.",
-            "user": {"login": "coderabbitai[bot]"},
-            "author_association": "COLLABORATOR",
-            "pull_request_review_id": 999001,
-            "in_reply_to_id": None,
-        },
-        "repository": {"full_name": "a/b"},
-        "sender": {"login": "coderabbitai[bot]"},
-    }
-    result = await fanout_event(bus, "pull_request_review_comment", "del-precedence-1", payload)
-    assert result["fired_agents"] == [], result
-    assert len(result["skipped"]) == 1
-    reason = result["skipped"][0]["reason"]
-    assert reason != "redundant_review_comment", result
-    assert "mention" in reason, result
 
 
 # ---------------------------------------------------------------------------

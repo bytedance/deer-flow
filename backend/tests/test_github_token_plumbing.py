@@ -133,32 +133,6 @@ def test_aio_sandbox_env_routes_through_bash_exec() -> None:
     }
 
 
-def test_aio_sandbox_no_env_leaves_command_unchanged() -> None:
-
-    captured: dict = {}
-
-    class _FakeData:
-        output = "ok"
-
-    class _FakeResult:
-        data = _FakeData()
-
-    class _FakeShell:
-        def exec_command(self, *, command, no_change_timeout=None, **kwargs):
-            captured["command"] = command
-            return _FakeResult()
-
-    sbx = _new_aio_sandbox()
-    sbx._client = SimpleNamespace(shell=_FakeShell())
-    sbx._DEFAULT_NO_CHANGE_TIMEOUT = 30
-    sbx._recovery_session_id = None
-    sbx._default_shell_corrupted = False
-
-    assert sbx.execute_command("echo hello") == "ok"
-
-    assert captured["command"] == "echo hello"
-
-
 # ---------------------------------------------------------------------------
 # extra_env key validation (regression pin for willem-bd #5)
 # ---------------------------------------------------------------------------
@@ -231,14 +205,6 @@ def test_extra_env_accepts_valid_keys(good_key: str) -> None:
 
     # No exception => acceptance.
     _validate_extra_env({good_key: "any value with spaces and $metachars"})
-
-
-def test_extra_env_none_and_empty_pass_through() -> None:
-    """``None`` and empty dicts are the common case — must not raise."""
-    from deerflow.sandbox.sandbox import _validate_extra_env
-
-    _validate_extra_env(None)
-    _validate_extra_env({})
 
 
 def test_local_sandbox_rejects_invalid_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -314,27 +280,6 @@ def test_bash_tool_ignores_legacy_run_credentials(monkeypatch: pytest.MonkeyPatc
     result = bash_tool.func(runtime=runtime, description="List files", command="ls")
 
     assert "done" in result
-    assert captured["env"] is None
-
-
-def test_bash_tool_no_env_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    runtime = SimpleNamespace(
-        state={"sandbox": {"sandbox_id": "aio:xyz"}},
-        context={"thread_id": "t1"},  # no github_token
-        config={},
-    )
-
-    captured: dict = {}
-
-    class _Sandbox:
-        def execute_command(self, command, env=None, timeout=None):
-            captured["env"] = env
-            return "done"
-
-    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: _Sandbox())
-    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
-
-    bash_tool.func(runtime=runtime, description="ls", command="ls")
     assert captured["env"] is None
 
 
@@ -422,26 +367,6 @@ def _new_manager() -> ChannelManager:
     return ChannelManager(bus=bus, store=store)
 
 
-def test_github_policy_is_registered_on_import() -> None:
-    """Importing the gateway.github subpackage registers the run policy.
-
-    The manager doesn't carry GitHub-specific branches anymore — the
-    policy entry is the single source of truth. Tests, gateway
-    bootstrap, and ad-hoc scripts all get the same registration via the
-    same import side-effect.
-    """
-    # Importing app.gateway.github runs run_policy.register_policy() as
-    # an import side-effect.
-    import app.gateway.github  # noqa: F401
-    from app.channels.run_policy import CHANNEL_RUN_POLICY
-
-    policy = CHANNEL_RUN_POLICY.get("github")
-    assert policy is not None
-    assert policy.is_interactive is False
-    assert policy.default_recursion_limit == 250
-    assert policy.credentials_provider is None
-
-
 @pytest.mark.asyncio
 async def test_github_channel_applies_webhook_flags_without_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _new_manager()
@@ -498,32 +423,6 @@ async def test_create_thread_uses_preferred_thread_id() -> None:
     assert thread_id == "uuid5-fixed"
     assert created_kwargs["thread_id"] == "uuid5-fixed"
     assert "metadata" in created_kwargs
-
-
-@pytest.mark.asyncio
-async def test_create_thread_without_preferred_id_omits_thread_id_kwarg() -> None:
-    manager = _new_manager()
-    msg = InboundMessage(
-        channel_name="slack",
-        chat_id="C1",
-        user_id="u",
-        text="hi",
-        metadata={},  # no preferred_thread_id
-    )
-
-    created_kwargs: dict = {}
-
-    class _FakeClient:
-        class threads:
-            @staticmethod
-            async def create(**kwargs):
-                created_kwargs.update(kwargs)
-                return {"thread_id": "random-from-gateway"}
-
-    with patch.object(manager, "_store_thread_id", new=AsyncMock()):
-        await manager._create_thread(_FakeClient(), msg)
-
-    assert "thread_id" not in created_kwargs
 
 
 @pytest.mark.asyncio

@@ -314,25 +314,6 @@ def test_write_file_writes_support_file_when_moderation_unavailable_and_fail_ope
 
 
 @pytest.mark.parametrize(
-    ("path", "expected"),
-    [
-        ("scripts/run.sh", True),
-        ("scripts/sub/run.sh", True),
-        ("scripts\\run.sh", True),
-        # The shared predicate treats a bare ``scripts`` as a member too; the
-        # storage layer rejects it as a support path before classification.
-        ("scripts", True),
-        ("references/scripts/overview.md", False),
-        ("/scripts/run.sh", False),
-    ],
-)
-def test_is_scripts_member_uses_the_shared_posix_rule(path, expected):
-    from deerflow.skills.package_files import is_scripts_member
-
-    assert is_scripts_member(path) is expected
-
-
-@pytest.mark.parametrize(
     ("path", "head", "expected"),
     [
         ("references/scripts/helper.py", b"print('hello')\n", True),

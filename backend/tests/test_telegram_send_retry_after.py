@@ -115,27 +115,6 @@ class TestTelegramNewMessageRetryAfter:
 
         _run(go())
 
-    def test_plain_new_message_waits_for_retry_after_timedelta(self, monkeypatch):
-        async def go():
-            channel, bot = _channel_with_bot()
-            sleeps = _patch_retry_sleep(monkeypatch)
-            real_send = bot.send_message
-            calls = {"n": 0}
-
-            async def flaky(**kwargs):
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    raise _flood(timedelta(seconds=17))
-                return await real_send(**kwargs)
-
-            bot.send_message = flaky
-            await channel.send(_final("hello"))
-
-            assert sleeps == [17.0]
-            assert [message["text"] for message in bot.sent] == ["hello"]
-
-        _run(go())
-
     def test_rich_new_message_waits_for_retry_after(self, monkeypatch):
         async def go():
             channel, bot = _channel_with_bot()

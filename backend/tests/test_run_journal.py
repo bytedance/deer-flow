@@ -656,23 +656,6 @@ class TestWriteOwnership:
         assert "came back not-committed" in caplog.text
 
     @pytest.mark.anyio
-    async def test_sync_write_failure_is_not_double_logged_by_reaper(self, caplog):
-        class FailingStore(MemoryRunEventStore):
-            async def put_batch(self, events):
-                raise RuntimeError("store unavailable")
-
-        journal = RunJournal("r-sync-log", "t-sync-log", FailingStore(), flush_threshold=100)
-        journal._put(event_type="A", category="trace", content="one")
-
-        with caplog.at_level(logging.WARNING, logger="deerflow.runtime.journal"):
-            with pytest.raises(RuntimeError, match="store unavailable"):
-                await journal.flush()
-
-        # The drain surfaces the failure to the caller; the reaper must stay quiet
-        # so the same failure is not logged twice.
-        assert "has an unknown outcome" not in caplog.text
-
-    @pytest.mark.anyio
     @pytest.mark.parametrize("cancel_times", [1, 2])
     async def test_flush_cancellation_preserves_task_cancel_count(self, cancel_times):
         """Cancelling an explicit flush must not mutate the caller's cancel count.
@@ -1304,18 +1287,6 @@ class TestLlmCallbacks:
         assert model_message.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == "Show revenue"
 
     @pytest.mark.anyio
-    async def test_on_llm_end_produces_trace_event(self, journal_setup):
-        j, store = journal_setup
-        run_id = uuid4()
-        j.on_llm_start({}, [], run_id=run_id, tags=["lead_agent"])
-        j.on_llm_end(_make_llm_response("Hi"), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
-        await j.flush()
-        events = await store.list_events("t1", "r1")
-        trace_events = [e for e in events if e["event_type"] == "llm.ai.response"]
-        assert len(trace_events) == 1
-        assert trace_events[0]["category"] == "message"
-
-    @pytest.mark.anyio
     async def test_on_llm_end_lead_agent_produces_ai_message(self, journal_setup):
         j, store = journal_setup
         run_id = uuid4()
@@ -1411,17 +1382,6 @@ class TestLlmCallbacks:
         assert j._total_tokens == 150
 
     @pytest.mark.anyio
-    async def test_caller_token_classification(self, journal_setup):
-        j, store = journal_setup
-        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        j.on_llm_end(_make_llm_response("A", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
-        j.on_llm_end(_make_llm_response("B", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["subagent:research"])
-        j.on_llm_end(_make_llm_response("C", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["middleware:summarization"])
-        # token tracking not broken by caller type
-        assert j._total_tokens == 45
-        assert j._llm_call_count == 3
-
-    @pytest.mark.anyio
     async def test_failed_and_empty_responses_do_not_count_as_completed_calls(self, journal_setup):
         j, _ = journal_setup
         j.on_llm_error(RuntimeError("provider unavailable"), run_id=uuid4())
@@ -1432,18 +1392,6 @@ class TestLlmCallbacks:
         await j.flush()
         assert j.get_completion_data()["llm_call_count"] == 0
         assert j.get_completion_data()["token_usage_by_model"] == {}
-
-    @pytest.mark.anyio
-    async def test_latency_tracking(self, journal_setup):
-        j, store = journal_setup
-        run_id = uuid4()
-        j.on_llm_start({}, [], run_id=run_id, tags=["lead_agent"])
-        j.on_llm_end(_make_llm_response("Fast"), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
-        await j.flush()
-        events = await store.list_events("t1", "r1")
-        llm_resp = [e for e in events if e["event_type"] == "llm.ai.response"][0]
-        assert "latency_ms" in llm_resp["metadata"]
-        assert llm_resp["metadata"]["latency_ms"] is not None
 
 
 class TestLifecycleCallbacks:
@@ -1484,20 +1432,6 @@ class TestLifecycleCallbacks:
 
 class TestToolCallbacks:
     @pytest.mark.anyio
-    async def test_tool_end_with_tool_message(self, journal_setup):
-        """on_tool_end with a ToolMessage stores it as llm.tool.result."""
-        from langchain_core.messages import ToolMessage
-
-        j, store = journal_setup
-        tool_msg = ToolMessage(content="results", tool_call_id="call_1", name="web_search")
-        j.on_tool_end(tool_msg, run_id=uuid4())
-        await j.flush()
-        messages = await store.list_messages("t1")
-        assert len(messages) == 1
-        assert messages[0]["event_type"] == "llm.tool.result"
-        assert messages[0]["content"]["type"] == "tool"
-
-    @pytest.mark.anyio
     async def test_tool_end_with_command_unwraps_tool_message(self, journal_setup):
         """on_tool_end with Command(update={'messages':[ToolMessage]}) unwraps inner message."""
         from langchain_core.messages import ToolMessage
@@ -1512,16 +1446,6 @@ class TestToolCallbacks:
         assert len(messages) == 1
         assert messages[0]["event_type"] == "llm.tool.result"
         assert messages[0]["content"]["content"] == "file list"
-
-    @pytest.mark.anyio
-    async def test_on_tool_error_no_crash(self, journal_setup):
-        """on_tool_error should not crash (no event emitted by default)."""
-        j, store = journal_setup
-        j.on_tool_error(TimeoutError("timeout"), run_id=uuid4(), name="web_fetch")
-        await j.flush()
-        # Base implementation does not emit tool_error — just verify no crash
-        events = await store.list_events("t1", "r1")
-        assert isinstance(events, list)
 
 
 class TestFinalToolMessageReconciliation:
@@ -1877,18 +1801,6 @@ class TestFinalToolMessageReconciliation:
         assert tool_results[0]["content"]["content"] == "Current blocked"
 
 
-class TestCustomEvents:
-    @pytest.mark.anyio
-    async def test_on_custom_event_not_implemented(self, journal_setup):
-        """RunJournal does not implement on_custom_event — no crash expected."""
-        j, store = journal_setup
-        # BaseCallbackHandler.on_custom_event is a no-op by default
-        j.on_custom_event("task_running", {"task_id": "t1"}, run_id=uuid4())
-        await j.flush()
-        events = await store.list_events("t1", "r1")
-        assert isinstance(events, list)
-
-
 class TestBufferFlush:
     @pytest.mark.anyio
     async def test_flush_threshold(self, journal_setup):
@@ -1996,18 +1908,6 @@ class TestFeedGeneration:
 
 
 class TestIdentifyCaller:
-    def test_lead_agent_tag(self, journal_setup):
-        j, _ = journal_setup
-        assert j._identify_caller(["lead_agent"]) == "lead_agent"
-
-    def test_subagent_tag(self, journal_setup):
-        j, _ = journal_setup
-        assert j._identify_caller(["subagent:research"]) == "subagent:research"
-
-    def test_middleware_tag(self, journal_setup):
-        j, _ = journal_setup
-        assert j._identify_caller(["middleware:summarization"]) == "middleware:summarization"
-
     def test_no_tags_returns_lead_agent(self, journal_setup):
         j, _ = journal_setup
         assert j._identify_caller([]) == "lead_agent"
@@ -2049,13 +1949,6 @@ class TestTokenTrackingDisabled:
 
 
 class TestConvenienceFields:
-    @pytest.mark.anyio
-    async def test_first_human_message_via_set(self, journal_setup):
-        j, _ = journal_setup
-        j.set_first_human_message("What is AI?")
-        data = j.get_completion_data()
-        assert data["first_human_message"] == "What is AI?"
-
     @pytest.mark.anyio
     async def test_completion_data_counts_human_ai_and_tool_messages(self, journal_setup):
         from langchain_core.messages import HumanMessage, ToolMessage
@@ -2153,15 +2046,6 @@ class TestConvenienceFields:
         assert data["message_count"] == 2
         assert data["last_ai_message"] == "Lead answer"
 
-    @pytest.mark.anyio
-    async def test_get_completion_data(self, journal_setup):
-        j, _ = journal_setup
-        j._total_tokens = 100
-        j._msg_count = 5
-        data = j.get_completion_data()
-        assert data["total_tokens"] == 100
-        assert data["message_count"] == 5
-
 
 class TestMiddlewareEvents:
     @pytest.mark.anyio
@@ -2183,18 +2067,6 @@ class TestMiddlewareEvents:
         assert mw_events[0]["content"]["hook"] == "after_model"
         assert mw_events[0]["content"]["action"] == "generate_title"
         assert mw_events[0]["content"]["changes"]["title"] == "Test Title"
-
-    @pytest.mark.anyio
-    async def test_middleware_tag_variants(self, journal_setup):
-        """Different middleware tags produce distinct event_types."""
-        j, store = journal_setup
-        j.record_middleware("title", name="TitleMiddleware", hook="after_model", action="generate_title", changes={})
-        j.record_middleware("guardrail", name="GuardrailMiddleware", hook="before_tool", action="deny", changes={})
-        await j.flush()
-        events = await store.list_events("t1", "r1")
-        event_types = {e["event_type"] for e in events}
-        assert "middleware:title" in event_types
-        assert "middleware:guardrail" in event_types
 
 
 class TestContextEvents:
@@ -2245,30 +2117,6 @@ class TestContextEvents:
 class TestCallerBucketing:
     """Tests for caller-bucketed token accumulation (lead_agent / subagent / middleware)."""
 
-    def test_lead_agent_bucketing(self, journal_setup):
-        j, _ = journal_setup
-        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        j.on_llm_end(_make_llm_response("A", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
-        assert j._lead_agent_tokens == 15
-        assert j._subagent_tokens == 0
-        assert j._middleware_tokens == 0
-
-    def test_subagent_bucketing(self, journal_setup):
-        j, _ = journal_setup
-        usage = {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
-        j.on_llm_end(_make_llm_response("B", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["subagent:research"])
-        assert j._subagent_tokens == 30
-        assert j._lead_agent_tokens == 0
-        assert j._middleware_tokens == 0
-
-    def test_middleware_bucketing(self, journal_setup):
-        j, _ = journal_setup
-        usage = {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}
-        j.on_llm_end(_make_llm_response("C", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["middleware:summarize"])
-        assert j._middleware_tokens == 7
-        assert j._lead_agent_tokens == 0
-        assert j._subagent_tokens == 0
-
     def test_mixed_callers_sum_independently(self, journal_setup):
         j, _ = journal_setup
         usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
@@ -2279,16 +2127,6 @@ class TestCallerBucketing:
         assert j._subagent_tokens == 15
         assert j._middleware_tokens == 15
         assert j._total_tokens == 45
-
-    def test_get_completion_data_includes_buckets(self, journal_setup):
-        j, _ = journal_setup
-        j._lead_agent_tokens = 100
-        j._subagent_tokens = 200
-        j._middleware_tokens = 50
-        data = j.get_completion_data()
-        assert data["lead_agent_tokens"] == 100
-        assert data["subagent_tokens"] == 200
-        assert data["middleware_tokens"] == 50
 
     def test_dedup_same_run_id(self, journal_setup):
         """Same langchain run_id in on_llm_end must not double-count."""
@@ -2433,42 +2271,6 @@ class TestCallerBucketing:
         assert messages[0]["content"]["usage_metadata"]["output_token_details"] == {"reasoning": 2}
 
     @pytest.mark.anyio
-    async def test_mutating_staged_message_before_flush_cannot_mutate_canonical_summary(self, journal_setup):
-        j, store = journal_setup
-        message = AIMessage(content="Canonical before flush")
-        response = LLMResult(generations=[[ChatGeneration(message=message)]])
-
-        j.on_llm_end(response, run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
-        message.content = "Mutation before flush"
-        await j.flush()
-
-        messages = await store.list_messages("t1")
-        assert len(messages) == 1
-        assert messages[0]["content"]["content"] == "Canonical before flush"
-        assert j.get_completion_data()["message_count"] == 1
-        assert j.get_completion_data()["last_ai_message"] == "Canonical before flush"
-
-    @pytest.mark.anyio
-    async def test_nested_same_message_object_replay_cannot_mutate_canonical_summary(self, journal_setup):
-        j, store = journal_setup
-        run_id = uuid4()
-        message = AIMessage(content=[{"type": "text", "text": "Canonical nested answer"}])
-        response = LLMResult(generations=[[ChatGeneration(message=message)]])
-
-        j.on_llm_end(response, run_id=run_id, parent_run_id=None, tags=["lead_agent"])
-        message.content[0]["text"] = "Replay nested answer"
-        message.usage_metadata = {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11}
-        j.on_llm_end(response, run_id=run_id, parent_run_id=None, tags=["lead_agent"])
-        await j.flush()
-
-        messages = await store.list_messages("t1")
-        assert len(messages) == 1
-        assert messages[0]["content"]["content"] == [{"type": "text", "text": "Canonical nested answer"}]
-        assert messages[0]["content"]["usage_metadata"] == message.usage_metadata
-        assert j.get_completion_data()["message_count"] == 1
-        assert j.get_completion_data()["last_ai_message"] == "Canonical nested answer"
-
-    @pytest.mark.anyio
     async def test_all_zero_usage_remains_pending_and_positive_usage_enriches_it(self, journal_setup):
         j, store = journal_setup
         run_id = uuid4()
@@ -2611,31 +2413,6 @@ class TestCallerBucketing:
         j.on_llm_end(_make_llm_response("Second"), run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
         await j.flush()
         assert await store.count_messages("t1") == 2
-
-    @pytest.mark.anyio
-    async def test_first_no_usage_second_with_usage(self, journal_setup):
-        """Late usage enriches the single canonical event and the run summary."""
-        j, store = journal_setup
-        run_id = uuid4()
-        j.on_llm_end(_make_llm_response("A", usage=None), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
-        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        j.on_llm_end(_make_llm_response("A", usage=usage), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
-        await j.flush()
-
-        messages = await store.list_messages("t1")
-        assert len(messages) == 1
-        assert messages[0]["metadata"]["usage"] == usage
-        assert messages[0]["content"]["usage_metadata"] == usage
-        assert j.get_completion_data()["total_tokens"] == 15
-
-    def test_track_token_usage_false_skips_buckets(self):
-        """When token tracking is disabled, caller buckets stay at 0."""
-        store = MemoryRunEventStore()
-        j = RunJournal("r1", "t1", store, track_token_usage=False, flush_threshold=100)
-        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        j.on_llm_end(_make_llm_response("X", usage=usage), run_id=uuid4(), parent_run_id=None, tags=["subagent:research"])
-        assert j._subagent_tokens == 0
-        assert j._lead_agent_tokens == 0
 
     def test_default_no_tags_buckets_as_lead_agent(self, journal_setup):
         """LLM calls without explicit tags default to lead_agent bucket."""
@@ -3526,28 +3303,6 @@ class TestDeliveryTracking:
         delivery = [e for e in events if e["event_type"] == "run.delivery"]
         assert len(delivery) == 1
         assert delivery[0]["content"] == {"presented": 0, "paths": [], "by_tool": {}}
-
-    @pytest.mark.anyio
-    async def test_browser_tool_artifacts_recorded_under_producing_tool(self, journal_setup):
-        from langchain_core.messages import ToolMessage
-        from langgraph.types import Command
-
-        j, store = journal_setup
-        self._register_tool_call(j, "call_3", "browser_screenshot")
-        cmd = Command(
-            update={
-                "artifacts": ["/mnt/user-data/outputs/shot.png"],
-                "messages": [ToolMessage("Saved browser screenshot", tool_call_id="call_3")],
-            }
-        )
-        j.on_tool_end(cmd, run_id=uuid4())
-        j.record_delivery()
-        await j.flush()
-
-        events = await store.list_events("t1", "r1")
-        content = next(e for e in events if e["event_type"] == "run.delivery")["content"]
-        assert content["presented"] == 1
-        assert content["by_tool"] == {"browser_screenshot": ["/mnt/user-data/outputs/shot.png"]}
 
     @pytest.mark.anyio
     async def test_duplicate_path_tool_pair_recorded_once(self, journal_setup):

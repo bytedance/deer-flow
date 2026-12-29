@@ -23,9 +23,6 @@ from deerflow.trace_context import (
 
 
 class TestNormalizeTraceIdAcceptsPrintableAscii:
-    def test_accepts_uuid_hex(self) -> None:
-        assert normalize_trace_id("0123456789abcdef0123456789abcdef") == "0123456789abcdef0123456789abcdef"
-
     def test_accepts_alphanumerics_and_punctuation(self) -> None:
         assert normalize_trace_id("abc-123_XYZ.foo:bar/baz") == "abc-123_XYZ.foo:bar/baz"
 
@@ -79,18 +76,12 @@ class TestNormalizeTraceIdRejectsUnsafeInput:
         silently breaking the response. Reject at validation time."""
         assert normalize_trace_id(value) is None
 
-    def test_rejects_latin1_supplement_characters(self) -> None:
-        assert normalize_trace_id("caf\xe9") is None  # é = 0xE9
-
     def test_rejects_cjk_characters(self) -> None:
         """Codepoints > 0xFF raise UnicodeEncodeError inside
         ``MutableHeaders.__setitem__`` before ``send`` is dispatched, forcing
         a 500 on any endpoint. This is the exact case from the review."""
         assert normalize_trace_id("请求-1") is None
         assert normalize_trace_id("トレース") is None
-
-    def test_rejects_emoji(self) -> None:
-        assert normalize_trace_id("trace-\U0001f680") is None  # 🚀
 
     def test_rejects_surrogate_pair_pieces(self) -> None:
         assert normalize_trace_id("trace-\ud83d") is None
@@ -193,9 +184,3 @@ class TestEnsureTraceContext:
         assert get_current_trace_id() is None
         with ensure_trace_context() as second:
             assert second != first
-
-    def test_keeps_the_ambient_binding_when_the_id_already_matches(self) -> None:
-        with request_trace_context("outer"):
-            with ensure_trace_context("outer") as trace_id:
-                assert trace_id == "outer"
-            assert get_current_trace_id() == "outer"

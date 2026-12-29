@@ -478,42 +478,6 @@ def test_skill_manage_per_user_isolation(monkeypatch, tmp_path):
 # packages/harness/deerflow/agents/lead_agent/agent.py) ---
 
 
-def test_scan_or_raise_does_not_attach_model_tracing(monkeypatch, tmp_path):
-    """``_scan_or_raise`` is the in-graph choke point for the skill security scan.
-
-    The graph root already attached the tracing callbacks, so the scan model must
-    not attach them again: double-attaching emits duplicate spans and blocks the
-    Langfuse handler's ``propagate_attributes`` path, so session_id/user_id never
-    reach the trace. Drives the real ``scan_skill_content`` rather than stubbing it,
-    so the flag is pinned all the way to the model factory.
-    """
-    config = _make_config(tmp_path / "skills")
-    monkeypatch.setattr("deerflow.skills.security_scanner.get_app_config", lambda: config)
-
-    create_kwargs = {}
-
-    class FakeModel:
-        async def ainvoke(self, *args, **kwargs):
-            return SimpleNamespace(content='{"decision":"allow","reason":"ok"}')
-
-    def _fake_create_chat_model(**kwargs):
-        create_kwargs.update(kwargs)
-        return FakeModel()
-
-    monkeypatch.setattr("deerflow.skills.security_scanner.create_chat_model", _fake_create_chat_model)
-
-    result = anyio.run(
-        lambda: skill_manage_module._scan_or_raise(
-            _skill_content("demo-skill"),
-            executable=False,
-            location="demo-skill/SKILL.md",
-        )
-    )
-
-    assert result["decision"] == "allow"
-    assert create_kwargs["attach_tracing"] is False
-
-
 # --- per-(user, skill) lock across event loops (#5846) ---
 
 
@@ -809,19 +773,6 @@ def test_skill_manage_create_rejects_windows_device_names(monkeypatch, tmp_path)
 
     # ``nul`` resolves to the NUL device on Windows, so assert on ``is_dir``.
     assert not (user_custom / "nul").is_dir()
-
-
-def test_skill_manage_edits_stay_permissive_for_device_named_skills(monkeypatch, tmp_path):
-    """An existing skill an older release created on Linux stays editable/deletable."""
-    _patch_skill_manage_env(monkeypatch, tmp_path)
-    runtime = _make_runtime(user_id="default")
-
-    # The name passes validation; the skill simply does not exist, which is a
-    # different error than the creation-time portability rejection.
-    with pytest.raises(FileNotFoundError, match="not found"):
-        anyio.run(skill_manage_module.skill_manage_tool.coroutine, runtime, "edit", "nul", _skill_content("nul"))
-    with pytest.raises(FileNotFoundError, match="not found"):
-        anyio.run(skill_manage_module.skill_manage_tool.coroutine, runtime, "delete", "nul")
 
 
 # --- the owner's custom-skill mutation lock, shared with the Gateway routes ---

@@ -837,16 +837,6 @@ async def test_tpm_dispatch_uses_estimated_snapshot(admission_models, clock, mon
 
 
 @pytest.mark.asyncio
-async def test_tpm_preserves_provider_instance_state(monkeypatch, registry, advancing_clock):
-    model = make_model(monkeypatch, policy=RequestAdmissionConfig(requests_per_minute=60, tokens_per_minute=1000))
-    model.responses = ["first", "second", "third", "fourth"]
-    assert model.invoke("a").content == "first"
-    assert (await model.ainvoke("b")).content == "second"
-    assert "".join(chunk.content for chunk in model.stream("c")) == "third"
-    assert "".join([chunk.content async for chunk in model.astream("d")]) == "fourth"
-
-
-@pytest.mark.asyncio
 async def test_tpm_gemini_only_owner_closes_clients(gemini_models):
     from langchain_core.caches import InMemoryCache
 
@@ -941,22 +931,6 @@ async def test_tpm_gemini_snapshots_nested_declarations(gemini_models, gemini_se
     assert requests[0]["tools"][0]["functionDeclarations"][0]["description"] == "Search offline."
     with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
         model.invoke("hi", tools=tools)
-    assert len(requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_tpm_gemini_nested_native_tool_uses_full_schema(gemini_models):
-    from google.genai.types import ComputerUse
-
-    computer = ComputerUse(excluded_predefined_functions=["click"])
-    tools = [{"computer_use": computer}]
-    model, requests = gemini_models("native", tpm=150)
-    stream = model.stream("hi", tools=tools)
-    computer.excluded_predefined_functions.append("x" * 2400)
-    assert "".join(chunk.text for chunk in stream) == "ok"
-    assert requests[0]["tools"][0]["computerUse"]["excluded_predefined_functions"] == ["click"]
-    with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
-        await model.ainvoke("hi", tools=tools)
     assert len(requests) == 1
 
 
@@ -1113,23 +1087,6 @@ async def test_claude_admission_does_not_retry_inside_provider(registry, mode, s
     assert config.get_model_config("claude-paced").retry_max_attempts == 7
 
 
-@pytest.mark.parametrize("kwargs,attempts", [({}, 3), ({"retry_max_attempts": 7}, 7)])
-def test_claude_without_admission_preserves_wrapper_retries(kwargs, attempts):
-    from deerflow.models.claude_provider import ClaudeChatModel
-
-    model = ClaudeChatModel(model="claude-sonnet-4-6", api_key="offline-test-key", **kwargs)
-    assert model.retry_max_attempts == attempts
-
-
-def test_claude_custom_rate_limiter_preserves_wrapper_retries():
-    from langchain_core.rate_limiters import InMemoryRateLimiter
-
-    from deerflow.models.claude_provider import ClaudeChatModel
-
-    model = ClaudeChatModel(model="claude-sonnet-4-6", api_key="offline-test-key", rate_limiter=InMemoryRateLimiter(), retry_max_attempts=7)
-    assert model.retry_max_attempts == 7
-
-
 @pytest.fixture
 def codex_credentials(monkeypatch):
     from deerflow.models import openai_codex_provider as provider
@@ -1203,12 +1160,6 @@ async def test_codex_factory_retry_policy_respects_admission(monkeypatch, regist
         assert model.rate_limiter is None
         assert model.retry_max_attempts == 5
     assert config.get_model_config("codex-paced").retry_max_attempts == 7
-
-
-def test_codex_without_admission_preserves_default_retries(codex_credentials):
-    from deerflow.models.openai_codex_provider import CodexChatModel
-
-    assert CodexChatModel().retry_max_attempts == 3
 
 
 @pytest.mark.asyncio

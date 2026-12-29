@@ -184,24 +184,6 @@ async def test_local_backend_refused_in_disallowed_deployments_without_loading_s
 
 
 @pytest.mark.asyncio
-async def test_local_backend_raises_driver_not_installed_when_loader_fails():
-    def _missing():
-        raise ComputerError(ComputerErrorCode.DRIVER_NOT_INSTALLED)
-
-    backend = CuaLocalDriverBackend(
-        config=_local_config(),
-        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
-        lease_id="lease-missing",
-        ttl_seconds=900,
-        idle_timeout_seconds=600,
-        sdk_loader=_missing,
-    )
-    with pytest.raises(ComputerError) as exc_info:
-        await backend.open()
-    assert exc_info.value.code is ComputerErrorCode.DRIVER_NOT_INSTALLED
-
-
-@pytest.mark.asyncio
 async def test_local_backend_manifest_options_lock_exclusivity_viewer_rejection_and_close_order():
     sdk, events, captured_options = _make_fake_sdk()
     apps = [

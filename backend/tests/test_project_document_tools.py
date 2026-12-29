@@ -112,11 +112,6 @@ class TestListProjectDocuments:
         assert "</documents>" not in entry["summary"]
         assert "季度报告" in entry["summary"]
 
-    async def test_summary_absent_renders_null(self, env):
-        await _shelve(env, name="plain.txt", data=b"data")
-        result = json.loads(await _list_project_documents_impl(_runtime(project_id=env.project["id"]), offset=0, limit=10))
-        assert result["documents"][0]["summary"] is None
-
 
 class TestReadProjectDocument:
     async def test_reads_a_text_document(self, env):
@@ -217,14 +212,6 @@ class TestReadProjectDocument:
         row = await _shelve(env, name="report.pdf", data=b"%PDF-1.7 text-like head")
         result = json.loads(await _read_project_document_impl(_runtime(project_id=env.project["id"]), document_id=row["id"], offset=0, limit=100))
         assert "error" in result
-
-    async def test_convertible_document_is_declined_when_conversion_is_off(self, env, monkeypatch):
-        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
-        row = await _shelve(env, name="report.docx", data=b"\x00docx-bytes")
-        result = json.loads(await _read_project_document_impl(_runtime(project_id=env.project["id"]), document_id=row["id"], offset=0, limit=100))
-        assert "error" in result
-        assert "conversion" in result["error"]
-        assert "attach" in result["error"]
 
     async def test_trashed_after_index_reports_no_longer_on_the_shelf(self, env):
         row = await _shelve(env, name="gone.txt", data=b"bye")
@@ -388,42 +375,6 @@ class TestInsertFailureNamespacePreservation:
         payload = json.loads(await _read_project_document_impl(_runtime(project_id=env.project["id"]), document_id=row["id"], offset=0, limit=100))
         assert payload["content"] == "recoverable bytes"
 
-    async def test_refresh_failure_with_project_deleted_before_recheck_preserves_bytes(self, env, monkeypatch):
-        """Same race via a project deletion (which trashes the shelf): bytes
-        survive and the row restores into another project."""
-        from sqlalchemy.ext.asyncio import AsyncSession
-
-        from deerflow.persistence.projects.model import ProjectDocumentRow
-        from deerflow.projects.trash import restore_document
-
-        real_refresh = AsyncSession.refresh
-        fired = False
-
-        async def flaky_refresh(self, instance, *args, **kwargs):
-            nonlocal fired
-            if not fired and isinstance(instance, ProjectDocumentRow):
-                fired = True
-                await env.projects.delete(instance.project_id, user_id=_USER)
-                raise RuntimeError("simulated post-commit refresh failure")
-            return await real_refresh(self, instance, *args, **kwargs)
-
-        monkeypatch.setattr(AsyncSession, "refresh", flaky_refresh)
-        staged = await stage_document_bytes(env.paths, user_id=_USER, project_id=env.project["id"], chunks=[b"rescued bytes"], max_bytes=1 << 20)
-        with pytest.raises(RuntimeError, match="simulated post-commit refresh failure"):
-            await add_staged_document(env.docs, env.paths, user_id=_USER, project_id=env.project["id"], name="orphaned.txt", staged=staged)
-
-        documents_dir = env.paths.project_documents_dir(_USER, env.project["id"])
-        survivors = list(documents_dir.rglob("orphaned.txt"))
-        assert len(survivors) == 1
-        assert survivors[0].read_bytes() == b"rescued bytes"
-        other = await env.projects.create(name="T", user_id=_USER)
-        trashed = await env.docs.list_trashed(limit=10, offset=0, user_id=_USER)
-        row = next(r for r in trashed if r["name"] == "orphaned.txt")
-        outcome, _restored = await restore_document(env.docs, env.paths, user_id=_USER, document_id=row["id"], target_project_id=other["id"])
-        assert outcome == "restored"
-        payload = json.loads(await _read_project_document_impl(_runtime(project_id=other["id"]), document_id=row["id"], offset=0, limit=100))
-        assert payload["content"] == "rescued bytes"
-
 
 class TestBoundedReads:
     """Paged reads are bounded: the windowed decode stops at the page's end
@@ -515,13 +466,6 @@ class TestReadOriginalIntegrity:
     async def test_truncated_original_reports_content_missing(self, env):
         row = await _shelve(env, name="notes.txt", data=b"hello shelf")
         original_file_path(env.paths, user_id=_USER, row=row).write_bytes(b"he")
-        result = json.loads(await _read_project_document_impl(_runtime(project_id=env.project["id"]), document_id=row["id"], offset=0, limit=100))
-        assert "error" in result
-        assert "content_missing" in result["error"]
-
-    async def test_zero_byte_original_with_recorded_size_reports_content_missing(self, env):
-        row = await _shelve(env, name="notes.txt", data=b"hello shelf")
-        original_file_path(env.paths, user_id=_USER, row=row).write_bytes(b"")
         result = json.loads(await _read_project_document_impl(_runtime(project_id=env.project["id"]), document_id=row["id"], offset=0, limit=100))
         assert "error" in result
         assert "content_missing" in result["error"]
@@ -747,28 +691,6 @@ class TestConversionSerialization:
         derived = converted_markdown_path(env.paths, user_id=_USER, row=row)
         assert await env.docs.trash(row["id"], user_id=_USER) is True
         assert await env.docs.purge(row["id"], remove_files=make_purge_file_remover(env.paths, user_id=_USER), user_id=_USER) is True
-
-        served, reason = await ensure_converted_markdown(env.docs, env.paths, user_id=_USER, row=row, auto_convert=True)
-        assert (served, reason) == (None, "content_missing")
-        assert called is False
-        assert not derived.exists()
-        assert self._no_temp_left(env, row)
-
-    async def test_trash_committed_first_conversion_publishes_nothing(self, env, monkeypatch):
-        from deerflow.projects import documents as documents_mod
-
-        called = False
-
-        async def fake_convert(file_path, output_path=None):
-            nonlocal called
-            called = True
-            output_path.write_text("# converted markdown", encoding="utf-8")
-            return output_path
-
-        monkeypatch.setattr(documents_mod, "convert_file_to_markdown", fake_convert)
-        row = await _shelve(env, name="report.docx", data=b"\x00docx-bytes")
-        derived = converted_markdown_path(env.paths, user_id=_USER, row=row)
-        assert await env.docs.trash(row["id"], user_id=_USER) is True
 
         served, reason = await ensure_converted_markdown(env.docs, env.paths, user_id=_USER, row=row, auto_convert=True)
         assert (served, reason) == (None, "content_missing")

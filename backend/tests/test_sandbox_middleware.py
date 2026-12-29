@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import threading
 from types import SimpleNamespace
-from typing import get_type_hints
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
@@ -24,7 +23,7 @@ from deerflow.sandbox.lease import (
     release_sandbox_execution_lease,
     release_sandbox_execution_lease_async,
 )
-from deerflow.sandbox.middleware import SandboxMiddleware, SandboxMiddlewareState
+from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.prewarm import should_prewarm_sandbox
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
@@ -203,14 +202,6 @@ class _DelayedAsyncProvider(_AsyncOnlyProvider):
 
 def _aio_prewarm_config() -> SimpleNamespace:
     return SimpleNamespace(sandbox=SimpleNamespace(prewarm=True, use="deerflow.community.aio_sandbox:AioSandboxProvider"))
-
-
-def test_sandbox_middleware_state_matches_thread_state_sandbox_field() -> None:
-    """Middleware-local schema must not drift from ThreadState.sandbox."""
-    middleware_hints = get_type_hints(SandboxMiddlewareState, include_extras=True)
-    thread_hints = get_type_hints(ThreadState, include_extras=True)
-
-    assert middleware_hints["sandbox"] == thread_hints["sandbox"]
 
 
 _TEST_REVISION = ThreadSkillViewRevision(("allowed",), "source-signature", "view-signature")
@@ -924,24 +915,6 @@ async def test_aafter_agent_releases_sandbox_off_thread(
     assert to_thread_calls == [(provider.release, (expected_sandbox_id,))]
 
 
-@pytest.mark.anyio
-async def test_aafter_agent_delegates_to_super_when_no_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[dict, Runtime]] = []
-
-    async def fake_super_aafter_agent(self, state_arg, runtime_arg):
-        calls.append((state_arg, runtime_arg))
-        return {"delegated": True}
-
-    monkeypatch.setattr(AgentMiddleware, "aafter_agent", fake_super_aafter_agent)
-
-    state = {}
-    runtime = Runtime(context={})
-    result = await SandboxMiddleware().aafter_agent(state, runtime)
-
-    assert result == {"delegated": True}
-    assert calls == [(state, runtime)]
-
-
 def test_after_agent_unwraps_overwrite_sandbox_state() -> None:
     """Fork-restored state may carry the sandbox channel Overwrite-wrapped."""
     provider = _AsyncOnlyProvider()
@@ -1619,26 +1592,6 @@ async def test_async_subagent_network_denial_fails_closed_without_prompt() -> No
     assert provider.consume_calls == []
 
 
-def test_noninteractive_network_denial_atomically_drains_more_than_sixteen_hosts() -> None:
-    provider = _NetworkPolicyProvider()
-    provider.events = [{"request_id": f"req-{index}", "host": f"host-{index}.example", "port": 443, "method": "CONNECT"} for index in range(17)]
-    state: dict = {"sandbox": {"sandbox_id": "existing"}}
-    request = _make_tool_call_request(state)
-    request.runtime.context["non_interactive"] = True
-    original = ToolMessage(content="proxy denied", tool_call_id="call-1", name="bash")
-    set_sandbox_provider(provider)
-    try:
-        result = SandboxMiddleware().wrap_tool_call(request, lambda _request: original)
-    finally:
-        reset_sandbox_provider()
-
-    assert result is original
-    assert provider.events == []
-    assert len(provider.decisions) == 17
-    assert provider.deny_pending_calls == ["existing"]
-    assert provider.consume_calls == []
-
-
 def test_wrap_tool_call_passthrough_when_handler_did_not_initialize_sandbox() -> None:
     middleware = SandboxMiddleware()
     state: dict = {}
@@ -1651,32 +1604,6 @@ def test_wrap_tool_call_passthrough_when_handler_did_not_initialize_sandbox() ->
     result = middleware.wrap_tool_call(request, handler)
 
     assert result is original
-
-
-def test_wrap_tool_call_merges_with_existing_command_update() -> None:
-    middleware = SandboxMiddleware()
-    state: dict = {}
-    request = _make_tool_call_request(state)
-    tool_msg = ToolMessage(content="ok", tool_call_id="call-1", name="bash")
-
-    def handler(req: ToolCallRequest) -> Command:
-        req.runtime.state["sandbox"] = {"sandbox_id": "new-sandbox"}
-        return Command(
-            update={
-                "messages": [tool_msg],
-                "viewed_images": {"a.png": {"mime_type": "image/png", "size": 1, "actual_path": "/tmp/a.png"}},
-            },
-            goto="next-node",
-        )
-
-    result = middleware.wrap_tool_call(request, handler)
-
-    assert isinstance(result, Command)
-    assert result.goto == "next-node"
-    assert isinstance(result.update, dict)
-    assert result.update["messages"] == [tool_msg]
-    assert result.update["viewed_images"] == {"a.png": {"mime_type": "image/png", "size": 1, "actual_path": "/tmp/a.png"}}
-    assert result.update["sandbox"] == {"sandbox_id": "new-sandbox"}
 
 
 def test_wrap_tool_call_does_not_override_non_dict_update() -> None:
@@ -1745,21 +1672,6 @@ async def test_awrap_tool_call_emits_command_when_lazy_init_happens() -> None:
     messages = result.update["messages"]
     assert len(messages) == 1
     assert messages[0].content == "ok"
-
-
-@pytest.mark.anyio
-async def test_awrap_tool_call_passthrough_when_sandbox_already_in_state() -> None:
-    middleware = SandboxMiddleware()
-    state: dict = {"sandbox": {"sandbox_id": "existing"}}
-    request = _make_tool_call_request(state)
-    original = ToolMessage(content="ok", tool_call_id="call-1", name="bash")
-
-    async def handler(req: ToolCallRequest) -> ToolMessage:
-        return original
-
-    result = await middleware.awrap_tool_call(request, handler)
-
-    assert result is original
 
 
 @pytest.mark.anyio

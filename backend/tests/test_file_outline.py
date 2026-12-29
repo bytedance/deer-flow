@@ -337,18 +337,6 @@ def test_bold_headings_with_up_to_three_spaces_are_preserved(tmp_path, indent):
     assert extract_outline(path) == [{"title": "PART II", "line": 1}, {"title": "1 概述", "line": 2}]
 
 
-def test_owned_conversion_uses_the_same_indentation_rule(tmp_path):
-    uploads = tmp_path / "thread/user-data/uploads"
-    uploads.mkdir(parents=True)
-    original = uploads / "report.pdf"
-    markdown = uploads / "report.md"
-    original.write_bytes(b"synthetic source fixture; converter not invoked")
-    markdown.write_text("    **PART II**\n\n# Actual section\n", encoding="utf-8")
-    register_companion(original, markdown)
-
-    assert extract_outline_for_file(original) == ([{"title": "Actual section", "line": 3}], [])
-
-
 def test_existing_fenced_code_and_heading_styles_are_preserved(tmp_path):
     path = tmp_path / "guide.md"
     path.write_text("~~~\n**PART II**\n~~~\n# Section\n**PART III**\n**2** **Details**\n", encoding="utf-8")

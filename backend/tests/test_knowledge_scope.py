@@ -5,21 +5,9 @@ from pydantic import ValidationError
 
 from deerflow.knowledge_scope import (
     KNOWLEDGE_SCOPE_KEY,
-    KnowledgeScope,
     canonicalize_knowledge_scope,
     execution_scope,
 )
-
-
-def test_all_and_disabled_canonicalize_without_selection_fields() -> None:
-    assert canonicalize_knowledge_scope({"version": 1, "mode": "all"}) == {
-        "version": 1,
-        "mode": "all",
-    }
-    assert canonicalize_knowledge_scope({"version": 1, "mode": "disabled"}) == {
-        "version": 1,
-        "mode": "disabled",
-    }
 
 
 @pytest.mark.parametrize(
@@ -201,39 +189,3 @@ def test_display_capacity_and_canonical_json_byte_limit_are_enforced() -> None:
     assert len(json.dumps(oversized, ensure_ascii=False).encode()) > 64 * 1024
     with pytest.raises(ValidationError):
         canonicalize_knowledge_scope(oversized)
-
-
-def test_model_rejects_more_than_fifty_display_documents_and_long_names() -> None:
-    document_ids = [f"doc-{index}" for index in range(51)]
-    with pytest.raises(ValidationError):
-        KnowledgeScope.model_validate(
-            {
-                "version": 1,
-                "mode": "selected",
-                "dataset_ids": ["dataset-a"],
-                "document_filters": [{"dataset_id": "dataset-a", "document_ids": document_ids}],
-                "display": {
-                    "datasets": [
-                        {
-                            "id": "dataset-a",
-                            "name": "Agriculture",
-                            "documents": [{"id": document_id, "name": f"Document {index}"} for index, document_id in enumerate(document_ids)],
-                        }
-                    ]
-                },
-            }
-        )
-
-    with pytest.raises(ValidationError):
-        canonicalize_knowledge_scope(
-            {
-                "version": 1,
-                "mode": "selected",
-                "dataset_ids": ["dataset-a"],
-                "display": {
-                    "datasets": [
-                        {"id": "dataset-a", "name": "名" * 257},
-                    ]
-                },
-            }
-        )

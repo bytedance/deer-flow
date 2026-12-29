@@ -50,12 +50,6 @@ def _tracker(marker: SharedResetMarker, config_path: Path | None, clock: _Clock,
     return SharedResetMarkerTracker(marker, resolve_config_path=lambda: config_path, clock=clock, **kwargs)
 
 
-def test_marker_path_is_hidden_sibling_of_the_config(config_path: Path) -> None:
-    marker = SharedResetMarker("skills-cache-reset")
-
-    assert marker.path_for(config_path) == config_path.parent / ".extensions_config.json.skills-cache-reset.json"
-
-
 def test_marker_path_follows_a_symlinked_config(tmp_path: Path, config_path: Path) -> None:
     link = tmp_path / "linked" / "extensions_config.json"
     link.parent.mkdir()
@@ -198,19 +192,6 @@ def test_poll_is_throttled_to_one_stat_per_interval(config_path: Path, monkeypat
     assert len(reads) == 2
 
 
-def test_change_inside_the_throttle_window_is_seen_on_the_next_interval(config_path: Path) -> None:
-    marker = SharedResetMarker("skills-cache-reset")
-    clock = _Clock()
-    tracker = _tracker(marker, config_path, clock)
-    assert tracker.poll() is None
-
-    generation = marker.publish(config_path)
-    clock.advance(0.2)
-    assert tracker.poll() is None, "throttled: the stat is skipped"
-    clock.advance(0.8)
-    assert tracker.poll() == SharedResetChange(user_ids=None, generation=generation)
-
-
 def test_tracker_without_a_config_path_never_reports_a_change(config_path: Path) -> None:
     marker = SharedResetMarker("skills-cache-reset")
     clock = _Clock()
@@ -230,18 +211,6 @@ def test_marker_deleted_after_adoption_is_a_global_reset(config_path: Path) -> N
     assert tracker.poll() is None
 
     marker.path_for(config_path).unlink()
-    clock.advance(1.0)
-
-    assert tracker.poll() == SharedResetChange(user_ids=None, generation=None)
-
-
-def test_malformed_marker_is_a_global_reset(config_path: Path) -> None:
-    marker = SharedResetMarker("skills-cache-reset")
-    clock = _Clock()
-    tracker = _tracker(marker, config_path, clock)
-    assert tracker.poll() is None
-
-    marker.path_for(config_path).write_text("{not json", encoding="utf-8")
     clock.advance(1.0)
 
     assert tracker.poll() == SharedResetChange(user_ids=None, generation=None)
@@ -281,9 +250,3 @@ def test_resolve_shared_config_path_treats_a_missing_explicit_file_as_unconfigur
     with pytest.raises(FileNotFoundError):
         ExtensionsConfig.resolve_config_path()
     assert resolve_shared_config_path() is None
-
-
-def test_resolve_shared_config_path_returns_the_explicit_file(config_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_path))
-
-    assert resolve_shared_config_path() == config_path

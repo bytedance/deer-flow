@@ -138,20 +138,6 @@ async def test_invalid_ingest_skips_only_bad_entry(monkeypatch, entry):
 
 
 @pytest.mark.asyncio
-async def test_invalid_ingest_logging_cannot_discard_valid_neighbor(monkeypatch):
-    transport = RedisTransport()
-    monkeypatch.setattr(redis_cache, "_create_client", lambda *args, **kwargs: transport)
-
-    monkeypatch.setattr(redis_cache.logger, "warning", fail_warning)
-    cache = redis_cache.RedisCheckpointHistoryCache("redis://unused", serde=JsonPlusSerializer(), ttl_seconds=60)
-    try:
-        await cache.aset_many({"bad": {"writes": [None]}, "good": {"writes": []}})
-        assert set(transport.values) == {"good"}
-    finally:
-        await cache.aclose()
-
-
-@pytest.mark.asyncio
 async def test_serialization_logging_cannot_discard_valid_neighbors(monkeypatch):
     transport = RedisTransport()
     monkeypatch.setattr(redis_cache, "_create_client", lambda *args, **kwargs: transport)

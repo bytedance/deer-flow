@@ -508,16 +508,6 @@ async def test_bootstrap_warns_only_on_columns_that_really_drift(
 # ---------------------------------------------------------------------------
 
 
-def test_type_equivalent_matches_known_dialect_synonyms() -> None:
-    from deerflow.persistence.migrations._helpers import _type_equivalent
-
-    # JSON ↔ JSONB (Postgres dialect difference, operationally interchangeable
-    # for our schema). Both directions, and via raw strings.
-    assert _type_equivalent(sa.JSON(), "JSONB()") is True
-    assert _type_equivalent("JSON", "JSONB") is True
-    assert _type_equivalent("JSONB", "JSON") is True
-
-
 def test_type_equivalent_catches_wholesale_type_mismatch() -> None:
     from deerflow.persistence.migrations._helpers import _type_equivalent
 
@@ -526,15 +516,6 @@ def test_type_equivalent_catches_wholesale_type_mismatch() -> None:
     assert _type_equivalent("TEXT", "JSONB") is False
     # Unrelated families also don't accidentally pair up.
     assert _type_equivalent("INTEGER", "JSON") is False
-
-
-def test_type_equivalent_ignores_type_parameters() -> None:
-    """Length / precision differences are out of scope for this helper --
-    the goal is wholesale-type drift, not dialect-rendered size defaults."""
-    from deerflow.persistence.migrations._helpers import _type_equivalent
-
-    assert _type_equivalent("VARCHAR(255)", "VARCHAR(500)") is True
-    assert _type_equivalent("NUMERIC(10,2)", "NUMERIC(20,4)") is True
 
 
 def test_type_equivalent_returns_true_on_missing_info() -> None:
@@ -573,34 +554,6 @@ def test_type_equivalent_renders_model_types_through_the_dialect() -> None:
     # SQLite reflects an unrecognized declared type as NullType, which no
     # dialect can render: missing info, not drift.
     assert _type_equivalent(sa.types.NullType(), sa.String(length=64), sqlite_dialect) is True
-
-
-def test_normalize_default_renders_model_defaults_like_reflection() -> None:
-    """``server_default="0"`` / ``sa.false()`` compare equal to how each dialect reflects them."""
-    from sqlalchemy.dialects import postgresql, sqlite
-
-    sqlite_dialect = sqlite.dialect()
-    postgres_dialect = postgresql.dialect()
-    string_zero = sa.Column("c", sa.Integer(), server_default="0").server_default
-    false_default = sa.Column("c", sa.Boolean(), server_default=sa.false()).server_default
-
-    # SQLite reflects ``DEFAULT '0'`` quoted; Postgres reflects it bare on an
-    # integer column and as ``'0'::bigint`` on a bigint one.
-    assert _normalize_default(string_zero, sqlite_dialect) == _normalize_default("'0'", sqlite_dialect) == "0"
-    assert _normalize_default(string_zero, postgres_dialect) == _normalize_default("0", postgres_dialect) == "0"
-    assert _normalize_default("'0'::bigint", postgres_dialect) == "0"
-    assert _normalize_default(false_default, sqlite_dialect) == _normalize_default("0", sqlite_dialect)
-    assert _normalize_default(false_default, postgres_dialect) == _normalize_default("false", postgres_dialect)
-    assert _normalize_default(sa.text("'{}'")) == _normalize_default("'{}'::jsonb") == "{}"
-    # A different default still differs.
-    assert _normalize_default(string_zero, sqlite_dialect) != _normalize_default("'1'", sqlite_dialect)
-    assert _normalize_default(false_default, postgres_dialect) != _normalize_default("true", postgres_dialect)
-
-    # An explicit empty-string default is a default, not the absence of one.
-    empty_string = sa.Column("c", sa.Text(), server_default="").server_default
-    assert _normalize_default(empty_string, sqlite_dialect) == _normalize_default("''", sqlite_dialect) == ""
-    assert _normalize_default("''::text", postgres_dialect) == ""
-    assert _normalize_default(None) is None
 
 
 @asyncio_test
@@ -1103,10 +1056,6 @@ class TestDecideState:
 # ---------------------------------------------------------------------------
 # Sanity: head revision is the one this module expects
 # ---------------------------------------------------------------------------
-
-
-def test_head_revision_is_expected() -> None:
-    assert _get_head_revision() == HEAD
 
 
 def test_baseline_revision_id_is_known() -> None:

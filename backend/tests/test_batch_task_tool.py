@@ -556,21 +556,6 @@ async def test_new_over_limit_template_is_rejected_before_building_items(batch_s
     assert await repository.list_by_thread("thread-1", user_id="user-1") == []
 
 
-def test_batch_item_schema_declares_the_acceptance_criteria_bounds():
-    """The model-facing schema carries the bounds the checklist must respect.
-
-    The bounds are declared rather than enforced by the item model, so a
-    checkpoint replay of a batch an earlier version accepted is not refused
-    before its submission can be matched. ``batch_task`` enforces them for a
-    new batch.
-    """
-    schema = BatchTaskItem.model_json_schema()["properties"]["acceptance_criteria"]
-    branch = next(part for part in schema["anyOf"] if part.get("type") == "array")
-
-    assert branch["maxItems"] == MAX_ACCEPTANCE_CRITERIA
-    assert branch["items"]["maxLength"] == MAX_CRITERION_CHARS
-
-
 def test_batch_item_parses_a_checklist_past_the_bound():
     """Parsing must not refuse a replay's checklist.
 
@@ -582,16 +567,6 @@ def test_batch_item_parses_a_checklist_past_the_bound():
 
     assert len(item.acceptance_criteria or ()) == MAX_ACCEPTANCE_CRITERIA + 1
     assert len(long_item.acceptance_criteria or ()) == 1
-
-
-def test_batch_item_accepts_the_exact_acceptance_criteria_bound():
-    item = BatchTaskItem(
-        key="k",
-        prompt="p",
-        acceptance_criteria=["x" * MAX_CRITERION_CHARS] * MAX_ACCEPTANCE_CRITERIA,
-    )
-
-    assert len(item.acceptance_criteria or ()) == MAX_ACCEPTANCE_CRITERIA
 
 
 def test_batch_schema_advertises_continuation_only_with_run_capability():

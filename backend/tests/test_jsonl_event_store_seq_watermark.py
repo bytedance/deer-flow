@@ -51,13 +51,6 @@ async def test_thread_deletion_resets_watermark_after_all_runs_deleted(tmp_path)
 
 
 @pytest.mark.anyio
-async def test_missing_run_deletion_does_not_create_storage(tmp_path):
-    store = JsonlRunEventStore(tmp_path)
-    assert await store.delete_by_run("t1", "missing") == 0
-    assert not (tmp_path / "threads").exists()
-
-
-@pytest.mark.anyio
 async def test_legacy_directory_and_surviving_higher_seq(tmp_path):
     runs = tmp_path / "threads" / "t1" / "runs"
     runs.mkdir(parents=True)

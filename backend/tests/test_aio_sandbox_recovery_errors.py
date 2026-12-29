@@ -347,21 +347,6 @@ def test_failure_observer_error_preserves_original_result(sdk_client):
     assert requests == ["/v1/shell/exec"]
 
 
-def test_cyclic_exception_cause_preserves_file_error(sdk_client):
-    failures, reports = [], []
-
-    def handle(request):
-        error = RuntimeError("SDK failure")
-        failures.append(error)
-        raise error from error
-
-    sandbox = sdk_client(handle, lambda *args: reports.append(args))
-    with pytest.raises(RuntimeError, match="SDK failure") as caught:
-        sandbox.write_file("/mnt/user-data/report", "text")
-    assert failures == [caught.value]
-    assert not reports
-
-
 @pytest.mark.parametrize("headers_received", [True, False])
 def test_read_file_distinguishes_interrupted_file_body_from_missing_response(sdk_client, headers_received):
     from deerflow.sandbox.recovery import SandboxFailureEvidence

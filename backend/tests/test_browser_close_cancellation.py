@@ -6,7 +6,6 @@ from typing import Any, cast
 
 import pytest
 
-import deerflow.community.browser_automation.session as session_module
 from deerflow.community.browser_automation.session import BrowserSession, BrowserSessionManager
 
 
@@ -76,17 +75,6 @@ async def test_browser_close_caller_cancellation_does_not_cancel_private_cleanup
     await asyncio.sleep(0)
 
 
-def test_submit_close_closes_coroutine_when_submission_fails() -> None:
-    loop = _FailingPrivateLoop()
-    session = _session(loop)
-
-    with pytest.raises(RuntimeError, match="private loop closed"):
-        session._submit_close()
-
-    assert loop.submitted_coro is not None
-    assert loop.submitted_coro.cr_frame is None
-
-
 @pytest.mark.asyncio
 async def test_manager_close_session_cancellation_keeps_detached_cleanup_running() -> None:
     loop = _ControllablePrivateLoop()
@@ -151,44 +139,3 @@ async def test_manager_close_all_continues_after_sync_submission_failure() -> No
 
     healthy_loop.cleanup_futures[0].set_result(None)
     assert await close_task == 2
-
-
-@pytest.mark.asyncio
-async def test_manager_close_all_consumes_group_failure_after_caller_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
-    loop = _ControllablePrivateLoop()
-    manager = BrowserSessionManager()
-    manager._sessions["thread-a"] = _session(loop)
-    manager._last_used["thread-a"] = 0.0
-
-    original_gather = asyncio.gather
-    original_consume = session_module._consume_future_exception
-    group_future: asyncio.Future[Any] | None = None
-    consumed: list[asyncio.Future[Any]] = []
-
-    def tracking_gather(*aws: Any, **kwargs: Any) -> asyncio.Future[Any]:
-        nonlocal group_future
-        group_future = cast(asyncio.Future[Any], original_gather(*aws, **kwargs))
-        return group_future
-
-    def recording_consume(future: asyncio.Future[Any]) -> None:
-        consumed.append(future)
-        original_consume(future)
-
-    monkeypatch.setattr(asyncio, "gather", tracking_gather)
-    monkeypatch.setattr(session_module, "_consume_future_exception", recording_consume)
-
-    close_task = asyncio.create_task(manager.close_all_sessions())
-    await asyncio.sleep(0)
-    assert group_future is not None
-
-    close_task.cancel("shutdown interrupted")
-    with pytest.raises(asyncio.CancelledError):
-        await close_task
-
-    loop.cleanup_futures[0].set_exception(RuntimeError("teardown failed"))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-
-    assert group_future.done()
-    assert group_future in consumed

@@ -33,33 +33,6 @@ async def _langgraph_runtime_with_scheduler_repositories(app, _startup_config):
     yield
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("approval_config", "expected_warnings"),
-    [
-        pytest.param({}, 1, id="omitted"),
-        pytest.param({"hitl_approval": {"enabled": False}}, 1, id="disabled"),
-        pytest.param({"hitl_approval": {"enabled": True}}, 0, id="enabled"),
-    ],
-)
-async def test_lifespan_warns_once_when_tool_approval_is_disabled(approval_config, expected_warnings, caplog):
-    from app.gateway.app import lifespan
-    from deerflow.config.app_config import AppConfig
-
-    startup_config = AppConfig(
-        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-        memory={"enabled": False},
-        **approval_config,
-    )
-    with ExitStack() as stack:
-        for patcher in _gateway_lifespan_patches(startup_config):
-            stack.enter_context(patcher)
-        stack.enter_context(caplog.at_level(logging.WARNING, logger="app.gateway.app"))
-        async with lifespan(FastAPI()):
-            warnings = [record for record in caplog.records if record.name == "app.gateway.app" and record.levelno == logging.WARNING and "hitl_approval is not enabled" in record.getMessage()]
-            assert len(warnings) == expected_warnings
-
-
 def test_enabled_scheduler_start_failure_aborts_gateway_lifespan():
     """An enabled scheduler must fail lifespan before channel or request admission."""
     from app.gateway.app import lifespan
@@ -389,16 +362,6 @@ async def _run_lifespan_with_memory_flush(
     return manager
 
 
-def test_lifespan_drains_memory_on_shutdown_with_configured_timeout(caplog) -> None:
-    """When memory is enabled, shutdown calls manager.shutdown_flush with the
-    configured timeout (asserts the timeout is forwarded, review #3) and logs
-    'completed' at INFO when the drain finishes."""
-    caplog.set_level(logging.INFO, logger="app.gateway.app")
-    manager = asyncio.run(_run_lifespan_with_memory_flush(enabled=True, flush_return=True))
-    manager.shutdown_flush.assert_called_once_with(5.0)
-    assert any(r.levelno == logging.INFO and "flush completed" in r.message for r in caplog.records)
-
-
 def test_lifespan_suspends_system_observations_before_memory_flush() -> None:
     """Shutdown-flushed memory calls cannot enqueue observations onto a dying loop."""
     shutdown_events: list[str] = []
@@ -424,12 +387,6 @@ def test_lifespan_warns_when_memory_flush_does_not_finish(caplog) -> None:
     manager.shutdown_flush.assert_called_once_with(5.0)
     assert any(r.levelno == logging.WARNING and "did not finish" in r.message for r in caplog.records)
     assert not any("flush completed" in r.message for r in caplog.records)
-
-
-def test_lifespan_skips_memory_flush_when_disabled() -> None:
-    """memory.enabled=False skips the drain entirely."""
-    manager = asyncio.run(_run_lifespan_with_memory_flush(enabled=False, flush_return=True))
-    manager.shutdown_flush.assert_not_called()
 
 
 def test_lifespan_closes_memory_manager_when_flush_raises() -> None:

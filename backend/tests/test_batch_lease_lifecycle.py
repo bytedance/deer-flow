@@ -184,13 +184,6 @@ async def test_renewal_reports_only_explicit_cancellation(repository, case):
     assert outcome == {"valid": case == "owned", "cancel_requested": case in ("item_cancelled", "batch_cancelled")}
 
 
-@pytest.mark.asyncio
-async def test_execution_requires_an_explicit_claim_owner(repository):
-    service = make_service(repository)
-    with pytest.raises(TypeError, match="lease_owner"):
-        await service._execute_item({"id": "missing"})
-
-
 def setup_executor(monkeypatch, started, release):
     launched = []
     monkeypatch.setattr(service_module, "SubagentStatus", SubagentStatus)

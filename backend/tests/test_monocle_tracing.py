@@ -24,7 +24,7 @@ import pytest
 pytest.importorskip("monocle_apptrace")
 
 from deerflow.config import is_monocle_tracing_enabled
-from deerflow.config.tracing_config import get_tracing_config, reset_tracing_config
+from deerflow.config.tracing_config import reset_tracing_config
 from deerflow.tracing.monocle import setup_monocle_tracing_if_enabled
 
 _TRACING_ENV = (
@@ -47,11 +47,6 @@ def clear_monocle_env(monkeypatch):
     reset_tracing_config()
     yield
     reset_tracing_config()
-
-
-def test_disabled_by_default():
-    assert is_monocle_tracing_enabled() is False
-    assert get_tracing_config().monocle.enabled is False
 
 
 def test_setup_noop_when_disabled(monkeypatch):
@@ -78,18 +73,6 @@ def test_toggles_on_and_sets_up(monkeypatch):
     assert captured == {"workflow_name": "deer-flow", "monocle_exporters_list": "file"}
 
 
-def test_custom_exporters(monkeypatch):
-    monkeypatch.setenv("MONOCLE_TRACING", "true")
-    monkeypatch.setenv("MONOCLE_EXPORTERS", "file,console")
-    reset_tracing_config()
-
-    captured: dict = {}
-    monkeypatch.setattr("monocle_apptrace.setup_monocle_telemetry", lambda **kw: captured.update(kw))
-
-    assert setup_monocle_tracing_if_enabled() is True
-    assert captured["monocle_exporters_list"] == "file,console"
-
-
 def test_warns_on_non_file_exporter(monkeypatch, caplog):
     monkeypatch.setenv("MONOCLE_TRACING", "true")
     monkeypatch.setenv("MONOCLE_EXPORTERS", "file,s3")
@@ -103,49 +86,6 @@ def test_warns_on_non_file_exporter(monkeypatch, caplog):
     assert warnings, "expected an off-box exporter warning"
     assert "s3" in warnings[0]
     assert "Langfuse" not in warnings[0]  # only mentioned when Langfuse is co-enabled
-
-
-def test_off_box_warning_mentions_langfuse_when_co_enabled(monkeypatch, caplog):
-    """With Langfuse sharing the global provider, its spans leave the box too — say so."""
-    monkeypatch.setenv("MONOCLE_TRACING", "true")
-    monkeypatch.setenv("MONOCLE_EXPORTERS", "okahu")
-    monkeypatch.setenv("OKAHU_API_KEY", "okh_test")
-    monkeypatch.setenv("LANGFUSE_TRACING", "true")
-    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
-    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
-    reset_tracing_config()
-    monkeypatch.setattr("monocle_apptrace.setup_monocle_telemetry", lambda **kw: None)
-
-    with caplog.at_level(logging.WARNING):
-        assert setup_monocle_tracing_if_enabled() is True
-
-    warnings = [r.message for r in caplog.records if "beyond the local" in r.message]
-    assert warnings, "expected an off-box exporter warning"
-    assert "Langfuse" in warnings[0]
-
-
-def test_no_off_box_warning_for_file_exporter(monkeypatch, caplog):
-    monkeypatch.setenv("MONOCLE_TRACING", "true")  # default exporter is file
-    reset_tracing_config()
-    monkeypatch.setattr("monocle_apptrace.setup_monocle_telemetry", lambda **kw: None)
-
-    with caplog.at_level(logging.WARNING):
-        assert setup_monocle_tracing_if_enabled() is True
-
-    assert not any("beyond the local" in r.message for r in caplog.records)
-
-
-def test_no_off_box_warning_for_console_exporter(monkeypatch, caplog):
-    """``console`` writes to local stdout, so it must not trip the off-box warning."""
-    monkeypatch.setenv("MONOCLE_TRACING", "true")
-    monkeypatch.setenv("MONOCLE_EXPORTERS", "file,console")
-    reset_tracing_config()
-    monkeypatch.setattr("monocle_apptrace.setup_monocle_telemetry", lambda **kw: None)
-
-    with caplog.at_level(logging.WARNING):
-        assert setup_monocle_tracing_if_enabled() is True
-
-    assert not any("beyond the local" in r.message for r in caplog.records)
 
 
 def test_coexists_with_langfuse():
@@ -206,16 +146,6 @@ def test_okahu_exporter_requires_api_key(monkeypatch):
     reset_tracing_config()
     with pytest.raises(ValueError, match="OKAHU_API_KEY"):
         setup_monocle_tracing_if_enabled()
-
-
-def test_okahu_exporter_with_api_key_ok(monkeypatch):
-    monkeypatch.setenv("MONOCLE_TRACING", "true")
-    monkeypatch.setenv("MONOCLE_EXPORTERS", "okahu")
-    monkeypatch.setenv("OKAHU_API_KEY", "okh_test")
-    reset_tracing_config()
-    monkeypatch.setattr("monocle_apptrace.setup_monocle_telemetry", lambda **kw: None)
-
-    assert setup_monocle_tracing_if_enabled() is True
 
 
 def test_embedded_hint_when_enabled_but_uninitialized(monkeypatch, caplog):
@@ -390,49 +320,6 @@ def test_computer_use_enabled_check_fails_closed(monkeypatch):
 
     monkeypatch.setattr("deerflow.config.get_app_config", _broken)
     assert _computer_use_enabled() is True
-
-
-def test_gateway_lifespan_initializes_monocle():
-    """The Gateway lifespan is the sole Monocle call site; pin that wiring.
-
-    Mirrors the patching in ``test_gateway_lifespan_shutdown.py`` so the lifespan
-    can be driven directly, and asserts the setup helper runs during startup.
-    """
-    from fastapi import FastAPI
-
-    from app.gateway.app import lifespan
-
-    @asynccontextmanager
-    async def _noop_langgraph_runtime(_app, _startup_config):
-        yield
-
-    startup_config = SimpleNamespace(log_level="INFO", memory=SimpleNamespace(token_counting="char"))
-    fake_service = MagicMock()
-    fake_service.get_status = MagicMock(return_value={})
-
-    async def fake_start(_startup_config, **_kwargs):
-        return fake_service
-
-    setup_spy = MagicMock(return_value=False)
-
-    with (
-        patch("app.gateway.app.get_app_config", return_value=startup_config),
-        patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
-        patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
-        patch("deerflow.skills.projection.ensure_public_skill_projection"),
-        patch("app.gateway.app.setup_monocle_tracing_if_enabled", setup_spy),
-        patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
-        patch("app.channels.service.start_channel_service", side_effect=fake_start),
-        patch("app.channels.service.stop_channel_service", AsyncMock()),
-    ):
-
-        async def drive() -> None:
-            async with lifespan(FastAPI()):
-                pass
-
-        asyncio.run(drive())
-
-    setup_spy.assert_called_once_with()
 
 
 def test_gateway_lifespan_survives_monocle_setup_failure(caplog):

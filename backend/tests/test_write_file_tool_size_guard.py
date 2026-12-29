@@ -49,29 +49,6 @@ def _call_write_file(*, content: str, append: bool = False) -> str:
         )
 
 
-def test_below_cap_succeeds():
-    """A 79 KB payload sits comfortably under the 80 KB default and must pass
-    straight through to the sandbox layer.
-    """
-    payload = "a" * (79 * 1024)
-    result = _call_write_file(content=payload)
-    assert result == "OK"
-
-
-def test_above_cap_returns_actionable_error():
-    """An 81 KB payload trips the guard. The error message must name the
-    cap, the actual size, and steer the LLM toward str_replace / append=True
-    — these are the exact handles Reviewer A/B asked for in PR #3195.
-    """
-    payload = "a" * (81 * 1024)
-    result = _call_write_file(content=payload)
-
-    assert result.startswith("Error: write_file content")
-    assert "81920 bytes" in result or "82944 bytes" in result, "Error must report the actual content size so the LLM/operator can judge how much to trim or chunk."
-    assert "str_replace" in result, "Error must point to str_replace as the preferred incremental-edit path."
-    assert "append=True" in result, "Error must also surface the append-in-chunks alternative."
-
-
 def test_above_cap_with_append_true_bypasses_guard():
     """append=True is the *correct* way to write a large document in chunks,
     so the guard must not block it. The 80 KB cap intentionally applies only

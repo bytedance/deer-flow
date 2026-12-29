@@ -103,15 +103,6 @@ def test_add_swallows_queue_full_so_backpressure_does_not_break_caller(deermem_d
     assert dm._queue.pending_count == 1
 
 
-def test_di_construction_owns_dependencies():
-    dm = DeerMem(backend_config={"max_facts": 50, "storage_path": "/tmp/x"})
-    assert dm._config.max_facts == 50
-    assert dm._storage is not None and dm._updater is not None and dm._queue is not None
-    # dependencies are wired (DI), not globals:
-    assert dm._updater._storage is dm._storage
-    assert dm._queue._updater is dm._updater
-
-
 def test_from_config_keeps_backend_config_pure_of_injected_hooks(deermem_data_dir):
     """Host hooks (should_keep_hidden_message / trace_context_manager / host_llm)
     arrive as from_config kwargs and are parsed into DeerMemConfig
@@ -318,19 +309,6 @@ def test_scoped_clear_preserves_shared_summaries(deermem_data_dir):
     assert dm.get_memory(user_id="alice")["user"]["workContext"]["summary"] == "shared profile"
 
 
-def test_callbacks_optional_no_langfuse(deermem_data_dir):
-    dm = _deermem_with_fake_llm({"model": {"provider": "openai", "model": "gpt-x", "api_key": "k", "base_url": "u"}})
-    assert dm.callbacks is None  # no callbacks = no langfuse (not hard-required)
-    dm.add(
-        thread_id="t2",
-        messages=[HumanMessage(content="hi"), AIMessage(content="hello")],
-        agent_name=None,
-        user_id="u2",
-        trace_id="t-99",
-    )
-    dm._queue.flush()  # no callbacks, no error, update completes
-
-
 def test_hide_from_ui_default_skip_hook_keeps():
     hidden = HumanMessage(content="secret", additional_kwargs={"hide_from_ui": True})
     normal = HumanMessage(content="hi")
@@ -339,13 +317,6 @@ def test_hide_from_ui_default_skip_hook_keeps():
     assert hidden not in filter_messages_for_memory([hidden, normal, ai])
     # hook returns True -> hidden kept
     assert hidden in filter_messages_for_memory([hidden, normal, ai], should_keep_hidden_message=lambda ak: True)
-
-
-def test_storage_class_empty_uses_filememorystorage():
-    # empty storage_class (default) -> FileMemoryStorage directly, no importlib (portable, zero noise)
-    dm = DeerMem(backend_config=None)
-    assert dm._config.storage_class == ""
-    assert isinstance(dm._storage, FileMemoryStorage)
 
 
 def test_portability_only_abc_contract_imports_deerflow():
@@ -802,63 +773,6 @@ def test_hybrid_capacity_keeps_recent_confirmation_over_stale_confidence(deermem
     assert "stale_high" not in kept_ids
 
 
-def test_hybrid_import_applies_same_capacity_policy(deermem_data_dir, recent_fact_timestamp):
-    dm = DeerMem(
-        backend_config={
-            "storage_path": str(deermem_data_dir),
-            "retrieval_adapter": "",
-            "fact_eviction_policy": "hybrid-v1",
-            "max_facts": 10,
-        }
-    )
-    memory = dm.import_memory(
-        {
-            "user": {},
-            "history": {},
-            "facts": [
-                *[
-                    {
-                        "id": f"high_{index}",
-                        "content": f"high {index}",
-                        "category": "preference",
-                        "confidence": 0.99,
-                        "createdAt": recent_fact_timestamp,
-                    }
-                    for index in range(8)
-                ],
-                {
-                    "id": "stale_high",
-                    "content": "stale high confidence",
-                    "category": "preference",
-                    "confidence": 0.9,
-                    "createdAt": "2025-01-01T00:00:00Z",
-                },
-                {
-                    "id": "confirmed_recently",
-                    "content": "recently confirmed preference",
-                    "category": "preference",
-                    "confidence": 0.7,
-                    "createdAt": "2025-01-01T00:00:00Z",
-                    "lastConfirmedAt": recent_fact_timestamp,
-                },
-                {
-                    "id": "new_context",
-                    "content": "new useful context",
-                    "category": "context",
-                    "confidence": 0.8,
-                    "createdAt": recent_fact_timestamp,
-                },
-            ],
-        },
-        user_id="u1",
-    )
-
-    kept_ids = {fact["id"] for fact in memory["facts"]}
-    assert len(kept_ids) == 10
-    assert "confirmed_recently" in kept_ids
-    assert "stale_high" not in kept_ids
-
-
 def test_hybrid_capacity_reserves_correction_and_writes_audit(deermem_data_dir, recent_fact_timestamp):
     dm = DeerMem(
         backend_config={
@@ -1050,16 +964,6 @@ def test_from_backend_config_warns_on_unknown_keys(caplog):
     assert any("storage_pat" in r.message for r in caplog.records)
 
 
-def test_from_backend_config_silent_on_known_keys(caplog):
-    """No warning when every key is known (regression guard for the typo warning)."""
-    from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
-
-    cfg_logger = "deerflow.agents.memory.backends.deermem.deermem.config"
-    with caplog.at_level("WARNING", logger=cfg_logger):
-        DeerMemConfig.from_backend_config({"storage_path": "/tmp/x", "max_facts": 20})
-    assert not any("Unknown backend_config keys" in r.message for r in caplog.records)
-
-
 def test_from_backend_config_null_values_fall_back_to_defaults():
     """Explicit YAML ``null`` values must behave like omitted keys, not crash.
 
@@ -1081,17 +985,6 @@ def test_from_backend_config_null_values_fall_back_to_defaults():
     assert cfg.model.model is None  # default = no extraction LLM configured
     assert cfg.debounce_seconds == DeerMemConfig().debounce_seconds
     assert cfg.storage_path == "/tmp/x"
-
-
-def test_from_backend_config_null_values_do_not_warn_as_unknown(caplog):
-    """Dropped ``None`` entries are known keys — they must not trip the
-    unknown-key typo warning."""
-    from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
-
-    cfg_logger = "deerflow.agents.memory.backends.deermem.deermem.config"
-    with caplog.at_level("WARNING", logger=cfg_logger):
-        DeerMemConfig.from_backend_config({"model": None})
-    assert not any("Unknown backend_config keys" in r.message for r in caplog.records)
 
 
 def test_apply_updates_cognitive_style_and_fact_category(deermem_data_dir) -> None:

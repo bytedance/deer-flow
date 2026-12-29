@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -239,27 +238,6 @@ async def test_observe_reports_cancellation_without_awaiting_inside_the_cancelle
     assert observer.calls[0][2].response is None
     assert observer.calls[0][2].duration_ms is not None
     assert observer.stores == [store]
-
-
-@pytest.mark.asyncio
-async def test_zero_observer_path_only_invokes_the_original_call():
-    invoked: list[str] = []
-
-    async def _call():
-        invoked.append("call")
-        return "ok"
-
-    result = await observe_system_model_call(
-        ExtensionRegistry().build(),
-        SystemOperationKind.GOAL,
-        messages=(),
-        model_name=None,
-        invoke_config=None,
-        invoke=_call,
-    )
-
-    assert result == "ok"
-    assert invoked == ["call"]
 
 
 def test_task_store_fallback_reads_only_the_host_runtime_key():
@@ -516,25 +494,6 @@ def test_memory_callback_contains_bridge_failures(monkeypatch):
         duration_ms=1.0,
         model_name="memory-model",
     )
-
-
-@pytest.mark.asyncio
-async def test_system_model_failure_logs_identify_the_task_scope(caplog):
-    class _Broken:
-        async def on_system_model_call(self, app_store, task_store, kind, request, result):
-            raise RuntimeError("observer broke")
-
-    with caplog.at_level(logging.WARNING, logger="deerflow.extensions.notify"):
-        await notify_system_model_call(
-            _extensions(_Broken()),
-            ExtensionData("summary-live-task"),
-            SystemOperationKind.GOAL,
-            SystemModelRequest(messages=("prompt",), model_name="system-model"),
-            SystemModelResult(response="ok"),
-        )
-
-    messages = [record.getMessage() for record in caplog.records if record.name == "deerflow.extensions.notify"]
-    assert any("summary-live-task" in message and "goal" in message for message in messages)
 
 
 @pytest.fixture

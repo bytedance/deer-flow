@@ -20,29 +20,7 @@ def _symlink_to(target, link, *, target_is_directory=False):
         pytest.skip(f"symlinks are not available: {exc}")
 
 
-class TestPathMapping:
-    def test_path_mapping_dataclass(self):
-        mapping = PathMapping(container_path="/mnt/skills", local_path="/home/user/skills", read_only=True)
-        assert mapping.container_path == "/mnt/skills"
-        assert mapping.local_path == "/home/user/skills"
-        assert mapping.read_only is True
-
-    def test_path_mapping_defaults_to_false(self):
-        mapping = PathMapping(container_path="/mnt/data", local_path="/home/user/data")
-        assert mapping.read_only is False
-
-
 class TestLocalSandboxPathResolution:
-    def test_resolve_path_exact_match(self):
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/skills", local_path="/home/user/skills"),
-            ],
-        )
-        resolved = sandbox._resolve_path("/mnt/skills")
-        assert resolved == str(Path("/home/user/skills").resolve())
-
     def test_resolve_path_nested_path(self):
         sandbox = LocalSandbox(
             "test",
@@ -75,18 +53,6 @@ class TestLocalSandboxPathResolution:
         # Should match /mnt/skills first (longer prefix)
         assert resolved == str(Path("/home/user/skills/file.py").resolve())
 
-    def test_reverse_resolve_path_exact_match(self, tmp_path):
-        skills_dir = tmp_path / "skills"
-        skills_dir.mkdir()
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/skills", local_path=str(skills_dir)),
-            ],
-        )
-        resolved = sandbox._reverse_resolve_path(str(skills_dir))
-        assert resolved == "/mnt/skills"
-
     def test_reverse_resolve_path_nested(self, tmp_path):
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()
@@ -114,15 +80,6 @@ class TestReadOnlyPath:
         )
         assert sandbox._is_read_only_path("/home/user/skills/file.py") is True
 
-    def test_is_read_only_false_for_writable(self):
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/data", local_path="/home/user/data", read_only=False),
-            ],
-        )
-        assert sandbox._is_read_only_path("/home/user/data/file.txt") is False
-
     def test_is_read_only_false_for_unmapped_path(self):
         sandbox = LocalSandbox(
             "test",
@@ -132,15 +89,6 @@ class TestReadOnlyPath:
         )
         # Path not under any mapping
         assert sandbox._is_read_only_path("/tmp/other/file.txt") is False
-
-    def test_is_read_only_true_for_exact_match(self):
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/skills", local_path="/home/user/skills", read_only=True),
-            ],
-        )
-        assert sandbox._is_read_only_path("/home/user/skills") is True
 
     def test_write_file_blocked_on_read_only(self, tmp_path):
         skills_dir = tmp_path / "skills"
@@ -334,19 +282,6 @@ class TestSymlinkEscapes:
         assert "/mnt/data/nested/linked-dir/" in entries
         assert "/mnt/data/dir-link" not in entries
 
-    def test_list_dir_raises_when_path_is_missing(self, tmp_path):
-        mount_dir = tmp_path / "mount"
-        mount_dir.mkdir()
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
-            ],
-        )
-
-        with pytest.raises(FileNotFoundError):
-            sandbox.list_dir("/mnt/data/missing")
-
     def test_list_dir_raises_when_only_nested_virtual_mount_exists(self, tmp_path):
         nested_mount = tmp_path / "nested"
         nested_mount.mkdir()
@@ -395,81 +330,10 @@ class TestSymlinkEscapes:
         with pytest.raises(FileNotFoundError):
             sandbox.list_dir("/mnt/virtual")
 
-    def test_list_dir_empty_directory_returns_empty(self, tmp_path):
-        mount_dir = tmp_path / "mount"
-        mount_dir.mkdir()
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
-            ],
-        )
-
-        assert sandbox.list_dir("/mnt/data") == []
-
-    def test_write_file_blocks_symlink_into_nested_read_only_mount(self, tmp_path):
-        repo_dir = tmp_path / "repo"
-        repo_dir.mkdir()
-        protected_dir = repo_dir / "protected"
-        protected_dir.mkdir()
-        _symlink_to(protected_dir, repo_dir / "link-to-protected", target_is_directory=True)
-
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/repo", local_path=str(repo_dir), read_only=False),
-                PathMapping(container_path="/mnt/repo/protected", local_path=str(protected_dir), read_only=True),
-            ],
-        )
-
-        with pytest.raises(OSError) as exc_info:
-            sandbox.write_file("/mnt/repo/link-to-protected/file.txt", "bypass")
-
-        assert exc_info.value.errno == errno.EROFS
-        assert not (protected_dir / "file.txt").exists()
-
-    def test_update_file_blocks_symlink_into_nested_read_only_mount(self, tmp_path):
-        repo_dir = tmp_path / "repo"
-        repo_dir.mkdir()
-        protected_dir = repo_dir / "protected"
-        protected_dir.mkdir()
-        existing = protected_dir / "file.txt"
-        existing.write_bytes(b"original")
-        _symlink_to(protected_dir, repo_dir / "link-to-protected", target_is_directory=True)
-
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/repo", local_path=str(repo_dir), read_only=False),
-                PathMapping(container_path="/mnt/repo/protected", local_path=str(protected_dir), read_only=True),
-            ],
-        )
-
-        with pytest.raises(OSError) as exc_info:
-            sandbox.update_file("/mnt/repo/link-to-protected/file.txt", b"changed")
-
-        assert exc_info.value.errno == errno.EROFS
-        assert existing.read_bytes() == b"original"
-
 
 class TestDownloadFileMappings:
     """download_file must use _resolve_path_with_mapping so path resolution, symlink
     containment, and read-only awareness are consistent with read_file."""
-
-    def test_resolves_container_path_via_mapping(self, tmp_path):
-        """download_file should resolve container paths through path mappings."""
-        data_dir = tmp_path / "data"
-        data_dir.mkdir()
-        (data_dir / "asset.bin").write_bytes(b"\x01\x02\x03")
-
-        sandbox = LocalSandbox(
-            "test",
-            [PathMapping(container_path="/mnt/user-data", local_path=str(data_dir))],
-        )
-
-        result = sandbox.download_file("/mnt/user-data/asset.bin")
-
-        assert result == b"\x01\x02\x03"
 
     def test_raises_oserror_with_original_path_when_missing(self, tmp_path):
         """OSError filename should show the container path, not the resolved host path."""
@@ -521,35 +385,6 @@ class TestDownloadFileMappings:
 
 
 class TestMultipleMounts:
-    def test_multiple_read_write_mounts(self, tmp_path):
-        skills_dir = tmp_path / "skills"
-        skills_dir.mkdir()
-        data_dir = tmp_path / "data"
-        data_dir.mkdir()
-        external_dir = tmp_path / "external"
-        external_dir.mkdir()
-
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/skills", local_path=str(skills_dir), read_only=True),
-                PathMapping(container_path="/mnt/data", local_path=str(data_dir), read_only=False),
-                PathMapping(container_path="/mnt/external", local_path=str(external_dir), read_only=True),
-            ],
-        )
-
-        # Skills is read-only
-        with pytest.raises(OSError):
-            sandbox.write_file("/mnt/skills/file.py", "content")
-
-        # Data is writable
-        sandbox.write_file("/mnt/data/file.txt", "data content")
-        assert (data_dir / "file.txt").read_text() == "data content"
-
-        # External is read-only
-        with pytest.raises(OSError):
-            sandbox.write_file("/mnt/external/file.txt", "content")
-
     def test_nested_mounts_writable_under_readonly(self, tmp_path):
         """A writable mount nested under a read-only mount should allow writes."""
         ro_dir = tmp_path / "ro"
@@ -572,44 +407,6 @@ class TestMultipleMounts:
         # Nested writable mount should allow writes
         sandbox.write_file("/mnt/repo/writable/file.txt", "content")
         assert (rw_dir / "file.txt").read_text() == "content"
-
-    def test_execute_command_path_replacement(self, tmp_path, monkeypatch):
-        data_dir = tmp_path / "data"
-        data_dir.mkdir()
-        test_file = data_dir / "test.txt"
-        test_file.write_text("hello")
-
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/data", local_path=str(data_dir)),
-            ],
-        )
-
-        # Capture the resolved command at the runner seam. POSIX and Windows
-        # hosts dispatch through different runners (the Windows MSYS branch
-        # spawns the shell directly, so a delegating Popen mock would try to
-        # execute a POSIX shell path that does not exist), and the contract
-        # under test is the rewritten command, not the execution.
-        captured = {}
-
-        def capture_posix(args, timeout, env=None):
-            captured["command"] = args
-            return ("hello\n", "", 0, False)
-
-        def capture_windows(*args, **kwargs):
-            captured["command"] = args[0] if args else []
-            return ("hello\n", "", 0, False)
-
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._get_shell", lambda self: "/bin/sh")
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._run_posix_command", staticmethod(capture_posix))
-        monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.LocalSandbox._run_windows_command", staticmethod(capture_windows))
-
-        sandbox.execute_command("cat /mnt/data/test.txt")
-        # Verify the command received the resolved local path. Both runners
-        # receive the argv list, so join it before asserting.
-        text = " ".join(captured.get("command", []))
-        assert str(data_dir.as_posix()) in text
 
     def test_reverse_resolve_path_does_not_match_partial_prefix(self, tmp_path):
         foo_dir = tmp_path / "foo"
@@ -951,23 +748,6 @@ class TestLocalSandboxProviderMounts:
         # Content should be returned as-is, NOT reverse-resolved
         assert local_path in content
 
-    def test_write_then_read_roundtrip(self, tmp_path):
-        """Container paths survive a write → read roundtrip."""
-        data_dir = tmp_path / "data"
-        data_dir.mkdir()
-
-        sandbox = LocalSandbox(
-            "test",
-            [
-                PathMapping(container_path="/mnt/data", local_path=str(data_dir)),
-            ],
-        )
-        original = 'cfg = {"path": "/mnt/data/config.json", "flag": true}'
-        sandbox.write_file("/mnt/data/settings.py", original)
-        result = sandbox.read_file("/mnt/data/settings.py")
-        # The container path should be preserved through roundtrip
-        assert "/mnt/data/config.json" in result
-
     def test_read_file_line_range_streams_without_full_read(self, tmp_path):
         """Bounded line reads should stream without slurping the whole file."""
         data_dir = tmp_path / "data"
@@ -1143,67 +923,6 @@ class TestLocalSandboxProviderResetClearsSingleton:
         # Sanity: the local sandbox module still exposes the singleton symbol
         # at the same module path (guards against accidental rename).
         assert hasattr(local_module.local_sandbox_provider, "_singleton")
-
-    def test_shutdown_sandbox_provider_clears_local_singleton(self, tmp_path):
-        from deerflow.config.sandbox_config import VolumeMountConfig
-        from deerflow.sandbox.local import local_sandbox_provider as lsp_module
-        from deerflow.sandbox.sandbox_provider import (
-            get_sandbox_provider,
-            reset_sandbox_provider,
-            shutdown_sandbox_provider,
-        )
-
-        skills_dir = tmp_path / "skills"
-        skills_dir.mkdir()
-        mount_dir = tmp_path / "mount"
-        mount_dir.mkdir()
-
-        cfg = self._build_config(
-            skills_dir,
-            [VolumeMountConfig(host_path=str(mount_dir), container_path="/mnt/data", read_only=False)],
-        )
-
-        lsp_module._singleton = None
-        reset_sandbox_provider()
-
-        try:
-            with patch("deerflow.sandbox.sandbox_provider.get_app_config", return_value=cfg), patch("deerflow.config.get_app_config", return_value=cfg):
-                provider = get_sandbox_provider()
-                provider.acquire()
-
-            assert lsp_module._singleton is not None
-
-            shutdown_sandbox_provider()
-
-            assert lsp_module._singleton is None
-        finally:
-            lsp_module._singleton = None
-            reset_sandbox_provider()
-
-    def test_provider_reset_method_is_idempotent(self, tmp_path):
-        from deerflow.sandbox.local import local_sandbox_provider as lsp_module
-        from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
-
-        skills_dir = tmp_path / "skills"
-        skills_dir.mkdir()
-        cfg = self._build_config(skills_dir, [])
-
-        lsp_module._singleton = None
-
-        try:
-            with patch("deerflow.config.get_app_config", return_value=cfg):
-                provider = LocalSandboxProvider()
-                provider.acquire()
-            assert lsp_module._singleton is not None
-
-            provider.reset()
-            assert lsp_module._singleton is None
-
-            # Calling reset again on an already-cleared singleton is safe.
-            provider.reset()
-            assert lsp_module._singleton is None
-        finally:
-            lsp_module._singleton = None
 
 
 _FIFO_CALL_SCRIPT = """

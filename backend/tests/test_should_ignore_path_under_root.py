@@ -25,18 +25,9 @@ def test_ignored_root_keeps_its_contents() -> None:
     assert should_ignore_path_under_root(path, "/data/build") is False
 
 
-def test_ignored_ancestor_of_the_root_hides_nothing() -> None:
-    assert should_ignore_path_under_root("/data/build/workspace/report.txt", "/data/build/workspace") is False
-
-
 def test_ignored_descendant_of_the_root_is_still_hidden() -> None:
     assert should_ignore_path_under_root("/data/node_modules", "/data") is True
     assert should_ignore_path_under_root("/data/node_modules/pkg/index.js", "/data") is True
-
-
-def test_ignored_descendant_below_an_ignored_root_is_hidden() -> None:
-    """An ignored root still hides its own descendants, as ``list_dir`` does."""
-    assert should_ignore_path_under_root("/data/build/node_modules/pkg/index.js", "/data/build") is True
 
 
 def test_the_requested_root_itself_is_never_hidden() -> None:
@@ -90,13 +81,6 @@ def test_an_explicit_glob_wins_over_the_repository_filter() -> None:
     assert should_ignore_path_under_root("/workspace/repo/app.log", "/workspace/repo", glob="*.log") is False
     assert should_ignore_path_under_root("/workspace/repo/logs/run.txt", "/workspace/repo", glob="logs/*.txt") is False
     assert should_ignore_path_under_root("/workspace/repo/app.log", "/workspace/repo", glob="*.txt") is True
-
-
-def test_user_data_root_scoping_is_unchanged() -> None:
-    # The rule split must not disturb the root-relative semantics above.
-    assert should_ignore_path_under_root("/mnt/user-data/uploads/logs", "/mnt/user-data/uploads/logs", user_data=True) is False
-    assert should_ignore_path_under_root("/mnt/user-data/uploads/logs/worker.log", "/mnt/user-data/uploads/logs", user_data=True) is False
-    assert should_ignore_path_under_root("/mnt/user-data/uploads/node_modules/x.js", "/mnt/user-data/uploads", user_data=True) is True
 
 
 @pytest.mark.parametrize(

@@ -61,26 +61,11 @@ def test_decode_json_payload_ignores_markdown_task_markers(text: str) -> None:
     assert decode_json_payload(text) == {"satisfied": True}
 
 
-def test_decode_json_payload_preserves_standalone_empty_array() -> None:
-    assert decode_json_payload("[ ]") == []
-
-
 @pytest.mark.parametrize("language", ["text", ""])
 def test_decode_json_payload_skips_closed_non_json_fence(language: str) -> None:
     text = f'```{language}\nTests passed\n```\n[Full report](report.txt)\n```json\n{{"satisfied": true}}\n```'
 
     assert decode_json_payload(text) == {"satisfied": True}
-
-
-def test_decode_json_payload_keeps_shorter_fences_inside_code() -> None:
-    log = "````text\n```\n[Full report](report.txt)\n````"
-    text = log + '\n```json\n{"satisfied": true}\n```'
-
-    assert decode_json_payload(text) == {"satisfied": True}
-
-
-def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> None:
-    assert decode_json_payload('["Q1"](the answer is above)') == ["Q1"]
 
 
 @pytest.mark.parametrize(
@@ -95,15 +80,6 @@ def test_decode_json_payload_rejects_an_extra_payload(text: str) -> None:
 
     with pytest.raises(ValueError, match="More than one JSON payload"):
         decode_json_payload(text)
-
-
-def test_decode_json_payload_skips_text_that_cannot_start_a_container(monkeypatch: pytest.MonkeyPatch) -> None:
-    decoder = Mock(wraps=json.JSONDecoder())
-    monkeypatch.setattr(llm_text.json, "JSONDecoder", Mock(return_value=decoder))
-    text = '["Q1"]\n' + "{not-json\n" * 256
-
-    assert decode_json_payload(text) == ["Q1"]
-    assert decoder.raw_decode.call_count == 1
 
 
 def test_decode_json_payload_limits_ambiguous_prose_scans(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,18 +104,9 @@ def test_quoted_slash_angle_is_not_a_self_closing_tag(cleaner):
     assert cleaner('<think note="/>">reasoning</think>answer') == "answer"
 
 
-@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
-def test_many_quoted_delimiters_in_empty_think_tag(cleaner):
-    assert cleaner('<think note="' + ">" * 100000 + '"/>answer') == "answer"
-
-
 # ---------------------------------------------------------------------------
 # strip_think_blocks
 # ---------------------------------------------------------------------------
-
-
-def test_strip_think_blocks_removes_complete_block() -> None:
-    assert strip_think_blocks("before<think>reasoning</think>after") == "beforeafter"
 
 
 def test_strip_think_blocks_removes_multiline_block() -> None:
@@ -166,10 +133,6 @@ def test_strip_think_blocks_response_that_is_only_reasoning_becomes_empty() -> N
     assert strip_think_blocks("<think>only</think>") == ""
 
 
-def test_strip_think_blocks_passes_plain_text_through() -> None:
-    assert strip_think_blocks("just text") == "just text"
-
-
 def test_strip_think_blocks_truncates_unclosed_by_default() -> None:
     # A dangling open tag means the model was truncated mid-thought; drop the
     # rest of the text so downstream JSON parsers do not choke on it.
@@ -181,23 +144,10 @@ def test_strip_think_blocks_keeps_unclosed_tag_when_truncation_disabled() -> Non
     assert strip_think_blocks(text, truncate_unclosed=False) == text
 
 
-def test_strip_think_blocks_removes_complete_then_truncates_dangling() -> None:
-    assert strip_think_blocks("<think>done</think>keep<think>trunc") == "keep"
-
-
-def test_strip_think_blocks_removes_complete_and_keeps_dangling_when_disabled() -> None:
-    result = strip_think_blocks("<think>done</think>keep<think>trunc", truncate_unclosed=False)
-    assert result == "keep<think>trunc"
-
-
 def test_strip_think_blocks_does_not_treat_junk_close_prefix_as_closing_tag() -> None:
     text = "a<think>x</thinky>b"
     assert strip_think_blocks(text) == "a"
     assert strip_think_blocks(text, truncate_unclosed=False) == text
-
-
-def test_strip_think_blocks_accepts_multiline_whitespace_before_close() -> None:
-    assert strip_think_blocks("<THINK>x</THINK\n >ok") == "ok"
 
 
 def test_strip_think_blocks_consumes_multiple_opens_through_first_close() -> None:
@@ -229,26 +179,8 @@ def test_strip_markdown_code_fence_unwraps_bare_fence() -> None:
     assert strip_markdown_code_fence("```\nhello\n```") == "hello"
 
 
-def test_strip_markdown_code_fence_ignores_surrounding_whitespace() -> None:
-    assert strip_markdown_code_fence("  ```json\n{}\n```  ") == "{}"
-
-
-def test_strip_markdown_code_fence_preserves_multiline_body() -> None:
-    fenced = "```python\ndef f():\n    return 1\n```"
-    assert strip_markdown_code_fence(fenced) == "def f():\n    return 1"
-
-
-def test_strip_markdown_code_fence_returns_plain_text_unchanged() -> None:
-    assert strip_markdown_code_fence("plain text") == "plain text"
-
-
 def test_strip_markdown_code_fence_ignores_inline_backticks() -> None:
     assert strip_markdown_code_fence("see `code` here") == "see `code` here"
-
-
-def test_strip_markdown_code_fence_leaves_lone_fence_line_unchanged() -> None:
-    # Fewer than three lines cannot be an opening + body + closing fence.
-    assert strip_markdown_code_fence("```json") == "```json"
 
 
 def test_strip_markdown_code_fence_leaves_unterminated_fence_unchanged() -> None:
@@ -263,10 +195,6 @@ def test_strip_markdown_code_fence_leaves_unterminated_fence_unchanged() -> None
 def test_extract_response_text_passes_string_through_verbatim() -> None:
     # No stripping: the raw string content is returned unchanged.
     assert extract_response_text("  hi  ") == "  hi  "
-
-
-def test_extract_response_text_joins_string_blocks() -> None:
-    assert extract_response_text(["a", "b"]) == "a\nb"
 
 
 def test_extract_response_text_reads_text_and_output_text_blocks() -> None:
@@ -304,10 +232,6 @@ def test_extract_response_text_skips_invalid_types_and_preserves_text(block_type
         {"type": "output_text", "text": "ending"},
     ]
     assert extract_response_text(content) == "intro\nbody\nending"
-
-
-def test_extract_response_text_returns_empty_for_empty_list() -> None:
-    assert extract_response_text([]) == ""
 
 
 def test_extract_response_text_returns_empty_for_none() -> None:

@@ -15,7 +15,7 @@ from langchain_core.tools import StructuredTool, tool
 from langchain_core.tools import tool as as_tool
 from langchain_core.utils.function_calling import convert_to_openai_function
 from langgraph.checkpoint.memory import InMemorySaver
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from deerflow.agents.lead_agent.prompt import apply_prompt_template
 from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
@@ -239,21 +239,6 @@ def test_tool_routing_override_only_replaces_explicit_fields():
     }
 
 
-def test_invalid_routing_mode_fails_validation():
-    with pytest.raises(ValidationError):
-        ExtensionsConfig.model_validate(
-            {
-                "mcpServers": {
-                    "postgres": {
-                        "routing": {
-                            "mode": "require",
-                        }
-                    }
-                }
-            }
-        )
-
-
 @pytest.mark.parametrize(
     ("raw_priority", "expected"),
     [
@@ -268,22 +253,6 @@ def test_out_of_range_priority_is_clamped_with_warning(caplog, raw_priority: int
 
     assert server.routing.priority == expected
     assert "MCP routing priority" in caplog.text
-
-
-def test_unknown_routing_fields_are_rejected():
-    with pytest.raises(ValidationError):
-        ExtensionsConfig.model_validate(
-            {
-                "mcpServers": {
-                    "postgres": {
-                        "routing": {
-                            "mode": "prefer",
-                            "unknown": True,
-                        }
-                    }
-                }
-            }
-        )
 
 
 # --- test_mcp_routing_index_normalization ---
@@ -481,10 +450,6 @@ def _minimal_prompt_app_config() -> SimpleNamespace:
         skill_evolution=SimpleNamespace(enabled=False),
         acp_agents={},
     )
-
-
-def test_zero_mcp_routing_tools_render_empty_section():
-    assert get_mcp_routing_hints_prompt_section([]) == ""
 
 
 def test_mcp_routing_hint_escapes_tag_breakout_in_tool_name():

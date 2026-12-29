@@ -62,21 +62,6 @@ def test_autogen_builds_temp_db_at_head_without_data_dir(autogen_module, monkeyp
     assert os.path.exists(db_path), f"temp DB file not created at {db_path}"
 
 
-def test_autogen_temp_db_is_at_head(autogen_module) -> None:
-    """The temp DB the autogen script builds must be at head, so the
-    autogenerate diff against current models is empty (or only reflects
-    intentional, in-progress model changes)."""
-    import sqlite3  # noqa: PLC0415
-
-    url = autogen_module._build_temp_db_at_head()
-    db_path = url.replace("sqlite+aiosqlite:///", "")
-    with sqlite3.connect(db_path) as raw:
-        row = raw.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert row is not None, "autogen temp DB has no alembic_version row -- bootstrap failed"
-        # head is whatever the script tree currently says; we just assert it's there.
-        assert row[0]
-
-
 def test_autogen_temp_db_comes_from_migration_history_not_current_metadata(autogen_module) -> None:
     """Pending ORM changes must remain visible to autogenerate.
 

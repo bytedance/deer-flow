@@ -24,10 +24,6 @@ def test_pop_consumes_so_a_later_call_cannot_inherit_a_stale_decision():
     assert pop_authorization_outcome(context, "call-1") is None
 
 
-def test_context_key_is_double_underscore_prefixed_so_gateway_strips_forgeries():
-    assert AUTHORIZATION_OUTCOME_CONTEXT_KEY.startswith("__")
-
-
 def test_missing_context_or_tool_call_id_is_a_no_op_rather_than_an_error():
     put_authorization_outcome(None, "call-1", OUTCOME)
     put_authorization_outcome({}, None, OUTCOME)

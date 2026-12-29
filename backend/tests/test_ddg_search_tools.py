@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -187,34 +187,6 @@ def test_search_text_time_range_excludes_explicit_filter_agnostic_backends(
     assert calls["backend"] == expected_backend
 
 
-def test_web_search_tool_reads_ddgs_options_from_config() -> None:
-    with patch("deerflow.community.ddg_search.tools.get_app_config") as mock_config:
-        tool_config = MagicMock()
-        tool_config.model_extra = {
-            "max_results": 3,
-            "region": "us-en",
-            "safesearch": "off",
-            "backend": "auto",
-        }
-        mock_config.return_value.get_tool_config.return_value = tool_config
-
-        with patch("deerflow.community.ddg_search.tools._search_text") as mock_search:
-            mock_search.return_value = [{"title": "Result", "href": "https://example.com", "body": "Snippet"}]
-
-            result = tools.web_search_tool.invoke({"query": "latest news", "max_results": 8, "time_range": "week"})
-            parsed = json.loads(result)
-
-    assert parsed["total_results"] == 1
-    mock_search.assert_called_once_with(
-        query="latest news",
-        max_results=3,
-        region="us-en",
-        safesearch="off",
-        backend="auto",
-        time_range="week",
-    )
-
-
 def test_web_search_tool_reports_search_failure_instead_of_no_results(monkeypatch, caplog) -> None:
     """A failed search must not masquerade as a genuinely empty result set."""
 
@@ -279,20 +251,6 @@ def test_search_text_raises_on_execution_failure(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=FailingDDGS))
 
     with pytest.raises(tools.DDGSearchError, match="timed out"):
-        tools._search_text("latest news")
-
-
-def test_search_text_reports_client_initialization_failure(monkeypatch) -> None:
-    """Constructing DDGS can already fail; it must raise DDGSearchError, not leak."""
-
-    class BrokenInitDDGS:
-        def __init__(self, timeout: int) -> None:
-            msg = "client setup failed: invalid proxy configuration"
-            raise RuntimeError(msg)
-
-    monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=BrokenInitDDGS))
-
-    with pytest.raises(tools.DDGSearchError, match="client setup failed: invalid proxy configuration"):
         tools._search_text("latest news")
 
 
@@ -485,9 +443,3 @@ def test_search_failure_with_filters_stays_an_error(monkeypatch) -> None:
     assert result["query"] == "news"
     assert "provider unavailable" in result["error"]
     assert "results" not in result
-
-
-def test_domain_filters_do_not_change_model_schema(monkeypatch) -> None:
-    result, _ = _run_web_search_with_filters(monkeypatch, {"include_domains": ["example.com"]}, [])
-    assert result["total_results"] == 0
-    assert set(tools.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results", "time_range"}

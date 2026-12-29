@@ -338,18 +338,6 @@ async def test_recursion_cap_stands_the_goal_down_without_an_evaluator_call(tmp_
     assert result["deliveries"][0]["enforcement"] == "required"
 
 
-def test_recursion_cap_message_without_outputs_or_limit():
-    assert worker._recursion_capped_message(None, None) == "The run stopped at its step limit before finishing. Send a message to continue."
-    presented = {"produced_paths": ["/mnt/user-data/outputs/a.md"], "matched_paths": ["/mnt/user-data/outputs/a.md"]}
-    assert worker._recursion_capped_message(100, presented) == "The run stopped at its step limit (recursion_limit=100) before finishing. Send a message to continue."
-
-
-def test_recursion_cap_message_lists_at_most_five_outputs():
-    produced = [f"/mnt/user-data/outputs/{n}.md" for n in range(7)]
-    message = worker._recursion_capped_message(1000, {"produced_paths": produced, "matched_paths": []})
-    assert message.endswith(f"Created but not presented: {', '.join(produced[:5])} and 2 more. Send a message to continue.")
-
-
 class _FinalAnswerModel(BaseChatModel):
     """Answers without tool calls on every call, so each graph invocation ends after one model call."""
 

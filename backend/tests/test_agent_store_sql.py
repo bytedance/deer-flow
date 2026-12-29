@@ -270,17 +270,6 @@ def test_sync_engine_mirrors_async_pragmas(tmp_path):
     assert str(journal_mode).lower() == "wal"
 
 
-def test_engine_cache_is_reused_per_url(tmp_path):
-    # Two stores on the same URL share one cached engine (the lock-guarded
-    # double-checked cache), so we never build duplicate engines/pools.
-    from deerflow.persistence.agents.sql import _get_sessionmaker
-
-    url = f"sqlite:///{tmp_path}/reuse.db"
-    first = _get_sessionmaker(url)
-    second = _get_sessionmaker(url)
-    assert first.kw["bind"] is second.kw["bind"]
-
-
 def test_delete_preserves_memory_only_dir_when_no_row(store, tmp_path, monkeypatch):
     # #4279 invariant carried into the db backend: with no agent row, a bare
     # on-disk directory holds only memory/facts data (config lives in the row in

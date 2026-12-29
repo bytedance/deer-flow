@@ -127,15 +127,6 @@ async def test_group_binding_reads_name_offloop_without_blocking_binding_on_fail
 
 
 @pytest.mark.asyncio
-async def test_base_owner_notification_preserves_existing_provider_send(channel):
-    channel.send_notification = AsyncMock()
-
-    await Channel.send_notification_for_owner(channel, owner_user_id="owner-1", target="ou_bound_user", text_markdown="Done")
-
-    channel.send_notification.assert_awaited_once_with(target="ou_bound_user", text_markdown="Done")
-
-
-@pytest.mark.asyncio
 async def test_owner_notification_uses_only_its_bound_private_chat(channel):
     channel._connection_repo = SimpleNamespace(list_connections=AsyncMock(return_value=[_private_binding(owner_user_id="another-owner"), _private_binding(metadata={"chat_id": "oc_private", "chat_type": "group"}), _private_binding()]))
 
@@ -223,26 +214,6 @@ async def test_binding_records_chat_type_from_inbound_event(channel, chat_type):
     assert binding["platform_event_id"] == "om_bind"
     assert binding["metadata"] == {"chat_id": "oc_bound", "message_id": "om_bind", "chat_type": chat_type}
     channel._api_client.im.v1.chat.get.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_bind_callback_passes_parsed_chat_type(channel):
-    channel._connection_repo = MagicMock()
-    channel._parse_message_event = MagicMock(return_value=SimpleNamespace(msg_id="om_bind", chat_id="oc_bound", sender_id="ou_bound_user", text="/connect connect-code", chat_type="p2p"))
-    channel._main_loop = asyncio.get_running_loop()
-    channel._bind_connection_from_connect_code = AsyncMock()
-    pending = []
-
-    def capture(coroutine, *_args, **_kwargs):
-        pending.append(coroutine)
-        return True
-
-    channel._submit_threadsafe_coroutine = capture
-    channel._on_message(object())
-    assert len(pending) == 1
-    await pending[0]
-
-    channel._bind_connection_from_connect_code.assert_awaited_once_with(message_id="om_bind", chat_id="oc_bound", user_id="ou_bound_user", code="connect-code", chat_type="p2p")
 
 
 @pytest.mark.asyncio

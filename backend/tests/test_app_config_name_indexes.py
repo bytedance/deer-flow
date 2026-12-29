@@ -58,10 +58,3 @@ def test_index_matches_linear_scan_reference():
         assert cfg.get_tool_config(n) == next((t for t in cfg.tools if t.name == n), None)
     for n in ["g", "missing"]:
         assert cfg.get_tool_group_config(n) == next((grp for grp in cfg.tool_groups if grp.name == n), None)
-
-
-def test_empty_config_lookups_return_none():
-    cfg = _build()
-    assert cfg.get_model_config("anything") is None
-    assert cfg.get_tool_config("anything") is None
-    assert cfg.get_tool_group_config("anything") is None

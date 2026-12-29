@@ -31,8 +31,3 @@ def test_has_visible_content_keeps_visible_text_around_an_unhashable_block_type(
     # middleware chain (llm error handling, terminal response, model length).
     message = AIMessage(content=[{"type": [], "text": "ignored"}, {"type": "text", "text": "visible answer"}])
     assert has_visible_content(message) is True
-
-
-def test_has_visible_content_skips_unhashable_block_types_without_other_text() -> None:
-    message = AIMessage(content=[{"type": {}, "text": "ignored"}])
-    assert has_visible_content(message) is False

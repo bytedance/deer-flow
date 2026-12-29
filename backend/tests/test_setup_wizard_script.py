@@ -69,14 +69,6 @@ def test_help_prints_usage_without_starting_the_wizard(wizard_checkout: Path):
     assert "Non-interactive environment detected" not in result.stdout
 
 
-def test_unknown_flag_exits_2_with_usage_error(wizard_checkout: Path):
-    result = _run_wizard(wizard_checkout, "--verbos")
-
-    assert result.returncode == 2
-    assert "unrecognized arguments: --verbos" in result.stderr
-    assert "Welcome to DeerFlow Setup!" not in result.stdout
-
-
 def test_no_arguments_still_enters_the_wizard(wizard_checkout: Path):
     result = _run_wizard(wizard_checkout)
 

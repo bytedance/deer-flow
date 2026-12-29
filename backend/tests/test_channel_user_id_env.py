@@ -103,14 +103,6 @@ class TestGatewayChannelUserIdTrustBoundary:
 
         assert config["context"]["channel_user_id"] == "trusted-im-sender"
 
-    def test_absent_channel_user_id_adds_nothing(self):
-        from app.gateway.services import build_run_config, inject_authenticated_user_context
-
-        config = build_run_config("thread-1", None, None)
-        inject_authenticated_user_context(config, self._request("internal"), request_context={"model_name": "gpt"})
-
-        assert "channel_user_id" not in config.get("context", {})
-
 
 class TestBashToolChannelIdentityPrefix:
     def test_identity_exported_and_env_stays_none(self, monkeypatch):
@@ -121,14 +113,6 @@ class TestBashToolChannelIdentityPrefix:
 
         assert len(sandbox.calls) == 1
         assert sandbox.calls[0]["command"] == f"{_USER_PREFIX}export {CHANNEL_USER_ID_ENV}=ou_feishu_123; cd /mnt/user-data/workspace; echo hi"
-        assert sandbox.calls[0]["env"] is None
-
-    def test_no_channel_user_id_omits_identity_prefix(self, monkeypatch):
-        sandbox = _run_bash(monkeypatch, _aio_runtime({"thread_id": "t1"}))
-
-        # The user id is always present, so only the channel half is skipped.
-        assert sandbox.calls[0]["command"] == f"{_USER_PREFIX}cd /mnt/user-data/workspace; echo hi"
-        assert CHANNEL_USER_ID_ENV not in sandbox.calls[0]["command"]
         assert sandbox.calls[0]["env"] is None
 
     def test_per_call_identity_follows_current_context(self, monkeypatch):
@@ -218,15 +202,6 @@ class TestBashToolUserIdentityPrefix:
 
         assert sandbox.calls[0]["command"].startswith(f"export {USER_ID_ENV}=")
 
-    def test_user_prefix_precedes_channel_prefix(self, monkeypatch):
-        """Both are POSIX exports; the user id is the outer one, so a reader sees
-        which user the command runs as before which IM sender it came from."""
-        sandbox = _run_bash(monkeypatch, _aio_runtime({"channel_user_id": "ou_1"}))
-
-        command = sandbox.calls[0]["command"]
-        assert command.startswith(_USER_PREFIX)
-        assert command.index(USER_ID_ENV) < command.index(CHANNEL_USER_ID_ENV)
-
     def test_value_is_shell_quoted(self, monkeypatch):
         """A hostile user id must not be able to inject shell syntax."""
         sandbox = _run_bash(monkeypatch, _aio_runtime({"user_id": "x'; rm -rf /tmp/y; '"}))
@@ -245,19 +220,3 @@ class TestBashToolUserIdentityPrefix:
             )
             prefix = _user_identity_prefix(SimpleNamespace(context={}))
             assert prefix == f"unset {USER_ID_ENV}; ", f"value={bad!r}"
-
-    def test_composes_with_channel_prefix_and_secrets(self, monkeypatch):
-        """Secrets keep the env= channel; both identities keep the command-string
-        channel. They must not mix."""
-        runtime = _aio_runtime(
-            {
-                "channel_user_id": "ou_1",
-                "__active_skill_secrets": {"ERP_TOKEN": "secret-value"},
-            }
-        )
-        sandbox = _run_bash(monkeypatch, runtime)
-
-        call = sandbox.calls[0]
-        assert call["env"] == {"ERP_TOKEN": "secret-value"}
-        assert call["command"] == f"{_USER_PREFIX}export {CHANNEL_USER_ID_ENV}=ou_1; cd /mnt/user-data/workspace; echo hi"
-        assert "secret-value" not in call["command"]

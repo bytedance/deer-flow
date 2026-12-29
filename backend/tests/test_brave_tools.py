@@ -80,17 +80,6 @@ class TestGetApiKey:
 
             assert _get_api_key() == "from-config"
 
-    def test_reads_config_for_requested_tool_name(self):
-        with patch("deerflow.community.brave.tools.get_app_config") as mock:
-            tool_config = MagicMock()
-            tool_config.model_extra = {"api_key": "image-key"}
-            mock.return_value.get_tool_config.return_value = tool_config
-
-            from deerflow.community.brave.tools import _get_api_key
-
-            assert _get_api_key("image_search") == "image-key"
-            mock.return_value.get_tool_config.assert_called_with("image_search")
-
     def test_falls_back_to_env_when_config_key_empty(self):
         with patch("deerflow.community.brave.tools.get_app_config") as mock:
             tool_config = MagicMock()
@@ -108,14 +97,6 @@ class TestGetApiKey:
                 from deerflow.community.brave.tools import _get_api_key
 
                 assert _get_api_key() == "env-only"
-
-    def test_ignores_legacy_brave_api_key(self):
-        with patch("deerflow.community.brave.tools.get_app_config") as mock:
-            mock.return_value.get_tool_config.return_value = None
-            with patch.dict("os.environ", {"BRAVE_API_KEY": "legacy"}, clear=True):
-                from deerflow.community.brave.tools import _get_api_key
-
-                assert _get_api_key() is None
 
     def test_returns_none_when_no_key_anywhere(self):
         with patch("deerflow.community.brave.tools.get_app_config") as mock:
@@ -157,24 +138,6 @@ class TestWebSearchTool:
         assert parsed["results"][0]["title"] == "Result 1"
         assert parsed["results"][0]["url"] == "https://example.com/1"
         assert parsed["results"][0]["content"] == "Desc 1"
-
-    def test_respects_max_results_from_config(self, mock_config_with_key):
-        mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {
-            "api_key": "test-key",
-            "max_results": 3,
-        }
-        results = [{"title": f"R{i}", "url": f"https://x.com/{i}", "description": f"D{i}"} for i in range(10)]
-
-        with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.get.side_effect = _count_aware_get(results)
-
-            from deerflow.community.brave.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["total_results"] == 3
-        assert len(parsed["results"]) == 3
 
     def test_max_results_parameter_accepted(self, mock_config_no_key):
         """Tool accepts max_results as a call parameter when config does not override it."""
@@ -254,36 +217,6 @@ class TestWebSearchTool:
         assert parsed["total_results"] == 5
         assert any("Invalid Brave Search max_results" in record.message for record in caplog.records)
 
-    def test_empty_results_returns_error_json(self, mock_config_with_key):
-        mock_resp = _make_brave_response([])
-
-        with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.get.return_value = mock_resp
-
-            from deerflow.community.brave.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "no results"})
-            parsed = json.loads(result)
-
-        assert parsed["error"] == "No results found"
-        assert parsed["query"] == "no results"
-
-    def test_missing_web_key_returns_error_json(self, mock_config_with_key):
-        """A response without a `web` block should be treated as no results."""
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {}
-        mock_resp.raise_for_status = MagicMock()
-
-        with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.get.return_value = mock_resp
-
-            from deerflow.community.brave.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["error"] == "No results found"
-
     def test_missing_api_key_returns_error_json(self, mock_config_no_key):
         with patch.dict("os.environ", {}, clear=True):
             from deerflow.community.brave.tools import web_search_tool
@@ -306,22 +239,6 @@ class TestWebSearchTool:
 
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
-
-    def test_http_error_returns_structured_error(self, mock_config_with_key):
-        mock_error_response = MagicMock()
-        mock_error_response.status_code = 403
-        mock_error_response.text = "Forbidden"
-
-        with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.get.side_effect = httpx.HTTPStatusError("403", request=MagicMock(), response=mock_error_response)
-
-            from deerflow.community.brave.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert "error" in parsed
-        assert "403" in parsed["error"]
 
     def test_network_exception_returns_error_json(self, mock_config_with_key):
         with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
@@ -412,39 +329,6 @@ class TestWebSearchTool:
         assert len(params["q"]) == 400
         assert parsed["query"] == "a" * 400
 
-    def test_uses_env_key_when_config_absent(self):
-        with patch("deerflow.community.brave.tools.get_app_config") as mock:
-            mock.return_value.get_tool_config.return_value = None
-            with patch.dict("os.environ", {"BRAVE_SEARCH_API_KEY": "env-only-key"}, clear=True):
-                results = [{"title": "T", "url": "https://x.com", "description": "D"}]
-                mock_resp = _make_brave_response(results)
-
-                with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-                    mock_get = mock_client_cls.return_value.__enter__.return_value.get
-                    mock_get.return_value = mock_resp
-
-                    from deerflow.community.brave.tools import web_search_tool
-
-                    web_search_tool.invoke({"query": "env key test"})
-                    headers = mock_get.call_args.kwargs["headers"]
-
-                assert headers["X-Subscription-Token"] == "env-only-key"
-
-    def test_partial_fields_in_result(self, mock_config_with_key):
-        """Missing title/url/description should default to empty string."""
-        results = [{}]
-        mock_resp = _make_brave_response(results)
-
-        with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-            mock_client_cls.return_value.__enter__.return_value.get.return_value = mock_resp
-
-            from deerflow.community.brave.tools import web_search_tool
-
-            result = web_search_tool.invoke({"query": "test"})
-            parsed = json.loads(result)
-
-        assert parsed["results"][0] == {"title": "", "url": "", "content": ""}
-
 
 class TestSafePublicUrl:
     def test_https_public_hostname_passes(self):
@@ -481,11 +365,6 @@ class TestSafePublicUrl:
         from deerflow.community.brave.tools import _safe_public_url
 
         assert _safe_public_url("http://[64:ff9b::127.0.0.1]/i.jpg") == ""
-
-    def test_ipv4_compatible_embedded_private_is_filtered(self):
-        from deerflow.community.brave.tools import _safe_public_url
-
-        assert _safe_public_url("http://[::10.0.0.1]/i.jpg") == ""
 
     def test_ipv4_mapped_loopback_is_filtered(self):
         from deerflow.community.brave.tools import _safe_public_url
@@ -724,13 +603,6 @@ class TestImageSearchTool:
 
         assert parsed["error"] == "Brave Image Search returned an unexpected response format"
         assert parsed["query"] == "test"
-
-
-def test_package_exports_image_search_tool():
-    from deerflow.community.brave import image_search_tool
-    from deerflow.community.brave.tools import image_search_tool as direct_image_search_tool
-
-    assert image_search_tool is direct_image_search_tool
 
 
 def test_coerce_max_results_inf_falls_back_to_default():

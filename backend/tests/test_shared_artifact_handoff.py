@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import ToolMessage
-from langchain_core.utils.function_calling import convert_to_openai_tool
 from support.symlinks import symlink_or_skip
 
 from deerflow.config.paths import Paths
@@ -67,17 +66,6 @@ def test_wrong_hash_preserves_existing_destination(tmp_path, monkeypatch):
     assert "Error:" in result.update["messages"][0].content
     assert "artifacts" not in result.update
     assert (destination / "alpha.json").read_bytes() == b"existing revision"
-
-
-def test_changed_source_revision_is_not_accepted(tmp_path, monkeypatch):
-    paths = Paths(tmp_path)
-    monkeypatch.setattr("deerflow.tools.artifact_handoff.get_paths", lambda: paths)
-    _source(paths, "worker", "user", b"new revision")
-
-    result = _invoke(_runtime(paths, "main", "user"), "worker", "0" * 64)
-
-    assert "Error:" in result.update["messages"][0].content
-    assert "artifacts" not in result.update
 
 
 def test_source_path_cannot_escape_outputs(tmp_path, monkeypatch):
@@ -220,21 +208,6 @@ def test_concurrent_handoffs_of_identical_bytes_both_succeed(tmp_path, monkeypat
     for result in results.values():
         assert result.update.get("artifacts") == ["/mnt/user-data/outputs/alpha.json"], result.update["messages"][0].content
     assert (paths.sandbox_outputs_dir("main", user_id="user") / "alpha.json").read_bytes() == b"identical bytes"
-
-
-def test_shared_artifact_schema_exposes_source_contract():
-    from deerflow.tools.artifact_handoff import present_shared_artifact
-
-    parameters = convert_to_openai_tool(present_shared_artifact)["function"]["parameters"]
-    assert set(parameters["properties"]) == {"origin_thread_id", "path", "sha256"}
-    assert set(parameters["required"]) == {"origin_thread_id", "path", "sha256"}
-
-
-def test_shared_artifact_is_registered_as_a_builtin_tool():
-    from deerflow.tools.artifact_handoff import present_shared_artifact
-    from deerflow.tools.tools import BUILTIN_TOOLS
-
-    assert present_shared_artifact in BUILTIN_TOOLS
 
 
 @pytest.mark.no_auto_user

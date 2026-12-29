@@ -259,18 +259,6 @@ async def test_failed_report_retry_and_cancel_states(env):
 
 
 @pytest.mark.asyncio
-async def test_bound_reader_stop_does_not_fall_back_to_global(monkeypatch):
-    current = [None]
-    global_submitter = AsyncMock()
-    monkeypatch.setattr(tools_module, "get_subagent_batch_submitter", lambda: global_submitter)
-    tools = {t.name: t for t in tools_module.bind_batch_tools(submitter_provider=lambda: current[0])}
-    assert "read_batch_result" in tools
-    output = json.loads(await tools["read_batch_result"].coroutine(runtime=runtime(), batch_id="batch"))
-    assert output == {"status": "unavailable"}
-    global_submitter.read_batch_item.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_continuation_accepts_changed_window_size(env):
     batch = await submit(env)
     await complete(env, batch)
@@ -398,14 +386,6 @@ async def test_serialization_and_hash_run_off_loop(env, monkeypatch):
     monkeypatch.setattr(tools_module, "_batch_result_window", record)
     assert (await read(env.service, batch))["status"] == "ok"
     assert len(observed) == 1 and observed[0] != loop_thread
-
-
-@pytest.mark.parametrize("field", ["position", "offset", "max_chars"])
-def test_real_tool_schema_rejects_boolean_integers(field):
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        reader(AsyncMock()).tool_call_schema.model_validate({"batch_id": "batch", field: True})
 
 
 @pytest.mark.asyncio

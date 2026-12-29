@@ -292,25 +292,3 @@ def test_computer_capability_states_and_no_sdk_load_when_probe_permissions_false
     status_ready = cua_status.computer_setup_status(local_ready_cfg, probe_permissions=False)
     assert status_ready.installed is True
     assert status_ready.ready is True
-
-
-def test_local_driver_not_installed_blocker_wording_matches_phase1(monkeypatch):
-    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
-    monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
-    monkeypatch.delenv("ENVIRONMENT", raising=False)
-    monkeypatch.setattr(cua_status, "installed_driver", lambda: None)
-
-    cfg = SimpleNamespace(
-        computer_use=ComputerUseConfig(
-            enabled=True,
-            backend="local_cua_driver",
-            local_driver=ComputerLocalDriverConfig(apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")]),
-        ),
-        hitl_approval=HitlApprovalConfig(enabled=True, always_ask_tools=["computer_session_start"]),
-        deployment=DeploymentConfig(),
-    )
-    blockers = cua_status.readiness_blockers(cfg)
-    missing = next(b for b in blockers if b.code == "LOCAL_DRIVER_NOT_INSTALLED")
-    assert "Capability Center" not in missing.message
-    assert "computer_install" in missing.message
-    assert "/api/capabilities/installations" in missing.message

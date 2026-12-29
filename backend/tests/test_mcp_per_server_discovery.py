@@ -81,19 +81,6 @@ def test_flatten_server_tool_groups_drops_cross_server_duplicate_names(caplog):
     assert "'a_b'" in caplog.text
 
 
-def test_flatten_server_tool_groups_drops_duplicate_within_one_server(caplog):
-    first = _tool("A_search")
-    second = _tool("A_search")
-    groups = {"A": ServerDiscoveryResult(tools=(first, second))}
-
-    with caplog.at_level(logging.WARNING, logger="deerflow.mcp.tools"):
-        flattened = _flatten_server_tool_groups(("A",), groups)
-
-    assert flattened == [first]
-    assert "A_search" in caplog.text
-    assert "already served by server 'A'" in caplog.text
-
-
 def test_server_discovery_result_repr_hides_ownership_handles():
     pool = MagicMock()
     binding = ServerBinding(
@@ -298,37 +285,6 @@ async def test_selected_stdio_isolation_builds_one_client_and_only_its_binding(m
 
 
 @pytest.mark.asyncio
-async def test_each_selected_server_gets_its_own_single_server_client(monkeypatch):
-    config = _config(
-        {
-            "A": {"enabled": True, "type": "http", "url": "https://a.example/mcp"},
-            "B": {"enabled": True, "type": "http", "url": "https://b.example/mcp"},
-            "C": {"enabled": True, "type": "http", "url": "https://c.example/mcp"},
-        }
-    )
-    created: list[set[str]] = []
-
-    class FakeClient:
-        def __init__(self, connections, **kwargs):
-            created.append(set(connections))
-            self.callbacks = None
-            self.tool_interceptors = kwargs.get("tool_interceptors") or []
-
-        async def get_tools(self, *, server_name=None):
-            return [_tool(f"{server_name}_search")]
-
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
-    _patch_common(monkeypatch)
-
-    result = await get_mcp_tools_by_server(config, server_names={"A", "B"})
-
-    assert created == [{"A"}, {"B"}]
-    assert list(result) == ["A", "B"]
-    assert [tool.name for tool in result["A"].tools] == ["A_search"]
-    assert [tool.name for tool in result["B"].tools] == ["B_search"]
-
-
-@pytest.mark.asyncio
 async def test_each_client_gets_interceptors_built_from_only_its_server(monkeypatch):
     config = _config(
         {
@@ -427,33 +383,6 @@ async def test_initial_oauth_headers_only_fetch_selected_names(monkeypatch):
     manager.get_authorization_header.reset_mock()
     assert await get_initial_oauth_headers(config, server_names=set()) == {}
     manager.get_authorization_header.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_get_mcp_tools_flattens_grouped_discovery_in_enabled_order(monkeypatch):
-    config = _config(
-        {
-            "A": {"enabled": True, "type": "http", "url": "https://a.example/mcp"},
-            "B": {"enabled": True, "type": "http", "url": "https://b.example/mcp"},
-        }
-    )
-    a, b = _tool("A_search"), _tool("B_search")
-    calls: list[object] = []
-
-    async def fake_grouped(_adapter_symbols, prepared):
-        calls.append(prepared)
-        return {
-            "B": ServerDiscoveryResult(tools=(b,)),
-            "A": ServerDiscoveryResult(tools=(a,)),
-        }
-
-    monkeypatch.setattr("deerflow.mcp.tools._discover_and_wrap_prepared", fake_grouped)
-
-    tools = await get_mcp_tools(config)
-
-    assert tools == [a, b]
-    assert len(calls) == 1
-    assert calls[0].config is config
 
 
 @pytest.mark.asyncio
@@ -639,45 +568,6 @@ async def test_stale_binding_propagates_before_any_client_is_built(monkeypatch):
         await get_mcp_tools_by_server(config, session_pool=pool)
 
     assert clients == []
-
-
-@pytest.mark.asyncio
-async def test_task_configuration_error_propagates_from_grouped_discovery(monkeypatch):
-    config = _config(
-        {
-            "A": {
-                "enabled": True,
-                "type": "http",
-                "url": "https://a.example/mcp",
-                "task_toolsets": [
-                    {
-                        "name": "reports",
-                        "submit_tool": "submit",
-                        "status_tool": "status",
-                        "cancel_tool": "cancel",
-                    }
-                ],
-            }
-        }
-    )
-
-    class FakeClient:
-        def __init__(self, connections, **kwargs):
-            self.callbacks = None
-            self.tool_interceptors = kwargs.get("tool_interceptors") or []
-
-        async def get_tools(self, *, server_name=None):
-            return []
-
-    manager = MagicMock()
-    manager.has_oauth_servers.return_value = False
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
-    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_task_oauth_token_manager", lambda config: manager)
-    monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", AsyncMock(return_value={}))
-    monkeypatch.setattr("deerflow.mcp.tools.build_mcp_tool_interceptors", lambda *args, **kwargs: [])
-
-    with pytest.raises(McpTaskConfigurationError, match="missing raw tool"):
-        await get_mcp_tools_by_server(config, server_names={"A"})
 
 
 @pytest.mark.asyncio

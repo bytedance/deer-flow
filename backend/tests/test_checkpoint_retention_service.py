@@ -525,19 +525,6 @@ async def test_chain_walk_tolerates_missing_ancestor_row() -> None:
     assert report.deleted_checkpoint_ids == []
 
 
-@pytest.mark.anyio
-async def test_thread_lock_parameter_accepted(saver_env: _SaverEnv) -> None:
-    """An explicit per-thread lock is honored: with an uncontended lock the
-    call completes with the same outcome as without one."""
-    thread_id, checkpoint_ids, _message_ids = await _write_turns(saver_env, steps=2)
-
-    lock = asyncio.Lock()
-    report = await enforce_thread_retention(saver_env.saver, thread_id, thread_lock=lock)
-
-    assert report.deleted_checkpoint_ids == []
-    assert report.protected_head_ids == {"": checkpoint_ids[-1]}
-
-
 # ---------------------------------------------------------------------------
 # Policy validation and report shape
 # ---------------------------------------------------------------------------

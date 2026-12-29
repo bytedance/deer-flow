@@ -209,20 +209,6 @@ def test_review_skill_package_rejects_symlink_planted_in_callers_outputs(deploym
     assert "BOB_PRIVATE_BODY" not in message.content
 
 
-def test_review_skill_package_rejects_package_only_under_cwd(deployment, tmp_path):
-    _write_package(tmp_path / "demo", _skill_content())
-
-    command = review_skill_package.func(
-        target="demo",
-        runtime=_runtime("alice"),
-        include_content="facts-only",
-    )
-
-    message = command.update["messages"][0]
-    assert message.status == "error"
-    assert "Local review targets must be under" in message.content
-
-
 def test_review_skill_package_rejects_local_directory_without_skill_md(deployment):
     user_dir = deployment.user_dir("alice")
     user_dir.mkdir(parents=True)

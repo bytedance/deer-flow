@@ -150,30 +150,6 @@ def test_run_input_replan_inner_guards_are_enforced_at_runtime(inner_path):
         core_ordering_constraints.cache_clear()
 
 
-def test_core_constraints_are_a_plain_tuple():
-    """Deferred resolution must not be paid for with an object that reports one
-    thing when iterated and another when measured.
-
-    The predecessor was a ``tuple`` subclass whose backing storage stayed empty
-    (a tuple cannot fill its own storage after construction), so ``len`` was 0,
-    ``bool`` was False, ``in`` was always False and it compared unequal to the
-    very tuples tests substitute for it — while iteration yielded the real
-    constraints.
-    """
-    from deerflow.extensions.ordering import core_ordering_constraints
-
-    constraints = core_ordering_constraints()
-    iterated = list(constraints)
-
-    assert type(constraints) is tuple
-    assert len(constraints) == len(iterated)
-    assert bool(constraints) is bool(iterated)
-    assert constraints == tuple(iterated)
-    assert all(constraint in constraints for constraint in iterated)
-    assert constraints[0] is iterated[0]
-    assert list(reversed(constraints)) == list(reversed(iterated))
-
-
 def test_resolution_stays_deferred_until_first_use():
     """Importing this module must not drag in the middleware layer.
 

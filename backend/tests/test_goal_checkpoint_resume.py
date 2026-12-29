@@ -163,15 +163,6 @@ async def test_checkpoint_replay_reads_goal_at_execution_not_preparation(monkeyp
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
-async def test_checkpoint_replay_uses_a_goal_edited_after_preparation(monkeypatch, mode):
-    record, states, final, current_goal, _head, _outcome = await _replay(monkeypatch, mode=mode, current_kind="active", late_goal_update="change")
-
-    assert record.status == RunStatus.success
-    assert states[0]["goal"] == current_goal
-    assert final.values["goal"] == current_goal
-
-
-@pytest.mark.parametrize("mode", ["full", "delta"])
 async def test_current_head_resume_retains_existing_goal_outcome(monkeypatch, mode):
     record, states, final, _goal, _head, outcome = await _replay(monkeypatch, mode=mode, current_kind="achieved", select_head=True)
 

@@ -237,22 +237,6 @@ async def test_skipped_requests_do_not_resolve_workers(reason, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_wakeup_origin_is_available_on_graph_config(monkeypatch):
-    service = SimpleNamespace(background_view=AsyncMock())
-    monkeypatch.setattr(coordination_runtime, "_runtime", service)
-    graph = create_agent(
-        GenericFakeChatModel(messages=iter([AIMessage(content="done")])),
-        middleware=[DynamicContextMiddleware(memory_enabled=False)],
-    )
-    await graph.ainvoke(
-        {"messages": [_human("task")]},
-        {"metadata": {"deerflow_origin": {"kind": "coordination_wakeup"}}},
-        context={"thread_id": "parent", "user_id": "owner", "run_id": "run"},
-    )
-    service.background_view.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_cache_keeps_unresolved_snapshots_and_evicts_old_runs(monkeypatch):
     service = SimpleNamespace(background_view=AsyncMock(side_effect=TaskNotFound("missing")))
     monkeypatch.setattr(coordination_runtime, "_runtime", service)

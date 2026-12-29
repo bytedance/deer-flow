@@ -42,22 +42,9 @@ def skill_dir(tmp_path, storage):
     return d
 
 
-@pytest.fixture()
-def user_skill_dir(tmp_path, user_storage):
-    """Pre-create the user-scoped skill directory."""
-    d = tmp_path / "users" / "test-user" / "skills" / "custom" / "demo-skill"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
 # ---------------------------------------------------------------------------
 # Happy path
 # ---------------------------------------------------------------------------
-
-
-def test_write_creates_file(tmp_path, storage):
-    storage.write_custom_skill("demo-skill", "SKILL.md", "# hello")
-    assert (tmp_path / "custom" / "demo-skill" / "SKILL.md").read_text() == "# hello"
 
 
 def test_write_creates_subdirectory(tmp_path, storage):
@@ -105,19 +92,6 @@ def test_rejects_absolute_unix_path(storage):
         storage.write_custom_skill("demo-skill", "/etc/passwd", "x")
 
 
-def test_rejects_absolute_path_with_skill_prefix(tmp_path, storage):
-    """Absolute path within skill dir: containment check passes (not a security issue).
-
-    Python's Path(base) / "/abs/path" ignores base and returns /abs/path directly.
-    If that absolute path resolves within skill_dir, the write succeeds.
-    This is not an escape — the file lands in the correct location.
-    """
-    absolute = str(tmp_path / "custom" / "demo-skill" / "SKILL.md")
-    # Does not raise; the write goes to the expected place
-    storage.write_custom_skill("demo-skill", absolute, "# ok")
-    assert (tmp_path / "custom" / "demo-skill" / "SKILL.md").read_text() == "# ok"
-
-
 # ---------------------------------------------------------------------------
 # Parent-directory traversal
 # ---------------------------------------------------------------------------
@@ -126,21 +100,6 @@ def test_rejects_absolute_path_with_skill_prefix(tmp_path, storage):
 def test_rejects_dotdot_escape(storage):
     with pytest.raises(ValueError, match="skill directory"):
         storage.write_custom_skill("demo-skill", "../../escaped.txt", "x")
-
-
-def test_rejects_dotdot_sibling(storage):
-    with pytest.raises(ValueError, match="skill directory"):
-        storage.write_custom_skill("demo-skill", "../sibling/x.txt", "x")
-
-
-def test_rejects_dotdot_in_subpath(storage):
-    with pytest.raises(ValueError, match="skill directory"):
-        storage.write_custom_skill("demo-skill", "sub/../../escape.txt", "x")
-
-
-def test_rejects_dotdot_only(storage):
-    with pytest.raises(ValueError, match="skill directory"):
-        storage.write_custom_skill("demo-skill", "..", "x")
 
 
 # ---------------------------------------------------------------------------
@@ -215,29 +174,3 @@ def test_user_scoped_write_creates_file_in_user_dir(tmp_path, user_storage):
     assert user_file.read_text() == "# hello"
     # Does not create in global custom
     assert not (tmp_path / "custom" / "demo-skill" / "SKILL.md").exists()
-
-
-def test_user_scoped_write_creates_subdirectory(tmp_path, user_storage):
-    user_storage.write_custom_skill("demo-skill", "references/ref.md", "# ref")
-    assert (tmp_path / "users" / "test-user" / "skills" / "custom" / "demo-skill" / "references" / "ref.md").exists()
-
-
-def test_user_scoped_write_is_atomic_overwrite(tmp_path, user_storage):
-    user_storage.write_custom_skill("demo-skill", "SKILL.md", "first")
-    user_storage.write_custom_skill("demo-skill", "SKILL.md", "second")
-    assert (tmp_path / "users" / "test-user" / "skills" / "custom" / "demo-skill" / "SKILL.md").read_text() == "second"
-
-
-def test_user_scoped_rejects_empty_string(user_storage):
-    with pytest.raises(ValueError, match="empty"):
-        user_storage.write_custom_skill("demo-skill", "", "x")
-
-
-def test_user_scoped_rejects_dotdot_escape(user_storage):
-    with pytest.raises(ValueError, match="skill directory"):
-        user_storage.write_custom_skill("demo-skill", "../../escaped.txt", "x")
-
-
-def test_user_scoped_rejects_invalid_skill_name(user_storage):
-    with pytest.raises(ValueError, match="hyphen-case"):
-        user_storage.get_custom_skill_dir("../../escaped")

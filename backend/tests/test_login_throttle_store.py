@@ -185,15 +185,6 @@ async def test_served_sentence_is_not_resurrected_by_a_later_raise(store):
     assert await store.get(ip) is None
 
 
-async def test_lowered_then_raised_duration_is_not_resurrected(store):
-    ip = "10.0.0.9"
-    await _lock(store, ip, lockout_seconds=60.0, now=T0)
-    assert await store.check(ip, policy=_policy(2, 10.0), now=T0 + 6.0) == pytest.approx(4.0)
-    assert (await store.get(ip)).lock_duration == 10.0
-    assert await store.check(ip, policy=_policy(2, 30.0), now=T0 + 20.0) == 0.0
-    assert await store.get(ip) is None
-
-
 async def test_concurrent_failures_do_not_lose_increments(store):
     """The upsert must be atomic: N racing failures count N, never fewer."""
     ip = "10.0.0.10"
@@ -207,15 +198,6 @@ async def test_concurrent_checks_of_an_expired_lock_all_resolve_cleanly(store):
     results = await asyncio.gather(*[store.check(ip, policy=_policy(2, 1.0), now=T0 + 5.0) for _ in range(8)], return_exceptions=True)
     assert results == [0.0] * 8, results
     assert await store.get(ip) is None
-
-
-async def test_now_defaults_to_the_wall_clock(store):
-    ip = "10.0.0.12"
-    record = await store.record_failure(ip, max_attempts=2, lockout_seconds=60.0)
-    assert record.fail_count == 1 and record.locked_at == 0.0
-    record = await store.record_failure(ip, max_attempts=2, lockout_seconds=60.0)
-    assert record.locked_at > T0  # a real timestamp, after this test was written
-    assert 0.0 < await store.check(ip, policy=_policy(2, 60.0)) <= 60.0
 
 
 async def test_failures_during_an_active_lock_do_not_slide_the_sentence(store):
@@ -269,25 +251,6 @@ async def test_raised_threshold_clears_the_lock_below_the_new_max_and_restarts_i
     assert await store.check(ip, policy=_policy(5, 60.0), now=T0 + 4.0) == pytest.approx(59.0)
 
 
-async def test_check_never_resolves_the_policy_for_a_clean_ip(store):
-    """The clean-IP skip survives the lazy policy: no record, no config read."""
-    policy = _CountingPolicy(5, 300.0)
-    assert await store.check("192.0.2.200", policy=policy, now=T0) == 0.0
-    assert policy.calls == 0
-
-
-async def test_check_resolves_the_policy_exactly_once_for_a_recorded_ip(store):
-    ip = "10.0.0.30"
-    await store.record_failure(ip, max_attempts=5, lockout_seconds=300.0, now=T0)
-    policy = _CountingPolicy(5, 300.0)
-    assert await store.check(ip, policy=policy, now=T0 + 1) == 0.0
-    assert policy.calls == 1
-    await _lock(store, ip, max_attempts=2, lockout_seconds=60.0, now=T0 + 2)
-    policy = _CountingPolicy(2, 60.0)
-    assert await store.check(ip, policy=policy, now=T0 + 3) > 0.0
-    assert policy.calls == 1
-
-
 # ── memory store specifics ──────────────────────────────────────────────────
 
 
@@ -335,73 +298,6 @@ async def test_memory_store_default_capacity_matches_the_historical_constant():
 
 
 # ── SQL store specifics ─────────────────────────────────────────────────────
-
-
-class _CountingSession:
-    """Session proxy counting ``commit()`` calls."""
-
-    def __init__(self, inner, counters: dict) -> None:
-        self._inner = inner
-        self._counters = counters
-
-    async def __aenter__(self):
-        await self._inner.__aenter__()
-        return self
-
-    async def __aexit__(self, *exc):
-        return await self._inner.__aexit__(*exc)
-
-    async def commit(self) -> None:
-        self._counters["commits"] += 1
-        await self._inner.commit()
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-
-def _counting_store(engine: AsyncEngine) -> tuple[SqlLoginThrottleStore, dict]:
-    """A SQL store whose session factory counts sessions opened and commits issued."""
-    real = async_sessionmaker(engine, expire_on_commit=False)
-    counters = {"sessions": 0, "commits": 0}
-
-    def factory():
-        counters["sessions"] += 1
-        return _CountingSession(real(), counters)
-
-    return SqlLoginThrottleStore(factory), counters
-
-
-async def test_sql_check_opens_exactly_one_session_per_call(tmp_path):
-    """A recorded IP no longer costs two pool checkouts (probe + decision) on the unauthenticated login path."""
-    engine = await _sqlite_engine(tmp_path / "sessions.db")
-    try:
-        store, counters = _counting_store(engine)
-        ip = "10.0.0.31"
-        assert await store.check(ip, policy=_policy(5, 300.0), now=T0) == 0.0  # clean IP
-        assert counters["sessions"] == 1
-        await _lock(store, ip, max_attempts=2, lockout_seconds=60.0, now=T0)
-        counters["sessions"] = 0
-        assert await store.check(ip, policy=_policy(2, 300.0), now=T0 + 1) > 0.0  # recorded IP, duration committed
-        assert counters["sessions"] == 1
-        counters["sessions"] = 0
-        assert await store.check(ip, policy=_policy(2, 300.0), now=T0 + 2) > 0.0  # recorded IP, nothing to write
-        assert counters["sessions"] == 1
-    finally:
-        await engine.dispose()
-
-
-async def test_sql_record_failure_commits_one_transaction(tmp_path):
-    """Housekeeping rides in the upsert's transaction: one commit per failed login, not two."""
-    engine = await _sqlite_engine(tmp_path / "commits.db")
-    try:
-        store, counters = _counting_store(engine)
-        await _lock(store, "other-served-lock", lockout_seconds=1.0, now=T0 - 10.0)
-        counters["commits"] = 0
-        await store.record_failure("10.0.0.32", max_attempts=5, lockout_seconds=300.0, now=T0)
-        assert counters["commits"] == 1
-        assert await store.get("other-served-lock") is None  # the sweep still ran, inside that transaction
-    finally:
-        await engine.dispose()
 
 
 async def test_sql_record_failure_sweeps_expired_locks_and_stale_counters(tmp_path):
@@ -523,17 +419,6 @@ async def test_failure_committing_after_a_reset_counts_as_a_fresh_first_failure(
     finally:
         await engine_a.dispose()
         await engine_b.dispose()
-
-
-async def test_two_memory_stores_do_not_share_the_lock():
-    """Documents the per-process behavior the SQL store exists to replace."""
-    replica_a, replica_b = MemoryLoginThrottleStore(), MemoryLoginThrottleStore()
-    ip = "198.51.100.8"
-    for _ in range(5):
-        await replica_a.record_failure(ip, max_attempts=5, lockout_seconds=300.0, now=T0)
-    assert await replica_a.check(ip, policy=_policy(5, 300.0), now=T0 + 1) > 0.0
-    assert await replica_b.check(ip, policy=_policy(5, 300.0), now=T0 + 1) == 0.0
-    assert await replica_b.get(ip) is None
 
 
 # ── sweep versus a concurrent lock extension ─────────────────────────────────

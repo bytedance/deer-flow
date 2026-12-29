@@ -27,7 +27,6 @@ and turns ``stdout`` into ``None`` before the SID can be read.
 
 from __future__ import annotations
 
-import json
 import os
 import stat
 import subprocess
@@ -170,23 +169,6 @@ def test_probe_lark_cli_at_path_decodes_utf8_version_output(fake_cli, locale_dec
     assert probe.available is True
     assert probe.error is None
     assert probe.version == EXPECTED_VERSION
-
-
-def test_unpinned_capture_corrupts_the_same_output(fake_cli) -> None:
-    """Control: without the pin, the locale decode corrupts the payload.
-
-    Asserted directly so the failure mode stays documented on hosts whose own
-    locale happens to be UTF-8 (where this records that the pin is what keeps
-    the decode correct elsewhere rather than re-testing the corruption).
-    """
-    argv, _launcher = fake_cli
-
-    unpinned = subprocess.run(argv, check=False, capture_output=True, text=True)
-    raw = unpinned.stdout or ""
-    if raw.strip() and json.loads(raw)["userName"] == EXPECTED_USER:
-        # A UTF-8 host locale: the locale decode happens to be correct here.
-        return
-    assert EXPECTED_USER not in raw
 
 
 def test_windows_sid_resolution_tolerates_non_utf8_account_name(

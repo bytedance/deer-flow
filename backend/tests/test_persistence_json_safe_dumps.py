@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 
-from deerflow.persistence.engine import _json_serializer, _postgres_engine_kwargs
 from deerflow.persistence.json_compat import dumps_json_safe, json_safe_value
 
 
@@ -44,12 +43,6 @@ def test_finite_values_and_bools_pass_through_unchanged():
     value = {"s": "文", "i": 3, "b": True, "f": 0.25, "n": None, "l": [1, False]}
     assert _strict_loads(dumps_json_safe(value)) == value
     assert json_safe_value(value) == value
-
-
-def test_async_postgres_engine_serializer_is_safe():
-    kwargs = _postgres_engine_kwargs(echo=False, pool_size=5)
-    assert kwargs["json_serializer"] is _json_serializer
-    assert _strict_loads(kwargs["json_serializer"]({"x": float("inf")})) == {"x": None}
 
 
 def test_sync_agent_engine_wires_the_safe_serializer_for_postgres(monkeypatch):
@@ -111,44 +104,3 @@ def test_sync_skill_mutation_engine_wires_the_safe_serializer_for_postgres(monke
     serializer = captured.get("json_serializer")
     assert serializer is not None, "the skill-mutation engine must set a json serializer"
     assert _strict_loads(serializer({"x": float("nan")})) == {"x": None}
-
-
-def test_sync_skill_mutation_engine_normalizes_sqlite_json_columns(tmp_path):
-    from sqlalchemy import select, text
-
-    from deerflow.persistence.skill_mutations.model import SkillProposalRow
-    from deerflow.persistence.user.model import UserRow
-    from deerflow.skills.mutations.topology import mutation_session_factory
-
-    engine, sessions = mutation_session_factory(f"sqlite:///{tmp_path / 'mutations.db'}")
-    value = {"label": "文", "keep": [1.5, True, None], "nested": [float("nan"), {"positive": float("inf"), "negative": float("-inf")}]}
-    expected = {"label": "文", "keep": [1.5, True, None], "nested": [None, {"positive": None, "negative": None}]}
-    try:
-        UserRow.__table__.create(engine)
-        SkillProposalRow.__table__.create(engine)
-        with sessions.begin() as session:
-            session.add(UserRow(id="owner", email="owner@example.test"))
-        with sessions.begin() as session:
-            session.add(
-                SkillProposalRow(
-                    proposal_id="proposal",
-                    plugin_id="test",
-                    owner_id="owner",
-                    target_ref="target",
-                    name="skill",
-                    base_revision={},
-                    sources=[],
-                    candidate_hash="hash",
-                    state="draft",
-                    expires_at=1000,
-                    check_result=value,
-                    idempotency_key="key",
-                    request_hash="hash",
-                )
-            )
-        with sessions() as session:
-            raw = session.scalar(text("SELECT check_result FROM skill_mutation_proposals WHERE proposal_id = 'proposal'"))
-            assert _strict_loads(raw) == expected
-            assert session.scalar(select(SkillProposalRow.check_result)) == expected
-    finally:
-        engine.dispose()

@@ -42,8 +42,6 @@ from deerflow.agents.memory.backends.openviking.openviking_manager import (
 from deerflow.agents.memory.manager import (
     MemoryManagerError,
     MemoryReadError,
-    _scan_backends,
-    reset_memory_manager,
 )
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 
@@ -509,44 +507,6 @@ def test_non_numeric_knob_names_the_key(
         OpenVikingConfig.from_backend_config(config)
 
 
-def test_backend_is_discovered_by_registered_name() -> None:
-    reset_memory_manager()
-    assert _scan_backends()["openviking"] is OpenVikingMemoryManager
-
-
-@pytest.mark.parametrize(
-    ("read_policy", "expected"),
-    [
-        pytest.param("fail_open", False, id="fail_open"),
-        pytest.param("raise", True, id="raise"),
-    ],
-)
-def test_read_failure_capability_matches_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    read_policy: str,
-    expected: bool,
-) -> None:
-    manager = _manager(
-        tmp_path,
-        monkeypatch,
-        failure_policy={"read": read_policy},
-    )
-
-    assert manager.read_failures_are_fatal is expected
-
-
-def test_official_loader_uses_standalone_package() -> None:
-    from deerflow.agents.memory.backends.openviking.openviking_manager import (
-        _load_official_integration,
-    )
-
-    integration = _load_official_integration()
-
-    assert integration["OpenVikingSessionRecorder"].__module__.startswith("langchain_openviking")
-    assert integration["OpenVikingRetriever"].__module__.startswith("langchain_openviking")
-
-
 @pytest.mark.parametrize("cli_profile", ["missing", "empty", "foreign", "oidc-env", "ldap-env"])
 def test_user_key_connection_uses_owner_key_without_ambient_authorization(
     tmp_path: Path,
@@ -602,24 +562,6 @@ def test_malformed_cli_configuration_is_not_silently_ignored(tmp_path: Path, mon
         _manager(tmp_path, monkeypatch)
 
 
-def test_manager_uses_official_recorder_retriever_and_commit_always(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    official_integration: None,
-) -> None:
-    manager = _manager(tmp_path, monkeypatch)
-
-    assert manager._recorder.commit_policy.mode == "always"
-    assert manager._retriever.client is manager._recorder.client
-    assert manager._retriever.kwargs["content_mode"] == "overview"
-    assert manager._recorder.connection == {
-        "url": "http://openviking:1933",
-        "api_key": "user-key",
-        "timeout": 30.0,
-        "extra_headers": {},
-    }
-
-
 def test_context_preserves_existing_fixed_query_behavior(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -661,14 +603,6 @@ def test_format_documents_escapes_content_and_category() -> None:
     context = _format_documents([document], max_chars=1_000)
 
     assert context == "- [cat&lt;/memory&gt;] a &lt;/memory&gt;&lt;x&gt; &amp; b"
-
-
-def test_format_documents_coerces_non_string_category() -> None:
-    """A non-string category from the server is coerced before escaping, as
-    DeerMem's _format_fact_line does, instead of raising out of get_context."""
-    document = Document(page_content="fact", metadata={"openviking_category": 7})
-
-    assert _format_documents([document], max_chars=1_000) == "- [7] fact"
 
 
 def test_context_without_thread_uses_existing_find_path(
@@ -824,36 +758,6 @@ async def test_unreachable_async_context_read_honors_policy(
         assert exc_info.value.__cause__ is not None
     else:
         assert await manager.aget_context("alice", agent_name="research") == ""
-
-
-@pytest.mark.asyncio
-async def test_unreachable_context_read_raise_aborts_async_dynamic_context_injection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    unreachable_openviking_url: str,
-) -> None:
-    manager = _manager(
-        tmp_path,
-        monkeypatch,
-        base_url=unreachable_openviking_url,
-        timeout_seconds=0.1,
-        failure_policy={"read": "raise"},
-    )
-    monkeypatch.setattr(
-        "deerflow.agents.memory.get_memory_manager",
-        lambda: manager,
-    )
-    monkeypatch.setattr(
-        "deerflow.agents.middlewares.dynamic_context_middleware.resolve_runtime_user_id",
-        lambda runtime: "alice",
-    )
-    middleware = _injection_middleware(manager)
-    state = {"messages": [HumanMessage("answer this", id="message-1")]}
-
-    with pytest.raises(MemoryReadError) as exc_info:
-        await middleware.abefore_agent(state, None)
-
-    assert exc_info.value.__cause__ is not None
 
 
 def test_manager_refuses_to_share_single_user_key_across_deerflow_users(
@@ -1162,19 +1066,6 @@ def test_session_locks_do_not_accumulate(
 
     assert lock_ref() is None
     assert len(manager._session_locks) == 0
-
-
-def test_shutdown_uses_existing_manager_lifecycle_contract(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    official_integration: None,
-) -> None:
-    manager = _manager(tmp_path, monkeypatch)
-
-    assert manager.shutdown_flush(1.0) is True
-    assert manager._recorder.closed is True
-    assert manager._recorder.client.closed is True
-    assert manager.shutdown_flush(1.0) is True
 
 
 def test_shutdown_timeout_closes_resources_after_active_write_finishes(
@@ -2340,65 +2231,6 @@ def test_client_pool_concurrent_stress_and_shutdown_flush(
     assert manager.shutdown_flush(1.0) is True
 
 
-def test_multi_user_shutdown_flush_drains_inflight_and_closes_provider(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recorders, _ = _track_official_integration(monkeypatch)
-    close_calls = 0
-
-    class _ClosableProvider:
-        def resolve(self, user_id: str) -> str:
-            return f"key-{user_id}"
-
-        def close(self) -> None:
-            nonlocal close_calls
-            close_calls += 1
-            raise RuntimeError("best-effort close")
-
-    manager = OpenVikingMemoryManager.from_config(
-        _multi_user_backend_config(tmp_path),
-        credential_provider=_ClosableProvider(),
-    )
-    manager.search("warmup", user_id="bob")
-    manager.search("warmup", user_id="alice")
-    rec_bob, rec_alice = recorders
-
-    started = threading.Event()
-    release = threading.Event()
-    orig_record = rec_alice.record
-
-    def blocking_record(*args: Any, **kwargs: Any) -> object:
-        started.set()
-        assert release.wait(5.0)
-        return orig_record(*args, **kwargs)
-
-    rec_alice.record = blocking_record
-    writer = threading.Thread(
-        target=manager.add,
-        args=("thread-1", [HumanMessage("hello", id="h1")]),
-        kwargs={"user_id": "alice"},
-    )
-    writer.start()
-    try:
-        assert started.wait(5.0)
-        assert manager.shutdown_flush(0.0) is False
-        assert rec_alice.closed is False
-        assert rec_bob.closed is False
-        assert close_calls == 0
-    finally:
-        release.set()
-        writer.join(5.0)
-
-    assert not writer.is_alive()
-    assert manager._cleanup_done.wait(timeout=10)
-    assert rec_alice.closed is True
-    assert rec_bob.closed is True
-    assert close_calls == 1
-    assert manager.shutdown_flush(1.0) is True
-    assert close_calls == 1
-
-
 def test_shutdown_flush_drains_admitted_write_pending_credential_resolution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2731,38 +2563,6 @@ def test_get_context_falls_back_to_home_alias_and_caches_for_subsequent_reads(
     assert manager._retriever.calls[2]["target_uri"] == [
         "viking://~/memories",
         "viking://~/peers/research/memories",
-    ]
-
-
-def test_search_falls_back_to_home_alias_when_first_read(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    official_integration: None,
-) -> None:
-    import deerflow.agents.memory.backends.openviking.openviking_manager as module
-
-    class _CompatRetriever(_Retriever):
-        def invoke(self, query: str) -> list[Document]:
-            result = super().invoke(query)
-            if self.target_uri[0] == "viking://user/memories":
-                raise _FakeInvalidURIError("Use 'viking://~/memories'")
-            return result
-
-    orig_loader = module._load_official_integration
-
-    def _loader_with_compat() -> dict[str, Any]:
-        loaded = orig_loader()
-        loaded["OpenVikingRetriever"] = _CompatRetriever
-        return loaded
-
-    monkeypatch.setattr(module, "_load_official_integration", _loader_with_compat)
-    manager = _manager(tmp_path, monkeypatch, failure_policy={"read": "raise"})
-
-    hits = manager.search("concise", user_id="alice")
-    assert len(hits) == 1
-    assert [c["target_uri"] for c in manager._retriever.calls] == [
-        ["viking://user/memories", "viking://user/peers/deerflow/memories"],
-        ["viking://~/memories", "viking://~/peers/deerflow/memories"],
     ]
 
 

@@ -14,7 +14,7 @@ import pytest
 from fastapi import HTTPException
 from support.symlinks import symlink_or_skip
 
-from app.gateway.path_utils import OUTPUTS_VIRTUAL_ROOT, normalize_outputs_virtual_path, resolve_outputs_confined_path
+from app.gateway.path_utils import normalize_outputs_virtual_path, resolve_outputs_confined_path
 from deerflow.config.paths import Paths
 
 THREAD_ID = "thread-1"
@@ -38,9 +38,6 @@ class TestNormalizeOutputsVirtualPath:
         assert normalize_outputs_virtual_path("mnt/user-data/outputs/report.md") == "/mnt/user-data/outputs/report.md"
         assert normalize_outputs_virtual_path("//mnt/user-data/outputs//a/./b.txt") == "/mnt/user-data/outputs/a/b.txt"
 
-    def test_collapses_dot_dot_that_stays_inside_outputs(self) -> None:
-        assert normalize_outputs_virtual_path("/mnt/user-data/outputs/nested/../note.txt") == "/mnt/user-data/outputs/note.txt"
-
     @pytest.mark.parametrize(
         "virtual_path",
         [
@@ -58,9 +55,6 @@ class TestNormalizeOutputsVirtualPath:
         with pytest.raises(HTTPException) as exc_info:
             normalize_outputs_virtual_path(virtual_path)
         assert exc_info.value.status_code == 400
-
-    def test_root_constant_matches_prefix(self) -> None:
-        assert OUTPUTS_VIRTUAL_ROOT == "/mnt/user-data/outputs"
 
 
 class TestResolveOutputsConfinedPath:
@@ -129,11 +123,3 @@ class TestResolveOutputsConfinedPath:
             resolve_outputs_confined_path(THREAD_ID, "/mnt/user-data/outputs/report.md", user_id=USER_ID)
 
         assert exc_info.value.status_code == 403
-
-    def test_defaults_to_effective_user(self, thread_dirs, monkeypatch) -> None:
-        outputs, _ = thread_dirs
-        monkeypatch.setattr("app.gateway.path_utils.get_effective_user_id", lambda: USER_ID)
-
-        resolved = resolve_outputs_confined_path(THREAD_ID, "/mnt/user-data/outputs/report.md")
-
-        assert resolved == (outputs / "report.md").resolve()

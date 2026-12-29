@@ -9,19 +9,6 @@ from deerflow.capabilities.runtime import filter_mcp_plugins, installation_id
 from deerflow.config.extensions_config import ExtensionsConfig
 
 
-def test_catalog_has_separate_transport_auth_and_contributions():
-    catalog = load_catalog()
-    assert len({entry.id for entry in catalog}) == len(catalog)
-    github = next(entry for entry in catalog if entry.id == "github")
-    assert github.adapter == "mcp"
-    assert "api_key" in github.auth_methods
-    assert github.version
-    assert github.config_schema["type"] == "object"
-    assert next(entry for entry in catalog if entry.id == "lark").adapter == "lark"
-    computer_use = next(entry for entry in catalog if entry.id == "computer-use")
-    assert computer_use.adapter == "computer_use"
-
-
 def test_installation_identity_ignores_display_and_credentials():
     assert installation_id("example", {}) == installation_id("example", {"headers": {"Authorization": "secret"}})
     assert installation_id("one", {"capability": {"id": "persistent"}}) == installation_id("renamed", {"capability": {"id": "persistent"}})

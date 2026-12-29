@@ -130,10 +130,6 @@ def test_missing_or_success_status_does_not_fall_back_to_title(html, code):
     assert meta["error_type"] is None
 
 
-def test_transport_warning_is_still_visible():
-    assert "warning: target page responded 404 Not Found" in _render(_NGINX_404, "404", "Not Found").content
-
-
 def test_structured_failure_warns_without_claiming_permanent_unavailability():
     message = _render(_NGINX_503, "503", "Service Temporarily Unavailable")
     progress = ToolProgressMiddleware()

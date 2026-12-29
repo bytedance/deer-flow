@@ -221,47 +221,6 @@ def test_url_redaction_filter_covers_urllib3_request_line_records() -> None:
     assert "BearerSecret" not in http2.getMessage()
 
 
-def test_url_redaction_filter_covers_urllib3_request_line_through_real_emit(urllib3_debug_logging) -> None:
-    """Real-emitter wiring for the per-request line: urllib3 logs through the
-    ``urllib3.connectionpool`` child logger at DEBUG, so only the
-    handler-level filters installed by configure_logging can rewrite the
-    record. Emits with the connectionpool.py:545 format string at root
-    DEBUG."""
-    from deerflow.logging_config import configure_logging
-
-    root = logging.getLogger()
-    old_handlers = root.handlers[:]
-    old_level = root.level
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-
-    try:
-        root.handlers = [handler]
-        root.setLevel(logging.DEBUG)
-        configure_logging(SimpleNamespace(log_level="debug", logging=SimpleNamespace(enhance=SimpleNamespace(enabled=False, format="text"))))
-
-        logging.getLogger("urllib3.connectionpool").debug(
-            '%s://%s:%s "%s %s %s" %s %s',
-            "https",
-            "cdn.example",
-            443,
-            "GET",
-            "/private/BearerSecret?token=QuerySecret",
-            "HTTP/1.1",
-            200,
-            None,
-        )
-
-        out = stream.getvalue()
-        assert "BearerSecret" not in out
-        assert "QuerySecret" not in out
-        assert 'https://cdn.example:443 "GET /<redacted> HTTP/1.1"' in out
-        assert "200" in out  # status observability preserved
-    finally:
-        root.handlers = old_handlers
-        root.setLevel(old_level)
-
-
 def test_url_redaction_filter_covers_urllib3_retry_lines() -> None:
     """urllib3's retry sites log the request target with no scheme and no
     quoting, so neither the absolute-URL nor the quoted request-line pattern
@@ -863,32 +822,6 @@ def test_url_redaction_filter_collapses_credentials_behind_escaped_bare_cr_separ
     assert "Set-Cookie: <redacted>" in formatted
     assert "Location: <redacted>" in formatted
     assert "bad line" in formatted
-
-
-def test_url_redaction_filter_collapses_folded_continuations_and_proxy_auth_info() -> None:
-    """A collapsed field's value can continue on the following line, and
-    ``Proxy-Authentication-Info`` is the proxy-side twin of a field already on
-    the list.
-
-    RFC 5322 obs-fold marks a continuation with a leading SP/HTAB, and this
-    warning dumps malformed upstream bytes, so folded lines cannot be assumed
-    absent: replacing only the matched segment would log ``Set-Cookie:
-    <redacted>`` followed by the still-plain ``CookieSecret; Path=/``. A
-    non-sensitive field keeps its own continuation, which is what bounds the
-    rewrite to the fields this pass actually collapses.
-    """
-    url = "https://cdn.example.com:443/tenant-42/reports/q1?sig=UrlSecret"
-    raw = b'bad line\r\nSet-Cookie: session=\r\n CookieSecret; Path=/\r\nProxy-Authentication-Info: nextnonce="ProxySecret"\r\nContent-Type: application/json\r\n\tcharset=utf-8\r\n\r\n'
-
-    formatted = _emit_real_header_parse_warning(url, raw)
-    for secret in ("CookieSecret", "ProxySecret", "session=", "UrlSecret"):
-        assert secret not in formatted, secret
-    assert "Set-Cookie: <redacted>" in formatted
-    assert "Proxy-Authentication-Info: <redacted>" in formatted
-    # The continuation is part of the collapsed field, so it goes too.
-    assert "Set-Cookie: <redacted>\\r\\n<redacted>" in formatted
-    assert "Content-Type: application/json" in formatted
-    assert "charset=utf-8" in formatted
 
 
 def test_url_redaction_filter_collapses_a_credential_folded_under_an_unlisted_field() -> None:

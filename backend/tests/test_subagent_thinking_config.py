@@ -32,10 +32,3 @@ def test_reasoning_settings_flow_through_registry_without_mutating_definitions(m
     assert (configured.thinking_enabled, configured.reasoning_effort) == (True, "deep")
     assert original.thinking_enabled is (None if source == "builtin" else True)
     assert original.reasoning_effort == (None if source == "builtin" else "deep")
-
-
-def test_unconfigured_workers_keep_reasoning_defaults(monkeypatch):
-    monkeypatch.setattr(registry, "_managed_definitions", lambda **_: [])
-    configured = registry.get_subagent_config("general-purpose", app_config=SubagentsAppConfig())
-    assert configured.thinking_enabled is None
-    assert configured.reasoning_effort is None

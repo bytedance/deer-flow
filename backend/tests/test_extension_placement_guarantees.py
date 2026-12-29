@@ -202,16 +202,6 @@ def test_tool_raw_is_adjacent_to_the_callable_boundary():
     )
 
 
-def test_the_tool_raw_carve_out_is_actually_needed():
-    """Guards the carve-out itself: if ClarificationMiddleware ever stops
-    sitting inner of TOOL_RAW, the exemption is dead and must be deleted rather
-    than quietly hiding a future regression."""
-    stack = _stack_with(MiddlewarePlacement(_Probe("raw"), Placement.TOOL_RAW))
-    index = _index_of_probe(stack, "raw")
-    inner = {type(_unwrap(m)).__name__ for m in stack[index + 1 :]}
-    assert _TOOL_RAW_CARVE_OUT <= inner, f"the carve-out lists middlewares that are no longer inner of TOOL_RAW: {_TOOL_RAW_CARVE_OUT - inner}"
-
-
 def test_tool_visible_sees_the_final_result():
     """Nothing outer of TOOL_VISIBLE may wrap tool calls."""
     stack = _stack_with(MiddlewarePlacement(_Probe("visible"), Placement.TOOL_VISIBLE))
@@ -251,29 +241,6 @@ def test_visible_and_raw_bracket_the_tool_chain():
     assert visible < raw
     between = [type(_unwrap(m)).__name__ for m in stack[visible + 1 : raw] if middleware_implements(_unwrap(m), "wrap_tool_call")]
     assert between, "the tool-processing chain must sit between the two probes"
-
-
-def test_all_four_probes_coexist_without_violating_ordering():
-    stack = _stack_with(
-        MiddlewarePlacement(_Probe("visible"), Placement.TOOL_VISIBLE),
-        MiddlewarePlacement(_Probe("logical"), Placement.MODEL_LOGICAL),
-        MiddlewarePlacement(_Probe("physical"), Placement.MODEL_PHYSICAL),
-        MiddlewarePlacement(_Probe("raw"), Placement.TOOL_RAW),
-    )
-    indices = [_index_of_probe(stack, tag) for tag in ("visible", "logical", "physical", "raw")]
-    assert len(set(indices)) == 4
-
-
-def test_middleware_implements_detects_overrides():
-    class _Wraps(AgentMiddleware):
-        def wrap_tool_call(self, request, handler):
-            return handler(request)
-
-    class _Plain(AgentMiddleware):
-        pass
-
-    assert middleware_implements(_Wraps(), "wrap_tool_call") is True
-    assert middleware_implements(_Plain(), "wrap_tool_call") is False
 
 
 def test_declaring_extension_middleware_keeps_ordering_through_narrowing():

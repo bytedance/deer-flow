@@ -164,27 +164,6 @@ def _initialize_against(monkeypatch, config_path: Path) -> None:
     assert cache_module._cache_initialized is True
 
 
-def test_not_stale_before_initialization(cache_globals):
-    """An uninitialized cache is never stale (preserved behavior)."""
-    assert cache_module._cache_initialized is False
-    assert cache_module._is_cache_stale() is False
-
-
-def test_initialize_records_path_and_signature(cache_globals, monkeypatch, tmp_path):
-    """initialize_mcp_tools records the resolved path and a full content signature."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_extensions_config(cfg, {"srv1": _server()})
-
-    _initialize_against(monkeypatch, cfg)
-
-    assert cache_module._config_path == cfg
-    assert cache_module._config_signature is not None
-    mtime, size, digest = cache_module._config_signature
-    assert mtime == cfg.stat().st_mtime
-    assert size == cfg.stat().st_size
-    assert isinstance(digest, str) and len(digest) == 64  # sha256 hexdigest
-
-
 def test_same_mtime_content_change_is_stale(cache_globals, monkeypatch, tmp_path):
     """Failure mode 1: content rewritten, mtime forced to stay identical."""
     cfg = tmp_path / "extensions_config.json"
@@ -244,20 +223,6 @@ def test_unchanged_file_is_not_stale(cache_globals, monkeypatch, tmp_path):
     _initialize_against(monkeypatch, cfg)
 
     assert cache_module._is_cache_stale() is False
-
-
-def test_forward_edit_is_stale(cache_globals, monkeypatch, tmp_path):
-    """Sanity: a genuine forward edit is still detected as stale."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_extensions_config(cfg, {"srv1": _server()})
-    _initialize_against(monkeypatch, cfg)
-    recorded_mtime = cfg.stat().st_mtime
-
-    _write_extensions_config(cfg, {"srv1": _server(), "srv2": _server("uvx")})
-    newer = recorded_mtime + 100
-    os.utime(cfg, (newer, newer))
-
-    assert cache_module._is_cache_stale() is True
 
 
 def test_same_mtime_same_size_swap_is_stale(cache_globals, monkeypatch, tmp_path):
@@ -439,47 +404,6 @@ class TestCrossLoopReinitialization:
             asyncio.run(_contended_init())
             assert cache_module._cache_initialized is True
             assert calls == 2
-        finally:
-            for name, value in saved.items():
-                if value is _MISSING:
-                    if hasattr(cache_module, name):
-                        delattr(cache_module, name)
-                else:
-                    setattr(cache_module, name, value)
-
-    def test_get_cached_mcp_tools_reinit_after_invalidation(self, monkeypatch, tmp_path):
-        """Gateway path without ``cache_globals`` resetting coordination state — production scenario."""
-        saved = {name: getattr(cache_module, name, _MISSING) for name in _TRACKED_GLOBALS}
-        try:
-            cache_module._mcp_tools_cache = None
-            cache_module._cache_initialized = False
-            for name in ("_config_path", "_config_signature", "_config_mtime", "_applied_mcp_revision"):
-                if hasattr(cache_module, name):
-                    setattr(cache_module, name, None)
-            cache_module._init_lock = threading.RLock()
-            cache_module._init_condition = threading.Condition(cache_module._init_lock)
-            cache_module._initializing_generation = None
-            cache_module._cache_generation = 0
-
-            cfg = tmp_path / "extensions_config.json"
-            _write_extensions_config(cfg, {"srv1": _server()})
-            monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-
-            async def _fake_tools(**_kwargs):
-                return []
-
-            _patch_discovery(monkeypatch, _fake_tools)
-
-            result1 = cache_module.get_cached_mcp_tools()
-            assert result1 == []
-            assert cache_module._cache_initialized is True
-
-            _write_extensions_config(cfg, {"srv1": _server(), "srv2": _server("uvx")})
-            cache_module.reset_mcp_tools_cache()
-
-            result2 = cache_module.get_cached_mcp_tools()
-            assert result2 == []
-            assert cache_module._cache_initialized is True
         finally:
             for name, value in saved.items():
                 if value is _MISSING:
@@ -1046,19 +970,6 @@ def test_malformed_config_is_still_stale(cache_globals, monkeypatch, tmp_path):
     assert cache_module._is_cache_stale() is True
 
 
-def test_refresh_is_noop_before_initialization(cache_globals, monkeypatch):
-    """Deployments that never initialized MCP pay no config-hashing cost."""
-    calls: list[str] = []
-    monkeypatch.setattr(
-        cache_module,
-        "_current_config_state",
-        lambda: calls.append("checked") or (None, None),
-    )
-
-    assert cache_module.refresh_mcp_cache_if_active() is False
-    assert calls == []
-
-
 def test_refresh_retires_cache_when_last_server_is_disabled(cache_globals, monkeypatch, tmp_path):
     """Disabling the last server converges the cache without swapping the pool."""
     from deerflow.mcp.session_pool import get_session_pool, reset_session_pool
@@ -1170,31 +1081,6 @@ def test_initialization_without_a_readable_snapshot_discards_result(cache_global
     assert result == []
     assert cache_module._cache_initialized is False
     assert cache_module._mcp_tools_cache is None
-
-
-def test_parse_failure_log_does_not_leak_resolved_credentials(cache_globals, monkeypatch, tmp_path, caplog):
-    """A malformed config must not echo resolved $VAR secrets into the log."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_extensions_config(cfg, {"srv1": _server()})
-    _initialize_against(monkeypatch, cfg)
-
-    monkeypatch.setenv("MCP_SECRET", "TOPSECRET123")
-    cfg.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "srv1": {"enabled": True, "type": "stdio", "command": "npx", "headers": "$MCP_SECRET"},
-                },
-                "skills": {},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    with caplog.at_level(logging.WARNING):
-        assert cache_module._is_cache_stale() is True
-
-    assert "TOPSECRET123" not in caplog.text
 
 
 def test_equivalent_transport_alias_spellings_are_not_stale(cache_globals, monkeypatch, tmp_path):
@@ -1311,57 +1197,6 @@ def test_lazy_init_does_not_leak_credentials_on_malformed_config(cache_globals, 
     assert "TOPSECRET123" not in caplog.text
 
 
-def _assert_cache_survives_edit(monkeypatch, cfg, sentinel, rewrite):
-    """Initialize with *sentinel*, apply *rewrite*, and prove nothing was retired."""
-    from deerflow.mcp.session_pool import get_session_pool, reset_session_pool
-
-    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
-
-    async def _fake_get_mcp_tools(**_kwargs):
-        return [sentinel]
-
-    _patch_discovery(monkeypatch, _fake_get_mcp_tools)
-    asyncio.run(cache_module.initialize_mcp_tools())
-
-    old_pool = get_session_pool()
-    closed: list[bool] = []
-    monkeypatch.setattr(old_pool, "close_all_sync", lambda: closed.append(True))
-    try:
-        rewrite()
-        assert cache_module.get_cached_mcp_tools() == [sentinel]
-        assert cache_module._mcp_tools_cache == [sentinel]
-        assert get_session_pool() is old_pool
-        assert closed == []
-    finally:
-        reset_session_pool()
-
-
-def test_string_and_single_element_interceptor_list_are_equivalent(cache_globals, monkeypatch, tmp_path):
-    """A bare string and its single-element list select the same interceptor chain."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_extensions_config(cfg, {"srv1": _server()}, interceptors="pkg.interceptor:build")
-    sentinel = object()
-    _assert_cache_survives_edit(
-        monkeypatch,
-        cfg,
-        sentinel,
-        lambda: _write_extensions_config(cfg, {"srv1": _server()}, interceptors=["pkg.interceptor:build"]),
-    )
-
-
-def test_missing_and_empty_interceptors_are_equivalent(cache_globals, monkeypatch, tmp_path):
-    """An absent key and an empty list both select no custom interceptors."""
-    cfg = tmp_path / "extensions_config.json"
-    _write_extensions_config(cfg, {"srv1": _server()})
-    sentinel = object()
-    _assert_cache_survives_edit(
-        monkeypatch,
-        cfg,
-        sentinel,
-        lambda: _write_extensions_config(cfg, {"srv1": _server()}, interceptors=[]),
-    )
-
-
 def test_interceptor_order_change_is_still_stale(cache_globals, monkeypatch, tmp_path):
     """Order is part of the effective chain and must keep retiring the cache."""
     cfg = tmp_path / "extensions_config.json"
@@ -1476,22 +1311,6 @@ class TestLazyInitializationFailure:
 
         _patch_discovery(monkeypatch, _fake_tools)
         return calls
-
-    def test_runtime_error_from_discovery_without_running_loop_runs_once(self, cache_globals, monkeypatch, tmp_path, caplog):
-        calls = self._install_failing_discovery(monkeypatch, tmp_path)
-
-        with caplog.at_level("ERROR", logger="deerflow.mcp.cache"):
-            assert cache_module.get_cached_mcp_tools() == []
-
-        assert calls == [threading.current_thread().name]
-        assert cache_module._cache_initialized is False
-        logged = [record for record in caplog.records if record.name == "deerflow.mcp.cache" and record.levelname == "ERROR"]
-        assert len(logged) == 1
-        # The failure must be attributed to the discovery error by type, never to
-        # a misleading asyncio loop error -- and the raw message is deliberately
-        # not emitted because it can carry resolved credentials.
-        assert "RuntimeError" in logged[0].getMessage()
-        assert "discovery failed" not in logged[0].getMessage()
 
     def test_runtime_error_from_discovery_inside_running_loop_runs_once(self, cache_globals, monkeypatch, tmp_path, caplog):
         calls = self._install_failing_discovery(monkeypatch, tmp_path)

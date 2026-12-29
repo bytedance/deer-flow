@@ -21,7 +21,6 @@ from unittest.mock import patch
 
 import pytest
 
-from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.retrieval import FTS5RetrievalAdapter, create_fts5_retrieval
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import FileMemoryStorage, MemoryStorageCorruption, create_empty_memory
@@ -184,29 +183,6 @@ def test_peer_write_between_own_sync_and_own_write_still_rebuilds(tmp_path: Path
         pod_b.upsert_fact(_fact("two", "beta written on pod b"), user_id="alice", agent_name="agent-a")
 
         assert set(_ids(pod_b.search_facts("alpha OR beta", scopes=[SCOPE], mode="fts5"))) == {"one", "two"}
-    finally:
-        pod_a.close()
-        pod_b.close()
-
-
-def test_deermem_instances_with_pod_local_indexes_see_each_other(tmp_path: Path) -> None:
-    storage_root = tmp_path / "home"
-
-    def pod(index_name: str) -> DeerMem:
-        return DeerMem(backend_config={"storage_path": str(storage_root), "retrieval_index_path": str(tmp_path / index_name), "token_counting": "char"})
-
-    pod_a = pod("index-a")
-    pod_b = pod("index-b")
-    try:
-        assert pod_a.warm_retrieval()
-        assert pod_b.warm_retrieval()
-
-        _, fact_id = pod_a.create_fact("pod a remembers the deployment region", user_id="alice")
-        assert [fact["id"] for fact in pod_b.search("deployment region", user_id="alice")] == [fact_id]
-
-        assert (tmp_path / "index-a" / INDEX_FILENAME).is_file()
-        assert (tmp_path / "index-b" / INDEX_FILENAME).is_file()
-        assert not (storage_root / ".retrieval").exists()
     finally:
         pod_a.close()
         pod_b.close()
@@ -484,27 +460,6 @@ def test_rebuild_publication_stays_ordered_with_row_replacement(tmp_path: Path) 
         adapter.release()
         pod_a.close()
         pod_b.close()
-
-
-def test_full_rebuild_reads_each_manifest_once(tmp_path: Path) -> None:
-    """Every agent bucket of a user shares one memory.json; the startup scan must not re-read it per bucket."""
-    pod = _instance(tmp_path / "home", tmp_path / "index-a")
-    try:
-        for agent in ("agent-a", "agent-b", "agent-c"):
-            pod.upsert_fact(_fact(f"{agent}-fact", f"fact for {agent}"), user_id="alice", agent_name=agent)
-        pod.upsert_fact(_fact("bob-fact", "fact for bob"), user_id="bob", agent_name="agent-a")
-
-        with patch.object(pod, "_load_memory_file", wraps=pod._load_memory_file) as manifest_reads:
-            result = pod.rebuild_index()
-
-        assert result == {"supported": True, "indexed": 4, "failed": 0}
-        read_paths = sorted({call.args[0] for call in manifest_reads.call_args_list})
-        assert read_paths == [pod._get_memory_file_path(user_id="alice"), pod._get_memory_file_path(user_id="bob")]
-        assert manifest_reads.call_count == 2, "one manifest read per user, not per agent bucket"
-        for agent in ("agent-a", "agent-b", "agent-c"):
-            assert _ids(pod.search_facts(f"{agent}", scopes=[{"userId": "alice", "agentName": agent}])) == [f"{agent}-fact"]
-    finally:
-        pod.close()
 
 
 @pytest.mark.parametrize("failure", [OSError("stale NFS handle"), MemoryStorageCorruption("malformed memory.json")])

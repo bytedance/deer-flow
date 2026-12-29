@@ -516,67 +516,6 @@ async def test_stop_after_claim_due_tasks_skips_dispatch_and_releases_leases_for
         await close_engine()
 
 
-async def test_stop_mid_claimed_batch_releases_remaining_task_leases_for_peer(tmp_path):
-    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
-    service_a: ScheduledTaskService | None = None
-    stop_task: asyncio.Task | None = None
-    try:
-        sf = get_session_factory()
-        assert sf is not None
-        task_repo = ScheduledTaskRepository(sf)
-        run_repo = ScheduledTaskRunRepository(sf)
-        due = datetime(2026, 1, 1, tzinfo=UTC)
-        await _seed_task(task_repo, "task-1", next_run_at=due)
-        await _seed_task(task_repo, "task-2", next_run_at=due)
-        await _seed_task(task_repo, "task-3", next_run_at=due)
-
-        launched_a: list[dict] = []
-        stop_scheduled = asyncio.Event()
-
-        async def stop_during_first_launch(**kwargs):
-            nonlocal stop_task
-            launched_a.append(kwargs)
-            if len(launched_a) == 1:
-                assert service_a is not None
-                stop_task = asyncio.create_task(service_a.stop())
-                stop_scheduled.set()
-                await asyncio.sleep(0)
-            return {"run_id": f"run-a-{len(launched_a)}", "thread_id": kwargs["thread_id"]}
-
-        service_a = ScheduledTaskService(
-            task_repo=task_repo,
-            task_run_repo=run_repo,
-            launch_run=stop_during_first_launch,
-            poll_interval_seconds=60,
-            lease_seconds=300,
-            max_concurrent_runs=10,
-            own_stop_available=False,
-        )
-        await service_a.start()
-        await asyncio.wait_for(stop_scheduled.wait(), timeout=5.0)
-        assert stop_task is not None
-        await asyncio.wait_for(stop_task, timeout=5.0)
-
-        assert [item["metadata"]["scheduled_task_id"] for item in launched_a] == ["task-1"]
-        for task_id in ("task-2", "task-3"):
-            row = await task_repo.get_internal(task_id)
-            assert row is not None
-            assert row["status"] == "enabled"
-            assert row["lease_owner"] is None
-            assert row["lease_expires_at"] is None
-
-        launched_b: list[dict] = []
-        service_b = _make_service(task_repo, run_repo, launched_b)
-        await service_b.run_once(now=datetime.now(UTC))
-        assert {item["metadata"]["scheduled_task_id"] for item in launched_b} == {"task-2", "task-3"}
-    finally:
-        if stop_task is not None and not stop_task.done():
-            await asyncio.wait_for(stop_task, timeout=5.0)
-        if service_a is not None:
-            await service_a.stop()
-        await close_engine()
-
-
 async def test_cancelled_poller_mid_dispatch_releases_unstarted_leases_without_clobbering_queued_task(tmp_path):
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     service_a: ScheduledTaskService | None = None

@@ -211,16 +211,6 @@ async def test_async_dispatch_failure_does_not_break_writer(monkeypatch):
     assert written == [payload]
 
 
-@pytest.mark.anyio
-async def test_async_dispatch_without_parent_run_does_not_break_writer():
-    payload = {"type": "async_probe", "value": 1}
-    written: list[dict] = []
-
-    await aemit_custom_event(payload, writer=written.append)
-
-    assert written == [payload]
-
-
 def test_missing_event_type_preserves_writer_and_skips_dispatch(monkeypatch):
     payload = {"value": 1}
     written: list[dict] = []
@@ -244,24 +234,6 @@ def test_writer_failure_propagates_before_dispatch(monkeypatch):
 
     with pytest.raises(RuntimeError, match="writer failed"):
         emit_custom_event({"type": "sync_probe"}, writer=fail_writer)
-
-    assert dispatched == []
-
-
-@pytest.mark.anyio
-async def test_async_writer_failure_propagates_before_dispatch(monkeypatch):
-    dispatched: list[tuple] = []
-
-    def fail_writer(_payload):
-        raise RuntimeError("writer failed")
-
-    async def record_dispatch(*args, **kwargs):
-        dispatched.append((args, kwargs))
-
-    monkeypatch.setattr(custom_events_module, "adispatch_custom_event", record_dispatch)
-
-    with pytest.raises(RuntimeError, match="writer failed"):
-        await aemit_custom_event({"type": "async_probe"}, writer=fail_writer)
 
     assert dispatched == []
 

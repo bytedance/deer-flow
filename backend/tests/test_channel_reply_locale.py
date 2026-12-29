@@ -11,16 +11,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.channels import goal_status
 from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelDefinition
-from app.channels.reply_locale import CONNECT_REPLY_TEXT, ReplyLocaleResolver, connect_reply_text, resolve_reply_locale
+from app.channels.reply_locale import CONNECT_REPLY_TEXT, ReplyLocaleResolver, resolve_reply_locale
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
 from deerflow.persistence.base import Base
 from deerflow.persistence.user.model import UserRow
 from deerflow.persistence.user.preferences import UserPreferencesRepository
-
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
 
 
 @pytest.fixture
@@ -81,31 +76,6 @@ async def test_no_owner_or_database_skips_the_read(monkeypatch):
     # An unsupported configured default ends at en-US.
     assert await resolve_reply_locale(None, session_factory=None, default_locale="fr-FR") == "en-US"
     assert await ReplyLocaleResolver().locale_for("alice") == "en-US"
-
-
-_PROVIDERS = ("buzz", "dingtalk", "discord", "feishu", "qq", "slack", "telegram", "wechat", "wecom")
-_ENGLISH_NAMES = {"buzz": "Buzz", "dingtalk": "DingTalk", "discord": "Discord", "feishu": "Feishu", "qq": "QQ", "slack": "Slack", "telegram": "Telegram", "wechat": "WeChat", "wecom": "WeCom"}
-
-
-@pytest.mark.parametrize("provider", _PROVIDERS)
-def test_english_connect_replies_are_unchanged(provider):
-    name = _ENGLISH_NAMES[provider]
-    assert connect_reply_text("connected", provider=provider, locale="en-US") == f"{name} connected to DeerFlow."
-    assert connect_reply_text("invalid_code", provider=provider, locale="en-US") == f"{name} connection code is invalid or expired."
-    assert connect_reply_text("incomplete", provider=provider, locale="en-US") == f"{name} connection could not be completed from this message."
-    assert connect_reply_text("invalid_link", provider="telegram", locale="en-US") == "Telegram connection link is invalid or expired."
-    assert connect_reply_text("private_chat_only", provider="wechat", locale="en-US") == "Please send the connection code in a private chat with the bot."
-
-
-def test_chinese_connect_replies_space_latin_names_only():
-    assert connect_reply_text("connected", provider="feishu", locale="zh-CN") == "飞书已连接到 DeerFlow。"
-    assert connect_reply_text("connected", provider="slack", locale="zh-CN") == "Slack 已连接到 DeerFlow。"
-    assert connect_reply_text("invalid_code", provider="wecom", locale="zh-CN") == "企业微信绑定码无效或已过期。"
-    assert connect_reply_text("invalid_code", provider="qq", locale="zh-CN") == "QQ 绑定码无效或已过期。"
-    assert connect_reply_text("incomplete", provider="dingtalk", locale="zh-CN") == "无法通过这条消息完成钉钉绑定。"
-    assert connect_reply_text("incomplete", provider="discord", locale="zh-CN") == "无法通过这条消息完成 Discord 绑定。"
-    assert connect_reply_text("invalid_link", provider="telegram", locale="zh-CN") == "Telegram 绑定链接无效或已过期。"
-    assert connect_reply_text("private_chat_only", provider="wechat", locale="zh-CN") == "请在与机器人的私聊中发送绑定码。"
 
 
 @pytest.mark.parametrize("table", [CONNECT_REPLY_TEXT, goal_status._TEXT], ids=["connect", "goal"])

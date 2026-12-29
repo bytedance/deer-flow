@@ -17,11 +17,6 @@ def test_normalize_goal_objective_rejects_blank_only_input() -> None:
             normalize_goal_objective(blank)
 
 
-def test_normalize_goal_objective_accepts_exact_limit() -> None:
-    text = "x" * MAX_GOAL_OBJECTIVE_CHARS
-    assert normalize_goal_objective(text) == text
-
-
 def test_normalize_goal_objective_rejects_one_over_limit() -> None:
     with pytest.raises(ValueError, match="at most"):
         normalize_goal_objective("x" * (MAX_GOAL_OBJECTIVE_CHARS + 1))

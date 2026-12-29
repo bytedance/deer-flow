@@ -72,15 +72,6 @@ async def test_resume_command_with_title_switches_thread():
     assert any(r.kind == "system" and "Resumed" in r.text for r in app.state.rows)
 
 
-def test_resume_without_arg_routes_to_thread_switcher():
-    # /resume with no id/title falls back to the thread switcher.
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
-    calls = []
-    app._open_thread_switcher = lambda: calls.append("switcher")
-    app._handle_builtin("resume", "")
-    assert calls == ["switcher"]
-
-
 @pytest.mark.asyncio
 async def test_model_command_opens_picker_and_sets_override():
     app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))

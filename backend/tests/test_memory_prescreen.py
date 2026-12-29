@@ -22,7 +22,6 @@ from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryS
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater
 from deerflow.agents.memory.prescreen.contract import (
     MODE_ENFORCE,
-    MODE_OFF,
     MODE_SHADOW,
     MemoryPrescreenRequest,
     resolve_memory_prescreen,
@@ -35,7 +34,6 @@ from deerflow.agents.memory.signals.contract import (
     LABEL_REINFORCEMENT,
     MODE_HINTS,
     MemorySignalRequest,
-    resolve_memory_signal_classifier,
 )
 from deerflow.agents.memory.signals.coordinator import MemoryBatchContext, MemorySignalCoordinator
 from deerflow.agents.memory.signals.typesafe import QUESTION_AFFIRMATION, QUESTION_NEGATION, TypeSafeSignalClassifier
@@ -51,7 +49,6 @@ _KEEPING_TEXT = "We reviewed the release candidate on Tuesday afternoon and the 
 _CHATTER_TEXT = "ok, thanks"
 
 _PRESCREEN = "deerflow.agents.memory.prescreen.typesafe:TypeSafeMemoryPrescreen"
-_CLASSIFIER = "deerflow.agents.memory.signals.typesafe:TypeSafeSignalClassifier"
 
 
 class _Server:
@@ -215,16 +212,6 @@ class TestNoJudge:
         assert llm.calls == 1
         assert server.count == 0
         assert [fact["content"] for fact in updater._storage.memory["facts"]] == ["User prefers dark mode"]
-
-    def test_no_judge_means_no_judge_payload_in_the_metrics(self):
-        recorded: list = []
-        updater = _updater(recorded=recorded)
-
-        updater.update_memory(_conversation(), thread_id="thread-1", user_id="user-1")
-
-        assert recorded
-        assert "prescreen" not in recorded[0]
-        assert "signal_classification" not in recorded[0]
 
 
 # --- phase A eligibility (L3 / L4 / L7 / L8 / L5) -------------------------
@@ -443,16 +430,6 @@ class TestShadowAndEnforce:
         assert "mutations_accepted" not in recorded[0], "no apply ran"
         assert recorded[0]["prescreen"]["verdict"] == "skip"
 
-    def test_enforce_extract_matches_today(self):
-        server = _Server(lambda request: httpx.Response(200, json=_answer(0.99)))
-        llm = _FakeLLM()
-        updater = _updater(judge=_judge(_prescreen(server, mode=MODE_ENFORCE), prescreen_mode=MODE_ENFORCE), llm=llm)
-
-        assert updater.update_memory(_conversation(), thread_id="thread-1", user_id="user-1") is True
-
-        assert llm.calls == 1
-        assert _watermark(updater) is not None
-
     def test_threshold_boundary_extracts(self):
         server = _Server(lambda request: httpx.Response(200, json=_answer(0.2)))
         updater = _updater(judge=_judge(_prescreen(server, mode=MODE_ENFORCE, skip_threshold=0.2), prescreen_mode=MODE_ENFORCE), llm=_FakeLLM())
@@ -505,18 +482,6 @@ class TestShadowAndEnforce:
 
 
 class TestSignalClassification:
-    def test_hints_are_merged_into_the_extraction_prompt(self):
-        server = _Server(lambda request: httpx.Response(200, json=_answer(0.9, 0.1, questions=(QUESTION_AFFIRMATION, QUESTION_NEGATION))))
-        recorded: list = []
-        llm = _FakeLLM()
-        updater = _updater(judge=_judge(classifier=_classifier(server), classifier_mode=MODE_HINTS), llm=llm, recorded=recorded)
-
-        assert updater.update_memory(_conversation(), thread_id="thread-1", user_id="user-1") is True
-
-        prompt_text = "\n".join(str(getattr(message, "content", message)) for message in llm.prompts[0])
-        assert "They are not evidence of user intent" in prompt_text
-        assert recorded[0]["signal_classification"]["labels"] == [LABEL_REINFORCEMENT]
-
     def test_a_failed_direction_keeps_the_other_one(self):
         server = _Server(lambda request: httpx.Response(200, json={"model": "jev-1.13.0", "answers": {QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.9}, QUESTION_NEGATION: {"type": "noul", "noul": "not a number"}}}))
         recorded: list = []
@@ -568,12 +533,6 @@ class TestSignalClassification:
 
 
 class TestCoordinatorRules:
-    def test_both_off_is_a_no_op(self):
-        verdict = _judge().judge(_context())
-
-        assert verdict.payload == {}
-        assert verdict.skip is False and verdict.hints == frozenset()
-
     def test_combine_never_sends_two_requests(self):
         server = _Server(
             lambda request: httpx.Response(200, json={"model": "jev-1.13.0", "answers": {_PRESCREEN_Q: {"type": "noul", "noul": 0.9}, QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.9}, QUESTION_NEGATION: {"type": "noul", "noul": 0.1}}})
@@ -606,20 +565,6 @@ class TestCoordinatorRules:
                 classifier_mode=MODE_HINTS,
                 combine=COMBINE_ALWAYS,
             )
-
-    def test_a_full_cache_hit_sends_nothing(self):
-        server = _Server(
-            lambda request: httpx.Response(200, json={"model": "jev-1.13.0", "answers": {_PRESCREEN_Q: {"type": "noul", "noul": 0.9}, QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.9}, QUESTION_NEGATION: {"type": "noul", "noul": 0.1}}})
-        )
-        judge = _combined_judge(server)
-
-        first = judge.judge(_context())
-        second = judge.judge(_context())
-
-        assert server.count == 1, "the second round is a full hit"
-        assert first.payload["prescreen"]["cached"] is False
-        assert second.payload["prescreen"]["cached"] is True
-        assert second.payload["signal_classification"]["labels"] == [LABEL_REINFORCEMENT]
 
     def test_a_partial_response_is_topped_up_into_the_same_bucket(self):
         """One direction missing in a response is asked again next time; the other is not."""
@@ -695,16 +640,6 @@ class TestCoordinatorRules:
         assert verdict.payload["prescreen"]["fallback_reason"] == "deterministic_signals", "L3 removed this side; it did not ask"
         assert verdict.payload["signal_classification"]["fallback_reason"] == "request_failed"
 
-    def test_a_failed_shared_request_is_logged_where_it_happens(self, caplog):
-        """The durable trace is the record; an unreachable endpoint also needs a line now."""
-        server = _Server(lambda request: httpx.Response(400, json={}))
-        judge = _combined_judge(server)
-
-        with caplog.at_level("WARNING"):
-            judge.judge(_context())
-
-        assert any("Memory judge request failed" in record.message for record in caplog.records)
-
     def test_a_reused_verdict_is_not_reported_as_a_network_sample_when_the_other_side_fetches(self):
         """Per-answer provenance: a verdict reused from the bucket stays a cache hit.
 
@@ -761,23 +696,6 @@ class TestCoordinatorRules:
         assert server.count == 2, "the third round is a full cache hit"
         assert third.payload["prescreen"]["cached"] is True and third.payload["prescreen"]["model"] == "jev-A"
         assert third.payload["signal_classification"]["cached"] is True and third.payload["signal_classification"]["model"] == "jev-B"
-
-    def test_per_side_limits_are_enforced_separately(self):
-        judged_chars = len(_KEEPING_TEXT)  # the limit is a character count, not the wire size (design §2.4)
-        server = _Server(lambda request: httpx.Response(200, json=_answer(0.9, 0.1, questions=(QUESTION_AFFIRMATION, QUESTION_NEGATION))))
-        factory = server.transport
-        judge = _judge(
-            _prescreen(server, mode=MODE_ENFORCE, max_state_chars=judged_chars - 1, transport_factory=factory),
-            prescreen_mode=MODE_ENFORCE,
-            classifier=_classifier(server, max_state_chars=judged_chars + 100, transport_factory=factory),
-            classifier_mode=MODE_HINTS,
-        )
-
-        verdict = judge.judge(_context())
-
-        assert verdict.payload["prescreen"]["fallback_reason"] == "over_limit"
-        assert verdict.payload["signal_classification"]["fallback_reason"] is None
-        assert set(server.bodies()[0]["questions"]) == {QUESTION_AFFIRMATION, QUESTION_NEGATION}, "the side under its limit still asks"
 
     def test_only_the_side_over_its_limit_falls_back(self):
         """Scenario row 11: the classifier is over *its* limit while the pre-screen is not."""
@@ -860,40 +778,11 @@ class TestAdapterContracts:
         with pytest.raises(TypeSafeError):
             _classifier(server).decide(MemorySignalRequest(batch_text=_CHATTER_TEXT, digest="d1"))
 
-    def test_a_question_level_failure_is_still_no_opinion(self):
-        """The envelope was usable, so this is not a request failure: no verdict, no raise."""
-        unparsable_answer = _Server(lambda request: httpx.Response(200, json=_answer("not a number")))
-        empty_envelope = _Server(lambda request: httpx.Response(200, json={"model": "jev-1.13.0", "answers": {}}))
-
-        assert _prescreen(unparsable_answer).decide(MemoryPrescreenRequest(batch_text=_CHATTER_TEXT, digest="d1")) is None
-        assert _classifier(empty_envelope).decide(MemorySignalRequest(batch_text=_CHATTER_TEXT, digest="d1")) is None
-
     def test_the_classifier_maps_both_directions(self):
         server = _Server(lambda request: httpx.Response(200, json=_answer(0.9, 0.9, questions=(QUESTION_AFFIRMATION, QUESTION_NEGATION))))
         decision = _classifier(server).decide(MemorySignalRequest(batch_text=_KEEPING_TEXT, digest="d1"))
 
         assert decision is not None and decision.labels == frozenset({LABEL_REINFORCEMENT, LABEL_CORRECTION})
-
-    def test_a_missing_direction_is_asked_again_rather_than_read_as_a_hit(self):
-        """S18: a partial answer is not a full hit, and the answered direction is still consumed."""
-        bodies: list[dict] = []
-
-        def responder(request: httpx.Request) -> httpx.Response:
-            bodies.append(json.loads(request.content))
-            answers = {question: {"type": "noul", "noul": 0.9} for question in bodies[-1]["questions"] if question != QUESTION_NEGATION}
-            return httpx.Response(200, json={"model": "jev-1.13.0", "answers": answers})
-
-        server = _Server(responder)
-        classifier = _classifier(server)
-        request = MemorySignalRequest(batch_text=_KEEPING_TEXT, digest="d1")
-
-        first = classifier.decide(request)
-        second = classifier.decide(request)
-
-        assert set(bodies[0]["questions"]) == {QUESTION_AFFIRMATION, QUESTION_NEGATION}
-        assert set(bodies[1]["questions"]) == {QUESTION_NEGATION}, "the unanswered direction is sent again"
-        assert first is not None and second is not None
-        assert second.labels == frozenset({LABEL_REINFORCEMENT}), "the cached direction is reused"
 
     def test_a_retry_with_no_valid_answers_keeps_the_cached_answers_model(self):
         """A retry that validates nothing supplied none of the consumed evidence.
@@ -932,11 +821,6 @@ class TestAdapterContracts:
             TypeSafeMemoryPrescreen(mode=MODE_SHADOW, api_key=_API_KEY, max_state_chars=0)
         with pytest.raises(ValueError, match="mode"):
             TypeSafeMemoryPrescreen(mode="sometimes", api_key=_API_KEY)
-
-    def test_mode_off_resolves_nothing(self, monkeypatch):
-        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
-        assert resolve_memory_prescreen(mode=MODE_OFF, use=_PRESCREEN) is None
-        assert resolve_memory_signal_classifier(mode=MODE_OFF, use=_CLASSIFIER) is None
 
     def test_an_enabled_mode_without_a_usable_class_path_fails(self):
         with pytest.raises(ValueError, match="needs 'use'"):

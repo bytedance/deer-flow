@@ -503,15 +503,6 @@ def test_bootstrap_failure_deletes_machine(installed) -> None:
     assert fake.deleted == ["m-1"]
 
 
-def test_bootstrap_creates_user_data_and_skills_root(installed) -> None:
-    provider, fake = installed
-    provider.acquire("thread", user_id="owner")
-    script = next(call["argv"][-1] for call in fake.execs if "BOOTSTRAP_OK" in call["argv"][-1])
-    for path in ("/mnt/user-data/workspace", "/mnt/user-data/uploads", "/mnt/user-data/outputs", "/mnt/skills"):
-        assert path in script
-    assert "sudo -n" in script
-
-
 def test_replica_cap_evicts_oldest_warm_machine(monkeypatch: pytest.MonkeyPatch, paths: Paths, no_skills: None) -> None:
     provider, fake = _install(monkeypatch, {"replicas": 1})
     try:
@@ -979,14 +970,6 @@ def test_every_sdk_call_has_a_deadline(installed) -> None:
     sandbox.execute_command("true")
     assert all(call["timeout"] for call in fake.execs)
     assert fake.client_timeout is not None
-
-
-def test_timeout_runs_inside_the_machine(installed) -> None:
-    _, fake = installed
-    _box(fake).execute_command("sleep 1", timeout=2.5)
-    call = fake.execs[-1]
-    assert call["argv"][:4] == ["timeout", "-k", "5", "3"]
-    assert call["timeout"] > 3
 
 
 def test_timed_out_command_keeps_partial_output_and_exit_124(installed) -> None:

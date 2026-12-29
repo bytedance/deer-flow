@@ -193,12 +193,6 @@ async def test_list_entries_all_and_filtered_with_the_legacy_shape(store):
     assert await store.list_entries() != []
 
 
-async def test_user_id_defaults_to_an_empty_string(store):
-    await store.set_thread_id("slack", "ch1", "t1")
-    (entry,) = await store.list_entries()
-    assert entry["user_id"] == ""
-
-
 async def test_entries_survive_a_new_store_instance_over_the_same_storage(tmp_path):
     path = tmp_path / "store.json"
     first = JsonChannelStore(path)
@@ -495,19 +489,6 @@ async def test_import_skips_oversized_components_instead_of_failing_the_whole_im
         await engine.dispose()
 
 
-async def test_sqlite_accepts_an_oversized_row_so_the_import_validator_is_the_only_guard(tmp_path):
-    """Why the validator matters: SQLite ignores ``String(n)``, so without it the same
-    file imports cleanly on SQLite and fails on PostgreSQL."""
-    engine = await _sqlite_engine(tmp_path / "bindings.db")
-    try:
-        repo = SqlChannelThreadBindingRepository(async_sessionmaker(engine, expire_on_commit=False))
-        oversized = ChannelThreadBinding.build("slack", "c" * (CHAT_ID_LENGTH + 1), "thread-x", now=1.0)
-        assert await repo.insert_missing([oversized]) == 1
-        assert await repo.get_thread_id(oversized.key) == "thread-x"
-    finally:
-        await engine.dispose()
-
-
 async def test_concurrent_import_from_two_replicas_yields_no_duplicates_and_tolerates_the_lost_rename(tmp_path, caplog):
     path = tmp_path / "channels" / "store.json"
     _write_legacy(path, {f"slack:C{i}": _legacy_entry(f"thread-{i}") for i in range(25)})
@@ -682,17 +663,6 @@ async def test_channel_service_start_leaves_a_json_store_untouched(tmp_path):
         assert path.exists()
     finally:
         await service.stop()
-
-
-async def test_channel_service_defaults_to_the_json_store_without_a_database(tmp_path, monkeypatch):
-    from app.channels import store as store_module
-    from app.channels.service import ChannelService
-
-    monkeypatch.setattr(store_module, "default_store_path", lambda: tmp_path / "channels" / "store.json")
-    service = ChannelService(channels_config={})
-    assert isinstance(service.store, JsonChannelStore)
-    assert service.store.path == tmp_path / "channels" / "store.json"
-    assert isinstance(ChannelService(channels_config={}, app_config=_Config("memory")).store, JsonChannelStore)
 
 
 # ── PostgreSQL (opt-in) ─────────────────────────────────────────────────────

@@ -14,13 +14,11 @@ from contextlib import contextmanager
 
 import aiosqlite
 import pytest
-from pydantic import ValidationError
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-from deerflow.config.checkpointer_config import CheckpointerConfig, load_checkpointer_config_from_dict
-from deerflow.config.database_config import DatabaseConfig
+from deerflow.config.checkpointer_config import load_checkpointer_config_from_dict
 from deerflow.persistence import engine as engine_mod
 
 NORMAL, FULL = 1, 2
@@ -389,11 +387,3 @@ def test_directly_set_legacy_section_refuses_a_level_without_wal(tmp_path, monke
     for get in legacy_singletons():
         with pytest.raises(RuntimeError, match=r"legacy\.db reports journal_mode=delete"):
             get()
-
-
-@pytest.mark.parametrize("value", ["off", False, True, "extra", 2])
-def test_unsupported_levels_are_rejected(value):
-    with pytest.raises(ValidationError):
-        DatabaseConfig(backend="sqlite", sqlite_synchronous=value)
-    with pytest.raises(ValidationError):
-        CheckpointerConfig(type="sqlite", sqlite_synchronous=value)

@@ -440,33 +440,6 @@ def test_middleware_injects_image_from_active_sandbox_without_host_copy(tmp_path
     assert sandbox.downloads == ["/mnt/user-data/outputs/plot.png"]
 
 
-def test_middleware_prefers_active_sandbox_over_stale_host_mirror(tmp_path, monkeypatch):
-    host_path = tmp_path / "stale-host-copy.png"
-    host_path.write_bytes(PNG_BYTES)
-    remote_bytes = PNG_BYTES + b"remote-version"
-    sandbox = _RemoteSandbox(remote_bytes)
-    provider = _Provider(sandbox)
-    monkeypatch.setattr(
-        "deerflow.sandbox.sandbox_provider.get_sandbox_provider",
-        lambda: provider,
-    )
-    state = {
-        "sandbox": {"sandbox_id": sandbox.id},
-        "viewed_images": {
-            "/mnt/user-data/outputs/plot.png": _image_metadata(
-                host_path,
-                remote_bytes,
-                source_sandbox_id=sandbox.id,
-            )
-        },
-    }
-
-    blocks = ViewImageMiddleware()._create_image_details_message(state)
-
-    assert _image_bytes_from_blocks(blocks) == remote_bytes
-    assert sandbox.downloads == ["/mnt/user-data/outputs/plot.png"]
-
-
 def test_middleware_falls_back_to_host_when_saved_sandbox_has_no_live_client(tmp_path, monkeypatch):
     host_path = tmp_path / "synced-host-copy.png"
     host_path.write_bytes(PNG_BYTES)

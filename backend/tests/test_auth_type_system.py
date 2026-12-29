@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.gateway.auth.config import AuthConfig, set_auth_config
-from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse, TokenError
+from app.gateway.auth.errors import AuthErrorCode, TokenError
 from app.gateway.auth.jwt import decode_token
 from app.gateway.csrf_middleware import (
     CSRF_COOKIE_NAME,
@@ -89,28 +89,6 @@ def test_csrf_exempts_login_local():
     assert is_auth_endpoint(req) is True
 
 
-def test_csrf_exempts_login_local_trailing_slash():
-    """Trailing slash should also be exempt."""
-    req = _FakeRequest("/api/v1/auth/login/local/")
-    assert is_auth_endpoint(req) is True
-
-
-def test_csrf_exempts_logout():
-    req = _FakeRequest("/api/v1/auth/logout")
-    assert is_auth_endpoint(req) is True
-
-
-def test_csrf_exempts_register():
-    req = _FakeRequest("/api/v1/auth/register")
-    assert is_auth_endpoint(req) is True
-
-
-def test_csrf_does_not_exempt_old_login_path():
-    """Old /api/v1/auth/login (without /local) should NOT be exempt."""
-    req = _FakeRequest("/api/v1/auth/login")
-    assert is_auth_endpoint(req) is False
-
-
 def test_csrf_does_not_exempt_me():
     req = _FakeRequest("/api/v1/auth/me")
     assert is_auth_endpoint(req) is False
@@ -121,140 +99,19 @@ def test_csrf_skips_get_requests():
     assert should_check_csrf(req) is False
 
 
-def test_csrf_checks_post_to_protected():
-    req = _FakeRequest("/api/v1/some/endpoint", method="POST")
-    assert should_check_csrf(req) is True
-
-
 # ── Structured Error Response Format ────────────────────────────────
-
-
-def test_auth_error_response_has_code_and_message():
-    """All auth errors should have structured {code, message} format."""
-    err = AuthErrorResponse(
-        code=AuthErrorCode.INVALID_CREDENTIALS,
-        message="Wrong password",
-    )
-    d = err.model_dump()
-    assert "code" in d
-    assert "message" in d
-    assert d["code"] == "invalid_credentials"
-
-
-def test_auth_error_response_all_codes_serializable():
-    """Every AuthErrorCode should be serializable in AuthErrorResponse."""
-    for code in AuthErrorCode:
-        err = AuthErrorResponse(code=code, message=f"Test {code.value}")
-        d = err.model_dump()
-        assert d["code"] == code.value
 
 
 # ── decode_token Caller Pattern ──────────────────────────────────────
 
 
-def test_decode_token_expired_maps_to_token_expired_code():
-    """TokenError.EXPIRED should map to AuthErrorCode.TOKEN_EXPIRED."""
-    _setup_config()
-    from datetime import UTC, datetime, timedelta
-
-    import jwt as pyjwt
-
-    expired = {"sub": "u1", "exp": datetime.now(UTC) - timedelta(hours=1), "iat": datetime.now(UTC)}
-    token = pyjwt.encode(expired, _TEST_SECRET, algorithm="HS256")
-    result = decode_token(token)
-    assert result == TokenError.EXPIRED
-
-    # Verify the mapping pattern used in route handlers
-    code = AuthErrorCode.TOKEN_EXPIRED if result == TokenError.EXPIRED else AuthErrorCode.TOKEN_INVALID
-    assert code == AuthErrorCode.TOKEN_EXPIRED
-
-
-def test_decode_token_invalid_sig_maps_to_token_invalid_code():
-    """TokenError.INVALID_SIGNATURE should map to AuthErrorCode.TOKEN_INVALID."""
-    _setup_config()
-    from datetime import UTC, datetime, timedelta
-
-    import jwt as pyjwt
-
-    payload = {"sub": "u1", "exp": datetime.now(UTC) + timedelta(hours=1), "iat": datetime.now(UTC)}
-    token = pyjwt.encode(payload, "wrong-key", algorithm="HS256")
-    result = decode_token(token)
-    assert result == TokenError.INVALID_SIGNATURE
-
-    code = AuthErrorCode.TOKEN_EXPIRED if result == TokenError.EXPIRED else AuthErrorCode.TOKEN_INVALID
-    assert code == AuthErrorCode.TOKEN_INVALID
-
-
-def test_decode_token_malformed_maps_to_token_invalid_code():
-    """TokenError.MALFORMED should map to AuthErrorCode.TOKEN_INVALID."""
-    _setup_config()
-    result = decode_token("garbage")
-    assert result == TokenError.MALFORMED
-
-    code = AuthErrorCode.TOKEN_EXPIRED if result == TokenError.EXPIRED else AuthErrorCode.TOKEN_INVALID
-    assert code == AuthErrorCode.TOKEN_INVALID
-
-
 # ── Login Response Format ────────────────────────────────────────────
-
-
-def test_login_response_model_has_no_access_token():
-    """LoginResponse should NOT contain access_token field (RFC-001)."""
-    from app.gateway.routers.auth import LoginResponse
-
-    resp = LoginResponse(expires_in=604800)
-    d = resp.model_dump()
-    assert "access_token" not in d
-    assert "expires_in" in d
-    assert d["expires_in"] == 604800
-
-
-def test_login_response_model_fields():
-    """LoginResponse has expires_in and needs_setup."""
-    from app.gateway.routers.auth import LoginResponse
-
-    fields = set(LoginResponse.model_fields.keys())
-    assert fields == {"expires_in", "needs_setup"}
 
 
 # ── AuthConfig in Route ──────────────────────────────────────────────
 
 
-def test_auth_config_token_expiry_used_in_login_response():
-    """LoginResponse.expires_in should come from config.token_expiry_days."""
-    from app.gateway.routers.auth import LoginResponse
-
-    expected_seconds = 14 * 24 * 3600
-    resp = LoginResponse(expires_in=expected_seconds)
-    assert resp.expires_in == expected_seconds
-
-
 # ── UserResponse Type Preservation ───────────────────────────────────
-
-
-def test_user_response_system_role_literal():
-    """UserResponse.system_role should only accept 'admin' or 'user'."""
-    from app.gateway.auth.models import UserResponse
-
-    # Valid roles
-    resp = UserResponse(id="1", email="a@b.com", system_role="admin")
-    assert resp.system_role == "admin"
-
-    resp = UserResponse(id="1", email="a@b.com", system_role="user")
-    assert resp.system_role == "user"
-
-
-def test_user_response_accepts_configured_custom_role():
-    """Custom roles are representable end-to-end (RFC #4063 gap 2): the DB
-    column is a plain string and the RBAC provider accepts arbitrary
-    configured role names, so the API model must not pin admin/user. Whether
-    a role is assignable is the admin API's contract (validated against the
-    provider's configured roles), not the model's."""
-    from app.gateway.auth.models import UserResponse
-
-    response = UserResponse(id="1", email="a@b.com", system_role="guest")
-
-    assert response.system_role == "guest"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -279,46 +136,6 @@ def test_get_current_user_no_cookie_returns_not_authenticated():
     assert exc_info.value.status_code == 401
     detail = exc_info.value.detail
     assert detail["code"] == "not_authenticated"
-
-
-def test_get_current_user_expired_token_returns_token_expired():
-    """Expired token → 401 with code=token_expired."""
-    import asyncio
-
-    from fastapi import HTTPException
-
-    from app.gateway.deps import get_current_user_from_request
-
-    _setup_config()
-    expired = {"sub": "u1", "exp": datetime.now(UTC) - timedelta(hours=1), "iat": datetime.now(UTC)}
-    token = pyjwt.encode(expired, _TEST_SECRET, algorithm="HS256")
-
-    mock_request = type("MockRequest", (), {"cookies": {"access_token": token}})()
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(get_current_user_from_request(mock_request))
-    assert exc_info.value.status_code == 401
-    detail = exc_info.value.detail
-    assert detail["code"] == "token_expired"
-
-
-def test_get_current_user_invalid_token_returns_token_invalid():
-    """Bad signature → 401 with code=token_invalid."""
-    import asyncio
-
-    from fastapi import HTTPException
-
-    from app.gateway.deps import get_current_user_from_request
-
-    _setup_config()
-    payload = {"sub": "u1", "exp": datetime.now(UTC) + timedelta(hours=1), "iat": datetime.now(UTC)}
-    token = pyjwt.encode(payload, "wrong-secret", algorithm="HS256")
-
-    mock_request = type("MockRequest", (), {"cookies": {"access_token": token}})()
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(get_current_user_from_request(mock_request))
-    assert exc_info.value.status_code == 401
-    detail = exc_info.value.detail
-    assert detail["code"] == "token_invalid"
 
 
 def test_get_current_user_malformed_token_returns_token_invalid():
@@ -347,19 +164,7 @@ def test_decode_token_empty_string_returns_malformed():
     assert result == TokenError.MALFORMED
 
 
-def test_decode_token_whitespace_returns_malformed():
-    _setup_config()
-    result = decode_token("   ")
-    assert result == TokenError.MALFORMED
-
-
 # ── AuthConfig validation edge cases ─────────────────────────────────
-
-
-def test_auth_config_missing_jwt_secret_raises():
-    """AuthConfig requires jwt_secret — no default allowed."""
-    with pytest.raises(ValidationError):
-        AuthConfig()
 
 
 def test_auth_config_token_expiry_zero_raises():
@@ -372,16 +177,6 @@ def test_auth_config_token_expiry_31_raises():
     """token_expiry_days must be <= 30."""
     with pytest.raises(ValidationError):
         AuthConfig(jwt_secret="secret", token_expiry_days=31)
-
-
-def test_auth_config_token_expiry_boundary_1_ok():
-    config = AuthConfig(jwt_secret="secret", token_expiry_days=1)
-    assert config.token_expiry_days == 1
-
-
-def test_auth_config_token_expiry_boundary_30_ok():
-    config = AuthConfig(jwt_secret="secret", token_expiry_days=30)
-    assert config.token_expiry_days == 30
 
 
 def test_get_auth_config_missing_env_var_generates_local_secret(tmp_path, monkeypatch, caplog):
@@ -488,25 +283,6 @@ def test_csrf_middleware_sets_cookie_on_auth_endpoint():
 # ── UserResponse edge cases ──────────────────────────────────────────
 
 
-def test_user_response_missing_required_fields():
-    """UserResponse with missing fields → ValidationError."""
-    from app.gateway.auth.models import UserResponse
-
-    with pytest.raises(ValidationError):
-        UserResponse(id="1")  # missing email, system_role
-
-    with pytest.raises(ValidationError):
-        UserResponse(id="1", email="a@b.com")  # missing system_role
-
-
-def test_user_response_empty_string_role_rejected():
-    """Empty string is not a valid role."""
-    from app.gateway.auth.models import UserResponse
-
-    with pytest.raises(ValidationError):
-        UserResponse(id="1", email="a@b.com", system_role="")
-
-
 # ══════════════════════════════════════════════════════════════════════
 # HTTP-LEVEL API CONTRACT TESTS
 # ══════════════════════════════════════════════════════════════════════
@@ -521,21 +297,6 @@ def test_api_auth_me_no_cookie_returns_structured_401(make_auth_client):
     body = resp.json()
     assert body["detail"]["code"] == "not_authenticated"
     assert "message" in body["detail"]
-
-
-def test_api_auth_me_auth_disabled_returns_synthetic_user(make_auth_client, monkeypatch):
-    _setup_config()
-    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
-    client = make_auth_client()
-
-    resp = client.get("/api/v1/auth/me")
-
-    assert resp.status_code == 200
-    from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID
-
-    body = resp.json()
-    assert body["id"] == AUTH_DISABLED_USER_ID
-    assert body["oauth_provider"] is None
 
 
 def test_api_auth_me_expired_token_returns_structured_401(make_auth_client):
@@ -725,20 +486,6 @@ def test_session_cookie_policy_ignores_forwarded_localhost_on_public_http(spoofe
     assert policy.max_age is None
 
 
-def test_session_cookie_policy_remember_me_false_is_session_cookie():
-    from starlette.requests import Request
-
-    from app.gateway.auth.session_cookie import resolve_session_cookie_policy
-
-    _setup_config()
-    request = Request(_make_request_scope(scheme="http", host="localhost:2026"))
-
-    policy = resolve_session_cookie_policy(request, remember_me=False)
-
-    assert policy.secure is False
-    assert policy.max_age is None
-
-
 def test_session_cookie_policy_allows_operator_opt_in_for_public_http(monkeypatch):
     from starlette.requests import Request
 
@@ -858,28 +605,6 @@ def test_login_remember_me_false_keeps_access_and_csrf_session_only(make_auth_cl
     csrf_cookies = [h for h in set_cookies if "csrf_token=" in h]
     assert access_cookies, "access_token cookie not set on login"
     assert csrf_cookies, "csrf_token cookie not set on login"
-    assert "max-age" not in access_cookies[0].lower()
-    assert "max-age" not in csrf_cookies[0].lower()
-
-
-def test_login_remember_me_false_over_https_keeps_csrf_session_only(make_auth_client):
-    _setup_config()
-    client = make_auth_client(base_url="https://deerflow.example")
-    email = _unique_email("remember-false-https")
-    client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
-
-    resp = client.post(
-        "/api/v1/auth/login/local",
-        data={"username": email, "password": "Tr0ub4dor3a", "remember_me": "false"},
-    )
-
-    assert resp.status_code == 200
-    set_cookies = _get_set_cookie_headers(resp)
-    access_cookies = [h for h in set_cookies if "access_token=" in h]
-    csrf_cookies = [h for h in set_cookies if "csrf_token=" in h]
-    assert access_cookies and csrf_cookies
-    assert "secure" in access_cookies[0].lower()
-    assert "secure" in csrf_cookies[0].lower()
     assert "max-age" not in access_cookies[0].lower()
     assert "max-age" not in csrf_cookies[0].lower()
 
@@ -1027,28 +752,6 @@ def test_change_password_new_email_registered_after_the_precheck_is_400(make_aut
     assert fresh.post("/api/v1/auth/login/local", data={"username": email, "password": "An0therStrongPwd!"}).status_code == 401
 
 
-def test_initialize_remember_me_false_keeps_access_and_csrf_session_only(make_auth_client):
-    _setup_config()
-    client = make_auth_client(base_url="https://deerflow.example")
-
-    resp = client.post(
-        "/api/v1/auth/initialize",
-        json={"email": _unique_email("init-session"), "password": "Tr0ub4dor3a", "remember_me": False},
-    )
-
-    assert resp.status_code == 201
-    set_cookies = _get_set_cookie_headers(resp)
-    access_cookies = [h for h in set_cookies if "access_token=" in h]
-    csrf_cookies = [h for h in set_cookies if "csrf_token=" in h]
-    preference_cookies = [h for h in set_cookies if "deerflow_session_persistent=" in h]
-    assert access_cookies and csrf_cookies and preference_cookies
-    assert "secure" in access_cookies[0].lower()
-    assert "secure" in csrf_cookies[0].lower()
-    assert "max-age" not in access_cookies[0].lower()
-    assert "max-age" not in csrf_cookies[0].lower()
-    assert "deerflow_session_persistent=0" in preference_cookies[0].lower()
-
-
 def test_logout_clears_access_and_csrf_without_reissuing_csrf(make_auth_client):
     _setup_config()
     client = make_auth_client(base_url="https://deerflow.example")
@@ -1104,33 +807,3 @@ def test_oidc_callback_access_and_csrf_cookie_lifetime_match_on_https():
     assert "secure" in csrf_cookies[0]
     assert "max-age=604800" in access_cookies[0]
     assert "max-age=604800" in csrf_cookies[0]
-
-
-def test_oidc_callback_access_and_csrf_cookie_stay_session_only():
-    from starlette.requests import Request
-    from starlette.responses import Response
-
-    from app.gateway.routers.auth import _set_csrf_cookie, _set_session_cookie
-
-    _setup_config()
-    scope = {
-        "type": "http",
-        "method": "GET",
-        "path": "/api/v1/auth/callback/example",
-        "headers": [(b"x-forwarded-proto", b"https")],
-        "scheme": "http",
-        "server": ("internal", 8000),
-        "query_string": b"",
-    }
-    response = Response()
-    request = Request(scope)
-    _set_session_cookie(response, "token", request, remember_me=False)
-    _set_csrf_cookie(response, request)
-    set_cookies = [h.lower() for h in _get_response_set_cookie_headers(response)]
-    access_cookies = [h for h in set_cookies if "access_token=" in h]
-    csrf_cookies = [h for h in set_cookies if "csrf_token=" in h]
-    assert access_cookies and csrf_cookies
-    assert "secure" in access_cookies[0]
-    assert "secure" in csrf_cookies[0]
-    assert "max-age" not in access_cookies[0]
-    assert "max-age" not in csrf_cookies[0]

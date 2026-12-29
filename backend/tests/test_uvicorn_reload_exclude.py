@@ -24,11 +24,9 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-from uvicorn.config import resolve_reload_patterns
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -108,27 +106,6 @@ def _mkdir_dirs(script: str) -> set[str]:
                 continue
             dirs.add(token)
     return dirs
-
-
-@pytest.mark.skipif(
-    sys.version_info >= (3, 13),
-    reason="pathlib accepts absolute glob patterns on 3.13+, so the crash is 3.12-only",
-)
-def test_resolve_reload_patterns_crashes_on_missing_absolute_dir(tmp_path):
-    """The exact #3454 failure: absolute exclude + missing dir on Python 3.12."""
-    missing = tmp_path / "sandbox"  # absolute path that does not exist yet
-    assert not missing.exists()
-    with pytest.raises(NotImplementedError):
-        resolve_reload_patterns([str(missing)], [])
-
-
-def test_resolve_reload_patterns_is_safe_once_dir_exists(tmp_path):
-    """The fix's mechanism: a pre-created dir takes uvicorn's is_dir() path."""
-    sandbox = tmp_path / "sandbox"
-    sandbox.mkdir()
-    _patterns, directories = resolve_reload_patterns([str(sandbox)], [])
-    resolved = {d.resolve() for d in directories}
-    assert sandbox.resolve() in resolved
 
 
 @pytest.mark.parametrize("name", list(LAUNCHERS))

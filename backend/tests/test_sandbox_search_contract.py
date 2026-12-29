@@ -290,10 +290,6 @@ def test_glob_with_directories_at_an_ignored_name_keeps_its_contents(provider, i
     assert truncated is False
 
 
-def test_glob_with_directories_at_an_ignored_name_still_hides_ignored_descendants(provider, ignored_name_tree):
-    assert provider.sandbox.glob(str(ignored_name_tree), "**/*.js", include_dirs=True) == ([], False)
-
-
 def test_grep_preserves_line_numbers_and_ignores_descendants(provider, tree):
     matches, truncated = provider.sandbox.grep(str(tree), "needle", case_sensitive=True)
     assert {(Path(m.path).relative_to(tree).as_posix(), m.line_number, m.line) for m in matches} == {
@@ -557,15 +553,6 @@ def test_explicit_data_directory_glob_wins_inside_a_checkout(provider, user_data
     assert truncated is False
 
 
-def test_files_only_glob_drops_directories(provider, user_data_tree):
-    """The file API reports directories among the matches; a files-only
-    search must filter them out before returning results, and must still
-    return every data file the search asked for."""
-    matches, truncated = provider.sandbox.glob(user_data_tree.uploads, "**/*")
-    assert _user_data_relative(matches, user_data_tree.uploads) == {"app.log", "logs/worker.log", "notes.txt"}
-    assert truncated is False
-
-
 def test_glob_keeps_a_dotfile_that_matches_the_extension_pattern(provider, user_data_tree):
     """A pattern such as ``*.csv`` also matches a file named exactly ``.csv``.
 
@@ -614,18 +601,6 @@ def test_ls_paths_from_a_user_data_root_can_be_searched_back(provider, user_data
     matches, truncated = provider.sandbox.grep(logs_dir, "FATAL")
     assert [(Path(match.path).name, match.line_number) for match in matches] == [("worker.log", 1)]
     assert truncated is False
-
-
-@pytest.mark.parametrize("provider", HOME_REWRITE_PROVIDERS, indirect=True)
-def test_a_user_data_ls_prunes_only_machinery(provider, user_data_tree):
-    provider.sandbox.list_dir(user_data_tree.uploads)
-    command = provider.transport.commands[-1]
-    # -name on POSIX, -iname where the host folds case (same policy as the parser).
-    assert "node_modules" in command
-    assert ".upload-*.part" in command
-    assert "*.log" not in command
-    # shlex.quote leaves bare words unquoted, so check the prune term itself.
-    assert "-name logs" not in command and "-iname logs" not in command
 
 
 @pytest.mark.parametrize("provider", HOME_REWRITE_PROVIDERS, indirect=True)

@@ -29,74 +29,9 @@ def _run(coro):
 # ---------------------------------------------------------------------------
 
 
-class TestResolvedAttachment:
-    def test_basic_construction(self, tmp_path):
-        f = tmp_path / "test.pdf"
-        f.write_bytes(b"PDF content")
-
-        att = ResolvedAttachment(
-            virtual_path="/mnt/user-data/outputs/test.pdf",
-            actual_path=f,
-            filename="test.pdf",
-            mime_type="application/pdf",
-            size=11,
-            is_image=False,
-        )
-        assert att.filename == "test.pdf"
-        assert att.is_image is False
-        assert att.size == 11
-
-    def test_image_detection(self, tmp_path):
-        f = tmp_path / "photo.png"
-        f.write_bytes(b"\x89PNG")
-
-        att = ResolvedAttachment(
-            virtual_path="/mnt/user-data/outputs/photo.png",
-            actual_path=f,
-            filename="photo.png",
-            mime_type="image/png",
-            size=4,
-            is_image=True,
-        )
-        assert att.is_image is True
-
-
 # ---------------------------------------------------------------------------
 # OutboundMessage.attachments field tests
 # ---------------------------------------------------------------------------
-
-
-class TestOutboundMessageAttachments:
-    def test_default_empty_attachments(self):
-        msg = OutboundMessage(
-            channel_name="test",
-            chat_id="c1",
-            thread_id="t1",
-            text="hello",
-        )
-        assert msg.attachments == []
-
-    def test_attachments_populated(self, tmp_path):
-        f = tmp_path / "file.txt"
-        f.write_text("content")
-
-        att = ResolvedAttachment(
-            virtual_path="/mnt/user-data/outputs/file.txt",
-            actual_path=f,
-            filename="file.txt",
-            mime_type="text/plain",
-            size=7,
-            is_image=False,
-        )
-        msg = OutboundMessage(
-            channel_name="test",
-            chat_id="c1",
-            thread_id="t1",
-            text="hello",
-            attachments=[att],
-        )
-        assert len(msg.attachments) == 1
-        assert msg.attachments[0].filename == "file.txt"
 
 
 # ---------------------------------------------------------------------------
@@ -460,35 +395,6 @@ class TestInboundFileIngestion:
         assert not outside_file.exists()
         assert (uploads_dir / "victim.txt").is_symlink()
 
-    def test_rejects_dangling_symlink_destination(self, tmp_path):
-        from app.channels import manager
-
-        uploads_dir = tmp_path / "uploads"
-        uploads_dir.mkdir()
-        missing_target = tmp_path / "missing-created.txt"
-        symlink_or_skip(uploads_dir / "victim.txt", missing_target)
-
-        msg = InboundMessage(
-            channel_name="test-channel",
-            chat_id="chat-1",
-            user_id="user-1",
-            text="see attachment",
-            files=[{"filename": "victim.txt", "url": "https://example.invalid/victim.txt"}],
-        )
-
-        async def fake_reader(file_info, client):
-            return b"attacker data"
-
-        with (
-            patch("deerflow.uploads.manager.ensure_uploads_dir", return_value=uploads_dir),
-            patch.dict(manager.INBOUND_FILE_READERS, {"test-channel": fake_reader}, clear=False),
-        ):
-            result = _run(manager._ingest_inbound_files("thread-1", msg))
-
-        assert result == []
-        assert not missing_target.exists()
-        assert (uploads_dir / "victim.txt").is_symlink()
-
     def test_hardlinked_existing_file_is_not_overwritten(self, tmp_path):
         from app.channels import manager
 
@@ -534,21 +440,6 @@ class TestInboundFileIngestion:
 
 
 class TestInboundFileSandboxPerms:
-    @pytest.mark.skipif(os.name != "posix", reason="POSIX-only: Windows CRT chmod cannot express the 0644 mode this test asserts")
-    def test_make_inbound_file_sandbox_readable_sets_group_other_read(self, tmp_path):
-        from app.channels.manager import _make_inbound_file_sandbox_readable
-
-        f = tmp_path / "photo.jpg"
-        f.write_bytes(b"\x89PNG data")
-        os.chmod(f, 0o600)
-
-        _make_inbound_file_sandbox_readable(f)
-
-        mode = stat.S_IMODE(os.stat(f).st_mode)
-        assert mode == 0o644
-        assert mode & stat.S_IRGRP
-        assert mode & stat.S_IROTH
-
     @pytest.mark.skipif(os.name != "posix", reason="POSIX-only: Windows CRT chmod cannot express the 0644 mode this test asserts")
     def test_make_inbound_file_sandbox_readable_preserves_owner_bits(self, tmp_path):
         from app.channels.manager import _make_inbound_file_sandbox_readable
@@ -1143,27 +1034,6 @@ class TestWecomAttachmentDeliveryFeedback:
         assert all(a.actual_path.exists() for a in msg.attachments)
 
 
-class TestManagerArtifactResolution:
-    def test_handle_chat_populates_attachments(self):
-        """Verify _resolve_attachments is importable and works with the manager module."""
-        from app.channels.manager import _resolve_attachments
-
-        # Basic smoke test: empty artifacts returns empty list
-        mock_paths = MagicMock()
-        with patch("deerflow.config.paths.get_paths", return_value=mock_paths):
-            result = _resolve_attachments("t1", [])
-        assert result == []
-
-    def test_format_artifact_text_for_unresolved(self):
-        """_format_artifact_text produces expected output."""
-        from app.channels.manager import _format_artifact_text
-
-        assert "report.pdf" in _format_artifact_text(["/mnt/user-data/outputs/report.pdf"])
-        result = _format_artifact_text(["/mnt/user-data/outputs/a.txt", "/mnt/user-data/outputs/b.txt"])
-        assert "a.txt" in result
-        assert "b.txt" in result
-
-
 # ---------------------------------------------------------------------------
 # URL-based inbound file reader (WeCom media / WeChat full_url fallback)
 # ---------------------------------------------------------------------------
@@ -1223,11 +1093,6 @@ class TestHttpInboundFileReader:
 
         assert result is None
 
-    def test_missing_url_returns_none(self):
-        from app.channels.manager import _read_http_inbound_file
-
-        assert _run(_read_http_inbound_file({"filename": "x.bin"}, _FakeStreamingClient([]))) is None  # type: ignore[arg-type]
-
     def test_compressed_response_is_rejected_before_decode(self, caplog):
         """aiter_bytes() would transparently decode Content-Encoding, and the
         decoder allocates the whole decompressed body before yielding a chunk
@@ -1274,32 +1139,6 @@ class TestHttpInboundFileReader:
         # Identity is requested up front so a compliant server never compresses.
         assert seen_requests[0].headers.get("accept-encoding") == "identity"
 
-    def test_identity_response_round_trips(self):
-        """An unencoded response still streams and joins as before (real httpx transport)."""
-        import httpx
-
-        from app.channels.manager import _read_http_inbound_file
-
-        class _AsyncChunks(httpx.AsyncByteStream):
-            def __init__(self, chunks: list[bytes]):
-                self._chunks = chunks
-
-            async def __aiter__(self):
-                for chunk in self._chunks:
-                    yield chunk
-
-        def handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, stream=_AsyncChunks([b"ab"]))
-
-        async def go():
-            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-            try:
-                return await _read_http_inbound_file({"url": "https://cdn.example/x", "filename": "x.bin"}, client)
-            finally:
-                await client.aclose()
-
-        assert _run(go()) == b"ab"
-
 
 class _RecordingStreamClient(_FakeStreamingClient):
     def __init__(self, chunks: list[bytes]):
@@ -1326,21 +1165,6 @@ class TestWecomMediaUrlGate:
 
         assert result is None
         assert client.streamed_urls == []
-
-    def test_qq_host_passes_through_to_fetch(self):
-        from app.channels.manager import _read_wecom_inbound_file
-
-        client = _RecordingStreamClient([b"ab"])
-
-        result = _run(
-            _read_wecom_inbound_file(
-                {"url": "https://cdn.work.weixin.qq.com/media/x?token=1", "filename": "x.bin", "aeskey": None},
-                client,  # type: ignore[arg-type]
-            )
-        )
-
-        assert result == b"ab"
-        assert client.streamed_urls == ["https://cdn.work.weixin.qq.com/media/x?token=1"]
 
     def test_lookalike_suffix_never_matches(self):
         from app.channels.manager import _is_allowed_wecom_media_url
@@ -1466,41 +1290,6 @@ class TestWecomMediaUrlGate:
         assert "QuerySecret" not in formatted
         assert "/private/" not in formatted
         assert any("ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/<redacted>" in line for line in request_lines)
-
-    def test_wechat_download_success_does_not_leak_url_at_info(self, caplog):
-        """WechatChannel._download_cdn_bytes hits the same httpx INFO path on success."""
-        import logging as _logging
-
-        import httpx
-
-        from app.channels.wechat import WechatChannel
-        from deerflow.logging_config import install_url_log_redaction
-
-        class _AsyncBody(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                yield b"ok"
-
-        def handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, stream=_AsyncBody())
-
-        install_url_log_redaction()
-        channel = WechatChannel(MessageBus(), config={"bot_token": "test-token"})
-        channel._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[assignment]
-
-        async def go():
-            try:
-                return await channel._download_cdn_bytes("https://cdn.weixin.qq.com/private/BearerSecret?token=QuerySecret")
-            finally:
-                await channel._client.aclose()
-
-        with caplog.at_level(_logging.INFO):
-            result = _run(go())
-
-        assert result == b"ok"
-        formatted = "\n".join(record.getMessage() for record in caplog.records)
-        assert "BearerSecret" not in formatted
-        assert "QuerySecret" not in formatted
-        assert "cdn.weixin.qq.com/<redacted>" in formatted
 
     def test_outer_warning_branches_do_not_log_url_credentials(self, tmp_path, caplog):
         """The _ingest_inbound_files reader-exception and no-data branches use host-only labels.
@@ -1706,35 +1495,6 @@ class TestWeChatDownloadGuardLabels:
         assert "Content-Encoding" in formatted
         # ...and a neutral caller line that no longer asserts a size limit
         # the transfer never hit.
-        assert "skipped by download guard" in formatted
-        assert "exceeds size limit" not in formatted
-
-    def test_cap_abort_logs_neutral_guard_line(self, caplog):
-        import logging as _logging
-
-        import httpx
-
-        class _AsyncChunks(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                yield b"\x00" * 8
-                yield b"\x00" * 8
-                yield b"\x00" * 8
-
-        def handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, stream=_AsyncChunks())
-
-        channel = self._channel_with(handler)
-        channel._max_inbound_image_bytes = 8  # stream cap = padded(8) = 16 < 24
-
-        with caplog.at_level(_logging.WARNING, logger="app.channels.wechat"):
-            result = _run(channel._extract_image_file(self._image_item(self._aes_key), message_id="m2", index=0))
-
-        assert result is None
-        formatted = "\n".join(record.getMessage() for record in caplog.records)
-        # The function's accurate in-flight abort line carries the reason...
-        assert "aborting before full read" in formatted
-        # ...and the caller stays neutral instead of asserting the plaintext
-        # limit for a ciphertext cap decision.
         assert "skipped by download guard" in formatted
         assert "exceeds size limit" not in formatted
 

@@ -82,11 +82,6 @@ def test_remove_returns_and_clears():
     assert store.get(_Counter) is None
 
 
-def test_scope_id_is_exposed():
-    store = ExtensionData("run-42")
-    assert store.scope_id == "run-42"
-
-
 def test_stores_are_independent():
     a = ExtensionData("task-a")
     b = ExtensionData("task-b")

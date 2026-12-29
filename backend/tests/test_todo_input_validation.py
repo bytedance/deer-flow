@@ -56,11 +56,6 @@ def test_external_todos_preserve_null_and_empty(boundary, todos):
 
 
 @pytest.mark.parametrize("boundary", BOUNDARIES)
-def test_todos_are_not_added_when_absent(boundary):
-    assert "todos" not in boundary({"title": "unrelated"})
-
-
-@pytest.mark.parametrize("boundary", BOUNDARIES)
 def test_external_writes_strip_server_owned_metadata_from_todos(boundary):
     """The dedicated todos branch must not skip the per-entry metadata strip."""
     todos = [

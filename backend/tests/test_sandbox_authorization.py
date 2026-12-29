@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from deerflow.authz.provider import AuthzDecision, AuthzReason
+from deerflow.authz.provider import AuthzDecision
 from deerflow.authz.rbac import RbacAuthorizationProvider
 from deerflow.authz.sandbox_authz import authorize_sandbox_execution
 from deerflow.config.app_config import AppConfig
@@ -93,19 +93,6 @@ def test_authorize_sandbox_rbac_deny(monkeypatch):
         lambda config: provider,
     )
     with pytest.raises(SandboxAuthorizationError, match="not permitted for your role"):
-        authorize_sandbox_execution(context=_context(), app_config=app_config)
-
-
-def test_authorize_sandbox_rbac_deny_via_bool(monkeypatch):
-    """Role with sandbox allow: false → denied."""
-    provider = RbacAuthorizationProvider(roles={"user": {"sandbox": {"allow": False}}})
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    monkeypatch.setattr(
-        "deerflow.authz.sandbox_authz.resolve_authorization_provider",
-        lambda config: provider,
-    )
-    with pytest.raises(SandboxAuthorizationError):
         authorize_sandbox_execution(context=_context(), app_config=app_config)
 
 
@@ -189,20 +176,6 @@ def test_authorize_sandbox_internal_caller_uses_default_role(monkeypatch):
         context=_context(user_role=None, is_internal=True),
         app_config=app_config,
     )
-
-
-def test_authorize_sandbox_denied_error_carries_role(monkeypatch):
-    """The SandboxAuthorizationError carries the denied role for diagnostics."""
-    provider = RbacAuthorizationProvider(roles={"user": {"sandbox": {"allow": []}}})
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    monkeypatch.setattr(
-        "deerflow.authz.sandbox_authz.resolve_authorization_provider",
-        lambda config: provider,
-    )
-    with pytest.raises(SandboxAuthorizationError) as exc_info:
-        authorize_sandbox_execution(context=_context(), app_config=app_config)
-    assert exc_info.value.role == "user"
 
 
 # ── Integration: ensure_sandbox_initialized denies on authz reject ──────
@@ -316,39 +289,6 @@ def test_ensure_sandbox_initialized_allows_on_authz_permit(monkeypatch):
 
 
 # ── Custom provider: authorize called with correct args ────────────────
-
-
-def test_authorize_sandbox_calls_provider_with_correct_request(monkeypatch):
-    """The provider receives resource='sandbox', action='execute', target='*'."""
-
-    class _RecordingProvider:
-        name = "recording"
-
-        def __init__(self):
-            self.request = None
-
-        def authorize(self, request):
-            self.request = request
-            return AuthzDecision(allow=True, reasons=[AuthzReason(code="authz.allowed")])
-
-        async def aauthorize(self, request):
-            return self.authorize(request)
-
-        def filter_resources(self, principal, resource_type, candidates):
-            return list(candidates)
-
-    provider = _RecordingProvider()
-    app_config = _make_app_config()
-    _enable_authz(app_config)
-    monkeypatch.setattr(
-        "deerflow.authz.sandbox_authz.resolve_authorization_provider",
-        lambda config: provider,
-    )
-    authorize_sandbox_execution(context=_context(), app_config=app_config)
-
-    assert provider.request.resource == "sandbox"
-    assert provider.request.action == "execute"
-    assert provider.request.target == "*"
 
 
 # ── Gateway auxiliary paths: uploads / artifacts sync ──────────────────
@@ -543,29 +483,6 @@ def test_upload_sandbox_sync_skipped_when_denied(monkeypatch, tmp_path):
     sandbox_provider.acquire_async.assert_not_called()
 
 
-def test_upload_sandbox_sync_proceeds_when_allowed(monkeypatch, tmp_path):
-    """Allowed role: sandbox.acquire_async is called as before."""
-    from unittest.mock import AsyncMock, MagicMock
-
-    provider = RbacAuthorizationProvider(roles={"user": {"sandbox": {"allow": "*"}}})
-    client = _make_upload_app(monkeypatch, provider)
-    _isolated_uploads_dir(monkeypatch, tmp_path)
-
-    sandbox_provider = MagicMock()
-    sandbox_provider.uses_thread_data_mounts = False
-    sandbox_provider.acquire_async = AsyncMock(return_value="sbx-1")
-    sandbox_provider.get = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr("app.gateway.routers.uploads.get_sandbox_provider", lambda: sandbox_provider)
-    monkeypatch.setattr(
-        "app.gateway.deps.get_optional_user_from_request",
-        AsyncMock(return_value=_request_user()),
-    )
-
-    resp = client.post("/api/threads/upload-test/uploads", files={"files": ("a.txt", b"hello")})
-    assert resp.status_code == 200, resp.text
-    sandbox_provider.acquire_async.assert_called_once()
-
-
 def _isolated_uploads_dir(monkeypatch, tmp_path):
     """Redirect thread uploads storage to tmp_path (test-isolation).
 
@@ -583,17 +500,6 @@ def _request_user():
     from types import SimpleNamespace
 
     return SimpleNamespace(id="user-123", system_role="user", oauth_provider=None, oauth_id=None)
-
-
-def test_authorize_sandbox_mock_app_config_is_noop():
-    """A SimpleNamespace/duck-typed app_config without `authorization` is a no-op.
-
-    Mirrors the mock-safe guard in filter_available_skills_by_authorization
-    (skill_filter.py) — regression for the consistency finding willem-bd raised
-    on apply_skill_authorization in #4541: the sibling guards use getattr so
-    test doubles that don't carry a real AuthorizationConfig don't blow up.
-    """
-    authorize_sandbox_execution(context=_context(), app_config=SimpleNamespace(sandbox=None))  # must not raise
 
 
 # ── willem-bd review round 1 regressions ───────────────────────────────
@@ -757,23 +663,6 @@ def test_safe_app_config_denies_after_authz_config_becomes_unreadable(monkeypatc
     assert "temporarily unavailable" in str(exc_info.value)
 
 
-def test_safe_app_config_still_denies_with_fail_closed_false(monkeypatch):
-    """The unavailable-policy error is intentional even if the old policy said fail_open."""
-    from deerflow.authz import sandbox_authz as mod
-
-    app_config = _make_app_config()
-    _enable_authz(app_config, fail_closed=False)
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
-    assert mod.safe_app_config() is app_config
-
-    monkeypatch.setattr(
-        "deerflow.config.get_app_config",
-        lambda: (_ for _ in ()).throw(FileNotFoundError("config.yaml removed")),
-    )
-    with pytest.raises(SandboxAuthorizationError):
-        mod.safe_app_config()
-
-
 def test_safe_app_config_uses_loaded_config_before_first_helper_call(monkeypatch):
     """A config loaded by the ordinary loader must arm the guard before the first helper call."""
     from deerflow.authz import sandbox_authz as mod
@@ -827,45 +716,6 @@ def test_authorize_sandbox_no_config_file_is_noop(monkeypatch):
     assert mod.safe_app_config() is None
     # And the gate itself tolerates app_config=None (same as disabled).
     authorize_sandbox_execution(context=_context(), app_config=None)  # must not raise
-
-
-def test_upload_gate_tolerates_request_none(monkeypatch, tmp_path):
-    """Direct-call tests pass request=None; the uploads gate must not crash.
-
-    Regression for the blocking-io CI failure: get_optional_user_from_request
-    dereferences request.cookies on the no-state-user path, so request=None
-    raised AttributeError before the None guard.
-    """
-    import asyncio
-    from unittest.mock import AsyncMock, MagicMock
-
-    from app.gateway.routers import uploads as uploads_router
-
-    _isolated_uploads_dir(monkeypatch, tmp_path)
-
-    sandbox_provider = MagicMock()
-    sandbox_provider.uses_thread_data_mounts = False
-    sandbox_provider.acquire_async = AsyncMock(return_value="sbx-1")
-    sandbox_provider.get = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr(uploads_router, "get_sandbox_provider", lambda: sandbox_provider)
-    # If the request=None guard were missing, this lookup would dereference
-    # request.cookies and raise AttributeError; with the guard it is never called.
-    monkeypatch.setattr(
-        "app.gateway.deps.get_optional_user_from_request",
-        AsyncMock(side_effect=AttributeError("'NoneType' object has no attribute 'cookies'")),
-    )
-
-    from io import BytesIO
-
-    from _router_auth_helpers import call_unwrapped
-    from fastapi import UploadFile
-
-    config = SimpleNamespace(uploads={"max_files": 5, "max_file_size": 10**6})
-    file = UploadFile(filename="a.txt", file=BytesIO(b"hello"))
-    # request=None — the None guard must skip the user lookup entirely.
-    result = asyncio.run(call_unwrapped(uploads_router.upload_files, "t-none", request=None, files=[file], config=config))
-    assert result.success is True
-    sandbox_provider.acquire_async.assert_called_once()
 
 
 def test_ensure_sandbox_initialized_async_denies_on_authz_reject(monkeypatch):

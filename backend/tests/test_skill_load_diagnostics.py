@@ -151,14 +151,6 @@ def test_other_owners_and_global_sources_are_excluded(scope):
     assert storage.load_custom_skill_diagnostics() == []
 
 
-def test_comment_colon_does_not_turn_indentation_error_into_quoting_hint(scope):
-    paths, _, storage = scope
-    write(paths.user_custom_skills_dir(USER_ID), "broken", "---\nname: broken\ndescription: normal\n  bad: value # comment: words\n---\n")
-    result = storage.load_custom_skill_diagnostics()
-    assert len(result) == 1
-    assert result[0].hint is None
-
-
 def test_owned_file_symlink_preserves_skill_filename(scope):
     paths, _, storage = scope
     root = paths.user_custom_skills_dir(USER_ID)

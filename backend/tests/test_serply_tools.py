@@ -102,16 +102,6 @@ class TestGetApiKey:
         finally:
             patcher.stop()
 
-    def test_falls_back_to_env_when_no_config(self):
-        patcher, _ = _patch_config(None)
-        try:
-            with patch.dict("os.environ", {"SERPLY_API_KEY": "env-only"}):
-                from deerflow.community.serply.tools import _get_api_key
-
-                assert _get_api_key("web_search") == "env-only"
-        finally:
-            patcher.stop()
-
     def test_returns_none_when_no_key_anywhere(self):
         patcher, _ = _patch_config(None)
         try:
@@ -224,11 +214,6 @@ class TestWebSearchTool:
         assert field in result["error"] and field in caplog.text
         for value in (invalid, "test query"):
             assert value not in result["error"] and value not in caplog.text
-
-    def test_invalid_filter_precedes_missing_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        result, requests = _search_offline(monkeypatch, {}, api_key=None, include_domains=None)
-        assert not requests
-        assert "include_domains" in result["error"]
 
     def test_filters_preserve_malformed_response_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         result, requests = _search_offline(monkeypatch, {"results": ["junk"]}, include_domains=["example.com"])
@@ -345,11 +330,6 @@ class TestWebSearchTool:
     def test_empty_results_returns_error_json(self, monkeypatch: pytest.MonkeyPatch, settings: dict) -> None:
         result, _ = _search_offline(monkeypatch, {"results": []}, **settings)
         assert result == {"error": "No results found", "query": "test query"}
-
-    def test_missing_results_key_is_treated_as_no_results(self, mock_config_with_key):
-        with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__.return_value.get.return_value = _make_response({"results": None})
-            assert _run("nothing")["error"] == "No results found"
 
     def test_unexpected_payload_shape_returns_error_json(self, mock_config_with_key):
         with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:

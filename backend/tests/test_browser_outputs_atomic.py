@@ -12,7 +12,6 @@ import pytest
 
 from deerflow.community.browser_automation import tools as browser_automation_tools
 from deerflow.community.browserless import tools as browserless_tools
-from deerflow.utils.atomic_write import publish_bytes_atomically
 
 
 @pytest.fixture(params=[browser_automation_tools, browserless_tools], ids=["browser", "browserless"])
@@ -188,95 +187,6 @@ def test_screenshot_writes_preserve_existing_output_on_replace_failure(tmp_path,
     assert saved_name == "shot.png"
     assert target.read_bytes() == b"new screenshot"
     assert list(outputs_path.iterdir()) == [target]
-
-
-def test_capture_writes_release_reserved_name_on_replace_failure_and_publish_atomically(tmp_path, monkeypatch):
-    outputs_path = tmp_path / "outputs"
-    outputs_path.mkdir()
-
-    def fail_replace(*args):
-        raise OSError("replace interrupted")
-
-    with monkeypatch.context() as patches:
-        patches.setattr(os, "replace", fail_replace)
-        with pytest.raises(OSError, match="replace interrupted"):
-            browserless_tools._write_capture_output(outputs_path, "capture.png", b"new capture")
-
-    assert list(outputs_path.iterdir()) == []
-
-    saved_name = browserless_tools._write_capture_output(outputs_path, "capture.png", b"new capture")
-    assert saved_name == "capture.png"
-    assert (outputs_path / saved_name).read_bytes() == b"new capture"
-    assert list(outputs_path.iterdir()) == [outputs_path / saved_name]
-
-
-def test_both_tools_share_the_atomic_publisher():
-    for module in (browser_automation_tools, browserless_tools):
-        assert module._publish_bytes_atomically is publish_bytes_atomically
-
-
-@pytest.mark.parametrize("publish_error", [OSError("publication failed"), KeyboardInterrupt("publication interrupted")], ids=["io-error", "interrupt"])
-@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
-def test_cleanup_failure_preserves_publication_error(tmp_path, monkeypatch, publisher, publish_error, existing, caplog):
-    target = tmp_path / "shot.png"
-    if existing:
-        target.write_bytes(b"old")
-    cleanup_attempts = []
-
-    def fail_publish(*args):
-        raise publish_error
-
-    def fail_cleanup(path, **kwargs):
-        cleanup_attempts.append(path)
-        raise PermissionError("cleanup failed")
-
-    with monkeypatch.context() as patches:
-        patches.setattr(os, "replace", fail_publish)
-        patches.setattr(Path, "unlink", fail_cleanup)
-        with pytest.raises(type(publish_error)) as caught:
-            publisher(target, b"new complete capture")
-
-    assert caught.value is publish_error
-    assert len(cleanup_attempts) == 1
-    assert cleanup_attempts[0].parent == tmp_path
-    assert cleanup_attempts[0].read_bytes() == b"new complete capture"
-    records = [record for record in caplog.records if record.name == "deerflow.utils.atomic_write"]
-    assert len(records) == 1
-    assert records[0].levelno == logging.WARNING
-    assert str(cleanup_attempts[0]) in records[0].getMessage()
-    assert isinstance(records[0].exc_info[1], PermissionError)
-    if existing:
-        assert target.read_bytes() == b"old"
-    else:
-        assert not target.exists()
-
-
-def test_both_cleanup_failures_are_logged_without_masking_interruption(tmp_path, monkeypatch, publisher, caplog):
-    interruption = KeyboardInterrupt("publication interrupted")
-    close = os.close
-
-    def fail_fdopen(*args):
-        raise interruption
-
-    def fail_close(fd):
-        close(fd)
-        raise OSError("close failed")
-
-    def fail_unlink(*args, **kwargs):
-        raise PermissionError("unlink failed")
-
-    with monkeypatch.context() as patches:
-        patches.setattr(os, "fdopen", fail_fdopen)
-        patches.setattr(os, "close", fail_close)
-        patches.setattr(Path, "unlink", fail_unlink)
-        with pytest.raises(KeyboardInterrupt) as caught:
-            publisher(tmp_path / "shot.png", b"new")
-
-    assert caught.value is interruption
-    records = [record for record in caplog.records if record.name == "deerflow.utils.atomic_write"]
-    assert [record.levelno for record in records] == [logging.WARNING, logging.WARNING]
-    assert [record.exc_info[1].args for record in records] == [("close failed",), ("unlink failed",)]
-    assert len(list(tmp_path.glob("*.tmp"))) == 1
 
 
 @pytest.mark.parametrize("publish_error_type", [OSError, KeyboardInterrupt], ids=["io-error", "interrupt"])

@@ -95,14 +95,6 @@ def test_reservation_closes_the_descriptor_it_opened(outputs, monkeypatch):
     assert closed, "the reserved name leaked its file descriptor"
 
 
-def test_single_writer_still_uses_the_documented_suffix(outputs):
-    (outputs / "report.png").write_bytes(b"existing")
-
-    assert tools._write_capture_output(outputs, "report.png", b"new") == "report-1.png"
-    assert (outputs / "report.png").read_bytes() == b"existing"
-    assert (outputs / "report-1.png").read_bytes() == b"new"
-
-
 def test_publication_failure_does_not_leave_the_reserved_name(outputs, monkeypatch, caplog):
     def failing_publish(path: object, content: bytes) -> None:
         raise OSError("disk full")

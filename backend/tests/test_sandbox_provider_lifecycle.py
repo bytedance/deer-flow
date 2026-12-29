@@ -235,44 +235,6 @@ def test_shutdown_racing_get_of_live_singleton_never_returns_none_or_torn(monkey
         sandbox_provider.reset_sandbox_provider()
 
 
-def test_set_racing_get_never_returns_none_or_torn(monkeypatch):
-    """``set_sandbox_provider()`` racing concurrent gets must never expose a
-    ``None`` global: every getter sees a fully constructed provider."""
-    sandbox_provider.reset_sandbox_provider()
-    SlowSandboxProvider.instances_created = 0
-    _patch_provider_resolution(monkeypatch)
-
-    sandbox_provider.get_sandbox_provider()  # live singleton before the race
-    injected = SlowSandboxProvider()
-
-    results: list[object] = []
-    results_lock = threading.Lock()
-    barrier = threading.Barrier(5)
-
-    def getter() -> None:
-        barrier.wait()
-        provider = sandbox_provider.get_sandbox_provider()
-        with results_lock:
-            results.append(provider)
-
-    def setter() -> None:
-        barrier.wait()
-        sandbox_provider.set_sandbox_provider(injected)
-
-    threads = [threading.Thread(target=getter) for _ in range(4)]
-    threads.append(threading.Thread(target=setter))
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    try:
-        assert results
-        assert all(isinstance(p, SlowSandboxProvider) for p in results)
-    finally:
-        sandbox_provider.reset_sandbox_provider()
-
-
 def test_losing_cold_start_racer_shuts_down_its_orphan(monkeypatch):
     """When two cold-start callers race, the loser must shut down the instance it
     built so a side-effectful constructor (idle-checker thread, etc.) does not

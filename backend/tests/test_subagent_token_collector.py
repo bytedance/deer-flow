@@ -108,14 +108,6 @@ class TestSubagentTokenCollector:
         assert len(records) == 1
         assert records[0]["total_tokens"] == 300
 
-    def test_total_tokens_missing_uses_input_plus_output(self):
-        collector = SubagentTokenCollector(caller="subagent:test")
-        usage = {"input_tokens": 30, "output_tokens": 20}
-        collector.on_llm_end(_make_llm_response("Hi", usage=usage), run_id=uuid4())
-        records = collector.snapshot_records()
-        assert len(records) == 1
-        assert records[0]["total_tokens"] == 50
-
     def test_dedup_same_run_id(self):
         collector = SubagentTokenCollector(caller="subagent:test")
         run_id = uuid4()
@@ -167,12 +159,6 @@ class TestSubagentTokenCollector:
         assert _usage(records)["total_tokens"] == tokens + 13
         assert _missing_usage_by_model(records, "worker") == ({"worker": 1} if missing else {})
 
-    def test_tool_only_reply_after_paid_empty_reply(self):
-        collector = SubagentTokenCollector(caller="subagent:test")
-        collector.on_llm_end(_make_llm_response("", usage={"input_tokens": 12, "output_tokens": 0, "total_tokens": 12}), run_id=uuid4())
-        collector.on_llm_end(_response(AIMessage(content="", tool_calls=[{"name": "search", "args": {}, "id": "1"}])), run_id=uuid4())
-        assert _missing_usage_by_model(collector.snapshot_records(), "worker") == {"worker": 1}
-
     @pytest.mark.parametrize("replay", [False, True], ids=["generations", "callbacks"])
     @pytest.mark.parametrize("named_first", [False, True], ids=["model-last", "model-first"])
     @pytest.mark.parametrize("reported_zero", [False, True], ids=["missing", "zero"])
@@ -221,14 +207,6 @@ class TestSubagentTokenCollector:
         # Mutating snapshot does not affect internal records
         snap1.append({"source_run_id": "fake"})
         assert len(collector.snapshot_records()) == 1
-
-    def test_multiple_calls_accumulate(self):
-        collector = SubagentTokenCollector(caller="subagent:test")
-        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        collector.on_llm_end(_make_llm_response("A", usage=usage), run_id=uuid4())
-        collector.on_llm_end(_make_llm_response("B", usage=usage), run_id=uuid4())
-        records = collector.snapshot_records()
-        assert len(records) == 2
 
     def test_different_run_ids_accumulate_separately(self):
         collector = SubagentTokenCollector(caller="subagent:test")

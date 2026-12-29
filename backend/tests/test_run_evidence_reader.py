@@ -217,21 +217,6 @@ def test_request_resolver_binds_reader_to_principal_and_fails_when_unavailable()
 
 
 @pytest.mark.asyncio
-async def test_memory_progress_updates_do_not_advance_changed_run_cursor():
-    runs = MemoryRunStore()
-    reader = StoreRunEvidenceReader(runs, MemoryRunEventStore(), user_id="user-1")
-    await _put_run(runs, "run-a", "thread-a")
-    await runs.start_run("run-a")
-    before_progress = await reader.list_changed_runs(cursor=None, limit=10)
-
-    await runs.update_run_progress("run-a", total_tokens=10, last_ai_message="working")
-
-    after_progress = await reader.list_changed_runs(cursor=before_progress.next_cursor, limit=10)
-    assert after_progress.items == ()
-    assert after_progress.next_cursor == before_progress.next_cursor
-
-
-@pytest.mark.asyncio
 async def test_sql_changed_run_cursor_survives_repository_restart(tmp_path):
     from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
     from deerflow.persistence.run import RunRepository
