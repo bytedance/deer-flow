@@ -96,7 +96,7 @@ async function openChatWithStoredFullMode(
   };
 }
 
-test("a stored mode is not sent while tool approval is disabled", async ({
+test("a stored mode outside the policy does not block a run while approval is disabled", async ({
   page,
 }) => {
   const chat = await openChatWithStoredFullMode(page, {
@@ -104,7 +104,7 @@ test("a stored mode is not sent while tool approval is disabled", async ({
     allowed_modes: ["ask", "auto"],
   });
   await chat.send();
-  await expect.poll(() => chat.sentModes).toEqual(["none"]);
+  await expect.poll(() => chat.sentModes).toEqual(["ask"]);
   await expect(chat.permissions).toHaveCount(0);
 });
 

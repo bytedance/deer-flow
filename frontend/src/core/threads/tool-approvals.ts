@@ -36,7 +36,11 @@ export function effectiveApprovalMode(
         default_mode);
 }
 
-/** Run settings whose stored approval mode matches what the composer shows. */
+/**
+ * Run settings whose stored approval mode fits the current policy. A disabled
+ * gate gets a mode too: dropping the selection would hand the choice to the
+ * default, which can be more permissive, if the gate runs after all.
+ */
 export function withEffectiveApprovalMode<
   T extends { tool_approval_mode?: ApprovalMode },
 >(settings: T, feature: ToolApprovalFeature | null | undefined): T {
@@ -44,9 +48,10 @@ export function withEffectiveApprovalMode<
   if (!settings.tool_approval_mode || !feature) return settings;
   return {
     ...settings,
-    tool_approval_mode: feature.enabled
-      ? effectiveApprovalMode(settings.tool_approval_mode, feature)
-      : undefined,
+    tool_approval_mode: effectiveApprovalMode(
+      settings.tool_approval_mode,
+      feature,
+    ),
   };
 }
 

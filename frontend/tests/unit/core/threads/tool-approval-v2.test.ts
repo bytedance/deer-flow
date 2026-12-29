@@ -69,16 +69,19 @@ describe("stored approval mode under the current policy", () => {
   ])(
     "selected %s with default %s in %j runs as %s",
     (selected, default_mode, allowed_modes, expected) => {
-      const feature = { enabled: true, default_mode, allowed_modes };
-      expect(effectiveApprovalMode(selected, feature)).toBe(expected);
-      expect(
-        withEffectiveApprovalMode({ tool_approval_mode: selected }, feature)
-          .tool_approval_mode,
-      ).toBe(selected && expected);
+      // The gate being off never loosens the mode that is sent.
+      for (const enabled of [true, false]) {
+        const feature = { enabled, default_mode, allowed_modes };
+        expect(effectiveApprovalMode(selected, feature)).toBe(expected);
+        expect(
+          withEffectiveApprovalMode({ tool_approval_mode: selected }, feature)
+            .tool_approval_mode,
+        ).toBe(selected && expected);
+      }
     },
   );
 
-  it("sends no mode while the gate is off and the stored one until the policy loads", () => {
+  it("keeps other settings, and the stored mode until the policy loads", () => {
     const settings = { tool_approval_mode: "full" as const, other: 1 };
     expect(
       withEffectiveApprovalMode(settings, {
@@ -86,7 +89,7 @@ describe("stored approval mode under the current policy", () => {
         default_mode: "ask",
         allowed_modes: ["ask", "auto"],
       }),
-    ).toEqual({ tool_approval_mode: undefined, other: 1 });
+    ).toEqual({ tool_approval_mode: "ask", other: 1 });
     expect(withEffectiveApprovalMode(settings, undefined)).toBe(settings);
   });
 });

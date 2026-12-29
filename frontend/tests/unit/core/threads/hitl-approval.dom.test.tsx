@@ -279,9 +279,27 @@ test("resume keeps paused send context, clears stale pending state, and never su
   expect(mocks.submit).toHaveBeenCalledTimes(2);
 });
 
-test("resume and regenerate replace a stored mode the policy no longer allows", async () => {
+test.each([
   // The composer locks its mode menu while an approval is pending, so the user
-  // cannot replace the stored mode before answering.
+  // cannot replace a stored mode that the policy dropped before answering.
+  {
+    stored: "full" as const,
+    policy: {
+      enabled: true,
+      default_mode: "ask",
+      allowed_modes: ["ask", "auto"],
+    },
+  },
+  // Losing Ask here would let the Gateway apply the more permissive default.
+  {
+    stored: "ask" as const,
+    policy: {
+      enabled: false,
+      default_mode: "full",
+      allowed_modes: ["ask", "full"],
+    },
+  },
+])("resume and regenerate send Ask for a stored $stored mode", async (row) => {
   const baseFetch = globalThis.fetch;
   const loaded = rs.fn();
   rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
@@ -290,18 +308,12 @@ test("resume and regenerate replace a stored mode the policy no longer allows", 
     if (!String(input).endsWith("/api/features"))
       return baseFetch(input as RequestInfo, init);
     loaded();
-    return Response.json({
-      tool_approval: {
-        enabled: true,
-        default_mode: "ask",
-        allowed_modes: ["ask", "auto"],
-      },
-    });
+    return Response.json({ tool_approval: row.policy });
   });
   const { useThreadStream } = await import("@/core/threads/hooks");
   const context = {
     ...DEFAULT_LOCAL_SETTINGS.context,
-    tool_approval_mode: "full" as const,
+    tool_approval_mode: row.stored,
   };
   const rendered = renderHook(
     () => useThreadStream({ context, threadId: "thread-1" }),
