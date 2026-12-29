@@ -3777,7 +3777,11 @@ async def test_ordinary_batch_release_is_handed_off_without_duplication(phase, o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["poll", "cancel", "notification"])
-async def test_ordinary_batch_release_timeout_has_service_owned_strong_root(phase, monkeypatch):
+async def test_ordinary_batch_release_timeout_has_service_owned_strong_root(phase, monkeypatch, request):
+    # Exclude everything earlier tests left alive, so the collection below
+    # examines only this test's objects instead of the whole process heap.
+    gc.freeze()
+    request.addfinalizer(gc.unfreeze)
     monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.25)
     repo = OrdinaryReleaseBatchRepository(phase=phase, outcome="success")
     drivers = McpTaskDriverRegistry()
@@ -4194,6 +4198,8 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
                 raise RuntimeError("poll down")
 
         async def scenario():
+            # Collect only what the scenario creates, not every imported module.
+            gc.freeze()
             repo = Repo()
             drivers = McpTaskDriverRegistry()
             drivers.register("fake", Driver())
