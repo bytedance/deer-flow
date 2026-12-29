@@ -212,8 +212,8 @@ class _RunPublisher:
     pending: deque[_PendingWrite]
     slots: asyncio.Semaphore
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     users: int = 0
+    cleanups: int = 0
     writer: asyncio.Task[None] | None = None
     error: BaseException | None = None
     retired: bool = False
@@ -546,7 +546,7 @@ class RedisStreamBridge(StreamBridge):
     def _release_idle_publisher(self, run_id: str, state: _RunPublisher) -> None:
         if self._publishers.get(run_id) is not state:
             return
-        if state.users or state.pending:
+        if state.users or state.cleanups or state.pending:
             return
         if state.writer is not None and not state.writer.done():
             return
@@ -554,11 +554,64 @@ class RedisStreamBridge(StreamBridge):
             return
         self._publishers.pop(run_id, None)
 
+    def _publisher_rejection_error(
+        self,
+        run_id: str,
+        state: _RunPublisher,
+        lease: _ProducerLease | None,
+    ) -> BaseException | None:
+        if state.error is not None:
+            return state.error
+        if self._closing:
+            return RuntimeError("Stream bridge is closing")
+        current_lease = self._producer_leases.get(run_id)
+        if lease is not None:
+            if lease.lost:
+                return RuntimeError(f"Redis stream producer lease was lost for run {run_id}")
+            if lease.stopped or current_lease is not lease:
+                return RuntimeError(f"Redis stream producer lease was already stopped for run {run_id}")
+        elif current_lease is not None:
+            if current_lease.lost:
+                return RuntimeError(f"Redis stream producer lease was lost for run {run_id}")
+            if current_lease.stopped:
+                return RuntimeError(f"Redis stream producer lease was already stopped for run {run_id}")
+        if state.retired:
+            return RuntimeError(f"Redis stream publisher for run {run_id} was retired")
+        return None
+
+    def _ensure_writer_locked(self, run_id: str, state: _RunPublisher) -> None:
+        if state.writer is not None and not state.writer.done():
+            return
+        writer = asyncio.create_task(
+            self._drain_publisher(run_id, state),
+            name=f"redis-stream-publisher:{run_id}",
+        )
+        writer.add_done_callback(lambda _task, run_id=run_id, state=state: self._release_idle_publisher(run_id, state))
+        state.writer = writer
+
     @staticmethod
-    def _raise_publisher_error(state: _RunPublisher) -> None:
-        error = state.error
-        if error is not None:
-            raise error
+    def _pop_next_batch(state: _RunPublisher) -> list[_PendingWrite]:
+        """Pop the next batch while keeping synchronous control frames separate.
+
+        Batched token frames coalesce up to ``_MAX_PUBLISH_BATCH``, stopping
+        before any awaited control frame (``values``, ``END``, ...) so earlier
+        token writes are flushed and verified before the control frame is sent.
+        Cancelled control frames are discarded without writing.
+        """
+        batch: list[_PendingWrite] = []
+        while state.pending and len(batch) < _MAX_PUBLISH_BATCH:
+            head = state.pending[0]
+            if head.completion is not None:
+                if batch:
+                    break
+                item = state.pending.popleft()
+                if item.completion.cancelled():
+                    state.slots.release()
+                    continue
+                batch.append(item)
+                break
+            batch.append(state.pending.popleft())
+        return batch
 
     def _xadd_eval_args(self, run_id: str, item: _PendingWrite) -> tuple[Any, ...]:
         fields = item.fields
@@ -656,8 +709,10 @@ class RedisStreamBridge(StreamBridge):
             expired = (*failed, *dropped)
             # Record the gap while holding the queue lock so a concurrent
             # publish cannot enqueue a frame that is neither flushed nor failed.
-            if state.error is None and not isinstance(error, asyncio.CancelledError):
-                if any(item.completion is None for item in expired):
+            if state.error is None and any(item.completion is None for item in expired):
+                if isinstance(error, asyncio.CancelledError):
+                    state.error = RuntimeError(f"Redis stream writer was cancelled for run {run_id}")
+                else:
                     state.error = error
         for item in expired:
             state.slots.release()
@@ -676,7 +731,7 @@ class RedisStreamBridge(StreamBridge):
         try:
             results = await self._write_batch(run_id, batch)
         except asyncio.CancelledError as exc:
-            await self._fail_publisher(run_id, state, batch, exc)
+            await await_drained(self._fail_publisher(run_id, state, batch, exc))
             raise
         except BaseException as exc:
             await self._fail_publisher(run_id, state, batch, exc)
@@ -710,28 +765,21 @@ class RedisStreamBridge(StreamBridge):
         if lost_error is not None:
             await self._fail_publisher(run_id, state, lost_unawaited, lost_error)
 
-    async def _flush_pending(self, run_id: str, state: _RunPublisher) -> None:
-        """Write queued frames in queue order, one round trip per batch.
-
-        Returns once the queue is empty or a write failure was recorded; a
-        failure reaches the failing frame's waiter and every later publish.
-        """
-        async with state.flush_lock:
+    async def _drain_publisher(self, run_id: str, state: _RunPublisher) -> None:
+        try:
             while True:
                 async with state.lock:
                     if state.error is not None or not state.pending:
+                        if state.writer is asyncio.current_task():
+                            state.writer = None
                         return
-                    batch = [state.pending.popleft() for _ in range(min(len(state.pending), _MAX_PUBLISH_BATCH))]
+                    batch = self._pop_next_batch(state)
+                if not batch:
+                    continue
                 await self._flush_batch(run_id, state, batch)
-
-    async def _drain_publisher(self, run_id: str, state: _RunPublisher) -> None:
-        while True:
-            await self._flush_pending(run_id, state)
-            async with state.lock:
-                if state.error is not None or not state.pending:
-                    if state.writer is asyncio.current_task():
-                        state.writer = None
-                    return
+        finally:
+            if state.writer is asyncio.current_task():
+                state.writer = None
 
     async def _enqueue_write(
         self,
@@ -743,36 +791,68 @@ class RedisStreamBridge(StreamBridge):
         batched: bool,
     ) -> None:
         state = self._publisher_for(run_id)
+        slot_acquired = False
+        enqueued = False
         try:
-            self._raise_publisher_error(state)
+            rejection = self._publisher_rejection_error(run_id, state, lease)
+            if rejection is not None:
+                raise rejection
             completion: asyncio.Future[None] | None = None if batched else asyncio.get_running_loop().create_future()
             # Bound the queue: a full queue blocks the producer until the writer
             # frees a slot, which throttles a fast token stream to the link's
             # throughput instead of letting the queue grow without limit.
             await state.slots.acquire()
+            slot_acquired = True
             item = _PendingWrite(fields=fields, maxlen=maxlen, lease=lease, completion=completion)
             async with state.lock:
-                error = state.error
-                if error is None:
+                rejection = self._publisher_rejection_error(run_id, state, lease)
+                if rejection is None:
                     state.pending.append(item)
-                    if batched and (state.writer is None or state.writer.done()):
-                        writer = asyncio.create_task(
-                            self._drain_publisher(run_id, state),
-                            name=f"redis-stream-publisher:{run_id}",
-                        )
-                        writer.add_done_callback(lambda _task, run_id=run_id, state=state: self._release_idle_publisher(run_id, state))
-                        state.writer = writer
-            if error is not None:
-                state.slots.release()
-                raise error
+                    enqueued = True
+                    self._ensure_writer_locked(run_id, state)
+            if rejection is not None:
+                raise rejection
             if batched:
                 return
-            await self._flush_pending(run_id, state)
             assert completion is not None
             await completion
         finally:
+            if slot_acquired and not enqueued:
+                state.slots.release()
             state.users -= 1
             self._release_idle_publisher(run_id, state)
+
+    async def _quiesce_publisher_for_cleanup(self, run_id: str) -> _RunPublisher:
+        cleanup_error = RuntimeError(f"Redis stream for run {run_id} is being cleaned up")
+        state = self._publishers.get(run_id)
+        if state is None:
+            state = _RunPublisher(
+                pending=deque(),
+                slots=asyncio.Semaphore(self._maxsize),
+                error=cleanup_error,
+                retired=True,
+            )
+            self._publishers[run_id] = state
+        state.cleanups += 1
+        try:
+            async with state.lock:
+                state.retired = True
+                if state.error is None:
+                    state.error = cleanup_error
+                writer = state.writer
+            await self._fail_publisher(run_id, state, [], state.error or cleanup_error)
+            if writer is not None and not writer.done():
+                writer.cancel()
+                await asyncio.gather(writer, return_exceptions=True)
+                async with state.lock:
+                    if state.writer is writer:
+                        state.writer = None
+        except BaseException:
+            state.cleanups -= 1
+            if self._publishers.get(run_id) is state and not state.cleanups:
+                self._publishers.pop(run_id, None)
+            raise
+        return state
 
     async def _stop_producer_lease(
         self,
@@ -795,37 +875,43 @@ class RedisStreamBridge(StreamBridge):
 
             state = self._publishers.get(run_id)
             if state is not None:
-                state.retired = True
                 if discard_tracking:
                     abort_error = RuntimeError(f"Redis stream producer lease was aborted for run {run_id}")
-                    # Poison the publisher even if its queue is already empty, so
-                    # a publish woken from backpressure fails instead of enqueueing.
+                    # Poison and retire the publisher under the lock so a
+                    # publish woken from backpressure fails instead of enqueueing.
                     async with state.lock:
+                        state.retired = True
                         if state.error is None:
                             state.error = abort_error
+                        writer = state.writer
                     await self._fail_publisher(
                         run_id,
                         state,
                         [],
                         abort_error,
                     )
-                    writer = state.writer
                     if writer is not None and not writer.done():
                         writer.cancel()
                         await asyncio.gather(writer, return_exceptions=True)
-                        state.writer = None
+                        async with state.lock:
+                            if state.writer is writer:
+                                state.writer = None
                 else:
-                    # Flush the tail while the lease key still backs it, so a
-                    # batched writer cannot lose queued frames or fail its fence
-                    # when the active key disappears below.
-                    try:
-                        await self._flush_pending(run_id, state)
-                    except Exception:
-                        logger.warning(
-                            "Failed to flush queued Redis stream frames before releasing the producer lease for run %s",
-                            run_id,
-                            exc_info=True,
-                        )
+                    # Retire under the lock so backpressure waiters cannot
+                    # enqueue after the drain, then wait for the independent
+                    # writer to finish while the lease key still backs it.
+                    async with state.lock:
+                        state.retired = True
+                        writer = state.writer
+                    if writer is not None and not writer.done():
+                        try:
+                            await asyncio.shield(writer)
+                        except Exception:
+                            logger.warning(
+                                "Failed to flush queued Redis stream frames before releasing the producer lease for run %s",
+                                run_id,
+                                exc_info=True,
+                            )
                 self._release_idle_publisher(run_id, state)
 
             renewal_task = lease.renewal_task
@@ -1283,31 +1369,33 @@ class RedisStreamBridge(StreamBridge):
         lease = self._producer_leases.get(run_id)
         token = lease.token if lease is not None else None
         await self.finish_producer_lease(run_id)
-        if token is None:
-            await self._redis.eval(
-                _CLEANUP_IF_NO_ACTIVE_PRODUCER_SCRIPT,
-                3,
-                self._stream_key(run_id),
-                self._producer_tracking_key(run_id),
-                self._producer_active_key(run_id),
-            )
-        else:
-            await self._redis.eval(
-                _CLEANUP_IF_TOKEN_SCRIPT,
-                3,
-                self._stream_key(run_id),
-                self._producer_tracking_key(run_id),
-                self._producer_active_key(run_id),
-                token,
-            )
-        async with self._producer_lease_locks.hold(run_id):
-            current = self._producer_leases.get(run_id)
-            if current is lease:
-                self._producer_leases.pop(run_id, None)
-        state = self._publishers.get(run_id)
-        if state is not None:
-            state.retired = True
-            self._release_idle_publisher(run_id, state)
+        state = await self._quiesce_publisher_for_cleanup(run_id)
+        try:
+            if token is None:
+                await self._redis.eval(
+                    _CLEANUP_IF_NO_ACTIVE_PRODUCER_SCRIPT,
+                    3,
+                    self._stream_key(run_id),
+                    self._producer_tracking_key(run_id),
+                    self._producer_active_key(run_id),
+                )
+            else:
+                await self._redis.eval(
+                    _CLEANUP_IF_TOKEN_SCRIPT,
+                    3,
+                    self._stream_key(run_id),
+                    self._producer_tracking_key(run_id),
+                    self._producer_active_key(run_id),
+                    token,
+                )
+            async with self._producer_lease_locks.hold(run_id):
+                current = self._producer_leases.get(run_id)
+                if current is lease:
+                    self._producer_leases.pop(run_id, None)
+        finally:
+            state.cleanups -= 1
+            if self._publishers.get(run_id) is state and not state.cleanups:
+                self._publishers.pop(run_id, None)
 
     async def close(self) -> None:
         self._closing = True
@@ -1331,23 +1419,27 @@ class RedisStreamBridge(StreamBridge):
             pending_cleanups = tuple(self._owner_cleanup_tasks)
             await asyncio.gather(*pending_cleanups, return_exceptions=True)
         for run_id, state in tuple(self._publishers.items()):
-            state.retired = True
             close_error = RuntimeError("Stream bridge is closing")
-            # Poison the publisher even if its queue is already empty, so
-            # a publish woken from backpressure fails instead of enqueueing.
+            # Poison and retire the publisher even if its queue is already
+            # empty, so a publish woken from backpressure fails instead of
+            # enqueueing.
             async with state.lock:
+                state.retired = True
                 if state.error is None:
                     state.error = close_error
+                writer = state.writer
             await self._fail_publisher(
                 run_id,
                 state,
                 [],
                 close_error,
             )
-            writer = state.writer
             if writer is not None and not writer.done():
                 writer.cancel()
                 await asyncio.gather(writer, return_exceptions=True)
+                async with state.lock:
+                    if state.writer is writer:
+                        state.writer = None
             self._publishers.pop(run_id, None)
         if not self._owns_client:
             if failures:
