@@ -293,7 +293,10 @@ def _add_subagent_usage(message: AIMessage, usage: dict[str, int]) -> AIMessage:
     return message.model_copy(update={"usage_metadata": merged})
 
 
-def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[tuple[str, dict[str, int]]]) -> list[AIMessage]:
+DeferredSubagentUsage = tuple[str, dict[str, int]] | tuple[str, dict[str, int], str | None]
+
+
+def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[DeferredSubagentUsage]) -> list[AIMessage]:
     """Return AIMessage copies carrying usage of subagents that outlived their ToolMessage.
 
     A steered task's pending ToolMessage is no longer next to the latest
@@ -302,9 +305,23 @@ def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[tuple[
     """
     updates: dict[int, AIMessage] = {}
     indexes = [idx for idx in range(len(messages) - 1, -1, -1) if isinstance(messages[idx], AIMessage)]
-    for tool_call_id, usage in deferred:
-        # Compaction can drop the dispatch, so fall back to the newest AIMessage.
-        target = next((idx for idx in indexes if _has_tool_call(messages[idx], tool_call_id)), indexes[0] if indexes else None)
+    for entry in deferred:
+        if len(entry) == 3:
+            tool_call_id, usage, dispatch_message_id = entry
+        else:
+            tool_call_id, usage = entry
+            dispatch_message_id = None
+        target = None
+        if dispatch_message_id:
+            target = next(
+                (idx for idx in indexes if messages[idx].id == dispatch_message_id and _has_tool_call(messages[idx], tool_call_id)),
+                None,
+            )
+        else:
+            target = next((idx for idx in indexes if _has_tool_call(messages[idx], tool_call_id)), None)
+        if target is None:
+            # Compaction can drop the dispatch, so fall back to the newest AIMessage.
+            target = indexes[0] if indexes else None
         if target is None:
             logger.warning("Token budget missed subagent usage for %s: no AIMessage to charge", tool_call_id)
             continue
