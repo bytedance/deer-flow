@@ -621,7 +621,7 @@ def _parse_fact_datetime(raw: str) -> datetime | None:
         if result.tzinfo is None:
             return result.replace(tzinfo=UTC)
         return result.astimezone(UTC)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
