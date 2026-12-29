@@ -19,12 +19,14 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.delegation_ledger import render_delegation_sections
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
 from deerflow.agents.middlewares.model_response import last_ai_message
 from deerflow.agents.middlewares.pii_redaction_middleware import PiiRedactionMiddleware, redact_text
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.app_config import AppConfig, LlmCallConfig
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.serialization import serialize
 from deerflow.tools.artifact_registry import ARTIFACT_RENDER_HEADING, ARTIFACT_RENDER_UPDATE_HEADING
@@ -66,6 +68,39 @@ def test_compacted_task_redacts_email_before_excerpt_cut(count):
     assert "alex.smith" not in visible
     assert redact_text(brief, policy)[:cut] + "..." in visible
     assert result["delegations"][-1]["result_brief"] == brief
+
+
+def _sse_response(events: list[dict]) -> bytes:
+    for index, event in enumerate(events):
+        event["sequence_number"] = index
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _truncated_responses_stream(response_id: str) -> bytes:
+    """A Responses stream cut mid tool call, before ``response.completed``."""
+    args = json.dumps({"path": "/mnt/user-data/outputs/a.txt", "content": "hello"})
+    item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "write_file", "arguments": args, "status": "completed"}
+    response = {
+        "id": response_id,
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "error": None,
+        "incomplete_details": None,
+        "output": [item],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 2},
+    }
+    cut = args[:12]
+    events = [
+        {"type": "response.created", "response": {**response, "status": "in_progress", "output": [], "usage": None}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "arguments": "", "status": "in_progress"}},
+    ]
+    events += [{"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": cut[index : index + 5]} for index in range(0, len(cut), 5)]
+    return _sse_response(events)
 
 
 @pytest.mark.parametrize("async_call", [False, True], ids=["sync", "async"])
@@ -430,6 +465,68 @@ def test_responses_api_replays_a_rebuilt_anchor_over_a_resumed_chain():
     assert "art_00000001" in json.dumps(payloads[1:])  # delivered once, then kept by the chain
 
 
+def test_responses_api_keeps_full_lists_when_an_empty_snapshot_resumes_an_old_chain():
+    """An older chain resumed with an empty snapshot keeps the full-list protocol (#9392)."""
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    @tool
+    def write_file(path: str) -> str:
+        """Write a file."""
+        return path
+
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "b.txt")
+    c = artifact("art_00000003", "c.txt")
+    config = {"configurable": {"thread_id": "durable-empty-anchor-resume"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        original = create_agent(model, tools=[write_file], middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        original.invoke({"messages": [HumanMessage(content="Turn 1")]}, config)
+        assert "previous_response_id" not in payloads[0]
+        # Simulate an older thread saved before durable snapshots existed: the
+        # assistant reply anchors a response chain but there is no snapshot.
+        original.update_state(config, {"durable_context_snapshot": None})
+        resumed = create_agent(model, tools=[write_file], middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        resumed.invoke({"messages": [HumanMessage(content="Turn 2")]}, config)
+        resumed.invoke({"messages": [HumanMessage(content="Turn 3")], "tool_artifacts": [a]}, config)
+        resumed.invoke({"messages": [HumanMessage(content="Turn 4")], "tool_artifacts": [a, b]}, config)
+        resumed.invoke({"messages": [HumanMessage(content="Turn 5")], "tool_artifacts": [a, b, c]}, config)
+        snapshot = resumed.get_state(config).values["durable_context_snapshot"]
+
+    # The old chain stays intact; no replay is forced by the empty anchor.
+    assert payloads[1]["previous_response_id"] == "resp_1"
+    assert payloads[2]["previous_response_id"] == "resp_2"
+    assert payloads[3]["previous_response_id"] == "resp_3"
+    for index in (2, 3, 4):
+        sent = json.dumps(payloads[index]["input"])
+        assert ARTIFACT_RENDER_HEADING in sent
+        assert ARTIFACT_RENDER_UPDATE_HEADING not in sent
+    # The update adding B carries the full list, so A is still present.
+    fourth = json.dumps(payloads[3]["input"])
+    assert "art_00000001" in fourth and "art_00000002" in fourth
+    assert "artifact_updates" not in snapshot
+
+
 def test_responses_api_restores_chaining_after_compaction_recomputes_a_delta():
     """A recomputed delta replays once, then subsequent calls resume chaining (#9392)."""
     payloads = []
@@ -664,6 +761,77 @@ def test_responses_api_replay_without_response_id_does_not_resume_old_chain(turn
         assert masked in sent
         assert payloads[3]["previous_response_id"] == "resp_3"
         assert "beta.person@example.test" not in json.dumps(payloads[3]["input"])
+
+
+def test_responses_api_interrupted_replay_does_not_resume_old_chain():
+    """A truncated replay reply has no usable id once the length guard runs (#9392)."""
+    payloads = []
+    replay_requests = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def replay_respond(request):
+        replay_requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_truncated_responses_stream("resp_3"))
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "beta.person@example.test.txt")
+    c = artifact("art_00000003", "c.txt")
+    masked = redact_text(b["display_name"], policy)
+    config = {"configurable": {"thread_id": "durable-interrupted-replay"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        original = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        original.invoke({"messages": [HumanMessage(content="Turn 1")], "tool_artifacts": [a]}, config)
+        original.invoke({"messages": [HumanMessage(content="Turn 2")], "tool_artifacts": [a, b]}, config)
+        assert payloads[1]["previous_response_id"] == "resp_1"
+        with httpx.Client(transport=httpx.MockTransport(replay_respond), trust_env=False) as trunc_client:
+            stream_model = GuardedChatOpenAI(model="gpt-4.1", api_key="test-key", base_url="https://provider.invalid/v1", max_retries=0, streaming=True, use_responses_api=True, use_previous_response_id=True, http_client=trunc_client)
+            interrupted = create_agent(
+                stream_model,
+                tools=[],
+                middleware=[DurableContextMiddleware(inject_tool_artifacts=True, pii_redaction_config=policy), ModelLengthFinishReasonMiddleware()],
+                state_schema=ThreadState,
+                checkpointer=saver,
+            )
+            interrupted.invoke({"messages": [HumanMessage(content="Turn 3")], "tool_artifacts": [a, b, c]}, config)
+        last_reply = next(message for message in reversed(interrupted.get_state(config).values["messages"]) if isinstance(message, AIMessage))
+        continued = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True, pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+        continued.invoke({"messages": [HumanMessage(content="Turn 4")], "tool_artifacts": [a, b, c]}, config)
+        continued.invoke({"messages": [HumanMessage(content="Turn 5")], "tool_artifacts": [a, b, c]}, config)
+
+    # The interrupted replay reply's id is removed by the length guard, so the
+    # next request must replay the corrected history instead of chaining to resp_2.
+    assert "id" not in (last_reply.response_metadata or {})
+    replay = replay_requests[0]
+    assert "previous_response_id" not in replay
+    sent = json.dumps(replay["input"])
+    assert "beta.person@example.test" not in sent
+    assert masked in sent
+    assert "previous_response_id" not in payloads[2]
+    corrected = json.dumps(payloads[2]["input"])
+    assert "beta.person@example.test" not in corrected
+    assert masked in corrected
+    assert payloads[3]["previous_response_id"] == "resp_3"
 
 
 def test_responses_api_keeps_chaining_across_successive_artifact_updates():

@@ -62,6 +62,7 @@ from deerflow.agents.thread_state import _DELEGATION_LEDGER_MAX_ENTRIES, TERMINA
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.tools.artifact_registry import ARTIFACT_RENDER_UPDATE_HEADING, render_artifact_registry, render_artifact_registry_update
 
@@ -428,10 +429,19 @@ def _recorded_wire_digest(message: object) -> str | None:
 
 
 def _response_chain_id(message: object) -> str | None:
-    """The OpenAI response id a message can chain to, if any."""
+    """The OpenAI response id a message can chain to, if any.
+
+    A streamed reply that was cut before completion still carries its response
+    id, but the length guard removes that id before the message is persisted.
+    Treat it as unusable here so a replay does not persist a digest against a
+    chain id that will not survive into the next request.
+    """
     if not isinstance(message, AIMessage):
         return None
-    response_id = (message.response_metadata or {}).get("id")
+    metadata = message.response_metadata or {}
+    if metadata.get(STREAM_TRUNCATED_METADATA_KEY) is True:
+        return None
+    response_id = metadata.get("id")
     return response_id if isinstance(response_id, str) and response_id.startswith("resp_") else None
 
 
@@ -1063,7 +1073,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             # skips system messages placed before the prior response, so the
             # provider would never receive the handle replacement rule.
             contract_rides = bool(request.tools or anchor is not None or pending or any(is_durable_context_data(message) for message in history))
-            if self._inject_tool_artifacts and contract_rides:
+            if self._inject_tool_artifacts and contract_rides and (anchor is not None or not _has_response_chain(history)):
                 anchor_write = {**anchor_write, _ARTIFACT_UPDATES_KEY: _ARTIFACT_UPDATES_BY_HANDLE}
         snapshot = anchor_write if anchor_write is not None else state.get("durable_context_snapshot")
         artifact_deltas = isinstance(snapshot, dict) and snapshot.get(_ARTIFACT_UPDATES_KEY) == _ARTIFACT_UPDATES_BY_HANDLE
