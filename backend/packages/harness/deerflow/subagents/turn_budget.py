@@ -45,9 +45,13 @@ chain does.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Annotated, Any, override
 
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware.types import PrivateStateAttr
+from langgraph.errors import GraphRecursionError
+from langgraph.managed.is_last_step import RemainingStepsManager
+from langgraph.runtime import Runtime
 
 # The nodes every turn traverses whatever the middleware chain looks like:
 # LangChain's ``model`` node, and the ``tools`` node the loop returns through.
@@ -136,3 +140,46 @@ def resolve_recursion_limit(max_turns: int, middlewares: Sequence[Any]) -> int:
     otherwise; see :func:`find_jumping_hooks`.
     """
     return max(1, max_turns) * count_turn_steps(middlewares) + count_invocation_steps(middlewares)
+
+
+class TurnLimitState(AgentState):
+    # LangGraph looks for the manager in the last place.
+    remaining_steps: Annotated[int, PrivateStateAttr, RemainingStepsManager]
+
+
+class TurnLimitMiddleware(AgentMiddleware[TurnLimitState]):
+    """Let the last turn run to the end of the graph without buying a model call.
+
+    The turn budget has no step to spare for a last turn that ends with
+    direct-return tools, or for one that follows a jump out of ``after_agent``.
+    Such a run hits the recursion limit although its work is done. The executor
+    therefore adds :attr:`closing_steps` to the limit, and this middleware stops
+    the run where the original limit would have kept the model from being called.
+    A run that still hits the limit was asked for another model call.
+
+    Must be the first middleware, so that it decides before other hooks run.
+    """
+
+    state_schema = TurnLimitState
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closing_steps = 0
+        self._steps_to_model = 0
+
+    def measure(self, middlewares: Sequence[Any]) -> None:
+        """Count the steps in the assembled chain, which includes this middleware."""
+        self._steps_to_model = _count_nodes(middlewares, _LOOP_HOOK_PAIRS[:1])
+        after_model = _count_nodes(middlewares, _LOOP_HOOK_PAIRS[1:])
+        after_agent = _count_nodes(middlewares, _INVOCATION_HOOK_PAIRS[1:])
+        # The last one is the step on which LangGraph finds nothing left to run.
+        self.closing_steps = after_model + 1 + after_agent + 1
+
+    @override
+    def before_model(self, state: TurnLimitState, runtime: Runtime) -> None:
+        if state["remaining_steps"] - self.closing_steps < self._steps_to_model:
+            raise GraphRecursionError("The turn budget has no model call left")
+
+    @override
+    async def abefore_model(self, state: TurnLimitState, runtime: Runtime) -> None:
+        self.before_model(state, runtime)

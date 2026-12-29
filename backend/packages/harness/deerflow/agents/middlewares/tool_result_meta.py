@@ -217,7 +217,8 @@ def normalize_tool_message(msg: ToolMessage) -> ToolMessage:
 
     updated_kwargs = dict(msg.additional_kwargs or {})
     updated_kwargs[TOOL_META_KEY] = meta
-    if inferred_from_text:
+    # A failed bash exit is evidence of its own, whatever the output begins with.
+    if inferred_from_text and not failed_bash:
         updated_kwargs[_INFERRED_FROM_TEXT_KEY] = True
     msg.additional_kwargs = updated_kwargs
     return msg

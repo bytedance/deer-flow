@@ -62,7 +62,7 @@ from deerflow.subagents.report_contract import (
 )
 from deerflow.subagents.step_events import capture_new_step_messages
 from deerflow.subagents.token_collector import SubagentTokenCollector
-from deerflow.subagents.turn_budget import find_jumping_hooks, resolve_recursion_limit
+from deerflow.subagents.turn_budget import TurnLimitMiddleware, find_jumping_hooks, resolve_recursion_limit
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_context, resolve_trace_id
 from deerflow.tracing import (
     build_tracing_callbacks,
@@ -75,7 +75,6 @@ from deerflow.utils.messages import message_content_to_text
 
 if TYPE_CHECKING:
     from deerflow.models.reasoning import ResolvedReasoning
-    from deerflow.subagents.final_turn import RunEndMarkerMiddleware
 
     # Imported lazily at runtime inside _build_initial_state: importing
     # tool_search eagerly would run tools/builtins/__init__ -> task_tool ->
@@ -348,8 +347,12 @@ class SubagentResult:
             return True
 
 
-# What a result carries as its call ID when the call had none.
-_ABSENT_TOOL_CALL_IDS = frozenset({"None", "missing_tool_call_id"})
+def _call_id_key(call_id: str | None) -> str:
+    """Return one key for a call and its result.
+
+    A result carries one of these placeholders when its call had no ID.
+    """
+    return "" if call_id in (None, "None", "missing_tool_call_id") else call_id
 
 
 def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) -> list[ToolMessage] | None:
@@ -371,10 +374,10 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) ->
             results: dict[str, list[ToolMessage]] = {}
             for item in messages[index + 1 :]:
                 if isinstance(item, ToolMessage):
-                    call_id = "" if item.tool_call_id in _ABSENT_TOOL_CALL_IDS else item.tool_call_id
-                    results.setdefault(call_id, []).append(item)
-            if all(len(results.get(call_id, [])) == count for call_id, count in Counter(call["id"] or "" for call in calls).items()):
-                return [results[call["id"] or ""].pop(0) for call in calls]
+                    results.setdefault(_call_id_key(item.tool_call_id), []).append(item)
+            keys = [_call_id_key(call["id"]) for call in calls]
+            if all(len(results.get(key, [])) == count for key, count in Counter(keys).items()):
+                return [results[key].pop(0) for key in keys]
         return None
     return None
 
@@ -1192,7 +1195,6 @@ class SubagentExecutor:
         # cap reason.
         self._stop_reason_middlewares: list[Any] = []
         self._return_direct_tools: set[str] = set()
-        self._run_end_marker: RunEndMarkerMiddleware | None = None
         # The one skill-authorization context for this execution, resolved
         # lazily by ``_resolve_skill_authorization`` and shared by the Layer 1
         # filter and every runtime ``skill:activate`` check (activation
@@ -1419,14 +1421,13 @@ class SubagentExecutor:
         policy_names = ToolPolicyNameResolver()
         middlewares = apply_declared_tool_policy(middlewares, allowed=self.config.tools, disallowed=self.config.disallowed_tools, name_resolver=policy_names)
 
-        # Only a run that can end with a direct-return tool needs the marker.
+        # Only a run that can end with a direct-return tool needs the extra steps.
+        turn_limit: TurnLimitMiddleware | None = None
         available_tools = [*bound_tools, *(tool for m in middlewares for tool in getattr(m, "tools", None) or ())]
         if any(getattr(tool, "return_direct", False) is True for tool in available_tools):
-            # Imported here because final_turn imports the middleware package.
-            from deerflow.subagents.final_turn import RunEndMarkerMiddleware
-
-            # ``after_agent`` hooks run in reverse, so the first middleware is last.
-            middlewares = [RunEndMarkerMiddleware(), *middlewares]
+            turn_limit = TurnLimitMiddleware()
+            middlewares = [turn_limit, *middlewares]
+            turn_limit.measure(middlewares)
 
         from deerflow.subagents.checkpoints import checkpoint_runtime
 
@@ -1446,8 +1447,9 @@ class SubagentExecutor:
         # a list (not ``next(...)``) so every guard is checked and a later one
         # is picked up automatically.
         self._stop_reason_middlewares = [m for m in middlewares if hasattr(m, "consume_stop_reason")]
-        self._run_end_marker = next((m for m in middlewares if hasattr(m, "reached_end")), None)
         self._recursion_limit = self._resolve_recursion_limit(middlewares)
+        if turn_limit is not None:
+            self._recursion_limit += turn_limit.closing_steps
 
         # system_prompt is included in initial state messages (see _build_initial_state)
         # to avoid multiple SystemMessages which some LLM APIs don't support.
@@ -2364,12 +2366,9 @@ class SubagentExecutor:
         except GraphRecursionError:
             direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
             if direct_results is not None:
-                # A last turn that ends with direct-return tools is one
-                # super-step longer than the budget, so this error alone does
-                # not mean that work was left. The marker tells whether the
-                # graph reached its end, or a follow-up or a middleware had
-                # asked for another model pass.
-                settle_direct_results(direct_results, unfinished=not (self._run_end_marker and self._run_end_marker.reached_end))
+                # The budget covers the closing steps of a finished run, so a
+                # follow-up or a middleware asked for another model pass.
+                settle_direct_results(direct_results, unfinished=True)
                 return result
 
             # ``recursion_limit`` on run_config is ``self.config.max_turns``

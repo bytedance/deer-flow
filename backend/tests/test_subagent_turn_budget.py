@@ -7,6 +7,8 @@ Covers:
 - A pin test that compiles real ``create_agent`` graphs and binary-searches the
   smallest ``recursion_limit`` that completes N turns, so the formula is checked
   against the installed LangChain rather than against its documentation
+- ``TurnLimitMiddleware`` letting a finished last turn close without buying a
+  model call
 - Jump detection across every hook LangChain wires a jump edge for, and the
   shortfall each kind of jump causes against a compiled graph
 """
@@ -20,7 +22,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from langgraph.errors import GraphRecursionError
 
-from deerflow.subagents.turn_budget import count_invocation_steps, count_turn_steps, find_jumping_hooks, resolve_recursion_limit
+from deerflow.subagents.turn_budget import TurnLimitMiddleware, count_invocation_steps, count_turn_steps, find_jumping_hooks, resolve_recursion_limit
 
 
 def _middleware(name: str, *hooks: str) -> AgentMiddleware:
@@ -279,3 +281,61 @@ class TestFormulaMatchesCompiledGraph:
         run(resolved + jump_cost)
 
         assert find_jumping_hooks([_JumpOnce()]) == [("_JumpOnce", hook)]
+
+
+@tool(return_direct=True)
+def answer() -> str:
+    """Return the finished answer."""
+    return "answer"
+
+
+class TestTurnLimitMiddleware:
+    def _run(self, tool_names: list[str], max_turns: int, chain: list[AgentMiddleware]) -> tuple[int, bool]:
+        """Call one tool per turn; return the model calls and whether the graph ended."""
+        model_calls = []
+
+        class ToolModel(_ScriptedModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+                name = tool_names[min(len(model_calls), len(tool_names) - 1)]
+                model_calls.append(name)
+                message = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": f"call-{len(model_calls)}"}])
+                return ChatResult(generations=[ChatGeneration(message=message)])
+
+        turn_limit = TurnLimitMiddleware()
+        chain = [turn_limit, *chain]
+        turn_limit.measure(chain)
+        agent = create_agent(model=ToolModel(turns=0), tools=[ping, answer], middleware=chain, checkpointer=False)
+        try:
+            agent.invoke({"messages": [("user", "go")]}, {"recursion_limit": resolve_recursion_limit(max_turns, chain) + turn_limit.closing_steps})
+        except GraphRecursionError:
+            return len(model_calls), False
+        return len(model_calls), True
+
+    @pytest.mark.parametrize(
+        "hooks",
+        [
+            (),
+            ("before_model",),
+            ("before_agent", "before_model", "after_agent"),
+            ("before_agent", "before_model", "after_model", "after_agent"),
+        ],
+    )
+    @pytest.mark.parametrize("max_turns", [1, 3])
+    def test_only_a_finished_last_turn_reaches_the_end(self, hooks, max_turns):
+        chain = [_middleware("Hooks", *hooks)]
+
+        assert self._run(["ping"] * (max_turns - 1) + ["answer"], max_turns, chain) == (max_turns, True)
+        assert self._run(["ping"], max_turns, chain) == (max_turns, False)
+
+    @pytest.mark.parametrize(("jumps", "outcome"), [(1, (2, True)), (2, (2, False))])
+    def test_a_jump_counts_only_while_it_is_pending(self, jumps, outcome):
+        class AskForAnotherPass(AgentMiddleware):
+            left = jumps
+
+            @hook_config(can_jump_to=["model"])
+            def after_agent(self, state, runtime):
+                if self.left:
+                    self.left -= 1
+                    return {"jump_to": "model"}
+
+        assert self._run(["answer"], 2, [AskForAnotherPass()]) == outcome

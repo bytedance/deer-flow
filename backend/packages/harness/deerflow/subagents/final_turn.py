@@ -138,36 +138,3 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
         if ends_with_final_turn_notice(delivered_model_request(request).messages):
             self._report_reason = reason
         return response
-
-
-class RunEndMarkerMiddleware(AgentMiddleware[AgentState]):
-    """Record whether the graph ran to its end.
-
-    Must be the first middleware, so that its ``after_agent`` hook is the last
-    node of the graph. A hook that jumps back to the model skips it.
-
-    The turn budget pays for the extra ``after_agent`` step. The matching
-    ``before_model`` step keeps the last turn from spending it on a model call.
-
-    Construct a fresh instance per execution: its state covers one run.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.reached_end = False
-
-    @override
-    def before_model(self, state: AgentState, runtime: Runtime) -> None:
-        self.reached_end = False
-
-    @override
-    async def abefore_model(self, state: AgentState, runtime: Runtime) -> None:
-        self.reached_end = False
-
-    @override
-    def after_agent(self, state: AgentState, runtime: Runtime) -> None:
-        self.reached_end = True
-
-    @override
-    async def aafter_agent(self, state: AgentState, runtime: Runtime) -> None:
-        self.reached_end = True

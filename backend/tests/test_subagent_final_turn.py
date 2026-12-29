@@ -544,6 +544,66 @@ async def test_an_http_failure_of_a_direct_tool_is_a_failure(executor_module, mo
     assert await _claim_dependent(tmp_path, result) == []
 
 
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.asyncio
+async def test_a_failed_bash_exit_of_a_direct_tool_is_a_failure(executor_module, monkeypatch, tmp_path, max_turns):
+    @tool("bash", return_direct=True)
+    def direct_bash(command: str) -> str:
+        """Run a command."""
+        # What the BoxLite and E2B sandboxes return for a timeout.
+        return "Error: command timed out\nExit Code: 124"
+
+    class RunCommand(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            call = {"name": "bash", "args": {"command": "make report"}, "id": "run"}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    result = await _run(executor_module, monkeypatch, RunCommand(items=1, requests=[]), max_turns=max_turns, tools=[direct_bash])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert "Exit Code: 124" in result.error
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.parametrize("call_id", ["", "None", "missing_tool_call_id"])
+@pytest.mark.asyncio
+async def test_a_direct_failure_is_reported_for_every_spelling_of_a_missing_call_id(executor_module, monkeypatch, tmp_path, call_id, max_turns):
+    class CallWithoutId(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            call = {"name": "broken_publish", "args": {"facts": "all"}, "id": call_id}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    result = await _run(executor_module, monkeypatch, CallWithoutId(items=1, requests=[]), max_turns=max_turns, tools=[broken_publish])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert "publishing is offline" in result.error
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [2, 3])
+@pytest.mark.asyncio
+async def test_a_handled_follow_up_does_not_cap_the_direct_result_after_it(executor_module, monkeypatch, tmp_path, max_turns):
+    # The follow-up on turn 1 spends a step that the turn budget does not count.
+    gate = ChildInputGate()
+
+    @tool("lookup", return_direct=True)
+    def lookup_with_follow_up(item: int) -> str:
+        """Look up one item."""
+        assert gate.release("Publish your answer now")
+        return f"fact-{item}"
+
+    model = _ResearchModel(items=4, publishes_after=1, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=max_turns, tools=[lookup_with_follow_up, publish], input_gate=gate)
+
+    assert len(model.requests) == 2
+    assert any("Publish your answer now" in str(message.content) for message in model.requests[-1])
+    assert result.result == "published: fact-1"
+    assert result.stop_reason is None
+    assert await _claim_dependent(tmp_path, result) == ["summary"]
+
+
 class _AskForOneMorePass(AgentMiddleware):
     def __init__(self):
         super().__init__()

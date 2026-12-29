@@ -686,10 +686,14 @@ def test_normalize_tool_result_command_task_failures(subagent_status: str):
         ({"content": "plain text", "additional_kwargs": {TOOL_META_KEY: {"status": "error", "source": "tool_return"}}}, True),
         ({"content": "half", "additional_kwargs": {TOOL_META_KEY: {"status": "partial_success", "source": "tool_return"}}}, False),
         ({"content": "stopped", "additional_kwargs": {"subagent_status": "failed"}}, True),
+        # The exit marker decides, not the prefix that a provider puts before it.
+        ({"name": "bash", "content": "Error: command timed out\nExit Code: 124"}, True),
+        ({"name": "bash", "content": "make: failed\nExit Code: 2"}, True),
+        ({"name": "bash", "content": "Error: is what the log says"}, False),
     ],
 )
 def test_reports_failure_ignores_errors_inferred_from_text(fields, failed, normalized):
-    message = ToolMessage(name="report", tool_call_id="call", **fields)
+    message = ToolMessage(**{"name": "report", "tool_call_id": "call", **fields})
     if normalized:
         message = normalize_tool_message(message)
 
