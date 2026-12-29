@@ -695,6 +695,7 @@ def build_subagent_runtime_middlewares(
     extensions=None,
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
+    output_cap: int | None = None,
     max_turns: int | None = None,
     report_at: float | None = None,
 ) -> list[AgentMiddleware]:
@@ -703,6 +704,7 @@ def build_subagent_runtime_middlewares(
     ``skill_storage`` is available to callers that build a subagent chain
     directly. The built-in ``task`` tool does not forward the lead's injected
     storage yet, so its subagent activation keeps the user-scoped default.
+    ``output_cap`` is the ``configured_output_cap`` of the subagent's chat model.
     """
     if app_config is None:
         from deerflow.config import get_app_config
@@ -933,6 +935,7 @@ def build_subagent_runtime_middlewares(
         # model (it inherits the parent's), so passing it directly is what makes a
         # distinct-model subagent summarize with its own model, not the parent's.
         run_model_name=model_name,
+        output_cap=output_cap,
         extensions=resolved_extensions,
     )
     if summarization_middleware is not None:
@@ -997,6 +1000,7 @@ def build_subagent_runtime_middlewares(
     middlewares.append(
         ContextBudgetMiddleware.from_model_config(
             model_config,
+            output_cap=output_cap,
             fallback_models=model_fallbacks,
         )
     )

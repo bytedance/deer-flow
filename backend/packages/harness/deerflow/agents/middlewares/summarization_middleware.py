@@ -36,6 +36,7 @@ from deerflow.config.summarization_config import DEFAULT_KEEP, MIN_USABLE_INPUT_
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
+from deerflow.models.factory import configured_output_cap
 from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 from deerflow.models.patched_mimo import PatchedChatMiMo
 from deerflow.models.patched_minimax import PatchedChatMiniMax
@@ -1445,6 +1446,7 @@ def create_summarization_middleware(
     skip_memory_flush: bool = False,
     archive_task_history: bool = True,
     run_model_name: str | None = None,
+    output_cap: int | None = None,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
     """Create the configured summarization middleware.
@@ -1459,6 +1461,10 @@ def create_summarization_middleware(
     the explicit-summary-model fallback. The middleware does not re-derive it from
     ``runtime.context`` / ``get_config()``, which do not carry a custom agent's or a
     subagent's resolved model.
+
+    ``output_cap`` is the ``configured_output_cap`` of the chat model that the run uses.
+    The trigger leaves room for it. Without one, the cap of the model built here counts,
+    which has neither a custom agent's overrides nor the run's thinking mode.
 
     ``archive_task_history=False`` keeps subagent-internal messages out of the
     parent thread archive, independently of the long-term memory opt-out.
@@ -1527,7 +1533,7 @@ def create_summarization_middleware(
         trigger,
         keep or config.keep.to_tuple(),
         config.max_trigger_tokens,
-        ContextBudgetMiddleware.from_model_config(anchor_config).input_budget(anchor_model),
+        ContextBudgetMiddleware.from_model_config(anchor_config, output_cap=output_cap or configured_output_cap(anchor_model, anchor_config)).input_budget(anchor_model),
     )
     kwargs: dict[str, Any] = {
         "model": anchor_model,

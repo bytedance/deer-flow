@@ -2223,11 +2223,12 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
         supports_reasoning_effort=False,
         supports_vision=False,
         context_window=65_536,
+        max_tokens="32768",  # as $VAR and a quoted number arrive
     )
     cfg = AppConfig(
         models=[model],
         sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
-        summarization=SummarizationConfig(enabled=True, trigger=ContextSize(type="fraction", value=0.8)),
+        summarization=SummarizationConfig(enabled=True, trigger=ContextSize(type="fraction", value=0.8), max_trigger_tokens=160_000),
         memory=MemoryConfig(enabled=False),
     )
 
@@ -2235,6 +2236,7 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
 
     assert middleware is not None  # on main this raises: no profile without the factory translation
     assert middleware.model.profile == {"max_input_tokens": 65_536}
+    assert middleware.trigger == [("fraction", 0.8), ("tokens", 26_214)]  # 80% of the half that the answer leaves
 
 
 class _RaisingTextResponse:

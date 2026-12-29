@@ -152,9 +152,14 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         return count_tool_tokens(tools)
 
     @classmethod
-    def from_model_config(cls, model_config: Any, *, fallback_models: Sequence[Any] = ()) -> ContextBudgetMiddleware:
+    def from_model_config(cls, model_config: Any, *, output_cap: int | None = None, fallback_models: Sequence[Any] = ()) -> ContextBudgetMiddleware:
+        """Build the guard for a run of *model_config*.
+
+        ``output_cap`` is the ``configured_output_cap`` of the run's chat model. Without
+        one, the ``max_tokens`` of the model entry is reserved.
+        """
         window = getattr(model_config, "context_window", None)
-        output_cap = getattr(model_config, "max_tokens", None)
+        output_cap = output_cap or getattr(model_config, "max_tokens", None)
         return cls(
             window if isinstance(window, int) else None,
             output_reserve_tokens=output_cap if isinstance(output_cap, int) else None,

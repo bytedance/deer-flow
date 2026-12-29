@@ -235,8 +235,9 @@ trigger:
 - **Description**: Upper limit in tokens for fraction triggers. Every model call sends the whole history again, so a model with a window of a million tokens would otherwise resend up to 800,000 of them per call. Triggers in `tokens` or `messages` do not use it.
 
 With a limit, the trigger also leaves out the part of the window that is reserved for the
-answer: `max_tokens` of the model entry, or without it 10% of the window (at least 1,024
-tokens). The [request guard](#token-limit-errors) drops old messages from a request that
+answer. That is the output cap the run asks for, `max_tokens` of the model entry or of the
+custom agent's `model_settings`, or 10% of the window (at least 1,024 tokens) if neither
+sets one. The [request guard](#token-limit-errors) drops old messages from a request that
 is larger than the rest, so the summary has to come first. For example, `0.8` with a
 window of 128,000 and `max_tokens: 32768` triggers at 80% of 95,232, which is 76,185
 tokens. The remaining 20% are for the system prompt and the tool schemas. If they are
