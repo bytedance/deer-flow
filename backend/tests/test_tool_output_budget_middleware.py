@@ -1194,6 +1194,23 @@ class TestToolOutputSynopsis:
         # we'd see fewer than 50 in the head sample.
         assert preview.count("alpha") >= 50
 
+    def test_raw_sample_keeps_a_long_line_next_to_short_ones(self):
+        """A short first or last line must not replace the sample of a long line."""
+        body = "".join(f'{{"id":{index}}},' for index in range(3000))
+        content = f"HTTP/1.1 200 OK\n{body}\ndone"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(preview_head_chars=2000, preview_tail_chars=1000))
+            result = mw.wrap_tool_call(_make_request(tool_name="bash", outputs_path=tmpdir), lambda _: _tm(content, name="bash"))
+        assert f"{content[:2000]}\n...\n{content[-1000:]}" in result.content
+
+    def test_raw_sample_ends_on_complete_lines(self):
+        lines = [f"line {index} finished" for index in range(2000)]
+        preview = _build_preview("\n".join(lines), tool_name="bash", virtual_path="/mnt/test/run.log", head_chars=2000, tail_chars=1000)
+        sample = preview.split("tail_chars):\n", 1)[1].split("\n\nAccess:", 1)[0]
+        head, tail = (part.splitlines() for part in sample.split("\n...\n"))
+        assert head == lines[: len(head)]
+        assert tail == lines[-len(tail) :]
+
 
 class TestBuildFallback:
     def test_short_content_unchanged(self):
