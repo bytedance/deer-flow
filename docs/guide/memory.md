@@ -132,6 +132,10 @@ returns HTTP 409 and the memory tools return `Duplicate fact`.
 The original facts stay unchanged. Edits that only change category or confidence
 skip the text comparison.
 
+Editing a fact also refreshes its Markdown title if it matches the previous
+default title (the first line of the text, limited to 160 characters).
+DeerMem preserves a different title you wrote by hand.
+
 Automatic extraction skips exact duplicates at apply time.
 Legacy memory files are normalized when read or imported, including recoverable fact metadata, so older local data remains usable as the schema evolves. Frontend and backend normalization use confidence `0.5` when missing or invalid, default blank sources to `unknown`, and trim fact content. A stored confidence that cannot become a finite float, such as an unbounded JSON integer in a hand-edited file, also falls back to `0.5` instead of failing a memory read, import, prompt build or relevance ranking.
 

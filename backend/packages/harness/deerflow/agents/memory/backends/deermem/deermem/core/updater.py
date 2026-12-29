@@ -35,6 +35,7 @@ from .storage import (
     MemoryManifestRevisionConflict,
     MemoryStorage,
     create_empty_memory,
+    default_fact_title,
     normalize_memory_data,
     utc_now_iso_z,
 )
@@ -1430,6 +1431,9 @@ class MemoryUpdater:
             normalized_content = content.strip()
             if not normalized_content:
                 raise ValueError("content")
+            # Markdown stores no provenance for a heading. Preserve distinct hand-written titles.
+            if normalized_content != original["content"] and original.get("title") == default_fact_title(original["content"]):
+                updated_fact["title"] = default_fact_title(normalized_content)
             updated_fact["content"] = normalized_content
         if category is not None:
             updated_fact["category"] = category.strip() or "context"

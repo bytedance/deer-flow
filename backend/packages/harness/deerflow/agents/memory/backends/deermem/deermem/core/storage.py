@@ -408,8 +408,13 @@ def _fact_title(fact: dict[str, Any]) -> str:
     explicit = str(fact.get("title") or "").strip()
     if explicit:
         return explicit.replace("\n", " ")[:160]
-    first = str(fact.get("content") or "Memory fact").splitlines()[0].strip()
-    return (first or "Memory fact")[:160]
+    return default_fact_title(str(fact.get("content") or "Memory fact"))
+
+
+def default_fact_title(content: str) -> str:
+    """Derive the heading as it reads back from Markdown, including at the cutoff."""
+    first = content.splitlines()[0].strip()
+    return (first or "Memory fact")[:160].rstrip()
 
 
 def _render_fact_markdown(fact: dict[str, Any]) -> bytes:

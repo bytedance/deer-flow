@@ -906,6 +906,7 @@ def test_update_memory_fact_excludes_self_and_other_scopes(tmp_path: Path) -> No
         manager.update_fact(fact_id, content="  POSTGRESQL  ", **scope)
         manager.update_fact(fact_id, category="preference", confidence=0.9, **scope)
         (fact,) = manager.reload_memory(**scope)["facts"]
+        assert fact["title"] == "POSTGRESQL"
         assert (fact["id"], fact["content"], fact["category"], fact["confidence"]) == (fact_id, "POSTGRESQL", "preference", 0.9)
 
 
@@ -1000,11 +1001,13 @@ def test_update_memory_fact_updates_only_matching_fact() -> None:
     assert result["facts"][1]["source"] == "manual"
 
 
-def test_update_memory_fact_preserves_omitted_fields() -> None:
+@pytest.mark.parametrize(("title", "expected_title"), [("User prefers tabs", "User prefers spaces"), ("Editor settings", "Editor settings")])
+def test_update_memory_fact_preserves_omitted_fields(title: str, expected_title: str) -> None:
     current_memory = _make_memory(
         facts=[
             {
                 "id": "fact_edit",
+                "title": title,
                 "content": "User prefers tabs",
                 "category": "preference",
                 "confidence": 0.8,
@@ -1021,6 +1024,7 @@ def test_update_memory_fact_preserves_omitted_fields() -> None:
         agent_name="researcher",
     )
 
+    assert result["facts"][0]["title"] == expected_title
     assert result["facts"][0]["content"] == "User prefers spaces"
     assert result["facts"][0]["category"] == "preference"
     assert result["facts"][0]["confidence"] == 0.8
