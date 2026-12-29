@@ -1514,6 +1514,74 @@ class TestToolCallbacks:
         assert messages[0]["content"]["content"] == "file list"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("shape", ["goto-only", "channel-writes"])
+    async def test_tool_end_command_supported_graph_shapes(self, journal_setup, caplog, shape):
+        from operator import add
+        from typing import Annotated
+
+        from langchain_core.messages import ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        class State(MessagesState):
+            artifacts: Annotated[list[str], add]
+
+        paths = ["/mnt/user-data/outputs/first.txt", "/mnt/user-data/outputs/second.txt"]
+
+        @tool
+        def command_tool() -> Command:
+            """Return a goto-only command or ordered channel writes."""
+            if shape == "goto-only":
+                return Command(goto=END)
+            return Command(
+                update=(
+                    ("messages", [ToolMessage(content="files ready", tool_call_id="call_1")]),
+                    ("artifacts", paths[:1]),
+                    ("artifacts", paths[1:]),
+                ),
+                goto=END,
+            )
+
+        j, store = journal_setup
+        builder = StateGraph(State)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_edge(START, "tools")
+        graph = builder.compile()
+        result = await graph.ainvoke(
+            {"messages": [AIMessage(content="", tool_calls=[{"name": "command_tool", "args": {}, "id": "call_1"}])], "artifacts": []},
+            config={"callbacks": [j]},
+        )
+        await j.flush()
+
+        # The callback manager logs and suppresses handler exceptions, so the
+        # graph can complete even if its journal missed the tool result.
+        assert "Error in RunJournal.on_tool_end callback" not in caplog.text
+        messages = [event for event in await store.list_messages("t1") if event["event_type"] == "llm.tool.result"]
+        if shape == "goto-only":
+            assert result["artifacts"] == []
+            assert messages == []
+            assert j.get_delivery_content()["presented"] == 0
+        else:
+            assert result["artifacts"] == paths
+            assert len(messages) == 1
+            assert messages[0]["content"]["content"] == "files ready"
+            assert messages[0]["content"]["id"] == result["messages"][-1].id
+            assert j.get_delivery_content() == {"presented": 2, "paths": paths, "by_tool": {"command_tool": paths}}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("update", [42, {"messages": None}], ids=["scalar", "none-messages"])
+    async def test_tool_end_command_ignores_non_message_updates(self, journal_setup, update):
+        from langgraph.types import Command
+
+        j, store = journal_setup
+        j.on_tool_end(Command(update=update, goto="next"), run_id=uuid4())
+        await j.flush()
+        assert await store.list_messages("t1") == []
+        assert j.get_delivery_content()["presented"] == 0
+
+    @pytest.mark.anyio
     async def test_on_tool_error_no_crash(self, journal_setup):
         """on_tool_error should not crash (no event emitted by default)."""
         j, store = journal_setup
