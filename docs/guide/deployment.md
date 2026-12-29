@@ -69,17 +69,23 @@ It does not start an unused sandbox provider solely for cleanup.
 
 Backend processes automatically pick up `config.yaml` changes on the next config access, so model metadata updates do not require a manual restart during development.
 
-Gateway runs use the top-level `recursion_limit` in `config.yaml` when an API
-request does not provide one. The default is `100`; valid per-request values
-take precedence, and `max_recursion_limit` (default `1000`) caps both. Changes
-apply to the next run without restarting the Gateway. This top-level setting
-applies to Gateway API and IM channel runs. A `recursion_limit` in an IM
-channel's `session.config` takes precedence, and GitHub channel runs keep
-their own floor. Embedded `DeerFlowClient` runs retain their own defaults and
-per-call override paths. A run that reaches its limit stops with a plain message
-that names up to five files it created in `/mnt/user-data/outputs` without
-presenting them; send a message to continue. IM channels reply with the same
-message.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns. Lead Agent runs default to `lead_agent.max_turns` in
+`config.yaml` (default `50`); the runtime converts it to super-steps from the
+assembled middleware chain. A valid per-request `recursion_limit` takes
+precedence as a raw super-step override and is capped by `max_recursion_limit`
+(default `1000`); when `lead_agent.max_turns` is `null`, the top-level
+`recursion_limit` (default `100`) is the raw super-step fallback. The resolved
+turn budget is not clamped by `max_recursion_limit` (a value above it logs a
+warning and is honored). Changes apply to the next run without restarting the
+Gateway. This applies to Gateway API and IM channel runs. A `recursion_limit`
+in an IM channel's `session.config` takes precedence, and GitHub channel runs
+keep their own floor. Scheduled runs use `scheduler.recursion_limit` as a raw
+super-step override. Embedded `DeerFlowClient` runs retain their own defaults
+and per-call override paths. A run that reaches its limit stops with a plain
+message that names up to five files it created in `/mnt/user-data/outputs`
+without presenting them; send a message to continue. IM channels reply with the
+same message.
 
 A custom frontend can add an optional `context.client` to a Gateway run request:
 a client name, capabilities such as `artifacts` or `charts`, and display

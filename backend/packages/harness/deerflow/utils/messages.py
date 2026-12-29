@@ -25,18 +25,20 @@ def find_tool_dispatch_message_id(state: object, tool_call_id: str) -> str | Non
 
 
 #: Names of transient HumanMessages a middleware appends to one model request
-#: (progress, loop, budget and final-turn hints). They never enter graph state, so helpers
+#: (progress, loop, budget, final-turn and delegation-limit hints). They never enter graph state, so helpers
 #: that also inspect request copies must not mistake them for caller input.
 PROGRESS_HINT_MESSAGE_NAME = "progress_hint"
 LOOP_WARNING_MESSAGE_NAME = "loop_warning"
 BUDGET_WARNING_MESSAGE_NAME = "budget_warning"
 FINAL_TURN_MESSAGE_NAME = "final_turn_notice"
+SUBAGENT_LIMIT_MESSAGE_NAME = "subagent_limit_notice"
 SYNTHETIC_HINT_MESSAGE_NAMES = frozenset(
     {
         PROGRESS_HINT_MESSAGE_NAME,
         LOOP_WARNING_MESSAGE_NAME,
         BUDGET_WARNING_MESSAGE_NAME,
         FINAL_TURN_MESSAGE_NAME,
+        SUBAGENT_LIMIT_MESSAGE_NAME,
     }
 )
 
