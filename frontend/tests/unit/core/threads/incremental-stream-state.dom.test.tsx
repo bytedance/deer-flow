@@ -17,6 +17,7 @@ import { useSubagentBatches } from "@/core/subagent-batches/hooks";
 import {
   STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS,
   invalidateStoppedThreadCaches,
+  refreshUsageAfterCompaction,
   stopThreadAndInvalidateCaches,
   useActiveThreadTokenUsage,
   useThreadStream,
@@ -158,6 +159,7 @@ function mockUsageRequests() {
       tracked?: boolean,
       owner?: string,
       runs?: number,
+      percentage?: number,
     ) => void;
   }[] = [];
   rs.useFakeTimers({
@@ -171,12 +173,20 @@ function mockUsageRequests() {
         requests.push({
           active: url.endsWith("?include_active=true"),
           signal: signal!,
-          reply: (total, status = 200, tracked, owner = threadId, runs = 1) =>
+          reply: (
+            total,
+            status = 200,
+            tracked,
+            owner = threadId,
+            runs = 1,
+            percentage?: number,
+          ) =>
             resolve(
               Response.json(
                 {
                   thread_id: owner,
                   total_runs: runs,
+                  context_usage: percentage == null ? null : { percentage },
                   active_usage_tracked: tracked,
                   total_tokens: total,
                   total_input_tokens: total,
@@ -768,6 +778,50 @@ test.each([true, false])(
   },
 );
 
+test.each([
+  ["navigation", true, 1, 0],
+  ["navigation", true, 2, 68],
+  ["manual", true, 1, 0],
+  ["manual", false, 1, 68],
+  ["manual", true, 2, 68],
+  ["positive", true, 2, 68],
+] as const)(
+  "a settled turn scopes zero on %s (tracked=%s, runs=%i)",
+  async (route, tracked, runs, expected) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", 0);
+    view.active().reply(160, 200, tracked);
+    await view.tick();
+    (await view.finish()).reply(0);
+    await view.tick();
+    view.check(tracked ? 0 : 68);
+    if (route === "navigation") {
+      view.switchTo("B");
+      view.latest().reply(0, 200, undefined, "B");
+      await view.tick();
+      view.check(68);
+      view.switchTo("A");
+    } else {
+      void view.refetch();
+    }
+    if (route === "positive") {
+      view.latest().reply(48, 200, undefined, "A", runs);
+      await view.tick();
+      view.check(48);
+      void view.refetch();
+    }
+    view.latest().reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    view.check(expected);
+    view.remount();
+    void view.refetch();
+    view.latest().reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+  },
+);
+
 test("a failed poll on a remounted indicator keeps this turn's tracking", async () => {
   const view = mountUsage();
   view.first.reply(0);
@@ -838,6 +892,128 @@ test("a late zero from the previous turn cannot settle the next one", async () =
   view.check(68);
 });
 
+test.each([
+  ["pending", 1, 1, 68],
+  ["pending then settled", 1, 2, 0],
+  ["running", 2, 2, 0],
+  ["partial", 2, 1, 68],
+  ["foreign", 2, 2, 0],
+  ["missing", 2, 2, 0],
+  ["disabled", 2, 2, 68],
+  ["smaller poll", 2, 1, 68],
+  ["smaller refresh", 2, 2, 0],
+] as const)(
+  "qualifies a zero against this turn's history (%s)",
+  async (mode, live, settled, expected) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", 1);
+    view.update(false);
+    await view.tick();
+    view.update(true);
+    view.active().reply(0, 200, true, "A", live);
+    await view.tick();
+    view.check(0);
+    if (["foreign", "missing", "disabled", "smaller poll"].includes(mode)) {
+      await view.tick(5000);
+      view
+        .active()
+        .reply(
+          0,
+          mode === "missing" ? 404 : 200,
+          mode !== "disabled",
+          mode === "foreign" ? "B" : "A",
+          mode === "smaller poll" ? 1 : 2,
+        );
+      await view.tick();
+    }
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", settled);
+    await view.tick();
+    view.check(expected);
+    view.remount();
+    await view.tick(view.delay);
+    view.latest().reply(0, mode === "smaller refresh" ? 200 : 503);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+  },
+);
+
+test("a cold zero needs evidence of progress, even on a manual read", async () => {
+  const view = mountUsage();
+  view.active().reply(0, 200, true);
+  await view.tick();
+  const final = await view.finish();
+  final.reply(0);
+  await view.tick();
+  view.check(68);
+  void view.refetch();
+  view.latest().reply(0, 200, undefined, "A", 2);
+  await view.tick();
+  view.check(0);
+  view.update(true);
+  view.active().reply(0, 200, true, "A", 2);
+  await view.tick();
+  (await view.finish()).reply(0, 200, undefined, "A", 2);
+  await view.tick();
+  view.check(68);
+});
+
+test.each([503, 200])(
+  "a manual read can recover a stalled first load after HTTP %i",
+  async (status) => {
+    const view = mountUsage();
+    view.active().reply(160);
+    await view.tick();
+    const delayed = await view.finish();
+    delayed.reply(0, status, undefined, "A", 0);
+    await view.tick();
+    view.check(68);
+    void view.refetch();
+    expect(view.reads()).toHaveLength(3);
+    view.latest().reply(0);
+    await view.tick();
+    view.check(0);
+    expect(view.first.signal.aborted).toBe(true);
+  },
+);
+
+test.each(["pending", "settled", "compacted"] as const)(
+  "a partial zero can update context independently (%s)",
+  async (mode) => {
+    const view = mountUsage();
+    view.first.reply(0);
+    view.active().reply(160, 200, true, "A", 2);
+    await view.tick();
+    view.notify();
+    const immediate = view.latest();
+    if (mode !== "pending") {
+      immediate.reply(0, 200, undefined, "A", 2, 25);
+      await view.tick();
+    }
+    const delayed = await view.finish();
+    if (mode === "compacted") {
+      delayed.reply(null, 503);
+      await view.tick();
+      void refreshUsageAfterCompaction(view.client, "A", true);
+    }
+    view.latest().reply(0, 200, undefined, "A", 1, 12);
+    await view.tick();
+    view.check(mode === "pending" ? 68 : 0);
+    if (mode === "pending") {
+      expect(immediate.signal.aborted).toBe(false);
+      immediate.reply(0, 200, undefined, "A", 2, 25);
+      await view.tick();
+      view.check(0);
+    }
+    expect(view.client.getQueryData(view.queryKey)).toMatchObject({
+      total_runs: 2,
+      context_usage: { percentage: 12 },
+    });
+  },
+);
+
 rs.mock("@langchain/langgraph-sdk/react", () => ({
   useStream: (options: StreamOptions) => {
     streamMockState.options = options;
@@ -850,6 +1026,54 @@ rs.mock("@langchain/langgraph-sdk/react", () => ({
     };
   },
 }));
+
+test.each([
+  ["poll first", 2, 0],
+  ["manual first", 2, 0],
+  ["Stop", 2, 0],
+  ["remount", 2, 0],
+  ["pending", 1, 68],
+] as const)(
+  "a refresh during streaming cannot move the starting run count (%s)",
+  async (mode, runs, expected) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", 1);
+    view.update(false);
+    await view.tick();
+    view.update(true);
+    void view.refetch();
+    const manual = view.latest();
+    const replyActive = () => view.active().reply(0, 200, true, "A", runs);
+    if (mode === "poll first") {
+      replyActive();
+      await view.tick();
+    }
+    manual.reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    if (mode === "remount") view.remount(true);
+    if (mode !== "poll first") replyActive();
+    await view.tick();
+    view.check(0);
+    if (mode === "Stop") await view.stop();
+    else view.notify();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    view.check(expected);
+    await view.tick(view.delay);
+    view.latest().reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+    if (runs === 2) {
+      view.remount();
+      void view.refetch();
+      view.latest().reply(0, 200, undefined, "A", 3);
+      await view.tick();
+      view.check(68);
+    }
+  },
+);
 
 test("updates rendered thread state without receiving a values frame", async () => {
   const queryClient = new QueryClient({

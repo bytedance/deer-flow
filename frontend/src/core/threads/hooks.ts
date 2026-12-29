@@ -2096,18 +2096,25 @@ function usageQuery(client: QueryClient, threadId: string | undefined) {
 // The query owns overlapping requests, even across changes of observer.
 type UsageReads = {
   pending: Set<AbortController>;
-  polled?: boolean;
-  trackedRuns?: number;
+  stream?: { history?: number; polled: boolean };
+  coverage?: {
+    baseline: number;
+    runs: number;
+    reported: boolean;
+    settledRuns?: number;
+  };
   zeros?: WeakSet<object>;
   timer?: ReturnType<typeof setTimeout>;
-  checkpoint: number;
+  nextRead: number;
+  contextRead: number;
 };
+const partialUsage = new WeakSet<object>();
 const usageReads = new WeakMap<Query, UsageReads>();
 
 function readsFor(query: Query): UsageReads {
   let reads = usageReads.get(query);
   if (!reads) {
-    reads = { pending: new Set(), checkpoint: 0 };
+    reads = { pending: new Set(), nextRead: 0, contextRead: 0 };
     usageReads.set(query, reads);
   }
   return reads;
@@ -2124,20 +2131,52 @@ async function readSettledUsage(
   signal: AbortSignal,
 ) {
   const reads = query && readsFor(query);
-  const { zeros, checkpoint } = reads ?? {};
+  const zeros = reads?.zeros;
+  const order = reads ? ++reads.nextRead : 0;
   const usage = await fetchThreadTokenUsage(threadId, { signal });
   if (usage && usage.thread_id !== threadId)
     throw new Error("Mismatched thread usage");
-  if (usage?.context_usage && reads?.checkpoint !== checkpoint)
-    usage.context_usage = null;
-  // A successful GET during cancellation can still exclude running rows.
-  // Only the settled aggregate covering the observed runs can confirm zero.
-  if (
-    usage?.total_tokens === 0 &&
-    reads?.trackedRuns &&
-    usage.total_runs >= reads.trackedRuns
-  )
-    zeros?.add(usage);
+  if (!usage || !reads || signal.aborted) return usage;
+  const previous = query?.state.data as
+    | ThreadTokenUsageResponse
+    | null
+    | undefined;
+  // A checkpoint write or a newer, partial response may supersede the
+  // context even though this read is still useful for cumulative tokens.
+  if (order < reads.contextRead)
+    usage.context_usage = previous?.context_usage ?? null;
+  else reads.contextRead = order;
+  const coverage = reads.coverage;
+  if (zeros && zeros === reads.zeros && coverage) {
+    // Pending runs are absent even from include_active. An all-zero poll
+    // can be just history. Require progress past that history, as well as
+    // coverage of every run count observed during the turn.
+    const minimum = coverage.reported
+      ? coverage.runs
+      : Math.max(coverage.runs, coverage.baseline + 1);
+    // A later idle read may include another reply the header never saw.
+    // Bind evidence to the first covering settlement, even if nonzero.
+    const runs = usage.total_runs;
+    if (Number.isSafeInteger(runs) && runs >= minimum) {
+      coverage.settledRuns ??= runs;
+      if (runs > coverage.settledRuns) reads.coverage = undefined;
+      else if (runs === coverage.settledRuns && usage.total_tokens === 0)
+        zeros.add(usage);
+    }
+    if (
+      usage.total_tokens === 0 &&
+      (!Number.isSafeInteger(runs) || runs < (coverage.settledRuns ?? minimum))
+    ) {
+      // Keep the fresh context, without revoking a confirmed correction
+      // or cancelling a pending read that could still supply one.
+      const partial = previous
+        ? { ...previous, context_usage: usage.context_usage }
+        : usage;
+      if (previous && zeros.has(previous)) zeros.add(partial);
+      partialUsage.add(partial);
+      return partial;
+    }
+  }
   return usage;
 }
 
@@ -2151,7 +2190,7 @@ export function refreshUsageAfterCompaction(
     // A checkpoint write expires the context stamp but leaves cumulative
     // usage valid, including totals still on their way from the Gateway.
     const reads = readsFor(query);
-    reads.checkpoint++;
+    reads.contextRead = ++reads.nextRead;
     client.setQueryData<ThreadTokenUsageResponse | null>(
       threadTokenUsageQueryKey(threadId),
       (previous) => {
@@ -2175,7 +2214,7 @@ export function refreshUsageAfterCompaction(
 async function refreshSettledUsage(
   client: QueryClient,
   threadId: string,
-  source: "completion" | "final" | "refresh" | "compacted",
+  source: "completion" | "final" | "refresh" | "compacted" | "manual",
 ) {
   const queryKey = threadTokenUsageQueryKey(threadId);
   const filters = { queryKey, exact: true };
@@ -2184,7 +2223,8 @@ async function refreshSettledUsage(
   if (query && source === "completion") startSettlement(query);
   // An initial GET can predate a checkpoint write or miss the final update.
   // In either case joining it would swallow the only fresh read.
-  const needsFreshRead = source === "final" || source === "compacted";
+  const needsFreshRead =
+    source === "final" || source === "compacted" || source === "manual";
   if (
     !query?.isActive() ||
     query.state.fetchStatus !== "fetching" ||
@@ -2205,6 +2245,7 @@ async function refreshSettledUsage(
       (event.type === "updated" &&
         event.action.type === "success" &&
         !event.action.manual &&
+        !partialUsage.has(event.action.data as object) &&
         query.promise !== original)
     )
       read.abort();
@@ -2214,12 +2255,14 @@ async function refreshSettledUsage(
       () => undefined,
     );
     if (read.signal.aborted || usage === undefined) return;
-    // A newer read can still be pending when this one finishes.
-    for (const older of reads) {
-      if (older === read) break;
-      older.abort();
+    if (!usage || !partialUsage.has(usage)) {
+      // A newer read can still be pending when this one finishes.
+      for (const older of reads) {
+        if (older === read) break;
+        older.abort();
+      }
+      if (query.promise === original) void client.cancelQueries(filters);
     }
-    if (query.promise === original) void client.cancelQueries(filters);
     client.setQueryData(queryKey, usage);
   } finally {
     unsubscribe();
@@ -5066,7 +5109,7 @@ export function useThreadTokenUsage(
     // Opening the context ring must not cancel a pending settlement.
     refetch: () => {
       if (threadId && enabled)
-        return refreshSettledUsage(client, threadId, "refresh");
+        return refreshSettledUsage(client, threadId, "manual");
     },
   };
 }
@@ -5092,14 +5135,17 @@ export function useActiveThreadTokenUsage(
         signal,
       });
       // With run tracking off, even a nonzero total can be entirely historical.
-      if (usage?.thread_id !== activeId || usage.active_usage_tracked === false)
-        return null;
+      if (usage?.thread_id !== activeId) return null;
+      if (usage.active_usage_tracked === false)
+        return { tracked: false } as const;
       const tokens = normalizeTokenUsage({
         input_tokens: usage.total_input_tokens,
         output_tokens: usage.total_output_tokens,
         total_tokens: usage.total_tokens,
       });
-      return tokens ? { tokens, runs: usage.total_runs } : null;
+      return tokens
+        ? ({ tracked: true, tokens, runs: usage.total_runs } as const)
+        : null;
     },
     retry: false,
     refetchInterval: 5000,
@@ -5113,19 +5159,40 @@ export function useActiveThreadTokenUsage(
     if (!query) return;
     const reads = readsFor(query);
     if (!streaming) {
-      if (reads.polled) scheduleFinalRefresh(queryClient, threadId);
-      reads.polled = false;
+      if (reads.stream?.polled) scheduleFinalRefresh(queryClient, threadId);
+      reads.stream = undefined;
       return;
     }
     // Remounting the indicator during the same stream is not a new turn.
-    if (!reads.polled) {
+    if (!reads.stream) {
+      // A manual refresh may already include this turn by the time the
+      // first poll resolves. Only the pre-stream count is history.
+      const cached = query.state.data as
+        | ThreadTokenUsageResponse
+        | null
+        | undefined;
+      reads.stream = { history: cached?.total_runs, polled: false };
       clearTimeout(reads.timer);
       reads.zeros = undefined;
-      reads.trackedRuns = undefined;
+      reads.coverage = undefined;
     }
-    if (activeId) reads.polled = true;
+    if (activeId) reads.stream.polled = true;
     // A failed poll or hidden header does not revoke a tracked snapshot.
-    if (current) reads.trackedRuns = active.data?.runs;
+    if (!current || !active.data) return;
+    if (!active.data.tracked) {
+      reads.coverage = undefined;
+      return;
+    }
+    const { runs, tokens } = active.data;
+    if (!Number.isSafeInteger(runs) || runs < 0) return;
+    const coverage = (reads.coverage ??= {
+      // On a cold start the first poll itself is our only baseline.
+      baseline: reads.stream.history ?? runs,
+      runs,
+      reported: false,
+    });
+    coverage.runs = Math.max(coverage.runs, runs);
+    coverage.reported ||= runs > 0 && tokens.totalTokens > 0;
   }, [activeId, active.data, current, queryClient, streaming, threadId]);
 
   if (!streaming && threadId && settled?.totalTokens === 0) {
@@ -5140,7 +5207,7 @@ export function useActiveThreadTokenUsage(
       return settled;
   }
   // A cached result (including data retained on error) can belong to an earlier run.
-  return current ? (active.data?.tokens ?? null) : null;
+  return current && active.data?.tracked ? active.data.tokens : null;
 }
 
 export function useBranchThread() {
