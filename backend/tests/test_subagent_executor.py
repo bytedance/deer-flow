@@ -7936,7 +7936,7 @@ class TestExecutionTimeoutStartsAtAdmission:
 
         holder = self._executor(
             classes,
-            replace(base_config, timeout_seconds=5),
+            replace(base_config, timeout_seconds=30),
             thread_id="slot-holder",
             capacity=capacity,
             stream=holding_stream,
@@ -7944,7 +7944,7 @@ class TestExecutionTimeoutStartsAtAdmission:
         )
         queued = self._executor(
             classes,
-            replace(base_config, timeout_seconds=0.2),
+            replace(base_config, timeout_seconds=2),
             thread_id="slot-waiter",
             capacity=capacity,
             stream=queued_stream,
@@ -7961,7 +7961,7 @@ class TestExecutionTimeoutStartsAtAdmission:
             assert holder_started.wait(timeout=5), "the slot holder never started"
 
             # Stay queued for longer than the waiting execution's own timeout.
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(2.5)
             assert queued_result.status is classes["SubagentStatus"].PENDING
             assert not queued_started.is_set()
 

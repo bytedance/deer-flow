@@ -6049,7 +6049,7 @@ def test_shutdown_during_reclaim_does_not_register_active(monkeypatch):
 
     def slow_connect(sid, **kw):
         reconnect_entered.set()
-        assert allow_reconnect.wait(timeout=10)
+        assert allow_reconnect.wait(timeout=2)
         return original_connect(sid, **kw)
 
     fake_cls.connect_factory = slow_connect
