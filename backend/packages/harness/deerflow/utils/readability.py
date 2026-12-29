@@ -221,19 +221,27 @@ class _DestinationRewriter(HTMLParser):
             seen.add(attribute)
             value = match.group(2)
             if value is not None:
-                original = _unescape_attribute(value[1:-1] if value.startswith(('"', "'")) else value)
+                raw_value = value[1:-1] if value.startswith(('"', "'")) else value
+                original = _unescape_attribute(raw_value)
                 try:
-                    resolved = _resolve_srcset(original, self.base_url) if attribute == "srcset" else urljoin(self.base_url, original.strip())
+                    if attribute == "srcset":
+                        resolved = _resolve_srcset(original, self.base_url)
+                    else:
+                        resolved = urljoin(self.base_url, original.strip())
                 except ValueError:
                     continue
                 if resolved != original:
                     line, column = self.getpos()
                     offset = self.line_offsets[line - 1] + column
-                    self.replacements.append((offset + match.start(2), offset + match.end(2), '"' + escape(resolved, quote=True) + '"'))
+                    replacement = '"' + escape(resolved, quote=True) + '"'
+                    self.replacements.append(
+                        (offset + match.start(2), offset + match.end(2), replacement)
+                    )
             elif attribute != "srcset":
                 line, column = self.getpos()
                 offset = self.line_offsets[line - 1] + column + match.end(1)
-                self.replacements.append((offset, offset, '="' + escape(self.base_url, quote=True) + '"'))
+                replacement = '="' + escape(self.base_url, quote=True) + '"'
+                self.replacements.append((offset, offset, replacement))
 
     def handle_endtag(self, tag):
         if tag == self.text_element and tag != "plaintext":
