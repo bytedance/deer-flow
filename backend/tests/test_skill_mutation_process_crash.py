@@ -4,11 +4,33 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 from test_skill_mutations import CONTENT, NEW, host, stage  # noqa: F401 -- shared real-SQLite fixture
+
+
+@pytest.fixture(scope="module")
+def crash_worker(tmp_path_factory):
+    errors = tmp_path_factory.mktemp("crash-worker") / "stderr.txt"
+    program = Path(__file__).parent / "fixtures" / "skill_mutation_crash_worker.py"
+    with errors.open("wb") as stderr, subprocess.Popen([sys.executable, str(program)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, start_new_session=True) as worker:
+
+        def run(args):
+            # Ends the worker and its forked child, so a hang fails this test instead of blocking it.
+            watchdog = threading.Timer(30, os.killpg, (worker.pid, signal.SIGKILL))
+            watchdog.start()
+            try:
+                worker.stdin.write(json.dumps(args) + "\n")
+                worker.stdin.flush()
+                return worker.stdout.readline().strip(), errors.read_text(encoding="utf-8")
+            finally:
+                watchdog.cancel()
+
+        yield run
 
 
 @pytest.mark.skipif(os.name != "posix", reason="P0 publication supports POSIX only")
@@ -24,7 +46,7 @@ from test_skill_mutations import CONTENT, NEW, host, stage  # noqa: F401 -- shar
         ("response_lost", "APPLIED"),
     ],
 )
-async def test_sigkill_recovers_without_replay_or_double_version(host, boundary, expected):  # noqa: F811 -- injected fixture
+async def test_sigkill_recovers_without_replay_or_double_version(host, crash_worker, boundary, expected):  # noqa: F811 -- injected fixture
     proposal = await stage(host)
     await host.service.check(proposal_id=proposal.proposal_id)
     args = {
@@ -35,9 +57,8 @@ async def test_sigkill_recovers_without_replay_or_double_version(host, boundary,
         "proposal": proposal.proposal_id,
         "boundary": boundary,
     }
-    child = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).parent / "fixtures" / "skill_mutation_crash_worker.py"), json.dumps(args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    _, stderr = await asyncio.wait_for(child.communicate(), timeout=30)
-    assert child.returncode == -signal.SIGKILL, stderr.decode()
+    exit_code, stderr = await asyncio.to_thread(crash_worker, args)
+    assert exit_code == str(-signal.SIGKILL), stderr
     await asyncio.to_thread(host.recovery.recover_owner, "owner")
     operation = await host.service.find_operation(idempotency_key="crash-commit")
     assert operation.publication == expected

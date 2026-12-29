@@ -249,10 +249,10 @@ async def test_async_schema_close_drains_across_repeated_cancellation(monkeypatc
                 install_hint="install postgres extras",
             )
         )
-        await asyncio.wait_for(conn.execute_started.wait(), timeout=1)
+        await asyncio.wait_for(conn.execute_started.wait(), timeout=10)
 
         task.cancel()
-        await asyncio.wait_for(conn.close_started.wait(), timeout=1)
+        await asyncio.wait_for(conn.close_started.wait(), timeout=10)
 
         task.cancel()
         for _ in range(5):

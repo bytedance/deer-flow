@@ -1,4 +1,9 @@
-"""Fresh process terminated by SIGKILL at a selected publication boundary."""
+"""Processes terminated by SIGKILL at a selected publication boundary.
+
+Importing the service costs far more than one commit, so this program imports it
+once and forks a clean process for each request read from stdin. It answers with
+that process's exit code.
+"""
 
 import asyncio
 import json
@@ -6,6 +11,7 @@ import os
 import signal
 import stat
 import sys
+import traceback
 from types import SimpleNamespace
 
 from deerflow.config import paths
@@ -77,4 +83,13 @@ async def main(args):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(json.loads(sys.argv[1])))
+    for request in sys.stdin:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                asyncio.run(main(json.loads(request)))
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                os._exit(1)
+        print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), flush=True)

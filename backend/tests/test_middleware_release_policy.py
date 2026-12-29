@@ -127,11 +127,11 @@ def _make_loop_detection_middleware():
 def test_loop_result_aware_policy_changes_release_identity():
     policies = collect_release_policies([_make_loop_detection_middleware()])
     parameters = policies["LoopDetectionMiddleware"]
-    assert parameters["repetition_key"] == "call_and_result_v1"
+    assert parameters["repetition_key"] == "call_and_result_v3"
     assert parameters["read_prediction"] == "refresh_after_successful_write"
     assert parameters["grep_prediction"] == "refresh_success_by_match_mode"
     assert parameters["frequency_action"] == "observe_only"
-    legacy = {"LoopDetectionMiddleware": {key: value for key, value in parameters.items() if key != "repetition_key"}}
+    legacy = {"LoopDetectionMiddleware": {**parameters, "repetition_key": "call_and_result_v2"}}
     assert canonical_hash(policies) != canonical_hash(legacy)
 
 
@@ -330,7 +330,7 @@ def test_middleware_release_policy_parameters_are_canonically_serialisable(impor
     canonical_hash(params)
 
 
-def _middleware_fingerprint(middleware):
+def _middleware_descriptor(middleware):
     from deerflow.agents.assembly_descriptor import build_assembly_descriptor
 
     return build_assembly_descriptor(
@@ -347,7 +347,50 @@ def _middleware_fingerprint(middleware):
         deferred_names=frozenset(),
         enabled_skills=[],
         effective_policies={},
-    ).fingerprint
+    )
+
+
+def _middleware_fingerprint(middleware):
+    return _middleware_descriptor(middleware).fingerprint
+
+
+@pytest.mark.parametrize("check", ["version", "syntax", "candidate-depth"])
+def test_single_str_replace_locked_checks_change_run_policy_version(check, monkeypatch):
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+    from deerflow.runtime.assembly_evidence import project_assembly_evidence
+
+    if check == "version":
+        current = ReadBeforeWriteMiddleware()
+        previous = ReadBeforeWriteMiddleware()
+        params = previous.release_policy_parameters()
+        assert params.pop("single_str_replace_version_check") == "locked_snapshot"
+        monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
+        explicit_reader = ReadBeforeWriteMiddleware(content_reader=lambda runtime, path: "")
+        assert explicit_reader.release_policy_parameters()["single_str_replace_version_check"] == "preflight"
+    else:
+        config = HarnessGuardConfig(write_verify_syntax=True)
+        current = HarnessGuardMiddleware(config)
+        previous = HarnessGuardMiddleware(config)
+        params = current.release_policy_parameters()
+        assert params == {
+            "config": config.model_dump(mode="python"),
+            "single_str_replace_syntax_check": {
+                "source": "locked_snapshot",
+                "on_source_recursion_error": "allow_edit",
+                "on_candidate_recursion_error": "allow_edit",
+            },
+        }
+        if check == "candidate-depth":
+            del params["single_str_replace_syntax_check"]["on_candidate_recursion_error"]
+        else:
+            del params["single_str_replace_syntax_check"]
+        monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
+
+    before = project_assembly_evidence(_middleware_descriptor(previous), thread_id="thread", run_id="run")
+    after = project_assembly_evidence(_middleware_descriptor(current), thread_id="thread", run_id="run")
+    assert before["policy_version"] != after["policy_version"]
 
 
 @pytest.mark.parametrize("factory", [_make_context_budget_middleware, _make_llm_error_handling_middleware])
@@ -448,6 +491,15 @@ def test_safety_text_only_stop_policy_changes_assembly_identity(monkeypatch):
     assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
 
 
+def test_compaction_reference_retention_changes_assembly_identity(monkeypatch):
+    current = _make_summarization_middleware()
+    previous = _make_summarization_middleware()
+    previous_params = previous.release_policy_parameters()
+    assert previous_params.pop("preserve_current_request_references") is True
+    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
+    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
+
+
 def test_counting_replayed_reasoning_changes_assembly_identity():
     from langchain_core.messages.utils import count_tokens_approximately
 
@@ -512,7 +564,8 @@ def test_harness_guard_policy_is_declared_not_probed():
 
     default_guard = HarnessGuardMiddleware()
     explicit_default = HarnessGuardMiddleware(HarnessGuardConfig())
-    expected = {"config": HarnessGuardConfig().model_dump(mode="python")}
+    expected = default_guard.release_policy_parameters()
+    assert expected["config"] == HarnessGuardConfig().model_dump(mode="python")
 
     assert collect_release_policies([default_guard]) == {"HarnessGuardMiddleware": expected}
     descriptor = describe_middleware(default_guard)
