@@ -577,8 +577,8 @@ def test_direct_task_uses_one_installation(tmp_path, monkeypatch, standalone_mcp
         app.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"tickets": override}, custom_agents={"tickets": worker})
         directory = tmp_path / "users" / "alice" / "agents" / "demo"
         directory.mkdir(parents=True)
-        (directory / "config.yaml").write_text("name: demo\nmcp_plugins: []\n", encoding="utf-8")
-        (directory / "SOUL.md").write_text("Delegate.", encoding="utf-8")
+        (directory / "config.yaml").write_text("name: demo\nmcp_plugins: []\n", encoding="utf-8", newline="\n")
+        (directory / "SOUL.md").write_text("Delegate.", encoding="utf-8", newline="\n")
         context["agent_name"] = "demo"
         lead = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "tickets"})
         monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: lead)
