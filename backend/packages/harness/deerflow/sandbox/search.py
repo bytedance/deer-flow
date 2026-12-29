@@ -298,6 +298,37 @@ def truncate_line(line: str, max_chars: int = DEFAULT_LINE_SUMMARY_LENGTH) -> st
     return line[: max_chars - 3] + "..."
 
 
+def _truncate_line_around_match(line: str, match_start: int, match_length: int, max_chars: int) -> str:
+    """Keep the first literal match visible within the preview budget."""
+    line = line.rstrip("\n\r")
+    match_length = min(match_length, len(line) - match_start)
+    ellipsis = "..."
+    prefix_budget = max_chars - len(ellipsis)
+    if len(line) <= max_chars or match_length <= 0 or match_start + match_length <= prefix_budget:
+        return truncate_line(line, max_chars)
+
+    # A shifted window needs a leading ellipsis. Start with room for both
+    # ellipses and give any odd character of context to the right.
+    body_budget = prefix_budget - len(ellipsis)
+    if match_length <= body_budget:
+        start = match_start - (body_budget - match_length) // 2
+        end = start + body_budget
+        if end < len(line):
+            return ellipsis + line[start:end] + ellipsis
+
+    # At the tail, spend the trailing ellipsis budget on more left context.
+    tail_start = len(line) - prefix_budget
+    if tail_start <= match_start:
+        return ellipsis + line[tail_start:]
+
+    # The match itself cannot fit. Show its beginning within the budget.
+    leading = ellipsis if match_start else ""
+    body_budget = prefix_budget - len(leading)
+    if body_budget <= 0:
+        return (leading + ellipsis)[: max(0, max_chars)]
+    return leading + line[match_start : match_start + body_budget] + ellipsis
+
+
 def is_binary_file(path: Path, sample_size: int = 8192) -> bool:
     with path.open("rb") as handle:
         return b"\0" in handle.read(sample_size)
@@ -362,11 +393,16 @@ def find_glob_matches(
     return matches, truncated
 
 
-def _make_literal_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], bool]:
-    if case_sensitive:
-        return lambda line: pattern in line
+def _make_literal_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], int | None]:
     if not pattern:
-        return lambda _line: True
+        return lambda _line: 0
+    if case_sensitive:
+
+        def find_first(line: str) -> int | None:
+            start = line.find(pattern)
+            return start if start != -1 else None
+
+        return find_first
 
     # KMP bounds comparisons by pattern + text length. Matching one character
     # at a time retains re.IGNORECASE's Unicode equivalences without rescanning
@@ -382,18 +418,18 @@ def _make_literal_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[st
             prefix_length += 1
         failure[index] = prefix_length
 
-    def matches_line(line: str) -> bool:
+    def find_first_ignoring_case(line: str) -> int | None:
         matched = 0
-        for character in line:
+        for index, character in enumerate(line):
             while matched and not character_matches[matched](character):
                 matched = failure[matched - 1]
             if character_matches[matched](character):
                 matched += 1
                 if matched == len(pattern):
-                    return True
-        return False
+                    return index - matched + 1
+        return None
 
-    return matches_line
+    return find_first_ignoring_case
 
 
 def _pin_re_literals(pattern: str) -> str:
@@ -558,10 +594,9 @@ def find_grep_matches(
     # named is read whatever its size, unless that caller sets its own budget.
     size_limit = DEFAULT_MAX_FILE_SIZE_BYTES if max_file_size is None else max_file_size
 
-    if literal:
-        matches_line = _make_literal_matcher(pattern, case_sensitive=case_sensitive)
-    else:
-        matches_line = _make_regex_matcher(pattern, case_sensitive=case_sensitive)
+    find_literal = _make_literal_matcher(pattern, case_sensitive=case_sensitive) if literal else None
+    matches_regex = None if literal else _make_regex_matcher(pattern, case_sensitive=case_sensitive)
+    pattern_length = len(pattern)
 
     # Only regex searches need the long-line work guard. Literal matching
     # avoids repeated-prefix rescans, including case-insensitive searches.
@@ -627,17 +662,19 @@ def find_grep_matches(
                             coverage.long_lines += 1
                         if not literal:
                             continue
-                    if matches_line(line):
-                        matches.append(
-                            GrepMatch(
-                                path=str(file_path),
-                                line_number=line_number,
-                                line=truncate_line(display_line(line) if display_line is not None else line, line_summary_length),
-                            )
-                        )
-                        if len(matches) >= max_results:
-                            truncated = True
-                            return matches, truncated
+                    match_start = find_literal(line) if find_literal is not None else None
+                    if match_start is None and (matches_regex is None or not matches_regex(line)):
+                        continue
+
+                    shown = display_line(line) if display_line is not None else line
+                    if match_start is not None and shown == line:
+                        summary = _truncate_line_around_match(shown, match_start, pattern_length, line_summary_length)
+                    else:
+                        summary = truncate_line(shown, line_summary_length)
+                    matches.append(GrepMatch(path=str(file_path), line_number=line_number, line=summary))
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return matches, truncated
                 if coverage is not None:
                     coverage.files += 1
                     coverage.lines += line_number

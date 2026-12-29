@@ -136,16 +136,32 @@ def long_line_search(tmp_path, monkeypatch):
 
 def test_grep_partial_matches_and_literal_retry(long_line_search, tmp_path):
     search, runtime = long_line_search
+    with (tmp_path / "workspace" / "data.txt").open("a", encoding="utf-8", newline="") as log:
+        log.write("x" * 5000 + "retry request=ABCD\n")
+
     assert "Literal search finished" not in search(literal=True)
     partial = search()
-    assert "Found 2 matches" in partial and "1 long line" in partial and "literal=true" in partial
+    assert "Found 2 matches" in partial and "2 long line" in partial and "literal=true" in partial
     message = runtime.state["messages"][-1]
     assert message.tool_call_id == runtime.tool_call_id
     assert message.artifact["grep_retry"] == {"path": "/mnt/user-data/workspace", "pattern": "retry", "glob": None, "case_sensitive": False}
     result = search(literal=True)
-    assert "Found 3 matches" in result and "Literal search finished" in result
+    assert "Found 4 matches" in result and "Literal search finished" in result
     assert all(f"/mnt/user-data/workspace/data.txt:{line}: retry" in result for line in (1, 3, 4))
+    assert "/mnt/user-data/workspace/data.txt:5: ..." + "x" * 179 + "retry request=ABCD" in result.splitlines()
+    assert "Results truncated" not in result
     assert str(tmp_path) not in result
+
+
+def test_grep_literal_shows_request_id_in_single_log_line(long_line_search, tmp_path):
+    search, _ = long_line_search
+    (tmp_path / "workspace" / "app.log").write_text("X" * 5000 + "TimeoutError request=ABCD", encoding="utf-8")
+    path = "/mnt/user-data/workspace/app.log"
+
+    result = search("TimeoutError", path, literal=True)
+
+    summary = "..." + "X" * 172 + "TimeoutError request=ABCD"
+    assert result.splitlines() == [f"Found 1 matches under {path}", f"{path}:1: {summary}"]
 
 
 def test_grep_zero_retry_is_scoped_to_query_and_turn(long_line_search):

@@ -29,7 +29,6 @@ import pytest
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
-from deerflow.sandbox.search import truncate_line
 
 
 def _build_config(skills_dir: Path) -> SimpleNamespace:
@@ -227,13 +226,32 @@ def test_grep_line_is_shortened_after_host_paths_become_virtual(provider):
     host_workspace = _host_dir(sbx, "/mnt/user-data/workspace")
     # The host path straddles the summary cut; shortening first would keep a
     # fragment of it that no longer matches a mount.
-    shown = f'{"#" * 150} "/mnt/user-data/workspace/data.csv" {"y" * 60}'
-    sbx.write_file("/mnt/user-data/workspace/long.py", shown + "\n")
+    workspace = "/mnt/user-data/workspace"
+    virtual_path = f'"{workspace}/data.csv"'
+    shown = f"{'#' * 150} {virtual_path} {'y' * 60}"
+    sbx.write_file(f"{workspace}/long.py", shown + "\n")
     assert host_workspace in (Path(host_workspace) / "long.py").read_text()
 
-    matches, _ = sbx.grep("/mnt/user-data/workspace", "data.csv", literal=True)
+    # The path rewrite shifts the offset of the separate, late match.
+    shifted = f"{virtual_path} {'x' * 2500} retry request=ABCD\n"
+    sbx.write_file(f"{workspace}/shifted.py", shifted)
+    stored = (Path(host_workspace) / "shifted.py").read_text(encoding="utf-8")
+    assert host_workspace in stored
+    assert stored.index("retry") != shifted.index("retry")
+    sbx.write_file(f"{workspace}/plain.py", "x" * 2500 + " retry request=ABCD\n")
 
-    assert [m.line for m in matches] == [truncate_line(shown)]
+    matches, _ = sbx.grep(workspace, "data.csv", literal=True)
+    assert {m.path: m.line for m in matches} == {
+        f"{workspace}/long.py": f"{'#' * 150} {virtual_path} {'y' * 10}...",
+        f"{workspace}/shifted.py": f"{virtual_path} {'x' * 161}...",
+    }
+
+    matches, truncated = sbx.grep(workspace, "retry", literal=True)
+    assert {m.path: m.line for m in matches} == {
+        f"{workspace}/shifted.py": f"{virtual_path} {'x' * 161}...",
+        f"{workspace}/plain.py": "..." + "x" * 178 + " retry request=ABCD",
+    }
+    assert truncated is False
 
 
 def test_grep_lines_under_skill_category_mounts_show_virtual_paths(provider):

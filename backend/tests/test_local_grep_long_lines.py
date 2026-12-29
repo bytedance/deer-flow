@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.search import GrepMatch, find_grep_matches, truncate_line
+from deerflow.sandbox.search import GrepMatch, find_grep_matches
 
 
 @pytest.mark.parametrize("single_file", [False, True])
@@ -24,8 +24,34 @@ def test_literal_grep_finds_text_beyond_long_line_guard(tmp_path: Path, single_f
 
     matches, truncated = find_grep_matches(root, pattern, literal=True, case_sensitive=case_sensitive)
 
-    assert matches == [GrepMatch(path=str(target.resolve()), line_number=2, line=truncate_line(line))]
+    assert matches == [GrepMatch(path=str(target.resolve()), line_number=2, line="..." + "x" * 182 + "Needle[0].value")]
     assert len(matches[0].line) == 200
+    assert truncated is False
+
+
+@pytest.mark.parametrize(
+    ("line", "pattern", "max_chars", "expected"),
+    [
+        pytest.param("short needle", "needle", 200, "short needle", id="short"),
+        pytest.param("needle" + "x" * 250, "needle", 200, "needle" + "x" * 191 + "...", id="line-start"),
+        pytest.param("x" * 191 + "needle" + "y" * 250, "needle", 200, "x" * 191 + "needle...", id="prefix-end"),
+        pytest.param("x" * 192 + "needle" + "y" * 250, "needle", 200, "..." + "x" * 94 + "needle" + "y" * 94 + "...", id="crosses-prefix-end"),
+        pytest.param("x" * 250 + "needle" + "y" * 110 + "needle", "needle", 200, "..." + "x" * 94 + "needle" + "y" * 94 + "...", id="first-of-two"),
+        pytest.param("x" * 30 + "needle" + "y" * 30, "needle", 21, "...xxxxneedleyyyyy...", id="custom-budget"),
+        pytest.param("x" * 200 + "N" * 197, "N" * 197, 200, "..." + "N" * 197, id="fits-with-one-ellipsis"),
+        pytest.param("x" * 250 + "N" * 212 + "y" * 250, "N" * 212, 200, "..." + "N" * 194 + "...", id="oversized-match"),
+        pytest.param("N" * 212 + "y" * 250, "N" * 212, 200, "N" * 197 + "...", id="oversized-at-start"),
+    ],
+)
+def test_literal_grep_preview_window(tmp_path: Path, line: str, pattern: str, max_chars: int, expected: str) -> None:
+    target = tmp_path / "data.txt"
+    target.write_text(line, encoding="utf-8")
+
+    matches, truncated = find_grep_matches(target, pattern, literal=True, case_sensitive=True, line_summary_length=max_chars)
+
+    assert len(matches) == 1
+    assert len(matches[0].line) <= max_chars
+    assert matches[0].line == expected
     assert truncated is False
 
 
@@ -83,16 +109,17 @@ def test_literal_grep_keeps_binary_file_exclusion(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("single_file", [False, True])
 def test_local_sandbox_literal_grep_keeps_virtual_paths(tmp_path: Path, single_file: bool) -> None:
-    target = tmp_path / "data.json"
-    line = "x" * 2500 + "needle"
+    target = tmp_path / "app.log"
+    line = "X" * 5000 + "TimeoutError request=ABCD"
     target.write_text(line, encoding="utf-8")
     virtual_root = "/mnt/user-data/workspace"
     sandbox = LocalSandbox(id="local:test", path_mappings=[PathMapping(container_path=virtual_root, local_path=str(tmp_path))])
-    root = f"{virtual_root}/data.json" if single_file else virtual_root
+    root = f"{virtual_root}/app.log" if single_file else virtual_root
 
-    matches, truncated = sandbox.grep(root, "needle", literal=True)
+    matches, truncated = sandbox.grep(root, "TimeoutError", literal=True)
 
-    assert matches == [GrepMatch(path=f"{virtual_root}/data.json", line_number=1, line=truncate_line(line))]
+    assert matches == [GrepMatch(path=f"{virtual_root}/app.log", line_number=1, line="..." + "X" * 172 + "TimeoutError request=ABCD")]
+    assert len(matches[0].line) == 200
     assert truncated is False
 
 
@@ -121,13 +148,18 @@ def test_local_sandbox_literal_grep_keeps_virtual_paths(tmp_path: Path, single_f
 )
 def test_literal_long_line_preserves_regex_case_semantics(tmp_path: Path, pattern: str, body: str, case_sensitive: bool) -> None:
     target = tmp_path / "unicode.txt"
-    line = "x" * 2500 + body
+    line = "界" * 2499 + "😀" + body
     target.write_text(line, encoding="utf-8")
     expected = re.search(re.escape(pattern), line, 0 if case_sensitive else re.IGNORECASE) is not None
 
     matches, truncated = find_grep_matches(target, pattern, literal=True, case_sensitive=case_sensitive)
 
     assert bool(matches) is expected
+    if matches:
+        if pattern:
+            assert matches[0].line == "..." + "界" * (196 - len(body)) + "😀" + body
+        else:
+            assert matches[0].line == "界" * 197 + "..."
     assert truncated is False
 
 

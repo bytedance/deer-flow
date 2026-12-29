@@ -338,7 +338,7 @@ def test_grep_literal_matches_regex_metacharacters(provider, tmp_path, pattern, 
 
 @pytest.mark.parametrize("single_file", [False, True], ids=["directory", "file"])
 @pytest.mark.parametrize("case_sensitive", [False, True], ids=["ignore-case", "match-case"])
-def test_grep_literal_finds_long_lines_with_bounded_prefix_summaries(provider, tmp_path, single_file, case_sensitive):
+def test_grep_literal_finds_long_lines_with_bounded_previews(provider, tmp_path, single_file, case_sensitive):
     root = tmp_path / "long-lines"
     root.mkdir()
     target = root / "data.json"
@@ -348,9 +348,9 @@ def test_grep_literal_finds_long_lines_with_bounded_prefix_summaries(provider, t
 
     matches, truncated = provider.sandbox.grep(str(search_root), pattern, literal=True, case_sensitive=case_sensitive)
 
-    # Search the full eligible line even when the fixed-length preview ends
-    # before the needle. `truncated` describes result limits, not preview text.
-    assert [(match.path, match.line_number, match.line) for match in matches] == [(str(target), 2, "x" * 197 + "...")]
+    expected = "..." + "x" * 182 + "Needle[0].value" if provider.name == "local" else "x" * 197 + "..."
+    assert [(match.path, match.line_number, match.line) for match in matches] == [(str(target), 2, expected)]
+    assert len(matches[0].line) <= 200
     assert truncated is False
 
 
