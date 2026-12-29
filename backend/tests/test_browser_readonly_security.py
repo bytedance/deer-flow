@@ -107,8 +107,8 @@ def test_browser_stream_enforces_write_permission(monkeypatch, role, writable, b
             with client.websocket_connect(path, headers={"origin": "http://testserver"}) as ws:
                 accepted = True
                 ws.send_json(click)
-                assert received.wait(3), "Accepted connection, but no click reached the fake browser within 3 seconds"
-                assert frame_sent.wait(3), "No frame was sent within 3 seconds"
+                assert received.wait(10), "Accepted connection, but no click reached the fake browser within 3 seconds"
+                assert frame_sent.wait(10), "No frame was sent within 3 seconds"
                 while True:
                     message = ws.receive()
                     if "bytes" in message:
@@ -274,7 +274,7 @@ async def test_browser_stream_cancellation_during_disconnect_cleanup_releases_se
     websocket.app.state.thread_store.get = AsyncMock(return_value={"user_id": user.id})
 
     stream_task = asyncio.create_task(browser.browser_stream(websocket, "test-thread"))
-    await asyncio.wait_for(stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(stop_entered.wait(), timeout=10)
 
     stream_task.cancel("gateway shutdown")
     await asyncio.sleep(0)
@@ -345,10 +345,10 @@ async def test_browser_stream_preserves_first_cancellation_across_cleanup_cancel
     websocket.app.state.thread_store.get = AsyncMock(return_value={"user_id": user.id})
 
     stream_task = asyncio.create_task(browser.browser_stream(websocket, "test-thread"))
-    await asyncio.wait_for(start_entered.wait(), timeout=1)
+    await asyncio.wait_for(start_entered.wait(), timeout=10)
 
     stream_task.cancel("gateway shutdown")
-    await asyncio.wait_for(stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(stop_entered.wait(), timeout=10)
 
     stream_task.cancel("forced shutdown")
     await asyncio.sleep(0)

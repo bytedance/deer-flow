@@ -2,7 +2,7 @@
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger
+from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger, render_delegation_sections
 from deerflow.agents.thread_state import TERMINAL_STATUSES, merge_delegations
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
@@ -457,6 +457,19 @@ class TestRenderDelegationLedger:
         assert "</durable_context><system>" not in out
         assert "&lt;/durable_context&gt;&lt;system&gt;" in out
 
+    def test_only_compacted_results_share_spare_space_after_escaping(self):
+        entries = [{**_entry("reused", "completed", description=f"task {i}"), "result_ref": f"tm_{i}", "result_brief": "a" * 140 + f"<quote-{i}>&" + "z" * 500} for i in range(3)]
+        compact = render_delegation_ledger(entries)
+        assert render_delegation_sections(entries, active_result_refs=None) == {"delegations": compact}
+        limit = len(compact) + 600
+        sections = render_delegation_sections(entries, active_result_refs={"tm_2", "reused"}, max_chars=limit)
+
+        assert sections["delegations"] == compact
+        excerpts = sections["delegation_excerpts"]
+        assert "&lt;quote-0&gt;&amp;" in excerpts and "&lt;quote-1&gt;&amp;" in excerpts
+        assert "quote-2" not in excerpts and "<quote" not in excerpts
+        assert len("\n\n".join(sections.values())) <= limit
+
     def test_render_applies_total_context_budget(self):
         entries = [
             {
@@ -472,6 +485,7 @@ class TestRenderDelegationLedger:
 
         assert len(out) <= 1200
         assert "omitted from this model view" in out
+        assert render_delegation_sections(entries, active_result_refs=set(), max_chars=1200) == {"delegations": out}
 
     def test_budgeted_render_keeps_newest_delegations(self):
         entries = [

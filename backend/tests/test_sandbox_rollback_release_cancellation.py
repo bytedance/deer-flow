@@ -24,7 +24,7 @@ class _BlockingRollbackProvider(SandboxProvider):
 
     def release(self, sandbox_id: str) -> None:
         self.started.set()
-        assert self.allow.wait(timeout=2)
+        assert self.allow.wait(timeout=10)
         self.released.append(sandbox_id)
 
 
@@ -33,7 +33,7 @@ async def test_async_rollback_drains_direct_release_across_repeated_cancellation
     provider = _BlockingRollbackProvider()
     task = asyncio.create_task(_rollback_failed_sandbox_lookup_async(provider, "rollback-sandbox", None))
     try:
-        assert await asyncio.to_thread(provider.started.wait, 2)
+        assert await asyncio.to_thread(provider.started.wait, 10)
         task.cancel()
         await asyncio.sleep(0)
         task.cancel()

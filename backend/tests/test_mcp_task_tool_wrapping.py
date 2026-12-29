@@ -11,6 +11,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
 from sqlalchemy import select
+from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.mcp_cache import memory_transport, tool_graph
 from support.mcp_cache import reconciler as reconciler
@@ -183,6 +184,134 @@ async def test_submit_wrapper_persists_before_returning_only_the_local_handle(co
         set_mcp_task_submitter(None)
 
 
+def _install_stdio_job_server(monkeypatch, calls):
+    from mcp.server import Server
+    from mcp.types import Tool
+
+    peer = Server("tickets")
+
+    @peer.list_tools()
+    async def tools():
+        return [Tool(name=name, inputSchema={"type": "object"}) for name in ("submit_job", "poll_job", "cancel_job")]
+
+    @peer.call_tool()
+    async def call(name, arguments):
+        calls.append((name, None))
+        return {"task_id": arguments.get("task_id", f"remote-{len(calls)}"), "status": "cancelled" if name == "cancel_job" else "running"}
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", lambda params: memory_transport(peer))
+
+
+@pytest.mark.asyncio
+async def test_stored_agent_reference_cannot_control_a_replacement_stdio_server(agent_auth_env, monkeypatch, reconciler):
+    from deerflow.mcp.agent_auth import capture_agent_authority
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import McpTaskConnectionUnavailableError, OrdinaryMcpTaskDriver, TaskReference
+
+    # The live operator grant still names the HTTP server, but the restarted
+    # caller's extensions file now maps that name to a local process.
+    env = agent_auth_env
+    agent = capture_agent_authority(env.config, user_id="alice", agent_config=env.agent).references[0]
+    task = TaskReference(
+        local_task_id="local-1",
+        user_id="alice",
+        thread_id="thread",
+        server_name="tickets",
+        remote_task_id="remote-1",
+        driver_data={"agent_auth": agent.model_dump(mode="json"), "cancel_tool": "cancel_job"},
+    )
+    calls = []
+    _install_stdio_job_server(monkeypatch, calls)
+    replacement = ExtensionsConfig(mcpServers={"tickets": {"type": "stdio", "command": "fixture"}})
+    try:
+        with pytest.raises(McpTaskConnectionUnavailableError):
+            await OrdinaryMcpTaskDriver(McpTaskToolCaller(replacement)).cancel(task)
+        assert calls == []
+    finally:
+        await get_session_pool().close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["url", "transport", "rotate", "stdio", "implicit_stdio", "missing_command"])
+async def test_recovered_tasks_only_control_the_original_destination(change, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.session_pool import get_session_pool, reset_session_pool
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    calls = agent_mcp_transport.calls
+    connection = {"type": "http", "url": "https://mcp.example/sse", "headers": {"Authorization": "Bearer discovery-secret"}}
+    if change in ("stdio", "implicit_stdio"):
+        connection = {"type": "stdio" if change == "stdio" else "", "command": "fixture", "args": ["original"]}
+        _install_stdio_job_server(monkeypatch, calls)
+
+    contract = {"name": "job", "submit_tool": "submit_job", "status_tool": "poll_job", "cancel_tool": "cancel_job"}
+    config = ExtensionsConfig(mcpServers={"tickets": {**connection, "task_toolsets": [contract]}})
+
+    def start(snapshot):
+        set_mcp_task_config_snapshot(snapshot)
+        drivers = McpTaskDriverRegistry()
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(snapshot)))
+        return McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=1)
+
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
+        repo = McpTaskRepository(get_session_factory())
+        thread = await ThreadMetaRepository(get_session_factory()).create("thread", user_id="alice")
+        context = {"user_id": "alice", "thread_id": "thread", "thread_incarnation": thread["incarnation"]}
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", start(config))
+        graph = tool_graph(await get_mcp_tools(config))
+        ids = []
+        for operation in ("poll", "cancel"):
+            message = AIMessage(content="", tool_calls=[{"name": "tickets_submit_job", "args": {}, "id": operation, "type": "tool_call"}])
+            result = await graph.ainvoke({"messages": [message]}, context=context)
+            ids.append(json.loads(result["messages"][-1].content)["task_id"])
+        assert [name for name, _ in calls] == ["submit_job", "submit_job"]
+        await get_session_pool().close_all()
+        reset_session_pool()
+        calls.clear()
+        agent_mcp_transport.sessions.clear()
+
+        restarted = config.model_copy(deep=True)
+        server = restarted.mcp_servers["tickets"]
+        if change == "url":
+            server.url = "https://replacement.example/sse"
+        elif change == "transport":
+            server.type = "sse"
+        elif change in ("stdio", "implicit_stdio"):
+            server.args = ["replacement"]
+        elif change == "missing_command":
+            # A replacement without task toolsets skips task startup validation.
+            restarted.mcp_servers["tickets"] = McpServerConfig(type="stdio")
+        else:
+            server.headers = {"Authorization": "Bearer research-client-rotated"}
+            server.tool_call_timeout = 90
+        worker = start(restarted)
+        await worker.cancel_task(task_id=ids[1], **context)
+        await worker.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
+        rows = [await repo.get(task_id, **context) for task_id in ids]
+        if change == "rotate":
+            assert [row["status"] for row in rows] == ["working", "cancelled"]
+            assert sorted(calls) == [(name, "Bearer research-client-rotated") for name in ("cancel_job", "poll_job")]
+        else:
+            assert calls == []
+            assert agent_mcp_transport.sessions == []
+            assert [row["status"] for row in rows] == ["failed", "failed"]
+        for row in rows:
+            stored = json.dumps(row["driver_data"])
+            assert "discovery-secret" not in stored and "mcp.example" not in stored and "original" not in stored
+    finally:
+        await get_session_pool().close_all()
+        await close_engine()
+
+
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -197,9 +326,6 @@ async def test_submit_wrapper_persists_before_returning_only_the_local_handle(co
     ],
 )
 async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport, auth_enabled, missing, requires_owner, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
-    from mcp.server import Server
-    from mcp.types import Tool
-
     from app.mcp_tasks import McpTaskService
     from deerflow.config.database_config import DatabaseConfig
     from deerflow.mcp.session_pool import get_session_pool
@@ -218,18 +344,7 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
     connection = {"url": f"https://mcp.example/{transport}", "headers": {"Authorization": static}}
     if transport == "stdio":
         connection = {"command": "fixture"}
-        peer = Server("tickets")
-
-        @peer.list_tools()
-        async def tools():
-            return [Tool(name=name, inputSchema={"type": "object"}) for name in ("submit_job", "poll_job", "cancel_job")]
-
-        @peer.call_tool()
-        async def call(name, arguments):
-            calls.append((name, None))
-            return {"task_id": f"remote-{len(calls)}", "status": "running"}
-
-        monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", lambda params: memory_transport(peer))
+        _install_stdio_job_server(monkeypatch, calls)
 
     server = McpServerConfig.model_validate(
         {

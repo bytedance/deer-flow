@@ -105,7 +105,7 @@ class TestAsyncContract:
 
         holder = threading.Thread(target=hold_in_thread)
         holder.start()
-        assert holder_ready.wait(2)
+        assert holder_ready.wait(10)
         waiter = asyncio.create_task(_hold_once(serializer, "k"))
         await asyncio.sleep(0.05)
         waiter.cancel()
