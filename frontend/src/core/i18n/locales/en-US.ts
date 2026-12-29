@@ -1312,6 +1312,18 @@ export const enUS: Translations = {
 
   // Scheduled tasks
   scheduledTasks: {
+    timePreview: {
+      loading: "Checking the time with the server…",
+      failed: "Couldn’t verify the time with the server.",
+      retry: "Retry preview",
+      scheduled: "Scheduled for {time}",
+      next: "Next run at {time}",
+      random:
+        "This schedule picks a random time when saved. One example is {time}.",
+      end: "Ends at {time}",
+      different:
+        "Your browser shows {time} for the same instant. The server’s timezone rules apply.",
+    },
     scheduleType: {
       cron: "Recurring",
       once: "One-time",

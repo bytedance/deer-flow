@@ -1220,6 +1220,16 @@ export const zhCN: Translations = {
 
   // 定时任务
   scheduledTasks: {
+    timePreview: {
+      loading: "正在向服务器核对时间…",
+      failed: "无法向服务器核对时间。",
+      retry: "重试预览",
+      scheduled: "计划执行时间为 {time}",
+      next: "下一次执行时间为 {time}",
+      random: "此计划在保存时随机选择执行时间，例如 {time}。",
+      end: "截止于 {time}",
+      different: "浏览器将同一时刻显示为 {time}。排期以服务器的时区规则为准。",
+    },
     scheduleType: {
       cron: "重复",
       once: "单次",

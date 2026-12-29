@@ -17,6 +17,7 @@ import sys
 import threading
 from collections import defaultdict
 from contextlib import asynccontextmanager, closing
+from contextvars import copy_context
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import tool
+from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 
@@ -835,3 +837,67 @@ async def test_shutdown_drains_cancelled_child_and_fences_late_dispatch(native_e
             assert "shutting down" in after_close.error
         finally:
             native_executor.cleanup_background_task(after_close_id)
+
+
+@pytest.mark.asyncio
+async def test_owner_loop_stop_releases_registry_entry(native_executor, tmp_path):
+    """Teardown on a stopped owner loop must free the registry and fence dispatch."""
+    from deerflow.subagents.checkpoints import _captured_runtime, _runtimes, capture_checkpoint_runtime, subagent_checkpoint_runtime
+
+    config = _config(tmp_path)
+    before_threads = set(threading.enumerate())
+    async with make_checkpointer(config) as saver:
+        manager = subagent_checkpoint_runtime(config, saver)
+        runtime = await manager.__aenter__()
+        owner = runtime.loop
+        try:
+            assert owner is not None
+            assert _runtimes[id(saver)] is runtime
+
+            # A dispatch captured while the runtime is live resolves it through
+            # LangGraph's checkpointer config key.
+            live_context = copy_context()
+            live_context.run(var_child_runnable_config.set, {"configurable": {CONFIG_KEY_CHECKPOINTER: saver}})
+            capture_checkpoint_runtime(live_context)
+            assert live_context.get(_captured_runtime) is runtime
+
+            # Stop the persistent owner loop before the context exits, as an
+            # outer loop shutdown that could not drain its registered runtime.
+            owner.call_soon_threadsafe(owner.stop)
+            await asyncio.to_thread(native_executor._isolated_subagent_loop_thread.join, 10)
+            assert not owner.is_running()
+
+            with pytest.raises(RuntimeError, match="owner loop stopped"):
+                await manager.__aexit__(None, None, None)
+
+            assert runtime.closed is False
+            assert runtime.closing is True
+            assert id(saver) not in _runtimes
+
+            # A later dispatch in a fresh context must not pick up the dead
+            # runtime from the registry again.
+            dispatch_context = copy_context()
+            dispatch_context.run(var_child_runnable_config.set, {"configurable": {CONFIG_KEY_CHECKPOINTER: saver}})
+            capture_checkpoint_runtime(dispatch_context)
+
+            assert dispatch_context.get(_captured_runtime) is None
+        finally:
+            if owner is not None and not owner.is_closed():
+                if owner.is_running():
+                    await manager.__aexit__(None, None, None)
+                else:
+                    # Teardown could not drain the peer saver on the stopped
+                    # owner loop. Run the stop on that loop before closing it so
+                    # the peer SQLite connection and its worker thread exit.
+                    await asyncio.to_thread(owner.run_until_complete, runtime.stop())
+                    owner.close()
+            _runtimes.pop(id(saver), None)
+        assert runtime.closed
+        await saver.setup()
+
+    # Closing the loop above must not leave the drained peer's aiosqlite
+    # connection worker thread behind.
+    started = [thread for thread in threading.enumerate() if thread not in before_threads and "_connection_worker_thread" in thread.name]
+    for thread in started:
+        thread.join(timeout=10)
+    assert not [thread for thread in started if thread.is_alive()]
