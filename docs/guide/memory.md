@@ -69,6 +69,8 @@ backend only to flush it.
 A flush timeout does not stop an extraction that is already running. If updates
 are still processing or queued when the budget ends, the Gateway logs a warning
 and leaves the backend open; process exit can still lose those updates.
+Mem0 and Honcho writes count as processing until the HTTP call returns, even if
+the run that started them was cancelled.
 Config reload failures are logged without aborting runtime
 teardown. For Kubernetes, budget `terminationGracePeriodSeconds` for all shutdown
 hooks, config/backend resolution, `memory.shutdown_flush_timeout_seconds`, and

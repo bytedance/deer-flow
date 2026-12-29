@@ -111,6 +111,7 @@ from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_checkpoint_history_seed_events
 from deerflow.runtime.keyed_lock import KeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
+from deerflow.runtime.runs.manager import START_FAILURE_PREFIX, UnstartedResume
 from deerflow.runtime.runs.naming import resolve_root_run_name
 from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS
 from deerflow.runtime.secret_context import (
@@ -1253,7 +1254,7 @@ async def _find_admitted_run_for_idempotency_key(
 
 def _is_retryable_resume_start_failure(record: RunRecord | None) -> bool:
     """Whether admission failed before a resume worker could attach."""
-    return record is not None and record.status == RunStatus.error and isinstance(record.error, str) and record.error.startswith("Failed to attach run worker:")
+    return record is not None and record.status == RunStatus.error and isinstance(record.error, str) and record.error.startswith(START_FAILURE_PREFIX)
 
 
 async def _discard_failed_resume_admission(request: Request, run_mgr: RunManager, record: RunRecord) -> None:
@@ -3631,8 +3632,12 @@ async def start_run_reporting_reuse(
                     # The stream lease was established before durable admission.
                     # Once resume persistence succeeds, keep task attachment
                     # await-free so cancellation cannot strand a pending row.
+                    if command and command.get("resume") is not None and not getattr(request.state, "coordination_execution_id", None):
+                        # Coordination recovers its workers' pauses itself.
+                        record.unstarted_resume = UnstartedResume(answered_approval)
                     run_mgr.attach_task(record.run_id, asyncio.create_task(worker))
-                    if producer_lease_started:
+                    withdrawn = getattr(record, "resume_withdrawn", False) is True
+                    if producer_lease_started and not withdrawn:
                         transfer_producer_lease = _declared_bridge_method(
                             bridge,
                             "transfer_producer_lease",
@@ -3644,7 +3649,7 @@ async def start_run_reporting_reuse(
                             )
                         producer_lease_handed_off = True
                 except BaseException as exc:
-                    attachment_error = f"Failed to attach run worker: {exc}"
+                    attachment_error = f"{START_FAILURE_PREFIX} {exc}"
                     task = record.task
                     if task is None:
                         worker.close()
@@ -3668,6 +3673,9 @@ async def start_run_reporting_reuse(
                     failed_start_cleanup = asyncio.create_task(cleanup_failed_attachment())
                     await asyncio.shield(failed_start_cleanup)
                     raise
+                if withdrawn:
+                    await run_mgr.wait_resume_withdrawn(record.run_id)
+                    raise RunAdmissionClosedError("Run admission is closed")
         except RunAdmissionClosedError as exc:
             raise ServiceDrainingError() from exc
         except ConflictError as exc:

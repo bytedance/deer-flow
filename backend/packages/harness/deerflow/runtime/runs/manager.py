@@ -10,8 +10,8 @@ import socket
 import sqlite3
 import threading
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -197,6 +197,11 @@ class AdmissionState(StrEnum):
     closed = "closed"
 
 
+# Callers recognise a start that never ran, and may be retried, by this prefix.
+START_FAILURE_PREFIX = "Failed to attach run worker:"
+RESUME_WITHDRAWN_ERROR = f"{START_FAILURE_PREFIX} Gateway shut down before the resume started"
+
+
 class RunAdmissionClosedError(RuntimeError):
     """The local worker is no longer accepting runs or interactive input."""
 
@@ -336,6 +341,10 @@ class RunRecord:
     abort_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     abort_action: str = "interrupt"
     coordination_shutdown: bool = False
+    # Set before attachment, until the worker enters ``running``. Shutdown withdraws
+    # such a resume instead of consuming a decision that never ran.
+    unstarted_resume: UnstartedResume | None = field(default=None, repr=False)
+    resume_withdrawn: bool = False
     error: str | None = None
     model_name: str | None = None
     store_only: bool = False
@@ -413,6 +422,13 @@ class ApprovalAnswerHandle:
     answered_revision: int = field(repr=False, compare=False)
 
 
+@dataclass(frozen=True)
+class UnstartedResume:
+    """A resume whose worker has not started. ``answer`` is the approval it consumed."""
+
+    answer: ApprovalAnswerHandle | None
+
+
 class RunStartOutcome(StrEnum):
     """Result of the pending-to-running startup barrier."""
 
@@ -454,6 +470,7 @@ class RunManager:
         self._active_run_ids: tuple[str, ...] = ()
         self._awaiting_worker: set[str] = set()
         self._shutdown_cancelling = False
+        self._withdrawals: dict[str, asyncio.Task[bool]] = {}
         self._drain_changed = asyncio.Event()
         # Secondary index: thread_id -> insertion-ordered run_id set (a dict is
         # used as an ordered set), maintained in lockstep with ``_runs`` so
@@ -525,7 +542,7 @@ class RunManager:
     def _sync_drain_run(self, run_id: str) -> None:
         """Publish an immutable active-ID snapshot, excluding retained terminal history."""
         record = self._runs.get(run_id)
-        active = run_id in self._awaiting_worker
+        active = run_id in self._awaiting_worker or run_id in self._withdrawals
         if not active and record is not None and record.operation_kind == ThreadOperationKind.run:
             if record.task is not None:
                 active = not record.task.done()
@@ -538,8 +555,8 @@ class RunManager:
                 self._active_run_ids = tuple(current for current in self._active_run_ids if current != run_id)
         self._drain_changed.set()
 
-    @staticmethod
-    def _signal_shutdown(record: RunRecord, action: str = "interrupt") -> None:
+    def _signal_shutdown(self, record: RunRecord, action: str | None = None) -> None:
+        """Abort *record*. *action* is a user cancellation the store had already accepted."""
         from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA
 
         if record.abort_event.is_set():
@@ -547,8 +564,14 @@ class RunManager:
         unstarted_wakeup = record.status == RunStatus.pending and origin_kind_of(record.metadata) == "coordination_wakeup"
         if (record.metadata or {}).get(RUN_GRANT_METADATA) or unstarted_wakeup:
             record.coordination_shutdown = True
-        record.abort_action = action
+        record.resume_withdrawn = action is None and record.unstarted_resume is not None
+        record.abort_action = action or "interrupt"
         record.abort_event.set()
+        if record.resume_withdrawn:
+            # Start now: unrelated workers can use up the whole shutdown budget.
+            withdrawal = asyncio.create_task(self._withdraw_after_worker(record), name=f"withdraw-resume-{record.run_id}")
+            self._withdrawals[record.run_id] = withdrawal
+            withdrawal.add_done_callback(lambda task: self._finish_withdrawal(record.run_id, task))
 
     def expect_worker(self, run_id: str) -> None:
         """Keep a run visible to drain until its worker attaches or its start is abandoned.
@@ -577,6 +600,36 @@ class RunManager:
         if self._shutdown_cancelling:
             self._signal_shutdown(record)
             task.cancel()
+
+    def _finish_withdrawal(self, run_id: str, task: asyncio.Task[bool]) -> None:
+        self._withdrawals.pop(run_id, None)
+        self._sync_drain_run(run_id)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("Could not withdraw resume %s on shutdown: %r", run_id, error)
+
+    async def _withdraw_after_worker(self, record: RunRecord) -> bool:
+        if record.task is not None:
+            await asyncio.wait({record.task})
+        return await self.withdraw_resume(record)
+
+    async def wait_resume_withdrawn(self, run_id: str) -> None:
+        if (withdrawal := self._withdrawals.get(run_id)) is not None:
+            await asyncio.wait({withdrawal})
+
+    @contextmanager
+    def hold_admission(self) -> Iterator[None]:
+        """Admit work that is not a run yet, and keep drain waiting until it settles."""
+        ticket = object()
+        with self._state_lock:
+            if self._admission_state != AdmissionState.open:
+                raise RunAdmissionClosedError("Run admission is closed")
+            self._inflight_admissions.add(ticket)
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                self._inflight_admissions.discard(ticket)
+            self._drain_changed.set()
 
     @asynccontextmanager
     async def _admission_scope(self, thread_id: str, run_id: str, *, operation_kind: ThreadOperationKind = ThreadOperationKind.run) -> AsyncIterator[object | None]:
@@ -1714,6 +1767,7 @@ class RunManager:
                     restore_stop_reason = record.stop_reason
                 else:
                     record.status = RunStatus.running
+                    record.unstarted_resume = None
                     record.updated_at = _now_iso()
                     logger.info("Run %s -> %s", run_id, RunStatus.running.value)
                     return RunStartOutcome.started
@@ -2029,6 +2083,28 @@ class RunManager:
                     record.terminal_status_persisted = answer.previous_terminal_persisted
                     record.terminal_commit_pending = answer.previous_terminal_commit_pending
         return True
+
+    async def withdraw_resume(self, record: RunRecord) -> bool:
+        """End a resume that shutdown stopped before it started, and give back its approval.
+
+        A cancellation accepted first, also by a peer, consumes the decision instead.
+        The checkpoint pause is untouched either way.
+        """
+        resume, record.unstarted_resume = record.unstarted_resume, None
+        if resume is None or record.status != RunStatus.pending or record.ownership_lost:
+            return False
+        if self.heartbeat_enabled and self._store is not None:
+            action = await self.set_status_if_not_cancelled(record.run_id, RunStatus.error, error=RESUME_WITHDRAWN_ERROR)
+            if action == "rollback":
+                await self.set_status(record.run_id, RunStatus.error, error="Rolled back by user")
+            elif action is not None:
+                await self.set_status(record.run_id, RunStatus.interrupted)
+            withdrawn = action is None and record.error == RESUME_WITHDRAWN_ERROR and not record.ownership_lost
+        else:
+            withdrawn = await self.fail_start_if_pending(record.run_id, error=RESUME_WITHDRAWN_ERROR)
+        if withdrawn and resume.answer is not None and not await self.restore_approval_answer(resume.answer):
+            logger.warning("Approval run %s changed before shutdown could restore it", resume.answer.run_id)
+        return withdrawn
 
     async def persist_metadata(self, run_id: str) -> bool:
         """Upsert the full run record so metadata (e.g. HITL payload) is durable."""
@@ -4035,7 +4111,7 @@ class RunManager:
             finalizing = [record for record in candidates if record.run_id not in inflight_ids]
             finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
-                self._signal_shutdown(record, pending_winners.get(record.run_id, "interrupt"))
+                self._signal_shutdown(record, pending_winners.get(record.run_id))
                 record.task.cancel()  # type: ignore[union-attr]  # filtered above
                 # Status is decided AFTER the drain (below), not here: a run that
                 # completes on its own during the drain must keep its real status.
@@ -4070,14 +4146,17 @@ class RunManager:
                 self._signal_shutdown(record)
             inflight.append(record)
 
-        if not inflight:
+        if not inflight and not self._withdrawals:
             await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
             return
 
         tasks = [record.task for record in inflight if record.task is not None]
         pending = set()
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        if waiting := [*tasks, *self._withdrawals.values()]:
+            _, pending = await asyncio.wait(waiting, timeout=max(0.0, deadline - loop.time()))
+            if self._withdrawals:
+                logger.warning("Run drain budget exhausted before withdrawing %d unstarted resume(s)", len(self._withdrawals))
+            pending.intersection_update(tasks)
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their
         # own (still pending after the timeout, or ended cancelled). A run that
@@ -4101,6 +4180,9 @@ class RunManager:
                 if record.run_id in finalizing_ids:
                     # The staged terminal status is committed by the run's own
                     # finalizer; shutdown must not overwrite it with interrupted.
+                    continue
+                if record.resume_withdrawn:
+                    # Its withdrawal owns the terminal status.
                     continue
                 if record.status in (RunStatus.pending, RunStatus.running):
                     record.status = RunStatus.interrupted

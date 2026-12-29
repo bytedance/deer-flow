@@ -883,6 +883,12 @@ replay), steer, queue, input retry and manual scheduled triggers
 joining or streaming existing runs, cancellation, deleting queued inputs and
 answering pending tool approvals remain available.
 
+A manual trigger that was admitted before drain started stays in the in-flight
+count until its occurrence is launched or queued. A resume that shutdown stops
+before its agent starts does not consume the decision: the approval is restored and
+the same `Idempotency-Key` can be retried on another instance. The first request
+gets `gateway_draining`, or its run ends as `error` if it was already accepted.
+
 ### Custom Agent portability
 
 `GET /api/agents/{name}/export` downloads a version-1 JSON package for a

@@ -845,6 +845,70 @@ async def test_shutdown_leaves_storage_open_while_timed_out_flush_can_still_writ
         manager._storage.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["mem0", "honcho"])
+async def test_remote_memory_write_outlives_its_cancelled_run(backend, monkeypatch, caplog):
+    """The run is gone, its HTTP write is not: drain times out and the client stays open."""
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    from app.gateway.app import _shutdown_memory_backend
+    from app.gateway.lifecycle import DrainOutcome, GatewayLifecycle
+    from deerflow.agents.memory.backends.honcho.honcho_manager import HonchoMemoryManager
+    from deerflow.agents.memory.backends.mem0.mem0_manager import Mem0Manager
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.runs.schemas import RunStatus
+
+    entered, release = threading.Event(), threading.Event()
+
+    def respond(_request):
+        entered.set()
+        assert release.wait(10), "the test never released the write"
+        return httpx.Response(200, json={})
+
+    if backend == "mem0":
+        monkeypatch.setenv("MEM0_API_KEY", "test-key")
+        manager = Mem0Manager(backend_config={})
+    else:
+        manager = HonchoMemoryManager.from_config({"base_url": "http://honcho.test"})
+    manager._client._http.close()
+    http = manager._client._http = httpx.Client(base_url="http://memory.test", transport=httpx.MockTransport(respond))
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, shutdown_flush_timeout_seconds=0.05))
+    monkeypatch.setattr("app.gateway.app.get_app_config", lambda: config)
+    monkeypatch.setattr("app.gateway.lifecycle.peek_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.memory.peek_memory_manager", lambda: manager)
+    runs = RunManager()
+    lifecycle = GatewayLifecycle(runs)
+    record = await runs.create("thread")
+    run = asyncio.create_task(manager.aadd("thread", [HumanMessage(content="remember")], user_id="user"))
+    runs.attach_task(record.run_id, run)
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        await runs.set_status(record.run_id, RunStatus.interrupted)
+        lifecycle.begin_drain()
+        waiting = await lifecycle.wait_drained(timeout=0.05)
+        assert waiting.outcome == DrainOutcome.MEMORY_FLUSH_TIMED_OUT
+        assert waiting.status.memory.processing_updates == 1
+
+        await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=lifecycle)
+        assert not http.is_closed
+        assert "leaving backend open" in caplog.text
+
+        release.set()
+        assert (await asyncio.to_thread(manager.drain_pending, 5)).completed
+        await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=lifecycle)
+        assert http.is_closed
+    finally:
+        release.set()
+        await asyncio.gather(run, return_exceptions=True)
+        await asyncio.to_thread(manager.drain_pending, 5)
+        manager.close()
+
+
 @asynccontextmanager
 async def _lifespan_with_run_drain(manager, events, *, finalize=None, enabled=True):
     from app.gateway.app import lifespan

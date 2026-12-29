@@ -41,6 +41,7 @@ from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRunStatus
+from deerflow.runtime import RunAdmissionClosedError
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_PAUSED_WHILE_QUEUED
 from deerflow.scheduler.schedules import (
     next_run_at as compute_next_run_at,
@@ -614,7 +615,12 @@ async def trigger_scheduled_task(task_id: str, request: Request):
     manager = getattr(state, "run_manager", None)
     if manager is not None and manager.is_draining:
         raise ServiceDrainingError()
-    result = await service.dispatch_task(task, now=datetime.now(UTC), trigger="manual")
+    hold_admission = getattr(manager, "hold_admission", None)
+    admission = {"admission": hold_admission} if callable(hold_admission) else {}
+    try:
+        result = await service.dispatch_task(task, now=datetime.now(UTC), trigger="manual", **admission)
+    except RunAdmissionClosedError as exc:
+        raise ServiceDrainingError() from exc
     outcome = result.get("outcome")
     if outcome == "not_found":
         raise scheduler_error(404, "task_not_found", result.get("error") or "Scheduled task not found")

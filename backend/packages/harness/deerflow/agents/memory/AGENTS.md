@@ -88,7 +88,8 @@ client or the real storage, because the payload shape is the contract.
   ID. Two messages with the same text and different IDs are both stored.
 - **Reject another owner before any remote call.** The failure policy still
   decides the turn: a refused write under `log_and_drop` must not fail the run.
-- **Shutdown drains active work** before it closes a client.
+- **Shutdown drains active work** before it closes a client. Cancelling a run does
+  not stop a `to_thread` write, so mark synchronous writes with `tracked_write`.
 
 ## Injection
 

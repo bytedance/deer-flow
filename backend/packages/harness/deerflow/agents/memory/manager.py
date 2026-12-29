@@ -24,8 +24,10 @@ import os
 import sys
 import threading
 from abc import abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ClassVar, Literal
@@ -146,6 +148,49 @@ class MemoryDrainReport:
     processing: int = 0
     failed: int = 0
     error: str | None = None
+
+
+class MemoryWriteTracker:
+    """Count synchronous writes until they return.
+
+    Cancelling ``asyncio.to_thread`` ends the awaiting task, not the thread, so
+    a backend counts inside the write itself.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._active = 0
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        with self._changed:
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._active -= 1
+                self._changed.notify_all()
+
+    def snapshot(self) -> MemoryDrainSnapshot:
+        with self._changed:
+            return MemoryDrainSnapshot(processing_updates=self._active, is_processing=bool(self._active))
+
+    def drain(self, timeout: float) -> MemoryDrainReport:
+        with self._changed:
+            self._changed.wait_for(lambda: not self._active, timeout=max(0.0, timeout))
+            return MemoryDrainReport(completed=not self._active, processing=self._active)
+
+
+def tracked_write[**P, R](method: Callable[P, R]) -> Callable[P, R]:
+    """Count a backend's synchronous write method in its ``_writes`` tracker."""
+
+    @wraps(method)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        with args[0]._writes.track():
+            return method(*args, **kwargs)
+
+    return run
 
 
 class MemoryManager(BaseModel):

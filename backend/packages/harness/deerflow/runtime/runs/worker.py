@@ -1413,6 +1413,9 @@ async def run_agent(
         await run_manager.set_finalizing(run_id, True)
         if record.ownership_lost:
             return
+        if record.resume_withdrawn and record.status == RunStatus.pending:
+            await run_manager.withdraw_resume(record)
+            return
         if action == "rollback":
             record.rollback_finalization_pending = run_manager.heartbeat_enabled and run_manager._store is not None
             await run_manager.set_status(

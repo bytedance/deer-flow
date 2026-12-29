@@ -6,6 +6,7 @@ import secrets
 import threading
 from datetime import UTC, datetime
 from functools import partial
+from inspect import unwrap
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -44,7 +45,7 @@ from deerflow.runtime import MemoryStreamBridge
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.inputs import RunInputs
-from deerflow.runtime.runs.manager import RunManager
+from deerflow.runtime.runs.manager import RunManager, RunStartOutcome
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE
@@ -295,6 +296,176 @@ async def test_cancelled_resume_stays_inflight_until_worker_attachment_settles(g
         for task in filter(None, (resume, waiter)):
             task.cancel()
         await asyncio.gather(*filter(None, (resume, waiter)), return_exceptions=True)
+
+
+APPROVAL = {"request_id": "approval", "pending_tool_call_ids": ["call"], "actions": [{"request_id": "approval", "tool_call_id": "call"}]}
+
+
+@pytest_asyncio.fixture
+async def paused_resume(gateway, monkeypatch):
+    """A thread waiting for one approval, and a second Gateway worker on the same store."""
+    client, state, user = gateway
+    owner = str(user.id)
+    await state.thread_store.create("thread", user_id=owner)
+    paused = await state.run_manager.create_or_reject("thread", "lead_agent", user_id=owner, metadata={"hitl_approval": APPROVAL})
+    await state.run_manager.set_status(paused.run_id, RunStatus.waiting_for_input)
+    executed = []
+
+    async def run_agent(_bridge, manager, record, **_kwargs):
+        if await manager.try_start(record.run_id) == RunStartOutcome.started:
+            executed.append(record.run_id)
+            await manager.set_status(record.run_id, RunStatus.success)
+
+    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    monkeypatch.setattr("app.gateway.services.get_app_config", lambda: config)
+    monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("app.gateway.hitl_approval.validate_resume_request", AsyncMock(return_value={"call": "approval"}))
+    body = {"command": {"resume": {"responses": [{"tool_call_id": "call", "request_id": "approval", "option_id": "approve"}]}}}
+
+    def post():
+        return client.post("/api/threads/thread/runs", json=body, headers={"Idempotency-Key": "decision"})
+
+    async def retry_on_peer():
+        """Retry the same key twice elsewhere: the decision executes exactly once."""
+        restored = await state.run_store.get(paused.run_id)
+        assert restored["status"] == "waiting_for_input"
+        assert restored["metadata"]["hitl_approval"] == APPROVAL
+        monkeypatch.setattr("app.gateway.services.run_agent", run_agent)
+        state.run_manager = RunManager(store=state.run_store)
+        responses = [await post(), await post()]
+        assert [response.status_code for response in responses] == [200, 200], responses[0].text
+        (run_id,) = {response.json()["run_id"] for response in responses}
+        record = await state.run_manager.get(run_id, user_id=owner)
+        await asyncio.wait_for(record.task, 5)
+        assert executed == [run_id]
+        assert (await state.run_store.get(run_id))["status"] == "success"
+        assert (await state.run_store.get(paused.run_id))["status"] == "success"
+
+    return SimpleNamespace(state=state, owner=owner, paused=paused, post=post, retry_on_peer=retry_on_peer, executed=executed)
+
+
+@pytest.mark.parametrize("shutdown_first_step", ["before_attach", "after_attach"])
+async def test_shutdown_before_the_resume_worker_runs_keeps_the_decision_retryable(paused_resume, monkeypatch, shutdown_first_step):
+    manager = paused_resume.state.run_manager
+    mark, restore, shutdowns = manager.mark_approval_answered, manager.restore_approval_answer, []
+
+    async def slow_restore(answer):
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not shutdowns[0].done(), "shutdown must wait for the approval"
+        return await restore(answer)
+
+    monkeypatch.setattr(manager, "restore_approval_answer", slow_restore)
+
+    async def answer_then_shut_down(*args, **kwargs):
+        answer = await mark(*args, **kwargs)
+        assert answer is not None
+        shutdowns.append(asyncio.create_task(manager.shutdown(timeout=5)))
+        if shutdown_first_step == "before_attach":
+            async with asyncio.timeout(5):
+                while not manager.is_draining:
+                    await asyncio.sleep(0)
+        return answer
+
+    monkeypatch.setattr(manager, "mark_approval_answered", answer_then_shut_down)
+    response = await asyncio.wait_for(paused_resume.post(), 5)
+    await asyncio.wait_for(shutdowns[0], 5)
+    if shutdown_first_step == "before_attach":
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "gateway_draining"
+    else:
+        assert response.status_code == 200, response.text
+    assert not paused_resume.executed
+    await paused_resume.retry_on_peer()
+
+
+async def test_busy_worker_does_not_starve_the_withdrawal_of_a_resume(paused_resume, monkeypatch):
+    manager = paused_resume.state.run_manager
+    busy = await manager.create("other")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def ignore_cancellation():
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    worker = asyncio.create_task(ignore_cancellation())
+    manager.attach_task(busy.run_id, worker)
+    await asyncio.wait_for(entered.wait(), 5)
+    mark, shutdowns = manager.mark_approval_answered, []
+
+    async def answer_then_shut_down(*args, **kwargs):
+        answer = await mark(*args, **kwargs)
+        shutdowns.append(asyncio.create_task(manager.shutdown(timeout=0.2)))
+        return answer
+
+    monkeypatch.setattr(manager, "mark_approval_answered", answer_then_shut_down)
+    try:
+        assert (await asyncio.wait_for(paused_resume.post(), 5)).status_code == 200
+        await asyncio.wait_for(shutdowns[0], 5)
+        assert not worker.done()
+        await paused_resume.retry_on_peer()
+    finally:
+        release.set()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_accepted_peer_cancellation_wins_over_withdrawing_a_resume(paused_resume, monkeypatch, action):
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+
+    state = paused_resume.state
+    manager = state.run_manager = RunManager(store=state.run_store, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+    mark, admitted, shutdowns = manager.mark_approval_answered, [], []
+
+    async def answer_then_cancel_on_peer(*args, **kwargs):
+        answer = await mark(*args, **kwargs)
+        (run_id,) = manager.drain_snapshot().active_run_ids
+        admitted.append(run_id)
+        await state.run_store.request_cancel(run_id, action=action)
+        shutdowns.append(asyncio.create_task(manager.shutdown(timeout=5)))
+        async with asyncio.timeout(5):
+            while not manager.is_draining:
+                await asyncio.sleep(0)
+        return answer
+
+    monkeypatch.setattr(manager, "mark_approval_answered", answer_then_cancel_on_peer)
+    assert (await asyncio.wait_for(paused_resume.post(), 5)).status_code == 503
+    await asyncio.wait_for(shutdowns[0], 5)
+    row = await state.run_store.get(admitted[0])
+    assert (row["status"], row["cancel_action"]) == ("interrupted" if action == "interrupt" else "error", action)
+    assert "Failed to attach" not in (row["error"] or "")
+    assert (await state.run_store.get(paused_resume.paused.run_id))["status"] == "success"
+
+
+@pytest.mark.parametrize("stop", ["shutdown", "user"])
+async def test_only_shutdown_withdraws_a_resume_that_has_not_started(paused_resume, monkeypatch, stop):
+    """The real worker is parked in its last await before the agent is built."""
+    state = paused_resume.state
+    manager = state.run_manager
+    parked = asyncio.Event()
+
+    async def park(*_args, abort_event, **_kwargs):
+        parked.set()
+        await abort_event.wait()
+
+    monkeypatch.setattr(manager, "wait_for_prior_finalizing", park)
+    response = await paused_resume.post()
+    assert response.status_code == 200, response.text
+    run_id = response.json()["run_id"]
+    record = await manager.get(run_id, user_id=paused_resume.owner)
+    await asyncio.wait_for(parked.wait(), 5)
+    if stop == "user":
+        await manager.cancel(run_id)
+        await asyncio.wait_for(asyncio.wait({record.task}), 5)
+        assert (await state.run_store.get(run_id))["status"] == "interrupted"
+        assert (await state.run_store.get(paused_resume.paused.run_id))["status"] == "success"
+        return
+    await asyncio.wait_for(manager.shutdown(timeout=5), 5)
+    assert (await state.run_store.get(run_id))["status"] == "error"
+    await paused_resume.retry_on_peer()
 
 
 async def test_rejected_and_reused_starts_leave_no_expected_worker(gateway, monkeypatch):
@@ -775,6 +946,53 @@ async def test_draining_requeues_scheduled_occurrence_and_rejects_manual_trigger
     assert response.json()["detail"]["code"] == "gateway_draining"
     assert response.headers["retry-after"] == "5"
     occurrences.create.assert_awaited_once()
+
+
+@pytest.mark.parametrize("drain_during", ["lookup", "create"])
+async def test_manual_trigger_holds_admission_until_its_occurrence_settles(internal_dispatch, drain_during):
+    request, _, record, _ = internal_dispatch
+    state = request.app.state
+    manager = state.run_manager
+    await manager.set_status(record.run_id, RunStatus.success)
+    task = {"id": "task", "user_id": record.user_id, "thread_id": record.thread_id, "prompt": "summary", "schedule_type": "cron", "schedule_spec": {"cron": "0 9 * * *"}, "timezone": "UTC", "status": "enabled"}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    def held(name):
+        async def call(*_args, **_kwargs):
+            if name == drain_during:
+                entered.set()
+                await release.wait()
+
+        return AsyncMock(side_effect=call)
+
+    repo = SimpleNamespace(get=AsyncMock(return_value=task))
+    occurrences = SimpleNamespace(get_active_run=held("lookup"), create=held("create"), claim_queued_run=AsyncMock(return_value=None))
+    state.scheduled_task_repo = repo
+    state.scheduled_task_service = ScheduledTaskService(task_repo=repo, task_run_repo=occurrences, launch_run=AsyncMock(), poll_interval_seconds=5, lease_seconds=120, max_concurrent_runs=3, own_stop_available=False)
+    lifecycle = GatewayLifecycle(manager)
+    trigger = asyncio.create_task(unwrap(scheduled_tasks.trigger_scheduled_task)("task", request))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        lifecycle.begin_drain()
+        result = await lifecycle.wait_drained(timeout=0)
+        if drain_during == "lookup":
+            assert result.outcome == DrainOutcome.DRAINED
+            release.set()
+            with pytest.raises(HTTPException) as rejected:
+                await trigger
+            assert rejected.value.status_code == 503
+            assert rejected.value.detail["code"] == "gateway_draining"
+            assert rejected.value.headers == {"Retry-After": "5"}
+            occurrences.create.assert_not_called()
+        else:
+            assert result.outcome == DrainOutcome.RUNS_TIMED_OUT
+            assert result.status.admitting_runs == 1
+            release.set()
+            assert (await trigger)["outcome"] == "queued"
+        assert (await lifecycle.wait_drained(timeout=5)).outcome == DrainOutcome.DRAINED
+    finally:
+        release.set()
+        await asyncio.gather(trigger, return_exceptions=True)
 
 
 async def test_draining_mcp_notification_releases_for_retry(internal_dispatch):

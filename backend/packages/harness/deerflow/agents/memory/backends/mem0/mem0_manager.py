@@ -18,7 +18,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import PrivateAttr
 
 # ABC contract -- the ONE allowed `from deerflow` import in this backend folder.
-from deerflow.agents.memory.manager import MemoryDrainReport, MemoryManager, MemoryManagerError, MemoryReadError
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot, MemoryManager, MemoryManagerError, MemoryReadError, MemoryWriteTracker, tracked_write
 
 from .client import Mem0APIError, Mem0Client
 from .config import Mem0Config
@@ -128,6 +128,7 @@ class Mem0Manager(MemoryManager):
 
     _config: Mem0Config = PrivateAttr()
     _client: Any = PrivateAttr(default=None)  # Mem0Client; tests inject a fake
+    _writes: MemoryWriteTracker = PrivateAttr(default_factory=MemoryWriteTracker)
 
     def model_post_init(self, __context: Any) -> None:
         self._config = Mem0Config.from_backend_config(self.backend_config)
@@ -151,8 +152,15 @@ class Mem0Manager(MemoryManager):
             mgr._client.ping()
         return mgr
 
+    def drain_snapshot(self) -> MemoryDrainSnapshot:
+        return self._writes.snapshot()
+
     def drain_pending(self, timeout: float) -> MemoryDrainReport:
-        return MemoryDrainReport()
+        return self._writes.drain(timeout)
+
+    def shutdown_flush(self, timeout: float) -> bool:
+        """Wait for writes that outlived their cancelled runs; nothing is buffered locally."""
+        return self._writes.drain(timeout).completed
 
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""
@@ -185,6 +193,7 @@ class Mem0Manager(MemoryManager):
             raise MemoryManagerError(f"mem0 write failed: {e}") from e
 
     # ── Tier 1: write ────────────────────────────────────────────────────
+    @tracked_write
     def add(
         self,
         thread_id: str,
@@ -380,6 +389,7 @@ class Mem0Manager(MemoryManager):
     ) -> dict[str, Any]:
         return self.get_memory(user_id=user_id, agent_name=agent_name)
 
+    @tracked_write
     def clear_memory(
         self,
         *,
@@ -393,6 +403,7 @@ class Mem0Manager(MemoryManager):
         self._write_or_drop(lambda: self._client.delete_all_memories(user_id=user_id, agent_id=agent_name, run_id=None))
         return {"facts": []}
 
+    @tracked_write
     def delete_memory(
         self,
         *,
