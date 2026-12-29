@@ -138,6 +138,14 @@ def _resolve_html_urls(html: str, url: str) -> str:
 # Tokenize attributes only inside a start tag identified by HTMLParser. Keeping
 # source spans avoids rebuilding malformed markup before jsdom parses it.
 _ATTRIBUTE_RE = re.compile(r"""([^\s/>=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]*))?""")
+# Only semicolon-terminated references decode inside an attribute value.
+# Text-mode unescape() also expands e.g. "&reg" in "?w=300&region=1",
+# corrupting query strings that were already absolute.
+_ATTRIBUTE_CHARREF_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
+
+
+def _unescape_attribute(value: str) -> str:
+    return _ATTRIBUTE_CHARREF_RE.sub(lambda match: unescape(match.group(0)), value)
 
 
 def _resolve_srcset(value: str, base_url: str) -> str:
@@ -171,7 +179,10 @@ def _resolve_srcset(value: str, base_url: str) -> str:
             pos += 1  # consume the separator comma, if any
         if not url:
             continue
-        resolved = urljoin(base_url, url)
+        try:
+            resolved = urljoin(base_url, url)
+        except ValueError:
+            resolved = url  # A malformed candidate must not block its siblings.
         changed = changed or resolved != url
         candidates.append(f"{resolved} {descriptors}" if descriptors else resolved)
     return ", ".join(candidates) if changed else value
@@ -210,7 +221,7 @@ class _DestinationRewriter(HTMLParser):
             seen.add(attribute)
             value = match.group(2)
             if value is not None:
-                original = unescape(value[1:-1] if value.startswith(('"', "'")) else value)
+                original = _unescape_attribute(value[1:-1] if value.startswith(('"', "'")) else value)
                 try:
                     resolved = _resolve_srcset(original, self.base_url) if attribute == "srcset" else urljoin(self.base_url, original.strip())
                 except ValueError:

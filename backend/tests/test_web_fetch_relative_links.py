@@ -302,3 +302,22 @@ def test_rewriter_resolves_srcset_candidates(html, expected):
     from deerflow.utils.readability import _resolve_html_urls
 
     assert _resolve_html_urls(html, PAGE_URL) == expected
+
+def test_rewriter_srcset_preserves_query_params_on_absolute_candidates():
+    from deerflow.utils.readability import _resolve_html_urls
+
+    html = '<img srcset="https://cdn.example/images/a.png?w=300&region=1 1x, images/b.png 2x">'
+    assert _resolve_html_urls(html, PAGE_URL) == (
+        '<img srcset="https://cdn.example/images/a.png?w=300&amp;region=1 1x, '
+        'https://example.com/docs/images/b.png 2x">'
+    )
+
+
+def test_rewriter_srcset_malformed_candidate_does_not_block_siblings():
+    from deerflow.utils.readability import _resolve_html_urls
+
+    html = '<img srcset="a.png 1x, http://[bad/img.png 2x, b.png 3x">'
+    assert _resolve_html_urls(html, PAGE_URL) == (
+        '<img srcset="https://example.com/docs/a.png 1x, http://[bad/img.png 2x, '
+        'https://example.com/docs/b.png 3x">'
+    )
