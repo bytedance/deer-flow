@@ -642,19 +642,21 @@ def _strip_external_metadata_from_message_like(item: Any) -> Any:
 
 
 #: Server-owned verdict keys on a delegation-ledger entry: runtime-stamped
-#: execution evidence (citation verdict PR2, acceptance checklist PR4) that a
-#: caller must never supply.
-_SERVER_OWNED_DELEGATION_VERDICT_KEYS = frozenset({"receipt_verdict", "acceptance_verdict"})
+#: execution evidence (citation verdict PR2, acceptance checklist PR4) and
+#: capture-completeness markers that a caller must never supply.
+_SERVER_OWNED_DELEGATION_VERDICT_KEYS = frozenset({"receipt_verdict", "acceptance_verdict", "description_complete"})
 
 
 def _strip_external_delegation_verdict(entry: Any) -> Any:
-    """Remove runtime-stamped verdicts from a caller-supplied ledger entry.
+    """Remove runtime-stamped metadata from a caller-supplied ledger entry.
 
     ``receipt_verdict``/``acceptance_verdict`` are server-owned execution
-    evidence stamped at task write-back. Ledger entries are plain dicts, not
-    messages, so the message-metadata stripper never sees them; without this
-    a caller can persist a forged verdict that ``render_delegation_ledger``
-    would present as fact.
+    evidence stamped at task write-back, and ``description_complete`` certifies
+    a delegation description was captured without the legacy 200-char slice.
+    Ledger entries are plain dicts, not messages, so the message-metadata
+    stripper never sees them; without this a caller can persist a forged
+    verdict that ``render_delegation_ledger`` would present as fact or bypass
+    legacy truncated-description redaction guards.
     """
     if isinstance(entry, dict) and _SERVER_OWNED_DELEGATION_VERDICT_KEYS & entry.keys():
         return {key: value for key, value in entry.items() if key not in _SERVER_OWNED_DELEGATION_VERDICT_KEYS}

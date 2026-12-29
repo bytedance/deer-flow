@@ -15,7 +15,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from deerflow.agents.middlewares.delegation_ledger import render_delegation_sections
+from deerflow.agents.middlewares.delegation_ledger import _OMITTED_LEGACY_DESCRIPTION, render_delegation_sections
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware, _render_data_block, _section_digest
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from deerflow.agents.middlewares.model_response import last_ai_message
@@ -254,6 +254,183 @@ def test_replay_fails_closed_when_stale_delegation_block_cannot_be_parsed():
     assert redact_text(brief, policy)[:80] in visible
     stored = next(message for message in result["messages"] if message.id == "corrupt-update")
     assert stored.content == corrupt_block
+
+
+def test_replay_omits_legacy_clipped_description_when_source_message_is_gone():
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    email = "sample.owner@example.com"
+    brief_email = "brief.owner@example.com"
+    clipped_description = ("x" * (200 - len("sample.owner@example") - 1) + " " + email + " trailing")[:200]
+    assert clipped_description.endswith("sample.owner@example")
+    brief = "kept result for " + brief_email + " " + "z" * 160
+    legacy_entry = {
+        "id": "call-legacy-clipped",
+        "description": clipped_description,
+        "subagent_type": "general-purpose",
+        "status": "completed",
+        "result_ref": "res-legacy",
+        "result_brief": brief,
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+    stale_sections = {"summary": "## Conversation summary so far\nkept summary", **render_delegation_sections([legacy_entry], active_result_refs=set())}
+    stale_digests = {name: _section_digest(text) for name, text in stale_sections.items()}
+    saved_snapshot = {"content": _render_data_block(stale_sections, replace=True), "sections": stale_digests}
+    assert "sample.owner@example" in saved_snapshot["content"]
+
+    config = {"configurable": {"thread_id": "legacy-clipped-desc-gone"}}
+    saver = InMemorySaver()
+    model = RecordingModel(responses=[AIMessage(content="safe 1"), AIMessage(content="safe 2")])
+    agent = create_agent(model=model, tools=[], middleware=[PiiRedactionMiddleware(policy), DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+    agent.update_state(
+        config,
+        {
+            "messages": [HumanMessage(content="turn 1", id="h1"), AIMessage(content="reply 1", id="a1")],
+            "summary_text": "kept summary",
+            "delegations": [legacy_entry],
+            "durable_context_snapshot": deepcopy(saved_snapshot),
+        },
+    )
+
+    result = agent.invoke({"messages": [HumanMessage(content="resume without task messages")]}, config)
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    for message in model.received[-1]:
+        assert "sample.owner" not in str(message.content)
+        assert "@example" not in str(message.content)
+        assert "brief.owner" not in str(message.content)
+    assert "kept summary" in visible
+    assert _OMITTED_LEGACY_DESCRIPTION in visible
+    assert redact_text(brief_email, policy) in visible
+    update_msg = next(message for message in result["messages"] if message.additional_kwargs.get("durable_context_data"))
+    assert "email" in update_msg.additional_kwargs["durable_context_delegation_redaction"]
+    assert _OMITTED_LEGACY_DESCRIPTION in str(update_msg.content)
+
+    # Second resume under the same policy remains redacted and prefix-stable.
+    agent.invoke({"messages": [HumanMessage(content="second resume")]}, config)
+    for message in model.received[-1]:
+        assert "sample.owner" not in str(message.content)
+        assert "@example" not in str(message.content)
+    previous, current = map(_request_view, model.received[-2:])
+    assert current[: len(previous)] == previous
+
+
+@pytest.mark.parametrize("field", ["description", "prompt"])
+def test_replay_recovers_legacy_clipped_description_from_surviving_task_message(field):
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    email = "sample.owner@example.com"
+    raw_text = "x" * (200 - len("sample.owner@example") - 1) + " " + email + " trailing-after-cut"
+    clipped_description = raw_text[:200]
+    args = {"subagent_type": "general-purpose", "prompt": raw_text} if field == "prompt" else {"description": raw_text, "prompt": "do work", "subagent_type": "general-purpose"}
+    dispatch = AIMessage(id="ai-legacy", content="", tool_calls=[{"name": "task", "args": args, "id": "call-legacy-recover", "type": "tool_call"}])
+    reply = ToolMessage(
+        id="tm-legacy",
+        content="Task Succeeded. Result: done",
+        tool_call_id="call-legacy-recover",
+        additional_kwargs=make_subagent_additional_kwargs("completed", result="done"),
+    )
+    legacy_entry = {
+        "id": "call-legacy-recover",
+        "run_id": "old-run",
+        "dispatch_message_id": "ai-legacy",
+        "description": clipped_description,
+        "subagent_type": "general-purpose",
+        "status": "completed",
+        "result_ref": "tm-legacy",
+        "result_brief": "done",
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+    stale_sections = render_delegation_sections([legacy_entry], active_result_refs=set())
+    stale_digests = {name: _section_digest(text) for name, text in stale_sections.items()}
+    saved_snapshot = {"content": _render_data_block(stale_sections, replace=True), "sections": stale_digests}
+
+    config = {"configurable": {"thread_id": f"legacy-recover-{field}"}}
+    saver = InMemorySaver()
+    model = RecordingModel(responses=[AIMessage(content="recovered 1"), AIMessage(content="recovered 2")])
+    agent = create_agent(model=model, tools=[], middleware=[PiiRedactionMiddleware(policy), DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver, context_schema=dict)
+    agent.update_state(
+        config,
+        {
+            "messages": [HumanMessage(content="turn 1", id="h1", additional_kwargs={"run_id": "old-run"}), dispatch, reply],
+            "delegations": [legacy_entry],
+            "durable_context_snapshot": deepcopy(saved_snapshot),
+        },
+    )
+
+    result = agent.invoke({"messages": [HumanMessage(content="resume new run", id="h2", additional_kwargs={"run_id": "new-run"})]}, config, context={"run_id": "new-run"})
+    placeholder = redact_text(email, policy)
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    assert "sample.owner" not in visible
+    assert "@example" not in visible
+    assert _OMITTED_LEGACY_DESCRIPTION not in visible
+    assert placeholder in visible
+    assert result["delegations"][0]["description"] == raw_text
+    assert result["delegations"][0]["description_complete"] is True
+
+    # Removing the original task messages afterwards keeps the placeholder intact.
+    agent.update_state(config, {"messages": [RemoveMessage(id="ai-legacy"), RemoveMessage(id="tm-legacy")]})
+    agent.invoke({"messages": [HumanMessage(content="follow-up after removal", id="h3", additional_kwargs={"run_id": "third-run"})]}, config, context={"run_id": "third-run"})
+    visible_after = "\n".join(str(message.content) for message in model.received[-1])
+    assert "sample.owner" not in visible_after
+    assert "@example" not in visible_after
+    assert _OMITTED_LEGACY_DESCRIPTION not in visible_after
+    assert placeholder in visible_after
+
+
+def test_replay_fails_closed_for_stale_snapshot_with_partial_section_digests():
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    email = "partial.owner@example.com"
+    brief = "x" * (80 - len("partial.owner@example") - 1) + " " + email + " " + "z" * 340
+    entry = {"id": "call-partial", "description": "research partial", "subagent_type": "general-purpose", "status": "completed", "result_ref": "res-partial", "result_brief": brief, "created_at": "2026-12-01T00:00:00Z"}
+    full_sections = {"summary": "## Conversation summary so far\nkept summary value", **render_delegation_sections([entry], active_result_refs=set())}
+    # Retain only the unrelated summary digest to simulate a partially recorded map.
+    partial_digests = {"summary": _section_digest(full_sections["summary"])}
+    saved_snapshot = {"content": _render_data_block(full_sections, replace=True), "sections": partial_digests}
+    assert "partial.owner@example" in saved_snapshot["content"]
+
+    config = {"configurable": {"thread_id": "stale-partial-digests"}}
+    saver = InMemorySaver()
+    model = RecordingModel(responses=[AIMessage(content="safe 1"), AIMessage(content="safe 2")])
+    agent = create_agent(model=model, tools=[], middleware=[PiiRedactionMiddleware(policy), DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+    agent.update_state(
+        config,
+        {
+            "messages": [HumanMessage(content="turn 1", id="h1"), AIMessage(content="reply 1", id="a1")],
+            "summary_text": "kept summary value",
+            "delegations": [entry],
+            "durable_context_snapshot": deepcopy(saved_snapshot),
+        },
+    )
+
+    result = agent.invoke({"messages": [HumanMessage(content="resume safely")]}, config)
+    for message in model.received[-1]:
+        assert "partial.owner" not in str(message.content)
+        assert "@example" not in str(message.content)
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    assert "kept summary value" in visible
+    assert redact_text(email, policy) in visible
+    refresh = next(message for message in result["messages"] if message.additional_kwargs.get("durable_context_data"))
+    assert str(refresh.content).startswith("<durable_context_data>\n")
+    assert result["durable_context_snapshot"] == saved_snapshot
+
+    agent.invoke({"messages": [HumanMessage(content="next turn")]}, config)
+    for message in model.received[-1]:
+        assert "partial.owner" not in str(message.content)
+        assert "@example" not in str(message.content)
+    previous, current = map(_request_view, model.received[-2:])
+    assert current[: len(previous)] == previous
+
+
+def test_stale_summary_only_snapshot_mentioning_delegation_heading_is_preserved():
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    summary = "Notes\n\n## Work already delegated\nQuoted summary paragraph."
+    summary_section = f"## Conversation summary so far\n{summary}"
+    saved_snapshot = {"content": _render_data_block({"summary": summary_section}, replace=True), "sections": {"summary": _section_digest(summary_section)}}
+
+    model = RecordingModel(responses=[AIMessage(content="ok")])
+    agent = create_agent(model=model, tools=[], middleware=[PiiRedactionMiddleware(policy), DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState)
+    agent.invoke({"messages": [HumanMessage(content="resume")], "summary_text": summary, "durable_context_snapshot": saved_snapshot})
+
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    assert "Quoted summary paragraph." in visible
 
 
 @pytest.mark.parametrize("async_call", [False, True], ids=["sync", "async"])

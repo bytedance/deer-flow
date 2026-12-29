@@ -258,6 +258,9 @@ class DelegationEntry(TypedDict):
     # so a provider can reuse one in a later response of the same run; this keeps
     # each dispatch its own entry. Absent on entries written before it existed.
     dispatch_message_id: NotRequired[str]
+    # True when ``description`` was captured without the legacy 200-char slice,
+    # distinguishing a full 200-char source from a pre-fix truncated entry.
+    description_complete: NotRequired[bool]
 
 
 type DelegationKey = tuple[str | None, str, str | None]
@@ -342,6 +345,8 @@ def merge_delegations(existing: list[DelegationEntry] | None, new: list[Delegati
         if previous["status"] in TERMINAL_STATUSES and entry["status"] not in TERMINAL_STATUSES:
             continue
         inherited = {field: previous[field] for field in ("created_at", "run_id", "dispatch_message_id") if previous.get(field) and (field == "created_at" or not entry.get(field))}
+        if previous.get("description_complete") is True and "description_complete" not in entry and entry.get("description") == previous.get("description"):
+            inherited["description_complete"] = True
         if inherited:
             entry = {**entry, **inherited}
         key = delegation_key(entry)

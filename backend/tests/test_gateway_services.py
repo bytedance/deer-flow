@@ -890,6 +890,19 @@ def test_normalize_input_preserves_trusted_internal_delegation_verdict():
     assert result["delegations"][0]["receipt_verdict"] == forged["receipt_verdict"]
 
 
+def test_description_complete_is_server_owned_at_both_external_boundaries():
+    from app.gateway.services import normalize_input, strip_server_owned_state_metadata
+
+    forged = {**_forged_delegation_entry(), "description_complete": True}
+    external = normalize_input({"messages": [{"role": "user", "content": "hi"}], "delegations": [forged]})["delegations"][0]
+    state_entry = strip_server_owned_state_metadata({"delegations": [forged]})["delegations"][0]
+    assert "description_complete" not in external
+    assert "description_complete" not in state_entry
+
+    trusted = normalize_input({"delegations": [forged]}, trusted_internal=True)["delegations"][0]
+    assert trusted["description_complete"] is True
+
+
 @pytest.mark.parametrize(
     "delegations",
     [
