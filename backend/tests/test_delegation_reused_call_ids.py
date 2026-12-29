@@ -301,7 +301,24 @@ async def test_reused_call_id_after_steer_keeps_distinct_gates_executions_messag
 
 
 @pytest.mark.asyncio
-async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids():
+@pytest.mark.parametrize(
+    ("first_dispatch_id", "first_call_id", "second_dispatch_id", "second_call_id"),
+    [
+        ("ai-1", "call_0", "ai-2", "call_0"),
+        ("ai:task", "1", "ai", "task:1"),
+    ],
+    ids=["reused-call-id", "colon-boundary-ambiguity"],
+)
+async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids(
+    first_dispatch_id: str,
+    first_call_id: str,
+    second_dispatch_id: str,
+    second_call_id: str,
+):
+    from deerflow.runtime.runs.input_control import _receipt_message_id
+
+    assert _receipt_message_id("run", None, "ai:task") != _receipt_message_id("run", "ai", "task")
+
     store = MemoryRunStore()
     await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
     inputs = RunInputs(store, "run", "owner", "worker")
@@ -309,18 +326,19 @@ async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids():
     control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=None)
 
     releases = {1: asyncio.Event(), 2: asyncio.Event()}
-    ai1, ai2 = _dispatch(1, "call_0"), _dispatch(2, "call_0")
+    ai1 = AIMessage(content="", id=first_dispatch_id, tool_calls=[_task_call(1, first_call_id)])
+    ai2 = AIMessage(content="", id=second_dispatch_id, tool_calls=[_task_call(2, second_call_id)])
     messages = add_messages([], [HumanMessage("go", id="human-1"), ai1])
 
-    def handler_for(job: int):
+    def handler_for(job: int, call_id: str):
         async def handler(request):
             await releases[job].wait()
-            return _result(job, "call_0")
+            return _result(job, call_id)
 
         return handler
 
     try:
-        pending1 = await control.wait_tool(SimpleNamespace(tool_call=_task_call(1, "call_0"), state={"messages": messages}), handler_for(1))
+        pending1 = await control.wait_tool(SimpleNamespace(tool_call=_task_call(1, first_call_id), state={"messages": messages}), handler_for(1, first_call_id))
         messages = add_messages(messages, [pending1])
         deliver1 = await control.deliver({"messages": messages})
         assert deliver1 is not None
@@ -328,7 +346,7 @@ async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids():
 
         await inputs.submit("steer-2", "Steer 2", "steer")
         messages = add_messages(messages, [ai2])
-        pending2 = await control.wait_tool(SimpleNamespace(tool_call=_task_call(2, "call_0"), state={"messages": messages}), handler_for(2))
+        pending2 = await control.wait_tool(SimpleNamespace(tool_call=_task_call(2, second_call_id), state={"messages": messages}), handler_for(2, second_call_id))
         assert pending2.id != pending1.id
         messages = add_messages(messages, [pending2])
         deliver2 = await control.deliver({"messages": messages})
@@ -346,6 +364,8 @@ async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids():
         messages = add_messages(messages, deliver_receipts["messages"])
         receipts = [msg for msg in messages if msg.name == "subagent-result"]
         assert len(receipts) == 2
+        assert any("done job 1" in msg.content for msg in receipts)
+        assert any("done job 2" in msg.content for msg in receipts)
     finally:
         for release in releases.values():
             release.set()

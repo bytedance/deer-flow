@@ -25,6 +25,10 @@ def _child_call_id(key: ChildKey) -> str:
     return key[1] if isinstance(key, tuple) else key
 
 
+def _receipt_message_id(run_id: str, dispatch_id: str | None, call_id: str) -> str:
+    return "run-input-result-" + json.dumps([run_id, dispatch_id, call_id], separators=(",", ":"), ensure_ascii=False)
+
+
 class ChildInputGate:
     def __init__(self, *, can_queue=True):
         self.result_id = str(uuid4())
@@ -242,12 +246,11 @@ class RunInputControl:
         usage = normalize_token_usage(message.additional_kwargs.get(SUBAGENT_TOKEN_USAGE_KEY))
         if usage:
             self.deferred_usage.append((call_id, usage, dispatch_id))
-        receipt_suffix = f"{dispatch_id}:{call_id}" if dispatch_id else call_id
         self.receipts.append(
             HumanMessage(
                 content=json.dumps({"source": "subagent", "task_call_id": call_id, "result": message.content}, ensure_ascii=False),
                 name=SUBAGENT_RESULT_MESSAGE_NAME,
-                id="run-input-result-" + self.inputs.run_id + "-" + receipt_suffix,
+                id=_receipt_message_id(self.inputs.run_id, dispatch_id, call_id),
                 additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "origin_task_id": call_id, "run_id": self.inputs.run_id},
             )
         )
