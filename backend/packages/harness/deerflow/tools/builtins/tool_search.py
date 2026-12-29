@@ -188,8 +188,14 @@ def _rank_catalog_keywords(query: str, tools: tuple[BaseTool, ...]) -> list[Base
     for candidate in tools:
         name = candidate.name.casefold()
         description = (candidate.description or "").casefold()
-        name_hits = sum(term in name for term in terms)
-        coverage = sum(term in name or term in description for term in terms)
+        name_hits = 0
+        coverage = 0
+        for term in terms:
+            if term in name:
+                name_hits += 1
+                coverage += 1
+            elif term in description:
+                coverage += 1
         if coverage:
             scored.append(((coverage, name_hits), candidate))
     scored.sort(key=lambda item: item[0], reverse=True)

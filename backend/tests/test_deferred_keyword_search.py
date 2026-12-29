@@ -3,11 +3,45 @@
 import pytest
 from langchain_core.tools import StructuredTool
 
-from deerflow.tools.builtins.tool_search import DeferredToolCatalog, build_tool_search_tool
+from deerflow.tools.builtins.tool_search import (
+    MAX_KEYWORD_QUERY_CHARS,
+    MAX_KEYWORD_QUERY_TERMS,
+    MAX_RESULTS,
+    DeferredToolCatalog,
+    build_tool_search_tool,
+)
 
 
 def make_tool(name, description="A deferred tool."):
     return StructuredTool.from_function(lambda query="": query, name=name, description=description)
+
+
+def _rank_catalog_keywords_before(query: str, tools: tuple[StructuredTool, ...]) -> list[StructuredTool]:
+    """Previous double-scan implementation, kept as an ordering reference."""
+    terms = tuple(dict.fromkeys(query[:MAX_KEYWORD_QUERY_CHARS].casefold().split()))[:MAX_KEYWORD_QUERY_TERMS]
+    if not terms:
+        return []
+    scored: list[tuple[tuple[int, int], StructuredTool]] = []
+    for candidate in tools:
+        name = candidate.name.casefold()
+        description = (candidate.description or "").casefold()
+        name_hits = sum(term in name for term in terms)
+        coverage = sum(term in name or term in description for term in terms)
+        if coverage:
+            scored.append(((coverage, name_hits), candidate))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [candidate for _, candidate in scored[:MAX_RESULTS]]
+
+
+def _synthetic_tools(count: int) -> tuple[StructuredTool, ...]:
+    words = ("notebook", "jupyter", "search", "export", "translate", "record", "draft", "sum")
+    return tuple(
+        make_tool(
+            f"mcp_{i:04d}_{words[i % 4]}" if i % 3 else f"mcp_{i:04d}_helper",
+            " ".join(words[(i + offset) % len(words)] for offset in range(1 + i % 4)),
+        )
+        for i in range(count)
+    )
 
 
 @pytest.mark.parametrize("query", ["keywords:notebook jupyter", "keywords:JUPYTER notebook", "keywords: notebook\tJupyter notebook "])
@@ -71,6 +105,73 @@ def test_keywords_do_not_change_legacy_required_name_or_regex():
     assert catalog.search("notebook jupyter") == []
     assert catalog.search("jupyter.*notebook") == [tool]
     assert catalog.search("+jupyter notebook") == [tool]
+
+
+def test_keywords_terms_shared_by_name_and_description_count_once():
+    """A term in both name and description contributes one coverage and one name hit."""
+    shared = make_tool("jupyter_notebook", "Jupyter notebook editor")
+    desc_only = make_tool("helper", "Read notebook jupyter and alpha files")
+    catalog = DeferredToolCatalog((shared, desc_only))
+    assert catalog.search("keywords:notebook jupyter alpha") == [desc_only, shared]
+
+
+def test_keywords_repeated_description_only_terms_count_once():
+    """Repeated words in a description do not inflate coverage."""
+    once = make_tool("a_helper", "notebook")
+    repeated = make_tool("z_helper", "notebook notebook notebook notebook")
+    catalog = DeferredToolCatalog((once, repeated))
+    assert catalog.search("keywords:notebook") == [once, repeated]
+    assert catalog.search("keywords:notebook notebook") == [once, repeated]
+    both = make_tool("b_editor", "notebook alpha")
+    assert DeferredToolCatalog((repeated, both)).search("keywords:notebook alpha") == [both, repeated]
+
+
+def test_keywords_cap_and_catalog_order_tie_breaking():
+    tools = tuple(make_tool(f"t_{i:02d}", "notebook jupyter" if i >= 5 else "notebook other") for i in range(8))
+    assert DeferredToolCatalog(tools).search("keywords:notebook jupyter") == [tools[5], tools[6], tools[7], tools[0], tools[1]]
+
+
+def test_keywords_single_pass_matches_previous_ordering():
+    """Exact ordered-result parity with the previous implementation on a diverse catalog."""
+    tools = _synthetic_tools(120)
+    catalog = DeferredToolCatalog(tools)
+    for query in (
+        "keywords:notebook jupyter search export",
+        "keywords:notebook notebook jupyter",
+        "keywords:export translate record",
+        "keywords:sum(",
+        "keywords:zzz",
+    ):
+        assert catalog.search(query) == _rank_catalog_keywords_before(query[9:], tools)
+        assert len(catalog.search(query)) <= MAX_RESULTS
+
+
+def test_keywords_single_pass_benchmark(monkeypatch):
+    """1,000 synthetic tools, 4 terms: median single-pass search beats the double scan."""
+    from statistics import median
+    from time import perf_counter_ns
+
+    from deerflow.tools.builtins import tool_search as tool_search_module
+
+    catalog = DeferredToolCatalog(_synthetic_tools(1000))
+    query = "keywords:notebook jupyter search export"
+    single_pass = tool_search_module._rank_catalog_keywords
+    expected = _rank_catalog_keywords_before(query[9:], catalog.tools)
+
+    def measure(rank):
+        monkeypatch.setattr(tool_search_module, "_rank_catalog_keywords", rank)
+        assert catalog.search(query) == expected
+        samples = []
+        for _ in range(9):
+            start = perf_counter_ns()
+            for _ in range(20):
+                catalog.search(query)
+            samples.append((perf_counter_ns() - start) / 20 / 1e6)
+        return median(samples)
+
+    before = measure(_rank_catalog_keywords_before)
+    after = measure(single_pass)
+    assert after < before, f"single-pass {after:.3f} ms did not beat double-scan {before:.3f} ms"
 
 
 def test_keywords_promote_full_schema_through_tool_call():
