@@ -46,16 +46,22 @@ def test_start_idle_checker_is_atomic_across_concurrent_callers(monkeypatch):
             errors.append(exc)
 
     callers = [real_thread(target=invoke_start) for _ in range(2)]
-    for caller in callers:
-        caller.start()
-    for caller in callers:
-        caller.join(timeout=5)
-
     try:
+        for caller in callers:
+            caller.start()
+        for caller in callers:
+            caller.join(timeout=5)
+
+        assert not any(caller.is_alive() for caller in callers), "startup callers did not finish"
         assert errors == []
         assert len(created_threads) == 1
         assert provider._idle_checker_thread is created_threads[0]
     finally:
         provider._idle_checker_stop.set()
+        callers_barrier.abort()
+        constructor_barrier.abort()
+        for caller in callers:
+            if caller.is_alive():
+                caller.join(timeout=5)
         for thread in created_threads:
             thread.join(timeout=1)
