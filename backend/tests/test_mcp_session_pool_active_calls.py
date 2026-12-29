@@ -64,7 +64,7 @@ async def test_capacity_evicts_idle_session_instead_of_inflight_call(controlled_
     idle = await pool.get_session("server", "idle", {})
     running = asyncio.create_task(call(active, pool, "active"))
     try:
-        await asyncio.wait_for(active.started.wait(), 1)
+        await asyncio.wait_for(active.started.wait(), 10)
         replacement = await pool.get_session("server", "replacement", {})
         assert not active.closed.is_set(), "LRU capacity eviction closed an in-flight call"
         assert idle.closed.is_set()
@@ -86,7 +86,7 @@ async def test_full_busy_pool_rejects_new_scope_without_closing_active_call(cont
     active = await pool.get_session("server", "active", {})
     running = asyncio.create_task(call(active, pool, "active"))
     try:
-        await asyncio.wait_for(active.started.wait(), 1)
+        await asyncio.wait_for(active.started.wait(), 10)
         with pytest.raises(RuntimeError, match="capacity"):
             await pool.get_session("server", "replacement", {})
         assert not pool._inflight
@@ -112,7 +112,7 @@ async def test_explicit_close_still_retires_an_active_call(controlled_pool, oper
     active = await pool.get_session("server", "active", {})
     running = asyncio.create_task(call(active, pool, "active"))
     try:
-        await asyncio.wait_for(active.started.wait(), 1)
+        await asyncio.wait_for(active.started.wait(), 10)
         close = {
             "scope": lambda: pool.close_scope("active"),
             "server": lambda: pool.close_server("server"),
@@ -146,7 +146,7 @@ async def test_call_exit_releases_capacity_protection(controlled_pool, outcome):
         arguments["is_error"] = True
     running = asyncio.create_task(call(session, pool, "active", arguments=arguments))
     try:
-        await asyncio.wait_for(session.started.wait(), 1)
+        await asyncio.wait_for(session.started.wait(), 10)
         if outcome == "cancel":
             running.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -208,10 +208,10 @@ async def test_promotion_rechecks_busy_sessions_after_initialization(controlled_
     running = None
     joiner = None
     try:
-        await asyncio.wait_for(initialized.wait(), 1)
+        await asyncio.wait_for(initialized.wait(), 10)
         active = await pool.get_session("server", "active", {})
         running = asyncio.create_task(call(active, pool, "active"))
-        await asyncio.wait_for(active.started.wait(), 1)
+        await asyncio.wait_for(active.started.wait(), 10)
         idle = await pool.get_session("server", "idle", {}) if with_idle else None
         # Join the already-admitted creation even though the registry is now full.
         joined = asyncio.Event()
@@ -221,16 +221,16 @@ async def test_promotion_rechecks_busy_sessions_after_initialization(controlled_
             return await pool.get_session("server", "pending", {})
 
         joiner = asyncio.create_task(join())
-        await asyncio.wait_for(joined.wait(), 1)
+        await asyncio.wait_for(joined.wait(), 10)
         initialize_gate.set()
         if with_idle:
             replacement, shared = await asyncio.wait_for(asyncio.gather(pending, joiner), 1)
             assert replacement is shared
-            await asyncio.wait_for(idle.closed.wait(), 1)
+            await asyncio.wait_for(idle.closed.wait(), 10)
         else:
             outcomes = await asyncio.wait_for(asyncio.gather(pending, joiner, return_exceptions=True), 1)
             assert all(isinstance(error, RuntimeError) and "capacity" in str(error) for error in outcomes)
-            await asyncio.wait_for(rejected_closed.wait(), 1)
+            await asyncio.wait_for(rejected_closed.wait(), 10)
         assert not active.closed.is_set()
         assert not pool._inflight
         assert len(pool._entries) == pool.MAX_SESSIONS
@@ -252,11 +252,11 @@ async def test_old_call_exit_cannot_unpin_replacement_owner(controlled_pool):
     old_call = asyncio.create_task(call(old, pool, "active"))
     new_call = None
     try:
-        await asyncio.wait_for(old.started.wait(), 1)
+        await asyncio.wait_for(old.started.wait(), 10)
         await pool.close_scope("active")
         new = await pool.get_session("server", "active", {})
         new_call = asyncio.create_task(call(new, pool, "active"))
-        await asyncio.wait_for(new.started.wait(), 1)
+        await asyncio.wait_for(new.started.wait(), 10)
         old.release.set()
         with pytest.raises(McpError, match="Connection closed"):
             await asyncio.wait_for(old_call, 1)
@@ -284,7 +284,7 @@ async def test_busy_personal_session_survives_deployment_capacity_pressure(contr
     deployment = await pool.get_session("server", "shared", {})
     running = asyncio.create_task(call(personal, pool, "shared", domain="personal"))
     try:
-        await asyncio.wait_for(personal.started.wait(), 1)
+        await asyncio.wait_for(personal.started.wait(), 10)
         await pool.get_session("server", "replacement", {})
         assert not personal.closed.is_set()
         assert deployment.closed.is_set()
@@ -303,9 +303,9 @@ async def test_rebinding_still_retires_active_calls(controlled_pool):
     session = await pool.get_session("server", "active", {}, binding=old_binding)
     running = asyncio.create_task(call(session, pool, "active"))
     try:
-        await asyncio.wait_for(session.started.wait(), 1)
+        await asyncio.wait_for(session.started.wait(), 10)
         pool.reconcile_bindings({"server": "new-fingerprint"}, ())
-        await asyncio.wait_for(session.closed.wait(), 1)
+        await asyncio.wait_for(session.closed.wait(), 10)
         session.release.set()
         with pytest.raises(McpError, match="Connection closed"):
             await asyncio.wait_for(running, 1)

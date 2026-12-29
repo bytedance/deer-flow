@@ -1312,6 +1312,18 @@ export const enUS: Translations = {
 
   // Scheduled tasks
   scheduledTasks: {
+    timePreview: {
+      loading: "Checking the time with the server…",
+      failed: "Couldn’t verify the time with the server.",
+      retry: "Retry preview",
+      scheduled: "Scheduled for {time}",
+      next: "Next run at {time}",
+      random:
+        "This schedule picks a random time when saved. One example is {time}.",
+      end: "Ends at {time}",
+      different:
+        "Your browser shows {time} for the same instant. The server’s timezone rules apply.",
+    },
     scheduleType: {
       cron: "Recurring",
       once: "One-time",
@@ -1336,6 +1348,8 @@ export const enUS: Translations = {
       invalidRunAt:
         "This local time does not exist in the selected timezone. Choose another time.",
       timezone: "Timezone",
+      unsupportedTimezone:
+        "This browser doesn’t support {tz}. Use a browser that supports this timezone to edit or copy one-time schedules and end times.",
       intervalAmount: "Every",
       intervalUnit: "Interval unit",
       intervalUnitSeconds: "seconds",
@@ -2293,6 +2307,8 @@ export const enUS: Translations = {
       reject: "Reject",
       approveAll: "Approve all",
       rejectAll: "Reject all and finish",
+      legacyRecovery:
+        "This older request has missing or duplicate tool call IDs. Reject all calls to continue this conversation. None of these calls will run.",
       submitDecisions: "Submit decisions",
       reasonLabel: "Rejection reason (optional)",
       reasonPlaceholder: "Tell the agent why it should not run these tools...",

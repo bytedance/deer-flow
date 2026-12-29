@@ -1,0 +1,255 @@
+---
+title: "让 DeerFlow 读懂十种额外的上传文件格式"
+description: "为了回答一个关于 HWPX 文档的问题，DeerFlow 的 Agent 花了三分钟、消耗约 75 万 token，却始终没有读到上传文件的内容，而是通过网络搜索，从 GitHub 上的测试代码中找到了答案。安装 OpenDocKit 扩展后，它读取转换后的 Markdown 内容，11 秒就给出了答案。"
+date: 2026-12-25
+tags:
+  - Extensions
+  - Documents
+  - Open Source
+authors:
+  - name: Hyeonsang Cho
+    url: https://github.com/hyeonsang010716
+---
+
+## 让 DeerFlow 读懂十种额外的上传文件格式
+
+将旧版 Word（`.doc`）、PowerPoint（`.ppt`）或 OpenDocument 文件上传到 DeerFlow，文件可以正常保存，Agent 也能获取文件路径，却无法直接读取其中的文档内容。
+
+我最常遇到的就是 HWP 文件。在韩国，政府机关发布的通知通常采用 HWP 或 HWPX 格式，这两种格式都来自 Hancom 公司的文字处理软件 Hangul。为了看看无法直接读取文档内容会带来多大的代价，我选了一份包含成绩表的简短文档 `score-table.hwpx`，做了一个实验。这是它在文字处理软件中的样子：
+
+![一份 Hangul 文档。带边框的标题“C반 기말고사”下面是一张表格：表头是蓝色的，四行是国语、英语、数学三科的成绩，最下面是粉色的空合计行。](/images/blog/opendockit-score-table-hwpx.png)
+
+*文件里自带的预览图。这是 [hwpxlib](https://github.com/neolord0/hwpxlib)（Apache-2.0）公开的一份测试文档。*
+
+我把这份文档上传到 DeerFlow，并问了两个问题：谁的英语成绩最高？这名学生的平均分是多少？
+
+![DeerFlow 的一段对话。问题下方有一个步骤写着“View web page”，地址是 hwpxlib 仓库的 GitHub API。这次运行用了 3 分 6 秒，token 计数显示 751.6K。回答说 팔푼이 的英语成绩是 88，平均分也是 88。](/images/blog/opendockit-chat-without.png)
+
+*未安装扩展时的运行结果。Agent 在运行过程中进行了上下文压缩，因此界面只显示压缩后的步骤数。完整运行记录中共有 33 次工具调用。*
+
+答案是正确的。但请注意截图中答案上方的工具调用：Agent 正在访问 GitHub，而不是读取我上传的文档。
+
+Agent 首先尝试读取上传文件：`grep` 没有找到任何内容，`read_file` 则提示这是二进制文件。根据 DeerFlow 在上传文件提示词中的指引，当文件内容明显不足以回答问题时，Agent 可以转而进行网络搜索。于是它搜索了文件名，找到了存有这份样例的 OpenDocKit 仓库，再根据仓库中的说明追溯到原始项目。它在那里发现了一个 Java 单元测试，其中恰好包含这张成绩表的预期文本，并据此得出了答案。整个过程进行了 33 次工具调用，耗时约三分钟，消耗约 75 万 token，却始终没有读取到上传文档本身的内容。
+
+然而，用户实际上传的文档通常无法通过公开网络搜索找到。于是我另存了一份样例，修改标题、表格中的名称和数字，再询问哪个团队获批的预算最多。
+
+![关于 training-budget.hwpx 的一段 DeerFlow 对话。这次运行用了 5 分 8 秒，步骤列表折叠着，显示还有 52 个步骤，token 计数显示 1239.7K，步骤下方没有回答。](/images/blog/opendockit-chat-private-without.png)
+
+*没装扩展时，换成一份别处找不到的文档。*
+
+这一次，Agent 无法从网络上找到答案。经过 53 次工具调用、约五分钟的尝试，运行达到 DeerFlow 的步数上限而停止，最终没有给出答案，消耗了约 120 万 token。
+
+接下来，我安装了 OpenDocKit 扩展，重新提出第一个问题。
+
+![装了扩展之后的同一段 DeerFlow 对话。有一个步骤读取了文件 score-table.md，运行用了 11 秒，token 计数显示 34.5K，回答列出了四个人的英语成绩，最后的总结写明：英语最高分是 팔푼이 的 88 分，平均分也是 88。](/images/blog/opendockit-chat-with.png)
+
+*装了扩展之后。*
+
+Agent 只执行了两次工具调用：列出上传目录，读取转换后的 Markdown 文件，随后就正确回答了问题。对于那份经过修改、无法在网络上找到原文的文档，它也以同样的方式给出了正确答案。
+
+| 上传的文件 | 扩展 | 结果 | 工具调用 | 用时 | Token |
+| --- | --- | --- | --- | --- | --- |
+| `score-table.hwpx` | 无 | 答对，答案来自网络 | 33 | 3 分 6 秒 | 751.6K |
+| `score-table.hwpx` | 有 | 答对，答案来自文件 | 2 | 11 秒 | 34.5K |
+| 修改版 | 无 | 没有答案 | 53 | 5 分 8 秒 | 1,239.7K |
+| 修改版 | 有 | 答对，答案来自文件 | 2 | 14 秒 | 34.6K |
+
+表中的每组实验均运行了一次，使用同一个模型 Gemini 3.8 Flash。`config.yaml` 是 DeerFlow 的默认配置，只把 `uploads.auto_convert_documents` 改成了 `true`。第一种情况我还跑了第二遍，到第 18 次工具调用时，它走的还是同一条路，我就把它停掉了。默认的沙箱是本地沙箱，bash 是关着的。在容器沙箱里 Agent 有 shell 可用，而 HWPX 文件是一个装着 XML 的 ZIP 压缩包，所以它也许会自己动手解压。这种情况我没有测。
+
+这些现象并不意味着 DeerFlow 存在缺陷。它有意在核心中支持五种文档格式的转换，将其他格式交给扩展处理。而 Agent 在无法读取文档时继续尝试寻找答案，也符合我的预期。
+
+## 模型实际收到的文档信息
+
+差别在第一次工具调用之前就出现了。没装扩展时，模型的提示词里关于这份上传文件的条目是这样的：
+
+```text
+- score-table.hwpx (19.5 KB)
+  Path: /mnt/user-data/uploads/score-table.hwpx
+  Use `grep` to search for keywords (e.g. `grep(pattern='keyword', path='/mnt/user-data/uploads/')`).
+```
+
+HWPX 本质上是一个 ZIP 压缩包。DeerFlow 的本地沙箱会在搜索时跳过二进制文件，而 `read_file` 只支持读取 UTF-8 文本，所以 Agent 无法通过这些工具直接获取文档内容。`.doc`、`.ppt` 和 `.odt` 也会收到相同的提示，并遇到类似的问题。
+
+装了扩展之后，同一份上传文件的条目变成这样：
+
+```text
+- score-table.hwpx (19.5 KB)
+  Path: /mnt/user-data/uploads/score-table.hwpx
+  No structural headings detected. Document begins with:
+    > C반 기말고사
+    > | 이름 | 국어 | 영어 | 수학 |
+    > | --- | --- | --- | --- |
+    > | 개똥이 | 89 | 65 | 78 |
+    > | 칠득이 | 77 | 77 | 77 |
+  Use `grep` to search for keywords (e.g. `grep(pattern='keyword', path='/mnt/user-data/uploads/')`).
+```
+
+标题（“C 班期末考试”）和表格的头几行，在 Agent 还没调用任何工具之前就已经在提示词里了。其余内容在 `score-table.md` 里，也就是 DeerFlow 保存在上传文件旁边的那份 Markdown 副本。Agent 读的就是这一个文件。
+
+图片右侧那个红色的词 `날짜`（“日期”），是一个空表单域的提示文字。OpenDocKit 不输出未填写表单域的提示文字，所以副本里没有它。
+
+我叫 Hyeonsang Cho，是一名韩国开发者。我维护着 [OpenDocKit](https://github.com/hyeonsang010716/OpenDocKit)，一个 MIT 许可的 Python 库，可以离线把文档转换成 Markdown。从 8 月起，我也一直在给 DeerFlow 提 PR。这个扩展把两者连接起来，为 DeerFlow 的上传增加了十种文件格式。
+
+## 扩展如何补充 DeerFlow 的文档转换能力
+
+打开 `uploads.auto_convert_documents` 之后，DeerFlow 自己会转换五种上传文件：PDF、`.docx`、`.pptx`、`.xls` 和 `.xlsx`。每个文件旁边都会多出一份 Markdown 副本，代码里叫它 companion。模型看到的是这份副本里的各级标题和它们的行号；如果没有标题，就是开头的几行。这样它可以只打开需要的那一段，其余的不用读。
+
+其他文件都原样保存。[#2002](https://github.com/bytedance/deer-flow/issues/2002) 在 4 月报告过：`.doc` 被列为支持的格式，转换却不可靠。从 [#9286](https://github.com/bytedance/deer-flow/pull/9286) 起，DeerFlow 不再把 `.doc` 和 `.ppt` 列为支持的格式。我认为这样的核心与扩展边界是合理的。每增加一种格式，宿主就需要额外维护、测试和发布一个解析器。[扩展系列 01](/blog/posts/deerflow-extension-ecosystem-architecture) 对整个扩展体系讲的也是这个道理。
+
+OpenDocKit 扩展在宿主内置格式之外支持以下十种文件后缀：
+
+| 格式 | 后缀 |
+| --- | --- |
+| 旧版 Word 和 PowerPoint | `.doc`、`.ppt` |
+| Hangul（HWP、HWPX） | `.hwp`、`.hwpx` |
+| OpenDocument | `.odt`、`.ods`、`.odp` |
+| RTF（富文本） | `.rtf` |
+| 邮件 | `.eml`、`.mbox` |
+
+RTF 和邮件是另一种情况。它们本身是文本，`grep` 搜得到，但搜到的是原始文件。示例邮件里，正文有一行停在 `before th=`，因为编码把单词“the”从中间折了行；而每周的例会是这样一行：`RRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=4`。
+
+## 自己试一试
+
+> **兼容性说明。** 这个扩展需要宿主提供 `deerflow-extension-api>=0.2.16`。写这篇文章时，满足条件的是 `main` 分支（2.3.0-dev）。DeerFlow 2.2.0 自带的 API 是 0.2.9，在它上面安装会因为这条要求而失败。上面的对话是在 `main` 的 [`86e0427` 提交](https://github.com/bytedance/deer-flow/commit/86e0427604daef8e6b55294729a285aa522bf201)上跑的，用的是扩展 0.1.0、OpenDocKit 0.4.5 和 Extension API 0.2.16。发布之前，我在 [`245bf93` 提交](https://github.com/bytedance/deer-flow/commit/245bf9372c788cb1d3aa3d0851de1953dda77246)上把安装和下面的上传又做了一遍，输出相同。[Registry 记录](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-opendockit)写明了这个版本是在哪个宿主上验证的。
+
+在 `main` 分支的 DeerFlow 仓库根目录执行：
+
+```bash
+make extension-install SOURCE="deerflow-extension-opendockit==0.1.0"
+make extension-list
+```
+
+第一条命令会请你确认，因为扩展是以 Gateway 的权限运行的。然后它会打印出改动了什么。你看到的 OpenDocKit 版本可能比这里的新：
+
+```text
+ - charset-normalizer==3.4.7
+ + charset-normalizer==3.5.3
+ + deerflow-extension-opendockit==0.1.0
+ + opendockit==0.4.5
+ + python-docx==1.2.0
+Installed and enabled opendockit (deerflow-extension-opendockit). Restart DeerFlow to load it.
+```
+
+三个新包，外加一个原有的包升了版本。这个包后面还会讲到。
+
+这条命令还会在 `config.yaml` 的 `plugins:` 下写入一条记录。有一项设置留给你自己决定：
+
+```yaml
+uploads:
+  auto_convert_documents: true
+```
+
+这个开关属于 DeerFlow，不属于扩展，默认是关的。打开它，DeerFlow 自己对 PDF 和 Office 文件的转换也会一起打开，而那部分是在 Gateway 进程里运行的。`config.example.yaml` 里它上方的注释写了什么情况下可以这样做，改之前请先读一读。
+
+重启 DeerFlow，在 Gateway 日志里找这一行：
+
+```text
+Extensions loaded: 1/1 (deerflow_extension_opendockit:install)
+```
+
+Docker 和 Helm 部署请参阅[扩展运维](https://deerflow.tech/zh/docs/harness/extensions/operations)。
+
+### 十种文件格式的实际上传对比
+
+我用的文件都在 OpenDocKit 仓库的 [`examples/samples`](https://github.com/hyeonsang010716/OpenDocKit/tree/main/examples/samples) 里，你可以照着重做一遍。我在一个打开了转换的 Gateway 上，通过 HTTP 上传了其中十个，先不装扩展，再装上扩展。
+
+没装扩展时，十个上传返回的都是 `"markdown_file": null`。装上之后，十个都有了副本。`score-table.hwpx` 就是文章开头的那一份。下面摘录其中五个文件的转换结果：
+
+| 上传的文件 | 副本里有什么 |
+| --- | --- |
+| `table.hwp` | 一张单元格内带换行的表格，以及它的题注 |
+| `numbered-outline.hwpx` | 嵌套的编号列表；韩文的层级编号（`가.`、`1)`）转成了标题 |
+| `quarterly-report.doc` | 五个标题、两个列表，还有一张表格，纵向合并的单元格在每一行都补上了内容 |
+| `launch-plan.ppt` | 每张幻灯片一个标题，加上演讲者备注和一张表格 |
+| `budget-review.eml` | 邮件头、带表格的正文，以及列成清单的会议邀请 |
+
+有标题的文档，条目里显示的是大纲，而不是预览。下面是那份旧版 Word 报告的条目：
+
+```text
+- quarterly-report.doc (46.5 KB)
+  Path: /mnt/user-data/uploads/quarterly-report.doc
+  Document outline (use `read_file` with line ranges to read sections):
+    L1: Quarterly Business Review
+    L5: 1. Summary
+    L13: 2. Revenue by region
+    L23: 2.1 Chart
+    L27: 3. Method
+```
+
+要回答关于营收的问题，Agent 可以只读第 13 到 22 行，文件的其余部分不用碰。
+
+示例邮件里的那场会议，也就是前面那行 `RRULE`，转换出来是这样：
+
+```markdown
+Event:
+
+- Title: Budget review
+- Start: 2026-02-12 14:00 (Asia/Seoul)
+- End: 2026-02-12 15:00 (Asia/Seoul)
+- Repeats: weekly on Thursday, 4 times
+- Location: Room 7B
+```
+
+在我的笔记本电脑上，重启后的第一次转换用了 1 到 9 秒，这段时间 OpenDocKit 在把各种读取器加载进一个辅助进程。之后每次转换都不超过 0.2 秒。
+
+示例文件都很小。为了更接近真实使用，我用同一个转换器跑了 178 份 HWPX 新闻稿，它们来自 korea.kr，是我留作测试集的。177 份转换成功，其中 170 份至少含有一张表格，耗时中位数是每份半秒。剩下的一份加了密码，被拒绝了，提示信息里说明了原因。
+
+## 扩展如何接入宿主
+
+扩展系列 01 已经展示过注册代码，这里我只讲它背后的契约。这项能力是通过 [#9465](https://github.com/bytedance/deer-flow/pull/9465) 加进来的，它建立在 liaopinghua 前一天在 [#9374](https://github.com/bytedance/deer-flow/pull/9374) 中加入的类型化 capability lookup 之上。一个转换器就是一个类型：
+
+```python
+DocumentConverter = Callable[[Path], str]
+```
+
+转换器注册时要给出一组后缀；凡是宿主自己转换的后缀，宿主都会拒绝。如果你把 `.pdf` 加到扩展的 `suffixes` 里，扩展就不会加载，日志里会说明原因：
+
+```text
+Document suffix '.pdf' is converted by DeerFlow itself and cannot be registered by converter 'opendockit'
+```
+
+OpenDocKit 也能读 PDF 和 DOCX，我是有意不注册它们的。一个部署本来就能读的文件，不应该因为装了扩展就换一种读法。
+
+这个函数是同步的。我先试了异步的做法，才明白为什么要这样。DeerFlow 不止在一处转换上传文件：会话上传、排队的附件和项目文档都会转换。其中有些路径每次调用都会启动一个自己的事件循环。我的第一版让所有路径共用一个异步工作池，结果在这些路径上失败了，因为工作池绑定在另一个事件循环上。所以契约就定成了一个普通函数：宿主在线程中执行这个函数，而扩展会为每次转换启动一个独立的工作进程。
+
+转换失败就是抛出一个异常。宿主会记录 `Failed to convert <name> to markdown` 和原因，并保留上传的文件，只是没有副本。OpenDocKit 的错误信息都是固定的句子，从不包含文档里的文字，所以这行日志可以放心保留。
+
+## 处理用户上传文档时的资源限制与进程隔离
+
+上传文件的内容并不可信，而解析器是最先处理这些文件的代码。所以每次转换都在各自独立的工作进程里运行，有时间上限，也有内存上限。如果某次转换超出了其中任何一个上限，结束的只是它自己的工作进程。上传的文件照常保留，只是没有副本；Gateway 和其他转换继续运行。
+
+| 设置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `timeout_seconds` | `120` | 单次转换的时间上限 |
+| `memory_limit_mb` | `2048` | 单次转换的内存上限 |
+| `max_concurrent` | `2` | 同时运行的转换数；超出的排队等待 |
+
+最坏情况下，要为转换预留 `max_concurrent` 乘以 `memory_limit_mb` 的内存，按默认值算是 4 GB。第一次发布之前，zhfeng 加了一个测试：启动真实的 Gateway，通过 HTTP 一并上传一个损坏的 `.hwp` 和一个正常的 `.rtf`。正常的文件得到了副本，损坏的文件存了下来但没有副本，两份原文件取回来都一个字节不差。
+
+LibreOffice 默认不启用。OpenDocKit 用 Python 读 `.doc` 和 `.ppt`。如果机器上装了 LibreOffice，它也可以把这些文件交给 LibreOffice 处理；扩展把这条路关掉了，除非你设置 `libreoffice: true`。要不要为了陌生人的一份文件在 Gateway 主机上启动一个办公套件，应该由运维人员来决定。代价是少数较老的变体读不了：在 Apache POI 的测试文件里，159 个 `.doc` 中有 4 个、147 个 `.ppt` 中有 7 个需要 LibreOffice，因此没有得到副本。
+
+安装扩展还会升级宿主已有的一个包，就是安装输出里 `charset-normalizer` 那一行：OpenDocKit 需要 3.5 或更高版本，而 DeerFlow 锁定的是 3.4.7。`uv pip check` 在安装前后给出的结果相同，所以它不会把这次升级标出来。zhfeng 让我在登记到 Registry 之前先把它的影响测出来。现在扩展的 CI 会在同一个 DeerFlow 提交上，按锁文件分别构建装了扩展和没装扩展的宿主，列出有差异的包，并在两边运行同一批宿主测试。只要有别的包发生变化，或者出现新的冲突，CI 就会失败。
+
+这个扩展不做的事：
+
+- 它不读图片里的文字。转换是离线的，没有 OCR，也不调用模型。
+- 在 `.doc` 示例里，公式和图片被丢掉了。同一份报告存成 `.odt`，公式会保留为 LaTeX，图片原来的位置也会留下标记。
+- 加了密码的文件会被拒绝。
+- 默认只转换这十个后缀。
+- 在 DeerFlow 2.3.0 发布之前，它需要开发版的宿主。
+
+## 从一份提案到 Registry
+
+我是 7 月在工作中研究 Agent Harness 的时候接触到 DeerFlow 的。它和我一直在用的 LangChain、LangGraph 配合得很好，我想帮它变得更好。于是从 8 月开始，我一边学一边提 PR，到现在已经合入了 200 多个。这期间我给自己定了一个今年的目标：把我自己的项目 OpenDocKit 带进 DeerFlow，让它能帮到 DeerFlow 的用户。提案发出去的时候，我很担心没有人回应。
+
+从提案到 Registry 收录，前后用了九天。我在 12 月 13 日提了 [#9243](https://github.com/bytedance/deer-flow/issues/9243)。两天后，zhfeng 提出把仓库托管在 deer-flow 组织下，这是我没有想到的。新增这项能力的 PR 在 18 日提交并合入，0.1.0 版在 20 日发布到 PyPI，[登记到 Registry 的 PR](https://github.com/deer-flow/deer-flow-registry/pull/21) 在 22 日合入。这是我今年最想做成的一件事。
+
+如果你正准备写一个扩展，这九天里有两件事也许能帮你省些时间。
+
+第一是顺序。仓库放在哪里，是在 issue 里商定的；宿主契约的形式，遵循的是 [#9188](https://github.com/bytedance/deer-flow/issues/9188) 的 RFC。这两点在我动手写扩展之前就已经清楚了。
+
+第二是应该在哪一层进行测试。#9465 收到的三条评审意见里，有一条是：即使关闭了转换，DeerFlow 的内嵌客户端仍然会运行扩展的转换器。这条路径我是写了测试的。它能通过，是因为测试里的 mock 配置不管被问到什么都返回 true。三条意见都是对的。API 包提供的测试用注册表也是个替身。它会记下你注册了什么，却不执行宿主自己的规则，比如拒绝注册 `.pdf`。所以扩展的测试用宿主的加载器加载扩展，用宿主的函数做转换，其中一个还走 HTTP。
+
+DeerFlow 2.3.0 正式发布后，我会进行兼容性测试，并在验证通过后将该宿主版本加入 Registry 的已验证记录。在那之前，如果有文档转换得不对，请到 [deer-flow/deerflow-extension-opendockit](https://github.com/deer-flow/deerflow-extension-opendockit/issues) 提一个 issue；文件如果可以公开，也请一并附上。
+
+感谢 zhfeng 给了这个仓库一个家，还帮我完成了第一次发布。感谢 WillemJiang 的评审和支持，这对我意义很大。也感谢自 8 月以来评审过我的 PR 的每一位。那些 PR 里有不少做得不够好，你们还是接纳了，一路帮着我走到今天。我会继续为 DeerFlow 做贡献，尽我所能帮助它成长。

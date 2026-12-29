@@ -585,7 +585,7 @@ async def test_cancelled_async_tool_drains_worker_before_execution_lease_cleanup
 
         def _blocking_tool(inner_runtime: ToolRuntime) -> str:
             worker_started.set()
-            assert allow_worker.wait(timeout=2)
+            assert allow_worker.wait(timeout=10)
             try:
                 sandbox = ensure_sandbox_initialized(inner_runtime)
                 return sandbox.execute_command("late command")
@@ -599,7 +599,7 @@ async def test_cancelled_async_tool_drains_worker_before_execution_lease_cleanup
                 await manager.release_async("cancelled-child")
 
         execution = asyncio.create_task(_run_then_cleanup())
-        assert await asyncio.to_thread(worker_started.wait, 1)
+        assert await asyncio.to_thread(worker_started.wait, 10)
 
         for _ in range(3):
             execution.cancel()

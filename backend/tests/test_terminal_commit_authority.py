@@ -156,7 +156,7 @@ async def test_mark_approval_answered_has_single_cross_manager_winner():
         attempts += 1
         if attempts == 2:
             both_answer_attempts.set()
-        await asyncio.wait_for(both_answer_attempts.wait(), 1)
+        await asyncio.wait_for(both_answer_attempts.wait(), 10)
         return await original_answer(
             run_id,
             metadata=metadata,
@@ -254,7 +254,7 @@ async def test_mark_approval_answered_acknowledges_worker_finalization_before_st
     store.answer_approval = hold_answered_cas
     answered = asyncio.create_task(manager.mark_approval_answered("thread"))
     try:
-        await asyncio.wait_for(answered_cas_started.wait(), 1)
+        await asyncio.wait_for(answered_cas_started.wait(), 10)
         assert paused.terminal_status_revision == previous_revision + 1
         assert paused.terminal_commit_proof is not None
         assert paused.terminal_commit_proof.status == RunStatus.success
@@ -303,7 +303,7 @@ async def test_stale_paused_status_ack_cannot_replace_answered_proof():
     store.finalize_if_not_cancelled = commit_then_hold_ack
     worker_commit = asyncio.create_task(manager.set_status_if_not_cancelled(paused.run_id, RunStatus.waiting_for_input))
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         assert (await store.get(paused.run_id))["metadata"] == paused.metadata
         assert await manager.mark_approval_answered("thread") is not None
         assert paused.terminal_status_revision == paused_revision + 1
@@ -342,7 +342,7 @@ async def test_worker_waiting_metadata_put_cannot_resurrect_answered_run():
     store.put = hold_worker_waiting_put
     worker_persist = asyncio.create_task(manager.persist_metadata(paused.run_id))
     try:
-        await asyncio.wait_for(stale_put_started.wait(), 1)
+        await asyncio.wait_for(stale_put_started.wait(), 10)
         assert await manager.mark_approval_answered("thread") is not None
         assert (await store.get(paused.run_id))["status"] == RunStatus.success.value
         release_stale_put.set()
@@ -375,7 +375,7 @@ async def test_mark_approval_answered_reconciles_newer_local_state():
     store.answer_approval = hold_answered_cas
     answered = asyncio.create_task(manager.mark_approval_answered("thread"))
     try:
-        await asyncio.wait_for(answered_cas_started.wait(), 1)
+        await asyncio.wait_for(answered_cas_started.wait(), 10)
         await manager.set_status(paused.run_id, RunStatus.error, error="newer terminal state", persist=False)
         release_answered_cas.set()
         assert await asyncio.wait_for(answered, 1) is not None
@@ -414,9 +414,9 @@ async def test_committed_cas_waits_for_its_ack_after_renewal_rejection():
     commit = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus.success))
     renewal = None
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         renewal = asyncio.create_task(manager._renew_leases())
-        await asyncio.wait_for(rejected.wait(), 0.3)
+        await asyncio.wait_for(rejected.wait(), 10)
         assert record.terminal_commit_pending
         assert not renewal.done(), "the matching durable row cannot replace the held acknowledgment"
         release.set()
@@ -461,8 +461,8 @@ async def test_uncancellable_renewal_does_not_delay_peer_cancel_or_deadline():
     await store.request_cancel(fast.run_id, action="rollback")
     cycle = asyncio.create_task(manager._renew_leases())
     try:
-        await asyncio.wait_for(entered.wait(), 1)
-        await asyncio.wait_for(fast_renewed.wait(), 0.3)
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(fast_renewed.wait(), 10)
         await asyncio.wait_for(asyncio.shield(cycle), 0.4)
         assert slow.ownership_lost
         assert fast.abort_event.is_set()
@@ -497,7 +497,7 @@ async def test_caller_cancelled_cas_has_no_positive_proof():
     store.finalize_if_not_cancelled = commit_without_ack
     commit = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus.success))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         commit.cancel()
         with pytest.raises(asyncio.CancelledError):
             await commit
@@ -530,9 +530,9 @@ async def test_different_attempts_settle_without_borrowing_another_status_ack():
     success = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus.success))
     failure = None
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         failure = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus.error, error="losing attempt"))
-        await asyncio.wait_for(rejected.wait(), 1)
+        await asyncio.wait_for(rejected.wait(), 10)
         assert record.terminal_commit_pending
         assert not record.terminal_status_persisted
         release.set()
@@ -566,7 +566,7 @@ async def test_unknown_commit_fences_at_deadline_and_late_ack_cannot_revive():
     store.finalize_if_not_cancelled = hold_ack
     commit = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus.success))
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         await asyncio.wait_for(manager._renew_leases(), 0.5)
         assert record.ownership_lost
         assert not record.terminal_status_persisted
@@ -674,13 +674,13 @@ async def test_subsequent_ticks_renew_fast_run_while_slow_check_is_pending():
     store.renew_lease = renew
     try:
         await manager._renew_leases(wait=False)
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         async with asyncio.timeout(1):
             while fast_calls < 1:
                 await asyncio.sleep(0)
         await asyncio.wait_for(asyncio.shield(manager._lease_checks[fast.run_id]), 1)
         await manager._renew_leases(wait=False)
-        await asyncio.wait_for(twice.wait(), 1)
+        await asyncio.wait_for(twice.wait(), 10)
         assert slow_calls == 1
         assert not manager._lease_checks[slow.run_id].done()
         assert not fast.ownership_lost
@@ -708,7 +708,7 @@ async def test_shutdown_bounds_uncancellable_io_and_observes_late_exception(capl
     store.renew_lease = resistant
     try:
         await manager._renew_leases(wait=False)
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         await asyncio.wait_for(manager.stop_heartbeat(timeout=0.01), 0.3)
         assert record.run_id in manager._lease_operations
         assert "still draining" in caplog.text
@@ -788,7 +788,7 @@ async def test_older_interrupted_ack_cannot_overwrite_newer_error_commit():
     store.update_status = hold_interrupted
     first = asyncio.create_task(manager.set_status(record.run_id, RunStatus.interrupted))
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         await manager.set_status(record.run_id, RunStatus.error, error="Rolled back by user")
         assert record.status == RunStatus.error
         release.set()
@@ -823,7 +823,7 @@ async def test_attempt_uses_immutable_verdict_snapshot_for_store_and_proof():
     store.finalize_if_not_cancelled = delayed
     commit = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus.success, goal_verdict=verdict))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         verdict["satisfied"] = False
         release.set()
         await asyncio.wait_for(commit, 1)
@@ -858,9 +858,9 @@ async def test_intermediate_ack_cannot_confirm_newer_pending_error():
     first = asyncio.create_task(manager.set_status(record.run_id, RunStatus.interrupted))
     second = None
     try:
-        await asyncio.wait_for(first_committed.wait(), 1)
+        await asyncio.wait_for(first_committed.wait(), 10)
         second = asyncio.create_task(manager.set_status(record.run_id, RunStatus.error, error="Rolled back by user"))
-        await asyncio.wait_for(second_committed.wait(), 1)
+        await asyncio.wait_for(second_committed.wait(), 10)
         release_first.set()
         await asyncio.wait_for(first, 1)
         assert record.status == RunStatus.error

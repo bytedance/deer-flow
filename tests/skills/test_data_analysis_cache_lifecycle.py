@@ -24,15 +24,6 @@ def configure(cache, source):
     scope = module["main"].__globals__
     scope["CACHE_DIR"] = str(cache)
 
-    def load_csv(con, files):
-        # Replace load_files dispatch with production CSV loading, avoiding the
-        # optional INSTALL spatial setup. Cache, SQL and filesystem stay real.
-        tables = {}
-        for path in files:
-            scope["_load_csv"](con, path, tables)
-        return tables
-
-    scope["load_files"] = load_csv
     sys.argv = [str(SCRIPT), "--files", str(source), "--action", "inspect"]
     return scope
 
@@ -351,7 +342,7 @@ def test_simultaneous_cold_processes_publish_complete_generations(tmp_path, inpu
         ]
         scope = configure(cache, input_file)
         scope["load_files"] = lambda *_: pytest.fail("published cache must be reusable")
-        with scope["open_analysis_cache"]([str(input_file)]) as (con, tables):
+        with scope["open_analysis_cache"]([str(input_file)]) as (con, tables, _):
             assert con.execute('SELECT value FROM "report"').fetchall() == [(7,)]
             assert tables == {"report": "report"}
     finally:
@@ -400,7 +391,7 @@ def test_inconsistent_manifest_rebuilds_without_redirecting_sources(
         return loader(con, paths)
 
     scope["load_files"] = record_load
-    with scope["open_analysis_cache"](files) as (con, tables):
+    with scope["open_analysis_cache"](files) as (con, tables, _):
         assert tables == {"report": "report", "report_1": "report_1"}
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
         assert con.execute("SELECT value FROM report_1").fetchall() == [(99,)]
@@ -410,11 +401,11 @@ def test_inconsistent_manifest_rebuilds_without_redirecting_sources(
 def test_reader_keeps_old_generation_during_repair(tmp_path, input_file):
     cache = tmp_path / "cache"
     scope = configure(cache, input_file)
-    with scope["open_analysis_cache"]([str(input_file)]) as (old, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (old, _, _):
         path, data = manifest(cache)
         data["format"] = 0
         path.write_text(json.dumps(data), encoding="utf-8")
-        with scope["open_analysis_cache"]([str(input_file)]) as (new, tables):
+        with scope["open_analysis_cache"]([str(input_file)]) as (new, tables, _):
             assert new.execute('SELECT value FROM "report"').fetchall() == [(7,)]
             assert tables == {"report": "report"}
             assert old.execute('SELECT value FROM "report"').fetchall() == [(7,)]
@@ -459,7 +450,7 @@ def test_missing_or_corrupt_database_is_rebuilt(tmp_path, input_file, damage):
     else:
         path.write_bytes(b"not a database")
     scope["main"]()
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute('SELECT value FROM "report"').fetchall() == [(7,)]
 
 
@@ -504,7 +495,7 @@ def test_manifest_preparation_failure_cleans_private_generation(
     assert error.value.errno == errno.ENOSPC
     assert list((cache / "generations-v1").iterdir()) == []
 
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
 
 
@@ -548,7 +539,7 @@ def test_failed_replacement_retries_remove_private_generations(tmp_path, input_f
         assert list(root.iterdir()) == [manifest_path]
 
     manifest_path.rmdir()
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
 
 
@@ -598,5 +589,5 @@ def test_interruption_after_replace_keeps_published_generation(
     scope["load_files"] = lambda *_: pytest.fail(
         "a published generation must remain readable"
     )
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
