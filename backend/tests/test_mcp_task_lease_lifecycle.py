@@ -410,18 +410,21 @@ async def test_repeated_cancellation_retains_local_owner_until_remote_cleanup(ta
     repo = task_repo
     if phase == "cancel":
         await repo.request_cancel("task-1", user_id="user-1", thread_id="thread-1", thread_incarnation=None, requested_at=Clock.current)
-    monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
     driver = DrainingDriver()
     service = make_service(repo, driver)
     service._max_concurrent_polls = 1
     cycle = asyncio.create_task(service.run_once(now=Clock.current))
     try:
         await asyncio.wait_for(driver.started.wait(), timeout=10)
-        cycle.cancel("first cancellation")
-        await asyncio.wait_for(driver.cleanup.wait(), timeout=10)
-        cycle.cancel("second cancellation")
-        with pytest.raises(asyncio.CancelledError, match="first cancellation"):
-            await asyncio.wait_for(cycle, timeout=3)
+        # The same limit covers claims from the database, so shorten it only
+        # while the cancelled call drains.
+        with monkeypatch.context() as patch:
+            patch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
+            cycle.cancel("first cancellation")
+            await asyncio.wait_for(driver.cleanup.wait(), timeout=10)
+            cycle.cancel("second cancellation")
+            with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+                await asyncio.wait_for(cycle, timeout=3)
         Clock.current += timedelta(seconds=6)
         await asyncio.wait_for(service.run_once(now=Clock.current), timeout=3)
         assert driver.calls == 1
