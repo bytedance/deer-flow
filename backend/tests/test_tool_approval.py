@@ -1139,9 +1139,14 @@ def test_missing_edit_result_logs_no_values(caplog):
 @pytest.mark.parametrize("write_pii", [True, False])
 @pytest.mark.parametrize("read_pii", [True, False])
 def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii):
+    from langchain.agents.middleware import ModelRequest
+    from langchain_core.messages import HumanMessage
+    from langchain_openai import ChatOpenAI
     from langgraph.checkpoint.sqlite import SqliteSaver
 
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
+    from deerflow.config.pii_redaction_config import PiiRedactionConfig
     from deerflow.runtime.goal import format_visible_conversation
 
     db = str(tmp_path / "mail.sqlite")
@@ -1161,6 +1166,28 @@ def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii):
     for text in (notice, format_visible_conversation(history, redact=read_pii)):
         assert "original proposal" in text
         assert (address in text) == (not write_pii and not read_pii)
+
+    # A later response may already include the edit in its provider-side context.
+    model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+    app = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, pii_redaction=PiiRedactionConfig(enabled=read_pii, token_secret="approval-test-fixture"))
+    middleware = ToolErrorHandlingMiddleware(app_config=app)
+    assert isinstance(history[-1], AIMessage)
+    initial = ToolErrorHandlingMiddleware()._model_request(ModelRequest(model=model, messages=history[:-1]))
+    initial_payload = model._get_request_payload(initial.messages)
+    assert (address in json.dumps(initial_payload)) == (not write_pii)
+    last = history[-1].model_copy(update={"response_metadata": {"id": "resp_after_edit"}})
+    messages = [*history[:-1], last, HumanMessage(content="What happened?")]
+    request = ModelRequest(model=model, messages=messages)
+    projected = middleware._model_request(request)
+    payload = model._get_request_payload(projected.messages)
+    assert model._get_request_payload(messages)["previous_response_id"] == "resp_after_edit"
+    if read_pii and not write_pii:
+        assert "previous_response_id" not in payload
+        (output,) = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"]
+        assert "omitted" in json.loads(output)["reviewer_edit"]
+        assert address not in json.dumps(payload)
+    else:
+        assert payload["previous_response_id"] == "resp_after_edit"
 
 
 @pytest.mark.parametrize("action", ["approve", "edit"])

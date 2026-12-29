@@ -25,7 +25,9 @@ from deerflow.agents.middlewares.skill_context import (
     build_skill_entry_metadata_from_read,
 )
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, build_skill_usage
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_result_meta import (
+    APPROVED_ARGS_KEY,
     TOOL_META_KEY,
     normalize_tool_result,
     stamp_exception_meta,
@@ -119,6 +121,12 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     def _model_request(self, request: ModelRequest) -> ModelRequest:
         redact = bool(self._app_config and self._app_config.pii_redaction.enabled)
         messages = [tool_result_for_model(message, redact=redact) if isinstance(message, ToolMessage) else message for message in request.messages]
+        # A chained response can reuse the provider's earlier, unredacted tool output.
+        # Inspect the originals because projection removes the approval metadata.
+        if redact:
+            edits = (message.additional_kwargs.get(APPROVED_ARGS_KEY) for message in request.messages if isinstance(message, ToolMessage))
+            if any(isinstance(edit, dict) and edit.get("changes") for edit in edits):
+                messages = [without_response_chain_id(message) for message in messages]
         messages_changed = any(projected is not original for projected, original in zip(messages, request.messages, strict=True))
         # With tools bound, add the contract from the first call: a system prompt
         # that changes after the first tool result invalidates provider prefix
