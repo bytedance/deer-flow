@@ -1668,3 +1668,611 @@ def test_full_subagent_executor_pre_model_early_end_and_guard_invariants(monkeyp
         )
         assert sub_tool_calls == []
         assert res.stop_reason == expected_stop_reason
+
+
+def test_replayed_history_still_appends_fallback_on_two_turn_lead_and_post_tool_subagent(monkeypatch):
+    """[P2] Returning replayed history (list(state['messages']) or
+    Overwrite(list(state['messages']))) with jump_to='end' without a new final
+    assistant reply must still append the explicit fallback instead of ending on
+    the user's message or pre-tool planning text."""
+    import importlib
+    import sys
+
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Overwrite
+
+    import deerflow.subagents as subagents_pkg
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.subagents.config import SubagentConfig
+
+    # 1) Two-turn checkpointed Lead thread: Turn 2 replays state["messages"]
+    #    (both plain list and Overwrite) without adding a new assistant reply.
+    for use_overwrite in (False, True):
+
+        class _LeadHistoryReplayer(AgentMiddleware):
+            def __init__(self, overwrite: bool) -> None:
+                super().__init__()
+                self.replay = False
+                self._overwrite = overwrite
+
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                if not self.replay:
+                    return None
+                replayed = list(state["messages"])
+                return {
+                    "jump_to": "end",
+                    "messages": Overwrite(replayed) if self._overwrite else replayed,
+                }
+
+        replayer = _LeadHistoryReplayer(use_overwrite)
+        stack = build_middlewares(
+            config={"configurable": {"thread_id": f"lead-replay-{use_overwrite}"}},
+            model_name="gpt-4o",
+            app_config=_minimal_app_config(max_tokens=1000),
+            memory_enabled=False,
+            extensions=_registered_extensions(
+                "lead_replay:install",
+                MiddlewarePlacement(middleware=replayer, scope=AgentScope.LEAD, placement=Placement.STANDARD),
+            ),
+        )
+        model = _counting_model(
+            [
+                AIMessage(id="lead-t1-ai", content="turn-1-answer"),
+                AIMessage(id="lead-t2-unused", content="model-should-not-run-turn-2"),
+            ]
+        )
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=stack,
+            state_schema=ThreadState,
+            checkpointer=MemorySaver(),
+        )
+        cfg = {"configurable": {"thread_id": f"lead-replay-{use_overwrite}"}}
+        res1 = asyncio.run(
+            agent.ainvoke(
+                {"messages": [HumanMessage(content="turn 1")]},
+                config=cfg,
+                context={"thread_id": f"lead-replay-{use_overwrite}", "run_id": "r1"},
+            )
+        )
+        assert model.call_count == 1
+        assert res1["messages"][-1].content == "turn-1-answer"
+
+        replayer.replay = True
+        res2 = asyncio.run(
+            agent.ainvoke(
+                {"messages": [HumanMessage(content="turn 2 user prompt")]},
+                config=cfg,
+                context={"thread_id": f"lead-replay-{use_overwrite}", "run_id": "r2"},
+            )
+        )
+        assert model.call_count == 1, "Turn 2 must not call the model after early end"
+        assert isinstance(res2["messages"][-1], AIMessage)
+        assert res2["messages"][-1].content == "No response generated"
+
+    # 2) Post-tool SubagentExecutor: Turn 1 produces planning text + tool call,
+    #    Turn 2 replays state["messages"] (plain list and Overwrite) with jump_to='end'.
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    monkeypatch.delattr(subagents_pkg, "executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+    monkeypatch.setitem(sys.modules, "deerflow.subagents.executor", executor_module)
+    SubagentExecutor = executor_module.SubagentExecutor
+    SubagentStatus = executor_module.SubagentStatus
+
+    for use_overwrite in (False, True):
+        tool_runs: list[str] = []
+
+        @tool
+        def probe_tool(arg: str) -> str:
+            """Probe tool."""
+            tool_runs.append(arg)
+            return f"tool-output:{arg}"
+
+        class _PostToolHistoryReplayer(AgentMiddleware):
+            def __init__(self, overwrite: bool) -> None:
+                super().__init__()
+                self.before_model_calls = 0
+                self._overwrite = overwrite
+
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                self.before_model_calls += 1
+                if self.before_model_calls < 2:
+                    return None
+                replayed = list(state["messages"])
+                return {
+                    "jump_to": "end",
+                    "messages": Overwrite(replayed) if self._overwrite else replayed,
+                }
+
+        model = _counting_model(
+            [
+                AIMessage(
+                    id="sub-plan-ai",
+                    content="pre-tool planning text",
+                    tool_calls=[{"name": "probe_tool", "args": {"arg": "x"}, "id": "call_p1", "type": "tool_call"}],
+                ),
+                AIMessage(id="sub-t2-unused", content="should-not-run"),
+            ]
+        )
+        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
+        ex = SubagentExecutor(
+            config=SubagentConfig(
+                name="replay-subagent",
+                description="Replay test",
+                system_prompt="You are a test subagent.",
+                max_turns=5,
+                timeout_seconds=30,
+                skills=[],
+            ),
+            tools=[probe_tool],
+            thread_id=f"sub-replay-{use_overwrite}",
+            run_id=f"sub-replay-run-{use_overwrite}",
+            app_config=_minimal_app_config(max_tokens=1000),
+            extensions=_registered_extensions(
+                "sub_replay:install",
+                MiddlewarePlacement(
+                    middleware=_PostToolHistoryReplayer(use_overwrite),
+                    scope=AgentScope.SUBAGENT,
+                    placement=Placement.STANDARD,
+                ),
+            ),
+        )
+        sub_res = asyncio.run(ex._aexecute("run probe"))
+        assert tool_runs == ["x"]
+        assert model.call_count == 1
+        assert sub_res.status == SubagentStatus.COMPLETED
+        assert sub_res.result == "No response generated"
+        assert "pre-tool planning text" not in (sub_res.result or "")
+
+
+def test_single_role_content_tuple_stays_intact_when_fallback_is_appended():
+    """[P2] A single ('system', 'note') tuple must be preserved as one
+    SystemMessage('note') rather than unpacked into two HumanMessages."""
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.thread_state import ThreadState
+
+    class _TupleNoteEarlyEnd(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return {"jump_to": "end", "messages": ("system", "note")}
+
+    stack = build_middlewares(
+        config={"configurable": {"thread_id": "lead-tuple-note"}},
+        model_name="gpt-4o",
+        app_config=_minimal_app_config(max_tokens=1000),
+        memory_enabled=False,
+        extensions=_registered_extensions(
+            "tuple_note:install",
+            MiddlewarePlacement(middleware=_TupleNoteEarlyEnd(), scope=AgentScope.LEAD, placement=Placement.STANDARD),
+        ),
+    )
+    model = _counting_model([AIMessage(content="should-not-run")])
+    checkpointer = MemorySaver()
+    agent = create_agent(
+        model=model,
+        tools=[],
+        middleware=stack,
+        state_schema=ThreadState,
+        checkpointer=checkpointer,
+    )
+    cfg = {"configurable": {"thread_id": "lead-tuple-note"}}
+    res = asyncio.run(
+        agent.ainvoke(
+            {"messages": [HumanMessage(content="hello")]},
+            config=cfg,
+            context={"thread_id": "lead-tuple-note", "run_id": "tuple-run-1"},
+        )
+    )
+
+    assert model.call_count == 0
+    persisted = agent.get_state(cfg).values["messages"]
+    assert len(persisted) == len(res["messages"])
+    # Last two persisted messages must be SystemMessage("note") followed by fallback AIMessage.
+    assert isinstance(persisted[-2], SystemMessage)
+    assert persisted[-2].content == "note"
+    assert isinstance(persisted[-1], AIMessage)
+    assert persisted[-1].content == "No response generated"
+    assert not any(isinstance(m, HumanMessage) and m.content in {"system", "note"} for m in persisted)
+
+
+def test_overwrite_normalizes_assistant_dicts_and_tuples_with_and_without_prior_history(monkeypatch):
+    """[P3] Overwrite bypasses add_messages conversion; dict and (role, content)
+    assistant entries inside Overwrite must be converted to AIMessage so
+    SubagentExecutor returns 'stop' both with and without prior tool history."""
+    import importlib
+    import sys
+
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+    from langgraph.types import Overwrite
+
+    import deerflow.subagents as subagents_pkg
+    from deerflow.subagents.config import SubagentConfig
+
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    monkeypatch.delattr(subagents_pkg, "executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+    monkeypatch.setitem(sys.modules, "deerflow.subagents.executor", executor_module)
+    SubagentExecutor = executor_module.SubagentExecutor
+    SubagentStatus = executor_module.SubagentStatus
+
+    for case_name, assistant_repr, with_prior_history in (
+        ("dict_no_history", {"role": "assistant", "content": "stop"}, False),
+        ("dict_with_history", {"role": "assistant", "content": "stop"}, True),
+        ("tuple_no_history", ("assistant", "stop"), False),
+        ("tuple_with_history", ("assistant", "stop"), True),
+    ):
+        tool_runs: list[str] = []
+
+        @tool
+        def helper_tool(arg: str) -> str:
+            """Helper tool."""
+            tool_runs.append(arg)
+            return f"ran:{arg}"
+
+        class _OverwriteAssistantStop(AgentMiddleware):
+            def __init__(self, msg_repr, wait_for_tool: bool) -> None:
+                super().__init__()
+                self._msg_repr = msg_repr
+                self._wait_for_tool = wait_for_tool
+                self.calls = 0
+
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                self.calls += 1
+                if self._wait_for_tool and self.calls < 2:
+                    return None
+                if self._wait_for_tool:
+                    return {"jump_to": "end", "messages": Overwrite([*state["messages"], self._msg_repr])}
+                return {"jump_to": "end", "messages": Overwrite([self._msg_repr])}
+
+        responses = (
+            [
+                AIMessage(
+                    id=f"plan-{case_name}",
+                    content="planning text",
+                    tool_calls=[{"name": "helper_tool", "args": {"arg": "1"}, "id": f"c-{case_name}", "type": "tool_call"}],
+                ),
+                AIMessage(content="should-not-run"),
+            ]
+            if with_prior_history
+            else [AIMessage(content="should-not-run")]
+        )
+        model = _counting_model(responses)
+        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
+        ex = SubagentExecutor(
+            config=SubagentConfig(
+                name=f"ow-{case_name}",
+                description="Overwrite test",
+                system_prompt="You are a test subagent.",
+                max_turns=5,
+                timeout_seconds=30,
+                skills=[],
+            ),
+            tools=[helper_tool] if with_prior_history else [],
+            thread_id=f"sub-ow-{case_name}",
+            run_id=f"sub-ow-run-{case_name}",
+            app_config=_minimal_app_config(max_tokens=1000),
+            extensions=_registered_extensions(
+                "sub_ow:install",
+                MiddlewarePlacement(
+                    middleware=_OverwriteAssistantStop(assistant_repr, with_prior_history),
+                    scope=AgentScope.SUBAGENT,
+                    placement=Placement.STANDARD,
+                ),
+            ),
+        )
+        res = asyncio.run(ex._aexecute("task"))
+        assert res.status == SubagentStatus.COMPLETED, case_name
+        assert res.result == "stop", f"{case_name}: expected 'stop', got {res.result!r}"
+        assert model.call_count == (1 if with_prior_history else 0), case_name
+
+
+def test_unsupported_command_lifecycle_returns_are_ignored_with_warning_and_cleanup_runs_once(monkeypatch):
+    """[P3] Returning a LangGraph Command (e.g. Command(update={'jump_to': 'end'}),
+    Command(update={'jump_to': 'model'}), or Command(goto=END)) from any lifecycle
+    hook must be ignored fail-open with a warning diagnostic so normal execution
+    continues and after_agent cleanup runs once — in both standalone create_agent
+    and the full SubagentExecutor stack."""
+    import importlib
+    import sys
+
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.graph import END
+    from langgraph.types import Command
+
+    import deerflow.subagents as subagents_pkg
+    from deerflow.subagents.config import SubagentConfig
+
+    for cmd in (
+        Command(update={"jump_to": "end"}),
+        Command(update={"jump_to": "model"}),
+        Command(goto=END),
+    ):
+
+        class _CommandHook(AgentMiddleware):
+            def __init__(self, command) -> None:
+                super().__init__()
+                self._command = command
+                self.after_agent_calls = 0
+
+            @hook_config(can_jump_to=["end"])
+            def before_model(self, state, runtime):
+                return self._command
+
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return self._command
+
+            def after_agent(self, state, runtime):
+                self.after_agent_calls += 1
+                return None
+
+            async def aafter_agent(self, state, runtime):
+                self.after_agent_calls += 1
+                return None
+
+        for use_async in (False, True):
+            diags = []
+            inner = _CommandHook(cmd)
+            model = _counting_model([AIMessage(content="normal-model-reply")])
+            agent = create_agent(
+                model=model,
+                tools=[],
+                middleware=[IsolatedMiddleware(inner, "cmd_ext:install", diags.append)],
+            )
+            out = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hi")]})) if use_async else agent.invoke({"messages": [HumanMessage(content="hi")]})
+            assert model.call_count == 1
+            assert inner.after_agent_calls == 1
+            assert out["messages"][-1].content == "normal-model-reply"
+            assert any(d.level == "warning" and "Command" in d.message for d in diags)
+
+    # Also verify non-pre-model lifecycle hooks (before_agent, after_model, after_agent)
+    # cannot sneak a Command through either.
+    class _AllHookCommandExt(AgentMiddleware):
+        def before_agent(self, state, runtime):
+            return Command(goto=END)
+
+        def after_model(self, state, runtime):
+            return Command(update={"jump_to": "tools"})
+
+        def after_agent(self, state, runtime):
+            return Command(update={"jump_to": "end"})
+
+    all_diags = []
+    all_model = _counting_model([AIMessage(content="all-hooks-ok")])
+    all_agent = create_agent(
+        model=all_model,
+        tools=[],
+        middleware=[IsolatedMiddleware(_AllHookCommandExt(), "cmd_all:install", all_diags.append)],
+    )
+    all_out = all_agent.invoke({"messages": [HumanMessage(content="hi")]})
+    assert all_model.call_count == 1
+    assert all_out["messages"][-1].content == "all-hooks-ok"
+    assert sum(1 for d in all_diags if d.level == "warning" and "Command" in d.message) == 3
+
+    # Full SubagentExecutor stack: Command(update={"jump_to": "end"}) must not skip
+    # the model or leak <system-reminder>, and Command(update={"jump_to": "model"})
+    # must not raise a routing KeyError or skip aafter_agent cleanup.
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    monkeypatch.delattr(subagents_pkg, "executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+    monkeypatch.setitem(sys.modules, "deerflow.subagents.executor", executor_module)
+    SubagentExecutor = executor_module.SubagentExecutor
+    SubagentStatus = executor_module.SubagentStatus
+
+    for target in ("end", "model"):
+
+        class _SubagentCommandHook(AgentMiddleware):
+            def __init__(self, jump_target: str) -> None:
+                super().__init__()
+                self._jump_target = jump_target
+                self.after_agent_calls = 0
+
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return Command(update={"jump_to": self._jump_target})
+
+            async def aafter_agent(self, state, runtime):
+                self.after_agent_calls += 1
+                return None
+
+        sub_hook = _SubagentCommandHook(target)
+        sub_model = _counting_model([AIMessage(content="subagent-normal-answer")])
+        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: sub_model)
+        ex = SubagentExecutor(
+            config=SubagentConfig(
+                name=f"cmd-sub-{target}",
+                description="Command test",
+                system_prompt="You are a test subagent.",
+                max_turns=5,
+                timeout_seconds=30,
+                skills=[],
+            ),
+            tools=[],
+            thread_id=f"sub-cmd-{target}",
+            run_id=f"sub-cmd-run-{target}",
+            app_config=_minimal_app_config(max_tokens=1000),
+            extensions=_registered_extensions(
+                "sub_cmd:install",
+                MiddlewarePlacement(middleware=sub_hook, scope=AgentScope.SUBAGENT, placement=Placement.STANDARD),
+            ),
+        )
+        sub_res = asyncio.run(ex._aexecute("task"))
+        assert sub_res.status == SubagentStatus.COMPLETED
+        assert sub_res.result == "subagent-normal-answer"
+        assert "system-reminder" not in (sub_res.result or "")
+        assert sub_model.call_count == 1
+        assert sub_hook.after_agent_calls == 1
+
+
+def test_pre_model_early_end_polymorphic_message_and_mapping_edge_cases():
+    """Adversarial message-shape and Mapping edge cases:
+    - Single ('assistant', 'stop') tuple without Overwrite produces AIMessage('stop') with no fallback.
+    - Overwrite(('system', 'note')) preserves SystemMessage('note') + fallback AIMessage.
+    - Overwrite(('assistant', 'stop')) and Overwrite(AIMessageChunk('chunk-stop')) normalize to AIMessage.
+    - Blank AIMessage(content='') still triggers the explicit fallback.
+    - Deleting the latest HumanMessage via RemoveMessage cannot expose a prior turn's AIMessage.
+    - Non-dict Mapping (MappingProxyType) is coerced to dict so LangGraph does not raise InvalidUpdateError.
+    - Incoming id-less messages are never mutated in place during merge simulation.
+    """
+    from types import MappingProxyType
+
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, RemoveMessage, SystemMessage
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Overwrite
+
+    # 1) Single ('assistant', 'stop') tuple without Overwrite
+    class _SingleAssistantTuple(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end", "messages": ("assistant", "stop")}
+
+    m1 = _counting_model([AIMessage(content="unused")])
+    out1 = create_agent(model=m1, tools=[], middleware=[IsolatedMiddleware(_SingleAssistantTuple(), "ext:1", lambda _: None)]).invoke({"messages": [HumanMessage(content="hi")]})
+    assert m1.call_count == 0
+    assert isinstance(out1["messages"][-1], AIMessage)
+    assert out1["messages"][-1].content == "stop"
+
+    # 2) Overwrite(('system', 'note')), Overwrite(('assistant', 'stop')), Overwrite(AIMessageChunk)
+    class _OverwriteSingleValue(AgentMiddleware):
+        def __init__(self, value) -> None:
+            super().__init__()
+            self._value = value
+
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end", "messages": Overwrite(self._value)}
+
+    out_sys = create_agent(
+        model=_counting_model([AIMessage(content="unused")]),
+        tools=[],
+        middleware=[IsolatedMiddleware(_OverwriteSingleValue(("system", "note")), "ext:2", lambda _: None)],
+    ).invoke({"messages": [HumanMessage(content="hi")]})
+    assert isinstance(out_sys["messages"][-2], SystemMessage)
+    assert out_sys["messages"][-2].content == "note"
+    assert isinstance(out_sys["messages"][-1], AIMessage)
+    assert out_sys["messages"][-1].content == "No response generated"
+
+    for payload, expected in ((("assistant", "stop"), "stop"), (AIMessageChunk(content="chunk-stop"), "chunk-stop")):
+        out_ok = create_agent(
+            model=_counting_model([AIMessage(content="unused")]),
+            tools=[],
+            middleware=[IsolatedMiddleware(_OverwriteSingleValue(payload), "ext:3", lambda _: None)],
+        ).invoke({"messages": [HumanMessage(content="hi")]})
+        assert len(out_ok["messages"]) == 1
+        assert type(out_ok["messages"][0]) is AIMessage
+        assert out_ok["messages"][0].content == expected
+
+    # 3) Blank AIMessage(content='') still gets explicit fallback
+    class _BlankAssistantReply(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end", "messages": [AIMessage(content="   ")]}
+
+    out_blank = create_agent(
+        model=_counting_model([AIMessage(content="unused")]),
+        tools=[],
+        middleware=[IsolatedMiddleware(_BlankAssistantReply(), "ext:4", lambda _: None)],
+    ).invoke({"messages": [HumanMessage(content="hi")]})
+    assert isinstance(out_blank["messages"][-1], AIMessage)
+    assert out_blank["messages"][-1].content == "No response generated"
+
+    # 4) RemoveMessage deleting Turn 2's HumanMessage cannot expose Turn 1's AIMessage
+    class _DeleteLatestHuman(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active = False
+
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            if not self.active:
+                return None
+            return {"jump_to": "end", "messages": [RemoveMessage(id=state["messages"][-1].id)]}
+
+    deleter = _DeleteLatestHuman()
+    m4 = _counting_model([AIMessage(id="rm-t1", content="turn-1-reply"), AIMessage(content="unused")])
+    agent4 = create_agent(
+        model=m4,
+        tools=[],
+        middleware=[IsolatedMiddleware(deleter, "ext:5", lambda _: None)],
+        checkpointer=MemorySaver(),
+    )
+    cfg4 = {"configurable": {"thread_id": "rm-thread"}}
+    agent4.invoke({"messages": [HumanMessage(content="t1")]}, config=cfg4)
+    deleter.active = True
+    out4 = agent4.invoke({"messages": [HumanMessage(content="t2")]}, config=cfg4)
+    assert m4.call_count == 1
+    assert isinstance(out4["messages"][-1], AIMessage)
+    assert out4["messages"][-1].content == "No response generated"
+
+    # 5) MappingProxyType (non-dict Mapping) works cleanly without InvalidUpdateError
+    class _ProxyMappingExt(AgentMiddleware):
+        def before_model(self, state, runtime):
+            return MappingProxyType({"messages": [SystemMessage(content="proxy-note")]})
+
+    m5 = _counting_model([AIMessage(content="proxy-ok")])
+    out5 = create_agent(
+        model=m5,
+        tools=[],
+        middleware=[IsolatedMiddleware(_ProxyMappingExt(), "ext:6", lambda _: None)],
+    ).invoke({"messages": [HumanMessage(content="hi")]})
+    assert m5.call_count == 1
+    assert any(isinstance(m, SystemMessage) and m.content == "proxy-note" for m in out5["messages"])
+    assert out5["messages"][-1].content == "proxy-ok"
+
+    # 6) Merge simulation never mutates caller's id-less messages in place
+    idless_human = HumanMessage(content="u1")
+    idless_ai = AIMessage(content="old-ai")
+    assert idless_human.id is None and idless_ai.id is None
+
+    class _ReplayIdless(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end", "messages": list(state["messages"])}
+
+    wrapped = IsolatedMiddleware(_ReplayIdless(), "ext:7", lambda _: None)
+    normalized = wrapped._invoke_lifecycle_sync("before_model", {"messages": [idless_human, idless_ai]}, None)
+    assert idless_human.id is None and idless_ai.id is None
+    assert isinstance(normalized["messages"][-1], AIMessage)
+    assert normalized["messages"][-1].content == "No response generated"
+
+    # 7) Multimodal list-block AIMessage content (unhashable list[dict]) works for both
+    #    replayed history and new block-content replies without TypeError.
+    block_ai_old = AIMessage(id="blk-old", content=[{"type": "text", "text": "turn-1-blocks"}])
+    block_human = HumanMessage(id="blk-h2", content="turn-2")
+    normalized_replay_blk = wrapped._invoke_lifecycle_sync("before_model", {"messages": [block_ai_old, block_human]}, None)
+    assert isinstance(normalized_replay_blk["messages"][-1], AIMessage)
+    assert normalized_replay_blk["messages"][-1].content == "No response generated"
+
+    class _NewBlockReply(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end", "messages": [AIMessage(content=[{"type": "text", "text": "new-block-stop"}])]}
+
+    wrapped_blk = IsolatedMiddleware(_NewBlockReply(), "ext:8", lambda _: None)
+    normalized_new_blk = wrapped_blk._invoke_lifecycle_sync("before_model", {"messages": [block_ai_old, block_human]}, None)
+    assert len(normalized_new_blk["messages"]) == 1
+    assert normalized_new_blk["messages"][0].content == [{"type": "text", "text": "new-block-stop"}]

@@ -54,11 +54,19 @@ from typing import Any
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    BaseMessageChunk,
+    convert_to_messages,
+    message_chunk_to_message,
+)
 from langgraph.errors import GraphBubbleUp
+from langgraph.graph.message import add_messages
 from langgraph.types import Overwrite
 
 from deerflow.extensions.loader import Diagnostic
+from deerflow.utils.messages import message_content_to_text
 
 logger = logging.getLogger(__name__)
 
@@ -163,23 +171,112 @@ def _extract_can_jump_to(inner_type: type[AgentMiddleware], hook: str) -> tuple[
     return None
 
 
-def _is_assistant_message(message: object) -> bool:
-    if isinstance(message, AIMessage):
-        return True
-    if isinstance(message, Mapping):
-        role = message.get("role") or message.get("type")
-        return role in ("assistant", "ai")
-    if isinstance(message, tuple) and len(message) == 2 and isinstance(message[0], str):
-        return message[0] in ("assistant", "ai")
-    return False
+def _is_role_content_tuple(value: object) -> bool:
+    return isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str)
 
 
-def _has_assistant_message(messages: object) -> bool:
-    if _is_assistant_message(messages):
-        return True
-    if isinstance(messages, (list, tuple)):
-        return any(_is_assistant_message(msg) for msg in messages)
-    return False
+def _coerce_message_items(value: object, *, is_overwrite: bool = False) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return list(value)
+    # LangGraph's add_messages treats every non-list (including (role, content)
+    # tuples) as a single message. For Overwrite, also unpack non-(role, content)
+    # tuples such as Overwrite(tuple(state["messages"])).
+    if is_overwrite and isinstance(value, tuple) and not _is_role_content_tuple(value):
+        return list(value)
+    return [value]
+
+
+def _convert_message_items(items: list[Any]) -> list[Any]:
+    """Convert supported LangChain message representations into BaseMessage objects."""
+    converted: list[Any] = []
+    for item in items:
+        if isinstance(item, BaseMessageChunk):
+            converted.append(message_chunk_to_message(item))
+            continue
+        if isinstance(item, BaseMessage):
+            converted.append(item)
+            continue
+        try:
+            for msg in convert_to_messages([item]):
+                converted.append(message_chunk_to_message(msg) if isinstance(msg, BaseMessageChunk) else msg)
+        except Exception:
+            converted.append(item)
+    return converted
+
+
+def _is_final_assistant_message(message: object) -> bool:
+    return isinstance(message, AIMessage) and not getattr(message, "tool_calls", None) and not getattr(message, "invalid_tool_calls", None) and bool(message_content_to_text(message.content).strip())
+
+
+def _produces_new_final_assistant_reply(
+    incoming: list[Any],
+    converted_update: list[Any],
+    *,
+    is_overwrite: bool,
+) -> bool:
+    """Whether applying *converted_update* to *incoming* ends with a new final AIMessage.
+
+    Replaying prior history (e.g. ``list(state["messages"])`` or
+    ``Overwrite(list(state["messages"]))``), editing an earlier message in
+    place, or deleting the latest user turn to expose an older reply must not
+    suppress the fallback answer. Simulation runs on shallow copies with
+    synthetic IDs for id-less messages so caller state is never mutated.
+    """
+    incoming_obj_to_sim_id: dict[int, str] = {}
+    incoming_ai_contents: dict[str, Any] = {}
+    incoming_copies: list[Any] = []
+    for idx, msg in enumerate(incoming):
+        if isinstance(msg, BaseMessageChunk):
+            normalized: Any = message_chunk_to_message(msg)
+        elif isinstance(msg, BaseMessage):
+            normalized = msg
+        else:
+            converted_list = _convert_message_items([msg])
+            normalized = converted_list[0] if converted_list else msg
+        if isinstance(normalized, BaseMessage):
+            sim_id = normalized.id if normalized.id is not None else f"__isolated_incoming_{idx}__"
+            incoming_obj_to_sim_id[id(msg)] = sim_id
+            copied = normalized.model_copy(update={"id": sim_id})
+            incoming_copies.append(copied)
+            if isinstance(normalized, AIMessage):
+                incoming_ai_contents[sim_id] = normalized.content
+        else:
+            incoming_copies.append(msg)
+
+    new_final_ids: set[str] = set()
+    update_copies: list[Any] = []
+    for idx, msg in enumerate(converted_update):
+        if isinstance(msg, BaseMessage):
+            replayed_sim_id = incoming_obj_to_sim_id.get(id(msg))
+            if replayed_sim_id is not None:
+                update_copies.append(msg.model_copy(update={"id": replayed_sim_id}))
+                continue
+            sim_id = msg.id if msg.id is not None else f"__isolated_new_{idx}__"
+            copied = msg.model_copy(update={"id": sim_id})
+            update_copies.append(copied)
+            is_replayed_ai = sim_id in incoming_ai_contents and incoming_ai_contents[sim_id] == copied.content
+            if _is_final_assistant_message(copied) and not is_replayed_ai:
+                new_final_ids.add(sim_id)
+        else:
+            update_copies.append(msg)
+
+    if not new_final_ids:
+        return False
+
+    if is_overwrite:
+        merged = update_copies
+    else:
+        try:
+            merged = list(add_messages(incoming_copies, update_copies))
+        except Exception:
+            merged = [*incoming_copies, *update_copies]
+
+    if not merged:
+        return False
+    last = merged[-1]
+    return _is_final_assistant_message(last) and last.id in new_final_ids
 
 
 def _hook_can_jump_to(inner: AgentMiddleware, hooks: frozenset[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
@@ -467,20 +564,30 @@ class IsolatedMiddleware(AgentMiddleware):
         except Exception:  # pragma: no cover - reporting must never raise
             logger.exception("Extension %s: diagnostic reporting failed", self._source)
 
-    def _normalize_lifecycle_result(self, hook: str, result: Any) -> Any:
+    def _normalize_lifecycle_result(self, hook: str, result: Any, state: Any) -> Any:
         """Host-managed routing gate for extension lifecycle return values.
+
+        Lifecycle hooks must return a state-update mapping or ``None``; other
+        values (such as ``Command``) are ignored with a warning diagnostic so
+        extensions cannot bypass this gate or crash graph routing.
 
         Only opt-in ``before_model`` / ``abefore_model`` requests with
         ``jump_to="end"`` are honored. Any other ``jump_to`` target or hook is
         stripped with a warning diagnostic so extensions cannot bypass
         initialization, response guards, or exit-chain cleanup, or trigger a
-        graph routing ``KeyError``. When an honored early termination supplies
-        no assistant message, an explicit fallback ``AIMessage`` is appended so
-        downstream result extractors never fall back to system reminders, user
-        prompts, or an earlier turn's reply.
+        graph routing ``KeyError``. When an honored early termination does not
+        produce a new final assistant reply after merging with incoming state,
+        an explicit fallback ``AIMessage`` is appended so downstream result
+        extractors never fall back to system reminders, user prompts, or
+        replayed history.
         """
+        if result is None:
+            return None
         if not isinstance(result, Mapping):
-            return result
+            self._report_warning(f"{type(self._inner).__name__}.{hook} returned unsupported lifecycle result type {type(result).__name__}; expected dict or None; ignoring update")
+            return None
+        if not isinstance(result, dict):
+            result = dict(result)
         if "jump_to" not in result or result.get("jump_to") is None:
             return result
 
@@ -490,25 +597,30 @@ class IsolatedMiddleware(AgentMiddleware):
             stripped = {key: value for key, value in result.items() if key != "jump_to"}
             return stripped or None
 
+        incoming = list(state.get("messages") or []) if isinstance(state, Mapping) else []
         result_messages = result.get("messages")
-        if isinstance(result_messages, Overwrite):
-            if _has_assistant_message(result_messages.value):
-                return result
-            fallback = AIMessage(
-                content=_EARLY_TERMINATION_FALLBACK_CONTENT,
-                additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
-            )
+        is_overwrite = isinstance(result_messages, Overwrite)
+        raw_items = _coerce_message_items(result_messages.value if is_overwrite else result_messages, is_overwrite=is_overwrite)
+        converted_items = _convert_message_items(raw_items)
+        has_new_reply = _produces_new_final_assistant_reply(
+            incoming,
+            converted_items,
+            is_overwrite=is_overwrite,
+        )
+
+        if is_overwrite:
             updated = dict(result)
-            inner_value = result_messages.value
-            if inner_value is None:
-                updated["messages"] = Overwrite([fallback])
-            elif isinstance(inner_value, (list, tuple)):
-                updated["messages"] = Overwrite([*inner_value, fallback])
+            if has_new_reply:
+                updated["messages"] = Overwrite(converted_items)
             else:
-                updated["messages"] = Overwrite([inner_value, fallback])
+                fallback = AIMessage(
+                    content=_EARLY_TERMINATION_FALLBACK_CONTENT,
+                    additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
+                )
+                updated["messages"] = Overwrite([*converted_items, fallback])
             return updated
 
-        if _has_assistant_message(result_messages):
+        if has_new_reply:
             return result
 
         fallback = AIMessage(
@@ -516,12 +628,7 @@ class IsolatedMiddleware(AgentMiddleware):
             additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
         )
         updated = dict(result)
-        if result_messages is None:
-            updated["messages"] = [fallback]
-        elif isinstance(result_messages, (list, tuple)):
-            updated["messages"] = [*result_messages, fallback]
-        else:
-            updated["messages"] = [result_messages, fallback]
+        updated["messages"] = [*raw_items, fallback]
         return updated
 
     def _invoke_lifecycle_sync(self, hook: str, state: Any, runtime: Any) -> Any:
@@ -534,7 +641,7 @@ class IsolatedMiddleware(AgentMiddleware):
         except Exception as exc:
             self._report(hook, exc)
             return None
-        return self._normalize_lifecycle_result(hook, result)
+        return self._normalize_lifecycle_result(hook, result, state)
 
     async def _invoke_lifecycle_async(self, hook: str, state: Any, runtime: Any) -> Any:
         try:
@@ -544,4 +651,4 @@ class IsolatedMiddleware(AgentMiddleware):
         except Exception as exc:
             self._report(hook, exc)
             return None
-        return self._normalize_lifecycle_result(hook, result)
+        return self._normalize_lifecycle_result(hook, result, state)
