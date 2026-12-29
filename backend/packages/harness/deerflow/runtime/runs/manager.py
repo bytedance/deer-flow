@@ -33,7 +33,7 @@ from .store.base import (
     RunRecovery,
     RunStore,
     canonical_run_created_at,
-    normalize_run_created_at_iso,
+    parse_run_cursor_created_at,
     run_is_before_cursor,
     run_sort_key,
 )
@@ -1354,8 +1354,7 @@ class RunManager:
             raise ValueError("before_created_at and before_run_id must be provided together")
         if before_created_at is not None:
             try:
-                before_created_at = normalize_run_created_at_iso(before_created_at)
-                datetime.fromisoformat(before_created_at)
+                before_created_at = parse_run_cursor_created_at(before_created_at)
             except ValueError:
                 raise ValueError("before_created_at must be an ISO-8601 timestamp") from None
 

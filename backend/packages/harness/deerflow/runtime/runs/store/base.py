@@ -100,6 +100,24 @@ def normalize_run_created_at_iso(value: str) -> str:
     return value
 
 
+def parse_run_cursor_created_at(value: str) -> str:
+    """Normalize a client-supplied keyset cursor timestamp, or raise ``ValueError``.
+
+    Keyset comparison converts the cursor to UTC. An offset timestamp at the edge
+    of the datetime range (``9999-12-31T23:59:59-05:00``) overflows that
+    conversion with ``OverflowError``, which is not a ``ValueError``, so reject it
+    here instead of letting it escape as a 500 or an empty page.
+    """
+    normalized = normalize_run_created_at_iso(value)
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is not None:
+            parsed.astimezone(UTC)
+    except OverflowError:
+        raise ValueError("timestamp is outside the supported range") from None
+    return normalized
+
+
 def canonical_run_created_at(value: str) -> str:
     """Canonical UTC microseconds for durable goal-instance matching."""
     parsed = datetime.fromisoformat(normalize_run_created_at_iso(value))

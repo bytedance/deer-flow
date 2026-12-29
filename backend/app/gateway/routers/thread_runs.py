@@ -96,7 +96,7 @@ from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
 from deerflow.runtime.runs import RollbackRejection
-from deerflow.runtime.runs.store.base import format_run_cursor_created_at, normalize_run_created_at_iso
+from deerflow.runtime.runs.store.base import format_run_cursor_created_at, parse_run_cursor_created_at
 from deerflow.runtime.secret_context import redact_config_secrets, redact_metadata_secrets
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
@@ -1599,11 +1599,9 @@ async def wait_run(
 
 def _parse_run_page_created_at(value: str) -> str:
     try:
-        normalized = normalize_run_created_at_iso(value)
-        datetime.fromisoformat(normalized)
+        return parse_run_cursor_created_at(value)
     except ValueError:
         raise HTTPException(status_code=422, detail="before_created_at must be an ISO-8601 timestamp") from None
-    return normalized
 
 
 async def _thread_ownership_established(request: Request, thread_id: str) -> bool:

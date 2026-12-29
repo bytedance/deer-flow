@@ -1211,6 +1211,16 @@ async def test_list_by_thread_rejects_one_sided_keyset_cursor():
             before_created_at="not-a-timestamp",
             before_run_id="r2",
         )
+    for overflowing in ("9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"):
+        with pytest.raises(
+            ValueError,
+            match="before_created_at must be an ISO-8601 timestamp",
+        ):
+            await manager.list_by_thread(
+                "thread-1",
+                before_created_at=overflowing,
+                before_run_id="r2",
+            )
 
 
 @pytest.mark.anyio
