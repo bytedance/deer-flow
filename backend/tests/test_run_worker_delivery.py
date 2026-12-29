@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Interrupt, interrupt
 
@@ -1368,22 +1368,28 @@ async def test_cancelled_child_task_is_a_run_error_not_an_interrupt():
     run_manager = RunManager()
     record = await run_manager.create("thread-1")
     bridge = _RecordingBridge()
+    store = MemoryRunEventStore()
 
     class Agent:
         async def astream(self, *args, **kwargs):
+            # Two visible chunks of one message reach the client before the
+            # cancelled child ends the run.
+            yield ("messages", (AIMessageChunk(id="msg-1", content="partial "), {}))
+            yield ("messages", (AIMessageChunk(id="msg-1", content="answer"), {}))
             child = asyncio.create_task(asyncio.sleep(60))
             child.cancel()
             await child
-            yield {"messages": []}
+            yield ("values", {"messages": []})
 
     await run_agent(
         bridge,
         run_manager,
         record,
-        ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+        ctx=RunContext(checkpointer=None, event_store=store),
         agent_factory=lambda *, config: Agent(),
         graph_input={},
         config={},
+        stream_modes=["messages-tuple", "values"],
     )
 
     events = [name for name, _ in bridge.events]
@@ -1391,6 +1397,16 @@ async def test_cancelled_child_task_is_a_run_error_not_an_interrupt():
     assert record.error
     assert events.count("error") == 1
     assert events[-1] == "end"
+
+    # The error outcome must not drop already-streamed text from the journal:
+    # it is persisted as a failed partial, not as an interrupted response.
+    journal_events = await store.list_events("thread-1", record.run_id)
+    partial = [e for e in journal_events if e["event_type"] == "llm.ai.response"]
+    assert len(partial) == 1
+    assert partial[0]["content"]["content"] == "partial answer"
+    assert partial[0]["metadata"]["partial"] is True
+    assert partial[0]["metadata"]["failed"] is True
+    assert partial[0]["metadata"]["interrupted"] is False
 
 
 @pytest.mark.anyio

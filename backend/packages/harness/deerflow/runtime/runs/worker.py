@@ -1244,6 +1244,7 @@ async def run_agent(
     checkpoint_resume_rejected = False
     journal = None
     partial_assistant_response: _PartialAssistantResponseAccumulator | None = None
+    unexpected_cancellation = False
     seq_stamper: _MessageSeqStamper | None = None
     runtime_ctx: dict[str, Any] | None = None
     runtime: Any | None = None
@@ -2267,6 +2268,9 @@ async def run_agent(
         if intentional:
             await _finish_cancellation(record.abort_action)
         else:
+            # The run ends as `error`, but text already streamed to the user
+            # must still reach the journal (see the finally block).
+            unexpected_cancellation = True
             error_msg = "Agent task was cancelled unexpectedly; please retry the run."
             logger.warning("Run %s failed: %s", run_id, error_msg, exc_info=exc)
             try:
@@ -2502,8 +2506,11 @@ async def run_agent(
                                 journal.record_initial_prompt(_graph_input_messages(graph_input))
                         except Exception:
                             logger.warning("Failed to journal the paused prompt for run %s", run_id, exc_info=True)
-                    if record.status == RunStatus.interrupted and partial_assistant_response is not None:
-                        journal.record_interrupted_ai_responses(partial_assistant_response.messages())
+                    if partial_assistant_response is not None and (record.status == RunStatus.interrupted or unexpected_cancellation):
+                        journal.record_interrupted_ai_responses(
+                            partial_assistant_response.messages(),
+                            failed=unexpected_cancellation and record.status != RunStatus.interrupted,
+                        )
                     try:
                         await journal.flush()
                     except Exception:
