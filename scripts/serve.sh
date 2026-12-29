@@ -111,34 +111,24 @@ DEERFLOW_ROOTS="$(
     } | awk 'NF && !seen[$0]++ {print length($0)"\t"$0}' | sort -rn | sed 's/^[0-9]*\t//'
 )"
 
-# True if PID has an open file/cwd under any deer-flow worktree root. The
-# trailing slash keeps a sibling dir like ".../deer-flow-notes" from matching
-# the ".../deer-flow" root.
+# Check the launcher marker against every worktree, including linked ones.
 _is_deerflow_pid() {
-    local pid=$1 files root
+    local pid=$1 source=${2:-} files root
 
-    # Daemon children inherit DEERFLOW_DAEMON_ROOT from run_service. Checking
-    # it (Linux only — macOS has no /proc) identifies processes like
-    # next-server that lsof misses, so the name/port reaps in stop_all can
-    # claim them.
-    if [ -r "/proc/$pid/environ" ] &&
-        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "DEERFLOW_DAEMON_ROOT=$REPO_ROOT"; then
-        return 0
-    fi
-
-    # Foreground services have no daemon marker. Without lsof, only claim
-    # name matches running from a service directory used by run_service.
-    if ! command -v lsof >/dev/null 2>&1; then
-        local cwd
-        cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || return 1
+    if [ -d /proc/self ]; then
         while IFS= read -r root; do
-            case "$cwd" in
-                "$root/backend"|"$root/frontend") return 0 ;;
-            esac
+            if grep -Fzxq "DEERFLOW_DAEMON_ROOT=$root" "/proc/$pid/environ" 2>/dev/null; then
+                return 0
+            fi
         done <<< "$DEERFLOW_ROOTS"
-        return 1
+
+        # pgrep -f matches arguments too. Even a cwd inside frontend/ does
+        # not make "vim next-server.log" a service. Require the marker.
+        [ "$source" != pgrep ] || return 1
     fi
 
+    # For listeners, nginx and platforms without /proc, check open files.
+    # A trailing slash excludes sibling directories like deer-flow-notes.
     files=$(lsof -b -w -p "$pid" 2>/dev/null) || return 1
     while IFS= read -r root; do
         [ -n "$root" ] || continue
@@ -175,7 +165,7 @@ _kill_repo_processes() {
     local pids=""
 
     while IFS= read -r pid; do
-        if [ -n "$pid" ] && _is_deerflow_pid "$pid"; then
+        if [ -n "$pid" ] && _is_deerflow_pid "$pid" pgrep; then
             case " $pids " in
                 *" $pid "*) ;;
                 *) pids="$pids $pid" ;;
@@ -559,13 +549,12 @@ run_service() {
     fi
 
     echo "Starting $name..."
+    # Reuse the daemon marker for foreground services and their descendants
+    # (pnpm → next → next-server). Keep it scoped to the launched process.
     if $DAEMON_MODE; then
-        # Tag the daemon so every descendant (pnpm → next → next-server)
-        # carries DEERFLOW_DAEMON_ROOT in its environment, letting
-        # _is_deerflow_pid recognize it at stop time.
         nohup env DEERFLOW_DAEMON_ROOT="$REPO_ROOT" sh -c "$cmd" > /dev/null 2>&1 &
     else
-        sh -c "$cmd" &
+        DEERFLOW_DAEMON_ROOT="$REPO_ROOT" sh -c "$cmd" &
     fi
 
     bash ./scripts/wait-for-port.sh "$port" "$timeout" "$name" || {

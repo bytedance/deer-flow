@@ -83,13 +83,13 @@ def test_repo_root_with_spaces_is_listed_once(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /proc process ownership")
-@pytest.mark.parametrize("service", ["backend", "frontend", "unrelated", "probe-failed"])
-def test_stop_without_lsof_checks_process_ownership_and_remaining_listeners(tmp_path, service):
+@pytest.mark.parametrize("service", ["backend", "frontend", "editor", "editor-lsof", "unrelated", "probe-failed"])
+def test_stop_checks_process_ownership_and_remaining_listeners(tmp_path, service):
     checkout = tmp_path / "deer flow"
     scripts = checkout / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy2(SERVE_SH, scripts)
-    root = checkout if service in {"backend", "frontend"} else tmp_path / "deer flow-notes"
+    root = tmp_path / "deer flow-notes" if service in {"unrelated", "probe-failed"} else checkout
     cwd = root / ("backend" if service == "backend" else "frontend")
     cwd.mkdir(parents=True)
     # Keep lsof off PATH even on developer machines. Limit discovery to a
@@ -100,10 +100,15 @@ def test_stop_without_lsof_checks_process_ownership_and_remaining_listeners(tmp_
         (tools / name).symlink_to(shutil.which(name))
     bash = require_script_bash()
     launcher = r"""
-pgrep() { if [[ "$2" == "$PATTERN" ]]; then echo "$PID"; fi; }
+pgrep() { if [[ "$COMMAND" == *"$2"* ]]; then echo "$PID"; fi; }
 kill() { printf '%s\n' "$@" >> "$SIGNALS"; }
 sleep() { :; }
+if [[ "$PROBE" == editor-lsof ]]; then
+    # lsof reports the editor's cwd, but it holds no listening socket.
+    lsof() { if [[ "$*" == *" -p $PID" ]]; then echo "vim cwd $PWD/frontend"; fi; }
+fi
 ss() {
+    [ "$PROBE" != "editor" ] || return 0
     [ "$PROBE" != "probe-failed" ] || return 1
     if [[ "$*" == *":$PORT"* ]] && [ ! -s "$SIGNALS" ]; then
         echo "LISTEN 0 128 127.0.0.1:$PORT 0.0.0.0:*"
@@ -112,10 +117,17 @@ ss() {
 source scripts/serve.sh --stop
 """
     signals = tmp_path / "signals"
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=cwd, stdin=subprocess.PIPE) as child:
+    # pgrep -f also matches a filename in an editor's arguments. Give it
+    # the same cwd as Next.js, but no marker from the launcher.
+    command = "uvicorn app.gateway.app:app" if service == "backend" else "next-server"
+    child_env = {"DEERFLOW_DAEMON_ROOT": str(root)}
+    if service.startswith("editor"):
+        command = "vim next-server.log"
+        child_env = {}
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=cwd, stdin=subprocess.PIPE, env=child_env) as child:
         env = {
             "PATH": str(tools),
-            "PATTERN": "uvicorn app.gateway.app:app" if service == "backend" else "next-server",
+            "COMMAND": command,
             "PID": str(child.pid),
             "PORT": "8001" if service == "backend" else "3000",
             "PROBE": service,
@@ -123,7 +135,10 @@ source scripts/serve.sh --stop
         }
         result = subprocess.run([bash, "-c", launcher], cwd=checkout, env=env, capture_output=True, text=True, timeout=10)
 
-    if root != checkout:
+    if service.startswith("editor"):
+        assert result.returncode == 0, result.stderr
+        assert not signals.exists()
+    elif root != checkout:
         assert not signals.exists()
         assert result.returncode != 0
         assert ("3000" if service == "unrelated" else "Cannot verify") in result.stderr
