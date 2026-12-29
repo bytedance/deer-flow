@@ -1,6 +1,14 @@
-import { afterAll, afterEach, describe, expect, rs, test } from "@rstest/core";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  rs,
+  test,
+} from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -16,16 +24,11 @@ import {
   initialFormState,
   type TaskFormRequest,
 } from "@/components/workspace/scheduled-tasks/task-form-dialog";
+import { GatewayApiError } from "@/core/api/errors";
 import type { ChannelConnection } from "@/core/channels/types";
 import { I18nProvider } from "@/core/i18n/context";
 import * as timezones from "@/core/scheduled-tasks/timezones";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
-
-// Keep real time conversions without mounting hundreds of options per form.
-const menu = rs
-  .spyOn(timezones, "timezoneOptions")
-  .mockImplementation((zone) => [zone]);
-afterAll(() => menu.mockRestore());
 
 function group(overrides: Partial<ChannelConnection> = {}): ChannelConnection {
   return {
@@ -42,12 +45,14 @@ function group(overrides: Partial<ChannelConnection> = {}): ChannelConnection {
 
 const {
   createTask,
+  previewTime,
   updateTask,
   listConnections,
   connectProvider,
   groupNotifications,
 } = rs.hoisted(() => ({
   createTask: rs.fn(),
+  previewTime: rs.fn(),
   updateTask: rs.fn(),
   listConnections: rs.fn(async (): Promise<ChannelConnection[]> => []),
   connectProvider: rs.fn(),
@@ -56,6 +61,7 @@ const {
 
 rs.mock("@/core/scheduled-tasks/api", () => ({
   createScheduledTask: createTask,
+  previewScheduleTime: previewTime,
   updateScheduledTask: updateTask,
 }));
 rs.mock("@/core/agents/api", () => ({
@@ -77,10 +83,20 @@ rs.mock("sonner", () => ({
 }));
 
 const clients: QueryClient[] = [];
+beforeEach(() => {
+  // Keep real time conversions without mounting hundreds of options per form.
+  rs.spyOn(timezones, "timezoneOptions").mockImplementation((zone) => [zone]);
+  previewTime.mockResolvedValue({
+    run_at: "2099-01-01T09:00:00Z",
+    local_time: "2099-01-01T09:00:00Z",
+  });
+});
 afterEach(() => {
   cleanup();
   clients.splice(0).forEach((client) => client.clear());
   createTask.mockReset();
+  previewTime.mockReset();
+  rs.restoreAllMocks();
   updateTask.mockReset();
   listConnections.mockReset();
   listConnections.mockResolvedValue([]);
@@ -158,7 +174,10 @@ describe("TaskFormDialog with an unsupported timezone", () => {
     schedule_type: "interval",
     schedule_spec: { every_seconds: 1800 },
   });
-  const cron = task({ timezone });
+  const cron = task({
+    timezone,
+    local_times: { end_at: "2099-12-31T11:00:00+01:00" },
+  });
 
   test.each([
     ["Title", "Renamed", once, { title: "Renamed" }],
@@ -172,18 +191,29 @@ describe("TaskFormDialog with an unsupported timezone", () => {
       "Time",
       "10:30",
       cron,
-      { schedule_spec: { cron: "30 10 * * *" }, timezone },
+      {
+        schedule_spec: { cron: "30 10 * * *" },
+        timezone,
+        expected_next_run_at: "2099-01-01T09:30:00Z",
+        expected_updated_at: cron.updated_at,
+      },
     ],
   ] as const)(
     "allows editing %s without converting the saved times",
     async (label, value, source, patch) => {
+      previewTime.mockResolvedValue({
+        run_at: "2099-01-01T09:30:00Z",
+        local_time: "2099-01-01T10:30:00+01:00",
+      });
       updateTask.mockResolvedValue(source);
       renderForm({ mode: "edit", task: source });
       expect(screen.getByText(/this browser.*Not\/AZone/i)).toBeTruthy();
       expect(screen.queryByTestId("schedule-timezone")).toBeNull();
       expect(screen.getByLabelText(/end by/)).toHaveProperty("disabled", true);
       fireEvent.change(screen.getByLabelText(label), { target: { value } });
-      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      const save = screen.getByRole("button", { name: "Save changes" });
+      await waitFor(() => expect(save).toHaveProperty("disabled", false));
+      fireEvent.click(save);
       await waitFor(() =>
         expect(updateTask).toHaveBeenCalledWith(source.id, patch),
       );
@@ -207,6 +237,259 @@ describe("TaskFormDialog with an unsupported timezone", () => {
 });
 
 describe("TaskFormDialog", () => {
+  test.each([
+    ["UTC", "+01:00", "08"],
+    ["Etc/GMT-1", "+00:00", "09"],
+  ])(
+    "editing a Casablanca chat task by five minutes with browser rules %s",
+    async (browserZone, offset, hour) => {
+      // Select fixed offsets independently of the ICU installed on the test runner.
+      const native = Intl.DateTimeFormat;
+      rs.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+        ...[locales, options]: ConstructorParameters<typeof Intl.DateTimeFormat>
+      ) {
+        return new native(
+          locales,
+          options?.timeZone === "Africa/Casablanca"
+            ? { ...options, timeZone: browserZone }
+            : options,
+        );
+      } as typeof Intl.DateTimeFormat);
+      const source = task({
+        timezone: "Africa/Casablanca",
+        origin_thread_id: "chat",
+        schedule_type: "once",
+        schedule_spec: { run_at: "2027-07-15T09:30:00" },
+        next_run_at: `2027-07-15T${hour}:30:00Z`,
+        end_at: null,
+      });
+      previewTime.mockResolvedValue({
+        run_at: `2027-07-15T${hour}:35:00Z`,
+        local_time: `2027-07-15T09:35:00${offset}`,
+      });
+      updateTask.mockResolvedValue(source);
+      renderForm({ mode: "edit", task: source });
+      fireEvent.change(screen.getByLabelText("Run at"), {
+        target: { value: "2027-07-15T09:35" },
+      });
+      const save = screen.getByRole("button", { name: "Save changes" });
+      await waitFor(() => expect(save).toHaveProperty("disabled", false));
+      fireEvent.click(save);
+      await waitFor(() => expect(updateTask).toHaveBeenCalledTimes(1));
+      const patch = updateTask.mock.calls[0]![1] as {
+        schedule_spec: { run_at: string };
+      };
+      expect(
+        Date.parse(patch.schedule_spec.run_at) -
+          Date.parse(source.next_run_at!),
+      ).toBe(5 * 60_000);
+      expect(previewTime).toHaveBeenCalledWith(
+        { time: "2027-07-15T09:35", timezone: source.timezone },
+        expect.any(AbortSignal),
+      );
+    },
+  );
+
+  test.each(["once", "cron"])(
+    "%s drafts use the same server occurrence and cutoff",
+    async (kind) => {
+      const timezone = "Africa/Casablanca";
+      const occurrence = {
+        run_at: "2027-07-15T08:30:00Z",
+        local_time: "2027-07-15T09:30:00+01:00",
+      };
+      const cutoff = {
+        run_at: "2027-07-16T08:00:00Z",
+        local_time: "2027-07-16T09:00:00+01:00",
+      };
+      previewTime.mockImplementation(async ({ time }: { time?: string }) =>
+        time === "2027-07-16T09:00" ? cutoff : occurrence,
+      );
+      createTask.mockResolvedValue(task());
+      renderForm({ mode: "duplicate", task: task({ timezone, end_at: null }) });
+      if (kind === "once") {
+        fireEvent.click(screen.getByRole("button", { name: "One-time" }));
+        fireEvent.change(screen.getByLabelText("Run at"), {
+          target: { value: "2027-07-15T09:30" },
+        });
+      } else {
+        fireEvent.change(screen.getByLabelText("Time"), {
+          target: { value: "09:30" },
+        });
+      }
+      fireEvent.change(screen.getByLabelText(/Safety cap: end by/), {
+        target: { value: "2027-07-16T09:00" },
+      });
+      const save = screen.getByRole("button", { name: "Create" });
+      await waitFor(() => expect(save).toHaveProperty("disabled", false));
+      expect(document.body.textContent).toContain("08:30 UTC");
+      expect(document.body.textContent).toContain("08:00 UTC");
+      fireEvent.click(save);
+      await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
+      const payload = createTask.mock.calls[0]![0] as {
+        schedule_spec: { run_at: string };
+        expected_next_run_at: string;
+        end_at: string;
+      };
+      expect(Date.parse(payload.end_at)).toBe(Date.parse(cutoff.run_at));
+      expect(
+        Date.parse(
+          kind === "once"
+            ? payload.schedule_spec.run_at
+            : payload.expected_next_run_at,
+        ),
+      ).toBe(Date.parse(occurrence.run_at));
+      if (kind === "cron")
+        expect(payload.schedule_spec).toEqual({ cron: "30 9 * * *" });
+    },
+  );
+
+  test("late replies, preview failures and closing the dialog never enable a stale write", async () => {
+    const source = task({
+      schedule_type: "once",
+      schedule_spec: { run_at: "2099-01-01T09:00:00.123456Z" },
+      end_at: null,
+    });
+    const current = {
+      run_at: "2099-01-01T09:02:00Z",
+      local_time: "2099-01-01T09:02:00Z",
+    };
+    let reply!: (time: typeof current) => void;
+    previewTime
+      .mockReturnValueOnce(
+        new Promise<typeof current>((resolve) => {
+          reply = resolve;
+        }),
+      )
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(current);
+    const view = renderForm({ mode: "edit", task: source });
+    const save = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Save changes",
+    });
+    const change = (minute: string) =>
+      fireEvent.change(screen.getByLabelText("Run at"), {
+        target: { value: `2099-01-01T09:${minute}` },
+      });
+    change("01");
+    await waitFor(() => expect(previewTime).toHaveBeenCalledTimes(1));
+    const signal = previewTime.mock.calls[0]![1] as AbortSignal;
+    change("02");
+    expect(signal.aborted).toBe(true);
+    expect(save.disabled).toBe(true);
+    await screen.findByRole("alert");
+    fireEvent.click(save);
+    expect(updateTask).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry preview" }));
+    await screen.findByText(/09:02 UTC/);
+    await act(async () =>
+      reply({
+        run_at: "2099-01-01T09:01:00Z",
+        local_time: "2099-01-01T09:01:00Z",
+      }),
+    );
+    expect(screen.getByText(/09:02 UTC/)).toBeTruthy();
+    expect(save.disabled).toBe(false);
+    previewTime.mockReturnValueOnce(new Promise(() => undefined));
+    change("03");
+    expect(save.disabled).toBe(true);
+    await waitFor(() => expect(previewTime).toHaveBeenCalledTimes(4));
+    view.unmount();
+    expect((previewTime.mock.calls[3]![1] as AbortSignal).aborted).toBe(true);
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  test("a random cron occurrence is only an example and cannot pin the draw at save time", async () => {
+    const source = task({ schedule_spec: { cron: "R/15 9 * * *" } });
+    createTask.mockResolvedValue(source);
+    renderForm({ mode: "duplicate", task: source });
+    const save = screen.getByRole("button", { name: "Create" });
+    await waitFor(() => expect(save).toHaveProperty("disabled", false));
+    fireEvent.click(save);
+    await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
+    const payload: unknown = createTask.mock.calls[0]![0];
+    expect(payload).toMatchObject({ schedule_spec: source.schedule_spec });
+    expect(payload).not.toHaveProperty("expected_next_run_at");
+    expect(screen.getByText(/random.*09:00 UTC/i)).toBeTruthy();
+  });
+
+  test("a cron conflict refreshes the preview without retrying the write", async () => {
+    const source = task();
+    const time = "2099-01-02T09:00:00Z";
+    previewTime
+      .mockResolvedValueOnce({
+        run_at: source.next_run_at,
+        local_time: source.next_run_at,
+      })
+      .mockResolvedValueOnce({ run_at: time, local_time: time });
+    createTask.mockRejectedValueOnce(
+      new GatewayApiError({
+        status: 409,
+        code: "task_changed",
+        message: "Conflict",
+        rawMessage: "Conflict",
+        params: {},
+      }),
+    );
+    renderForm({ mode: "duplicate", task: source });
+    const save = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Create",
+    });
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await screen.findByText(/2099-01-02 09:00 UTC/);
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(createTask.mock.calls[0]![0]).toMatchObject({
+      expected_next_run_at: source.next_run_at,
+    });
+  });
+
+  test("the stored instant wins for edits, while a copy previews the original wall definition", async () => {
+    const source = task({
+      schedule_type: "once",
+      schedule_spec: { run_at: "2099-01-01T09:30" },
+      next_run_at: "2099-01-01T08:30:00Z",
+      end_at: "2099-01-02T09:00:45.123456Z",
+      local_times: {
+        next_run_at: "2099-01-01T08:30:00+00:00",
+        end_at: "2099-01-02T09:00:45.123456+00:00",
+      },
+    });
+    updateTask.mockResolvedValue(source);
+    const view = renderForm({ mode: "edit", task: source });
+    expect(screen.getByLabelText("Run at")).toHaveProperty(
+      "value",
+      "2099-01-01T08:30",
+    );
+    fireEvent.change(screen.getByLabelText("Instructions"), {
+      target: { value: "New prompt" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith(source.id, {
+        prompt: "New prompt",
+      }),
+    );
+    expect(previewTime).not.toHaveBeenCalled();
+    view.unmount();
+    const run_at = "2099-01-01T09:30:00Z";
+    previewTime.mockResolvedValue({ run_at, local_time: run_at });
+    createTask.mockResolvedValue(source);
+    renderForm({ mode: "duplicate", task: source });
+    expect(screen.getByLabelText("Run at")).toHaveProperty(
+      "value",
+      "2099-01-01T09:30",
+    );
+    await screen.findByText(/2099-01-01 09:30 UTC/);
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
+    expect(createTask.mock.calls[0]![0]).toMatchObject({
+      schedule_spec: source.schedule_spec,
+      expected_next_run_at: run_at,
+      end_at: source.end_at,
+    });
+  });
+
   test("a pending capability preserves the saved group through a title edit and then shows the enabled selector", async () => {
     groupNotifications.value = false;
     groupNotifications.isLoading = true;
@@ -318,7 +601,9 @@ describe("TaskFormDialog", () => {
       expect(document.body.textContent).not.toContain("existing-binding");
       expect(listConnections).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: clear }));
-      fireEvent.click(screen.getByRole("button", { name: create }));
+      const save = screen.getByRole("button", { name: create });
+      await waitFor(() => expect(save).toHaveProperty("disabled", false));
+      fireEvent.click(save);
       await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
       expect(createTask.mock.calls[0]![0]).not.toHaveProperty(
         "notification_group_connection_id",
@@ -757,6 +1042,7 @@ describe("TaskFormDialog", () => {
     expect(updateTask).toHaveBeenCalledWith("task-1", {
       max_runs: null,
       end_at: null,
+      expected_updated_at: task().updated_at,
       stop_condition: null,
     });
   });
@@ -805,7 +1091,9 @@ describe("TaskFormDialog", () => {
     expect(
       screen.queryByRole("textbox", { name: "Stops when (optional)" }),
     ).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    const save = screen.getByRole("button", { name: "Create" });
+    await waitFor(() => expect(save).toHaveProperty("disabled", false));
+    fireEvent.click(save);
     await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
     expect(createTask.mock.calls[0]![0]).toMatchObject({
       title: "Checklist (copy)",
@@ -848,7 +1136,16 @@ describe("TaskFormDialog", () => {
     });
   });
 
-  test("a non-existent end time names the end time, not the schedule", () => {
+  test("a non-existent end time names the end time, not the schedule", async () => {
+    previewTime.mockRejectedValue(
+      new GatewayApiError({
+        status: 422,
+        code: "invalid_schedule",
+        message: "gap",
+        rawMessage: "gap",
+        params: {},
+      }),
+    );
     renderForm({ mode: "edit", task: task({ timezone: "America/New_York" }) });
     fireEvent.change(
       screen.getByLabelText("Safety cap: end by (America/New_York)"),
@@ -856,7 +1153,7 @@ describe("TaskFormDialog", () => {
       { target: { value: "2099-03-08T02:30" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    expect(screen.getByRole("alert").textContent).toBe(
+    expect((await screen.findByRole("alert")).textContent).toBe(
       "This end time does not exist in the selected timezone. Choose another time.",
     );
     expect(updateTask).not.toHaveBeenCalled();
@@ -946,7 +1243,7 @@ describe("form payload helpers", () => {
       { mode: "edit", task: source },
       "(copy)",
     );
-    const valid = validateForm(state);
+    const valid = validateForm(state, source.end_at);
     expect(valid.ok).toBe(true);
     if (!valid.ok) return;
     expect(
@@ -1015,7 +1312,10 @@ describe("form payload helpers", () => {
   test("a goal with reuse-thread runs is rejected", () => {
     const { state } = initialFormState({ mode: "edit", task: task() }, "");
     expect(
-      validateForm({ ...state, contextMode: "reuse_thread", chatId: "c-1" }),
+      validateForm(
+        { ...state, contextMode: "reuse_thread", chatId: "c-1" },
+        task().end_at,
+      ),
     ).toEqual({ ok: false, error: "goalNeedsFresh" });
   });
 });

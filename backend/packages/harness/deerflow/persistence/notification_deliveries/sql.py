@@ -4,7 +4,7 @@ The scheduler's finalization observer calls
 :meth:`NotificationDeliveryRepository.enqueue_in_session` (idempotent, inside
 the outcome's transaction), and the delivery worker uses ``claim_due_deliveries`` /
 ``mark_sent`` / ``mark_failed``. Claim flips rows ``pending -> sending``
-inside one transaction guarded by ``status = 'pending'`` and stamps a fresh
+only while they are still pending and due, and stamps a fresh
 ``claim_token``. Completion writes that carry the token are conditionally
 updated only while that claim owns the row, fencing stale workers after
 reconciliation.
@@ -269,12 +269,10 @@ class NotificationDeliveryRepository:
         another worker: under the IM leader lease, the instance that holds a
         provider's transport delivers its rows.
 
-        The UPDATE is guarded by ``status = 'pending'`` and returns its own
-        result set via ``RETURNING`` (SQLite >= 3.35, Postgres), so the rows
-        handed back are exactly the rows THIS transaction flipped. A separate
-        re-SELECT would also match rows a concurrent worker flipped in the
-        same window and hand them out twice -- the multi-pod double-send the
-        docstring above rules out.
+        The UPDATE rechecks both status and availability. A peer can claim
+        a candidate and return it to ``pending`` with a later ``available_at``
+        after the SELECT. ``RETURNING`` (SQLite >= 3.35, Postgres) gives us
+        only the rows this transaction claimed.
 
         Each claim stamps a token that completion methods use for fencing.
         """
@@ -306,6 +304,7 @@ class NotificationDeliveryRepository:
                         .where(
                             NotificationDeliveryRow.id.in_(due_ids),
                             NotificationDeliveryRow.status == "pending",
+                            NotificationDeliveryRow.available_at <= now,
                         )
                         .values(status="sending", claim_token=uuid.uuid4().hex, updated_at=now)
                         .returning(NotificationDeliveryRow)

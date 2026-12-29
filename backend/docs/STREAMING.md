@@ -149,6 +149,8 @@ sequenceDiagram
 - `app/gateway/services.py::sse_consumer` — 从 bridge 订阅，格式化为 SSE wire 帧。
 - `runtime/serialization.py::serialize` — mode-aware 序列化；`messages` mode 下 `serialize_messages_tuple` 把 `(chunk, metadata)` 转成 `[chunk.model_dump(), metadata]`。
 
+Redis 生产者把 token 级 `messages` 帧（含子图命名空间的 `messages|...`）按 run 排队，由该 run 唯一的 writer 用非事务 pipeline 批量写入（单次往返最多 256 帧），因此 Redis RTT 高于 token 间隔时图推进不再按 token 等待往返；待写队列同样以 `queue_maxsize` 为上界，队列满时 `publish` 等待反压。其余帧（`values`、`updates`、`metadata`、`error`、`custom` 等）仍同步写入，`publish` 返回即已落入 Redis 且先于它排空已排队的 token 帧，图因此不会带着写入缺口继续推进。`publish_end` 与租约释放前先排空队列；队列写失败或租约丢失会在下一次 `publish`/`publish_end` 暴露，abort 则丢弃尚未写入的队列。
+
 Redis 生产者开始停止时，当前进程立即拒绝后续事件写入和租约复用。若释放请求被取消，后续清理仍可使用原令牌重试。只要 Redis 中的 active key 仍然有效，订阅端就继续等待生产者。
 
 **`StreamBridge` 的存在价值**：当生产者（`run_agent` 任务）和消费者（HTTP 连接）在不同的 asyncio task 里运行时，需要一个可以跨 task 传递事件的中介。Queue 同时还承担断连重连的 buffer 和多订阅者的 fan-out。

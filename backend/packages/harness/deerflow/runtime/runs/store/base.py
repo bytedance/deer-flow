@@ -261,6 +261,7 @@ class RunStore(abc.ABC):
         *,
         user_id: str | None = None,
         limit: int = 100,
+        status: str | None = None,
         before_created_at: str | None = None,
         before_run_id: str | None = None,
     ) -> list[dict[str, Any]]:
