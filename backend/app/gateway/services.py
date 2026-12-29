@@ -2899,6 +2899,7 @@ async def start_run_reporting_reuse(
                     read_config=read_config,
                     enabled=app_config.hitl_approval.enabled,
                     body=body,
+                    worker=bool(getattr(request.state, "coordination_execution_id", None)),
                 )
                 resume_map = getattr(validated_approval_request_ids, "resume_map", None)
                 if isinstance(resume_map, dict):
@@ -2952,6 +2953,14 @@ async def start_run_reporting_reuse(
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
         await apply_checkpoint_to_run_config(config, body=body, thread_id=thread_id, request=request)
+        if resume_checkpoint_id := getattr(validated_approval_request_ids, "resume_checkpoint_id", None):
+            from app.gateway.hitl_approval import recovered_worker_approval_actions
+
+            config["configurable"]["checkpoint_id"] = resume_checkpoint_id
+            run_ctx = replace(run_ctx, resolve_worker_approval=recovered_worker_approval_actions)
+            # Reapply only the verified updates above the original interrupt.
+            if title := getattr(validated_approval_request_ids, "resume_title", None):
+                graph_input = Command(resume=graph_input.resume, update={"title": title})
 
         # Merge DeerFlow-specific context overrides into both ``configurable`` and ``context``.
         # The ``context`` field is a custom extension for the langgraph-compat layer

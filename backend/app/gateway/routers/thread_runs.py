@@ -90,7 +90,7 @@ from deerflow.agents.human_input import extract_unanswered_human_input_request, 
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
-from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
+from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES, MAX_EVENT_SEQ
 from deerflow.coordination_references import MAX_WORKER_REFERENCES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
@@ -1962,6 +1962,9 @@ async def join_existing_run_stream(thread_id: ThreadId, run_id: str, request: Re
 # Messages / Events / Token usage endpoints
 # ---------------------------------------------------------------------------
 
+# `run_events.seq` maps to a 32-bit INTEGER on PostgreSQL, so cursor values
+# above MAX_EVENT_SEQ fail at the driver instead of returning an empty page.
+
 
 @router.get("/{thread_id}/messages")
 @require_permission("runs", "read", owner_check=True)
@@ -1969,8 +1972,8 @@ async def list_thread_messages(
     thread_id: ThreadId,
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> list[dict]:
     """Return displayable messages for a thread (across all runs), with feedback attached."""
     # Resolve the data-filter id once (None for internal callers on threads
@@ -2109,7 +2112,7 @@ async def list_thread_messages_page(
     thread_id: ThreadId,
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
-    before_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> ThreadMessagesPageResponse:
     """Return a backward page ordered by the thread-global event sequence."""
     if "after_seq" in request.query_params:
@@ -2138,8 +2141,8 @@ async def list_run_messages(
     run_id: str,
     request: Request,
     limit: int = Query(default=50, le=200, ge=1),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> dict:
     """Return paginated messages for a specific run.
 
@@ -2339,7 +2342,7 @@ async def list_run_events(
     event_types: str | None = Query(default=None),
     task_id: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
-    after_seq: int | None = Query(default=None, ge=1),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
     dispatch_message_id: Annotated[str | None, Query(min_length=1, description="Assistant message that issued the subagent call.")] = None,
 ) -> list[dict]:
     """Return the full event stream for a run (debug/audit).

@@ -17,13 +17,17 @@ _MAX_DATASET_PAGES = 100
 class RAGFlowError(Exception):
     """Base class for normalized RAGFlow failures."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        self.status_code = status_code
+        super().__init__(message)
+
 
 class RAGFlowAPIError(RAGFlowError):
     """RAGFlow returned a valid response envelope with a non-zero code."""
 
-    def __init__(self, message: str, *, code: object = None) -> None:
+    def __init__(self, message: str, *, code: object = None, status_code: int | None = None) -> None:
         self.code = code
-        super().__init__(message)
+        super().__init__(message, status_code=status_code)
 
 
 class RAGFlowConnectionError(RAGFlowError):
@@ -94,8 +98,8 @@ class RAGFlowClient:
                 error_payload = None
             if isinstance(error_payload, dict) and error_payload.get("code") not in (None, 0):
                 message = self._redact(error_payload.get("message") or f"RAGFlow API error (HTTP {response.status_code})")
-                raise RAGFlowAPIError(message, code=error_payload.get("code"))
-            raise RAGFlowProtocolError(f"RAGFlow request failed (HTTP {response.status_code}).")
+                raise RAGFlowAPIError(message, code=error_payload.get("code"), status_code=response.status_code)
+            raise RAGFlowProtocolError(f"RAGFlow request failed (HTTP {response.status_code}).", status_code=response.status_code)
 
         try:
             payload = response.json()
