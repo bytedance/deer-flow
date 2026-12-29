@@ -281,6 +281,32 @@ class TestNotificationDeliveryRepository:
         assert after_late_failure["last_error"] is None
 
     @pytest.mark.anyio
+    async def test_cancelled_send_dependency_leaves_only_that_delivery_for_stale_recovery(self, repo):
+        for target in ("alice", "bob"):
+            await repo.enqueue(**_enqueue_kwargs(target=target))
+        now = datetime.now(UTC)
+        started = []
+
+        class Channel:
+            async def send_notification_for_owner(self, *, owner_user_id, target, text_markdown):
+                started.append(target)
+                if len(started) == 1:
+                    ack = asyncio.create_task(asyncio.Event().wait())
+                    ack.cancel()
+                    await ack
+
+        worker = NotificationDeliveryWorker(delivery_repo=repo, resolve_channel=lambda _: Channel())
+        (outcome,) = await asyncio.gather(worker.run_once(now=now), return_exceptions=True)
+
+        assert outcome is None
+        assert sorted(started) == ["alice", "bob"]
+        assert await repo.claim_due_deliveries(now=now, limit=10) == []
+        later = now + timedelta(minutes=11)
+        assert await repo.reset_stale_sending_rows(now=later, timeout=timedelta(minutes=10)) == 1
+        recovered = await repo.claim_due_deliveries(now=later, limit=10)
+        assert [row["target"] for row in recovered] == [started[0]]
+
+    @pytest.mark.anyio
     async def test_cancelled_worker_releases_only_unstarted_deliveries(self, repo):
         targets = {"alice", "bob", "carol", "dave"}
         for target in targets:

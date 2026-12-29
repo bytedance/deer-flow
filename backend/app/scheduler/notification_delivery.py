@@ -70,6 +70,12 @@ _STALE_SENDING_TIMEOUT_SECONDS = 600
 _STOP_TIMEOUT_SECONDS = 5.0
 
 
+def _current_task_is_cancelling() -> bool:
+    """Awaiting a cancelled dependency also raises CancelledError, without cancelling its caller."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 class NotificationDeliveryWorker:
     """Polls the notification outbox and pushes due deliveries over IM."""
 
@@ -113,7 +119,7 @@ class NotificationDeliveryWorker:
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
-            if self._task is not None:
+            if self._task is not None and not self._task.done():
                 return
             self._stop.clear()
             self._task = asyncio.create_task(self._run_loop())
@@ -133,10 +139,10 @@ class NotificationDeliveryWorker:
                         self._stop_timeout_seconds,
                     )
                     task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+                    await task
+            except asyncio.CancelledError:
+                if _current_task_is_cancelling():
+                    raise
             finally:
                 if self._task is task:
                     self._task = None
@@ -149,19 +155,24 @@ class NotificationDeliveryWorker:
         else:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size, exclude_providers=excluded)
         remaining = iter(rows)
-        try:
-            for row in remaining:
+        for row in remaining:
+            try:
                 await self._deliver_isolated(row)
-        except asyncio.CancelledError:
-            # The interrupted send may already have reached the provider. Only return untouched claims.
-            unstarted = [(row["id"], row["claim_token"]) for row in remaining if row.get("claim_token")]
-            if unstarted:
-                try:
-                    async with asyncio.timeout(1):
-                        await self._delivery_repo.release_unstarted_deliveries(unstarted)
-                except Exception:
-                    logger.warning("Could not release unstarted deliveries; stale reset will recover them", exc_info=True)
-            raise
+            except asyncio.CancelledError:
+                if not _current_task_is_cancelling():
+                    # A cancelled ACK leaves delivery uncertain. Let stale recovery
+                    # handle this claim while we continue with the other rows.
+                    logger.warning("Dependency cancelled during notification delivery %s; leaving claim for stale recovery", row.get("id"))
+                    continue
+                # The interrupted send may already have reached the provider. Only return untouched claims.
+                unstarted = [(item["id"], item["claim_token"]) for item in remaining if item.get("claim_token")]
+                if unstarted:
+                    try:
+                        async with asyncio.timeout(1):
+                            await self._delivery_repo.release_unstarted_deliveries(unstarted)
+                    except Exception:
+                        logger.warning("Could not release unstarted deliveries; stale reset will recover them", exc_info=True)
+                raise
 
     async def _deliver_isolated(self, row: dict[str, Any]) -> None:
         try:
@@ -509,6 +520,10 @@ class NotificationDeliveryWorker:
         while not self._stop.is_set():
             try:
                 await self.run_once(now=datetime.now(UTC))
+            except asyncio.CancelledError:
+                if _current_task_is_cancelling():
+                    raise
+                logger.warning("Notification poll dependency was cancelled; retrying next interval")
             except Exception:
                 # A transient DB error must not kill the poller task for the
                 # rest of the process life (same policy as the scheduler).
