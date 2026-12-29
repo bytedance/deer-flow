@@ -316,7 +316,7 @@ async def test_recovery_cannot_requeue_a_dispatch_committed_after_its_expiry_rea
     monkeypatch.setattr(AsyncSession, "execute", execute)
     recovery = asyncio.create_task(claim(repo, now + timedelta(seconds=11), "replacement"))
     try:
-        await asyncio.wait_for(read.wait(), 3)
+        await asyncio.wait_for(read.wait(), 10)
         # Admission sampled a timestamp while its lease was valid. Its commit
         # races the recovery pass's unlocked SQLite snapshot.
         assert await repo.mark_item_dispatch_started(item["id"], lease_owner="worker", now=now + timedelta(seconds=1))
@@ -351,7 +351,7 @@ async def test_dispatch_commit_cannot_overwrite_control_or_a_new_claim(repo, mon
     monkeypatch.setattr(AsyncSession, "execute", execute)
     dispatch = asyncio.create_task(repo.mark_item_dispatch_started(item["id"], lease_owner="worker", now=now + timedelta(seconds=1)))
     try:
-        await asyncio.wait_for(read.wait(), 3)
+        await asyncio.wait_for(read.wait(), 10)
         if peer_action == "cancel":
             await repo.cancel_batch("batch", user_id="owner")
         else:

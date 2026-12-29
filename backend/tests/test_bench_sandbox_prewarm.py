@@ -103,8 +103,8 @@ async def run_after_prewarm_ready(provider, config, *, case, thread_id):
     trace, gate = bench.Trace(), asyncio.Event()
     task = asyncio.create_task(bench.run_case(provider, config, case=case, prewarm=True, model_delay=0, thread_id=thread_id, user_id="alice", trace=trace, model_gate=gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
-        await asyncio.wait_for(trace.acquire_ready.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
+        await asyncio.wait_for(trace.acquire_ready.wait(), 10)
         gate.set()
         return await asyncio.wait_for(task, 3)
     finally:
@@ -120,12 +120,12 @@ async def test_real_graph_prewarm_starts_during_model_and_is_claimed_once(observ
     trace = bench.Trace()
     task = asyncio.create_task(bench.run_case(provider, config, case="tool", prewarm=True, model_delay=0, thread_id="overlap", user_id="alice", trace=trace, model_gate=model_gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
-        await asyncio.wait_for(provider.started.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
+        await asyncio.wait_for(provider.started.wait(), 10)
         assert not provider.executed
         assert not trace.tool_requested.is_set()
         provider.finish.set()
-        await asyncio.wait_for(trace.acquire_ready.wait(), 2)
+        await asyncio.wait_for(trace.acquire_ready.wait(), 10)
         model_gate.set()
         row = await asyncio.wait_for(task, 3)
     finally:
@@ -153,10 +153,10 @@ async def test_prewarm_reused_uses_event_order_with_coarse_clock(observed, monke
     trace = bench.Trace(started=tick)
     task = asyncio.create_task(bench.run_case(provider, config, case="tool", prewarm=True, model_delay=0, thread_id="coarse-tick", user_id="alice", trace=trace, model_gate=model_gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
-        await asyncio.wait_for(provider.started.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
+        await asyncio.wait_for(provider.started.wait(), 10)
         provider.finish.set()
-        await asyncio.wait_for(trace.acquire_ready.wait(), 2)
+        await asyncio.wait_for(trace.acquire_ready.wait(), 10)
         # Advance only at this event boundary, independently of scheduler delays.
         tick += tool_tick_offset
         model_gate.set()
@@ -180,10 +180,10 @@ async def test_real_graph_baseline_waits_until_tool_to_start(observed):
     trace = bench.Trace()
     task = asyncio.create_task(bench.run_case(provider, config, case="tool", prewarm=False, model_delay=0, thread_id="lazy", user_id="alice", trace=trace, model_gate=model_gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
         assert not provider.started.is_set()
         model_gate.set()
-        await asyncio.wait_for(provider.started.wait(), 2)
+        await asyncio.wait_for(provider.started.wait(), 10)
         assert trace.tool_requested.is_set()
         provider.finish.set()
         row = await asyncio.wait_for(task, 3)
@@ -218,7 +218,7 @@ async def test_cancelled_graph_drains_started_acquire_before_reporting_cleanup(o
     trace = bench.Trace()
     task = asyncio.create_task(bench.run_case(provider, config, case="cancel", prewarm=prewarm, model_delay=0, thread_id="cancel", user_id="alice", trace=trace))
     try:
-        await asyncio.wait_for(trace.cancel_requested.wait(), 2)
+        await asyncio.wait_for(trace.cancel_requested.wait(), 10)
         assert not task.done()
         provider.finish.set()
         row = await asyncio.wait_for(task, 3)

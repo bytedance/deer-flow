@@ -2019,7 +2019,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
 
     def reconcile():
         entered.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=10)
 
     monkeypatch.setattr(p, "_reconcile_remote_sandboxes", reconcile)
 
@@ -2027,7 +2027,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
     p._start_maintenance_threads()
     elapsed = time.monotonic() - started
 
-    assert entered.wait(timeout=1)
+    assert entered.wait(timeout=10)
     assert elapsed < 0.5
 
     release.set()
@@ -3417,7 +3417,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     def blocking_sync(*_args, **_kwargs) -> None:
         sync_started.set()
-        assert allow_sync_to_finish.wait(timeout=2)
+        assert allow_sync_to_finish.wait(timeout=10)
 
     monkeypatch.setattr(provider, "_sync_outputs_to_host", blocking_sync)
     early_discovery = MagicMock(return_value="discovered-too-early")
@@ -3435,7 +3435,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     acquire_thread = threading.Thread(target=acquire)
     release_thread.start()
-    assert sync_started.wait(timeout=1)
+    assert sync_started.wait(timeout=10)
     acquire_thread.start()
 
     try:
@@ -5063,7 +5063,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
@@ -5073,7 +5073,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         target=lambda: result.append(p._reclaim_warm_pool_sandbox("t1", user_id="u1")),
     )
     reclaim.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5158,7 +5158,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -5172,7 +5172,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     create_thread = threading.Thread(target=create)
     create_thread.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5295,13 +5295,13 @@ def test_tombstone_eviction_has_one_retry_owner(monkeypatch):
     def slow_reconnect(_cls, sandbox_id):
         assert sandbox_id == "a"
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return None
 
     monkeypatch.setattr(p, "_reconnect_live_client", slow_reconnect)
     first = threading.Thread(target=p._evict_oldest_warm)
     first.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     assert p._evict_oldest_warm() is None
     allow_reconnect.set()
@@ -5327,14 +5327,14 @@ def test_shutdown_during_initial_eviction_reconnect_failure_tracks_vm(monkeypatc
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5366,13 +5366,13 @@ def test_shutdown_during_gone_sandbox_eviction_releases_slot_once(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
         raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5416,7 +5416,7 @@ def test_capacity_reset_wakes_waiter_with_shutdown_error(monkeypatch):
 
     waiter = threading.Thread(target=wait_for_capacity)
     waiter.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
     time.sleep(0.1)
 
     p.reset()
@@ -5655,7 +5655,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_started.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5669,7 +5669,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid1,))
     release_thread.start()
-    assert sync_started.wait(timeout=1), "release must enter sync"
+    assert sync_started.wait(timeout=10), "release must enter sync"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5696,7 +5696,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     def slow_connect(sid, **kw):
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return original_connect(sid, **kw)
 
     fake_cls.connect_factory = slow_connect
@@ -5711,7 +5711,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     reclaim_thread = threading.Thread(target=p._reclaim_warm_pool_sandbox, args=("t1",), kwargs={"user_id": "u1"})
     reclaim_thread.start()
-    assert reconnect_started.wait(timeout=1), "reclaim must enter reconnect"
+    assert reconnect_started.wait(timeout=10), "reclaim must enter reconnect"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5742,7 +5742,7 @@ def test_capacity_shutdown_wakes_waiter_with_error(monkeypatch):
 
     t = threading.Thread(target=waiter)
     t.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
 
     time.sleep(0.2)
     p.shutdown()
@@ -5768,7 +5768,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
         c = FakeClient(sandbox_id="sb-shutdown-race")
         created_client = c
         create_returned.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return c
 
     fake_cls.create_factory = intercept_create
@@ -5783,7 +5783,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -5808,7 +5808,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5822,7 +5822,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5846,7 +5846,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5860,7 +5860,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5887,7 +5887,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
             create_count += 1
             if create_count == 1:
                 create_started.set()
-                assert allow_first_create.wait(timeout=2)
+                assert allow_first_create.wait(timeout=10)
         return FakeClient(sandbox_id=f"sb-{create_count}")
 
     fake_cls.create_factory = counted_create
@@ -5914,7 +5914,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
     tb = threading.Thread(target=worker_b)
     ta.start()
     tb.start()
-    assert create_started.wait(timeout=2)
+    assert create_started.wait(timeout=10)
 
     tb.join(timeout=5)
     allow_first_create.set()
@@ -5943,7 +5943,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_entered.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5955,7 +5955,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     t = threading.Thread(target=do_release)
     t.start()
-    assert sync_entered.wait(timeout=1)
+    assert sync_entered.wait(timeout=10)
 
     p.shutdown()
     allow_sync.set()
@@ -5980,7 +5980,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
     def slow_close():
         client.closed = True
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
 
     def fail_kill_after_close():
         if client.closed:
@@ -5994,7 +5994,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     shutdown_thread = threading.Thread(target=p.shutdown)
     shutdown_thread.start()
@@ -6020,13 +6020,13 @@ def test_release_keeps_parked_vm_reclaimable_during_client_close(monkeypatch):
 
     def slow_close():
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
         first_client.closed = True
 
     first_client.close = slow_close
     release_thread = threading.Thread(target=p.release, args=(first_sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     assert p.acquire("t2", user_id="u2") == "sb-second"
     allow_close.set()
@@ -6061,7 +6061,7 @@ def test_shutdown_during_reclaim_does_not_register_active(monkeypatch):
 
     t = threading.Thread(target=do_reclaim)
     t.start()
-    assert reconnect_entered.wait(timeout=1)
+    assert reconnect_entered.wait(timeout=10)
 
     p.shutdown()
     allow_reconnect.set()
@@ -6086,7 +6086,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     def slow_bootstrap(c):
         bootstrap_entered.set()
-        assert allow_bootstrap.wait(timeout=2)
+        assert allow_bootstrap.wait(timeout=10)
         return original_bootstrap(c)
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -6101,7 +6101,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert bootstrap_entered.wait(timeout=1)
+    assert bootstrap_entered.wait(timeout=10)
 
     p.shutdown()
     allow_bootstrap.set()
@@ -6242,7 +6242,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -6251,7 +6251,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     discovery.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -6301,7 +6301,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
             remote_owned=remote_owned,
         )
         reserved.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return reservation
 
     monkeypatch.setattr(p, "_reserve_capacity", pause_after_reserve)
@@ -6310,7 +6310,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     thread.start()
-    assert reserved.wait(timeout=1)
+    assert reserved.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()

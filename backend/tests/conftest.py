@@ -40,6 +40,18 @@ _executor_mock.get_background_task_result = MagicMock()
 sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
+@pytest.fixture(autouse=True)
+def _defer_terminal_cycle_collection():
+    """Keep the Gateway's periodic full ``gc.collect()`` out of unrelated tests.
+
+    It exists to bound a long-lived Gateway's heap. Here it walks every imported
+    test module after whichever run finishes ten seconds after the last pass.
+    """
+    worker = sys.modules.get("deerflow.runtime.runs.worker")
+    if worker is not None:
+        worker._TERMINAL_CYCLE_COLLECTION_INTERVAL_SECONDS = 86400.0
+
+
 @pytest.fixture
 def run_lease_clock(monkeypatch):
     """Control run and lease timestamps without changing SQLite or PostgreSQL server time."""

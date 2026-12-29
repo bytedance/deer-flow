@@ -229,15 +229,18 @@ async def _exercise_takeover(saver, *, detect_local_loss: bool) -> None:
             await checkpointer.adelete_thread(old_run.thread_id)
 
 
+# A run that already knows it lost ownership is refused before RunOwnedSaver
+# touches the connection, so one PostgreSQL saver covers that path. The database
+# fence below depends on the connection and runs on all three.
 @pytest.mark.anyio
+@pytest.mark.parametrize("saver", ["memory", "postgres"], indirect=True)
 async def test_lost_owner_cannot_replace_recovered_checkpoint_head(saver) -> None:
     await _exercise_takeover(saver, detect_local_loss=True)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("saver", ["postgres", "postgres-pool", "postgres-cached"], indirect=True)
 async def test_database_takeover_fences_checkpoint_write(saver) -> None:
-    if saver.schema is None:
-        pytest.skip("This test needs PostgreSQL")
     await _exercise_takeover(saver, detect_local_loss=False)
 
 
