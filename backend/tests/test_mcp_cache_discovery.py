@@ -28,8 +28,9 @@ import json
 import logging
 import threading
 
+import httpx
 import pytest
-from langchain_core.tools import StructuredTool
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp import cache as cache_module
@@ -835,48 +836,50 @@ async def test_personal_binding_is_never_reused_as_deployment(discovery_cache, m
     assert pool._bindings[("deployment", "A")] is not binding_a
 
 
-def _structured_tool(name: str) -> StructuredTool:
-    async def _call() -> str:
-        return name
-
-    return StructuredTool.from_function(coroutine=_call, name=name, description=name)
-
-
 @pytest.mark.asyncio
-async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypatch):
-    """A partial re-init only fetches OAuth headers for the re-discovered server."""
-    cfg = discovery_cache
-    _write_config(cfg, {"A": _stdio("A"), "B": _stdio("B")})
+async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypatch, agent_mcp_transport):
+    """Cold discovery overlaps independent servers. A partial reload only contacts the changed one."""
+    servers = {name: _http(name) for name in ("slow", "fast", "public")}
+    for name in ("slow", "fast"):
+        servers[name]["oauth"] = {"token_url": f"https://{name}.test/token", "client_id": name, "client_secret": "fixture"}
+    _write_config(discovery_cache, servers)
 
-    oauth_requests: list[set[str]] = []
+    agent_mcp_transport.tool_names = ("ping",)
+    handle = httpx.MockTransport.handle_async_request
+    slow_started = asyncio.Event()
+    listed = {name: asyncio.Event() for name in servers}
 
-    async def fake_headers(extensions_config, *, token_manager=None, server_names=None):
-        oauth_requests.append(set(server_names or ()))
-        return {}
+    async def respond(self, request):
+        response = await handle(self, request)
+        name = request.url.host.split(".")[0]
+        if request.url.path == "/token":
+            # Both token requests overlap. Public finishes first, then fast, then slow.
+            if name == "slow":
+                slow_started.set()
+                await listed["fast"].wait()
+            else:
+                await slow_started.wait()
+                await listed["public"].wait()
+        elif json.loads(request.content).get("method") == "tools/list":
+            listed[name].set()
+        return response
 
-    monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", fake_headers)
-    monkeypatch.setattr("deerflow.mcp.tools.build_mcp_tool_interceptors", lambda *args, **kwargs: [])
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", respond)
+    tools = await asyncio.wait_for(cache_module.initialize_mcp_tools(), timeout=5)
+    assert sorted(agent_mcp_transport.token_clients) == ["fast", "slow"]
+    assert agent_mcp_transport.sessions == [None, "Bearer fast-token", "Bearer slow-token"]
+    assert _names(tools) == ["slow_ping", "fast_ping", "public_ping"]
 
-    class FakeClient:
-        def __init__(self, connections, **kwargs) -> None:
-            self.callbacks = kwargs.get("callbacks") or []
-            self.tool_interceptors = kwargs.get("tool_interceptors") or []
-            self.tool_name_prefix = kwargs.get("tool_name_prefix", True)
-
-        async def get_tools(self, *, server_name=None):
-            return [_structured_tool(server_name)]
-
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
-
-    await cache_module.initialize_mcp_tools()
-    assert oauth_requests[-1] == {"A", "B"}
-
-    _write_config(cfg, {"A": _stdio("A", command="cmd-A2"), "B": _stdio("B")})
+    agent_mcp_transport.token_clients.clear()
+    agent_mcp_transport.sessions.clear()
+    servers["slow"]["url"] += "/updated"
+    _write_config(discovery_cache, servers)
     assert cache_module.refresh_mcp_cache_if_active() is True
-    tools = await cache_module.initialize_mcp_tools()
-
-    assert oauth_requests[-1] == {"A"}  # B's OAuth headers are not refetched
-    assert sorted(tool.name for tool in tools) == ["A", "B"]
+    refreshed = await cache_module.initialize_mcp_tools()
+    assert agent_mcp_transport.token_clients == ["slow"]
+    assert agent_mcp_transport.sessions == ["Bearer slow-token"]
+    assert _names(refreshed) == _names(tools)
+    assert refreshed[1] is tools[1]
 
 
 def _http(name: str, url: str | None = None) -> dict:

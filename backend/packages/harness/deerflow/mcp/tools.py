@@ -49,6 +49,7 @@ from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 # MCP tool names arrive verbatim from external (potentially hostile/compromised)
@@ -1558,45 +1559,39 @@ async def _discover_and_wrap_prepared(
     extensions_config = prepared.config
     oauth_token_manager = OAuthTokenManager.from_extensions_config(extensions_config, owner_user_id=prepared.personal_user_id) if prepared.connection_scope == "personal" else get_mcp_task_oauth_token_manager(extensions_config)
 
-    # Only selected, valid connections reach this point. Selected-but-invalid
-    # servers are intentionally not contacted for OAuth headers (F1 contract).
-    initial_oauth_headers = await get_initial_oauth_headers(
-        extensions_config,
-        token_manager=oauth_token_manager,
-        server_names=set(prepared.connections),
-    )
-
-    prepared_clients = [
-        _prepare_server_client(
+    async def discover(server_name: str) -> tuple[_PreparedServerClient, _RawServerDiscovery | None]:
+        # Only selected, valid connections reach this point. Each server can
+        # start discovery as soon as its own credentials are available.
+        headers = await get_initial_oauth_headers(extensions_config, token_manager=oauth_token_manager, server_names=(server_name,))
+        client = _prepare_server_client(
             extensions_config,
             server_name,
             prepared.connections[server_name],
             client_cls=client_cls,
-            initial_oauth_header=initial_oauth_headers.get(server_name),
+            initial_oauth_header=headers.get(server_name),
             oauth_token_manager=oauth_token_manager,
             connection_scope=prepared.connection_scope,
         )
-        for server_name in prepared.server_names
-    ]
+        _, raw = await _discover_server_tools(client, load_mcp_tools_fn=load_mcp_tools_fn)
+        return client, raw
 
-    pairs = await asyncio.gather(
-        *(
-            _discover_server_tools(
-                prepared_client,
-                load_mcp_tools_fn=load_mcp_tools_fn,
-            )
-            for prepared_client in prepared_clients
-        )
-    )
-    raw_by_server = {server_name: raw for server_name, raw in pairs if raw is not None}
-    prepared_by_server = {prepared_client.server_name: prepared_client for prepared_client in prepared_clients}
+    tasks = [asyncio.create_task(discover(name)) for name in prepared.server_names]
+    try:
+        pairs = await asyncio.gather(*tasks)
+    except BaseException:
+        # gather can raise while siblings are still running. Keep the cache
+        # claim until any in-flight token rotation and transport cleanup finish.
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await await_drained(asyncio.wait(tasks))
+        raise
 
     groups: dict[str, ServerDiscoveryResult] = {}
-    for server_name in prepared.server_names:
-        raw_discovery = raw_by_server.get(server_name)
+    for prepared_client, raw_discovery in pairs:
         if raw_discovery is None:
             continue
-        prepared_client = prepared_by_server[server_name]
+        server_name = prepared_client.server_name
         wrapper_connection = prepared_client.connection
         server_config = extensions_config.mcp_servers.get(server_name)
         user_auth = server_config.user_auth if server_config is not None else None
