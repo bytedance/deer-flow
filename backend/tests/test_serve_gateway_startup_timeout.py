@@ -253,3 +253,29 @@ def test_wait_for_port_rechecks_liveness_after_a_slow_probe(tmp_path: Path) -> N
 
     assert result.returncode == 2, result.stdout + result.stderr
     assert marker.exists(), result.stdout + result.stderr
+
+
+def test_wait_for_port_accepts_the_three_argument_invocation() -> None:
+    bash = require_script_bash()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        result = subprocess.run(
+            [
+                bash,
+                str(REPO_ROOT / "scripts" / "wait-for-port.sh"),
+                str(listener.getsockname()[1]),
+                "5",
+                "Frontend",
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    finally:
+        listener.close()
+
+    assert result.returncode == 0, result.stdout + result.stderr

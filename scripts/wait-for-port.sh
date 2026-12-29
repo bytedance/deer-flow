@@ -35,7 +35,8 @@ if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
 fi
 
 case "$CHILD_PID" in
-    ''|*[!0-9]*)
+    '') ;;
+    *[!0-9]*)
         echo "Child PID must be numeric: $CHILD_PID" >&2
         exit 1
         ;;
