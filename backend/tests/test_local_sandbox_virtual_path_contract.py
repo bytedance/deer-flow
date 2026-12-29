@@ -223,20 +223,20 @@ def test_grep_lines_keep_filenames_that_the_path_scanner_cuts_at_punctuation(pro
 
 def test_grep_line_is_shortened_after_host_paths_become_virtual(provider):
     sbx = provider.get(provider.acquire("alpha"))
-    host_workspace = _host_dir(sbx, "/mnt/user-data/workspace")
+    workspace = "/mnt/user-data/workspace"
+    host_workspace = Path(_host_dir(sbx, workspace))
     # The host path straddles the summary cut; shortening first would keep a
     # fragment of it that no longer matches a mount.
-    workspace = "/mnt/user-data/workspace"
     virtual_path = f'"{workspace}/data.csv"'
     shown = f"{'#' * 150} {virtual_path} {'y' * 60}"
     sbx.write_file(f"{workspace}/long.py", shown + "\n")
-    assert host_workspace in (Path(host_workspace) / "long.py").read_text()
+    assert host_workspace.as_posix() in (host_workspace / "long.py").read_text(encoding="utf-8")
 
     # The path rewrite shifts the offset of the separate, late match.
     shifted = f"{virtual_path} {'x' * 2500} retry request=ABCD\n"
     sbx.write_file(f"{workspace}/shifted.py", shifted)
-    stored = (Path(host_workspace) / "shifted.py").read_text(encoding="utf-8")
-    assert host_workspace in stored
+    stored = (host_workspace / "shifted.py").read_text(encoding="utf-8")
+    assert host_workspace.as_posix() in stored
     assert stored.index("retry") != shifted.index("retry")
     sbx.write_file(f"{workspace}/plain.py", "x" * 2500 + " retry request=ABCD\n")
 
