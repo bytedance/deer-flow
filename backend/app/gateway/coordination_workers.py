@@ -617,16 +617,15 @@ class CoordinationWorkers:
             artifacts = []
             result_text = None
             status = run.status
-            restart = run.stop_reason == WORKER_SHUTDOWN or (run.stop_reason == ORPHAN_RECOVERY_STOP_REASON and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
+            orphaned = run.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+            restart = run.stop_reason == WORKER_SHUTDOWN or (orphaned and run.error in (STARTUP_ORPHAN_RECOVERY_ERROR, LEASE_ORPHAN_RECOVERY_ERROR))
             # Only clarification replies carry messages as well as a resume key.
             answering = execution["resume_key"] is not None and "messages" in execution["frozen_input"]
             if "expected_revision" in execution["frozen_input"]:
                 if not restart and status == "error" and run.error in (GRANT_REVOKED_ERROR, COORDINATOR_GRANT_STALE_ERROR):
                     await self.authority(owner, task_id)
                     restart = True
-                if restart and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
-                    continue
-            elif restart or (answering and status == "error"):
+            elif restart or (execution["resume_key"] is not None and status == "error"):
                 state = await runs.coordination_recovery_checkpoint(thread_id=thread, run_id=run.run_id)
                 if state and state.get("checkpoint_id"):
                     checkpoint_run = state.get("metadata", {}).get(WORKER_CHECKPOINT_RUN)
@@ -637,6 +636,10 @@ class CoordinationWorkers:
                             await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, state["checkpoint_id"])
                             continue
                     # A reply that fails before graph entry leaves the asking run's checkpoint at the head.
+                    elif checkpoint_run and checkpoint_run != run.run_id and is_interrupt_resume(execution):
+                        pending = await runs.coordination_approval_pending(thread_id=thread, checkpoint_id=state["checkpoint_id"], frozen_input=execution["frozen_input"])
+                        if pending and await self.repo.resumes_checkpoint_run(owner, task_id, execution, checkpoint_run):
+                            status = "waiting_for_input"
                     elif not state.get("next") and checkpoint_run and (checkpoint_run == run.run_id or answering):
                         if extract_unanswered_human_input_request(state["values"].get("messages")):
                             status = WAITING_FOR_CLARIFICATION
@@ -655,13 +658,15 @@ class CoordinationWorkers:
                     else:
                         status = "delivery_failed"
                         result_text = str(exc)[:2000]
+            if restart and status not in WAITING_EXECUTIONS and await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, None):
+                continue
             if status == "success" and run.stop_reason:
                 status = "stopped"
             if status == WAITING_FOR_CLARIFICATION:
                 logger.info("Pausing worker inbox for task %s; thread has an unanswered question", task_id)
             if status not in ("success", *WAITING_EXECUTIONS) and result_text is None:
                 result_text = (run.error or (f"Stopped: {run.stop_reason}" if run.stop_reason else f"Worker run ended with status: {status}"))[:2000]
-            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text):
+            if not await self.repo.settle(owner, task_id, execution["id"], run.run_id, status, artifacts, result_text=result_text, orphaned=orphaned):
                 return  # The Coordinator's children are still running.
             self._recovery_wakeup.set()
 

@@ -1889,6 +1889,38 @@ def test_build_run_config_clamps_recursion_limit_with_context(_stub_app_config):
     assert config["recursion_limit"] == 1000
 
 
+def test_build_run_config_marks_a_valid_request_recursion_limit_explicit(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    config = build_run_config("thread-1", {"recursion_limit": 250}, None)
+
+    assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is True
+
+
+def test_build_run_config_marks_default_and_invalid_recursion_limits_non_explicit(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    assert build_run_config("thread-1", None, None)[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False
+    for bad in (0, -5, "1000", 3.5, True, None):
+        config = build_run_config("thread-1", {"recursion_limit": bad}, None)
+        assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False, bad
+
+
+def test_build_run_config_overwrites_a_caller_supplied_explicit_marker(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    config = build_run_config(
+        "thread-1",
+        {RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: True},
+        None,
+    )
+
+    assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False
+
+
 # ---------------------------------------------------------------------------
 # Regression tests for issue #1644:
 # assistant_id not mapped to agent_name → custom agent SOUL.md never loaded
@@ -5719,18 +5751,22 @@ def test_strip_internal_context_keys_scrubs_audit_attribution_and_recorders():
         assert not server_owned.keys() & config[section].keys()
 
 
-def test_start_run_sequence_drops_context_only_keys_for_session_caller():
+@pytest.mark.parametrize("section", ["context", "configurable"])
+def test_start_run_sequence_drops_context_only_keys_for_session_caller(section):
     """Replay the real ``start_run`` assembly order for a session-authenticated caller
     that pushes the keys through *both* smuggling surfaces at once."""
     request = _make_request_with_auth_source("session")
+    marker = "_legacy_approval_rejection"
     config = _assemble_authz_run_config(
-        {"context": {"github_token": "via-config", "disable_clarification": True}},
+        {section: {"github_token": "via-config", "disable_clarification": True, marker: True}},
         request,
-        body_context={"github_token": "via-body-context", "disable_clarification": True},
+        body_context={"github_token": "via-body-context", "disable_clarification": True, marker: True},
     )
 
+    assert marker not in config["context"]
     assert "github_token" not in config["context"]
     assert "disable_clarification" not in config["context"]
+    assert marker not in config["configurable"]
     assert "github_token" not in config.get("configurable", {})
     assert "disable_clarification" not in config.get("configurable", {})
 

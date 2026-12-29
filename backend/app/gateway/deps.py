@@ -1583,7 +1583,12 @@ def _run_admission_hook(*, checkpointer: Any):
     async def handle(record: Any, config: dict[str, Any]) -> None:
         try:
             from app.gateway.checkpoint_retention import enforce_completed_run_retention
+            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA
 
+            # A worker pinned to its original pause still needs the latest
+            # history cache if assembly fails or the reply resumes below it.
+            if (getattr(record, "metadata", None) or {}).get(RUN_GRANT_METADATA) and config.get("configurable", {}).get("checkpoint_id"):
+                return
             await enforce_completed_run_retention(
                 checkpointer=checkpointer,
                 thread_id=record.thread_id,
