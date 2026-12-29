@@ -188,5 +188,11 @@ test.describe("login with the session of a disabled account", () => {
 
     expect((await signIn).postData()).toContain("username=other%40example.com");
     await expect(page).toHaveURL("/workspace/chats/new");
+    // The workspace opens without the Gateway too, so ask for the account itself.
+    await page.goto("/workspace/chats/new?settings=account");
+    const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+    await expect(
+      dialog.getByText("other@example.com", { exact: true }),
+    ).toBeVisible();
   });
 });
