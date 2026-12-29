@@ -2,14 +2,19 @@
 
 import ipaddress
 import json
+import logging
+from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote
 
 import httpx
 import pytest
 
-from deerflow.community.browserless import tools
-from deerflow.community.browserless.browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessScreenshotResult
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
+from deerflow.community.browserless import browserless_client, tools
+from deerflow.community.browserless.browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessHTTPFailure, BrowserlessScreenshotResult
 
 
 class AsyncMock(MagicMock):
@@ -17,6 +22,14 @@ class AsyncMock(MagicMock):
 
     async def __call__(self, *args, **kwargs):
         return super().__call__(*args, **kwargs)
+
+
+def test_http_failure_requires_status_and_preserves_it_when_copied():
+    with pytest.raises(TypeError):
+        BrowserlessHTTPFailure("upstream error")
+    failure = BrowserlessHTTPFailure("upstream error", 429)
+    assert failure == "upstream error"
+    assert deepcopy(failure).status_code == 429
 
 
 def test_web_fetch_tool_declares_content_and_artifact_return_contract():
@@ -381,6 +394,196 @@ async def test_configured_token_passes_browserless_request_gate(call, server_tok
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_fetch, _capture], ids=["fetch", "capture"])
+async def test_http_error_redacts_raw_and_encoded_token_before_truncation(call) -> None:
+    """Non-200 bodies echoing the request URL or token must be redacted before slicing."""
+    token = "bl_tok+secret/42="
+    encoded = quote(token, safe="")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Echo both the encoded query parameter and raw token, then pad from
+        # len(prefix) so the final token straddles the 200-char cutoff
+        # (starts before index 200 and ends after it).
+        prefix = f"Upstream rejected {request.url} (raw={token}) "
+        padding = "x" * (200 - len(prefix) - 6)
+        body = f"{prefix}{padding}{token}"
+        final_start = len(prefix) + len(padding)
+        assert final_start < 200 < final_start + len(token)
+        return httpx.Response(502, text=body)
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+
+    def client_with_transport(**kwargs):
+        return real_client(transport=transport, **kwargs)
+
+    with patch("deerflow.community.browserless.browserless_client.httpx.AsyncClient", side_effect=client_with_transport):
+        result = await call(BrowserlessClient(base_url="http://browserless:3000", token=token))
+
+    assert isinstance(result, str)
+    assert result.startswith("Error: Browserless HTTP 502:")
+    assert token not in result
+    assert encoded not in result
+    assert "bl_tok" not in result
+    assert result.count("[REDACTED]") == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_fetch, _capture], ids=["fetch", "capture"])
+async def test_response_status_headers_are_validated_and_redacted_for_logs_and_results(call, caplog) -> None:
+    """X-Response-Code is validated and X-Response-Status is redacted before logging or returning."""
+    token = "bl_tok+secret/42="
+    encoded = quote(token, safe="")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {
+            "X-Response-Code": " 403 ",
+            "X-Response-Status": f"Forbidden for {request.url} (raw={token})",
+        }
+        if request.url.path == "/screenshot":
+            return httpx.Response(
+                200,
+                content=b"\x89PNG\r\n\x1a\n",
+                headers={"Content-Type": "image/png", **headers},
+            )
+        return httpx.Response(200, text="<html><body>Blocked</body></html>", headers=headers)
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+
+    def client_with_transport(**kwargs):
+        return real_client(transport=transport, **kwargs)
+
+    with caplog.at_level(logging.DEBUG, logger="deerflow.community.browserless.browserless_client"):
+        with patch("deerflow.community.browserless.browserless_client.httpx.AsyncClient", side_effect=client_with_transport):
+            result = await call(BrowserlessClient(base_url="http://browserless:3000", token=token))
+
+    assert not isinstance(result, str)
+    assert result.target_status_code == "403"
+    assert token not in result.target_status
+    assert encoded not in result.target_status
+    assert "[REDACTED]" in result.target_status
+    warning = tools._target_status_warning(result)
+    assert "403" in warning
+    assert token not in warning
+    assert encoded not in warning
+    assert token not in caplog.text
+    assert encoded not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_fetch, _capture], ids=["fetch", "capture"])
+@pytest.mark.parametrize("bad_code", ["500 bl_tok+secret/42=", "999", "not-a-code"])
+@pytest.mark.parametrize("http_status", [200, 502])
+async def test_invalid_response_code_header_is_dropped_before_logging_and_returning(call, bad_code, http_status, caplog) -> None:
+    """Non-HTTP-status X-Response-Code values never reach debug logs or returned results."""
+    token = "bl_tok+secret/42="
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {
+            "X-Response-Code": bad_code,
+            "X-Response-Status": f"Upstream failed ({token})",
+        }
+        if http_status != 200:
+            return httpx.Response(http_status, text="gateway failure", headers=headers)
+        if request.url.path == "/screenshot":
+            return httpx.Response(
+                200,
+                content=b"\x89PNG\r\n\x1a\n",
+                headers={"Content-Type": "image/png", **headers},
+            )
+        return httpx.Response(200, text="<html><body>OK</body></html>", headers=headers)
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+
+    def client_with_transport(**kwargs):
+        return real_client(transport=transport, **kwargs)
+
+    with caplog.at_level(logging.DEBUG, logger="deerflow.community.browserless.browserless_client"):
+        with patch("deerflow.community.browserless.browserless_client.httpx.AsyncClient", side_effect=client_with_transport):
+            result = await call(BrowserlessClient(base_url="http://browserless:3000", token=token))
+
+    assert token not in caplog.text
+    assert bad_code not in caplog.text
+    if http_status == 200:
+        assert not isinstance(result, str)
+        assert result.target_status_code == ""
+        assert token not in result.target_status
+        assert "[REDACTED]" in result.target_status
+    else:
+        assert isinstance(result, str)
+        assert token not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_fetch, _capture], ids=["fetch", "capture"])
+@pytest.mark.parametrize("error_kind", ["request_error", "unexpected_error"])
+async def test_client_errors_redact_token_in_result_and_logs(call, error_kind, caplog) -> None:
+    """Transport and unexpected failures must scrub raw and encoded tokens from returns and logs."""
+    token = "bl_tok+secret/42="
+    encoded = quote(token, safe="")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if error_kind == "request_error":
+            raise httpx.ConnectError(f"Failed connecting to {request.url}", request=request)
+        raise RuntimeError(f"Proxy error for {request.url} ({token})")
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+
+    def client_with_transport(**kwargs):
+        return real_client(transport=transport, **kwargs)
+
+    with caplog.at_level(logging.ERROR, logger="deerflow.community.browserless.browserless_client"):
+        with patch("deerflow.community.browserless.browserless_client.httpx.AsyncClient", side_effect=client_with_transport):
+            result = await call(BrowserlessClient(base_url="http://browserless:3000", token=token))
+
+    assert isinstance(result, str)
+    assert token not in result
+    assert encoded not in result
+    assert "[REDACTED]" in result
+    assert token not in caplog.text
+    assert encoded not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tools_redact_token_in_outer_error_handlers(caplog, tmp_path) -> None:
+    """Outer tool catch-alls scrub the configured Browserless token from logs and messages."""
+    token = "bl_tok+secret/42="
+    encoded = quote(token, safe="")
+    client = BrowserlessClient(base_url="https://production-sfo.browserless.io", token=token)
+
+    with (
+        patch("deerflow.community.browserless.tools._get_tool_config", return_value={"base_url": "https://production-sfo.browserless.io", "token": token}),
+        patch("deerflow.community.browserless.tools._resolve_host_addresses", return_value=[ipaddress.ip_address("93.184.216.34")]),
+        patch("deerflow.community.browserless.tools._validate_backend_base_url", return_value=None),
+        patch("deerflow.community.browserless.tools._get_browserless_client", return_value=client),
+        caplog.at_level(logging.ERROR, logger="deerflow.community.browserless.tools"),
+    ):
+        with patch.object(client, "fetch_html_with_status", side_effect=RuntimeError(f"boom {token} {encoded}")):
+            fetch_result, artifact = await tools.web_fetch_tool.coroutine(url="https://example.com")
+        assert artifact is None
+        assert token not in fetch_result
+        assert encoded not in fetch_result
+        assert "[REDACTED]" in fetch_result
+
+        runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(tmp_path)}})
+        with patch.object(client, "capture_screenshot", side_effect=RuntimeError(f"boom {token} {encoded}")):
+            capture_cmd = await tools.web_capture_tool.coroutine(runtime=runtime, url="https://example.com", tool_call_id="tc-1")
+        capture_text = capture_cmd.update["messages"][0].content
+        assert token not in capture_text
+        assert encoded not in capture_text
+        assert "[REDACTED]" in capture_text
+
+    assert token not in caplog.text
+    assert encoded not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+@pytest.mark.asyncio
 class TestBrowserlessTools:
     """Tests for the Browserless tool functions."""
 
@@ -402,6 +605,30 @@ class TestBrowserlessTools:
         """
         with patch("deerflow.community.browserless.tools._validate_backend_base_url", return_value=None):
             yield
+
+    @pytest.mark.parametrize("name", ["web_fetch", "web_capture"])
+    @pytest.mark.parametrize(("status", "category"), [(401, "auth"), (429, "rate_limited"), (503, "transient")])
+    async def test_browserless_http_failure_keeps_provider_status(self, monkeypatch, tmp_path, name, status, category):
+        def respond(request):
+            return httpx.Response(status, headers={"X-Response-Code": "404"}, text="upstream error")
+
+        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+        monkeypatch.setattr(browserless_client, "httpx", SimpleNamespace(AsyncClient=client))
+        monkeypatch.setattr(tools, "_get_tool_config", lambda _: {"token": ""})
+        url = "https://example.com"
+        if name == "web_fetch":
+            result = await tools.web_fetch_tool.ainvoke({"name": name, "args": {"url": url}, "id": "tc-1", "type": "tool_call"})
+        else:
+            runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(tmp_path)}})
+            result = await tools.web_capture_tool.coroutine(runtime=runtime, url=url, tool_call_id="tc-1")
+            assert "artifacts" not in result.update
+
+        normalize_tool_result(result, tool_call_id="tc-1")
+        message = result if name == "web_fetch" else result.update["messages"][0]
+        assert message.content == f"Error: Browserless HTTP {status}: upstream error"
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+        assert message.artifact == {"deerflow_http_response": {"status_code": status}}
 
     async def test_get_browserless_client_uses_env_token_fallback(self):
         """Browserless tools use BROWSERLESS_TOKEN when config omits token."""
@@ -546,25 +773,6 @@ class TestBrowserlessTools:
 
         assert mock_ctx.post.call_args.kwargs["params"] is None
 
-    @patch("deerflow.community.browserless.tools._get_browserless_client")
-    async def test_web_fetch_tool_success(self, mock_get_client):
-        """web_fetch_tool successfully fetches and extracts content."""
-        mock_client = MagicMock()
-        mock_client.fetch_html_with_status = AsyncMock(
-            return_value=BrowserlessFetchResult(
-                html="<html><body><article><h1>Title</h1><p>Content</p></article></body></html>",
-                target_status_code="200",
-                target_status="OK",
-            )
-        )
-        mock_get_client.return_value = mock_client
-
-        with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
-            result = await tools.web_fetch_tool.ainvoke("https://example.com/article")
-
-        assert "Error:" not in result
-        assert "warning:" not in result
-
     async def _fetch_kwargs_with_config(self, cfg: dict) -> dict:
         """Invoke web_fetch_tool against ``cfg`` and return the kwargs it sent."""
         with (
@@ -635,15 +843,17 @@ class TestBrowserlessTools:
 
     @patch("deerflow.community.browserless.tools._get_browserless_client")
     async def test_web_fetch_tool_error(self, mock_get_client):
-        """web_fetch_tool returns error when fetch fails."""
+        """A plain error string carries no HTTP evidence, even if it quotes a status."""
         mock_client = MagicMock()
-        mock_client.fetch_html_with_status = AsyncMock(return_value="Error: Browserless returned empty response")
+        error = "Error: Browserless HTTP 429: quoted text"
+        mock_client.fetch_html_with_status = AsyncMock(return_value=error)
         mock_get_client.return_value = mock_client
 
         with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
-            result = await tools.web_fetch_tool.ainvoke("https://example.com")
+            result = await tools.web_fetch_tool.ainvoke({"name": "web_fetch", "args": {"url": "https://example.com"}, "id": "tc-1", "type": "tool_call"})
 
-        assert result.startswith("Error:")
+        assert result.content == error
+        assert result.artifact is None
 
     @patch("deerflow.community.browserless.tools._get_browserless_client")
     async def test_web_fetch_tool_exception(self, mock_get_client):
@@ -744,6 +954,7 @@ class TestBrowserlessTools:
         with patch("deerflow.community.browserless.tools._get_tool_config", return_value=None):
             result = await tools.web_fetch_tool.ainvoke("https://example.com/article")
 
+        assert "Content" in result
         assert "Error:" not in result
         assert "warning:" not in result
 

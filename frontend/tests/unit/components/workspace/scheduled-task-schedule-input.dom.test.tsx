@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "@rstest/core";
+import { afterAll, afterEach, describe, expect, rs, test } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import {
@@ -6,10 +6,95 @@ import {
   type ScheduleValue,
 } from "@/components/workspace/scheduled-task-schedule-input";
 import { I18nProvider } from "@/core/i18n/context";
+import * as timezones from "@/core/scheduled-tasks/timezones";
 
+// Playwright covers the full menu. Only mount the selected option here.
+const menu = rs
+  .spyOn(timezones, "timezoneOptions")
+  .mockImplementation((zone) => [zone]);
+afterAll(() => menu.mockRestore());
 afterEach(cleanup);
 
 describe("ScheduledTaskScheduleInput", () => {
+  test.each(["2026-12-07T09:00.5", "2026-12-07T09:00,5"])(
+    "opens a stored fractional timestamp without seconds: %s",
+    (runAt) => {
+      const emitted: ScheduleValue[] = [];
+      const { container } = render(
+        <I18nProvider initialLocale="en-US">
+          <ScheduledTaskScheduleInput
+            initial={{
+              schedule_type: "once",
+              schedule_spec: { run_at: runAt },
+              timezone: "Asia/Shanghai",
+            }}
+            onChange={(value) => emitted.push(value)}
+          />
+        </I18nProvider>,
+      );
+      expect(
+        container.querySelector<HTMLInputElement>(
+          'input[type="datetime-local"]',
+        )?.value,
+      ).toBe("2026-12-07T09:00");
+      expect(emitted.at(-1)?.schedule_spec.run_at).toBe(runAt);
+    },
+  );
+
+  test.each([
+    "2026-12-12T09:30:00+08",
+    "2026-12-12T09:30:00+08:00",
+    "2026-12-12T09:30:00,5+08",
+    "2026-12-12T09:30.5+08",
+    "2026-12-12T09:30,5+08",
+    "2026-12-12t09:30:00+08",
+  ])(
+    "opens an explicit-offset timestamp without changing its stored spelling: %s",
+    (runAt) => {
+      const emitted: ScheduleValue[] = [];
+      const { container } = render(
+        <I18nProvider initialLocale="en-US">
+          <ScheduledTaskScheduleInput
+            initial={{
+              schedule_type: "once",
+              schedule_spec: { run_at: runAt },
+              timezone: "Asia/Shanghai",
+            }}
+            onChange={(value) => emitted.push(value)}
+          />
+        </I18nProvider>,
+      );
+      expect(
+        container.querySelector<HTMLInputElement>(
+          'input[type="datetime-local"]',
+        )?.value,
+      ).toBe("2026-12-12T09:30");
+      expect(emitted.at(-1)?.schedule_spec.run_at).toBe(runAt);
+    },
+  );
+
+  test("opens an hour-precision offset without rewriting the stored time", () => {
+    const runAt = "2026-12-12T09+08";
+    const emitted: ScheduleValue[] = [];
+    const { container } = render(
+      <I18nProvider initialLocale="en-US">
+        <ScheduledTaskScheduleInput
+          initial={{
+            schedule_type: "once",
+            schedule_spec: { run_at: runAt },
+            timezone: "Asia/Shanghai",
+          }}
+          onChange={(value) => emitted.push(value)}
+        />
+      </I18nProvider>,
+    );
+    expect(
+      container.querySelector<HTMLInputElement>('input[type="datetime-local"]')
+        ?.value,
+    ).toBe("2026-12-12T09:00");
+    expect(emitted.at(-1)?.schedule_spec.run_at).toBe(runAt);
+  });
+
   async function selectPreset(name: string) {
     fireEvent.keyDown(screen.getByTestId("schedule-preset"), {
       key: "ArrowDown",

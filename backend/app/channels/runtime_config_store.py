@@ -35,7 +35,9 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app.channels.catalog import get_channel_definition
 from app.channels.credential_staging import cleanup_stale_credential_staging, credential_staging_prefix
+from deerflow.config.channel_connections_config import ChannelConnectionsConfig
 from deerflow.utils.file_lock import retry_until_locked
 
 if TYPE_CHECKING:
@@ -446,13 +448,18 @@ def resolve_runtime_config_store(app_config: Any, *, cipher: CredentialsCipher |
             from deerflow.persistence.agents.sql import get_sync_sessionmaker
             from deerflow.persistence.channel_runtime_configs import SqlChannelRuntimeConfigRepository
 
-            repo = SqlChannelRuntimeConfigRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url))
+            repo = SqlChannelRuntimeConfigRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url, sqlite_synchronous=database.sqlite_synchronous))
             return SqlChannelRuntimeConfigStore(repo, cipher=cipher, legacy_path=store_path)
         logger.warning("database.backend=%s but no persistence engine is initialised; IM channel runtime config falls back to %s for this process", backend, store_path)
     return ChannelRuntimeConfigStore(store_path)
 
 
-def _provider_enabled(channel_connections_config: Any, provider: str) -> bool:
+def provider_binding_enabled(channel_connections_config: Any, provider: str) -> bool:
+    definition = get_channel_definition(provider)
+    if definition is None or definition.bind_mode is None:
+        return False
+    if isinstance(channel_connections_config, ChannelConnectionsConfig):
+        return channel_connections_config.provider_config(provider).enabled
     provider_config = getattr(channel_connections_config, provider, None)
     return bool(getattr(provider_config, "enabled", False))
 
@@ -479,7 +486,7 @@ def overlay_runtime_channel_configs(
         return
 
     for provider, runtime_config in runtime_configs.items():
-        if not _provider_enabled(channel_connections_config, provider):
+        if not provider_binding_enabled(channel_connections_config, provider):
             continue
         if runtime_channel_disconnected(runtime_config):
             if keep_disconnected:
@@ -523,7 +530,7 @@ def apply_runtime_connection_config(
     bot_username = ""
     if isinstance(telegram_runtime_config, dict):
         bot_username = str(telegram_runtime_config.get("bot_username") or "").strip()
-    if not bot_username or not _provider_enabled(channel_connections_config, "telegram"):
+    if not bot_username or not provider_binding_enabled(channel_connections_config, "telegram"):
         return channel_connections_config
 
     config = channel_connections_config.model_copy(deep=True)

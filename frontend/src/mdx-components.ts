@@ -10,6 +10,8 @@ const themeComponents = getThemeComponents();
 export function useMDXComponents() {
   return {
     ...themeComponents,
+    // Posts can also be imported outside the blog route.
+    BlogByline: () => null,
     a: LocalizedDocsLink,
     Cards: LocalizedCards,
   };

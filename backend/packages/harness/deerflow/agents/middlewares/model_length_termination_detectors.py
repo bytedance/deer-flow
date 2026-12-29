@@ -13,6 +13,10 @@ from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.messages import AIMessage
 
+from deerflow.agents.middlewares.model_response import has_tool_call_intent, has_visible_content
+from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
+
 
 @dataclass(frozen=True)
 class ModelLengthTermination:
@@ -92,10 +96,18 @@ class OllamaLengthDetector:
 
     name = "ollama_length"
 
+    def __init__(self, *, only_empty: bool = False) -> None:
+        self._only_empty = only_empty
+
     def detect(self, message: AIMessage) -> ModelLengthTermination | None:
         value = _get_metadata_value(message, "done_reason")
-        if value != "length":
+        if value is None or value.strip().lower() != "length":
             return None
+        if self._only_empty:
+            if has_visible_content(message) or has_tool_call_intent(message):
+                return None
+            if clone_ai_message_with_tool_calls(message, []).content is not message.content:
+                return None
         return ModelLengthTermination(detector=self.name, reason_field="done_reason", reason_value=value)
 
 
@@ -139,6 +151,26 @@ class GeminiMaxTokensDetector:
         )
 
 
+class StreamTruncatedToolCallDetector:
+    """Streamed tool-call reply that ended with no finish reason.
+
+    ``GuardedChatOpenAI`` sets the marker while consuming the stream; the
+    tool-call arguments may be cut off, so treat it like a length cap.
+    """
+
+    name = "stream_truncated_tool_call"
+
+    def detect(self, message: AIMessage) -> ModelLengthTermination | None:
+        metadata = getattr(message, "response_metadata", None)
+        if not isinstance(metadata, dict) or metadata.get(STREAM_TRUNCATED_METADATA_KEY) is not True:
+            return None
+        return ModelLengthTermination(
+            detector=self.name,
+            reason_field=STREAM_TRUNCATED_METADATA_KEY,
+            reason_value="true",
+        )
+
+
 def default_detectors() -> list[ModelLengthTerminationDetector]:
     """Built-in detector set used for provider length-cap signals."""
     return [
@@ -157,5 +189,6 @@ __all__ = [
     "OllamaLengthDetector",
     "OpenAICompatibleLengthDetector",
     "OpenAIResponsesLengthDetector",
+    "StreamTruncatedToolCallDetector",
     "default_detectors",
 ]

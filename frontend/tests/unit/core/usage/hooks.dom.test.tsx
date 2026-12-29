@@ -16,7 +16,7 @@ afterEach(() => {
   mocks.usage.mockReset();
 });
 
-test("account changes cancel obsolete reports and never reuse another owner's totals", async () => {
+test("cancels obsolete reports and keeps totals separate by account and time zone", async () => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -28,10 +28,12 @@ test("account changes cancel obsolete reports and never reuse another owner's to
   mocks.usage
     .mockReturnValueOnce(alice)
     .mockResolvedValue({ total_tokens: 200 });
+  const name = "America/New_York";
   const { result, rerender } = renderHook(
-    ({ owner }: { owner: string | undefined }) => useUsage(owner, 7, 480, true),
+    ({ owner, name }) =>
+      useUsage(owner, 7, { name, offsetMinutes: -300 }, true),
     {
-      initialProps: { owner: "alice" as string | undefined },
+      initialProps: { owner: "alice" as string | undefined, name },
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
       ),
@@ -39,15 +41,20 @@ test("account changes cancel obsolete reports and never reuse another owner's to
   );
   await waitFor(() => expect(mocks.usage).toHaveBeenCalledTimes(1));
   const aliceSignal = mocks.usage.mock.calls[0]![2] as AbortSignal;
-  rerender({ owner: undefined });
+  rerender({ owner: undefined, name });
   expect(aliceSignal.aborted).toBe(true);
   expect(result.current.data).toBeUndefined();
   expect(mocks.usage).toHaveBeenCalledTimes(1);
-  rerender({ owner: "bob" });
+  rerender({ owner: "bob", name });
   await waitFor(() => expect(result.current.data?.total_tokens).toBe(200));
   await act(async () => {
     finishAlice({ total_tokens: 999 });
     await alice;
   });
   expect(result.current.data?.total_tokens).toBe(200);
+
+  // Same current offset, different DST history.
+  mocks.usage.mockResolvedValueOnce({ total_tokens: 300 });
+  rerender({ owner: "bob", name: "America/Lima" });
+  await waitFor(() => expect(result.current.data?.total_tokens).toBe(300));
 });

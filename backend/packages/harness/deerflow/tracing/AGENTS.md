@@ -38,3 +38,7 @@ python -m pytest tests -q -k "tracing or langfuse or monocle"
 - **Monocle and Langfuse share the global provider.** The library that starts
   second attaches its span processor to the existing provider, so Monocle's
   exporters also receive Langfuse's spans when both are on.
+- **Monocle ignores `additional_kwargs`, so callback sanitizers cannot hide a
+  desktop observation from it.** `install_computer_observation_trace_guard()`
+  patches Monocle's span wrappers by module global name. Rerun the Monocle
+  observation test after every `monocle_apptrace` upgrade.

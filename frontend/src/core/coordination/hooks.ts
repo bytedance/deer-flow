@@ -1,0 +1,107 @@
+"use client";
+
+import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { useContext } from "react";
+
+import { GatewayApiError } from "@/core/api/errors";
+import { AuthQueryScopeContext } from "@/core/auth/query-scope";
+import { isStaticWebsiteOnly } from "@/core/static-mode";
+import { threadHistoryQueryKey } from "@/core/threads/hooks";
+
+import {
+  getCoordinationTask,
+  getCoordinationTaskByThread,
+  listCoordinationTasks,
+} from "./api";
+import type { TaskSummary } from "./types";
+
+export const COORDINATION_TASKS_QUERY_KEY = ["coordination-tasks"] as const;
+
+export function invalidateWorkerThreadQueries(
+  queryClient: QueryClient,
+  threadId: string,
+) {
+  void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
+  void queryClient.invalidateQueries({
+    queryKey: ["thread", "metadata", threadId],
+  });
+  void queryClient.invalidateQueries({
+    queryKey: threadHistoryQueryKey(threadId),
+  });
+}
+
+export function needsAttention(item: TaskSummary) {
+  return (
+    item.authorization_required ||
+    item.waiting_for_input ||
+    ["queued", "running", "cancelling"].includes(item.task.status)
+  );
+}
+
+function pollWhileRunning(items: TaskSummary[]) {
+  return items.some(
+    ({ task, waiting_for_input, authorization_required }) =>
+      !waiting_for_input &&
+      !authorization_required &&
+      ["queued", "running", "cancelling"].includes(task.status),
+  )
+    ? 2500
+    : false;
+}
+
+function pollWorker(item: TaskSummary | undefined, streamActive: boolean) {
+  if (streamActive && item?.execution?.status !== "admitting") return false;
+  return pollWhileRunning(item ? [item] : []);
+}
+
+function enabled(id: string | null | undefined) {
+  return Boolean(id) && !isStaticWebsiteOnly();
+}
+
+function retry(count: number, error: Error) {
+  return (
+    !(
+      error instanceof GatewayApiError && [403, 404, 503].includes(error.status)
+    ) && count < 2
+  );
+}
+
+export function useThreadCoordinationTasks(threadId?: string) {
+  const account = useContext(AuthQueryScopeContext);
+  return useQuery({
+    queryKey: [...COORDINATION_TASKS_QUERY_KEY, account, "parent", threadId],
+    queryFn: ({ signal }) =>
+      listCoordinationTasks({ parentThreadId: threadId!, signal }),
+    enabled: enabled(threadId),
+    retry,
+    refetchInterval: ({ state }) => pollWhileRunning(state.data ?? []),
+  });
+}
+
+export function useCoordinationTask(
+  taskId: string | null,
+  streamActive = false,
+) {
+  const account = useContext(AuthQueryScopeContext);
+  return useQuery({
+    queryKey: [...COORDINATION_TASKS_QUERY_KEY, account, "task", taskId],
+    queryFn: ({ signal }) => getCoordinationTask(taskId!, signal),
+    enabled: enabled(taskId),
+    retry,
+    refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
+  });
+}
+
+export function useCoordinationTaskByThread(
+  threadId?: string,
+  streamActive = false,
+) {
+  const account = useContext(AuthQueryScopeContext);
+  return useQuery({
+    queryKey: [...COORDINATION_TASKS_QUERY_KEY, account, "worker", threadId],
+    queryFn: ({ signal }) => getCoordinationTaskByThread(threadId!, signal),
+    enabled: enabled(threadId),
+    retry,
+    refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
+  });
+}

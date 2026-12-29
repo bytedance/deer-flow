@@ -21,17 +21,22 @@ from deerflow_extension_api import (
     API_VERSION,
     AgentBuildContext,
     AgentScope,
+    CapabilityLookup,
+    CapabilityUnavailableError,
+    DocumentConverterRegistry,
     ExtensionData,
     ExtensionInstall,
     ExtensionRegistry,
     ExtensionRuntimeDeps,
     ExtensionService,
+    HostCapabilityError,
     HostPolicySnapshot,
     InvalidRunEvidenceCursor,
     MiddlewareContributor,
     MiddlewarePlacement,
     Placement,
     RunEventPage,
+    RunEventStoreRegistry,
     RunEventView,
     RunEvidenceReader,
     RunPage,
@@ -43,7 +48,10 @@ from deerflow_extension_api import (
     TaskInfo,
     TaskLifecycleContributor,
     TaskOutcome,
+    TestRegistry,
     extension,
+    lookup_capability,
+    require_capability,
 )
 from deerflow_extension_api.runtime_bridge import (
     EXTENSION_TASK_STORE_KEY,
@@ -192,7 +200,7 @@ def _assert_protocol_has_defaults(protocol: type, *, expects_not_implemented: bo
             assert result is False, f"{protocol.__name__}.{name} must default to False (got {result!r}); an unimplemented `...` stub implicitly returns None"
         elif (isinstance(ret_ann, str) and ret_ann.startswith("Sequence[")) or ret_ann is Sequence:
             assert isinstance(result, Sequence) and not isinstance(result, str | bytes) and tuple(result) == (), f"{protocol.__name__}.{name} must default to an empty sequence (got {result!r})"
-        elif ret_ann in ("None", None):
+        elif ret_ann in ("None", None) or (isinstance(ret_ann, str) and ret_ann.endswith(" | None")):
             assert result is None, f"{protocol.__name__}.{name} must return None (got {result!r})"
             ret_spans = [(ins.positions.end_col_offset or 0) - (ins.positions.col_offset or 0) for ins in dis.get_instructions(member) if ins.opname in ("RETURN_VALUE", "RETURN_CONST") and ins.positions is not None]
             assert ret_spans and all(span not in (0, 3) for span in ret_spans), f"{protocol.__name__}.{name} uses an unimplemented `...` stub instead of an explicit `return None` default"
@@ -205,9 +213,12 @@ def _assert_protocol_has_defaults(protocol: type, *, expects_not_implemented: bo
 @pytest.mark.parametrize(
     "protocol",
     [
+        CapabilityLookup,
+        DocumentConverterRegistry,
         ExtensionRegistry,
         ExtensionService,
         MiddlewareContributor,
+        RunEventStoreRegistry,
         RunEvidenceReader,
         TaskLifecycleContributor,
         SystemModelCallObserver,
@@ -315,6 +326,14 @@ def test_gateway_contribution_points_are_part_of_the_public_surface():
     import deerflow_extension_api
 
     for name in (
+        "CapabilityLookup",
+        "CapabilityUnavailableError",
+        "DocumentConverter",
+        "DocumentConverterRegistry",
+        "RunEventStoreRegistry",
+        "TestRegistry",
+        "lookup_capability",
+        "require_capability",
         "ExtensionRuntimeDeps",
         "ExtensionService",
         "InvalidRunEvidenceCursor",
@@ -440,8 +459,147 @@ def test_runtime_api_version_matches_the_installed_contract_package():
     """Every additive contract slice bumps both gates together."""
     from importlib.metadata import version
 
-    assert API_VERSION == "0.2.13"
+    assert API_VERSION == "0.2.16"
     assert API_VERSION == version("deerflow-extension-api")
+
+
+def test_registry_protocol_run_event_store_defaults_to_false():
+    from deerflow_extension_api import ExtensionRegistry, RunEventStoreFactory
+
+    class _Minimal(ExtensionRegistry):
+        pass
+
+    factory: RunEventStoreFactory = lambda config: object()  # noqa: E731
+    assert _Minimal().run_event_store("custom", factory) is False
+
+
+def test_standalone_registry_gets_no_run_event_store_default():
+    """The default reaches only subclasses: a structural registry written against an earlier contract stops matching."""
+    from deerflow_extension_api import ExtensionRegistry
+
+    earlier_methods = {name: (lambda self, *args: None) for name in vars(ExtensionRegistry) if not name.startswith("_") and name != "run_event_store"}
+    standalone = type("Standalone", (), earlier_methods)()
+
+    assert not isinstance(standalone, ExtensionRegistry)
+    assert not hasattr(standalone, "run_event_store")
+
+    current = type("Current", (), {**earlier_methods, "run_event_store": lambda self, name, factory: False})()
+    assert isinstance(current, ExtensionRegistry)
+
+
+def test_lookup_preserves_structural_registries_without_inferring_support_from_legacy_hooks():
+    # Freeze the 0.2.14 surface independently of future changes to the protocol.
+    methods = (
+        "plugin",
+        "knowledge_provider",
+        "workspace_search",
+        "run_event_store",
+        "middlewares",
+        "task_lifecycle",
+        "system_model_observer",
+        "agent_assembly_observer",
+        "context_compaction_observer",
+        "service",
+        "routers",
+    )
+    legacy = type("Legacy", (), {name: lambda self, *args: None for name in methods})()
+    assert isinstance(legacy, ExtensionRegistry)
+    assert isinstance(legacy, RunEventStoreRegistry)
+    assert not isinstance(legacy, CapabilityLookup)
+    assert lookup_capability(legacy, RunEventStoreRegistry) is None
+    with pytest.raises(CapabilityUnavailableError, match="RunEventStoreRegistry"):
+        require_capability(legacy, RunEventStoreRegistry)
+
+
+def test_lookup_ignores_an_unrelated_data_attribute():
+    class Legacy:
+        capability = "storage"
+
+    assert lookup_capability(Legacy(), RunEventStoreRegistry) is None
+
+
+def test_lookup_rejects_a_mismatched_handle_instead_of_reporting_absence():
+    class BrokenHost:
+        def capability(self, capability_type):
+            return object()
+
+    with pytest.raises(TypeError, match="object.*RunEventStoreRegistry"):
+        require_capability(BrokenHost(), RunEventStoreRegistry)
+
+
+def test_registry_double_offers_no_capabilities_by_default():
+    registry = TestRegistry()
+    assert isinstance(registry, ExtensionRegistry)
+    assert isinstance(registry, CapabilityLookup)
+    assert registry.run_event_store("demo", str) is False
+    assert lookup_capability(registry, RunEventStoreRegistry) is None
+    with pytest.raises(CapabilityUnavailableError, match="RunEventStoreRegistry") as exc:
+        require_capability(registry, RunEventStoreRegistry)
+    assert isinstance(exc.value, HostCapabilityError)
+    assert exc.value.code == "CAPABILITY_UNAVAILABLE"
+
+
+def test_registry_double_records_services_and_shares_store_registrations_with_the_legacy_hook():
+    class Recovery(ExtensionService):
+        pass
+
+    registry = TestRegistry(run_event_stores=True)
+    service = Recovery()
+    registry.service(service)
+    stores = require_capability(registry, RunEventStoreRegistry)
+    assert stores.run_event_store("demo", str) is True
+    with pytest.raises(ValueError, match="Duplicate.*demo"):
+        registry.run_event_store("demo", int)
+    assert registry.services == [service]
+    assert registry.run_event_store_factories == {"demo": str}
+
+
+def test_registry_double_can_supply_a_custom_capability():
+    class RejectingStores:
+        def run_event_store(self, name, factory):
+            raise ValueError(f"Reserved name: {name}")
+
+    registry = TestRegistry()
+    registry.provide(RunEventStoreRegistry, RejectingStores())
+    stores = require_capability(registry, RunEventStoreRegistry)
+    with pytest.raises(ValueError, match="Reserved name: demo"):
+        stores.run_event_store("demo", str)
+    assert registry.run_event_store_factories == {}
+
+
+def test_registry_double_records_document_converters_only_when_asked():
+    assert lookup_capability(TestRegistry(), DocumentConverterRegistry) is None
+    assert lookup_capability(TestRegistry(run_event_stores=True), DocumentConverterRegistry) is None
+
+    registry = TestRegistry(document_converters=True)
+    converters = require_capability(registry, DocumentConverterRegistry)
+    assert converters.document_converter("demo", [".hwp", ".hwpx"], str) is None
+    assert registry.document_converters == {"demo": ((".hwp", ".hwpx"), str)}
+    with pytest.raises(ValueError, match="Duplicate.*demo"):
+        converters.document_converter("demo", [".rtf"], str)
+    with pytest.raises(ValueError, match=r"\.hwpx.*already"):
+        converters.document_converter("other", [".odt", ".hwpx"], str)
+    # As the host does: an install test must not pass what loading refuses.
+    with pytest.raises(ValueError, match="'twice' lists a suffix twice"):
+        converters.document_converter("twice", [".odt", ".odt"], str)
+    assert list(registry.document_converters) == ["demo"]
+
+
+def test_registry_double_works_with_only_the_contract_package_and_stdlib():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    package = Path(__file__).parent.parent / "packages" / "extension-api"
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from deerflow_extension_api import DocumentConverterRegistry, RunEventStoreRegistry, TestRegistry, require_capability
+registry = TestRegistry(run_event_stores=True, document_converters=True)
+require_capability(registry, RunEventStoreRegistry).run_event_store("demo", str)
+require_capability(registry, DocumentConverterRegistry).document_converter("demo", [".hwp"], str)
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-c", script, str(package)], check=True)
 
 
 def test_extension_service_contract_is_public_and_defaults_to_noop():

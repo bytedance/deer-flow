@@ -3,7 +3,9 @@
 import errno
 import json
 import multiprocessing
+import os
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,15 +24,6 @@ def configure(cache, source):
     scope = module["main"].__globals__
     scope["CACHE_DIR"] = str(cache)
 
-    def load_csv(con, files):
-        # Replace load_files dispatch with production CSV loading, avoiding the
-        # optional INSTALL spatial setup. Cache, SQL and filesystem stay real.
-        tables = {}
-        for path in files:
-            scope["_load_csv"](con, path, tables)
-        return tables
-
-    scope["load_files"] = load_csv
     sys.argv = [str(SCRIPT), "--files", str(source), "--action", "inspect"]
     return scope
 
@@ -124,6 +117,83 @@ def test_failed_loader_leaves_no_database_for_retry(tmp_path, input_file):
     with pytest.raises(RuntimeError, match="loader interrupted"):
         scope["main"]()
     assert list(cache.rglob("*.duckdb")) == []
+
+
+@pytest.mark.parametrize(
+    "bad_name, bad_data, diagnostic",
+    [
+        ("second.csv", b"\xff\xfe\x00\x00\xff", "Failed to load CSV"),
+        (
+            "second.csv",
+            "城市\n北京\n".encode("gbk"),
+            'not valid UTF-8. Convert it to UTF-8 (for example, save it as "CSV UTF-8"',
+        ),
+        (
+            "second.csv",
+            "value\n13\n".encode("utf-8-sig") + b"\xff\n",
+            "not valid UTF-8. Convert it to UTF-8",
+        ),
+        # Valid UTF-8 rejected beyond the sniffer sample keeps DuckDB's reason.
+        (
+            "second.csv",
+            b"value\n" + b"1\n" * 20481 + b"2,3\n",
+            "csv': Invalid Input Error: CSV Error on Line: ",
+        ),
+        ("second.csv", None, "File not found"),
+        ("second.txt", b"value\n13\n", "Unsupported file format"),
+    ],
+)
+def test_cli_does_not_publish_partial_input(
+    tmp_path, input_file, bad_name, bad_data, diagnostic
+):
+    second = tmp_path / bad_name
+    if bad_data is not None:
+        second.write_bytes(bad_data)
+    export = tmp_path / "result.csv"
+    env = {**os.environ, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(tmp_path))}
+
+    def query(path, sql):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--files",
+                str(input_file),
+                str(path),
+                "--action",
+                "query",
+                "--sql",
+                sql,
+                "--output-file",
+                str(export),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    failed = query(second, "SELECT SUM(value) AS total FROM report")
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert diagnostic in failed.stderr
+    assert bad_name in failed.stderr
+    assert not export.exists()
+    generations = tmp_path / ".data-analysis-cache" / "generations-v1"
+    assert not list(generations.iterdir())
+
+    second = tmp_path / "second.csv"
+    second.write_bytes("value\n13\n".encode("utf-8-sig"))
+    sql = "SELECT (SELECT SUM(value) FROM report) + (SELECT SUM(value) FROM second) AS total"
+    rebuilt = query(second, sql)
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    assert export.read_text(encoding="utf-8").splitlines() == ["total", "20"]
+    cache_manifest, cached = manifest(generations)
+    warm = query(second, sql)
+    assert warm.returncode == 0, warm.stderr
+    assert "Cache hit!" in warm.stderr
+    assert manifest(generations) == (cache_manifest, cached)
+    assert export.read_text(encoding="utf-8").splitlines() == ["total", "20"]
 
 
 def publication_worker(cache, source, published, release, results):
@@ -272,7 +342,7 @@ def test_simultaneous_cold_processes_publish_complete_generations(tmp_path, inpu
         ]
         scope = configure(cache, input_file)
         scope["load_files"] = lambda *_: pytest.fail("published cache must be reusable")
-        with scope["open_analysis_cache"]([str(input_file)]) as (con, tables):
+        with scope["open_analysis_cache"]([str(input_file)]) as (con, tables, _):
             assert con.execute('SELECT value FROM "report"').fetchall() == [(7,)]
             assert tables == {"report": "report"}
     finally:
@@ -321,7 +391,7 @@ def test_inconsistent_manifest_rebuilds_without_redirecting_sources(
         return loader(con, paths)
 
     scope["load_files"] = record_load
-    with scope["open_analysis_cache"](files) as (con, tables):
+    with scope["open_analysis_cache"](files) as (con, tables, _):
         assert tables == {"report": "report", "report_1": "report_1"}
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
         assert con.execute("SELECT value FROM report_1").fetchall() == [(99,)]
@@ -331,11 +401,11 @@ def test_inconsistent_manifest_rebuilds_without_redirecting_sources(
 def test_reader_keeps_old_generation_during_repair(tmp_path, input_file):
     cache = tmp_path / "cache"
     scope = configure(cache, input_file)
-    with scope["open_analysis_cache"]([str(input_file)]) as (old, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (old, _, _):
         path, data = manifest(cache)
         data["format"] = 0
         path.write_text(json.dumps(data), encoding="utf-8")
-        with scope["open_analysis_cache"]([str(input_file)]) as (new, tables):
+        with scope["open_analysis_cache"]([str(input_file)]) as (new, tables, _):
             assert new.execute('SELECT value FROM "report"').fetchall() == [(7,)]
             assert tables == {"report": "report"}
             assert old.execute('SELECT value FROM "report"').fetchall() == [(7,)]
@@ -380,7 +450,7 @@ def test_missing_or_corrupt_database_is_rebuilt(tmp_path, input_file, damage):
     else:
         path.write_bytes(b"not a database")
     scope["main"]()
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute('SELECT value FROM "report"').fetchall() == [(7,)]
 
 
@@ -425,7 +495,7 @@ def test_manifest_preparation_failure_cleans_private_generation(
     assert error.value.errno == errno.ENOSPC
     assert list((cache / "generations-v1").iterdir()) == []
 
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
 
 
@@ -469,7 +539,7 @@ def test_failed_replacement_retries_remove_private_generations(tmp_path, input_f
         assert list(root.iterdir()) == [manifest_path]
 
     manifest_path.rmdir()
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]
 
 
@@ -519,5 +589,5 @@ def test_interruption_after_replace_keeps_published_generation(
     scope["load_files"] = lambda *_: pytest.fail(
         "a published generation must remain readable"
     )
-    with scope["open_analysis_cache"]([str(input_file)]) as (con, _):
+    with scope["open_analysis_cache"]([str(input_file)]) as (con, _, _):
         assert con.execute("SELECT value FROM report").fetchall() == [(7,)]

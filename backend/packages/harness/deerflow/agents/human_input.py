@@ -84,7 +84,7 @@ def _message_type(message: Any) -> str | None:
     return msg_type if isinstance(msg_type, str) else None
 
 
-def extract_unanswered_human_input_request(messages: Sequence[Any] | None) -> dict[str, str] | None:
+def extract_unanswered_human_input_request(messages: Sequence[Any] | None, *, include_details: bool = False) -> dict[str, Any] | None:
     """Return the trailing unanswered ``human_input_request`` from *messages*, or ``None``.
 
     ``ask_clarification`` and structured human-input tool interrupts place the
@@ -117,6 +117,7 @@ def extract_unanswered_human_input_request(messages: Sequence[Any] | None) -> di
         question = _non_empty_string(human_input.get("question")) or ""
         source = _non_empty_string(human_input.get("source")) or "ask_clarification"
         return {
+            **(human_input if include_details else {}),
             "kind": "human_input_request",
             "request_id": request_id or "human_input_request",
             "question": question,

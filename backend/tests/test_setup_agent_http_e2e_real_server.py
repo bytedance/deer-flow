@@ -54,19 +54,8 @@ def _build_fake_create_chat_model(agent_name: str):
 
 
 @pytest.fixture
-def isolated_deer_flow_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Stand up an isolated DeerFlow data root + config under tmp_path.
-
-    - Sets ``DEER_FLOW_HOME`` so paths land under tmp_path, not the real
-      ``.deer-flow`` directory.
-    - Stages a copy of the project's ``config.yaml`` (or ``config.example.yaml``
-      on a fresh CI checkout where ``config.yaml`` is gitignored) and pins
-      ``DEER_FLOW_CONFIG_PATH`` to it, so lifespan boot doesn't depend on the
-      developer's local config layout.
-    - Sets a placeholder OPENAI_API_KEY because the config has
-      ``$OPENAI_API_KEY`` that gets resolved at parse time; the LLM itself is
-      mocked, so any non-empty value works.
-    """
+def isolated_deer_flow_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_extensions_config: Path):
+    """Start the Gateway with a private runtime home, minimal YAML and empty extensions."""
     home = tmp_path / "deer-flow-home"
     home.mkdir()
     monkeypatch.setenv("DEER_FLOW_HOME", str(home))
@@ -79,7 +68,7 @@ def isolated_deer_flow_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # AppConfig validation would reject it). Write a minimal, self-sufficient
     # config to tmp_path and pin ``DEER_FLOW_CONFIG_PATH`` to it.
     staged_config = tmp_path / "config.yaml"
-    staged_config.write_text(_MINIMAL_CONFIG_YAML, encoding="utf-8")
+    staged_config.write_text(_MINIMAL_CONFIG_YAML, encoding="utf-8", newline="\n")
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(staged_config))
 
     return home
@@ -110,25 +99,7 @@ database:
 
 
 def _reset_process_singletons(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reset every process-wide cache that would survive across tests.
-
-    This fixture stands up a full FastAPI app + sqlite DB + LangGraph runtime
-    inside ``tmp_path``. To get true per-test isolation we have to invalidate
-    a handful of module-level caches that production normally never resets,
-    so they pick up our test-only ``DEER_FLOW_HOME`` and sqlite path:
-
-    - ``deerflow.config.app_config`` caches the parsed ``config.yaml``.
-    - ``deerflow.config.paths`` caches the ``Paths`` singleton derived from
-      ``DEER_FLOW_HOME`` at first access.
-    - ``deerflow.persistence.engine`` caches the SQLAlchemy engine and
-      session factory after the first call to ``init_engine_from_config``.
-
-    ``raising=False`` keeps the fixture resilient if upstream renames or
-    drops one of these attributes — the test will simply skip that reset
-    instead of failing with a confusing AttributeError, and the next test
-    to call ``get_app_config()``/``get_paths()`` will surface the real
-    incompatibility loudly.
-    """
+    """Use the staged config, home and SQLite engine, then restore the previous bindings."""
     from deerflow.config import app_config as app_config_module
     from deerflow.config import paths as paths_module
     from deerflow.persistence import engine as engine_module
@@ -137,11 +108,15 @@ def _reset_process_singletons(monkeypatch: pytest.MonkeyPatch) -> None:
         (app_config_module, "_app_config"),
         (app_config_module, "_app_config_path"),
         (app_config_module, "_app_config_mtime"),
-        (paths_module, "_paths_singleton"),
+        (app_config_module, "_app_config_signature"),
+        (app_config_module, "_app_config_source"),
+        (app_config_module, "_app_config_extensions_source"),
+        (paths_module, "_paths"),
         (engine_module, "_engine"),
         (engine_module, "_session_factory"),
     ):
-        monkeypatch.setattr(module, attr, None, raising=False)
+        monkeypatch.setattr(module, attr, None)
+    monkeypatch.setattr(app_config_module, "_app_config_is_custom", False)
 
 
 @pytest.fixture
@@ -188,7 +163,9 @@ def _drain_stream(response, *, timeout: float = 30.0, max_bytes: int = 4 * 1024 
             break
         if _time.monotonic() >= deadline:
             break
-    return body.decode("utf-8", errors="replace")
+    transcript = body.decode("utf-8", errors="replace")
+    assert "event: error" not in transcript.splitlines(), transcript[-2000:]
+    return transcript
 
 
 def _wait_for_file(path: Path, *, timeout: float = 10.0) -> bool:
@@ -324,3 +301,55 @@ def test_real_http_create_agent_lands_in_authenticated_user_dir(
 
         # The smoking-gun assertion: the agent must NOT have landed in default/
         assert not default_dir.exists(), f"REGRESSION: agent landed under users/default/{agent_name} instead of the authenticated user. Default-dir contents: {list(default_dir.rglob('*')) if default_dir.exists() else 'n/a'}"
+
+
+@pytest.mark.no_auto_user
+def test_real_http_only_an_admin_can_replace_the_default_agent_soul(
+    isolated_app: Any,
+    isolated_deer_flow_home: Path,
+):
+    """A bootstrap run without ``agent_name`` makes setup_agent write the
+    shared ``{base_dir}/SOUL.md`` that every user's default agent reads. A
+    regular user's request is refused before a run starts; the admin's lands."""
+    import uuid as _uuid
+
+    from starlette.testclient import TestClient
+
+    global_soul = isolated_deer_flow_home / "SOUL.md"
+
+    def bootstrap_default_agent(client: Any) -> tuple[int, str]:
+        csrf_token = client.cookies.get("csrf_token")
+        thread_id = str(_uuid.uuid4())
+        created = client.post("/api/threads", json={"thread_id": thread_id, "metadata": {}}, headers={"X-CSRF-Token": csrf_token})
+        assert created.status_code == 200, created.text
+        body = {
+            "assistant_id": "lead_agent",
+            "input": {"messages": [{"role": "user", "content": "Set up the default agent."}]},
+            "context": {"is_bootstrap": True, "mode": "flash"},
+            "stream_mode": ["values"],
+        }
+        with client.stream("POST", f"/api/threads/{thread_id}/runs/stream", json=body, headers={"X-CSRF-Token": csrf_token}) as resp:
+            return resp.status_code, _drain_stream(resp)
+
+    with (
+        patch("deerflow.agents.lead_agent.agent.create_chat_model", new=_build_fake_create_chat_model("the default agent")),
+        TestClient(isolated_app) as client,
+    ):
+        admin = client.post("/api/v1/auth/initialize", json={"email": "admin@example.com", "password": "very-strong-password-123"})
+        assert admin.status_code == 201, admin.text
+        admin_cookies = dict(client.cookies)
+
+        client.cookies.clear()
+        user = client.post("/api/v1/auth/register", json={"email": "member@example.com", "password": "very-strong-password-123"})
+        assert user.status_code == 201, user.text
+        assert user.json()["system_role"] == "user"
+        status, text = bootstrap_default_agent(client)
+        assert status == 403, text
+        assert not global_soul.exists()
+
+        client.cookies.clear()
+        client.cookies.update(admin_cookies)
+        status, text = bootstrap_default_agent(client)
+        assert status == 200, text
+        assert _wait_for_file(global_soul, timeout=15.0)
+        assert "the default agent" in global_soul.read_text()

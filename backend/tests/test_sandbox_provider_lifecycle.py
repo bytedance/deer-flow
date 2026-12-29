@@ -17,8 +17,32 @@ from unittest.mock import Mock
 import pytest
 
 import deerflow.sandbox.sandbox_provider as sandbox_provider
+from deerflow.community.boxd_sandbox import BoxdSandboxProvider
+from deerflow.community.boxlite import BoxliteProvider
+from deerflow.community.e2b_sandbox import E2BSandboxProvider
+from deerflow.community.opensandbox import OpenSandboxProvider
+from deerflow.community.tenki import TenkiSandboxProvider
+from deerflow.community.vefaas_sandbox import VeFaaSSandboxProvider
+from deerflow.sandbox.local import LocalSandboxProvider
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_type", [LocalSandboxProvider, BoxdSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, TenkiSandboxProvider, VeFaaSSandboxProvider])
+async def test_legacy_provider_explicitly_rejects_instance_api(provider_type):
+    provider = provider_type.__new__(provider_type)
+    ref = SandboxInstanceRef("sandbox", Mock(spec=Sandbox))
+    assert not supports_instance_recovery(provider)
+    with pytest.raises(NotImplementedError):
+        provider.acquire_instance("thread", user_id="user")
+    with pytest.raises(NotImplementedError):
+        await provider.acquire_instance_async("thread", user_id="user")
+    with pytest.raises(NotImplementedError):
+        provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+    with pytest.raises(NotImplementedError):
+        provider.release_instance(ref)
 
 
 class SlowSandboxProvider(SandboxProvider):
@@ -71,7 +95,7 @@ class ShutdownSandboxProvider(SlowSandboxProvider):
 
 
 class _SandboxConfig:
-    use = "SlowSandboxProvider"
+    use = "tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"
 
 
 class _AppConfig:
@@ -301,16 +325,18 @@ def test_failed_shutdown_remains_reachable_with_its_execution_manager():
 
     provider = ShutdownSandboxProvider()
     provider.shutdown = Mock(side_effect=[RuntimeError("cleanup failed"), None])
-    sandbox_provider.set_sandbox_provider(provider)
+    sandbox_provider.set_sandbox_provider(provider, factory_path="acme.mod:ShutdownProvider")
     manager = get_sandbox_lease_manager(provider)
     try:
         with pytest.raises(RuntimeError, match="cleanup failed"):
             sandbox_provider.shutdown_sandbox_provider()
         assert sandbox_provider.get_initialized_sandbox_provider() is provider
+        assert sandbox_provider.get_initialized_sandbox_provider_with_factory() == (provider, "acme.mod:ShutdownProvider")
         assert get_sandbox_lease_manager(provider) is manager
         sandbox_provider.shutdown_sandbox_provider()
         assert provider.shutdown.call_count == 2
         assert sandbox_provider.get_initialized_sandbox_provider() is None
+        assert sandbox_provider.get_initialized_sandbox_provider_with_factory() == (None, None)
     finally:
         sandbox_provider.reset_sandbox_provider()
 
@@ -321,15 +347,16 @@ def test_failed_shutdown_does_not_replace_a_concurrently_installed_provider():
     old, replacement = ShutdownSandboxProvider(), ShutdownSandboxProvider()
 
     def stop():
-        sandbox_provider.set_sandbox_provider(replacement)
+        sandbox_provider.set_sandbox_provider(replacement, factory_path="acme.mod:ReplacementProvider")
         raise RuntimeError("old cleanup failed")
 
     old.shutdown = Mock(side_effect=stop)
-    sandbox_provider.set_sandbox_provider(old)
+    sandbox_provider.set_sandbox_provider(old, factory_path="acme.mod:OldProvider")
     try:
         with pytest.raises(RuntimeError, match="old cleanup failed"):
             sandbox_provider.shutdown_sandbox_provider()
         assert sandbox_provider.get_initialized_sandbox_provider() is replacement
+        assert sandbox_provider.get_initialized_sandbox_provider_with_factory() == (replacement, "acme.mod:ReplacementProvider")
     finally:
         sandbox_provider.reset_sandbox_provider()
         discard_sandbox_lease_manager(old)
@@ -345,3 +372,31 @@ def test_sandbox_shutdown_ownership_nests_and_is_released_on_error():
                 raise RuntimeError("startup failed")
         assert sandbox_provider.host_owns_sandbox_shutdown() is True
     assert sandbox_provider.host_owns_sandbox_shutdown() is False
+
+
+def test_get_sandbox_provider_resolves_local_short_id(monkeypatch):
+    sandbox_provider.reset_sandbox_provider()
+    monkeypatch.setattr(
+        sandbox_provider,
+        "get_app_config",
+        lambda: type("_Cfg", (), {"sandbox": type("_Sb", (), {"use": "local"})()})(),
+    )
+    try:
+        provider = sandbox_provider.get_sandbox_provider()
+        assert isinstance(provider, LocalSandboxProvider)
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_get_sandbox_provider_rejects_unknown_short_id(monkeypatch):
+    sandbox_provider.reset_sandbox_provider()
+    monkeypatch.setattr(
+        sandbox_provider,
+        "get_app_config",
+        lambda: type("_Cfg", (), {"sandbox": type("_Sb", (), {"use": "does-not-exist"})()})(),
+    )
+    try:
+        with pytest.raises(ValueError, match="Unknown sandbox provider"):
+            sandbox_provider.get_sandbox_provider()
+    finally:
+        sandbox_provider.reset_sandbox_provider()

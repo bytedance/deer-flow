@@ -1,0 +1,213 @@
+name: Maintain backend test durations
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Open a draft refresh PR from main after measuring
+        type: boolean
+        default: false
+
+concurrency:
+  group: backend-test-durations
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'bytedance/deer-flow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      refresh: ${{ steps.check.outputs.refresh }}
+      shards: ${{ steps.check.outputs.shards }}
+    services: &services
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: deerflow
+          POSTGRES_PASSWORD: deerflow
+          POSTGRES_DB: deerflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env: &database
+      TEST_POSTGRES_URI: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+    steps:
+      - name: Checkout with baseline history
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - &uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.1'
+      - &install
+        name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --locked --group dev --extra postgres
+      - name: Collect the offline suite independently of the workers
+        working-directory: backend
+        env: &test-env
+          DEERFLOW_TEST_WORKFLOW_POSTGRES: ${{ env.TEST_POSTGRES_URI }}
+          DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
+          DEERFLOW_TEST_HELM_POSTGRES: '1'
+        run: make test-shard-manifest MANIFEST="$RUNNER_TEMP/manifest.json"
+      - name: Check timing coverage, age and recent test steps
+        id: check
+        working-directory: backend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.publish }}" == true ]]; then
+            pending=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --limit 1000 --json headRefName,isCrossRepository \
+              --jq 'any(.[]; .isCrossRepository == false and (.headRefName | startswith("ci/backend-test-durations-")))')
+            if [[ "$pending" == true ]]; then
+              echo 'A refresh PR is already open.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          python scripts/shard_durations.py check "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.refresh == 'true'
+        with:
+          name: timing-manifest
+          path: ${{ runner.temp }}/manifest.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  measure:
+    needs: plan
+    if: needs.plan.outputs.refresh == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    services: *services
+    env: *database
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *python
+      - *uv
+      - *install
+      - name: Record one successful sample against a private baseline
+        working-directory: backend
+        env: *test-env
+        run: |
+          make test-shard-sample GROUP=${{ matrix.shard }} \
+            SAMPLE_FILE="$RUNNER_TEMP/sample-${{ matrix.sample }}-${{ matrix.shard }}.json"
+          git diff --exit-code -- .test_durations
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timing-${{ matrix.sample }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/sample-${{ matrix.sample }}-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  combine:
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *python
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: timing-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/samples
+      - name: Validate every partition, take medians and simulate the new split
+        shell: bash
+        run: |
+          python backend/scripts/shard_durations.py combine "$RUNNER_TEMP/samples" | tee "$RUNNER_TEMP/samples/report.md"
+          measured=$(git rev-parse HEAD)
+          echo "Measured on $measured in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." >> "$RUNNER_TEMP/samples/report.md"
+          cat "$RUNNER_TEMP/samples/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-durations
+          path: |
+            ${{ runner.temp }}/samples/durations.json
+            ${{ runner.temp }}/samples/report.md
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: combine
+    if: github.repository == 'bytedance/deer-flow' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-durations
+          path: ${{ runner.temp }}/candidate
+      - name: Propose only the validated timing file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags --depth=1 origin main
+          measured=$(git rev-parse HEAD)
+          current=$(git rev-parse FETCH_HEAD)
+          if [[ "$current" != "$measured" ]]; then
+            echo "Measured $measured, but main is now at $current. Start a new workflow run on main to publish." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/candidate/durations.json" backend/.test_durations
+          if git diff --quiet -- backend/.test_durations; then
+            echo 'No baseline changes.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          title='ci: refresh backend shard timings'
+          branch="ci/backend-test-durations-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "$title" -- backend/.test_durations
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --draft --title "$title" --body-file "$RUNNER_TEMP/candidate/report.md"

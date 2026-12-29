@@ -7,6 +7,7 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_max_results import DEFAULT_MAX_RESULTS, coerce_max_results
 from deerflow.community.search_time_range import DDGS_TIMELIMIT_BY_TIME_RANGE, SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url
@@ -192,16 +193,24 @@ def web_search_tool(
         time_range: Optional relative publication/update window. Use only when the request requires recent results.
     """
     config = get_app_config().get_tool_config("web_search")
+    extra = config.model_extra if config is not None else {}
     region = DEFAULT_REGION
     safesearch = DEFAULT_SAFESEARCH
     backend = DEFAULT_BACKEND
 
     if config is not None:
         # Override tool call defaults from config if set.
-        max_results = config.model_extra.get("max_results", max_results)
-        region = config.model_extra.get("region", region)
-        safesearch = config.model_extra.get("safesearch", safesearch)
-        backend = config.model_extra.get("backend", backend)
+        max_results = extra.get("max_results", max_results)
+        region = extra.get("region", region)
+        safesearch = extra.get("safesearch", safesearch)
+        backend = extra.get("backend", backend)
+
+    try:
+        include = domain_list(extra, "include_domains")
+        exclude = domain_list(extra, "exclude_domains")
+    except ValueError as exc:
+        logger.error("Invalid DuckDuckGo domain filters: %s", exc)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False)
 
     try:
         results = _search_text(
@@ -216,8 +225,11 @@ def web_search_tool(
         logger.error("DuckDuckGo search failed: %s", e)
         return json.dumps({"error": f"DuckDuckGo search failed: {e}", "query": query}, ensure_ascii=False)
 
-    if not results:
+    if not results and not (include or exclude):
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+
+    if include or exclude:
+        results = [r for r in results if matches_domain_scope(r.get("href", r.get("link")), include, exclude)]
 
     normalized_results = [
         {

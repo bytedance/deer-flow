@@ -29,6 +29,7 @@ from app.gateway.deps import (
     langgraph_runtime,
 )
 from app.gateway.routers.browser import _browser_tools_enabled
+from deerflow.config.checkpointer_config import CheckpointerConfig
 from deerflow.config.credentials_key import CREDENTIALS_KEY_ENV_VAR, GENERATE_KEY_COMMAND
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.deployment_config import MULTI_INSTANCE_ENV_VAR, DeploymentConfig, multi_instance_declaration
@@ -70,6 +71,23 @@ def _cluster_ready(**overrides):
     kwargs = dict(heartbeat_enabled=True, stream_bridge_type="redis")
     kwargs.update(overrides)
     return _config_with_backend("postgres", **kwargs)
+
+
+@pytest.mark.anyio
+async def test_checkpoint_schema_mismatch_stops_before_engine_start() -> None:
+    config = _config_with_backend("postgres", heartbeat_enabled=True)
+    config.database = DatabaseConfig(backend="postgres", postgres_url="postgresql://user:pass@localhost/app", postgres_schema="runs")
+    config.checkpointer = CheckpointerConfig(
+        type="postgres",
+        connection_string="postgresql://user:pass@localhost/app",
+        postgres_schema="checkpoints",
+    )
+    init_engine = AsyncMock()
+    with patch("deerflow.persistence.engine.init_engine_from_config", init_engine):
+        with pytest.raises(SystemExit, match="schema"):
+            async with langgraph_runtime(FastAPI(), config):
+                pass
+    init_engine.assert_not_awaited()
 
 
 @pytest.fixture(autouse=True)
@@ -1211,3 +1229,15 @@ def test_gate_doubles_without_channel_attributes_still_pass(monkeypatch):
     """The existing SimpleNamespace doubles carry neither model_extra nor channel_connections."""
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
     _enforce_postgres_for_multi_worker(_cluster_ready())
+
+
+def test_multi_process_refuses_enabled_computer_use(monkeypatch):
+    """Computer Use sessions and leases are process-local and refused under multi-worker deployments."""
+    from deerflow.config.computer_use_config import ComputerUseConfig
+
+    monkeypatch.setenv("GATEWAY_WORKERS", "2")
+    config = _cluster_ready()
+    config.computer_use = ComputerUseConfig(enabled=True)
+    with pytest.raises(SystemExit) as exc_info:
+        _enforce_postgres_for_multi_worker(config)
+    assert "computer_use" in str(exc_info.value)

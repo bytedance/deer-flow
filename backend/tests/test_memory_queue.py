@@ -509,3 +509,303 @@ def test_cancel_by_agent_does_not_touch_in_flight_batch() -> None:
         judge=True,
     )
     mock_updater.update_memory.assert_called_once()
+
+
+def test_flush_sync_waits_for_rearmed_worker_that_races_shutdown_drain() -> None:
+    """flush_sync must join a re-armed worker that claims queued work while it
+    is still waiting for the previous in-flight worker to exit."""
+    processed: list[str] = []
+    item1_entered = threading.Event()
+    item2_entered = threading.Event()
+    release_item1 = threading.Event()
+    release_item2 = threading.Event()
+
+    mock_updater = MagicMock()
+
+    def _update_memory(*, thread_id: str, **_kwargs) -> bool:
+        if thread_id == "thread-1":
+            item1_entered.set()
+            release_item1.wait(timeout=5.0)
+            processed.append("thread-1")
+            return True
+        if thread_id == "thread-2":
+            item2_entered.set()
+            release_item2.wait(timeout=5.0)
+            processed.append("thread-2")
+            return True
+        return True
+
+    mock_updater.update_memory.side_effect = _update_memory
+    queue = _queue(mock_updater)
+
+    orig_process = queue._process_queue
+    process_calls = 0
+    process_calls_lock = threading.Lock()
+
+    def _wrapped_process_queue(*args, **kwargs) -> None:
+        nonlocal process_calls
+        with process_calls_lock:
+            process_calls += 1
+            is_first_call = process_calls == 1
+        orig_process(*args, **kwargs)
+        if is_first_call:
+            # Keep worker-1 alive until worker-2 has claimed item2, so flush_sync's
+            # join of worker-1 unblocks with _processing already True.
+            item2_entered.wait(timeout=2.0)
+
+    queue._process_queue = _wrapped_process_queue
+
+    flush_thread: threading.Thread | None = None
+    worker_1: threading.Thread | None = None
+    release_timer: threading.Timer | None = None
+    result: dict[str, bool] = {}
+
+    def _run_flush() -> None:
+        result["ok"] = queue.flush_sync(timeout=2.0)
+
+    try:
+        queue.add_nowait(thread_id="thread-1", messages=["turn-1"])
+        assert item1_entered.wait(timeout=2.0)
+
+        worker_1 = queue._processing_thread
+        assert worker_1 is not None
+        flush_joined_worker1 = threading.Event()
+        orig_join = worker_1.join
+
+        def _wrapped_join(timeout: float | None = None) -> None:
+            flush_joined_worker1.set()
+            orig_join(timeout=timeout)
+
+        worker_1.join = _wrapped_join
+
+        queue.add_nowait(thread_id="thread-2", messages=["pre-compaction"])
+
+        flush_thread = threading.Thread(target=_run_flush, name="test-flush-sync", daemon=True)
+        flush_thread.start()
+        assert flush_joined_worker1.wait(timeout=2.0)
+
+        release_item1.set()
+        assert item2_entered.wait(timeout=2.0)
+        release_timer = threading.Timer(0.1, release_item2.set)
+        release_timer.daemon = True
+        release_timer.start()
+
+        flush_thread.join(timeout=5.0)
+        assert not flush_thread.is_alive()
+        assert result.get("ok") is True
+        assert processed == ["thread-1", "thread-2"]
+        assert queue.pending_count == 0
+        assert queue.is_processing is False
+    finally:
+        if release_timer is not None:
+            release_timer.cancel()
+        release_item1.set()
+        release_item2.set()
+        if flush_thread is not None:
+            flush_thread.join(timeout=5.0)
+        if worker_1 is not None:
+            worker_1.join(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            active = queue._processing_thread
+            if active is None or active is threading.current_thread():
+                break
+            active.join(timeout=0.1)
+        queue.clear()
+
+
+def test_flush_sync_drains_items_arriving_during_shutdown_flush() -> None:
+    """Items that arrive while a shutdown drain is running must not be left
+    behind with a debounce timer armed."""
+    processed: list[str] = []
+    mock_updater = MagicMock()
+    queue = _queue(mock_updater)
+
+    def _update_memory(*, thread_id: str, **_kwargs) -> bool:
+        processed.append(thread_id)
+        if thread_id == "thread-1":
+            queue.add(thread_id="thread-2", messages=["late-arrival"])
+        return True
+
+    mock_updater.update_memory.side_effect = _update_memory
+    queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
+
+    try:
+        completed = queue.flush_sync(timeout=2.0)
+        assert completed is True
+        assert processed == ["thread-1", "thread-2"]
+        assert queue.pending_count == 0
+        assert queue.is_processing is False
+    finally:
+        queue.clear()
+
+
+def test_flush_sync_enforces_timeout_without_false_positive_on_followup() -> None:
+    """flush_sync must loop to drain a follow-up item but still honor the hard
+    timeout instead of reporting success while that item is still in flight."""
+    item1_done = threading.Event()
+    item2_started = threading.Event()
+    release_item2 = threading.Event()
+    mock_updater = MagicMock()
+    queue = _queue(mock_updater)
+
+    def _update_memory(*, thread_id: str, **_kwargs) -> bool:
+        if thread_id == "thread-1":
+            queue.add(thread_id="thread-2", messages=["slow-followup"])
+            item1_done.set()
+            return True
+        if thread_id == "thread-2":
+            item2_started.set()
+            release_item2.wait(timeout=5.0)
+            return True
+        return True
+
+    mock_updater.update_memory.side_effect = _update_memory
+    queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
+
+    timeout = 5.0
+    start_now = 100.0
+    deadline = start_now + timeout
+    spawned: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    class _HookedThread(real_thread):
+        def start(self) -> None:
+            # Decide before spawning: worker-1 can finish item-1 and set
+            # item1_done before this frame resumes on another core.
+            is_followup = self.name == "memory-shutdown-flush" and item1_done.is_set()
+            super().start()
+            spawned.append(self)
+            if is_followup:
+                # Park the follow-up drain until item-2 is actually in flight,
+                # then expire the deadline so done.wait(0.0) returns immediately.
+                assert item2_started.wait(timeout=5.0)
+                clock.return_value = deadline + 1.0
+
+    try:
+        with (
+            patch(_QUEUE_MODULE + ".time.monotonic", return_value=start_now) as clock,
+            patch(_QUEUE_MODULE + ".threading.Thread", _HookedThread),
+        ):
+            completed = queue.flush_sync(timeout=timeout)
+        assert item2_started.is_set() is True
+        assert completed is False
+    finally:
+        release_item2.set()
+        queue.flush_sync(timeout=timeout)
+        for worker in spawned:
+            worker.join(timeout=5.0)
+        queue.clear()
+
+
+def test_flush_sync_preserves_pending_timer_when_budget_expires_before_followup() -> None:
+    """If the shutdown budget expires as the first flush finishes, flush_sync
+    must leave the late arrival's re-armed debounce timer armed instead of
+    cancelling it and returning False with no worker or timer left."""
+    processed: list[str] = []
+    mock_updater = MagicMock()
+    queue = _queue(mock_updater)
+
+    def _update_memory(*, thread_id: str, **_kwargs) -> bool:
+        processed.append(thread_id)
+        if thread_id == "thread-1":
+            queue.add(thread_id="thread-2", messages=["late-arrival"])
+        return True
+
+    mock_updater.update_memory.side_effect = _update_memory
+    queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
+
+    timeout = 5.0
+    start_now = 100.0
+    deadline = start_now + timeout
+    created_timer = MagicMock()
+    timer_rearmed = threading.Event()
+    created_timer.start.side_effect = timer_rearmed.set
+
+    real_event = threading.Event
+    clock: MagicMock | None = None
+
+    class _DeadlineAdvancingEvent(real_event):
+        def wait(self, timeout: float | None = None) -> bool:
+            # Advance the clock on the main thread right after the wait
+            # observes completion, so iteration 2 always sees an expired
+            # deadline with no cross-thread race.
+            finished = super().wait(timeout=timeout)
+            if finished and timer_rearmed.is_set() and clock is not None:
+                clock.return_value = deadline + 1.0
+            return finished
+
+    spawned: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    class _RecordingThread(real_thread):
+        def start(self) -> None:
+            super().start()
+            spawned.append(self)
+
+    try:
+        with (
+            patch(_QUEUE_MODULE + ".time.monotonic", return_value=start_now) as mock_clock,
+            patch(_QUEUE_MODULE + ".threading.Timer", return_value=created_timer),
+            patch(_QUEUE_MODULE + ".threading.Event", _DeadlineAdvancingEvent),
+            patch(_QUEUE_MODULE + ".threading.Thread", _RecordingThread),
+        ):
+            clock = mock_clock
+            completed = queue.flush_sync(timeout=timeout)
+
+        assert completed is False
+        assert processed == ["thread-1"]
+        assert queue.pending_count == 1
+        assert queue._timer is created_timer
+        created_timer.cancel.assert_not_called()
+    finally:
+        for worker in spawned:
+            worker.join(timeout=5.0)
+        queue.clear()
+
+
+def test_add_nowait_and_flush_nowait_defer_without_spawning_timer_while_processing() -> None:
+    """While a worker is active, add_nowait and flush_nowait must defer to it
+    instead of spawning a redundant 0-delay timer thread."""
+    processed: list[str] = []
+    mock_updater = MagicMock()
+    queue = _queue(mock_updater)
+    queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
+    created_timer = MagicMock()
+    observations: dict[str, object] = {}
+
+    with patch(_QUEUE_MODULE + ".threading.Timer", return_value=created_timer) as timer_cls:
+
+        def _update_memory(*, thread_id: str, **_kwargs) -> bool:
+            processed.append(thread_id)
+            if thread_id == "thread-1":
+                observations["processing_during_thread1"] = queue._processing
+                queue.add_nowait(thread_id="thread-2", messages=["pre-compaction"])
+                observations["timer_calls_after_add_nowait"] = timer_cls.call_count
+                observations["reprocess_after_add_nowait"] = queue._reprocess_pending
+
+                queue._reprocess_pending = False
+                queue.flush_nowait()
+                observations["timer_calls_after_flush_nowait"] = timer_cls.call_count
+                observations["reprocess_after_flush_nowait"] = queue._reprocess_pending
+            return True
+
+        mock_updater.update_memory.side_effect = _update_memory
+
+        queue._process_queue()
+
+        # _process_queue swallows updater exceptions, so assert what the
+        # callback observed only after it returns.
+        assert observations["processing_during_thread1"] is True
+        assert observations["timer_calls_after_add_nowait"] == 0
+        assert observations["reprocess_after_add_nowait"] is True
+        assert observations["timer_calls_after_flush_nowait"] == 0
+        assert observations["reprocess_after_flush_nowait"] is True
+        assert queue._reprocess_pending is False
+        timer_cls.assert_called_once_with(0.05, queue._process_queue)
+        created_timer.start.assert_called_once_with()
+
+        queue._process_queue()
+
+    assert processed == ["thread-1", "thread-2"]
+    assert queue.pending_count == 0

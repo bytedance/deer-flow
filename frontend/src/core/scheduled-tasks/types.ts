@@ -18,10 +18,13 @@ export type ScheduledTask = {
   /** The user's task instructions exactly as stored; never contains the stop rule. */
   prompt: string;
   schedule_type: "once" | "cron" | "interval";
-  schedule_spec: Record<string, unknown>;
+  /** Older persisted rows can contain a non-object JSON value. */
+  schedule_spec: unknown;
   timezone: string;
   status: ScheduledTaskStatus;
   next_run_at: string | null;
+  /** Gateway projections of the stored instants, including their UTC offsets. */
+  local_times?: { next_run_at?: string; end_at?: string; run_at?: string };
   last_run_at: string | null;
   last_run_id: string | null;
   last_thread_id: string | null;
@@ -45,6 +48,12 @@ export type ScheduledTask = {
    * must read this field too (see `isTaskBusy` / `hasActiveRun`).
    */
   active_run_status?: ScheduledTaskActiveRunStatus | null;
+  /** List projection. The latest occurrence, including trials and launch failures. */
+  latest_occurrence_status?: ScheduledTaskRun["status"] | null;
+  /** Creation time of the same occurrence as latest_occurrence_status. */
+  latest_occurrence_created_at?: string | null;
+  /** The same occurrence finished, but its goal could not be checked. */
+  latest_occurrence_goal_check_failed?: boolean;
   created_at: string;
   updated_at: string;
 };
@@ -126,6 +135,7 @@ export type ScheduledTaskTriggerResult = {
 
 /** Optional body of a resume: new safety caps; `null` clears that cap. */
 export type ScheduledTaskRenewal = {
+  expected_updated_at?: string;
   max_runs?: number | null;
   end_at?: string | null;
 };

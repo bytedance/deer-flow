@@ -16,8 +16,10 @@ message history and checkpoints remain unchanged.
 Free-text remote file detection checks the complete URL path for a supported
 file suffix. Query strings and fragments are retained in the reference and do
 not determine its file type; a file-like prefix inside a longer path is not
-registered as a shortened URL. Supported file suffixes are matched without
-case sensitivity. Both URL and sandbox-path text scans strip common trailing
+registered as a shortened URL. Supported file suffixes cover common documents,
+archives, images, audio, and video (including `.webp`, `.mp3`, `.mp4`, `.mov`,
+`.odp`, `.epub`, and macro-enabled Office formats), matched without case
+sensitivity. Both URL and sandbox-path text scans strip common trailing
 ASCII/CJK prose punctuation and closing quotes or brackets. CJK closers paired
 with openers inside the detected reference are preserved, so a numbered glob
 result such as `/mnt/user-data/workspace/项目（归档）` retains its complete name
@@ -25,7 +27,7 @@ through capture, checkpoint persistence and subsequent handle resolution.
 
 ## Durable projection
 
-Artifact handles are projected with working notes and summary history in the hidden HumanMessage data block when `tool_artifacts.enabled` and `inject_model_context` are enabled. Every model-visible artifact label (display name, type, tool name, MIME type) is redacted with the configured PII policy before HTML escaping. Generated handles remain usable and internal `real_ref` values remain unchanged for resolution. Values remain untrusted data. Artifact capture precedes compaction; task continuity and PII redaction retain independent configuration. `inject_tool_artifacts` participates in the middleware release policy fingerprint.
+Artifact handles are projected with working notes and summary history in the hidden HumanMessage data block when `tool_artifacts.enabled` and `inject_model_context` are enabled. Every model-visible artifact label (display name, type, tool name, MIME type) is redacted with the configured PII policy before HTML escaping. Generated handles remain usable and internal `real_ref` values remain unchanged for resolution. Values remain untrusted data. Artifact capture precedes compaction; task continuity and PII redaction retain independent configuration. `inject_tool_artifacts` participates in the middleware release policy fingerprint. Disabling model injection also removes the renderer-owned artifact section from frozen snapshots and retained updates on checkpoint replay; it never rewrites the stored registry, snapshot, update history or handle-resolution references.
 
 ## Delegation scope (MVP)
 

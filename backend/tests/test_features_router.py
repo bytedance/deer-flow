@@ -2,11 +2,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.gateway.deps import get_config
 from app.gateway.routers import features
+from deerflow.config.app_config import AppConfig
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +73,18 @@ def _app_with_config(
     return app
 
 
+@pytest.mark.parametrize(("setting", "enabled"), [("", False), ("sidebar_run_status: false", False), ("sidebar_run_status: true", True)])
+def test_features_reports_sidebar_run_status_opt_in(setting, enabled):
+    config = AppConfig.model_validate(yaml.safe_load(f"sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n{setting}\n"))
+    app = _app_with_config(agents_api_enabled=False)
+    app.dependency_overrides[get_config] = lambda: config
+    with TestClient(app) as client:
+        response = client.get("/api/features")
+    assert response.status_code == 200
+    assert response.json()["sidebar_run_status"] is enabled
+    assert response.json()["thread_activity"]["available"] is False
+
+
 def test_features_reports_agents_api_enabled() -> None:
     with TestClient(_app_with_config(agents_api_enabled=True)) as client:
         response = client.get("/api/features")
@@ -79,6 +93,7 @@ def test_features_reports_agents_api_enabled() -> None:
         "agents_api": {"enabled": True},
         "tool_approval": {"enabled": False, "default_mode": "ask", "allowed_modes": []},
         "run_inputs": False,
+        "sidebar_run_status": False,
         "voice_input": {"enabled": False, "max_audio_bytes": 0, "max_duration_seconds": 0},
         "browser_control": {"enabled": False},
         "mcp_tasks": {"enabled": False},
@@ -105,6 +120,7 @@ def test_features_reports_agents_api_disabled() -> None:
         "agents_api": {"enabled": False},
         "tool_approval": {"enabled": False, "default_mode": "ask", "allowed_modes": []},
         "run_inputs": False,
+        "sidebar_run_status": False,
         "voice_input": {"enabled": False, "max_audio_bytes": 0, "max_duration_seconds": 0},
         "browser_control": {"enabled": False},
         "mcp_tasks": {"enabled": False},
