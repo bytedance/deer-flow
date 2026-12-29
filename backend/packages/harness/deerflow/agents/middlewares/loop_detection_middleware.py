@@ -87,6 +87,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
+from pydantic import TypeAdapter, ValidationError
 
 from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.audit_context import (
@@ -136,6 +137,7 @@ _FILE_WRITE_TOOLS = frozenset({"write_file", "str_replace"})
 _BASH_TOOL_NAMES = frozenset({"bash", "bash_tool"})
 _JITTER_TRACKED_TOOLS = frozenset({"web_search", "web_fetch", "bash", "bash_tool", "grep", "glob"})
 _ERROR_RESULT_HASH = "error"
+_GREP_MATCH_FLAGS = TypeAdapter(tuple[bool, bool])
 
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
@@ -426,7 +428,16 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
     if name in {"grep", "glob"}:
         path = _tool_file_path(tc) or ""
         pattern = str(args.get("pattern") or "")
-        return f"{name}:{path}:{pattern}" if (path or pattern) else None
+        if not path and not pattern:
+            return None
+        if name == "glob":
+            return f"glob:{path}:{pattern}"
+        # Mirror the grep schema's boolean coercion, including serialized "false".
+        try:
+            flags = _GREP_MATCH_FLAGS.validate_python((args.get("literal", False), args.get("case_sensitive", False)))
+        except ValidationError:
+            return None
+        return f"grep:{_stable_args_key((path, pattern, *flags))}"
     return None
 
 
@@ -740,18 +751,23 @@ def _grep_covers_write(call: dict, written_paths: frozenset[str]) -> bool:
 
 
 def _grep_needs_refresh(history: Sequence[_CallObservation], current: _CallObservation, calls: Sequence[dict]) -> bool:
-    """Allow a fresh check only when a matching write intervened since the last search."""
+    """Invalidate a successful search after a matching write, preserving grep errors."""
     if "grep" not in current.tool_names:
         return False
+    matching_write = False
     for entry in reversed(history):
-        # A parallel write in the same repeated batch isn't an intervening edit.
+        # Check the exact batch before its writes. A parallel write cannot
+        # refresh its own batch, and a later write cannot fix an invalid regex.
         if entry.call_hash == current.call_hash:
-            break
+            return matching_write and "grep" not in entry.failed_tools
+        if matching_write:
+            # Keep looking for the result we would invalidate.
+            continue
         if current.target_signature and entry.target_signature == current.target_signature and entry.search_key == current.search_key:
-            break
+            return False
         if entry.settled and entry.written_paths and any(_grep_covers_write(call, entry.written_paths) for call in calls if call.get("name") == "grep"):
-            return True
-    return False
+            matching_write = True
+    return matching_write
 
 
 def _predict_result_hash(
@@ -957,7 +973,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         return {
             "repetition_key": "call_and_result_v1",
             "read_prediction": "refresh_after_successful_write",
-            "grep_prediction": "refresh_after_matching_write",
+            "grep_prediction": "refresh_success_by_match_mode",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
             "window_size": self.window_size,

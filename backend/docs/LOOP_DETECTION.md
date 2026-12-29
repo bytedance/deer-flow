@@ -81,13 +81,17 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    segments and repeated separators are ignored, and consecutive `**`
    segments count as one. The root-only `./*.py` and a different extension
    such as `*.yaml` each count separately.
-   Changing only `max_results` keeps the same search scope. Repeated errors
-   such as an invalid regex still count across filters.
+   A literal search and a regular expression search can match different lines.
+   Each combination of `literal` and `case_sensitive` gets its own check.
+   Both flags default to false. Changing only `max_results` keeps the same
+   search scope.
 
    A successful `write_file` or `str_replace` on the searched file or a
-   matching file under the search root allows a fresh `grep` check. Both
-   exact repetition and argument jitter respect the glob and sandbox ignore
-   rules. A later change to `max_results` alone does not renew that allowance.
+   matching file under the search root allows a fresh check of a previously
+   successful `grep`, including a search that found no matches. Repeated
+   errors such as an invalid regex still count across writes and file filters.
+   Both exact repetition and argument jitter respect the glob and sandbox
+   ignore rules. Changing only `max_results` does not renew the check.
    The detector uses recorded paths without reading files or watching for
    external edits. A successful write may leave file contents unchanged.
 

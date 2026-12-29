@@ -15,7 +15,9 @@ from pydantic import PrivateAttr
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY, ReadBeforeWriteMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadState
 
 
@@ -138,10 +140,15 @@ async def test_reread_near_limit_after_file_edit(tmp_path, async_mode, edit_resu
         assert context["stop_reason"] == "loop_capped"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("directory, vary_limit", [(False, False), (True, False), (True, True)])
-async def test_grep_checks_the_fifth_write_after_four_empty_results(tmp_path, monkeypatch, async_mode, directory, vary_limit):
+_CSV_ROOT = "/mnt/user-data/workspace"
+_CSV_PATH = f"{_CSV_ROOT}/members.csv"
+
+
+def _append_row(row):
+    return [_call("read_file", {"path": _CSV_PATH}), _call("write_file", {"path": _CSV_PATH, "content": row, "append": True})]
+
+
+async def _run_csv_checks(tmp_path, monkeypatch, calls, async_mode):
     from unittest.mock import AsyncMock
 
     from deerflow.sandbox import tools
@@ -150,29 +157,99 @@ async def test_grep_checks_the_fifth_write_after_four_empty_results(tmp_path, mo
     sandbox = LocalSandbox("local:merge")
     monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
     monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", AsyncMock(return_value=sandbox))
-    root = "/mnt/user-data/workspace"
-    path = f"{root}/members.csv"
-    target = tmp_path / "members.csv"
-    target.write_bytes(b"name,email\n")
-    calls = []
-    for index in range(1, 6):
-        row = f"user{index},user{index}@example.org\n" if index < 5 else "user5,\n"
-        calls.append(_call("read_file", {"path": path}))
-        calls.append(_call("write_file", {"path": path, "content": row, "append": True}))
-        calls.append(_call("grep", {"path": root if directory else path, "pattern": ",$", "glob": "*.csv", "max_results": index if vary_limit else 1}))
+    (tmp_path / "members.csv").write_bytes(b"name,email\n")
     model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
-    graph = create_agent(model, tools=[tools.read_file_tool, tools.write_file_tool, tools.grep_tool], middleware=[ReadBeforeWriteMiddleware(), LoopDetectionMiddleware()], state_schema=ThreadState)
+    graph = create_agent(
+        model,
+        tools=[tools.read_file_tool, tools.write_file_tool, tools.grep_tool],
+        middleware=[ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware()],
+        state_schema=ThreadState,
+    )
     context = {"thread_id": "merge", "run_id": "check-email"}
 
     result = await _invoke(graph, async_mode, context, sandbox={"sandbox_id": sandbox.id}, thread_data={"workspace_path": str(tmp_path)})
 
-    checks = [m.content for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "grep"]
-    assert target.read_bytes().endswith(b"user5,\n")
+    searches = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "grep"]
+    return searches, context.get("stop_reason"), _warnings(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("directory, vary_limit", [(False, False), (True, False), (True, True)])
+async def test_grep_checks_the_fifth_write_after_four_empty_results(tmp_path, monkeypatch, async_mode, directory, vary_limit):
+    calls = []
+    for index in range(1, 6):
+        row = f"user{index},user{index}@example.org\n" if index < 5 else "user5,\n"
+        calls.extend(_append_row(row))
+        calls.append(_call("grep", {"path": _CSV_ROOT if directory else _CSV_PATH, "pattern": ",$", "glob": "*.csv", "max_results": index if vary_limit else 1}))
+
+    searches, stop, warnings = await _run_csv_checks(tmp_path, monkeypatch, calls, async_mode)
+    checks = [m.content for m in searches]
+    assert (tmp_path / "members.csv").read_bytes().endswith(b"user5,\n")
     assert len(checks) == 5
     assert len(set(checks[:4])) == 1
     assert "user5," in checks[-1]
-    assert not _warnings(model)
-    assert context.get("stop_reason") is None
+    assert not warnings
+    assert stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vary_limit", [False, True])
+async def test_matching_writes_do_not_reset_grep_errors(tmp_path, monkeypatch, vary_limit):
+    calls = []
+    for index in range(1, 10):
+        calls.extend(_append_row(f"user{index},\n"))
+        calls.append(_call("grep", {"path": _CSV_ROOT, "glob": "*.csv", "pattern": "[", "max_results": index if vary_limit else 1}))
+
+    searches, stop, warnings = await _run_csv_checks(tmp_path, monkeypatch, calls, True)
+    assert [m.additional_kwargs[TOOL_META_KEY]["status"] for m in searches] == ["error"] * 4
+    assert (tmp_path / "members.csv").read_bytes().endswith(b"user5,\n")
+    assert stop == "loop_capped"
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_literal_search_can_recover_from_invalid_regex(tmp_path, monkeypatch):
+    query = {"path": _CSV_PATH, "pattern": "["}
+    calls = _append_row("[todo],\n") + [_call("grep", query)] * 4 + [_call("grep", {**query, "literal": True})]
+
+    searches, stop, _ = await _run_csv_checks(tmp_path, monkeypatch, calls, True)
+    assert [m.additional_kwargs[TOOL_META_KEY]["status"] for m in searches] == ["error"] * 4 + ["success"]
+    assert "[todo]," in searches[-1].content
+    assert stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern, flag", [(",$", "literal"), ("TODO", "case_sensitive")])
+@pytest.mark.parametrize("vary_limit", [False, True])
+async def test_grep_match_modes_recheck_the_same_write_independently(tmp_path, monkeypatch, pattern, flag, vary_limit):
+    query = {"path": _CSV_ROOT, "glob": "*.csv", "pattern": pattern}
+    calls = []
+    for index in range(1, 5):
+        calls.extend(_append_row(f"user{index},ok\n"))
+        calls.append(_call("grep", {**query, "max_results": index if vary_limit else 1}))
+    calls.extend(_append_row("todo,\n"))
+    calls.append(_call("grep", {**query, flag: True}))
+    calls.append(_call("grep", {**query, "max_results": 5 if vary_limit else 1}))
+
+    searches, stop, warnings = await _run_csv_checks(tmp_path, monkeypatch, calls, False)
+    assert len(searches) == 6
+    assert len({m.content for m in searches[:5]}) == 1
+    assert "todo," in searches[-1].content
+    assert not warnings
+    assert stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flags", [{"literal": False}, {"case_sensitive": False}, {"literal": "false", "case_sensitive": "0"}])
+async def test_explicit_default_grep_flags_do_not_renew_a_check(tmp_path, monkeypatch, flags):
+    query = {"path": _CSV_ROOT, "pattern": "TODO"}
+    calls = [_call("grep", query)] * 4 + _append_row("user,ok\n")
+    calls.extend([_call("grep", {**query, **flags, "max_results": 1}), _call("grep", query)])
+
+    searches, stop, _ = await _run_csv_checks(tmp_path, monkeypatch, calls, True)
+    assert [m.additional_kwargs[TOOL_META_KEY]["status"] for m in searches] == ["success"] * 5
+    assert stop == "loop_capped"
 
 
 @pytest.mark.parametrize(
