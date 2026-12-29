@@ -5,12 +5,14 @@ import os
 import re
 import uuid
 from collections import defaultdict
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
 from pydantic import ValidationError
+from redis.exceptions import NoScriptError
 
 from deerflow.config.stream_bridge_config import (
     MAX_HEARTBEAT_INTERVAL_SECONDS,
@@ -51,6 +53,8 @@ class _FakeRedis:
         self.closed = False
         self.ping_calls = 0
         self.ping_error: Exception | None = None
+        self.bounds_cached = False
+        self.bounds_commands = []
         self._eval_lock = asyncio.Lock()
 
     async def ping(self):
@@ -299,7 +303,12 @@ class _FakeRedisPipeline:
 
     def eval(self, script, numkeys, name):
         assert script == _READ_RETAINED_BOUNDS_SCRIPT and numkeys == 1
-        self.ops.append(("bounds", name))
+        self.ops.append(("eval", name))
+        return self
+
+    def evalsha(self, sha, numkeys, name):
+        assert numkeys == 1
+        self.ops.append(("evalsha", name))
         return self
 
     def xread(self, streams, count=None, block=None):
@@ -315,8 +324,12 @@ class _FakeRedisPipeline:
             elif op[0] == "expire":
                 _, name, seconds = op
                 results.append(await self.redis.expire(name, seconds))
-            elif op[0] == "bounds":
-                _, name = op
+            elif op[0] in ("eval", "evalsha"):
+                command, name = op
+                self.redis.bounds_commands.append(command)
+                if command == "evalsha" and not self.redis.bounds_cached:
+                    raise NoScriptError("script evicted")
+                self.redis.bounds_cached = True
                 first = await self.redis.xrange(name, count=1)
                 last = await self.redis.xrevrange(name, count=1)
                 results.append([first[0][0], last[0][0], int(self.redis._tail_is_end(name))] if first else [])
@@ -765,6 +778,28 @@ async def test_redis_publish_subscribe(redis_bridge: RedisStreamBridge):
     assert [entry.event for entry in received[:-1]] == ["metadata", "values"]
     assert received[0].data == {"run_id": run_id}
     assert received[-1] is END_SENTINEL
+
+
+@pytest.mark.anyio
+async def test_redis_replay_reuses_bounds_script_and_recovers_after_eviction(redis_bridge: RedisStreamBridge):
+    fake = redis_bridge._redis
+    await redis_bridge.publish("run", "values", {"step": 1})
+    await redis_bridge.publish("run", "values", {"step": 2})
+    await redis_bridge.publish_end("run")
+
+    async def check_replay():
+        replay = [item async for item in redis_bridge.subscribe("run", last_event_id="1-0")]
+        assert [entry.data for entry in replay[:-1]] == [{"step": 2}]
+        assert replay[-1] is END_SENTINEL
+
+    await check_replay()
+    await check_replay()
+    assert fake.bounds_commands == ["eval", "evalsha"]
+
+    fake.bounds_cached = False
+    await check_replay()
+    assert [item async for item in redis_bridge.subscribe("run", last_event_id="3-0")] == [END_SENTINEL]
+    assert fake.bounds_commands[2:] == ["evalsha", "eval", "evalsha"]
 
 
 @pytest.mark.anyio
@@ -2848,7 +2883,7 @@ async def test_redis_integration_owned_end_recreates_missing_buffer_with_live_le
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
-async def test_redis_integration_replay_transfers_only_requested_payloads(real_redis_bridge, monkeypatch):
+async def test_redis_integration_replay_transfers_only_requested_payloads(real_redis_bridge):
     """A retained boundary must not send an extra copy of its data to the subscriber."""
     bridge = real_redis_bridge
     run_id = "integ-replay-bounds"
@@ -2857,28 +2892,26 @@ async def test_redis_integration_replay_transfers_only_requested_payloads(real_r
     key = bridge._stream_key(run_id)
     first, last = await bridge._redis.xrange(key)
 
-    # Inspect real Redis replies before redis-py or the bridge can discard fields.
-    connection = bridge._redis.connection_pool.connection_class
-    read_response = connection.read_response
-    replies = []
+    # Inspect just this client's script responses on both cold and warm reads.
+    bounds = defaultdict(list)
 
-    async def capture(*args, **kwargs):
-        reply = await read_response(*args, **kwargs)
-        replies.append(reply)
+    def capture(command, reply, **kwargs):
+        bounds[command].append(reply)
         return reply
 
-    monkeypatch.setattr(connection, "read_response", capture)
-    stream = bridge.subscribe(run_id, last_event_id=first[0])
-    try:
-        with anyio.fail_after(2):
-            event = await anext(stream)
-        assert event.id == last[0]
-        assert event.data == {"text": "next-token"}
-        wire_data = repr(replies)
-        assert "already-seen" not in wire_data
-        assert wire_data.count("next-token") == 1
-    finally:
-        await stream.aclose()
+    for command in ("EVAL", "EVALSHA"):
+        bridge._redis.set_response_callback(command, partial(capture, command))
+    for _ in range(2):
+        stream = bridge.subscribe(run_id, last_event_id=first[0])
+        try:
+            with anyio.fail_after(2):
+                event = await anext(stream)
+            assert event.id == last[0]
+            assert event.data == {"text": "next-token"}
+        finally:
+            await stream.aclose()
+    expected = [[first[0], last[0], 0]]
+    assert bounds == {"EVAL": expected, "EVALSHA": expected}
 
 
 @pytest.mark.integration

@@ -28,8 +28,22 @@ async def replay(bridge: RedisStreamBridge, cursor: str, events: int) -> None:
     raise AssertionError("Missing END")
 
 
-async def measure(client: Redis, url: str, args: argparse.Namespace) -> dict:
-    prefix = f"deerflow:bench:{uuid4().hex}"
+def bytes_per_round(before: list[dict], after: list[dict], name: str, rounds: int) -> tuple[float | None, float | None]:
+    """Count only the warmed subscriber pool, excluding the observer and other clients."""
+    start = {row["id"]: row for row in before if row["name"] == name}
+    end = {row["id"]: row for row in after if row["name"] == name}
+    if not start or start.keys() != end.keys():
+        raise ValueError("Subscriber connections missing or changed during measurement")
+    if "tot-net-in" not in next(iter(start.values())):
+        return None, None  # Older Redis versions expose only server-wide totals.
+
+    def delta(field: str) -> float:
+        return sum(int(end[key][field]) - int(start[key][field]) for key in start) / rounds
+
+    return delta("tot-net-in"), delta("tot-net-out")
+
+
+async def measure(client: Redis, observer: Redis, prefix: str, url: str, args: argparse.Namespace) -> dict:
     bridge = RedisStreamBridge(redis_url=url, client=client, key_prefix=prefix, queue_maxsize=args.events + 1)
 
     async def catch_up() -> None:
@@ -49,17 +63,17 @@ async def measure(client: Redis, url: str, args: argparse.Namespace) -> dict:
             await catch_up()
 
         elapsed_ms = []
-        before = await client.info("stats")
+        before = await observer.client_list()
         for _ in range(args.rounds):
             start = time.perf_counter_ns()
             await catch_up()
             elapsed_ms.append((time.perf_counter_ns() - start) / 1e6)
-        after = await client.info("stats")
+        redis_input, redis_output = bytes_per_round(before, await observer.client_list(), prefix, args.rounds)
         return {
             "median_ms": statistics.median(elapsed_ms),
             "samples_ms": elapsed_ms,
-            "redis_output_bytes_per_round": (after["total_net_output_bytes"] - before["total_net_output_bytes"]) / args.rounds,
-            "redis_input_bytes_per_round": (after["total_net_input_bytes"] - before["total_net_input_bytes"]) / args.rounds,
+            "redis_output_bytes_per_round": redis_output,
+            "redis_input_bytes_per_round": redis_input,
         }
     finally:
         await bridge.cleanup("run")
@@ -79,9 +93,10 @@ async def main() -> None:
     if not url:
         parser.error("Set DEER_FLOW_TEST_REDIS_URL to a disposable Redis instance")
     revision = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], text=True)).strip()
-    async with Redis.from_url(url, decode_responses=True) as client:
-        version = (await client.info("server"))["redis_version"]
-        result = await measure(client, url, args)
+    prefix = f"deerflow:bench:{uuid4().hex}"
+    async with Redis.from_url(url, decode_responses=True, client_name=prefix) as client, Redis.from_url(url, decode_responses=True) as observer:
+        version = (await observer.info("server"))["redis_version"]
+        result = await measure(client, observer, prefix, url, args)
     print(json.dumps({"revision": revision, "redis_version": version, **vars(args), **result}))
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 try:
     from redis.asyncio import Redis
-    from redis.exceptions import RedisError, ResponseError
+    from redis.exceptions import NoScriptError, RedisError, ResponseError
 except ImportError:  # pragma: no cover - only hit when the optional extra is missing
     # ``redis`` is an optional extra (mirrors the ``postgres``/asyncpg path in
     # persistence/engine.py). This module is imported lazily from
@@ -94,6 +95,7 @@ local last = redis.call("xrevrange", KEYS[1], "+", "-", "COUNT", 1)
 return {first[1][1], last[1][1], entry_is_end(last[1][2]) and 1 or 0}
 """
 )
+_READ_RETAINED_BOUNDS_SHA = hashlib.sha1(_READ_RETAINED_BOUNDS_SCRIPT.encode(), usedforsecurity=False).hexdigest()
 _END_MARKER_CHECK_LUA = (
     _ENTRY_IS_END_LUA
     + """
@@ -229,6 +231,7 @@ class RedisStreamBridge(StreamBridge):
         # caps that pool; ``None`` keeps redis-py's effectively-unbounded default.
         self._redis = client if client is not None else Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
         self._owns_client = client is None
+        self._bounds_script_loaded = False
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
         self._producer_lease_locks = AsyncKeyedLockTable[str]()
@@ -851,10 +854,24 @@ class RedisStreamBridge(StreamBridge):
         transferred again with every batch. Keep XREAD in the same transaction
         so trimming cannot race with the bounds check.
         """
-        async with self._redis.pipeline(transaction=True) as pipe:
-            pipe.eval(_READ_RETAINED_BOUNDS_SCRIPT, 1, key)
-            pipe.xread({key: stream_id}, count=_XREAD_COUNT)
-            bounds, response = await pipe.execute()
+
+        async def read_batch(*, cached: bool):
+            async with self._redis.pipeline(transaction=True) as pipe:
+                if cached:
+                    pipe.evalsha(_READ_RETAINED_BOUNDS_SHA, 1, key)
+                else:
+                    pipe.eval(_READ_RETAINED_BOUNDS_SCRIPT, 1, key)
+                pipe.xread({key: stream_id}, count=_XREAD_COUNT)
+                return await pipe.execute()
+
+        # Prime with EVAL on first use, without a SCRIPT EXISTS round trip per poll.
+        try:
+            bounds, response = await read_batch(cached=self._bounds_script_loaded)
+        except NoScriptError:
+            # After eviction or failover, discard the first XREAD and retry both
+            # commands together. The stream may have been trimmed in between.
+            bounds, response = await read_batch(cached=False)
+        self._bounds_script_loaded = True
         if not bounds:
             return None, None, False, response
         earliest, latest, ended = bounds

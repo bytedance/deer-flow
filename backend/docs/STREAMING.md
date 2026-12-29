@@ -171,7 +171,9 @@ data: {"code":"stream_replay_gap","run_id":"...","requested_event_id":"...","ear
 
 Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。
 
-每轮订阅在同一事务中用 `EVAL` 读取保留范围，用非阻塞 `XREAD` 取回事件。脚本在 Redis 内执行 `XRANGE` 和 `XREVRANGE`，只返回首尾 ID 和末条是否为 `end`，避免每批都把首尾事件的正文传给 Gateway。订阅连接也需要 `EVAL` 权限。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
+每轮订阅在同一事务中用 Lua 读取保留范围，用非阻塞 `XREAD` 取回事件。脚本在 Redis 内执行 `XRANGE` 和 `XREVRANGE`，只返回首尾 ID 和末条是否为 `end`，避免每批都把首尾事件的正文传给 Gateway。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
+
+订阅连接需要 `EVAL` 和 `EVALSHA` 权限。每个 bridge 首次读取时发送脚本，之后只发送脚本 ID。Redis 返回 `NOSCRIPT` 时，bridge 丢弃这次读取的结果，重新发送脚本并在同一事务内重读事件，确保边界和事件来自同一份快照。
 
 “有效但已淘汰”和 malformed cursor 是不同策略：本契约只要求前者产生 `gap`。Redis 的 malformed ID 仍从 live tail 等待；Memory 对 malformed ID 及序号不低于水位线的未知 ID 仍采用既有的最早保留事件策略。对于序号已经低于水位线的数字格式 foreign ID，Memory 无法再校验已淘汰的 timestamp，因此保守返回 `gap`，优先保证客户端不会把不完整重放误认为完整。
 
