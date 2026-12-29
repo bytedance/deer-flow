@@ -152,6 +152,9 @@ class Mem0Manager(MemoryManager):
             mgr._client.ping()
         return mgr
 
+    def begin_drain(self) -> None:
+        self._writes.begin_drain()
+
     def drain_snapshot(self) -> MemoryDrainSnapshot:
         return self._writes.snapshot()
 
@@ -160,7 +163,7 @@ class Mem0Manager(MemoryManager):
 
     def shutdown_flush(self, timeout: float) -> bool:
         """Wait for writes that outlived their cancelled runs; nothing is buffered locally."""
-        return self._writes.drain(timeout).completed
+        return not self._writes.drain(timeout).processing
 
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""
@@ -189,6 +192,7 @@ class Mem0Manager(MemoryManager):
         except Mem0APIError as e:
             if self._config.write_policy == "log_and_drop":
                 logger.warning("mem0 write failed (%s); dropping update", e)
+                self._writes.record_failure()
                 return
             raise MemoryManagerError(f"mem0 write failed: {e}") from e
 

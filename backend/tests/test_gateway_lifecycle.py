@@ -379,6 +379,26 @@ async def test_shutdown_before_the_resume_worker_runs_keeps_the_decision_retryab
     await paused_resume.retry_on_peer()
 
 
+@pytest.mark.parametrize("start", ["attaches", "fails"])
+async def test_resume_that_outlasts_shutdown_gives_back_its_approval(paused_resume, monkeypatch, start):
+    manager = paused_resume.state.run_manager
+    mark = manager.mark_approval_answered
+
+    async def answer_after_shutdown(*args, **kwargs):
+        answer = await mark(*args, **kwargs)
+        await manager.shutdown(timeout=0.03)
+        return answer
+
+    monkeypatch.setattr(manager, "mark_approval_answered", answer_after_shutdown)
+    if start == "fails":
+        monkeypatch.setattr(manager, "attach_task", Mock(side_effect=HTTPException(status_code=500, detail="attach failed")))
+    response = await asyncio.wait_for(paused_resume.post(), 5)
+    assert response.status_code == (503 if start == "attaches" else 500), response.text
+    assert not paused_resume.executed
+    assert manager.drain_snapshot().inflight_runs == 0
+    await paused_resume.retry_on_peer()
+
+
 async def test_busy_worker_does_not_starve_the_withdrawal_of_a_resume(paused_resume, monkeypatch):
     manager = paused_resume.state.run_manager
     busy = await manager.create("other")
@@ -496,7 +516,7 @@ async def test_rejected_and_reused_starts_leave_no_expected_worker(gateway, monk
 
 
 async def test_run_wait_timeout_and_cancellation_leave_worker_and_memory_alone(monkeypatch):
-    backend = Mock(spec=memory.MemoryManager)
+    backend = Mock(spec=memory.MemoryManager, supports_online_drain=True)
     backend.drain_snapshot.return_value = memory.MemoryDrainSnapshot()
     monkeypatch.setattr(memory, "_memory_manager", backend)
     manager = RunManager()
@@ -546,7 +566,7 @@ async def test_cancelled_memory_waiter_shares_flush_with_next_waiter(monkeypatch
         assert release.wait(10)
         return memory.MemoryDrainReport()
 
-    backend = Mock(spec=memory.MemoryManager)
+    backend = Mock(spec=memory.MemoryManager, supports_online_drain=True)
     backend.drain_pending.side_effect = drain_pending
     backend.drain_snapshot.return_value = memory.MemoryDrainSnapshot()
     monkeypatch.setattr(memory, "_memory_manager", backend)
@@ -595,7 +615,7 @@ async def test_longer_waiter_continues_after_short_shared_flush(monkeypatch):
             return memory.MemoryDrainReport(completed=False, pending=1)
         return memory.MemoryDrainReport()
 
-    backend = Mock(spec=memory.MemoryManager)
+    backend = Mock(spec=memory.MemoryManager, supports_online_drain=True)
     backend.drain_pending.side_effect = drain_pending
     backend.drain_snapshot.return_value = memory.MemoryDrainSnapshot()
     monkeypatch.setattr(memory, "_memory_manager", backend)
@@ -623,7 +643,7 @@ async def test_longer_waiter_continues_after_short_shared_flush(monkeypatch):
 
 async def test_memory_timeout_retry_and_redacted_sticky_exception(gateway, monkeypatch):
     client, state, _ = gateway
-    backend = Mock(spec=memory.MemoryManager)
+    backend = Mock(spec=memory.MemoryManager, supports_online_drain=True)
     backend.drain_snapshot.return_value = memory.MemoryDrainSnapshot(pending_updates=1)
     backend.drain_pending.side_effect = [memory.MemoryDrainReport(completed=False, pending=1), RuntimeError("private backend detail")]
     monkeypatch.setattr(memory, "_memory_manager", backend)
@@ -671,6 +691,64 @@ async def test_deermem_extraction_failure_survives_empty_queue(tmp_path, monkeyp
     finally:
         await lifecycle.join_memory_flush(5)
         backend.close()
+
+
+class LegacyMemory(memory.MemoryManager):
+    """A custom backend written before online drain existed."""
+
+    buffer: list = []
+
+    @classmethod
+    def from_config(cls, backend_config=None, **_kwargs):
+        return cls(backend_config=backend_config or {})
+
+    def add(self, thread_id, messages, **_kwargs):
+        self.buffer.append(messages)
+
+    def get_context(self, user_id, **_kwargs):
+        return ""
+
+    def shutdown_flush(self, timeout):
+        self.buffer.clear()
+        return True
+
+
+async def test_online_drain_reports_a_backend_that_only_flushes_at_shutdown(gateway, monkeypatch):
+    from app.gateway.app import _shutdown_memory_backend
+
+    client, state, _ = gateway
+    backend = LegacyMemory.from_config()
+    monkeypatch.setattr(memory, "_memory_manager", backend)
+    backend.add("thread", ["remember"])
+    assert (await client.post(DRAIN)).json()["memory_flush_supported"] is False
+    for _ in range(2):
+        response = await client.post(WAIT, json={"timeout": 5})
+        assert response.status_code == 501
+        assert (response.json()["outcome"], response.json()["completed"]) == ("memory_flush_unsupported", False)
+    assert backend.buffer == [["remember"]]
+    assert (await client.post(WAIT, json={"timeout": 5, "flush_memory": False})).status_code == 200
+
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, shutdown_flush_timeout_seconds=1))
+    monkeypatch.setattr("app.gateway.app.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: backend)
+    await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=state.lifecycle)
+    assert backend.buffer == []
+
+
+async def test_online_drain_support_follows_the_class_that_flushes():
+    class Unbuffered(LegacyMemory):
+        shutdown_flush = memory.MemoryManager.shutdown_flush
+        drain_pending = memory.MemoryManager.drain_pending
+
+    class OptedIn(LegacyMemory):
+        def drain_pending(self, timeout):
+            return memory.MemoryDrainReport()
+
+    class NewFlush(OptedIn):
+        def shutdown_flush(self, timeout):
+            return True
+
+    assert [cls.from_config().supports_online_drain for cls in (LegacyMemory, Unbuffered, OptedIn, NewFlush)] == [False, True, True, False]
 
 
 @pytest.fixture

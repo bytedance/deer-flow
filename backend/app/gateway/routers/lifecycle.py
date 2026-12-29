@@ -60,7 +60,7 @@ async def drain_status(response: Response, lifecycle: GatewayLifecycle = Depends
         return lifecycle.drain_status()
 
 
-@router.post("/wait-drained", responses={409: {"description": "Drain has not started"}, 503: {"model": DrainResult}, 504: {"model": DrainResult}})
+@router.post("/wait-drained", responses={409: {"description": "Drain has not started"}, 501: {"model": DrainResult}, 503: {"model": DrainResult}, 504: {"model": DrainResult}})
 async def wait_drained(response: Response, body: WaitDrainedRequest | None = None, lifecycle: GatewayLifecycle = Depends(get_gateway_lifecycle)) -> DrainResult:
     if lifecycle.admission == AdmissionState.open:
         raise HTTPException(status_code=409, detail="Begin drain before waiting")
@@ -69,6 +69,8 @@ async def wait_drained(response: Response, body: WaitDrainedRequest | None = Non
         result = await lifecycle.wait_drained(timeout=options.timeout, flush_memory=options.flush_memory)
     if result.outcome == DrainOutcome.MEMORY_FLUSH_FAILED:
         response.status_code = 503
+    elif result.outcome == DrainOutcome.MEMORY_FLUSH_UNSUPPORTED:
+        response.status_code = 501
     elif result.outcome != DrainOutcome.DRAINED:
         response.status_code = 504
     return result

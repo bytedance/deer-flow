@@ -569,9 +569,12 @@ class RunManager:
         record.abort_event.set()
         if record.resume_withdrawn:
             # Start now: unrelated workers can use up the whole shutdown budget.
-            withdrawal = asyncio.create_task(self._withdraw_after_worker(record), name=f"withdraw-resume-{record.run_id}")
-            self._withdrawals[record.run_id] = withdrawal
-            withdrawal.add_done_callback(lambda task: self._finish_withdrawal(record.run_id, task))
+            self._settle_after_worker(record)
+
+    def _settle_after_worker(self, record: RunRecord) -> None:
+        withdrawal = asyncio.create_task(self._withdraw_after_worker(record), name=f"withdraw-run-{record.run_id}")
+        self._withdrawals[record.run_id] = withdrawal
+        withdrawal.add_done_callback(lambda task: self._finish_withdrawal(record.run_id, task))
 
     def expect_worker(self, run_id: str) -> None:
         """Keep a run visible to drain until its worker attaches or its start is abandoned.
@@ -600,17 +603,26 @@ class RunManager:
         if self._shutdown_cancelling:
             self._signal_shutdown(record)
             task.cancel()
+            if run_id not in self._withdrawals:
+                # shutdown() may have no budget left for this run, and its worker may never get to run.
+                self._settle_after_worker(record)
 
     def _finish_withdrawal(self, run_id: str, task: asyncio.Task[bool]) -> None:
         self._withdrawals.pop(run_id, None)
         self._sync_drain_run(run_id)
         if not task.cancelled() and (error := task.exception()) is not None:
-            logger.warning("Could not withdraw resume %s on shutdown: %r", run_id, error)
+            logger.warning("Could not settle unstarted run %s on shutdown: %r", run_id, error)
 
     async def _withdraw_after_worker(self, record: RunRecord) -> bool:
         if record.task is not None:
             await asyncio.wait({record.task})
-        return await self.withdraw_resume(record)
+        if record.resume_withdrawn:
+            return await self.withdraw_resume(record)
+        if record.status in (RunStatus.pending, RunStatus.running):
+            from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
+
+            await self.set_status(record.run_id, RunStatus.interrupted, stop_reason=WORKER_SHUTDOWN if record.coordination_shutdown else None)
+        return False
 
     async def wait_resume_withdrawn(self, run_id: str) -> None:
         if (withdrawal := self._withdrawals.get(run_id)) is not None:
@@ -4045,7 +4057,7 @@ class RunManager:
         deadline = loop.time() + timeout
 
         async with self._lock:
-            candidates = [record for record in self._runs.values() if record.task is not None and not record.task.done()]
+            candidates = [record for record in self._runs.values() if record.task is not None and not record.task.done() and record.run_id not in self._withdrawals]
             unsignalled = [record.run_id for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.abort_event.is_set()]
 
         # Read a cancellation the store accepted before shutdown but the
@@ -4138,6 +4150,10 @@ class RunManager:
         for record in self._runs.values():
             if record.run_id in seen or record.operation_kind != ThreadOperationKind.run:
                 continue
+            if record.run_id in self._awaiting_worker or record.run_id in self._withdrawals:
+                # Its start still owns it: attach_task() or the failed-start cleanup settles
+                # it, and only they know whether an approval must be given back.
+                continue
             if record.status not in (RunStatus.pending, RunStatus.running):
                 if record.task is None or record.task.done():
                     continue
@@ -4155,7 +4171,7 @@ class RunManager:
         if waiting := [*tasks, *self._withdrawals.values()]:
             _, pending = await asyncio.wait(waiting, timeout=max(0.0, deadline - loop.time()))
             if self._withdrawals:
-                logger.warning("Run drain budget exhausted before withdrawing %d unstarted resume(s)", len(self._withdrawals))
+                logger.warning("Run drain budget exhausted before settling %d unstarted run(s)", len(self._withdrawals))
             pending.intersection_update(tasks)
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their

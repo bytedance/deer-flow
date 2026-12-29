@@ -870,8 +870,13 @@ does. Restart the worker to accept runs again.
    unbounded run wait and uses the configured memory flush budget. Set
    `flush_memory` to false to wait for runs only. Waiting before drain returns
    409. Otherwise inspect `outcome`: `drained` (200), `runs_timed_out` or
-   `memory_flush_timed_out` (504, retryable), or `memory_flush_failed` (503,
-   retained for this drain). Timeouts never force cancellation. The online
+   `memory_flush_timed_out` (504, retryable), `memory_flush_failed` (503,
+   retained for this drain), or `memory_flush_unsupported` (501). A write that
+   fails while draining counts as a failure even if the backend's policy drops it.
+   The last outcome means that a custom backend can flush only at process
+   shutdown, so its counters say nothing about buffered updates; the snapshot
+   then has `memory_flush_supported: false`. Wait with `flush_memory` set to
+   false and let shutdown flush it. Timeouts never force cancellation. The online
    memory flush leaves the backend open until process shutdown. Shutdown also
    leaves it open, and logs a warning, if updates outlive the flush budget.
 
@@ -888,6 +893,8 @@ count until its occurrence is launched or queued. A resume that shutdown stops
 before its agent starts does not consume the decision: the approval is restored and
 the same `Idempotency-Key` can be retried on another instance. The first request
 gets `gateway_draining`, or its run ends as `error` if it was already accepted.
+This also holds for a request that attaches its worker after the shutdown budget
+ran out, as long as the process and the store are still up.
 
 ### Custom Agent portability
 

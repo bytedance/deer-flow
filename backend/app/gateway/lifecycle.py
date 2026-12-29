@@ -31,6 +31,7 @@ class DrainOutcome(StrEnum):
     RUNS_TIMED_OUT = "runs_timed_out"
     MEMORY_FLUSH_TIMED_OUT = "memory_flush_timed_out"
     MEMORY_FLUSH_FAILED = "memory_flush_failed"
+    MEMORY_FLUSH_UNSUPPORTED = "memory_flush_unsupported"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,7 @@ class DrainStatus:
     admitting_runs: int
     active_run_ids: tuple[str, ...]
     memory: MemoryDrainSnapshot
+    memory_flush_supported: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +116,7 @@ class GatewayLifecycle:
             admitting_runs=runs.admitting_runs,
             active_run_ids=runs.active_run_ids,
             memory=memory,
+            memory_flush_supported=manager is None or manager.supports_online_drain,
         )
 
     async def _flush_memory(self, manager: MemoryManager, timeout: float) -> MemoryDrainReport:
@@ -158,6 +161,9 @@ class GatewayLifecycle:
             manager = self._memory()
             if manager is None:
                 return result(DrainOutcome.DRAINED)
+            if not manager.supports_online_drain:
+                # Its shutdown hook may close resources, so only process shutdown calls it.
+                return result(DrainOutcome.MEMORY_FLUSH_UNSUPPORTED)
             if self._shutting_down:
                 return result(DrainOutcome.MEMORY_FLUSH_FAILED, MemoryDrainReport(completed=False, error="Memory shutdown in progress"))
             if self._flushed_manager is manager:

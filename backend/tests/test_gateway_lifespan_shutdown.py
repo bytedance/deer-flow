@@ -912,6 +912,67 @@ async def test_remote_memory_write_outlives_its_cancelled_run(backend, monkeypat
         manager.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created", ["before_drain", "during_drain"])
+@pytest.mark.parametrize("backend", ["mem0-raise", "mem0-log_and_drop", "honcho"])
+async def test_remote_memory_write_that_fails_during_drain_is_reported(backend, created, monkeypatch):
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    from app.gateway.lifecycle import DrainOutcome, GatewayLifecycle
+    from deerflow.agents.memory.backends.honcho.honcho_manager import HonchoMemoryManager
+    from deerflow.agents.memory.backends.mem0.mem0_manager import Mem0Manager
+    from deerflow.agents.memory.manager import MemoryManagerError
+    from deerflow.runtime import RunManager
+
+    entered, release = threading.Event(), threading.Event()
+
+    def reject(_request):
+        entered.set()
+        assert release.wait(10), "the test never released the write"
+        return httpx.Response(400, json={"detail": "private backend detail"})
+
+    if backend == "honcho":
+        manager = HonchoMemoryManager.from_config({"base_url": "http://honcho.test"})
+    else:
+        monkeypatch.setenv("MEM0_API_KEY", "test-key")
+        manager = Mem0Manager(backend_config={"failure_policy": {"write": backend.removeprefix("mem0-")}})
+    manager._client._http.close()
+    manager._client._http = httpx.Client(base_url="http://memory.test", transport=httpx.MockTransport(reject))
+    loaded = [manager] if created == "before_drain" else []
+    monkeypatch.setattr("app.gateway.lifecycle.peek_memory_manager", lambda: loaded[0] if loaded else None)
+    lifecycle = GatewayLifecycle(RunManager())
+    messages = [HumanMessage(content="remember")]
+    write = None
+    try:
+        if created == "before_drain":
+            # A failure from before the drain is not reported.
+            release.set()
+            await asyncio.gather(manager.aadd("thread", messages, user_id="user"), return_exceptions=True)
+            entered.clear()
+            release.clear()
+        lifecycle.begin_drain()
+        loaded[:] = [manager]
+        write = asyncio.create_task(manager.aadd("thread", messages, user_id="user"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        status = lifecycle.drain_status().memory
+        assert (status.processing_updates, status.failed_since_drain) == (1, 0)
+        release.set()
+        (error,) = await asyncio.gather(write, return_exceptions=True)
+        assert isinstance(error, MemoryManagerError) if backend == "mem0-raise" else error is None
+        for _ in range(2):
+            result = await lifecycle.wait_drained(timeout=5)
+            assert result.outcome == DrainOutcome.MEMORY_FLUSH_FAILED
+            assert result.memory_flush.failed == result.status.memory.failed_since_drain == 1
+            assert "private backend detail" not in repr(result)
+        assert manager.shutdown_flush(5), "a failed write is finished, so shutdown has nothing to wait for"
+    finally:
+        release.set()
+        if write is not None:
+            await asyncio.gather(write, return_exceptions=True)
+        manager.close()
+
+
 @asynccontextmanager
 async def _lifespan_with_run_drain(manager, events, *, finalize=None, enabled=True):
     from app.gateway.app import lifespan

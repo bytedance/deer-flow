@@ -358,6 +358,7 @@ def test_another_owner_write_is_refused_and_follows_the_write_policy(tmp_path, m
         assert manager._recorder.calls == []
         assert manager._recorder.flushes == []
         assert not list((tmp_path / "openviking").rglob("*.json"))
+        assert manager.drain_pending(timeout=0).failed == 1
         if write_policy == "log_and_drop":
             assert any("'bob'" in record.getMessage() and "Dropping the memory write" in record.getMessage() for record in caplog.records)
             assert "remember short replies" not in caplog.text
@@ -1216,6 +1217,49 @@ def test_online_drain_preserves_active_and_future_operations(
         manager.close()
     closed = manager.drain_pending(timeout=0)
     assert not closed.completed and closed.failed and closed.error
+
+
+def test_online_drain_waits_until_a_failed_write_is_counted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    official_integration: None,
+) -> None:
+    """The operation ends before the raised error reaches the tracker."""
+    manager = _manager(tmp_path, monkeypatch)
+    counting, release = threading.Event(), threading.Event()
+    count, drain = manager._writes.record_failure, manager._writes.drain
+
+    def slow_count() -> None:
+        counting.set()
+        assert release.wait(5)
+        count()
+
+    def drain_writes(timeout: float) -> Any:
+        release.set()
+        return drain(timeout)
+
+    monkeypatch.setattr(manager._writes, "record_failure", slow_count)
+    monkeypatch.setattr(manager._writes, "drain", drain_writes)
+    errors: list[Exception] = []
+
+    def write_without_thread() -> None:
+        try:
+            manager.add("", [HumanMessage("hello", id="h1")], user_id="alice")
+        except ValueError as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=write_without_thread)
+    writer.start()
+    try:
+        assert counting.wait(5)
+        assert manager._active_operations == 0
+        report = manager.drain_pending(timeout=5)
+        assert (report.completed, report.processing, report.failed) == (False, 0, 1)
+    finally:
+        release.set()
+        writer.join(5)
+        manager.close()
+    assert len(errors) == 1
 
 
 def test_shutdown_timeout_closes_resources_after_active_write_finishes(
@@ -3094,11 +3138,17 @@ def test_save_cursor_oserror_honors_write_failure_policy(
         monkeypatch.setattr(raise_mgr, "_save_cursor", fail_save)
 
         with caplog.at_level(logging.ERROR, logger=OpenVikingMemoryManager.__module__):
+            for manager in (drop_mgr, raise_mgr):
+                manager.begin_drain()
+                assert manager.drain_pending(timeout=0).completed
             assert drop_mgr.add("thread-1", [HumanMessage("msg", id="h1")], user_id="alice") is None
         assert any("OpenViking capture cursor persistence failed" in r.getMessage() for r in caplog.records)
 
         with pytest.raises(MemoryManagerError, match="OpenViking capture cursor persistence failed"):
             raise_mgr.add("thread-1", [HumanMessage("msg", id="h1")], user_id="alice")
+        for manager in (drop_mgr, raise_mgr):
+            report = manager.drain_pending(timeout=0)
+            assert (report.completed, report.failed, report.error) == (False, 1, "Memory write failed")
     finally:
         drop_mgr.close()
         raise_mgr.close()

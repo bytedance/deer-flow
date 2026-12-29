@@ -164,6 +164,41 @@ async def test_shutdown_cancels_worker_attached_after_store_admission(monkeypatc
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("coordination", [False, True])
+async def test_run_attached_during_or_after_shutdown_is_stored_as_interrupted(coordination):
+    """The second start uses up the budget, so shutdown cannot store the first one either."""
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
+
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    metadata = {RUN_GRANT_METADATA: "grant"} if coordination else None
+    records = [await manager.create(thread, metadata=metadata) for thread in ("during", "after")]
+    for record in records:
+        manager.expect_worker(record.run_id)
+    workers = []
+
+    def attach(record):
+        workers.append(asyncio.create_task(asyncio.Event().wait()))
+        manager.attach_task(record.run_id, workers[-1])
+
+    shutdown = asyncio.create_task(manager.shutdown(timeout=0.1))
+    async with asyncio.timeout(5):
+        while not manager.is_draining:
+            await asyncio.sleep(0)
+        # Past the first scan of shutdown(), before its last one.
+        await asyncio.sleep(0.01)
+    attach(records[0])
+    await asyncio.wait_for(shutdown, 5)
+    assert records[1].status == RunStatus.pending and not records[1].abort_event.is_set()
+    attach(records[1])
+    assert await manager.wait_runs_drained(timeout=5)
+    assert all(worker.cancelled() for worker in workers)
+    for record in records:
+        row = await store.get(record.run_id)
+        assert (row["status"], row.get("stop_reason")) == ("interrupted", WORKER_SHUTDOWN if coordination else None)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("attaches", [True, False])
 async def test_shutdown_waits_for_expected_worker_of_cancelled_run(attaches):
     manager = RunManager(store=MemoryRunStore())

@@ -264,6 +264,7 @@ class HonchoMemoryManager(MemoryManager):
             raise
         except Exception as exc:
             logger.warning("honcho memory: %s failed for thread %s: %s", operation, thread_id, exc)
+            self._writes.record_failure()
 
     # ── Tier 1: read ─────────────────────────────────────────────────────
     def get_context(
@@ -349,6 +350,9 @@ class HonchoMemoryManager(MemoryManager):
             "history": {},
         }
 
+    def begin_drain(self) -> None:
+        self._writes.begin_drain()
+
     def drain_snapshot(self) -> MemoryDrainSnapshot:
         return self._writes.snapshot()
 
@@ -357,7 +361,7 @@ class HonchoMemoryManager(MemoryManager):
 
     def shutdown_flush(self, timeout: float) -> bool:
         """Wait for writes that outlived their cancelled runs; nothing is buffered locally."""
-        return self._writes.drain(timeout).completed
+        return not self._writes.drain(timeout).processing
 
     def close(self) -> None:
         """Release the HTTP client (gateway shutdown hook)."""

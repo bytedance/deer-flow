@@ -21,7 +21,7 @@ from typing import Any, ClassVar, Literal
 import httpx
 from pydantic import PrivateAttr
 
-from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot, MemoryManager, MemoryManagerError, MemoryReadError
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot, MemoryManager, MemoryManagerError, MemoryReadError, MemoryWriteTracker, tracked_write
 
 from .config import OpenVikingConfig
 from .credentials import (
@@ -89,6 +89,7 @@ class OpenVikingMemoryManager(MemoryManager):
     _session_locks_guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
     _lifecycle: threading.Condition = PrivateAttr(default_factory=threading.Condition)
     _active_operations: int = PrivateAttr(default=0)
+    _writes: MemoryWriteTracker = PrivateAttr(default_factory=MemoryWriteTracker)
     _closed: bool = PrivateAttr(default=False)
     _close_requested: bool = PrivateAttr(default=False)
     _resources_closed: bool = PrivateAttr(default=False)
@@ -422,25 +423,33 @@ class OpenVikingMemoryManager(MemoryManager):
             return False
         return isinstance(payload, dict) and payload.get("status") == "ok"
 
+    def begin_drain(self) -> None:
+        self._writes.begin_drain()
+
     def drain_snapshot(self) -> MemoryDrainSnapshot:
+        writes = self._writes.snapshot()
         with self._lifecycle:
             return MemoryDrainSnapshot(
-                processing_updates=self._active_operations,
-                is_processing=bool(self._active_operations),
-                last_error="Memory backend unavailable" if self._closed or self._cleanup_failed else None,
+                processing_updates=max(self._active_operations, writes.processing_updates),
+                is_processing=bool(self._active_operations or writes.is_processing),
+                failed_since_drain=writes.failed_since_drain,
+                last_error="Memory backend unavailable" if self._closed or self._cleanup_failed else writes.last_error,
             )
 
     def drain_pending(self, timeout: float) -> MemoryDrainReport:
         """Wait for quiescence without requesting client or provider shutdown."""
+        deadline = time.monotonic() + timeout
         with self._lifecycle:
             self._lifecycle.wait_for(lambda: not self._active_operations or self._closed, timeout=timeout)
-            snapshot = self.drain_snapshot()
-            return MemoryDrainReport(
-                completed=not snapshot.is_processing and not snapshot.last_error,
-                processing=snapshot.processing_updates,
-                failed=int(snapshot.last_error is not None),
-                error=snapshot.last_error,
-            )
+        # A failing write ends its operation before the tracker records the failure.
+        self._writes.drain(deadline - time.monotonic())
+        snapshot = self.drain_snapshot()
+        return MemoryDrainReport(
+            completed=not snapshot.is_processing and not snapshot.last_error,
+            processing=snapshot.processing_updates,
+            failed=snapshot.failed_since_drain or int(snapshot.last_error is not None),
+            error=snapshot.last_error,
+        )
 
     def shutdown_flush(self, timeout: float) -> bool:
         """Stop new work, drain accepted calls, and close owned resources."""
@@ -479,6 +488,7 @@ class OpenVikingMemoryManager(MemoryManager):
         if not done.is_set() and not already_timed_out:
             done.wait(timeout=self._config.timeout_seconds)
 
+    @tracked_write
     def _write_conversation(
         self,
         thread_id: str,
@@ -504,6 +514,7 @@ class OpenVikingMemoryManager(MemoryManager):
                 if self._config.write_failure_policy == "raise":
                     raise
                 logger.error("%s Dropping the memory write (thread=%s).", exc, thread_id)
+                self._writes.record_failure()
                 return
             session_id = _session_id(
                 resolved_user,
@@ -1118,6 +1129,7 @@ class OpenVikingMemoryManager(MemoryManager):
         if self._config.write_failure_policy == "raise":
             raise MemoryManagerError(detail) from exc
         logger.error(detail, exc_info=True)
+        self._writes.record_failure()
 
 
 def _should_retry_with_home_alias(exc: Exception) -> bool:

@@ -24,6 +24,8 @@ async def test_lifecycle_drain_and_status_do_not_block_event_loop(monkeypatch):
     workers = []
 
     class MemoryBackend:
+        supports_online_drain = True
+
         def begin_drain(self):
             pass
 
