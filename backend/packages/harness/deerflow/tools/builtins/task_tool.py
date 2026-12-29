@@ -1148,7 +1148,7 @@ async def _delegate_task(
 
     parent_context = task_context(runtime)
     input_control = run_input_control(parent_context)
-    input_gate = input_control.child(tool_call_id) if input_control is not None else None
+    input_gate = input_control.child(tool_call_id, dispatch_message_id=dispatch_message_id) if input_control is not None else None
     result_command = partial(_task_result_command, message_id=input_gate.result_id) if input_gate is not None else _task_result_command
     runtime_app_config = app_config if app_config is not None else await resolve_task_app_config(parent_context)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
@@ -1455,7 +1455,7 @@ async def _delegate_task(
 
     try:
         if input_control is not None:
-            input_control.bind_execution(tool_call_id, execution_id)
+            input_control.bind_execution(tool_call_id, execution_id, dispatch_message_id=dispatch_message_id)
         writer = get_stream_writer()
         # Send Task Started message. This is a real await point (registered
         # handlers run here), so it belongs inside the guarded region: an emit
