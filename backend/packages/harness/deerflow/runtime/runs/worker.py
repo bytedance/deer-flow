@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import Context
 from dataclasses import dataclass, field
@@ -545,22 +545,39 @@ class _PartialAssistantResponseAccumulator:
 
     text_by_id: dict[str, str] = field(default_factory=dict)
 
-    def observe(self, chunk: Any) -> None:
-        if not isinstance(chunk, tuple) or len(chunk) != 2:
+    async def publish(self, bridge: Any, run_id: str, event: str, payload: Any, chunk: Any) -> None:
+        delta = self._text_delta(chunk)
+        if delta is None:
+            await bridge.publish(run_id, event, payload)
             return
+
+        message_id, text = delta
+
+        def acknowledge() -> None:
+            self.text_by_id[message_id] = self.text_by_id.get(message_id, "") + text
+
+        publish_with_ack = _declared_bridge_method(bridge, "publish_with_ack")
+        if publish_with_ack is None:
+            await bridge.publish(run_id, event, payload)
+            acknowledge()
+        else:
+            await publish_with_ack(run_id, event, payload, on_ack=acknowledge)
+
+    @staticmethod
+    def _text_delta(chunk: Any) -> tuple[str, str] | None:
+        if not isinstance(chunk, tuple) or len(chunk) != 2:
+            return None
         message, _metadata = chunk
         if not isinstance(message, (AIMessage, AIMessageChunk)):
-            return
+            return None
         additional_kwargs = getattr(message, "additional_kwargs", None)
         if isinstance(additional_kwargs, Mapping) and additional_kwargs.get("hide_from_ui") is True:
-            return
+            return None
         message_id = getattr(message, "id", None)
         if not isinstance(message_id, str) or not message_id:
-            return
+            return None
         text = message_to_text(message, text_attribute_fallback=True)
-        if not text:
-            return
-        self.text_by_id[message_id] = self.text_by_id.get(message_id, "") + text
+        return (message_id, text) if text else None
 
     def messages(self) -> list[AIMessage]:
         return [AIMessage(id=message_id, content=text) for message_id, text in self.text_by_id.items() if text.strip()]
@@ -702,6 +719,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__tool_approval_runtime",
             LEAD_TURN_BUDGET_CONTEXT_KEY,
             "_hitl_disabled_resume_escape",
+            "_legacy_approval_rejection",
             THREAD_INCARNATION_CONTEXT_KEY,
             THREAD_INCARNATION_METADATA_GUARD_KEY,
             "is_subagent",
@@ -839,6 +857,9 @@ class RunContext:
     scheduled_task_runtime: Mapping[str, Any] | None = field(default=None)
     # Host-only preflight under durable run ownership; failures reject execution.
     verify_artifacts: Any | None = field(default=None)
+    legacy_approval_rejection: bool = False
+    # Bound only by the Gateway for a recovered worker approval, never by request config.
+    resolve_worker_approval: Callable[[Any, str, str, Any], Awaitable[list[Mapping[str, Any]]]] | None = None
 
 
 def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> None:
@@ -1637,15 +1658,13 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         hitl_app_config = ctx.app_config
-        all_reject_hitl_resume = _is_all_reject_hitl_resume(graph_input)
-        if hitl_app_config is None and all_reject_hitl_resume:
+        # The v1 node consumes its own pause. Enabling the v2 hook here would
+        # also deny new tool calls during goal continuation.
+        v2_reject_resume = not ctx.legacy_approval_rejection and _is_all_reject_hitl_resume(graph_input)
+        if hitl_app_config is None and v2_reject_resume:
             hitl_app_config = get_app_config()
         hitl_config = getattr(hitl_app_config, "hitl_approval", None)
-        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and all_reject_hitl_resume
-        hitl_resume_actions = await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
-        hitl_resume_calls = _hitl_action_calls(hitl_resume_actions)
-        if journal is not None and hitl_resume_calls:
-            journal.adopt_resumed_tool_calls(hitl_resume_calls)
+        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and v2_reject_resume
         agent_app_config = ctx.app_config
         if hitl_resume_escape:
             agent_app_config = hitl_app_config.model_copy(deep=True)
@@ -1667,6 +1686,8 @@ async def run_agent(
         # A disabled all-reject escape still needs the HITL hook to consume the
         # pending interrupt. The assembly marker makes that hook deny rather
         # than pause again; all other runs cannot inject this internal mode.
+        if ctx.legacy_approval_rejection:
+            runtime_ctx["_legacy_approval_rejection"] = True
         runtime_ctx.pop("_hitl_disabled_resume_escape", None)
         if hitl_resume_escape:
             runtime_ctx["_hitl_disabled_resume_escape"] = True
@@ -1851,9 +1872,25 @@ async def run_agent(
                     pre_run_checkpoint_id = rollback_point.config.get("configurable", {}).get("checkpoint_id")
                     pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": list(rollback_point.messages)})
 
+                # Recover both execution and journal ownership from the same
+                # live pause. A recent-history scan can miss a deep backfill.
+                verified_worker_pause_id = None
+                target = config.get("configurable", {})
+                if resolve_approval := getattr(ctx, "resolve_worker_approval", None):
+                    selected_id = target.get("checkpoint_id")
+                    if not selected_id or target.get("checkpoint_ns") or not v2_reject_resume:
+                        raise CheckpointResumeRejected(f"Run {run_id} cannot recover this worker approval")
+                    actions = await resolve_approval(checkpointer, thread_id, selected_id, graph_input.resume)
+                    if not actions:
+                        raise CheckpointResumeRejected(f"Run {run_id} no longer targets the pending worker approval")
+                    verified_worker_pause_id = selected_id
+                else:
+                    actions = [] if ctx.legacy_approval_rejection else await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
+                if journal is not None and actions:
+                    journal.adopt_resumed_tool_calls(_hitl_action_calls(actions))
+
                 # Only normal user turns on the current head inherit pending
                 # results. Check the selector before delta replay consumes it.
-                target = config.get("configurable", {})
                 if rollback_point is not None and not _is_edit_replay_run(record) and not target.get("checkpoint_id") and not target.get("checkpoint_ns"):
                     incoming = _graph_input_messages(graph_input)
                     if isinstance(graph_input, dict) and incoming and all(isinstance(message, HumanMessage) for message in incoming):
@@ -1906,6 +1943,7 @@ async def run_agent(
                     thread_id=thread_id,
                     run_id=run_id,
                     resume_command=graph_input is None or _is_resume_command_input(graph_input),
+                    verified_worker_pause_id=verified_worker_pause_id,
                 )
             if resumed_messages is not None:
                 # The graph now starts from the selected state, so the
@@ -2082,14 +2120,7 @@ async def run_agent(
             nonlocal invocation_id, llm_error_fallback_message
             if input_control is not None:
                 await input_control.inputs.reopen()
-            # Only an opted-in, leased bridge can buffer token deltas. Ask
-            # LangGraph for a step boundary even for messages-only clients:
-            # providers need not send a final chunk before a tool is scheduled.
-            make_publisher = _declared_bridge_method(bridge, "message_publisher") if "messages" in lg_modes else None
-            publisher = make_publisher(run_id) if make_publisher is not None else None
-            internal_updates = publisher is not None and "updates" not in lg_modes
-            graph_modes = [*lg_modes, "updates"] if internal_updates else lg_modes
-            file_tool_chunk_batcher = _LargeFileToolChunkBatcher() if "messages-tuple" in requested_modes and (len(lg_modes) > 1 or stream_subgraphs) else None
+            file_tool_chunk_batcher = _LargeFileToolChunkBatcher() if "messages-tuple" in requested_modes else None
             # A Goal continuation is a distinct graph invocation on the same run and thread.
             invocation = uuid4()
             invocation_id = invocation.hex
@@ -2100,7 +2131,7 @@ async def run_agent(
                 journal.step_limit_root = root_id
             try:
                 async with _checkpoint_thread_lock(thread_id):
-                    if len(graph_modes) == 1 and not stream_subgraphs:
+                    if len(lg_modes) == 1 and not stream_subgraphs:
                         # Single mode, no subgraphs: astream yields raw chunks
                         single_mode = lg_modes[0]
                         stream = agent.astream(input_payload, config=stream_config, stream_mode=single_mode)
@@ -2121,9 +2152,10 @@ async def run_agent(
                                 single_payload = serialize(chunk, mode=single_mode)
                                 if single_mode == "values" and seq_stamper is not None:
                                     single_payload = await seq_stamper.stamp(single_payload)
-                                await bridge.publish(run_id, sse_event, single_payload)
                                 if single_mode == "messages" and partial_assistant_response is not None:
-                                    partial_assistant_response.observe(chunk)
+                                    await partial_assistant_response.publish(bridge, run_id, sse_event, single_payload, chunk)
+                                else:
+                                    await bridge.publish(run_id, sse_event, single_payload)
                                 observe_stream_pause(single_mode, chunk, ())
                                 if single_mode == "custom":
                                     await subagent_events.add(chunk)
@@ -2151,7 +2183,7 @@ async def run_agent(
                     stream = agent.astream(
                         input_payload,
                         config=stream_config,
-                        stream_mode=graph_modes,
+                        stream_mode=lg_modes,
                         subgraphs=stream_subgraphs,
                     )
                     broke_on_abort = False
@@ -2162,14 +2194,8 @@ async def run_agent(
                                 logger.info("Run %s abort requested — stopping", run_id)
                                 break
 
-                            mode, chunk, namespace = _unpack_stream_item(item, graph_modes, stream_subgraphs)
+                            mode, chunk, namespace = _unpack_stream_item(item, lg_modes, stream_subgraphs)
                             if mode is None:
-                                continue
-                            if internal_updates and mode == "updates":
-                                if not namespace and file_tool_chunk_batcher is not None:
-                                    for pending in file_tool_chunk_batcher.flush():
-                                        await publisher.publish(run_id, "messages", serialize(pending, mode="messages"))
-                                await publisher.flush()
                                 continue
 
                             if not namespace and mode != "custom":
@@ -2183,7 +2209,7 @@ async def run_agent(
                                     llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk, scope_ids)
                             observe_stream_pause(mode, chunk, namespace)
                             await _publish_stream_item(
-                                bridge=publisher or bridge,
+                                bridge=bridge,
                                 run_id=run_id,
                                 mode=mode,
                                 chunk=chunk,
@@ -2191,9 +2217,8 @@ async def run_agent(
                                 file_tool_chunk_batcher=file_tool_chunk_batcher,
                                 subagent_events=subagent_events,
                                 seq_stamper=seq_stamper,
+                                partial_assistant_response=partial_assistant_response,
                             )
-                            if not namespace and mode == "messages" and partial_assistant_response is not None:
-                                partial_assistant_response.observe(chunk)
                     finally:
                         close_error = sys.exception()
                         try:
@@ -2218,26 +2243,23 @@ async def run_agent(
                     journal.step_limit_root = None
                 stream_error = sys.exception()
                 try:
-                    try:
-                        if file_tool_chunk_batcher is not None:
-                            for publish_chunk in file_tool_chunk_batcher.finish():
-                                await bridge.publish(run_id, "messages", serialize(publish_chunk, mode="messages"))
-                    finally:
-                        if publisher is not None:
-                            await publisher.flush()
-                except asyncio.CancelledError:
-                    # Cancellation wins over a concurrent write error. Observe
-                    # the settled batch separately so it cannot mask terminal END.
-                    if publisher is not None:
-                        try:
-                            await publisher.drain()
-                        except Exception:
-                            logger.warning("Stream write failed while cancelling run %s", run_id, exc_info=True)
-                    raise
+                    if file_tool_chunk_batcher is not None:
+                        for publish_chunk in file_tool_chunk_batcher.finish():
+                            await bridge.publish(run_id, "messages", serialize(publish_chunk, mode="messages"))
                 except Exception:
                     if stream_error is None:
                         raise
-                    logger.debug("Could not flush pending stream chunks for run %s", run_id, exc_info=True)
+                    logger.debug("Could not flush pending file-tool chunks for run %s", run_id, exc_info=True)
+                finally:
+                    flush = _declared_bridge_method(bridge, "flush_worker_messages")
+                    if flush is not None and "messages" in lg_modes:
+                        active_error = sys.exception()
+                        try:
+                            await flush(run_id)
+                        except Exception:
+                            if active_error is None and not record.abort_event.is_set():
+                                raise
+                            logger.warning("Stream write failed while stopping run %s", run_id, exc_info=True)
 
         # 7. Stream the requested turn, then optionally continue hidden goal turns.
         # Clear any stale stop_reason before the first (user-visible) turn only.
@@ -2671,7 +2693,21 @@ async def run_agent(
                         # RunRecord lifetime in integer seconds, including admission
                         # delay. Persist zero for sub-second successful turns.
                         duration = max(0, int((updated - created).total_seconds()))
-                        await _persist_run_duration(checkpointer=checkpointer, thread_id=thread_id, run_id=run_id, duration_seconds=duration)
+                        # A recovered worker can resume below history backfills.
+                        # LangGraph drops mapping-valued config metadata, so merge
+                        # the pre-run cache into the normal run-owned final write.
+                        if rollback_point and selected_checkpoint_id and (record.metadata or {}).get(RUN_GRANT_METADATA) and _is_resume_command_input(graph_input):
+                            history = rollback_point.metadata
+                            durations = history.get("run_durations")
+                            attribution = history.get(RUN_MESSAGE_IDS_METADATA_KEY)
+                            await persist_run_history_metadata(
+                                checkpointer=checkpointer,
+                                thread_id=thread_id,
+                                durations={**(durations if isinstance(durations, dict) else {}), run_id: duration},
+                                message_run_ids=attribution if isinstance(attribution, dict) else None,
+                            )
+                        else:
+                            await _persist_run_duration(checkpointer=checkpointer, thread_id=thread_id, run_id=run_id, duration_seconds=duration)
                     except Exception:
                         logger.debug("Failed to persist run duration for thread %s run %s (non-fatal)", thread_id, run_id)
 
@@ -4044,6 +4080,7 @@ async def _linearize_delta_checkpoint_resume(
     thread_id: str,
     run_id: str,
     resume_command: bool = False,
+    verified_worker_pause_id: str | None = None,
 ) -> list[Any] | None:
     """Replace a delta-mode checkpoint fork with an equivalent linear write.
 
@@ -4092,6 +4129,12 @@ async def _linearize_delta_checkpoint_resume(
     if configurable.get("checkpoint_ns"):
         # Subgraph namespaces have their own lineage; the Gateway only selects
         # root checkpoints, so leave anything else untouched.
+        return None
+
+    if resume_command and checkpoint_id == verified_worker_pause_id:
+        # Only title/history copies separate this pause from the head. No
+        # sibling wrote messages, and a state rewrite would discard the task
+        # and its earlier answers. Resume it with its pending writes intact.
         return None
 
     head_config: dict[str, Any] = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
@@ -4884,6 +4927,7 @@ async def _publish_stream_item(
     file_tool_chunk_batcher: Any,
     subagent_events: Any,
     seq_stamper: Any = None,
+    partial_assistant_response: _PartialAssistantResponseAccumulator | None = None,
 ) -> None:
     """Publish one stream frame, preserving the subgraph namespace.
 
@@ -4909,6 +4953,9 @@ async def _publish_stream_item(
             # Root frames only: a subagent's snapshot is not part of this
             # thread's feed ordering (the namespaced branch returned above).
             payload = await seq_stamper.stamp(payload)
-        await bridge.publish(run_id, sse_event, payload)
+        if mode == "messages" and partial_assistant_response is not None:
+            await partial_assistant_response.publish(bridge, run_id, sse_event, payload, publish_chunk)
+        else:
+            await bridge.publish(run_id, sse_event, payload)
     if mode == "custom":
         await subagent_events.add(chunk)

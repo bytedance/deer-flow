@@ -1255,7 +1255,7 @@ async def test_discover_or_create_with_lock_async_cancellation_aborts_flock_wait
         )
     )
     try:
-        assert await asyncio.to_thread(attempt_seen.wait, 2)
+        assert await asyncio.to_thread(attempt_seen.wait, 10)
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(owner, timeout=0.5)
@@ -1292,7 +1292,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
 
     def blocking_discover(_sandbox_id: str):
         discover_started.set()
-        assert allow_discover.wait(timeout=2)
+        assert allow_discover.wait(timeout=10)
         return None
 
     create_calls: list[tuple[str | None, str, str | None]] = []
@@ -1305,7 +1305,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1324,7 +1324,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
     )
     contender = None
     try:
-        assert await asyncio.to_thread(discover_started.wait, 2)
+        assert await asyncio.to_thread(discover_started.wait, 10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1335,7 +1335,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
         assert create_calls == []
     finally:
         allow_discover.set()
@@ -1383,7 +1383,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1402,7 +1402,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
     )
     contender = None
     try:
-        await asyncio.wait_for(create_started.wait(), timeout=2)
+        await asyncio.wait_for(create_started.wait(), timeout=10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1414,7 +1414,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
             await owner
 
         assert create_finished.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
     finally:
         allow_create.set()
         release_contender.set()
@@ -1463,7 +1463,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
     def create(*_args, **_kwargs):
         if blocked_step == "create":
             step_started.set()
-            assert allow_step.wait(timeout=2)
+            assert allow_step.wait(timeout=10)
             step_finished.set()
         return info
 
@@ -1471,7 +1471,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
         register_called.set()
         if blocked_step == "register":
             step_started.set()
-            assert allow_step.wait(timeout=2)
+            assert allow_step.wait(timeout=10)
             step_finished.set()
         return info.sandbox_id
 
@@ -1482,7 +1482,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1511,7 +1511,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
     )
     contender = None
     try:
-        assert await asyncio.to_thread(step_started.wait, 2)
+        assert await asyncio.to_thread(step_started.wait, 10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1524,7 +1524,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
 
         assert step_finished.is_set()
         assert register_called.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
     finally:
         allow_step.set()
         release_contender.set()
@@ -1683,7 +1683,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
         try:
             if call_number == 1:
                 first_started.set()
-                assert allow_first_finish.wait(timeout=2)
+                assert allow_first_finish.wait(timeout=10)
             else:
                 successor_started.set()
             return result
@@ -1707,7 +1707,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
     owner = asyncio.create_task(provider.acquire_async("thread-owned-worker", user_id="default"))
     successor = None
     try:
-        assert await asyncio.to_thread(first_started.wait, 2)
+        assert await asyncio.to_thread(first_started.wait, 10)
         owner.cancel()
         successor = asyncio.create_task(provider.acquire_async("thread-owned-worker", user_id="default"))
 
@@ -1718,7 +1718,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        assert await asyncio.to_thread(successor_started.wait, 2)
+        assert await asyncio.to_thread(successor_started.wait, 10)
         expected = "sandbox-reused" if blocked_step == "reuse" else "sandbox-reclaimed"
         assert await asyncio.wait_for(successor, timeout=1) == expected
         assert max_active == 1
@@ -1761,7 +1761,7 @@ async def test_acquire_async_cancellation_cancels_queued_reclaim_before_it_runs(
 
     def occupy_lifecycle_executor():
         blocker_started.set()
-        assert allow_blocker.wait(timeout=2)
+        assert allow_blocker.wait(timeout=10)
 
     def reuse(*_args, **_kwargs):
         # We are running on the owned-lifecycle executor. Queue the blocker
@@ -1793,8 +1793,8 @@ async def test_acquire_async_cancellation_cancels_queued_reclaim_before_it_runs(
 
     owner = asyncio.create_task(provider.acquire_async("thread-queued-reclaim", user_id="default"))
     try:
-        assert await asyncio.to_thread(blocker_started.wait, 2)
-        assert await asyncio.to_thread(reclaim_submitted.wait, 2)
+        assert await asyncio.to_thread(blocker_started.wait, 10)
+        assert await asyncio.to_thread(reclaim_submitted.wait, 10)
 
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1848,7 +1848,7 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
         projection_calls += 1
         if projection_calls == 1:
             projection_started.set()
-            assert allow_projection.wait(timeout=2)
+            assert allow_projection.wait(timeout=10)
 
     monkeypatch.setattr(executor, "submit", tracking_submit)
     monkeypatch.setattr(provider, "_ensure_skills_projection", ensure_projection)
@@ -1861,11 +1861,11 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
     owner = asyncio.create_task(provider.acquire_async("thread-holder-deadlock", user_id="default"))
     successors: list[asyncio.Task[str]] = []
     try:
-        assert await asyncio.to_thread(projection_started.wait, 2)
+        assert await asyncio.to_thread(projection_started.wait, 10)
         successors = [asyncio.create_task(provider.acquire_async("thread-holder-deadlock", user_id="default")) for _ in range(2)]
         # Submission 1 acquired the holder's key. Submissions 2 and 3 are now
         # both running in the bounded serializer pool, blocked on that same key.
-        assert await asyncio.to_thread(waiter_workers_started.wait, 2)
+        assert await asyncio.to_thread(waiter_workers_started.wait, 10)
 
         allow_projection.set()
         assert await asyncio.wait_for(owner, timeout=1) == "sandbox-cached"

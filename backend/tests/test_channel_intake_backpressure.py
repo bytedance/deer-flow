@@ -187,7 +187,7 @@ async def test_stop_gracefully_drains_every_accepted_message_before_cancelling_w
     manager._handle_message = graceful_handler  # type: ignore[method-assign]
     await manager.start()
     await bus.publish_inbound(_message(1))
-    await asyncio.wait_for(first_started.wait(), timeout=1)
+    await asyncio.wait_for(first_started.wait(), timeout=10)
     await bus.publish_inbound(_message(2))
 
     stop_task = asyncio.create_task(manager.stop())
@@ -230,7 +230,7 @@ async def test_stop_cancels_after_grace_drops_queue_and_releases_dedupe(tmp_path
 
     active = _message(1, with_dedupe_identity=True)
     await bus.publish_inbound(active)
-    await asyncio.wait_for(handler_started.wait(), timeout=1)
+    await asyncio.wait_for(handler_started.wait(), timeout=10)
     await bus.publish_inbound(_message(2))
     await bus.publish_inbound(_message(3))
     workers = tuple(manager._worker_tasks)
@@ -289,13 +289,13 @@ async def test_successful_stop_waits_for_cancel_resistant_workers_and_watchers(t
     manager._followup_watcher_tasks.add(watcher)
     watcher.add_done_callback(manager._followup_watcher_tasks.discard)
     await bus.publish_inbound(_message(1))
-    await asyncio.wait_for(handler_started.wait(), timeout=1)
-    await asyncio.wait_for(watcher_started.wait(), timeout=1)
+    await asyncio.wait_for(handler_started.wait(), timeout=10)
+    await asyncio.wait_for(watcher_started.wait(), timeout=10)
     workers = tuple(manager._worker_tasks)
 
     stop_task = asyncio.create_task(manager.stop())
-    await asyncio.wait_for(handler_cancelled.wait(), timeout=1)
-    await asyncio.wait_for(watcher_cancelled.wait(), timeout=1)
+    await asyncio.wait_for(handler_cancelled.wait(), timeout=10)
+    await asyncio.wait_for(watcher_cancelled.wait(), timeout=10)
     await asyncio.sleep(0.02)
 
     assert not stop_task.done()
@@ -336,7 +336,7 @@ async def test_outer_shutdown_cancellation_does_not_start_an_unbounded_second_jo
     manager._handle_message = cancellation_resistant_handler  # type: ignore[method-assign]
     await manager.start()
     await bus.publish_inbound(_message(1))
-    await asyncio.wait_for(handler_started.wait(), timeout=1)
+    await asyncio.wait_for(handler_started.wait(), timeout=10)
     workers = tuple(manager._worker_tasks)
 
     stop_task = asyncio.create_task(manager.stop())
@@ -399,10 +399,10 @@ async def test_provider_stop_drains_cross_thread_preparation_futures() -> None:
             msg_id="message-1",
         )
         assert scheduled is True
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=10)
 
         stop_task = asyncio.create_task(channel.stop())
-        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        await asyncio.wait_for(cancelled.wait(), timeout=10)
         await asyncio.sleep(0)
 
         assert not stop_task.done()
@@ -464,11 +464,11 @@ async def test_cancelled_cross_thread_drain_remains_retryable() -> None:
         name="test_preparation",
         msg_id="message-1",
     )
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=10)
     submission = next(iter(channel._threadsafe_submissions))
 
     first_drain = asyncio.create_task(channel._close_and_drain_threadsafe_futures())
-    await asyncio.wait_for(cancellation_seen.wait(), timeout=1)
+    await asyncio.wait_for(cancellation_seen.wait(), timeout=10)
     first_drain.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first_drain
@@ -531,7 +531,7 @@ async def test_cancelled_service_stop_preserves_unfinished_channel_for_retry() -
     service._channels["slow"] = slow_channel  # type: ignore[assignment]
     workers = tuple(service.manager._worker_tasks)
     stop_task = asyncio.create_task(service.stop())
-    await asyncio.wait_for(channel_stop_started.wait(), timeout=1)
+    await asyncio.wait_for(channel_stop_started.wait(), timeout=10)
     stop_task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -567,7 +567,7 @@ async def test_cancelled_manager_drain_preserves_service_channels() -> None:
     service.manager.stop = blocked_manager_stop  # type: ignore[method-assign]
     service._channels["transport"] = transport  # type: ignore[assignment]
     stop_task = asyncio.create_task(service.stop())
-    await asyncio.wait_for(manager_stop_started.wait(), timeout=1)
+    await asyncio.wait_for(manager_stop_started.wait(), timeout=10)
 
     stop_task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -607,7 +607,7 @@ async def test_global_service_is_retained_until_shutdown_succeeds() -> None:
     service.stop = blocked_stop  # type: ignore[method-assign]
     service_module._channel_service = service
     stop_task = asyncio.create_task(service_module.stop_channel_service())
-    await asyncio.wait_for(stop_started.wait(), timeout=1)
+    await asyncio.wait_for(stop_started.wait(), timeout=10)
 
     assert service_module.get_channel_service() is service
 

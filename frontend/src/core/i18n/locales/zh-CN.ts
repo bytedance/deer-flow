@@ -1220,6 +1220,16 @@ export const zhCN: Translations = {
 
   // 定时任务
   scheduledTasks: {
+    timePreview: {
+      loading: "正在向服务器核对时间…",
+      failed: "无法向服务器核对时间。",
+      retry: "重试预览",
+      scheduled: "计划执行时间为 {time}",
+      next: "下一次执行时间为 {time}",
+      random: "此计划在保存时随机选择执行时间，例如 {time}。",
+      end: "截止于 {time}",
+      different: "浏览器将同一时刻显示为 {time}。排期以服务器的时区规则为准。",
+    },
     scheduleType: {
       cron: "重复",
       once: "单次",
@@ -2159,6 +2169,8 @@ export const zhCN: Translations = {
       reject: "拒绝",
       approveAll: "全部批准",
       rejectAll: "全部拒绝并结束",
+      legacyRecovery:
+        "这条旧版审批的工具调用 ID 缺失或重复。全部拒绝后即可继续对话，以下操作均不会执行。",
       submitDecisions: "提交所选决定",
       reasonLabel: "拒绝理由（可选）",
       reasonPlaceholder: "告诉智能体不应执行这些工具的原因……",
