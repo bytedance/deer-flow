@@ -2,12 +2,16 @@
 
 import json
 import logging
+from collections.abc import Callable
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +68,7 @@ def _run(query: str = "test query", max_results: int = 5) -> dict:
     return json.loads(web_search_tool.invoke({"query": query, "max_results": max_results}))
 
 
-def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, *, status: int = 200, api_key: str | None = "test-serply-key", **settings: object) -> tuple[dict, list[httpx.Request]]:
+def _mock_serply_http(monkeypatch: pytest.MonkeyPatch, respond: Callable[[httpx.Request], httpx.Response], *, api_key: str | None = "test-serply-key", **settings: object) -> list[httpx.Request]:
     from deerflow.community.serply import tools
     from deerflow.config.tool_config import ToolConfig
 
@@ -73,13 +77,32 @@ def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, *, status: i
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
     requests: list[httpx.Request] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(status, json=payload)
+        return respond(request)
 
-    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    client = partial(httpx.Client, transport=httpx.MockTransport(handle))
     monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+    return requests
+
+
+def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, *, status: int = 200, api_key: str | None = "test-serply-key", **settings: object) -> tuple[dict, list[httpx.Request]]:
+    requests = _mock_serply_http(monkeypatch, lambda _: httpx.Response(status, json=payload), api_key=api_key, **settings)
     return _run("  test query  "), requests
+
+
+def _invoke_tool_call() -> ToolMessage:
+    from deerflow.community.serply.tools import web_search_tool
+
+    args = {"query": "test query"}
+    call = ToolCall(type="tool_call", name="web_search", id="serply-test", args=args)
+    message = web_search_tool.invoke(call)
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == call["id"]
+    content = web_search_tool.invoke(args)
+    assert isinstance(content, str)
+    assert message.content == content
+    return normalize_tool_message(message)
 
 
 class TestGetApiKey:
@@ -163,6 +186,87 @@ class TestCoerceVertical:
 
 
 class TestWebSearchTool:
+    @pytest.mark.parametrize(
+        ("status", "category", "vertical"),
+        [
+            (400, "unknown", "search"),
+            (401, "auth", "search"),
+            (403, "auth", "news"),
+            (404, "not_found", "scholar"),
+            (408, "transient", "search"),
+            (429, "rate_limited", "news"),
+            (500, "internal", "scholar"),
+            (502, "transient", "search"),
+            (503, "transient", "news"),
+            (504, "transient", "scholar"),
+        ],
+    )
+    def test_http_failure_artifact(self, monkeypatch, caplog, status, category, vertical):
+        requests = _mock_serply_http(monkeypatch, lambda _: httpx.Response(status, text="private-serply-body"), vertical=vertical)
+        with caplog.at_level(logging.ERROR, logger="deerflow.community.serply.tools"):
+            message = _invoke_tool_call()
+
+        assert message.artifact == {"deerflow_http_response": {"status_code": status}}
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+        assert message.content == json.dumps({"error": f"Serply API error: HTTP {status}", "query": "test query"}, ensure_ascii=False)
+        assert [request.url.path for request in requests] == [f"/v1/{vertical}/"] * 2
+        assert "private-serply-body" not in message.content
+        logs = [record.getMessage() for record in caplog.records if record.name == "deerflow.community.serply.tools"]
+        assert logs == [f"Serply API returned HTTP {status}"] * 2
+        assert all("private-serply-body" not in log for log in logs)
+
+    @pytest.mark.parametrize(
+        ("response", "settings", "expected_status", "expected_text"),
+        [
+            pytest.param({"status_code": 200, "json": {"results": [{"title": "HTTP 429", "link": "https://example.com/", "description": "HTTP 429"}]}}, {}, "success", "HTTP 429", id="success"),
+            pytest.param({"status_code": 200, "json": {"results": _search_rows(1)}}, {"exclude_domains": ["example.com"]}, "success", '"total_results": 0', id="filtered-empty"),
+            pytest.param({"status_code": 200, "json": {"results": []}}, {}, "error", "No results found", id="unfiltered-empty"),
+            pytest.param({"status_code": 200, "json": []}, {}, "error", "unexpected response format", id="non-dict"),
+            pytest.param({"status_code": 200, "json": {"results": "HTTP 429"}}, {}, "error", "unexpected response format", id="non-list"),
+            pytest.param({"status_code": 200, "text": "not JSON"}, {}, "error", "Expecting value", id="invalid-json"),
+            pytest.param({"status_code": 302, "headers": {"Location": "https://example.com/"}}, {}, "error", "Serply API error: HTTP 302", id="redirect"),
+        ],
+    )
+    def test_response_has_no_http_status_artifact(self, monkeypatch, response, settings, expected_status, expected_text):
+        requests = _mock_serply_http(monkeypatch, lambda _: httpx.Response(**response), **settings)
+        message = _invoke_tool_call()
+
+        assert message.artifact is None
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == (expected_status, "unknown" if expected_status == "error" else None)
+        assert expected_text in message.content
+        assert len(requests) == 2
+
+    @pytest.mark.parametrize("exception", [httpx.ConnectError("HTTP 429"), httpx.ReadTimeout("read timed out")], ids=["connect-error", "read-timeout"])
+    def test_network_failure_has_no_http_status_artifact(self, monkeypatch, exception):
+        def fail(request: httpx.Request) -> httpx.Response:
+            raise exception
+
+        requests = _mock_serply_http(monkeypatch, fail)
+        message = _invoke_tool_call()
+
+        assert message.artifact is None
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+        assert json.loads(message.content) == {"error": str(exception), "query": "test query"}
+        assert len(requests) == 2
+
+    @pytest.mark.parametrize(
+        ("settings", "expected_error"),
+        [({"api_key": None}, "SERPLY_API_KEY is not configured"), ({"include_domains": ["https://example.com/"]}, "Invalid include_domains")],
+        ids=["missing-key", "invalid-domain"],
+    )
+    def test_local_failure_has_no_http_status_artifact(self, monkeypatch, settings, expected_error):
+        requests = _mock_serply_http(monkeypatch, lambda _: pytest.fail("Unexpected Serply HTTP request"), **settings)
+        message = _invoke_tool_call()
+
+        assert message.artifact is None
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+        assert expected_error in json.loads(message.content)["error"]
+        assert not requests
+
     @pytest.mark.parametrize(("vertical", "rows_key"), [("search", "results"), ("news", "entries"), ("scholar", "articles")])
     def test_filters_before_trimming_without_changing_request(self, monkeypatch: pytest.MonkeyPatch, vertical: str, rows_key: str) -> None:
         rows = [{"link": f"https://{host}/"} for host in ("ads.example.com", "docs.example.com", "news.example.com", "example.com")]
