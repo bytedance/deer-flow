@@ -4240,6 +4240,13 @@ class _StrReplaceTool(StructuredTool):
         return _StrReplaceArgs
 
 
+def _line_column_at(content: str, offset: int) -> tuple[int, int]:
+    """Return the one-based line and code-point column of a match start."""
+    line = content.count("\n", 0, offset) + 1
+    column = offset - content.rfind("\n", 0, offset)
+    return line, column
+
+
 def _batch_str_replace(content: str, edits: list[_StringEdit]) -> tuple[str | None, str | None]:
     """Locate unique anchors in the original snapshot before splicing any edit."""
     located: list[tuple[int, int, int, list[str]]] = []
@@ -4250,18 +4257,29 @@ def _batch_str_replace(content: str, edits: list[_StringEdit]) -> tuple[str | No
             needle, replacement = exact
             start = content.find(needle)
             span = None if start < 0 else (start, start + len(needle))
-            multiple = span is not None and content.find(needle, start + 1) >= 0
+            second = content.find(needle, start + 1) if span is not None else -1
+            second_start = second if second >= 0 else None
             new_lines = [replacement]
         else:
             spans = _mixed_ending_spans(content, old_str, overlapping=True)
             span = next(spans, None)
-            multiple = next(spans, None) is not None
+            second_span = next(spans, None)
+            second_start = second_span[0] if second_span is not None else None
             new_lines = new_str.replace("\r\n", "\n").split("\n")
         if span is None:
             reason = elision_placeholder_error(old_str, argument=f"str_replace edit {index} old_str")
             return None, reason or f"Error: Edit {index} anchor was not found in the original file."
-        if multiple:
-            return None, f"Error: Edit {index} anchor matches multiple locations in the original file."
+        if second_start is not None:
+            first_line, first_column = _line_column_at(content, span[0])
+            second_line, second_column = _line_column_at(content, second_start)
+            return None, (
+                f"Error: Edit {index} anchor matches multiple locations in the original file.\n\n"
+                "First two matches:\n"
+                f"- line {first_line}, column {first_column}\n"
+                f"- line {second_line}, column {second_column}\n\n"
+                "Include more surrounding text in old_str to make it unique.\n"
+                "No changes were written."
+            )
         located.append((*span, index, new_lines))
     located.sort()
     for (_, stop, index, _), (start, _, other, _) in pairwise(located):

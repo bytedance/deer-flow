@@ -616,6 +616,8 @@ Use one `str_replace` call with `edits` to make several changes to an existing f
 
 Each anchor must occur exactly once in the original file. Adjacent anchors are allowed. Missing, repeated or overlapping anchors reject the whole batch, and the tool identifies the affected edits by their one-based positions. An empty `new_str` deletes its anchor. Omit top-level `old_str`, `new_str` and `replace_all` when using `edits`.
 
+For a repeated anchor, the error lists the first two match starts in the original file. Lines and columns both start at 1, and columns count Unicode code points. Use the reported lines to read nearby content and include more surrounding text in `old_str` before retrying the batch.
+
 When read-before-write is enabled, first use `read_file` to inspect the anchors. The tool checks the read mark against the file it opens for editing. Re-read and rebuild the batch if the file changes, including while approval is pending. Approval covers the whole batch. With HarnessGuard syntax blocking enabled, the guard checks the combined result for Python and JSON files whose original syntax is valid. Invalid arguments, a failed read or version check, rejected approval, and failed anchor or syntax checks all stop before writing. A successful batch makes one provider write and follows the provider's existing guarantees for I/O failures and concurrent external writers.
 
 An enabled version or syntax check must match the tool call ID and requested path. A mismatch stops the edit before reading the file and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.

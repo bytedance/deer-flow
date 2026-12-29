@@ -61,36 +61,63 @@ def _str_replace(tmp_path, monkeypatch, source: bytes, *, old_str: str, new_str:
 
 
 @pytest.mark.parametrize(
-    ("source", "edits", "expected", "error"),
+    ("source", "edits", "expected", "error", "matches"),
     [
-        (b"a\r\nb\nc\r\nd", [{"old_str": "c\nd", "new_str": "C\nD"}, {"old_str": "a\nb", "new_str": "A\nB"}], b"A\r\nB\nC\r\nD", None),
-        (b"abcd", [{"old_str": "cd", "new_str": ""}, {"old_str": "ab", "new_str": "AB"}], b"AB", None),
-        (b"abc", [{"old_str": "a", "new_str": "x"}, {"old_str": "x", "new_str": "y"}], b"abc", "Edit 2"),
-        (b"banana", [{"old_str": "ana", "new_str": "x"}], b"banana", "multiple"),
-        (b"a\r\na\na\r\n", [{"old_str": "a\na", "new_str": "x"}], b"a\r\na\na\r\n", "multiple"),
-        (b"a\r\na\r\na\n", [{"old_str": "a\r\na", "new_str": "x"}], b"a\r\na\r\na\n", "multiple"),
-        (b"abc", [{"old_str": "bc", "new_str": "x"}, {"old_str": "ab", "new_str": "y"}], b"abc", "Edit 1 overlaps edit 2"),
-        (None, [{"old_str": "a", "new_str": "x"}], None, "File not found"),
-        (b"ok\xff", [{"old_str": "ok", "new_str": "x"}], b"ok\xff", "UTF-8"),
+        (b"a\r\nb\nc\r\nd", [{"old_str": "c\nd", "new_str": "C\nD"}, {"old_str": "a\nb", "new_str": "A\nB"}], b"A\r\nB\nC\r\nD", None, None),
+        (b"abcd", [{"old_str": "cd", "new_str": ""}, {"old_str": "ab", "new_str": "AB"}], b"AB", None, None),
+        (b"abc", [{"old_str": "a", "new_str": "x"}, {"old_str": "x", "new_str": "y"}], b"abc", "Edit 2", None),
+        pytest.param(b"banana", [{"old_str": "ana", "new_str": "x"}], b"banana", "Edit 1", [(1, 2), (1, 4)], id="overlapping-exact"),
+        pytest.param(b"a\r\na\na\r\n", [{"old_str": "a\na", "new_str": "x"}], b"a\r\na\na\r\n", "Edit 1", [(1, 1), (2, 1)], id="overlapping-mixed-lf"),
+        pytest.param(b"a\r\na\r\na\n", [{"old_str": "a\r\na", "new_str": "x"}], b"a\r\na\r\na\n", "Edit 1", [(1, 1), (2, 1)], id="overlapping-mixed-crlf"),
+        pytest.param(b"foo foo", [{"old_str": "foo", "new_str": "x"}], b"foo foo", "Edit 1", [(1, 1), (1, 5)], id="same-line"),
+        pytest.param(
+            "😀中xx\nxx\nxx".encode(),
+            [{"old_str": "xx", "new_str": "x"}],
+            "😀中xx\nxx\nxx".encode(),
+            "Edit 1",
+            [(1, 3), (2, 1)],
+            id="unicode-first-two",
+        ),
+        pytest.param(b"a\r\nb\nb", [{"old_str": "\nb", "new_str": "x"}], b"a\r\nb\nb", "Edit 1", [(1, 2), (2, 2)], id="leading-newline"),
+        pytest.param(b"a\rb\tzz zz", [{"old_str": "zz", "new_str": "x"}], b"a\rb\tzz zz", "Edit 1", [(1, 5), (1, 8)], id="bare-cr-and-tab"),
+        pytest.param(
+            b"title\nenabled = false\nenabled = false\n",
+            [{"old_str": "title", "new_str": "new title\nextra line"}, {"old_str": "enabled = false", "new_str": "enabled = true"}],
+            b"title\nenabled = false\nenabled = false\n",
+            "Edit 2",
+            [(2, 1), (3, 1)],
+            id="later-edit-uses-original-snapshot",
+        ),
+        (b"abc", [{"old_str": "bc", "new_str": "x"}, {"old_str": "ab", "new_str": "y"}], b"abc", "Edit 1 overlaps edit 2", None),
+        (None, [{"old_str": "a", "new_str": "x"}], None, "File not found", None),
+        (b"ok\xff", [{"old_str": "ok", "new_str": "x"}], b"ok\xff", "UTF-8", None),
     ],
 )
-def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch, source, edits, expected, error):
+def test_str_replace_batch_uses_one_snapshot_and_one_write(tmp_path, monkeypatch, source, edits, expected, error, matches):
     runtime = _local_runtime(tmp_path)
     target = tmp_path / "outputs" / "file.txt"
     if source is not None:
         target.write_bytes(source)
     sandbox = _use_local_sandbox(monkeypatch)
-    with patch.object(sandbox, "write_file", wraps=sandbox.write_file) as writes:
+    with patch.object(sandbox, "read_file", wraps=sandbox.read_file) as reads, patch.object(sandbox, "write_file", wraps=sandbox.write_file) as writes:
         result = str_replace_tool.invoke({"path": "/mnt/user-data/outputs/file.txt", "runtime": runtime, "edits": edits})
 
+    reads.assert_called_once()
     if error is None:
         assert result == "OK"
         writes.assert_called_once()
     else:
-        assert error in result
         writes.assert_not_called()
+        assert error in result
     actual = target.read_bytes() if target.exists() else None
     assert actual == expected
+    if matches is not None:
+        first_line, _, details = result.partition("\n\n")
+        assert first_line == f"Error: {error} anchor matches multiple locations in the original file."
+        locations, _, recovery = details.partition("\n\n")
+        assert locations.splitlines() == ["First two matches:", *(f"- line {line}, column {column}" for line, column in matches)]
+        assert "Include more surrounding text in old_str to make it unique." in recovery
+        assert "No changes were written." in recovery
 
 
 @pytest.mark.asyncio
