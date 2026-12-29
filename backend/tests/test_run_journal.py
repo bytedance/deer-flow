@@ -1571,6 +1571,95 @@ class TestToolCallbacks:
             assert j.get_delivery_content() == {"presented": 2, "paths": paths, "by_tool": {"command_tool": paths}}
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize("non_tool", ["remove", "system"])
+    async def test_tool_end_command_mixed_channel_writes(self, journal_setup, delta, non_tool):
+        from langchain_core.messages import RemoveMessage, SystemMessage, ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        other = RemoveMessage(id="stale") if non_tool == "remove" else SystemMessage(content="internal instruction", id="system")
+        result_message = ToolMessage(content="result", tool_call_id="call_1")
+
+        @tool
+        def command_tool() -> Command:
+            """Return a non-tool update and a tool result."""
+            return Command(update=(("messages", [other]), ("messages", [result_message])), goto=END)
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "mixed-command"}, "callbacks": [j]}
+        await graph.ainvoke({"messages": [HumanMessage(content="stale", id="stale"), AIMessage(content="", tool_calls=calls)]}, config, interrupt_before=["tools"])
+        result = await graph.ainvoke(None, config)
+        await j.flush()
+
+        result_ids = {message.id for message in result["messages"]}
+        if non_tool == "remove":
+            assert "stale" not in result_ids
+        else:
+            assert "system" in result_ids
+        tool_result = next(message for message in result["messages"] if isinstance(message, ToolMessage))
+        events = [event["content"] for event in await store.list_messages("t1") if event["event_type"] == "llm.tool.result"]
+        assert tool_result.id
+        assert [(event["type"], event["id"], event["content"]) for event in events] == [("tool", tool_result.id, "result")]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize("singleton", [False, True], ids=["list", "singleton"])
+    async def test_tool_end_command_persists_result_before_downstream_failure(self, journal_setup, delta, singleton):
+        from langchain_core.messages import ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        path = "/mnt/user-data/outputs/result.txt"
+        result_message = ToolMessage(content="files ready", tool_call_id="call_1")
+        downstream_ids = []
+
+        @tool
+        def command_tool() -> Command:
+            """Return a tool result and artifact, then route to a failing node."""
+            return Command(update=(("messages", result_message if singleton else [result_message]), ("artifacts", [path])), goto="after")
+
+        def fail_after(state):
+            message = state["messages"][-1]
+            assert isinstance(message, ToolMessage)
+            assert state["artifacts"] == [path]
+            downstream_ids.append(message.id)
+            raise RuntimeError("downstream failed")
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_node("after", fail_after)
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        with pytest.raises(RuntimeError, match="downstream failed"):
+            await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=calls)]}, {"configurable": {"thread_id": "failed-command"}, "callbacks": [j]})
+        await j.flush()
+
+        assert len(downstream_ids) == 1 and downstream_ids[0]
+        events = [event["content"] for event in await store.list_messages("t1") if event["event_type"] == "llm.tool.result"]
+        assert [(event["type"], event["id"], event["content"]) for event in events] == [("tool", downstream_ids[0], "files ready")]
+        assert j.get_delivery_content() == {"presented": 1, "paths": [path], "by_tool": {"command_tool": [path]}}
+
+    @pytest.mark.anyio
     @pytest.mark.parametrize("update", [42, {"messages": None}], ids=["scalar", "none-messages"])
     async def test_tool_end_command_ignores_non_message_updates(self, journal_setup, update):
         from langgraph.types import Command
