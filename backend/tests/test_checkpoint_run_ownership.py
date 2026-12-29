@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import text, update
@@ -625,6 +626,26 @@ async def test_postgres_checkpoint_ownership_loss_fences_finalization(saver) -> 
         if not run.task.done():
             run.task.cancel()
         await asyncio.gather(run.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("saver", ["postgres-pool"], indirect=True)
+async def test_pooled_checkpoint_read_proceeds_while_listing_is_open(saver) -> None:
+    checkpointer = saver.checkpointer
+    await checkpointer.conn.wait()
+    checkpoint = empty_checkpoint()
+    config = await checkpointer.aput({"configurable": {"thread_id": uuid4().hex, "checkpoint_ns": ""}}, checkpoint, {}, {})
+
+    listing = checkpointer.alist(config)
+    try:
+        first = await anext(listing)
+        assert first.checkpoint["id"] == checkpoint["id"]
+        # The open iterator holds one connection. A second read can use another.
+        result = await asyncio.wait_for(checkpointer.aget_tuple(config), timeout=5)
+        assert result is not None
+        assert result.checkpoint["id"] == checkpoint["id"]
+    finally:
+        await listing.aclose()
 
 
 @pytest.mark.anyio

@@ -411,6 +411,8 @@ class ScheduledTaskRepository:
         updates: dict[str, Any],
         require_mutable: bool = False,
         expected_schedule: dict[str, Any] | None = None,
+        expected_updated_at: datetime | None = None,
+        expected_next_run_at: datetime | None = None,
     ) -> dict[str, Any] | None:
         if updates.get("goal_objective") is not None:
             normalize_goal_objective(updates["goal_objective"])
@@ -426,7 +428,8 @@ class ScheduledTaskRepository:
                     quota_transition = True
             definition_changed = bool({"context_mode", "goal_objective", "prompt", "stop_condition"} & updates.keys())
             reactivation_requested = updates.get("status") == "enabled"
-            lock_required = require_mutable or expected_schedule is not None or quota_transition or definition_changed or reactivation_requested
+            check_times = expected_updated_at is not None or expected_next_run_at is not None
+            lock_required = require_mutable or expected_schedule is not None or check_times or quota_transition or definition_changed or reactivation_requested
             row = await self._lock_task(session, task_id) if lock_required else await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
@@ -456,6 +459,11 @@ class ScheduledTaskRepository:
                 if active_status is not None:
                     await session.rollback()
                     raise ActiveScheduledTaskMutationConflict(active_status)
+            # An editor can pin the task version or the current occurrence
+            # even on a title-only PATCH, which has no schedule snapshot.
+            for expected, actual in ((expected_updated_at, row.updated_at), (expected_next_run_at, row.next_run_at)):
+                if expected is not None and (actual is None or utc(actual) != utc(expected)):
+                    raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             if expected_schedule is not None:
                 # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
                 # Compare the same canonical values returned by get(), including legacy once schedules.
