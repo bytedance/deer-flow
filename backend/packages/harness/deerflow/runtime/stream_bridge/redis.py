@@ -16,7 +16,7 @@ from uuid import uuid4
 
 try:
     from redis.asyncio import Redis
-    from redis.exceptions import NoScriptError, RedisError, ResponseError
+    from redis.exceptions import NoPermissionError, NoScriptError, RedisError, ResponseError
 except ImportError:  # pragma: no cover - only hit when the optional extra is missing
     # ``redis`` is an optional extra (mirrors the ``postgres``/asyncpg path in
     # persistence/engine.py). This module is imported lazily from
@@ -231,6 +231,7 @@ class RedisStreamBridge(StreamBridge):
         # caps that pool; ``None`` keeps redis-py's effectively-unbounded default.
         self._redis = client if client is not None else Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
         self._owns_client = client is None
+        self._bounds_script_allowed = True
         self._bounds_script_loaded = False
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
@@ -854,7 +855,27 @@ class RedisStreamBridge(StreamBridge):
         transferred again with every batch. Keep XREAD in the same transaction
         so trimming cannot race with the bounds check.
         """
+        if self._bounds_script_allowed:
+            try:
+                return await self._read_projected_snapshot(key, stream_id)
+            except NoPermissionError:
+                # A subscriber can have stream read access without scripting.
+                # Retry using the original transaction under the same ACL.
+                pass
 
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.xrange(key, count=1)
+            pipe.xrevrange(key, count=1)
+            pipe.xread({key: stream_id}, count=_XREAD_COUNT)
+            first, last, response = await pipe.execute()
+        # A denied key or XREAD must propagate without disabling other streams.
+        self._bounds_script_allowed = False
+        if not first:
+            return None, None, False, response
+        ended = self._normalise_fields(last[0][1]).get("kind") == _KIND_END
+        return self._decode(first[0][0]), self._decode(last[0][0]), ended, response
+
+    async def _read_projected_snapshot(self, key: str, stream_id: str) -> tuple[str | None, str | None, bool, list[Any]]:
         async def read_batch(*, cached: bool):
             async with self._redis.pipeline(transaction=True) as pipe:
                 if cached:

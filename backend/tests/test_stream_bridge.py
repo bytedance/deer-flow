@@ -3152,27 +3152,76 @@ async def test_redis_end_scan_switch_and_tail_fast_path(owned, enabled):
         await bridge.close()
 
 
-@pytest.mark.integration
-@requires_redis
-@pytest.mark.anyio
-@pytest.mark.parametrize("owned", [False, True], ids=["recovery", "owner"])
-@pytest.mark.parametrize("enabled", [True, False], ids=["compatibility-scan", "tail-only"])
-async def test_redis_integration_end_scan_switch_with_xrange_denied(real_redis_bridge, owned, enabled):
-    """Deny XRANGE so real Lua proves that tail-only END never scans history."""
+@pytest.fixture
+async def restricted_redis(real_redis_bridge, request):
     from redis.asyncio import ConnectionPool, Redis
-    from redis.exceptions import ResponseError
 
     admin = real_redis_bridge._redis
     server = await admin.info("server")
     if int(server["redis_version"].split(".", 1)[0]) < 6:
-        pytest.skip("This scan-path probe uses Redis 6+ ACLs")
-    username = "end-scan-" + uuid.uuid4().hex
+        pytest.skip("This probe uses Redis 6+ ACLs")
+    username = "stream-acl-" + uuid.uuid4().hex
     prefix = real_redis_bridge._key_prefix
-    await admin.acl_setuser(username, enabled=True, reset=True, passwords=["+fixture-password"], keys=[f"{prefix}:*"], categories=["+all"], commands=["-xrange"])
+    await admin.acl_setuser(username, enabled=True, reset=True, passwords=["+fixture-password"], keys=[f"{prefix}:*"], categories=["+all"], commands=request.param)
     pool = ConnectionPool.from_url(REDIS_TEST_URL, decode_responses=True)
     pool.connection_kwargs.update(username=username, password="fixture-password")
     client = Redis(connection_pool=pool)
-    bridge = RedisStreamBridge(redis_url=REDIS_TEST_URL, queue_maxsize=8, key_prefix=prefix, legacy_end_scan_enabled=enabled, client=client)
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        await pool.disconnect()
+        await admin.acl_deluser(username)
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("restricted_redis", [["-eval"], ["-evalsha"]], indirect=True, ids=["no-eval", "no-evalsha"])
+async def test_redis_integration_stream_reader_without_script_permissions(real_redis_bridge, restricted_redis):
+    await real_redis_bridge.publish("run", "messages", {"step": 1})
+    await real_redis_bridge.publish_end("run")
+    key = real_redis_bridge._stream_key("run")
+    end_id = (await real_redis_bridge._redis.xrevrange(key, count=1))[0][0]
+    reader = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=real_redis_bridge._key_prefix, client=restricted_redis)
+    try:
+        with anyio.fail_after(3):
+            for _ in range(2):
+                items = [item async for item in reader.subscribe("run")]
+                assert [event.data for event in items[:-1]] == [{"step": 1}]
+                assert items[-1] is END_SENTINEL
+            assert [item async for item in reader.subscribe("run", last_event_id=end_id)] == [END_SENTINEL]
+    finally:
+        await reader.close()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("restricted_redis", [["-eval", "-xread"]], indirect=True, ids=["no-xread"])
+async def test_redis_integration_script_fallback_propagates_denied_reads(real_redis_bridge, restricted_redis):
+    from redis.exceptions import NoPermissionError
+
+    reader = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=real_redis_bridge._key_prefix, client=restricted_redis)
+    try:
+        with pytest.raises(NoPermissionError, match="(?i)xread"):
+            await anext(reader.subscribe("run"))
+    finally:
+        await reader.close()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("restricted_redis", [["-xrange"]], indirect=True, ids=["no-xrange"])
+@pytest.mark.parametrize("owned", [False, True], ids=["recovery", "owner"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["compatibility-scan", "tail-only"])
+async def test_redis_integration_end_scan_switch_with_xrange_denied(real_redis_bridge, restricted_redis, owned, enabled):
+    """Deny XRANGE so real Lua proves that tail-only END never scans history."""
+    from redis.exceptions import ResponseError
+
+    admin = real_redis_bridge._redis
+    bridge = RedisStreamBridge(redis_url=REDIS_TEST_URL, queue_maxsize=8, key_prefix=real_redis_bridge._key_prefix, legacy_end_scan_enabled=enabled, client=restricted_redis)
     run_id = "scan-switch-acl"
     try:
         if owned:
@@ -3189,9 +3238,4 @@ async def test_redis_integration_end_scan_switch_with_xrange_denied(real_redis_b
                 await bridge.publish(run_id, "late", {})
             assert [fields["kind"] for _, fields in await admin.xrange(bridge._stream_key(run_id))] == ["event", "end"]
     finally:
-        try:
-            await bridge.close()
-        finally:
-            await client.aclose()
-            await pool.disconnect()
-            await admin.acl_deluser(username)
+        await bridge.close()
