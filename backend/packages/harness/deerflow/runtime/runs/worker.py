@@ -27,7 +27,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -2242,20 +2242,25 @@ async def run_agent(
                 if journal is not None:
                     journal.step_limit_root = None
                 stream_error = sys.exception()
+                flush = _declared_bridge_method(bridge, "flush_worker_messages") if "messages" in lg_modes else None
+                interrupted = record.abort_event.is_set() or isinstance(stream_error, asyncio.CancelledError)
                 try:
                     if file_tool_chunk_batcher is not None:
                         for publish_chunk in file_tool_chunk_batcher.finish():
+                            # A final tool fragment cannot wait indefinitely for
+                            # a slot behind a stalled, full Redis queue.
+                            if interrupted and flush is not None:
+                                await flush(run_id, interrupted=True)
                             await bridge.publish(run_id, "messages", serialize(publish_chunk, mode="messages"))
                 except Exception:
-                    if stream_error is None:
+                    if stream_error is None and not interrupted:
                         raise
                     logger.debug("Could not flush pending file-tool chunks for run %s", run_id, exc_info=True)
                 finally:
-                    flush = _declared_bridge_method(bridge, "flush_worker_messages")
-                    if flush is not None and "messages" in lg_modes:
+                    if flush is not None:
                         active_error = sys.exception()
                         try:
-                            await flush(run_id)
+                            await flush(run_id, interrupted=record.abort_event.is_set() or isinstance(active_error, asyncio.CancelledError))
                         except Exception:
                             if active_error is None and not record.abort_event.is_set():
                                 raise
@@ -2596,13 +2601,16 @@ async def run_agent(
                         if checkpoint_rollback_completed:
                             # The interrupted edit was undone; return the state it restored.
                             record.final_checkpoint_id = pre_run_checkpoint_id
-                            await _publish_restored_checkpoint_values(
-                                bridge=bridge,
-                                run_id=run_id,
-                                accessor=accessor,
-                                thread_id=thread_id,
-                            )
                             logger.info("Run %s edit replay restored pre-run checkpoint %s", run_id, pre_run_checkpoint_id)
+                            try:
+                                await _publish_restored_checkpoint_values(
+                                    bridge=bridge,
+                                    run_id=run_id,
+                                    accessor=accessor,
+                                    thread_id=thread_id,
+                                )
+                            except Exception:
+                                logger.warning("Run %s could not publish restored edit snapshot", run_id, exc_info=True)
                     except Exception:
                         logger.warning("Run %s edit replay rollback failed", run_id, exc_info=True)
 
@@ -2999,13 +3007,12 @@ async def run_agent(
                     # status and a rollback replaces the message (both can land
                     # while scheduled-goal cleanup runs). Publish only the error
                     # the record actually committed.
-                    if terminal_error_frame is not None and record.status == RunStatus.error and record.error == terminal_error_frame.get("message"):
-                        await bridge.publish(
-                            run_id,
-                            "error",
-                            terminal_error_frame,
-                        )
-                    await bridge.publish_end(run_id)
+                    interrupted = record.status == RunStatus.interrupted or record.abort_event.is_set()
+                    bounded = _declared_bridge_method(bridge, "interrupted_finalization") if interrupted else None
+                    with bounded(run_id) if bounded is not None else nullcontext():
+                        if terminal_error_frame is not None and record.status == RunStatus.error and record.error == terminal_error_frame.get("message"):
+                            await bridge.publish(run_id, "error", terminal_error_frame)
+                        await bridge.publish_end(run_id)
                 else:
                     logger.warning(
                         "Skipping stream end for run %s because its durable terminal status is unconfirmed",
@@ -3846,7 +3853,11 @@ async def _publish_restored_checkpoint_values(
     snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
     values = getattr(snapshot, "values", None)
     if isinstance(values, dict):
-        await bridge.publish(run_id, "values", serialize(values, mode="values"))
+        # The rollback has already succeeded. A missing Redis reply must not
+        # prevent the interrupted reply and terminal receipt from being saved.
+        bounded = _declared_bridge_method(bridge, "interrupted_finalization")
+        with bounded(run_id) if bounded is not None else nullcontext():
+            await bridge.publish(run_id, "values", serialize(values, mode="values"))
 
 
 @dataclass(frozen=True)

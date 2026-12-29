@@ -2075,8 +2075,8 @@ async def test_redis_stream_ttl_can_be_disabled():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("multi", [False, True], ids=["messages", "messages-values"])
-@pytest.mark.parametrize("reject", [False, True], ids=["accepted", "rejected"])
-async def test_redis_interrupted_reply_keeps_acknowledged_prefix(monkeypatch, multi, reject):
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "stalled", "stalled-at-exit", "accepted-end-stall", "rejected-end-stall"])
+async def test_redis_interrupted_reply_keeps_acknowledged_prefix(monkeypatch, multi, outcome):
     from langchain_core.messages import AIMessageChunk
     from redis.exceptions import ResponseError
 
@@ -2088,13 +2088,28 @@ async def test_redis_interrupted_reply_keeps_acknowledged_prefix(monkeypatch, mu
     record = await manager.create_or_reject("partial")
     store = MemoryRunEventStore()
     fake = _FakeRedis()
-    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    pending_tool = multi and outcome == "stalled"
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake, queue_maxsize=1 if pending_tool else 256)
     started, release = asyncio.Event(), asyncio.Event()
+    reject = outcome.startswith("rejected")
+    end_stall = outcome.endswith("end-stall")
+    end_release = asyncio.Event()
+    stalled = outcome.startswith("stalled")
+    if stalled or end_stall:
+        monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._INTERRUPTED_DRAIN_SECONDS", 0.05)
     original = fake._eval
 
     async def gated(script, numkeys, *args):
+        if end_stall and script == _COMPARE_XADD_SCRIPT and args[6] == "end":
+            result = await original(script, numkeys, *args)
+            await end_release.wait()
+            return result
         if script == _COMPARE_XADD_SCRIPT and args[7] == "messages" and json.loads(args[8])[0]["content"] == "B":
             started.set()
+            if stalled:
+                result = await original(script, numkeys, *args)
+                await release.wait()
+                return result
             await release.wait()
             if reject:
                 raise ResponseError("rejected B")
@@ -2107,7 +2122,12 @@ async def test_redis_interrupted_reply_keeps_acknowledged_prefix(monkeypatch, mu
             yield ("messages", chunk) if multi else chunk
             if multi and text == "A":
                 yield "values", {}
-        await asyncio.Event().wait()
+        if pending_tool:
+            # The buffered fragment would block on the slot held by B.
+            tool = AIMessageChunk(id="tool", content="", tool_call_chunks=[{"index": 0, "name": "write_file", "args": "{"}])
+            yield "messages", (tool, {})
+        if outcome != "stalled-at-exit":
+            await asyncio.Event().wait()
 
     async def produce():
         assert await bridge.start_producer_lease(record.run_id)
@@ -2129,21 +2149,326 @@ async def test_redis_interrupted_reply_keeps_acknowledged_prefix(monkeypatch, mu
         await asyncio.wait_for(started.wait(), 5)
         await manager.cancel(record.run_id)
         await asyncio.sleep(0)
-        release.set()
+        if stalled:
+            if not pending_tool:
+                worker.cancel()
+            done, _ = await asyncio.wait({worker}, timeout=1)
+            assert worker in done
+        else:
+            release.set()
+        if end_stall:
+            done, _ = await asyncio.wait({worker}, timeout=1)
+            assert worker in done
         result = await asyncio.gather(worker, return_exceptions=True)
         rows = await store.list_messages(record.thread_id)
-        assert [row["content"]["content"] for row in rows] == ["A" if reject else "AB"]
-        assert rows[0]["metadata"]["partial"]
-        assert result == [None]
+        expected = [] if stalled and not multi else ["A" if reject or stalled else "AB"]
+        assert [row["content"]["content"] for row in rows] == expected
+        assert all(row["metadata"]["partial"] for row in rows)
+        if end_stall:
+            assert isinstance(result[0], TimeoutError)
+        else:
+            assert result == [None]
         assert record.status == "interrupted"
         frames = [fields for _, fields in fake.streams[bridge._stream_key(record.run_id)]]
         assert frames[-1]["kind"] == "end"
+        assert record.run_id not in bridge._publishers
+        assert bridge._producer_active_key(record.run_id) not in fake.values
         if reject and not multi:
             assert [json.loads(f["data"])[0]["content"] for f in frames if f.get("event") == "messages"] == ["A", "C"]
+    finally:
+        end_release.set()
+        release.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("accepted", [False, True], ids=["before-append", "lost-reply"])
+async def test_redis_edit_replay_snapshot_stall_preserves_confirmed_reply(monkeypatch, accepted):
+    from langchain_core.messages import AIMessageChunk
+
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.worker import RunContext, run_agent
+
+    manager = RunManager()
+    record = await manager.create_or_reject("edit", metadata={"replay_kind": "edit", "regenerate_from_run_id": "source"})
+    store = MemoryRunEventStore()
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    ready, stalled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = bridge._write_batch
+
+    async def write(run_id, batch):
+        if batch[0].fields.get("event") == "values" and "original" in batch[0].fields["data"]:
+            if accepted:
+                await original(run_id, batch)
+            stalled.set()
+            await release.wait()
+            raise AssertionError("stalled snapshot was not cancelled")
+        return await original(run_id, batch)
+
+    async def stream(*args, **kwargs):
+        yield "messages", (AIMessageChunk(id="reply", content="A"), {})
+        yield "values", {}
+        ready.set()
+        await asyncio.Event().wait()
+
+    snapshot = SimpleNamespace(
+        values={"messages": [{"role": "user", "content": "original"}]}, config={"configurable": {"thread_id": "edit", "checkpoint_id": "ck", "checkpoint_ns": ""}}, next=(), tasks=(), metadata={}, parent_config=None, created_at=None
+    )
+    agent = SimpleNamespace(astream=stream, aget_state=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("deerflow.runtime.runs.worker._rollback_to_pre_run_checkpoint", AsyncMock(return_value=True))
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._INTERRUPTED_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr(bridge, "_write_batch", write)
+    monkeypatch.setattr(bridge, "cleanup", AsyncMock())
+    worker = record.task = asyncio.create_task(
+        run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None, event_store=store), agent_factory=lambda **kwargs: agent, graph_input={}, config={}, stream_modes=["messages-tuple", "values"])
+    )
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        await manager.cancel(record.run_id)
+        await asyncio.wait_for(stalled.wait(), 2)
+        done, _ = await asyncio.wait({worker}, timeout=1)
+        assert worker in done
+        await worker
+        assert record.status == "interrupted" and not record.finalizing
+        assert [row["content"]["content"] for row in await store.list_messages("edit")] == ["A"]
+        frames = [f.get("event") or f["kind"] for _, f in fake.streams[bridge._stream_key(record.run_id)]]
+        assert frames == ["metadata", "messages", "values"] + (["values"] if accepted else []) + ["end"]
+        assert bridge._producer_active_key(record.run_id) not in fake.values
     finally:
         release.set()
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+async def test_redis_owned_end_rejects_late_messages_without_round_trip():
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    run_id = "owned-sealed"
+    assert await bridge.start_producer_lease(run_id)
+    try:
+        await bridge.publish_end(run_id)
+        before = fake.round_trips
+        for event in ("messages", "messages|child", "messages-tuple"):
+            with pytest.raises(RuntimeError, match="already ended"):
+                await bridge.publish(run_id, event, {"token": "late"})
+        assert fake.round_trips == before
+        await bridge.publish_end(run_id)
+        assert fake.round_trips == before + 1
+        assert [f["kind"] for _, f in fake.streams[bridge._stream_key(run_id)]] == ["end"]
+    finally:
+        await bridge.finish_producer_lease(run_id)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("capacity", "cancel_end"), [(1, False), (2, False), (2, True)])
+async def test_redis_owned_message_racing_end_cannot_poison_retry(monkeypatch, capacity, cancel_end):
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake, queue_maxsize=capacity)
+    run_id = "end-in-flight"
+    written, release = asyncio.Event(), asyncio.Event()
+    original = bridge._write_batch
+
+    async def hold_reply(run_id, batch):
+        result = await original(run_id, batch)
+        if batch[0].fields["kind"] == "end":
+            written.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(bridge, "_write_batch", hold_reply)
+    assert await bridge.start_producer_lease(run_id)
+    end = asyncio.create_task(bridge.publish_end(run_id))
+    try:
+        await asyncio.wait_for(written.wait(), 1)
+        late = asyncio.create_task(bridge.publish(run_id, "messages", {"token": "late"}))
+        await asyncio.sleep(0)
+        if cancel_end:
+            end.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await end
+            await asyncio.sleep(0)
+        release.set()
+        if not cancel_end:
+            await end
+        with pytest.raises(RuntimeError, match="already ended"):
+            await asyncio.wait_for(late, 1)
+        await bridge.publish_end(run_id)
+        assert [f["kind"] for _, f in fake.streams[bridge._stream_key(run_id)]] == ["end"]
+    finally:
+        release.set()
+        await asyncio.gather(end, return_exceptions=True)
+        await bridge.finish_producer_lease(run_id)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+async def test_redis_eager_writer_waits_for_registration():
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    run_id = "eager-writer"
+    assert await bridge.start_producer_lease(run_id)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    try:
+        loop.set_task_factory(asyncio.eager_task_factory)
+        await asyncio.wait_for(bridge.publish(run_id, "metadata", {}), 1)
+        await bridge.publish(run_id, "messages", "A")
+        await asyncio.wait_for(bridge.publish_end(run_id), 1)
+        assert [f.get("event") or f["kind"] for _, f in fake.streams[bridge._stream_key(run_id)]] == ["metadata", "messages", "end"]
+    finally:
+        loop.set_task_factory(previous)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["error", "end", "lease-release"])
+async def test_redis_interrupted_finalization_bounds_writer_even_without_prior_failure(monkeypatch, stage):
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._INTERRUPTED_DRAIN_SECONDS", 0.05)
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake)
+    run_id = "stalled-terminal"
+    started, release = asyncio.Event(), asyncio.Event()
+    original = bridge._write_batch
+
+    async def delayed(run_id, batch):
+        result = await original(run_id, batch)
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(bridge, "_write_batch", delayed)
+    assert await bridge.start_producer_lease(run_id)
+
+    async def finalize():
+        with bridge.interrupted_finalization(run_id):
+            if stage == "lease-release":
+                await bridge.publish(run_id, "messages", "late")
+                await started.wait()
+            else:
+                with pytest.raises(TimeoutError):
+                    if stage == "error":
+                        await bridge.publish(run_id, "error", {})
+                    else:
+                        await bridge.publish_end(run_id)
+        await bridge.finish_producer_lease(run_id)
+
+    task = asyncio.create_task(finalize())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        writer = bridge._publishers[run_id].writer
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done
+        await task
+        assert run_id not in bridge._publishers
+        assert bridge._producer_active_key(run_id) not in fake.values
+        release.set()
+        await asyncio.wait_for(writer, 1)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.anyio
+async def test_redis_normal_drain_allows_slow_confirmation(monkeypatch):
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._INTERRUPTED_DRAIN_SECONDS", 0.01)
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=_FakeRedis())
+    release, confirmed = asyncio.Event(), asyncio.Event()
+    original = bridge._write_batch
+
+    async def delayed(run_id, batch):
+        await release.wait()
+        return await original(run_id, batch)
+
+    monkeypatch.setattr(bridge, "_write_batch", delayed)
+    assert await bridge.start_producer_lease("slow")
+    await bridge.publish_with_ack("slow", "messages", "A", confirmed.set)
+    drain = asyncio.create_task(bridge.flush_worker_messages("slow"))
+    try:
+        done, _ = await asyncio.wait({drain}, timeout=0.05)
+        assert not done
+        release.set()
+        await asyncio.wait_for(drain, 1)
+        assert confirmed.is_set()
+    finally:
+        release.set()
+        await bridge.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("terminal", ["accepted", "lost-lease", "stalled"])
+async def test_redis_interrupted_drain_fences_late_replies(monkeypatch, terminal):
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._INTERRUPTED_DRAIN_SECONDS", 0.05)
+    fake = _FakeRedis()
+    bridge = RedisStreamBridge(redis_url="redis://fake", client=fake, queue_maxsize=2)
+    run_id = "late-reply"
+    started, release = asyncio.Event(), asyncio.Event()
+    acknowledged = []
+    original = bridge._write_batch
+
+    async def delayed(run_id, batch):
+        if terminal == "stalled" and batch[0].fields["kind"] == "end":
+            await release.wait()
+        results = await original(run_id, batch)
+        if batch[0].fields.get("event") == "messages":
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # Simulate a client completing I/O despite cancellation.
+                await release.wait()
+        return results
+
+    monkeypatch.setattr(bridge, "_write_batch", delayed)
+    assert await bridge.start_producer_lease(run_id)
+    owner = asyncio.create_task(asyncio.Event().wait())
+    bridge.transfer_producer_lease(run_id, owner)
+    try:
+        await bridge.publish_with_ack(run_id, "messages", "B", lambda: acknowledged.append("B"))
+        await asyncio.wait_for(started.wait(), 1)
+        state = bridge._publishers[run_id]
+        writer = state.writer
+        queued = asyncio.create_task(bridge.publish(run_id, "values", {}))
+        blocked = asyncio.create_task(bridge.publish(run_id, "messages", "C"))
+        await asyncio.sleep(0)
+        assert state.pending and state.slots.locked()
+        with pytest.raises(TimeoutError, match="drain timed out"):
+            await bridge.flush_worker_messages(run_id, interrupted=True)
+        for task in (queued, blocked):
+            with pytest.raises(TimeoutError, match="drain timed out"):
+                await asyncio.wait_for(task, 1)
+        if terminal == "lost-lease":
+            fake.values[bridge._producer_active_key(run_id)] = "successor"
+            with pytest.raises(RuntimeError, match="lease was lost"):
+                await bridge.publish_end(run_id)
+        elif terminal == "stalled":
+            end = asyncio.create_task(bridge.publish_end(run_id))
+            done, _ = await asyncio.wait({end}, timeout=1)
+            assert end in done
+            with pytest.raises(TimeoutError):
+                await end
+        else:
+            await asyncio.wait_for(bridge.publish_end(run_id), 1)
+        release.set()
+        await asyncio.wait_for(writer, 1)
+        assert acknowledged == []
+        frames = [fields["kind"] for _, fields in fake.streams[bridge._stream_key(run_id)]]
+        assert frames == (["event", "end"] if terminal == "accepted" else ["event"])
+    finally:
+        release.set()
+        await bridge.finish_producer_lease(run_id)
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
         await bridge.close()
 
 
@@ -3381,6 +3706,25 @@ async def test_redis_integration_batched_message_frames_keep_order_in_real_pipel
         kinds = [fields["kind"] for _event_id, fields in entries]
         assert kinds == ["event"] * 300 + ["end"]
         assert [json.loads(fields["data"]) for _event_id, fields in entries[:-1]] == [{"token": index} for index in range(300)]
+    finally:
+        await bridge.finish_producer_lease(run_id)
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+async def test_redis_integration_owned_end_rejects_late_messages(real_redis_bridge):
+    bridge = real_redis_bridge
+    run_id = "owned-sealed"
+    assert await bridge.start_producer_lease(run_id)
+    try:
+        await bridge.publish(run_id, "messages", {"token": "A"})
+        await bridge.publish_end(run_id)
+        with pytest.raises(RuntimeError, match="already ended"):
+            await bridge.publish(run_id, "messages", {"token": "late"})
+        await bridge.publish_end(run_id)
+        rows = await bridge._redis.xrange(bridge._stream_key(run_id))
+        assert [f.get("event") or f["kind"] for _, f in rows] == ["messages", "end"]
     finally:
         await bridge.finish_producer_lease(run_id)
 
