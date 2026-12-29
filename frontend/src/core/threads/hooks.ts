@@ -2100,7 +2100,10 @@ function usageQuery(client: QueryClient, threadId: string | undefined) {
 // The query owns overlapping requests, even across changes of observer.
 type UsageReads = {
   pending: Set<AbortController>;
+  polled?: boolean;
+  trackedRuns?: number;
   zeros?: WeakSet<object>;
+  timer?: ReturnType<typeof setTimeout>;
   checkpoint: number;
 };
 const usageReads = new WeakMap<Query, UsageReads>();
@@ -2131,7 +2134,14 @@ async function readSettledUsage(
     throw new Error("Mismatched thread usage");
   if (usage?.context_usage && reads?.checkpoint !== checkpoint)
     usage.context_usage = null;
-  if (usage?.total_tokens === 0) zeros?.add(usage);
+  // A successful GET during cancellation can still exclude running rows.
+  // Only the settled aggregate covering the observed runs can confirm zero.
+  if (
+    usage?.total_tokens === 0 &&
+    reads?.trackedRuns &&
+    usage.total_runs >= reads.trackedRuns
+  )
+    zeros?.add(usage);
   return usage;
 }
 
@@ -2221,33 +2231,19 @@ async function refreshSettledUsage(
   }
 }
 
-// Stop and EOF can arrive in either order. Once Stop has taken ownership,
-// hiding or unmounting the header must not remove its final refresh.
-type UsageRefresh = { timer: ReturnType<typeof setTimeout>; stopped: boolean };
-const finalRefreshes = new WeakMap<Query, UsageRefresh>();
-
-function scheduleFinalRefresh(
-  client: QueryClient,
-  threadId: string,
-  source: "stop" | "stream",
-) {
+// Stop and EOF share the query's deadline. Remounting the indicator
+// must not cancel it while the page still observes the settled query.
+function scheduleFinalRefresh(client: QueryClient, threadId: string) {
   const query = usageQuery(client, threadId);
   if (!query) return;
   startSettlement(query);
-  const pending = finalRefreshes.get(query);
-  if (pending) clearTimeout(pending.timer);
-  const stopped = source === "stop" || pending?.stopped === true;
-  const timer = setTimeout(() => {
-    finalRefreshes.delete(query);
-    if (query.isActive()) void refreshSettledUsage(client, threadId, "final");
+  const reads = readsFor(query);
+  clearTimeout(reads.timer);
+  reads.timer = setTimeout(() => {
+    reads.timer = undefined;
+    if (query.isActive() && usageQuery(client, threadId) === query)
+      void refreshSettledUsage(client, threadId, "final");
   }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
-  finalRefreshes.set(query, { timer, stopped });
-  if (stopped) return;
-  return () => {
-    if (finalRefreshes.get(query)?.timer !== timer) return;
-    clearTimeout(timer);
-    finalRefreshes.delete(query);
-  };
 }
 
 export async function stopThreadAndInvalidateCaches(
@@ -2261,7 +2257,7 @@ export async function stopThreadAndInvalidateCaches(
   } finally {
     invalidateStoppedThreadCaches(queryClient, threadId, isMock);
     if (!isMock) {
-      if (threadId) scheduleFinalRefresh(queryClient, threadId, "stop");
+      if (threadId) scheduleFinalRefresh(queryClient, threadId);
       globalThis.setTimeout(() => {
         invalidateStoppedThreadViews(queryClient, threadId, false);
       }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
@@ -5073,49 +5069,41 @@ export function useActiveThreadTokenUsage(
       // With run tracking off, even a nonzero total can be entirely historical.
       if (usage?.thread_id !== activeId || usage.active_usage_tracked === false)
         return null;
-      return (
-        normalizeTokenUsage({
-          input_tokens: usage.total_input_tokens,
-          output_tokens: usage.total_output_tokens,
-          total_tokens: usage.total_tokens,
-        }) ?? null
-      );
+      const tokens = normalizeTokenUsage({
+        input_tokens: usage.total_input_tokens,
+        output_tokens: usage.total_output_tokens,
+        total_tokens: usage.total_tokens,
+      });
+      return tokens ? { tokens, runs: usage.total_runs } : null;
     },
     retry: false,
     refetchInterval: 5000,
     gcTime: 0,
   });
 
-  // The first invalidation at EOF can precede the Gateway's final write.
-  const polled = useRef<string | undefined>(undefined);
-  const [trackedThread, setTrackedThread] = useState<string>();
   const current = activeId && active.isFetchedAfterMount && active.isSuccess;
   useEffect(() => {
-    const observed = polled.current === threadId;
-    if (streaming) {
-      if (!observed) {
-        polled.current = activeId;
-        setTrackedThread(undefined);
-        const query = usageQuery(queryClient, threadId);
-        if (query) readsFor(query).zeros = undefined;
-      }
-      // A failed poll invalidates the live number, not an earlier confirmation
-      // that this run is tracked. Hiding the number also stops only the poll.
-      if (current) setTrackedThread(active.data ? threadId : undefined);
+    if (!threadId) return;
+    const query = usageQuery(queryClient, threadId);
+    if (!query) return;
+    const reads = readsFor(query);
+    if (!streaming) {
+      if (reads.polled) scheduleFinalRefresh(queryClient, threadId);
+      reads.polled = false;
       return;
     }
-    polled.current = undefined;
-    if (threadId && observed)
-      return scheduleFinalRefresh(queryClient, threadId, "stream");
-    setTrackedThread(undefined);
+    // Remounting the indicator during the same stream is not a new turn.
+    if (!reads.polled) {
+      clearTimeout(reads.timer);
+      reads.zeros = undefined;
+      reads.trackedRuns = undefined;
+    }
+    if (activeId) reads.polled = true;
+    // A failed poll or hidden header does not revoke a tracked snapshot.
+    if (current) reads.trackedRuns = active.data?.runs;
   }, [activeId, active.data, current, queryClient, streaming, threadId]);
 
-  if (
-    !streaming &&
-    threadId &&
-    trackedThread === threadId &&
-    settled?.totalTokens === 0
-  ) {
+  if (!streaming && threadId && settled?.totalTokens === 0) {
     const query = usageQuery(queryClient, threadId);
     const data = query?.state.data;
     if (
@@ -5127,7 +5115,7 @@ export function useActiveThreadTokenUsage(
       return settled;
   }
   // A cached result (including data retained on error) can belong to an earlier run.
-  return current ? active.data : null;
+  return current ? (active.data?.tokens ?? null) : null;
 }
 
 export function useBranchThread() {

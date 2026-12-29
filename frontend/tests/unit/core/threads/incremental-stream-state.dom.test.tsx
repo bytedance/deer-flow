@@ -157,6 +157,7 @@ function mockUsageRequests() {
       status?: number,
       tracked?: boolean,
       owner?: string,
+      runs?: number,
     ) => void;
   }[] = [];
   rs.useFakeTimers({
@@ -170,11 +171,12 @@ function mockUsageRequests() {
         requests.push({
           active: url.endsWith("?include_active=true"),
           signal: signal!,
-          reply: (total, status = 200, tracked, owner = threadId) =>
+          reply: (total, status = 200, tracked, owner = threadId, runs = 1) =>
             resolve(
               Response.json(
                 {
                   thread_id: owner,
+                  total_runs: runs,
                   active_usage_tracked: tracked,
                   total_tokens: total,
                   total_input_tokens: total,
@@ -213,13 +215,16 @@ function mountUsage(show = true) {
   const messages = [message(68)];
   let pending = 11;
   let refetch: ReturnType<typeof useThreadTokenUsage>["refetch"];
+  let instance = 0;
+  let threadId = "A";
   function Header({ live, visible }: { live: boolean; visible: boolean }) {
-    const settled = useThreadTokenUsage("A");
+    const settled = useThreadTokenUsage(threadId);
     refetch = settled.refetch;
     return (
       <TokenUsageIndicator
         enabled
-        threadId="A"
+        key={instance}
+        threadId={threadId}
         isStreamActive={live}
         messages={messages}
         pendingMessages={live ? [message(pending)] : []}
@@ -265,6 +270,14 @@ function mountUsage(show = true) {
     setPending: (value: number) => {
       pending = value;
       update(true);
+    },
+    remount: (live = false) => {
+      instance++;
+      update(live);
+    },
+    switchTo: (id: string) => {
+      threadId = id;
+      update(false);
     },
     first: latest(),
     refetch: () => refetch(),
@@ -687,6 +700,122 @@ test.each([
     await view.tick();
     view.check(total);
     await view.checkMenu(total);
+  },
+);
+
+test.each([
+  [1, 0, 68],
+  [1, 1, 0],
+  [3, 2, 68],
+  [3, 3, 0],
+  [3, 4, 0],
+] as const)(
+  "Stop after %i observed runs with %i settled runs shows %i even if the follow-up fails",
+  async (active, settled, expected) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", active - 1);
+    view.active().reply(160, 200, true, "A", active);
+    await view.tick();
+    view.check(160);
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", settled);
+    await view.tick();
+    view.check(expected);
+    await view.tick(view.delay);
+    expect(view.reads()).toHaveLength(3);
+    view.latest().reply(null, 503);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+  },
+);
+
+test.each([true, false])(
+  "zero follows the query across remount and navigation (tracked=%s)",
+  async (tracked) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", 0);
+    view.active().reply(160, 200, tracked);
+    await view.tick();
+    const final = await view.finish();
+    final.reply(0);
+    await view.tick();
+    const expected = tracked ? 0 : 68;
+    view.check(expected);
+    const cached = view.client.getQueryData(view.queryKey);
+    view.remount();
+    expect(view.client.getQueryData(view.queryKey)).toBe(cached);
+    expect(view.latest()).toBe(final);
+    view.check(expected);
+    view.switchTo("B");
+    view.latest().reply(0);
+    await view.tick();
+    view.check(68);
+    view.switchTo("A");
+    view.check(expected);
+    view.latest().reply(0);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+    view.remount();
+    view.update(true);
+    view.active().reply(null, 503);
+    await view.tick();
+    (await view.finish()).reply(0);
+    await view.tick();
+    view.check(68);
+  },
+);
+
+test("a failed poll on a remounted indicator keeps this turn's tracking", async () => {
+  const view = mountUsage();
+  view.first.reply(0);
+  view.active().reply(160);
+  await view.tick();
+  view.check(160);
+  view.remount(true);
+  view.active().reply(null, 503);
+  await view.tick();
+  view.check(68);
+  (await view.finish()).reply(0);
+  await view.tick();
+  view.check(0);
+});
+
+test("a partial zero can be confirmed later, even after remounting", async () => {
+  const view = mountUsage();
+  view.first.reply(0);
+  view.active().reply(160, 200, true, "A", 3);
+  await view.tick();
+  view.notify();
+  view.update(false);
+  view.latest().reply(0, 200, undefined, "A", 2);
+  await view.tick();
+  view.check(68);
+  view.remount();
+  const before = view.latest();
+  await view.tick(view.delay);
+  expect(view.latest()).not.toBe(before);
+  view.latest().reply(0, 200, undefined, "A", 3);
+  await view.tick();
+  view.remount();
+  view.check(0);
+  await view.checkMenu(0);
+});
+
+test.each(["leave", "restart"] as const)(
+  "retiring a settled view before the deadline cancels the refresh (%s)",
+  async (action) => {
+    const view = mountUsage();
+    view.first.reply(0);
+    view.active().reply(160);
+    await view.tick();
+    view.update(false);
+    if (action === "leave") view.unmount();
+    else view.update(true);
+    await view.tick(view.delay);
+    expect(view.reads()).toHaveLength(1);
   },
 );
 
