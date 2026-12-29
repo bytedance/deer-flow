@@ -182,7 +182,7 @@ def _setup_executor_classes():
         "deerflow.sandbox.local.local_sandbox",
     ):
         importlib.import_module(module_name)
-    for module_name in ("deerflow.models.factory", "deerflow.models.openai_codex_provider", "deerflow.agents.assembly_descriptor"):
+    for module_name in ("deerflow.models.factory", "deerflow.models.openai_codex_provider", "deerflow.agents.assembly_descriptor", "deerflow.agents.lead_agent.agent"):
         importlib.import_module(module_name)
 
     # Remove mocked executor if exists (from conftest.py)
