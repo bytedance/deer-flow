@@ -245,6 +245,10 @@ class GitHubAPI:
             path = item["path"]
             depth = path.count("/")
             if depth < max_depth:
+                # Only another visible entry proves the preview is incomplete.
+                if len(lines) == 100:
+                    lines.append("[Tree output limit: additional entries omitted]")
+                    break
                 indent = "  " * depth
                 name = path.split("/")[-1]
                 # Keep control characters on one line and literal backslashes distinct.
@@ -255,12 +259,9 @@ class GitHubAPI:
                 else:
                     lines.append(f"{indent}{name}")
 
-        output = lines[:100]
-        if len(lines) > 100:
-            output.append("[Tree output limit: additional entries omitted]")
         if tree_data.get("truncated"):
-            output.append("[GitHub truncated the tree; additional entries may be missing]")
-        return "\n".join(output)
+            lines.append("[GitHub truncated the tree; additional entries may be missing]")
+        return "\n".join(lines)
 
     def summarize_repo(self, owner: str, repo: str) -> Dict:
         """

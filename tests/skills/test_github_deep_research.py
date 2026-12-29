@@ -214,7 +214,15 @@ def test_tree_reports_both_limits_and_ignores_entries_below_max_depth(fallback_c
     hidden = [{"path": f"folder/file-{i}", "type": "blob"} for i in range(101)]
     assert client.format_tree({"tree": hidden}, max_depth=1) == ""
     visible = [{"path": f"file-{i}", "type": "blob"} for i in range(101)]
-    result = client.format_tree({"tree": visible, "truncated": True})
+    full_preview = visible[:100] + hidden
+    assert "output limit" not in client.format_tree({"tree": full_preview}, max_depth=1)
+
+    def entries():
+        yield from full_preview
+        yield visible[100]
+        pytest.fail("The first omitted visible entry already established truncation")
+
+    result = client.format_tree({"tree": entries(), "truncated": True}, max_depth=1)
     assert "output limit" in result
     assert "GitHub truncated" in result
 
