@@ -554,11 +554,17 @@ class _BoundAgentRuns:
         interrupts = [interrupt for task in state.get("tasks", []) for interrupt in task.get("interrupts", []) if isinstance(interrupt, dict)]
         approvals = [interrupt for interrupt in interrupts if is_hitl_approval_payload(interrupt.get("value"))]
         if approvals:
+            from app.gateway.hitl_approval import has_waiting_for_input_run
+
             interrupt_id = approvals[0].get("id")
+            payload = combine_approval_payloads([approval["value"] for approval in approvals])
+            async with self._request("runs:read", thread_id) as request:
+                if not await has_waiting_for_input_run(request, thread_id):
+                    payload = {**payload, "allowed_decisions": ["reject"]}
             return {
                 "kind": "hitl_approval",
                 "resumable_inline": False,
-                "request": combine_approval_payloads([approval["value"] for approval in approvals]),
+                "request": payload,
                 **({"interrupt_id": interrupt_id} if interrupt_id else {}),
             }
         if interrupts:
@@ -595,6 +601,7 @@ class _BoundAgentRuns:
                 read_config=config,
                 enabled=run_context.app_config.hitl_approval.enabled,
                 body=SimpleNamespace(command={"resume": value}),
+                worker=True,
             )
 
     async def coordination_recovery_checkpoint(self, *, thread_id, run_id):
@@ -611,6 +618,14 @@ class _BoundAgentRuns:
                 raise
             # A stopped Run can have no readable checkpoint after restart.
             return None
+
+    async def coordination_approval_pending(self, *, thread_id, checkpoint_id, frozen_input):
+        from app.gateway.deps import get_checkpointer
+        from app.gateway.hitl_approval import matches_unconsumed_approval, worker_approval_checkpoint
+
+        async with self._request("threads:read", thread_id) as request:
+            checkpoint = await worker_approval_checkpoint(get_checkpointer(request), thread_id, checkpoint_id)
+            return checkpoint is not None and matches_unconsumed_approval(checkpoint, frozen_input["command"], frozen_input.get("resumed_interrupt_id"))
 
     async def coordination_artifacts(self, *, thread_id, run_id):
         from app.gateway.artifact_archive import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES
@@ -783,7 +798,18 @@ class _BoundAgentRuns:
                     row = await get_run_store(request).get(run_id, user_id=self._user_id)
                     if row is None or row["thread_id"] != thread_id or row.get("operation_kind", "run") != "run":
                         raise AgentRunError(404, f"Run {run_id} not found")
-                    if row["status"] not in ("pending", "running"):
+                    if row["status"] not in ("pending", "running") and not await self._blocks_next_run(request, run_id):
                         return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
+
+    async def _blocks_next_run(self, request: Request, run_id: str) -> bool:
+        """Whether this process still rejects a new run because of a stored outcome.
+
+        The worker finishes its cleanup, such as the finalization of a scheduled
+        goal, after the store commits the status.
+        """
+        from app.gateway.deps import get_run_manager
+
+        record = await get_run_manager(request).get(run_id, user_id=self._user_id)
+        return record is not None and (record.status in ("pending", "running") or record.finalizing or record.scheduled_goal_cleanup_pending)

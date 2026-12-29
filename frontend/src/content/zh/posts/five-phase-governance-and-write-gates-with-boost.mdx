@@ -1,0 +1,243 @@
+---
+title: "用 Boost 扩展为 DeerFlow 增加五阶段治理与 Fail-Closed 写入门禁"
+description: "仅靠提示词约束流程，在长任务压缩和子 Agent 委派中很容易漂移。本文介绍 deerflow-extension-boost 如何严格基于 DeerFlow 公共扩展 API 与 GuardrailMiddleware，落地确定性的五阶段状态机、独立多视角 Critic 审查和工具调用前的 Fail-Closed 写入拦截。"
+date: 2026-12-28
+tags:
+  - Extensions
+  - Governance
+  - Agents
+authors:
+  - name: jiuyueQ
+    url: https://github.com/jiuyueQ
+---
+
+## 用 Boost 扩展为 DeerFlow 增加五阶段治理与 Fail-Closed 写入门禁
+
+让编码 Agent 在不破坏幂等性的前提下重构一段重试逻辑，一个常见的失败模式很快就会出现：Agent 草草看了一个文件，直接动手修改生产源码，跳过边界条件审查，最后只做一次表面检查就宣布任务完成。
+
+在系统提示词里写上“先探索、再规划、做对抗审查、最后跑验证”，对短对话偶尔有效；但在长链路任务里——经历上下文压缩、多轮重试以及子 Agent 委派之后——纯提示词纪律很容易漂移。一旦模型过早发出 `write_file` 或 `str_replace` 调用，提示词本身并不能阻止修改落盘。
+
+[`deerflow-extension-boost`](https://github.com/deer-flow/deerflow-extension-boost) 把这套工程流程从“靠提示词提醒”搬进了 DeerFlow 运行时。它严格基于公开的 `deerflow-extension-api` 契约构建（零私有 `deerflow.*` 导入），将持久化五阶段状态机、宿主托管的独立多视角 Critic 审查，以及结构化的 Fail-Closed `GuardrailProvider` 组合在一起，在工具真正执行前拦截过早的源码写入。
+
+## Boost 如何接入 DeerFlow 架构
+
+[扩展系列 01](/blog/posts/deerflow-extension-ecosystem-architecture) 介绍了 DeerFlow 如何用 `deerflow-extension-api` 将公共契约与宿主内部实现解耦。Boost 完整遵循这一边界（`@extension(api="0.2.7", name="boost")`），在 `community.boost` 命名空间下注册了五类能力：
+
+- **13 个 `ModelTool` 工具**（`response_format="content_and_artifact"`）：`boost_start`、`boost_status`、`boost_record_explore`、`boost_record_plan`、`boost_run_critic_review`、`boost_record_review`、`boost_resolve_review`、`boost_record_execution`、`boost_record_verification`、`boost_advance`、`boost_rollback`、`boost_complete`、`boost_cancel`。
+- **3 个 `BackendAction` 接口**：`status`、`cancel`（仅限会话态调用）和 `reset`（仅限会话态调用），供 Gateway 与界面调用。
+- **1 个 `ExtensionService`（`BoostService`）**：在 Gateway 启动时绑定宿主提供的 `ExtensionRuntimeDeps.model_invoker`，停机时清理，让独立 Critic 审查自动复用宿主的模型路由、并发上限与超时治理。
+- **1 个 `TaskLifecycleContributor`（`BoostTaskLifecycle`）+ 1 个 `MiddlewareContributor`（`BoostMiddlewareContributor`）**：在任务启动时记录 `(owner, thread_id)`，并在 `Placement.TOOL_VISIBLE` 挂载 `BoostWriteGateMiddleware`，同时覆盖主 Agent 与子 Agent（`AgentScope.BOTH`）。
+- **1 个结构化 `BoostGuardrailProvider`**：以鸭子类型兼容 DeerFlow 的 `GuardrailProvider` 协议（依然零私有宿主导入），供运维人员通过 DeerFlow 官方 `GuardrailMiddleware` 启用硬拦截。
+
+```mermaid
+flowchart LR
+  S["boost_start"] --> E["explore"]
+  E -->|"探索记录"| P["plan"]
+  P -->|"方案 + 验收标准"| R["review"]
+  R -->|"多视角审查 + 0 未解决 blocker"| X["execute"]
+  X -->|"实施摘要"| V["verify"]
+  V -->|"验证通过"| C["completed"]
+  X -. "boost_rollback" .-> P
+  V -. "boost_rollback" .-> X
+```
+
+在 `explore`、`plan`、`review` 阶段，只要退出条件不满足或存在未解决的审查 `blocker`，状态机就会拒绝推进阶段（返回 `GATE_BLOCKED`）；与此同时，写入门禁会持续检查该线程上的受保护文件写入调用。
+
+### 为什么需要把扩展中间件和 `GuardrailMiddleware` 配合使用
+
+在把 Boost 接到真实 DeerFlow 宿主运行时测试（而不只是跑独立单测）时，一个关键架构细节立刻浮现出来：在 DeerFlow 0.2.x 中，通过 `registry.middlewares(...)` 注册的扩展中间件会被包裹在 `IsolatedMiddleware` 里运行。该隔离层有意设计为 **fail-open**，要求扩展包装器必须放行并调用下游 `handler(request)`。
+
+对普通扩展来说，这是非常合理的安全默认——一个观测类插件出错不应该导致 Agent 无法执行。但如果目标是“在工具调用前硬性拦截源码修改”，仅靠 `registry.middlewares(...)` 只能记录和观测，无法阻断执行。
+
+因此，Boost 在不引入任何私有 `deerflow.*` 导入的前提下做了清晰分层：注册到 `registry.middlewares(...)` 的 `BoostWriteGateMiddleware` 默认以 `observational=True` 运行；而真正负责工具前硬阻断的 `BoostGuardrailProvider` 接入 DeerFlow 官方的 `GuardrailMiddleware`（`guardrails.provider.use: deerflow_extension_boost:BoostGuardrailProvider`）。两者共享由 `install()` 注册的进程级 `BoostEngine`（或按配置指向同一份 `storage_path` SQLite 状态库）。
+
+```mermaid
+flowchart TB
+  T["主 Agent 或子 Agent 发起工具调用"] --> MW["IsolatedMiddleware -> BoostWriteGateMiddleware（观测模式，TOOL_VISIBLE）"]
+  MW --> GM["DeerFlow GuardrailMiddleware（fail-closed）"]
+  GM --> GP["BoostGuardrailProvider.evaluate()"]
+  GP -->|"校验 (owner, thread_id) 与当前阶段"| EN["BoostEngine（SQLite / Memory）"]
+  GP -->|"allow=False（实施前写入源码）"| ERR["工具执行前直接返回错误 ToolMessage"]
+  GP -->|"allow=True（只读、白名单文档、execute/verify、非 Boost 线程）"| EXEC["执行工具"]
+```
+
+## 安装与配置（`v0.1.0`）
+
+> **兼容性说明。** `deerflow-extension-boost==0.1.0` 声明依赖 `deerflow-extension-api>=0.2.7,<0.3`，已在 DeerFlow **v2.2.0**（`deerflow-extension-api==0.2.9`）与 **`main` / 2.3.0-dev**（`deerflow-extension-api==0.2.16`）两个宿主版本上验证通过。已发布元信息与兼容性状态见 [Registry 记录](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-boost) 与 [PyPI 0.1.0 页面](https://pypi.org/project/deerflow-extension-boost/0.1.0/)。
+
+扩展代码在 Gateway 进程中运行并拥有 Gateway 权限，安装前请先审阅源码与版本号。在 DeerFlow 仓库根目录执行：
+
+```bash
+make extension-install SOURCE="deerflow-extension-boost==0.1.0"
+make extension-list
+```
+
+随后在 `config.yaml` 中配置 `plugins:`（如需独立 Critic 审查，一并配置 `host_access.model_invocation`），并按需启用 `guardrails:`：
+
+```yaml
+plugins:
+  - name: boost
+    package: deerflow-extension-boost
+    use: deerflow_extension_boost:install
+    enabled: true
+    host_access:
+      model_invocation:
+        roles:
+          default: my-chat-model
+          # 可选：为 Critic 指定独立模型角色。
+          # 若使用带思考过程的模型（如 Qwen3），建议为该角色关闭思考（enable_thinking: false），
+          # 以避免触发 DeerFlow 默认的 30s 工具超时。
+          critic: my-critic-model
+        max_concurrency: 2
+        timeout_seconds: 30
+    config:
+      enabled: true
+      storage_path: "/var/lib/deerflow/extensions/boost.sqlite3"
+      default_profile: "standard"       # standard | strict
+      enforcement: "block"              # block | warn | off
+      block_writes_before_execute: true
+      extra_gated_tools: []             # 可选：如 ["bash"]，将命令执行工具也纳入前置拦截
+      min_review_perspectives: 2
+      critic_enabled: true
+      critic_model_role: "critic"       # 填 null 则复用 "default" 角色
+      critic_timeout_seconds: 25
+      critic_max_concurrency: 2
+      require_independent_critic: false
+
+# 通过 DeerFlow 官方 GuardrailMiddleware 启用工具前硬拦截（fail-closed）
+guardrails:
+  enabled: true
+  fail_closed: true
+  provider:
+    use: deerflow_extension_boost:BoostGuardrailProvider
+```
+
+修改 `config.yaml` 后重启 Gateway 即可生效。Docker 与 Helm 部署方式请参阅[扩展运维](https://deerflow.tech/zh/docs/harness/extensions/operations)。
+
+## 实战走查：从 `explore` 到 `completed` 的完整门禁链路
+
+以下输出全部来自 `deerflow-extension-boost` `v0.1.0`（`BoostEngine` + `BoostGuardrailProvider`）在 `strict` 档位（`enforcement: "block"`）下的真实运行结果。在 `strict` 档位中，进入 `execute` 之前必须完成至少 3 个不同视角的审查且没有未解决的 `blocker`。
+
+### 1. 在 `explore` 阶段启动会话
+
+调用 `boost_start` 后，扩展会按 `(owner, thread_id)` 初始化隔离状态：
+
+```text
+[OK] Boost session boost-8b653773 started in phase 'explore' (profile: strict).
+
+Next steps:
+- Inspect the workspace and constraints without modifying production source files.
+- Record findings with `boost_record_explore`, then call `boost_advance` to enter `plan`.
+```
+
+### 2. 过早写源码会被拦截，白名单文档可写，路径穿越会被抓出
+
+只要线程仍处于 `explore`、`plan` 或 `review`，`BoostGuardrailProvider.evaluate()` 会在写入工具执行前逐一裁决：
+
+- 调用 `write_file` 修改 `src/client.py`：**拦截**（`boost.write_gate.blocked`）：
+
+```text
+[deerflow-boost] Write tool 'write_file' on 'src/client.py' is gated during phase 'explore'. Complete exploration, planning, and multi-perspective review (advance to 'execute') before modifying source files, or call `boost_cancel` to leave Boost mode.
+```
+
+- 调用 `write_file` 写入 `docs/design.md`：**放行**（`docs/**`、`*.md`、`.deerflow/**` 在默认白名单中，方便在实施前撰写设计稿与方案文档）。
+- 调用 `write_file` 写入 `docs/../src/client.py`：**拦截**（`boost.write_gate.blocked`），路径白名单会先规范化路径并拒绝 `..` 穿越。
+- 在**未开启 Boost 会话的普通线程**（`thread-regular`）上调用 `write_file` 修改 `src/client.py`：**放行**，不影响日常 DeerFlow 使用。
+- 对受保护写入工具调用时，若运行时上下文异常缺失 `thread_id`：**按 Fail-Closed 拦截**（`boost.write_gate.missing_thread_id`）：
+
+```text
+[deerflow-boost] Protected write tool 'write_file' denied because runtime context is missing `thread_id`; Boost cannot verify whether this run is in a pre-execute gate.
+```
+
+在 DeerFlow 的 `GuardrailMiddleware` 中，所有 `allow=False` 的裁决都会在工具执行前直接向模型返回错误 `ToolMessage`，同时覆盖主 Agent 与共享同一线程的子 Agent。
+
+### 3. 多视角审查与 Blocker 阻断推进
+
+记录探索发现（`boost_record_explore`）、方案与验收标准（`boost_record_plan`）并推进到 `review` 后，Agent 可调用 `boost_run_critic_review` 通过宿主 `ModelInvoker` 并发运行多视角对抗审查（`architecture`、`edge-cases`、`security`、`maintainability`、`performance`），也可以通过 `boost_record_review` 记录审查结论。
+
+只要存在未解决的 `blocker`（例如 `rev-2` 指出 `max_delay` 缺少下界校验）或视角数量不足，`boost_advance` 就会拒绝进入 `execute`：
+
+```text
+[BLOCKED (GATE_BLOCKED)] Cannot advance from 'review' because exit criteria are not met.
+
+Next steps:
+- Record reviews from at least 3 distinct perspectives (current: 2).
+- Resolve all open review blockers (rev-2) via `boost_resolve_review`.
+```
+
+补齐第 3 个视角并通过 `boost_resolve_review` 解决 `rev-2` 后，再次调用 `boost_advance` 即可进入 `execute`，此时 `write_file` 修改 `src/client.py` 变为 `allow=True`：
+
+```text
+[OK] Marked review rev-2 as resolved.
+
+Next steps:
+- Review gate satisfied. Call `boost_advance` to enter `execute`.
+
+[OK] Advanced Boost phase to 'execute'.
+
+Next steps:
+- Implement the approved plan, call `boost_record_execution`, then `boost_advance`.
+```
+
+### 4. 自动脱敏验证与结案
+
+完成修改并推进到 `verify` 后，`boost_record_verification` 在落盘验证摘要前会自动脱敏密钥与令牌（API Key、Bearer Token、私钥等）。例如传入 `"12 passed; auth header Bearer sk-secret-token-1234567890abcd was redacted."`，实际落盘的摘要会变成：
+
+```text
+12 passed; auth header Bearer [REDACTED] was redacted.
+```
+
+验证门禁通过后调用 `boost_complete` 即可正常结案：
+
+```text
+[OK] Recorded test verification (ver-1): passed.
+
+Next steps:
+- Verification gate satisfied. Call `boost_complete` to finish the Boost session.
+
+[OK] Boost session boost-cdc32fbf completed successfully.
+
+Next steps:
+- Report verified results, residual risks, and rollout steps to the user.
+```
+
+在安装有 DeerFlow 宿主环境的仓库中，可以直接运行 [`deerflow-extension-boost`](https://github.com/deer-flow/deerflow-extension-boost) 自带的 `pytest tests/test_guardrail_host_integration.py` 完整复现上述主/子 Agent 门禁与 Fail-Closed 矩阵（无需真实模型 API Key）。
+
+## 拦截边界与适用范围
+
+为了避免夸大运行时保证，下表明确区分了 Boost 覆盖与不默认覆盖的场景：
+
+| 运行时上下文 / 操作 | 启用 `BoostGuardrailProvider`（`enforcement: "block"`）后的行为 |
+| --- | --- |
+| 在 `explore` / `plan` / `review` 调用内置文件写入工具（`write`、`edit`、`multiedit`、`patch`、`apply_patch`、`write_file`、`edit_file`、`create_file`、`str_replace`、`str_replace_editor`、`replace_file_content`、`multi_replace_file_content`） | **执行前拦截**（同时覆盖主 Agent 与同线程子 Agent）。 |
+| 写入白名单文档路径（`docs/**`、`*.md`、`.deerflow/**`，拒绝 `..` 路径穿越） | 实施前阶段**放行**。 |
+| 只读工具与 `boost_*` 治理工具 | 全阶段**放行**。 |
+| 非 Boost 线程（存在有效 `BoostEngine` 和 `thread_id`，且未启动 Boost 会话） | **放行**，不影响普通对话。 |
+| 受保护写入工具缺少上下文（未绑定 `BoostEngine` 或缺失 `thread_id`） | **默认 Fail-Closed 拦截**（`fail_closed_on_missing_context=True`，返回 `boost.write_gate.missing_engine` 或 `boost.write_gate.missing_thread_id`）。 |
+| 存储的 Boost 会话状态损坏（`BoostEngine` 与 `thread_id` 均有效，但状态不可读或损坏） | 在 `"block"` 模式下**拦截**并返回 `boost.write_gate.blocked`；修改文件前需先调用 `boost_start` 或 `reset` 恢复。 |
+| 通用 Shell / 命令执行工具（`bash`、`execute_command` 等） | **默认不拦截**，因为只读探索常需要运行 `git status`、`rg`、`pytest`。若需更严格收口，可将工具名加入 `extra_gated_tools`（实施前全部拦截），或结合 DeerFlow 沙箱 / OAP 命令策略使用。 |
+| 仅启用插件但未配置 `guardrails.provider` | **仅观测记录**——DeerFlow 0.2.x 的 `registry.middlewares(...)` 跑在 fail-open 的 `IsolatedMiddleware` 下。 |
+
+## 开发实战踩坑与坦诚局限
+
+在把 Boost 接入真实 DeerFlow 宿主并完成测试的过程中，有三条经验值得分享给正在写扩展的开发者：
+
+1. **门禁类扩展一定要对真实宿主运行时做集成测试，不要只测 Mock。** 直接单测 `BoostWriteGateMiddleware` 时看起来一切都能硬拦截；真正跑进 DeerFlow 的 `IsolatedMiddleware` 才发现 `registry.middlewares(...)` 按设计是 fail-open 的。拆分为“观测中间件 + 结构化 `BoostGuardrailProvider`”后，既保持了零私有导入，又拿到了真正的工具前硬阻断。
+2. **Critic 的超时预算必须低于 DeerFlow 的工具超时。** DeerFlow 默认工具调用超时为 30 秒，因此 `boost_run_critic_review` 将整批超时预算封顶在 27 秒（默认 `critic_timeout_seconds: 25`），同时配合严格 JSON Schema 输出、容错 JSON 提取回退以及部分失败降级。如果把 `critic_model_role` 路由到带长思维链的模型（如开启思考模式的 Qwen3），建议为 Critic 角色配置 `enable_thinking: false`，避免还没吐出 JSON 就耗尽 30 秒预算。
+3. **多租户隔离与“仅对受保护写工具 Fail-Closed”。** SQLite/内存状态严格按 `(principal.user_id, thread_id)` 隔离，破坏性 `BackendAction`（`cancel`、`reset`）强制校验 `interaction == "session"`，且仅在受保护写工具缺少上下文时 Fail-Closed，确保只读工具和未启用 Boost 的线程不受牵连。
+
+### 已发布的 `v0.1.0` 与未发布的 `main` 区别
+
+为了让读者按当前已发布版本复现时不产生预期偏差，这里明确区分两者的差异：
+
+- **已发布的 `v0.1.0`**（[PyPI](https://pypi.org/project/deerflow-extension-boost/0.1.0/) 与 [DeerFlow Registry](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-boost)）包含完整的五阶段引擎、13 个工具、3 个后端动作、`ModelInvoker` 独立 Critic、观测中间件和 `BoostGuardrailProvider`；其 `deerflow-extension.json` 中的图标字段为 `"icon": "shield"`。
+- **未发布的 `main`**（[PR #3](https://github.com/deer-flow/deerflow-extension-boost/pull/3)，提交 `15d0f94`）已将 manifest 图标调整为 `"shield-alert"` 以对齐 DeerFlow 能力中心的图标白名单，该变更将随下一版本发布。
+
+## 相关链接
+
+- 源码仓库：[deer-flow/deerflow-extension-boost](https://github.com/deer-flow/deerflow-extension-boost)
+- PyPI 包：[deerflow-extension-boost 0.1.0](https://pypi.org/project/deerflow-extension-boost/0.1.0/)
+- Registry 条目：[Boost Governance Gate](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-boost)
+- 上游扩展提案：[bytedance/deer-flow#9672](https://github.com/bytedance/deer-flow/issues/9672)
+
+感谢 `@zhfeng` 与 DeerFlow 社区对提案的评审、将仓库纳入 `deer-flow` 组织托管，以及在公共 API 集成过程中的持续支持。如果你在使用中遇到边界问题或有改进建议，欢迎在 [deer-flow/deerflow-extension-boost/issues](https://github.com/deer-flow/deerflow-extension-boost/issues) 提交反馈。

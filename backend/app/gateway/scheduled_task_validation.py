@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from app.gateway.scheduled_task_errors import scheduler_error
 from deerflow.persistence.scheduled_task_runs.finalization import is_host_pause_marker
-from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
+from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, comparable_cron_spec, fixed_cron_time, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
 from deerflow.scheduler.stop_rule import MAX_STOP_CONDITION_CHARS, normalize_stop_condition
 from deerflow.utils.goal_objective import MAX_GOAL_OBJECTIVE_CHARS, normalize_goal_objective
 
@@ -50,7 +50,7 @@ def is_frequent_schedule(schedule_type: str, schedule_spec: dict[str, Any]) -> b
     return False
 
 
-def _as_datetime(value: datetime | str | None) -> datetime | None:
+def as_utc_datetime(value: datetime | str | None) -> datetime | None:
     """Read a stored timestamp (``_row_to_dict`` returns ISO strings) as aware UTC."""
     if value is None:
         return None
@@ -59,7 +59,7 @@ def _as_datetime(value: datetime | str | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _resolve_local_datetime(value: datetime, timezone: str) -> datetime:
+def resolve_local_datetime(value: datetime, timezone: str) -> datetime:
     """Resolve a submitted wall time without silently moving it across a clock gap."""
     if value.tzinfo is not None:
         return value.astimezone(UTC)
@@ -74,7 +74,7 @@ def _validate_once_wall_time(schedule_spec: dict[str, Any], timezone: str) -> No
     run_at = schedule_spec.get("run_at")
     if isinstance(run_at, str):
         try:
-            _resolve_local_datetime(datetime.fromisoformat(run_at), timezone)
+            resolve_local_datetime(datetime.fromisoformat(run_at), timezone)
         except (ValueError, OverflowError) as exc:
             raise ValueError(f"run_at: {exc}") from exc
 
@@ -94,7 +94,7 @@ def resolve_end_at(value: datetime | str | None, timezone: str) -> datetime | No
     if not isinstance(value, datetime):
         raise scheduler_error(422, "invalid_request", "end_at must be an ISO 8601 date-time")
     try:
-        return _resolve_local_datetime(value, timezone)
+        return resolve_local_datetime(value, timezone)
     except (ValueError, OverflowError) as exc:
         # A valid wall time near datetime.max moves past year 9999 in UTC;
         # report that as an unusable end_at instead of letting it escape.
@@ -143,10 +143,10 @@ def validate_task_bounds(
         if used > 0 and max_runs <= used:
             raise scheduler_error(422, "max_runs_not_above_used", f"max_runs must be greater than the {used} automatic runs already used", used=used)
     if end_at is not None and (checks("end_at") or checks("next_run_at")):
-        end = _as_datetime(end_at)
+        end = as_utc_datetime(end_at)
         if end <= now and checks("end_at"):
             raise scheduler_error(422, "end_at_in_past", "end_at must be in the future")
-        upcoming = _as_datetime(next_run_at)
+        upcoming = as_utc_datetime(next_run_at)
         if end > now and upcoming is not None and end <= upcoming:
             raise scheduler_error(422, "end_at_before_first_run", "end_at must allow at least one scheduled occurrence")
     if require_limit_for_frequent and max_runs is None and end_at is None:
@@ -288,17 +288,6 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             if not isinstance(raw_cron, str):
                 raise scheduler_error(422, "invalid_schedule", "cron schedule requires schedule_spec.cron")
             schedule_spec["cron"] = normalize_cron_expression(raw_cron)
-            # Older stored rows may not have gone through the current API.
-            # Normalize a copy for comparison; a valid edit must still be
-            # able to replace a malformed historical definition.
-            if existing["schedule_type"] == "cron" and isinstance(previous_spec, dict):
-                previous_spec = dict(previous_spec)
-                previous_cron = previous_spec.get("cron")
-                if isinstance(previous_cron, str):
-                    try:
-                        previous_spec["cron"] = normalize_cron_expression(previous_cron)
-                    except ValueError:
-                        pass
         if schedule_type == "interval":
             every_seconds = validate_interval_seconds(schedule_spec, scheduler_config.min_once_delay_seconds)
             previous_seconds = None
@@ -313,17 +302,20 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             else:
                 upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
         else:
-            upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now)
-            # A PATCH may echo the cron definition while changing only metadata.
-            # Keep the enabled cursor: the next poll may not have claimed it yet.
-            if schedule_type == existing["schedule_type"] == "cron" and existing["status"] == "enabled" and schedule_spec == previous_spec and timezone == existing["timezone"] and existing.get("next_run_at") is not None:
-                upcoming = _as_datetime(existing["next_run_at"])
+            same_cron = schedule_type == existing["schedule_type"] == "cron" and timezone == existing["timezone"] and comparable_cron_spec(schedule_spec) == comparable_cron_spec(previous_spec)
+            upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now, cron_not_before=existing.get("cron_not_before") if same_cron else None)
+            if same_cron and (pending := as_utc_datetime(existing.get("next_run_at"))) is not None:
+                # An enabled cursor may be awaiting its poll. A paused fixed
+                # time keeps a future occurrence, but never catches up on resume.
+                keep_paused = existing["status"] == "paused" and pending > now and fixed_cron_time(schedule_spec) is not None
+                if existing["status"] == "enabled" or keep_paused:
+                    upcoming = pending
     except (ValueError, OverflowError) as exc:
         raise scheduler_error(422, "invalid_schedule", str(exc)) from exc
     # An unchanged future instant already passed admission; editing other fields does not re-apply the creation-time minimum delay.
-    unchanged_once = schedule_type == existing["schedule_type"] == "once" and existing["status"] not in TERMINAL_TASK_STATUSES and upcoming is not None and upcoming == _as_datetime(existing["next_run_at"])
+    unchanged_once = schedule_type == existing["schedule_type"] == "once" and existing["status"] not in TERMINAL_TASK_STATUSES and upcoming is not None and upcoming == as_utc_datetime(existing["next_run_at"])
     if not unchanged_once:
-        _check_once_time(schedule_type, _as_datetime(upcoming), scheduler_config=scheduler_config, now=now)
+        _check_once_time(schedule_type, as_utc_datetime(upcoming), scheduler_config=scheduler_config, now=now)
     updates["schedule_spec"] = schedule_spec
     updates["next_run_at"] = upcoming
     # A terminal task whose schedule now has a future occurrence is re-armed:
@@ -413,10 +405,10 @@ def prepare_resume_updates(existing: dict[str, Any], renewal: dict[str, Any], *,
         return {}
     renewal = {key: value for key, value in renewal.items() if key in {"max_runs", "end_at"}}
     schedule_spec = _require_schedule_object(existing["schedule_spec"])
-    upcoming = _as_datetime(existing.get("next_run_at"))
+    upcoming = as_utc_datetime(existing.get("next_run_at"))
     if upcoming is None or upcoming <= now:
         try:
-            upcoming = next_run_at(existing["schedule_type"], schedule_spec, existing["timezone"], now=now)
+            upcoming = next_run_at(existing["schedule_type"], schedule_spec, existing["timezone"], now=now, cron_not_before=existing.get("cron_not_before"))
         except (ValueError, OverflowError) as exc:
             raise scheduler_error(422, "invalid_schedule", str(exc)) from exc
     if upcoming is None:

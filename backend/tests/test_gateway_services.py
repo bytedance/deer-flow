@@ -265,6 +265,23 @@ def test_external_loop_cap_is_rejected(boundary):
 
 
 @pytest.mark.parametrize("boundary", ["run", "state"])
+def test_external_response_context_fingerprints_are_rejected(boundary):
+    """A caller copy could suppress the replay that refreshes request-only context."""
+    from fastapi import HTTPException
+
+    from app.gateway.services import SERVER_OWNED_STATE_CHANNELS, normalize_input, strip_server_owned_state_metadata
+    from deerflow.agents.middlewares.dynamic_context_middleware import DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY
+
+    assert DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY in SERVER_OWNED_STATE_CHANNELS
+    transform = normalize_input if boundary == "run" else strip_server_owned_state_metadata
+    with pytest.raises(HTTPException) as error:
+        transform({DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": "forged"}})
+
+    assert error.value.status_code == 400
+    assert error.value.detail == "External dynamic_context_response_fingerprints state is not allowed"
+
+
+@pytest.mark.parametrize("boundary", ["run", "state"])
 def test_external_shared_thread_skill_view_is_rejected(boundary):
     """A caller copy could make a restricted subagent reuse the lead's sandbox."""
     from fastapi import HTTPException
@@ -1870,6 +1887,38 @@ def test_build_run_config_clamps_recursion_limit_with_context(_stub_app_config):
         None,
     )
     assert config["recursion_limit"] == 1000
+
+
+def test_build_run_config_marks_a_valid_request_recursion_limit_explicit(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    config = build_run_config("thread-1", {"recursion_limit": 250}, None)
+
+    assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is True
+
+
+def test_build_run_config_marks_default_and_invalid_recursion_limits_non_explicit(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    assert build_run_config("thread-1", None, None)[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False
+    for bad in (0, -5, "1000", 3.5, True, None):
+        config = build_run_config("thread-1", {"recursion_limit": bad}, None)
+        assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False, bad
+
+
+def test_build_run_config_overwrites_a_caller_supplied_explicit_marker(_stub_app_config):
+    from app.gateway.services import build_run_config
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    config = build_run_config(
+        "thread-1",
+        {RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: True},
+        None,
+    )
+
+    assert config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] is False
 
 
 # ---------------------------------------------------------------------------
