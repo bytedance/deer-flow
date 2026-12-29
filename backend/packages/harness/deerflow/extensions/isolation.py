@@ -22,6 +22,25 @@ implements only one side; otherwise the base class raises
 All first-version contributions are observational, hence fail-open. A future
 intercepting (decision-making) contribution would need to fail closed and must
 opt out of this wrapper explicitly.
+
+Opt-in pre-model early termination is supported in a narrow, host-managed form:
+an extension middleware that declares ``@hook_config(can_jump_to=["end"])`` (or
+``@before_model(can_jump_to=["end"])``) on ``before_model`` / ``abefore_model``
+may request ``{"jump_to": "end"}`` before a model call. The host wrapper owns
+the routing boundary:
+
+- Only ``"end"`` on ``before_model`` / ``abefore_model`` is wired into the
+  graph. ``before_agent``, ``after_model``, and ``after_agent`` jump metadata
+  and arbitrary ``"model"`` / ``"tools"`` targets are never forwarded, so
+  per-run initialization, post-model response guards, and exit-chain cleanup
+  cannot be bypassed or looped.
+- Unsupported runtime ``jump_to`` requests are stripped with a warning
+  diagnostic rather than raising a graph routing ``KeyError`` or leaking into
+  state.
+- A pre-model ``{"jump_to": "end"}`` that supplies no assistant message gets an
+  explicit fallback ``AIMessage("No response generated")`` so downstream result
+  extractors never fall back to internal ``<system-reminder>`` messages, user
+  input, or a prior turn's reply.
 """
 
 from __future__ import annotations
@@ -29,12 +48,15 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from types import TracebackType
 from typing import Any
 
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
+from langgraph.types import Overwrite
 
 from deerflow.extensions.loader import Diagnostic
 
@@ -60,7 +82,10 @@ _LIFECYCLE_HOOK_PAIRS = (
     ("after_agent", "aafter_agent"),
 )
 _LIFECYCLE_HOOKS = tuple(hook for pair in _LIFECYCLE_HOOK_PAIRS for hook in pair)
+_PRE_MODEL_JUMP_HOOK_PAIR = ("before_model", "abefore_model")
+_ALLOWED_PRE_MODEL_JUMP_TARGET = "end"
 _JUMP_DECLARATION_ATTR = "__can_jump_to__"
+_EARLY_TERMINATION_FALLBACK_CONTENT = "No response generated"
 
 
 def _implemented_hooks(inner: AgentMiddleware) -> frozenset[str]:
@@ -138,27 +163,50 @@ def _extract_can_jump_to(inner_type: type[AgentMiddleware], hook: str) -> tuple[
     return None
 
 
-def _hook_can_jump_to(inner: AgentMiddleware, hooks: frozenset[str]) -> tuple[tuple[str, tuple[Any, ...]], ...]:
-    """Read LangChain ``__can_jump_to__`` declarations off ``inner``'s overridden
-    lifecycle hooks so conditional jump edges (e.g. ``jump_to: "end"``) survive
-    wrapping.
+def _is_assistant_message(message: object) -> bool:
+    if isinstance(message, AIMessage):
+        return True
+    if isinstance(message, Mapping):
+        role = message.get("role") or message.get("type")
+        return role in ("assistant", "ai")
+    if isinstance(message, tuple) and len(message) == 2 and isinstance(message[0], str):
+        return message[0] in ("assistant", "ai")
+    return False
 
-    LangChain's ``_get_can_jump_to()`` returns the sync hook's declaration first
-    when both sync and async variants are decorated. Combine targets across each
-    sync/async pair so async-only destinations are never dropped from the graph.
+
+def _has_assistant_message(messages: object) -> bool:
+    if _is_assistant_message(messages):
+        return True
+    if isinstance(messages, (list, tuple)):
+        return any(_is_assistant_message(msg) for msg in messages)
+    return False
+
+
+def _hook_can_jump_to(inner: AgentMiddleware, hooks: frozenset[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Read opt-in pre-model early-termination metadata off ``inner``.
+
+    Only ``"end"`` on ``before_model`` / ``abefore_model`` is forwarded.
+    LangChain's ``_get_can_jump_to()`` checks the sync method first when both
+    sync and async methods are decorated, so the pair is combined before
+    filtering to ``"end"`` — ensuring an async-only ``"end"`` declaration is
+    not masked by a sync method carrying different (or empty) metadata, while
+    never exposing ``"model"``, ``"tools"``, or non-pre-model jump edges.
     """
     inner_type = type(inner)
-    declarations: list[tuple[str, tuple[Any, ...]]] = []
-    for sync_hook, async_hook in _LIFECYCLE_HOOK_PAIRS:
-        sync_targets = _extract_can_jump_to(inner_type, sync_hook) if sync_hook in hooks else None
-        async_targets = _extract_can_jump_to(inner_type, async_hook) if async_hook in hooks else None
-        if sync_targets is None and async_targets is None:
-            continue
-        combined = tuple(dict.fromkeys((*(sync_targets or ()), *(async_targets or ()))))
-        if sync_targets is not None:
-            declarations.append((sync_hook, combined))
-        if async_targets is not None:
-            declarations.append((async_hook, combined))
+    sync_hook, async_hook = _PRE_MODEL_JUMP_HOOK_PAIR
+    sync_targets = _extract_can_jump_to(inner_type, sync_hook) if sync_hook in hooks else None
+    async_targets = _extract_can_jump_to(inner_type, async_hook) if async_hook in hooks else None
+    if sync_targets is None and async_targets is None:
+        return ()
+    if _ALLOWED_PRE_MODEL_JUMP_TARGET not in (*(sync_targets or ()), *(async_targets or ())):
+        return ()
+
+    allowed = (_ALLOWED_PRE_MODEL_JUMP_TARGET,)
+    declarations: list[tuple[str, tuple[str, ...]]] = []
+    if sync_targets is not None:
+        declarations.append((sync_hook, allowed))
+    if async_targets is not None:
+        declarations.append((async_hook, allowed))
     return tuple(declarations)
 
 
@@ -203,7 +251,8 @@ class IsolatedMiddleware(AgentMiddleware):
     """Wrap one extension middleware so its failures cannot break the run.
 
     Instantiation returns a cached subclass that defines exactly the hooks the
-    inner middleware implements (including any ``__can_jump_to__`` metadata),
+    inner middleware implements (including opt-in pre-model ``can_jump_to=["end"]``
+    metadata),
     so LangChain's class-level capability checks see the same interface on the
     wrapper as on the inner middleware itself.
     """
@@ -226,6 +275,7 @@ class IsolatedMiddleware(AgentMiddleware):
         self._inner = inner
         self._source = source
         self._on_error = on_error
+        self._allows_pre_model_end = bool(_hook_can_jump_to(inner, _implemented_hooks(inner)))
         if name is None:
             inner_name = getattr(inner, "name", type(inner).__name__)
             name = f"extension:{source}:{inner_name}"
@@ -410,22 +460,88 @@ class IsolatedMiddleware(AgentMiddleware):
                 return handler_result
             return await handler(request)
 
+    def _report_warning(self, message: str) -> None:
+        logger.warning("Extension %s: %s", self._source, message)
+        try:
+            self._on_error(Diagnostic.warning(self._source, message))
+        except Exception:  # pragma: no cover - reporting must never raise
+            logger.exception("Extension %s: diagnostic reporting failed", self._source)
+
+    def _normalize_lifecycle_result(self, hook: str, result: Any) -> Any:
+        """Host-managed routing gate for extension lifecycle return values.
+
+        Only opt-in ``before_model`` / ``abefore_model`` requests with
+        ``jump_to="end"`` are honored. Any other ``jump_to`` target or hook is
+        stripped with a warning diagnostic so extensions cannot bypass
+        initialization, response guards, or exit-chain cleanup, or trigger a
+        graph routing ``KeyError``. When an honored early termination supplies
+        no assistant message, an explicit fallback ``AIMessage`` is appended so
+        downstream result extractors never fall back to system reminders, user
+        prompts, or an earlier turn's reply.
+        """
+        if not isinstance(result, Mapping):
+            return result
+        if "jump_to" not in result or result.get("jump_to") is None:
+            return result
+
+        requested_target = result.get("jump_to")
+        if hook not in _PRE_MODEL_JUMP_HOOK_PAIR or not self._allows_pre_model_end or requested_target != _ALLOWED_PRE_MODEL_JUMP_TARGET:
+            self._report_warning(f"{type(self._inner).__name__}.{hook} requested unsupported jump_to={requested_target!r}; only before_model/abefore_model hooks opting into can_jump_to=['end'] may terminate early")
+            stripped = {key: value for key, value in result.items() if key != "jump_to"}
+            return stripped or None
+
+        result_messages = result.get("messages")
+        if isinstance(result_messages, Overwrite):
+            if _has_assistant_message(result_messages.value):
+                return result
+            fallback = AIMessage(
+                content=_EARLY_TERMINATION_FALLBACK_CONTENT,
+                additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
+            )
+            updated = dict(result)
+            inner_value = result_messages.value
+            if inner_value is None:
+                updated["messages"] = Overwrite([fallback])
+            elif isinstance(inner_value, (list, tuple)):
+                updated["messages"] = Overwrite([*inner_value, fallback])
+            else:
+                updated["messages"] = Overwrite([inner_value, fallback])
+            return updated
+
+        if _has_assistant_message(result_messages):
+            return result
+
+        fallback = AIMessage(
+            content=_EARLY_TERMINATION_FALLBACK_CONTENT,
+            additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
+        )
+        updated = dict(result)
+        if result_messages is None:
+            updated["messages"] = [fallback]
+        elif isinstance(result_messages, (list, tuple)):
+            updated["messages"] = [*result_messages, fallback]
+        else:
+            updated["messages"] = [result_messages, fallback]
+        return updated
+
     def _invoke_lifecycle_sync(self, hook: str, state: Any, runtime: Any) -> Any:
         """Lifecycle hooks have no handler to fall through to: the fail-open
         degradation for a failed observation is applying no state update."""
         try:
-            return getattr(self._inner, hook)(state, runtime)
+            result = getattr(self._inner, hook)(state, runtime)
         except GraphBubbleUp:
             raise
         except Exception as exc:
             self._report(hook, exc)
             return None
+        return self._normalize_lifecycle_result(hook, result)
 
     async def _invoke_lifecycle_async(self, hook: str, state: Any, runtime: Any) -> Any:
         try:
-            return await getattr(self._inner, hook)(state, runtime)
+            result = await getattr(self._inner, hook)(state, runtime)
         except GraphBubbleUp:
             raise
         except Exception as exc:
             self._report(hook, exc)
             return None
+        return self._normalize_lifecycle_result(hook, result)

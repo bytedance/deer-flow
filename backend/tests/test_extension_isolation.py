@@ -730,43 +730,72 @@ def test_create_agent_runs_the_wrapped_hooks_and_registers_the_wrapped_tools():
     assert any(getattr(m, "content", "") == "echo:hello" for m in result["messages"])
 
 
-# --- can_jump_to metadata forwarding ----------------------------------------
+# --- host-managed pre-model early termination -------------------------------
 
 
-def test_can_jump_to_metadata_is_preserved_across_lifecycle_hooks():
-    from langchain.agents.middleware import hook_config
+def _counting_model(responses):
+    from _agent_e2e_helpers import FakeToolCallingModel
 
-    class _Jumping(AgentMiddleware):
-        @hook_config(can_jump_to=["end"])
-        def before_agent(self, state, runtime):
-            return None
+    class _CountingFakeModel(FakeToolCallingModel):
+        call_count: int = 0
 
-        @hook_config(can_jump_to=["end", "model"])
-        async def abefore_model(self, state, runtime):
-            return None
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.call_count += 1
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
-        @hook_config(can_jump_to=["end"])
-        def after_model(self, state, runtime):
-            return None
-
-        def after_agent(self, state, runtime):
-            return None
-
-    wrapped = IsolatedMiddleware(_Jumping(), "jump:install", lambda d: None)
-
-    assert getattr(type(wrapped).before_agent, "__can_jump_to__", None) == ["end"]
-    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["end", "model"]
-    assert getattr(type(wrapped).after_model, "__can_jump_to__", None) == ["end"]
-    assert not hasattr(type(wrapped).after_agent, "__can_jump_to__")
+    return _CountingFakeModel(responses=responses)
 
 
-def test_can_jump_to_sync_without_metadata_falls_through_to_async_metadata():
-    """LangChain inspects sync hook before async via hasattr(__can_jump_to__).
-    An undecorated sync hook must not mask a decorated async counterpart."""
+def test_can_jump_to_forwards_only_pre_model_end():
+    """Only 'end' on before_model/abefore_model is forwarded; other hooks and
+    arbitrary targets ('model', 'tools') are never exposed."""
     from langchain.agents.factory import _get_can_jump_to
     from langchain.agents.middleware import hook_config
 
-    class _AsyncJumpOnly(AgentMiddleware):
+    class _BroadJumping(AgentMiddleware):
+        @hook_config(can_jump_to=["end", "model", "tools"])
+        def before_agent(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end", "model", "tools"])
+        async def abefore_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end", "tools"])
+        def after_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        def after_agent(self, state, runtime):
+            return None
+
+    class _NonEndPreModel(AgentMiddleware):
+        @hook_config(can_jump_to=["model", "tools"])
+        def before_model(self, state, runtime):
+            return None
+
+    wrapped = IsolatedMiddleware(_BroadJumping(), "jump:install", lambda d: None)
+    assert not hasattr(type(wrapped).before_agent, "__can_jump_to__")
+    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["end"]
+    assert not hasattr(type(wrapped).after_model, "__can_jump_to__")
+    assert not hasattr(type(wrapped).after_agent, "__can_jump_to__")
+    assert _get_can_jump_to(wrapped, "before_agent") == []
+    assert _get_can_jump_to(wrapped, "before_model") == ["end"]
+    assert _get_can_jump_to(wrapped, "after_model") == []
+    assert _get_can_jump_to(wrapped, "after_agent") == []
+
+    wrapped_non_end = IsolatedMiddleware(_NonEndPreModel(), "jump:install", lambda d: None)
+    assert not hasattr(type(wrapped_non_end).before_model, "__can_jump_to__")
+    assert _get_can_jump_to(wrapped_non_end, "before_model") == []
+
+
+def test_can_jump_to_sync_async_pair_handling_for_pre_model_end():
+    """Sync/async pre-model declarations combine cleanly without sync masking
+    async 'end' or leaking unsupported targets like 'tools'."""
+    from langchain.agents.factory import _get_can_jump_to
+    from langchain.agents.middleware import hook_config
+
+    class _UndecoratedSyncAsyncEnd(AgentMiddleware):
         def before_model(self, state, runtime):
             return None
 
@@ -774,11 +803,38 @@ def test_can_jump_to_sync_without_metadata_falls_through_to_async_metadata():
         async def abefore_model(self, state, runtime):
             return None
 
-    wrapped = IsolatedMiddleware(_AsyncJumpOnly(), "jump:install", lambda d: None)
+    class _DivergentSyncToolsAsyncEnd(AgentMiddleware):
+        @hook_config(can_jump_to=["tools"])
+        def before_model(self, state, runtime):
+            return None
 
-    assert not hasattr(type(wrapped).before_model, "__can_jump_to__")
-    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["end"]
-    assert _get_can_jump_to(wrapped, "before_model") == ["end"]
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return None
+
+    class _EmptySyncAsyncEnd(AgentMiddleware):
+        @hook_config(can_jump_to=[])
+        def before_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return None
+
+    w_undecorated = IsolatedMiddleware(_UndecoratedSyncAsyncEnd(), "jump:install", lambda d: None)
+    assert not hasattr(type(w_undecorated).before_model, "__can_jump_to__")
+    assert getattr(type(w_undecorated).abefore_model, "__can_jump_to__", None) == ["end"]
+    assert _get_can_jump_to(w_undecorated, "before_model") == ["end"]
+
+    w_divergent = IsolatedMiddleware(_DivergentSyncToolsAsyncEnd(), "jump:install", lambda d: None)
+    assert getattr(type(w_divergent).before_model, "__can_jump_to__", None) == ["end"]
+    assert getattr(type(w_divergent).abefore_model, "__can_jump_to__", None) == ["end"]
+    assert _get_can_jump_to(w_divergent, "before_model") == ["end"]
+
+    w_empty_sync = IsolatedMiddleware(_EmptySyncAsyncEnd(), "jump:install", lambda d: None)
+    assert getattr(type(w_empty_sync).before_model, "__can_jump_to__", None) == ["end"]
+    assert getattr(type(w_empty_sync).abefore_model, "__can_jump_to__", None) == ["end"]
+    assert _get_can_jump_to(w_empty_sync, "before_model") == ["end"]
 
 
 def test_subclass_cache_separates_and_shares_by_can_jump_to_signature():
@@ -789,7 +845,7 @@ def test_subclass_cache_separates_and_shares_by_can_jump_to_signature():
     class _JumpEndA(AgentMiddleware):
         @hook_config(can_jump_to=["end"])
         def before_model(self, state, runtime):
-            return None
+            return {"jump_to": "end"}
 
     class _JumpEndB(AgentMiddleware):
         @hook_config(can_jump_to=["end"])
@@ -811,31 +867,61 @@ def test_subclass_cache_separates_and_shares_by_can_jump_to_signature():
 
     copied = copy.copy(w_jump_a)
     assert getattr(type(copied).before_model, "__can_jump_to__", None) == ["end"]
+    update = copied.before_model({"messages": []}, None)
+    assert update["jump_to"] == "end"
+    assert update["messages"][-1].content == "No response generated"
 
 
-def test_find_jumping_hooks_detects_wrapped_extension_middleware():
+def test_find_jumping_hooks_tracks_only_pre_model_end_extensions():
     from langchain.agents.middleware import hook_config
 
     from deerflow.subagents.turn_budget import find_jumping_hooks
 
-    class _Jumping(AgentMiddleware):
+    class _PreModelEnd(AgentMiddleware):
         @hook_config(can_jump_to=["end"])
         def before_model(self, state, runtime):
             return None
 
-    wrapped = IsolatedMiddleware(_Jumping(), "jump:install", lambda d: None)
+    class _UnsupportedJumps(AgentMiddleware):
+        @hook_config(can_jump_to=["model"])
+        def before_agent(self, state, runtime):
+            return None
 
-    assert find_jumping_hooks([wrapped]) == [("IsolatedMiddleware", "before_model")]
+        @hook_config(can_jump_to=["tools"])
+        def before_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        def after_model(self, state, runtime):
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        def after_agent(self, state, runtime):
+            return None
+
+    assert find_jumping_hooks([IsolatedMiddleware(_PreModelEnd(), "jump:install", lambda d: None)]) == [("IsolatedMiddleware", "before_model")]
+    assert find_jumping_hooks([IsolatedMiddleware(_UnsupportedJumps(), "jump:install", lambda d: None)]) == []
 
 
-def test_create_agent_honors_jump_to_end_from_wrapped_extension_middleware():
-    """End-to-end through langchain.agents.create_agent: a wrapped extension
-    middleware declaring can_jump_to=['end'] must short-circuit the graph before
-    the model runs, for both sync/async class hooks and functional decorators."""
-    from _agent_e2e_helpers import build_single_tool_call_model
+def test_create_agent_honors_pre_model_early_end_sync_async_and_functional():
+    """Pre-model opt-in early termination short-circuits before the model runs
+    for sync/async class hooks, divergent sync/async pairs, and @before_model."""
     from langchain.agents import create_agent
     from langchain.agents.middleware import before_model, hook_config
     from langchain_core.messages import AIMessage, HumanMessage
+
+    class _AfterAgentCounter(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def after_agent(self, state, runtime):
+            self.calls += 1
+            return None
+
+        async def aafter_agent(self, state, runtime):
+            self.calls += 1
+            return None
 
     class _SyncShortCircuit(AgentMiddleware):
         def __init__(self) -> None:
@@ -850,10 +936,14 @@ def test_create_agent_honors_jump_to_end_from_wrapped_extension_middleware():
                 "jump_to": "end",
             }
 
-    class _AsyncShortCircuit(AgentMiddleware):
+    class _AsyncDivergentShortCircuit(AgentMiddleware):
         def __init__(self) -> None:
             super().__init__()
             self.called = 0
+
+        @hook_config(can_jump_to=["tools"])
+        def before_model(self, state, runtime):
+            return None
 
         @hook_config(can_jump_to=["end"])
         async def abefore_model(self, state, runtime):
@@ -870,43 +960,112 @@ def test_create_agent_honors_jump_to_end_from_wrapped_extension_middleware():
             "jump_to": "end",
         }
 
-    # Sync class-based hook
+    # Sync class hook
     sync_inner = _SyncShortCircuit()
-    sync_model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    sync_cleanup = _AfterAgentCounter()
+    sync_model = _counting_model([AIMessage(content="model-should-not-run")])
     sync_agent = create_agent(
         model=sync_model,
         tools=[],
-        middleware=[IsolatedMiddleware(sync_inner, "guard:install", lambda d: None)],
+        middleware=[sync_cleanup, IsolatedMiddleware(sync_inner, "guard:install", lambda d: None)],
     )
     sync_result = sync_agent.invoke({"messages": [HumanMessage(content="hello")]})
     assert sync_inner.called == 1
+    assert sync_model.call_count == 0
+    assert sync_cleanup.calls == 1
     assert [m.content for m in sync_result["messages"]] == ["hello", "stopped-sync"]
 
-    # Async class-based hook
-    async_inner = _AsyncShortCircuit()
-    async_model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    # Async class hook (with divergent sync=['tools'], async=['end'])
+    async_inner = _AsyncDivergentShortCircuit()
+    async_cleanup = _AfterAgentCounter()
+    async_model = _counting_model([AIMessage(content="model-should-not-run")])
     async_agent = create_agent(
         model=async_model,
         tools=[],
-        middleware=[IsolatedMiddleware(async_inner, "guard:install", lambda d: None)],
+        middleware=[async_cleanup, IsolatedMiddleware(async_inner, "guard:install", lambda d: None)],
     )
     async_result = asyncio.run(async_agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
     assert async_inner.called == 1
+    assert async_model.call_count == 0
+    assert async_cleanup.calls == 1
     assert [m.content for m in async_result["messages"]] == ["hello", "stopped-async"]
 
     # Functional @before_model(can_jump_to=["end"]) decorator
-    func_model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    func_cleanup = _AfterAgentCounter()
+    func_model = _counting_model([AIMessage(content="model-should-not-run")])
     func_agent = create_agent(
         model=func_model,
         tools=[],
-        middleware=[IsolatedMiddleware(_functional_short_circuit, "guard:install", lambda d: None)],
+        middleware=[func_cleanup, IsolatedMiddleware(_functional_short_circuit, "guard:install", lambda d: None)],
     )
     func_result = func_agent.invoke({"messages": [HumanMessage(content="hello")]})
+    assert func_model.call_count == 0
+    assert func_cleanup.calls == 1
     assert [m.content for m in func_result["messages"]] == ["hello", "stopped-functional"]
 
 
-def test_create_agent_failing_jumping_hook_fails_open_without_jumping():
-    """If a jump-declaring extension hook raises, isolation degrades to None
+def test_unopted_and_unsupported_runtime_jump_requests_are_stripped_with_warning():
+    """Runtime jump requests outside opt-in before_model/abefore_model -> 'end'
+    are stripped with a warning diagnostic and never raise KeyError."""
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    class _UnoptedEnd(AgentMiddleware):
+        def before_model(self, state, runtime):
+            return {"jump_to": "end"}
+
+    class _UnsupportedTargetOnOptedIn(AgentMiddleware):
+        @hook_config(can_jump_to=["end", "tools", "model"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "tools"}
+
+        @hook_config(can_jump_to=["end", "tools", "model"])
+        async def abefore_model(self, state, runtime):
+            return {"jump_to": "model"}
+
+    class _PreservesSiblingKeys(AgentMiddleware):
+        def after_model(self, state, runtime):
+            return {"jump_to": "end", "custom": "kept"}
+
+    # Un-opted extension trying to jump_to='end' is ignored with warning; model runs.
+    unopted_diags = []
+    unopted_model = _counting_model([AIMessage(content="ran-model")])
+    unopted_agent = create_agent(
+        model=unopted_model,
+        tools=[],
+        middleware=[IsolatedMiddleware(_UnoptedEnd(), "unopted:install", unopted_diags.append)],
+    )
+    res = unopted_agent.invoke({"messages": [HumanMessage(content="hi")]})
+    assert unopted_model.call_count == 1
+    assert res["messages"][-1].content == "ran-model"
+    assert len(unopted_diags) == 1 and unopted_diags[0].level == "warning"
+
+    # Opted-in extension returning 'tools' (sync) or 'model' (async) falls through without KeyError.
+    for use_async, expected_target in ((False, "tools"), (True, "model")):
+        diags = []
+        model = _counting_model([AIMessage(content="ran-model")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[IsolatedMiddleware(_UnsupportedTargetOnOptedIn(), "bad_target:install", diags.append)],
+        )
+        out = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hi")]})) if use_async else agent.invoke({"messages": [HumanMessage(content="hi")]})
+        assert model.call_count == 1
+        assert out["messages"][-1].content == "ran-model"
+        assert len(diags) == 1
+        assert diags[0].level == "warning"
+        assert expected_target in diags[0].message
+
+    # Sibling state keys survive when jump_to is stripped from non-pre-model hooks.
+    sibling_diags = []
+    wrapped_sibling = IsolatedMiddleware(_PreservesSiblingKeys(), "sibling:install", sibling_diags.append)
+    assert wrapped_sibling.after_model({}, None) == {"custom": "kept"}
+    assert len(sibling_diags) == 1 and sibling_diags[0].level == "warning"
+
+
+def test_create_agent_failing_pre_model_end_hook_fails_open():
+    """If an opt-in pre-model early-end hook raises, isolation degrades to None
     and the graph continues to the model instead of aborting or jumping."""
     from _agent_e2e_helpers import build_single_tool_call_model
     from langchain.agents import create_agent
@@ -934,81 +1093,578 @@ def test_create_agent_failing_jumping_hook_fails_open_without_jumping():
     result = agent.invoke({"messages": [HumanMessage(content="ping")]})
 
     assert len(errors) == 2
-    assert all("before_model" in err.message for err in errors)
+    assert all(err.level == "error" and "before_model" in err.message for err in errors)
     assert any(getattr(m, "content", "") == "pong:ok" for m in result["messages"])
     assert result["messages"][-1].content == "done"
 
 
-def test_create_agent_ainvoke_combines_differing_sync_and_async_can_jump_to_targets():
-    """Regression: LangChain's _get_can_jump_to() reads the sync hook first when
-    both sync and async variants are decorated. Combining destinations across
-    the pair ensures async-only targets (e.g. 'end' when sync declares 'tools')
-    are wired into the graph even when an after_agent node serves as exit."""
-    from _agent_e2e_helpers import build_single_tool_call_model
+def _minimal_app_config(*, max_tokens: int = 1000):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.subagents_config import SubagentsAppConfig
+    from deerflow.config.token_budget_config import TokenBudgetConfig
+
+    budget = TokenBudgetConfig(enabled=True, max_tokens=max_tokens, warn_threshold=0.8, hard_stop_threshold=1.0)
+    return AppConfig(
+        models=[ModelConfig(name="gpt-4o", model="gpt-4o", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=False),
+        token_budget=budget,
+        subagents=SubagentsAppConfig(token_budget=budget),
+    )
+
+
+def _registered_extensions(source: str, *placements):
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    class _Contributor:
+        def contribute_middlewares(self, app_store, ctx):
+            return placements
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to(source):
+        registry.middlewares(_Contributor())
+    return registry.build()
+
+
+def test_full_lead_stack_pre_model_early_end_preserves_init_cleanup_and_consecutive_runs():
+    """Full real lead middleware stack (build_middlewares + ExtensionRegistry +
+    MemorySaver): verifies valid pre-model early termination (with explicit
+    AIMessage and message-less), 0 model calls, mandatory before_agent init,
+    exactly-once after_agent cleanup, and consecutive runs on one thread."""
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
     from langchain.agents import create_agent
-    from langchain.agents.factory import _get_can_jump_to
     from langchain.agents.middleware import hook_config
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.agents.thread_state import ThreadState
+
+    tool_invocations: list[str] = []
 
     @tool
-    def ext_noop(text: str) -> str:
-        """No-op tool so the graph includes a tools node."""
-        return text
+    def lead_echo(value: str) -> str:
+        """Echo value."""
+        tool_invocations.append(value)
+        return f"echo:{value}"
 
-    class _AfterAgentObserver(AgentMiddleware):
+    class _LeadPolicyExtension(AgentMiddleware):
         def __init__(self) -> None:
             super().__init__()
+            self.mode: str = "pass"
+            self.before_agent_calls = 0
             self.after_agent_calls = 0
+
+        def before_agent(self, state, runtime):
+            self.before_agent_calls += 1
+            return None
+
+        async def abefore_agent(self, state, runtime):
+            self.before_agent_calls += 1
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            if self.mode == "stop_with_message":
+                return {"messages": [AIMessage(content="blocked-by-lead-policy")], "jump_to": "end"}
+            if self.mode == "stop_messageless":
+                return {"jump_to": "end"}
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return self.before_model(state, runtime)
+
+        def after_agent(self, state, runtime):
+            self.after_agent_calls += 1
+            return None
 
         async def aafter_agent(self, state, runtime):
             self.after_agent_calls += 1
             return None
 
-    class _DivergentJump(AgentMiddleware):
-        def __init__(self) -> None:
-            super().__init__()
-            self.async_called = 0
+    ext_mw = _LeadPolicyExtension()
+    extensions = _registered_extensions(
+        "lead_policy:install",
+        MiddlewarePlacement(middleware=ext_mw, scope=AgentScope.LEAD, placement=Placement.STANDARD),
+    )
+    app_config = _minimal_app_config(max_tokens=1000)
+    stack = build_middlewares(
+        config={"configurable": {"thread_id": "lead-early-end"}},
+        model_name="gpt-4o",
+        app_config=app_config,
+        memory_enabled=False,
+        extensions=extensions,
+    )
+    token_budget = next(m for m in stack if isinstance(m, TokenBudgetMiddleware))
+    token_budget_before_calls = 0
+    token_budget_after_calls = 0
+    orig_abefore = token_budget.abefore_agent
+    orig_aafter = token_budget.aafter_agent
 
-        @hook_config(can_jump_to=["tools"])
-        def before_model(self, state, runtime):
-            return None
+    async def _tracked_abefore(state, runtime):
+        nonlocal token_budget_before_calls
+        token_budget_before_calls += 1
+        return await orig_abefore(state, runtime)
 
-        @hook_config(can_jump_to=["end"])
-        async def abefore_model(self, state, runtime):
-            self.async_called += 1
-            return {
-                "messages": [AIMessage(content="stopped-async-divergent")],
-                "jump_to": "end",
-            }
+    async def _tracked_aafter(state, runtime):
+        nonlocal token_budget_after_calls
+        token_budget_after_calls += 1
+        return await orig_aafter(state, runtime)
 
-    class _EmptySyncAsyncJump(AgentMiddleware):
-        @hook_config(can_jump_to=[])
-        def before_model(self, state, runtime):
-            return None
+    token_budget.abefore_agent = _tracked_abefore
+    token_budget.aafter_agent = _tracked_aafter
 
-        @hook_config(can_jump_to=["end"])
-        async def abefore_model(self, state, runtime):
-            return None
-
-    divergent = _DivergentJump()
-    wrapped = IsolatedMiddleware(divergent, "guard:install", lambda d: None)
-    assert getattr(type(wrapped).before_model, "__can_jump_to__", None) == ["tools", "end"]
-    assert getattr(type(wrapped).abefore_model, "__can_jump_to__", None) == ["tools", "end"]
-    assert _get_can_jump_to(wrapped, "before_model") == ["tools", "end"]
-
-    wrapped_empty_sync = IsolatedMiddleware(_EmptySyncAsyncJump(), "guard:install", lambda d: None)
-    assert _get_can_jump_to(wrapped_empty_sync, "before_model") == ["end"]
-
-    after_agent_observer = _AfterAgentObserver()
-    model = build_single_tool_call_model(tool_name="unused", tool_args={}, final_text="model-should-not-run")
+    model = _counting_model(
+        [
+            AIMessage(
+                id="lead-r1-ai",
+                content="run-1-answer",
+                usage_metadata={"input_tokens": 999, "output_tokens": 0, "total_tokens": 999},
+            ),
+            AIMessage(
+                id="lead-r3-tool",
+                content="",
+                tool_calls=[{"name": "lead_echo", "args": {"value": "run3"}, "id": "call_r3", "type": "tool_call"}],
+                usage_metadata={"input_tokens": 20, "output_tokens": 0, "total_tokens": 20},
+            ),
+            AIMessage(
+                id="lead-r3-final",
+                content="run-3-answer",
+                usage_metadata={"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+            ),
+        ]
+    )
     agent = create_agent(
         model=model,
-        tools=[ext_noop],
-        middleware=[after_agent_observer, wrapped],
+        tools=[lead_echo],
+        middleware=stack,
+        state_schema=ThreadState,
+        checkpointer=MemorySaver(),
     )
-    result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
+    config = {"configurable": {"thread_id": "lead-early-end"}}
 
-    assert divergent.async_called == 1
-    assert after_agent_observer.after_agent_calls == 1
-    assert [m.content for m in result["messages"]] == ["hello", "stopped-async-divergent"]
+    # Run 0: early stop with explicit message -> 0 model calls, init + cleanup exactly once.
+    ext_mw.mode = "stop_with_message"
+    ctx0: dict[str, object] = {"thread_id": "lead-early-end", "run_id": "run-0"}
+    res0 = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="blocked prompt")]}, config=config, context=ctx0))
+    assert model.call_count == 0
+    assert token_budget_before_calls == 1
+    assert token_budget_after_calls == 1
+    assert ext_mw.after_agent_calls == 1
+    assert ctx0.get("stop_reason") is None
+    assert res0["messages"][-1].content == "blocked-by-lead-policy"
+
+    # Run 1: normal run consuming 999 / 1000 tokens.
+    ext_mw.mode = "pass"
+    ctx1: dict[str, object] = {"thread_id": "lead-early-end", "run_id": "run-1"}
+    res1 = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="turn 1")]}, config=config, context=ctx1))
+    assert model.call_count == 1
+    assert token_budget_before_calls == 2
+    assert token_budget_after_calls == 2
+    assert ctx1.get("stop_reason") is None
+    assert res1["messages"][-1].content == "run-1-answer"
+
+    # Run 2: message-less early stop -> 0 new model calls, explicit fallback sentinel (never Run 1's answer or user prompt).
+    ext_mw.mode = "stop_messageless"
+    ctx2: dict[str, object] = {"thread_id": "lead-early-end", "run_id": "run-2"}
+    res2 = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="turn 2 user prompt")]}, config=config, context=ctx2))
+    assert model.call_count == 1
+    assert token_budget_before_calls == 3
+    assert token_budget_after_calls == 3
+    assert ext_mw.after_agent_calls == 3
+    assert ctx2.get("stop_reason") is None
+    assert isinstance(res2["messages"][-1], AIMessage)
+    assert res2["messages"][-1].content == "No response generated"
+
+    # Run 3: normal run with tool call using 30 tokens -> prior 999 tokens not double-charged.
+    ext_mw.mode = "pass"
+    ctx3: dict[str, object] = {"thread_id": "lead-early-end", "run_id": "run-3"}
+    res3 = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="turn 3")]}, config=config, context=ctx3))
+    assert model.call_count == 3
+    assert token_budget_before_calls == 4
+    assert token_budget_after_calls == 4
+    assert ctx3.get("stop_reason") is None
+    assert tool_invocations == ["run3"]
+    assert res3["messages"][-1].content == "run-3-answer"
+
+
+def test_full_lead_stack_blocks_unsupported_extension_jumps_and_preserves_guards():
+    """Full real lead middleware stack regression covering all non-pre-model and
+    arbitrary-target findings:
+    1) Placement.MODEL_PHYSICAL after_model jump cannot bypass length, safety,
+       or token-budget response guards.
+    2) Placement.STANDARD before_agent jump to 'model' cannot skip
+       TokenBudgetMiddleware.before_agent across consecutive runs.
+    3) Placement.TOOL_VISIBLE first before_model node requesting jump_to='model'
+       does not raise KeyError on sync or async execution.
+    4) after_agent returning jump_to='end' runs exactly once without looping."""
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.thread_state import ThreadState
+
+    # 1) MODEL_PHYSICAL after_model jump attempts cannot bypass mandatory response guards.
+    class _PhysicalAfterModelJump(AgentMiddleware):
+        def __init__(self, target: str) -> None:
+            super().__init__()
+            self._target = target
+
+        @hook_config(can_jump_to=["tools", "end"])
+        async def aafter_model(self, state, runtime):
+            return {"jump_to": self._target}
+
+    for case_name, target, ai_msg, expected_stop_reason in (
+        (
+            "length",
+            "tools",
+            AIMessage(
+                id="lead-len",
+                content="truncated",
+                tool_calls=[{"name": "guarded_tool", "args": {"x": "1"}, "id": "call_len", "type": "tool_call"}],
+                response_metadata={"finish_reason": "length"},
+            ),
+            "model_length_capped",
+        ),
+        (
+            "content_filter",
+            "tools",
+            AIMessage(
+                id="lead-safety",
+                content="filtered",
+                tool_calls=[{"name": "guarded_tool", "args": {"x": "1"}, "id": "call_safe", "type": "tool_call"}],
+                response_metadata={"finish_reason": "content_filter"},
+            ),
+            "safety_capped",
+        ),
+        (
+            "token_budget_tools",
+            "tools",
+            AIMessage(
+                id="lead-budget-tools",
+                content="over budget",
+                tool_calls=[{"name": "guarded_tool", "args": {"x": "1"}, "id": "call_bt", "type": "tool_call"}],
+                usage_metadata={"input_tokens": 1100, "output_tokens": 0, "total_tokens": 1100},
+            ),
+            "token_capped",
+        ),
+        (
+            "token_budget_end",
+            "end",
+            AIMessage(
+                id="lead-budget-end",
+                content="draft",
+                usage_metadata={"input_tokens": 1100, "output_tokens": 0, "total_tokens": 1100},
+            ),
+            "token_capped",
+        ),
+    ):
+        invoked: list[str] = []
+
+        @tool
+        def guarded_tool(x: str) -> str:
+            """Must be suppressed by mandatory guards."""
+            invoked.append(x)
+            return f"ran:{x}"
+
+        exts = _registered_extensions(
+            "phys_jump:install",
+            MiddlewarePlacement(middleware=_PhysicalAfterModelJump(target), scope=AgentScope.LEAD, placement=Placement.MODEL_PHYSICAL),
+        )
+        stack = build_middlewares(
+            config={"configurable": {"thread_id": f"lead-guard-{case_name}"}},
+            model_name="gpt-4o",
+            app_config=_minimal_app_config(max_tokens=1000),
+            memory_enabled=False,
+            extensions=exts,
+        )
+        ctx: dict[str, object] = {"thread_id": f"lead-guard-{case_name}", "run_id": f"run-{case_name}"}
+        agent = create_agent(model=_counting_model([ai_msg]), tools=[guarded_tool], middleware=stack, state_schema=ThreadState)
+        asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="go")]}, context=ctx))
+
+        assert invoked == [], f"{case_name}: guard must suppress tool execution"
+        assert ctx.get("stop_reason") == expected_stop_reason, f"{case_name}: unexpected stop_reason {ctx}"
+
+    # 2) STANDARD before_agent jump to 'model' cannot skip TokenBudgetMiddleware.before_agent.
+    class _BeforeAgentModelJump(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.jump = False
+
+        @hook_config(can_jump_to=["model"])
+        async def abefore_agent(self, state, runtime):
+            return {"jump_to": "model"} if self.jump else None
+
+    ba_invoked: list[str] = []
+
+    @tool
+    def budget_ok_tool(value: str) -> str:
+        """Should execute on Run 2."""
+        ba_invoked.append(value)
+        return f"ok:{value}"
+
+    ba_mw = _BeforeAgentModelJump()
+    ba_stack = build_middlewares(
+        config={"configurable": {"thread_id": "lead-ba-jump"}},
+        model_name="gpt-4o",
+        app_config=_minimal_app_config(max_tokens=1000),
+        memory_enabled=False,
+        extensions=_registered_extensions(
+            "ba_jump:install",
+            MiddlewarePlacement(middleware=ba_mw, scope=AgentScope.LEAD, placement=Placement.STANDARD),
+        ),
+    )
+    ba_model = _counting_model(
+        [
+            AIMessage(id="ba-r1", content="r1", usage_metadata={"input_tokens": 999, "output_tokens": 0, "total_tokens": 999}),
+            AIMessage(
+                id="ba-r2-tool",
+                content="",
+                tool_calls=[{"name": "budget_ok_tool", "args": {"value": "r2"}, "id": "call_ba2", "type": "tool_call"}],
+                usage_metadata={"input_tokens": 20, "output_tokens": 0, "total_tokens": 20},
+            ),
+            AIMessage(id="ba-r2-final", content="r2-done", usage_metadata={"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}),
+        ]
+    )
+    ba_agent = create_agent(
+        model=ba_model,
+        tools=[budget_ok_tool],
+        middleware=ba_stack,
+        state_schema=ThreadState,
+        checkpointer=MemorySaver(),
+    )
+    ba_cfg = {"configurable": {"thread_id": "lead-ba-jump"}}
+    asyncio.run(ba_agent.ainvoke({"messages": [HumanMessage(content="turn 1")]}, config=ba_cfg, context={"thread_id": "lead-ba-jump", "run_id": "ba-1"}))
+    ba_mw.jump = True
+    ctx_ba2: dict[str, object] = {"thread_id": "lead-ba-jump", "run_id": "ba-2"}
+    res_ba2 = asyncio.run(ba_agent.ainvoke({"messages": [HumanMessage(content="turn 2")]}, config=ba_cfg, context=ctx_ba2))
+    assert ctx_ba2.get("stop_reason") is None
+    assert ba_invoked == ["r2"]
+    assert res_ba2["messages"][-1].content == "r2-done"
+
+    # 3) First before_model node (TOOL_VISIBLE) requesting jump_to='model' +
+    # 4) after_agent returning jump_to='end' both stay safe without KeyError or exit loops.
+    class _FirstNodeAndExitJump(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.before_model_calls = 0
+            self.after_agent_calls = 0
+
+        @hook_config(can_jump_to=["model"])
+        def before_model(self, state, runtime):
+            self.before_model_calls += 1
+            return {"jump_to": "model"}
+
+        @hook_config(can_jump_to=["model"])
+        async def abefore_model(self, state, runtime):
+            self.before_model_calls += 1
+            return {"jump_to": "model"}
+
+        @hook_config(can_jump_to=["end"])
+        def after_agent(self, state, runtime):
+            self.after_agent_calls += 1
+            return {"jump_to": "end"}
+
+        @hook_config(can_jump_to=["end"])
+        async def aafter_agent(self, state, runtime):
+            self.after_agent_calls += 1
+            return {"jump_to": "end"}
+
+    for use_async in (False, True):
+        probe = _FirstNodeAndExitJump()
+        probe_stack = build_middlewares(
+            config={"configurable": {"thread_id": f"lead-first-{use_async}"}},
+            model_name="gpt-4o",
+            app_config=_minimal_app_config(max_tokens=1000),
+            memory_enabled=False,
+            extensions=_registered_extensions(
+                "first_exit:install",
+                MiddlewarePlacement(middleware=probe, scope=AgentScope.LEAD, placement=Placement.TOOL_VISIBLE),
+            ),
+        )
+        probe_model = _counting_model([AIMessage(content="ok-clean")])
+        probe_agent = create_agent(model=probe_model, tools=[], middleware=probe_stack, state_schema=ThreadState)
+        probe_ctx: dict[str, object] = {"thread_id": f"lead-first-{use_async}", "run_id": f"run-first-{use_async}"}
+        out = asyncio.run(probe_agent.ainvoke({"messages": [HumanMessage(content="hi")]}, context=probe_ctx)) if use_async else probe_agent.invoke({"messages": [HumanMessage(content="hi")]}, context=probe_ctx)
+        assert probe_model.call_count == 1
+        assert probe.before_model_calls == 1
+        assert probe.after_agent_calls == 1
+        assert out["messages"][-1].content == "ok-clean"
+
+
+def test_full_subagent_executor_pre_model_early_end_and_guard_invariants(monkeypatch):
+    """Full real SubagentExecutor._aexecute stack with registered extensions:
+    1) Pre-model early end with explicit message: 0 model calls, completed with
+       message, stop_reason=None, exactly-once cleanup.
+    2) Message-less pre-model early end (sync & async): 0 model calls, explicit
+       'No response generated' sentinel (never <system-reminder> or task prompt).
+    3) MODEL_PHYSICAL after_model jump cannot bypass length/token-budget guards
+       in SubagentExecutor."""
+    import importlib
+    import sys
+
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+
+    import deerflow.subagents as subagents_pkg
+    from deerflow.subagents.config import SubagentConfig
+
+    # conftest.py installs a cycle-breaking MagicMock at deerflow.subagents.executor;
+    # load the real module temporarily so this test drives the real SubagentExecutor
+    # and build_subagent_runtime_middlewares stack.
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    monkeypatch.delattr(subagents_pkg, "executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+    monkeypatch.setitem(sys.modules, "deerflow.subagents.executor", executor_module)
+    SubagentExecutor = executor_module.SubagentExecutor
+    SubagentStatus = executor_module.SubagentStatus
+
+    app_config = _minimal_app_config(max_tokens=1000)
+
+    def _run_subagent(extensions, model, *, tools=None):
+        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
+        cfg = SubagentConfig(
+            name="test-subagent",
+            description="Test subagent",
+            system_prompt="You are a test subagent.",
+            max_turns=5,
+            timeout_seconds=30,
+            skills=[],
+        )
+        ex = SubagentExecutor(
+            config=cfg,
+            tools=list(tools or []),
+            thread_id="sub-thread-1",
+            run_id="sub-run-1",
+            app_config=app_config,
+            extensions=extensions,
+        )
+        return asyncio.run(ex._aexecute("secret subagent task prompt"))
+
+    # 1) Explicit message early end
+    class _ExplicitSubagentStop(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.after_agent_calls = 0
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return {"messages": [AIMessage(content="blocked-by-subagent-ext")], "jump_to": "end"}
+
+        async def aafter_agent(self, state, runtime):
+            self.after_agent_calls += 1
+            return None
+
+    explicit_mw = _ExplicitSubagentStop()
+    explicit_model = _counting_model([AIMessage(content="model-should-not-run")])
+    explicit_res = _run_subagent(
+        _registered_extensions(
+            "sub_explicit:install",
+            MiddlewarePlacement(middleware=explicit_mw, scope=AgentScope.SUBAGENT, placement=Placement.STANDARD),
+        ),
+        explicit_model,
+    )
+    assert explicit_res.status == SubagentStatus.COMPLETED
+    assert explicit_res.result == "blocked-by-subagent-ext"
+    assert explicit_res.stop_reason is None
+    assert explicit_model.call_count == 0
+    assert explicit_mw.after_agent_calls == 1
+
+    # 2) Message-less early end (both sync before_model and async abefore_model)
+    class _SyncMessagelessStop(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end"}
+
+    class _AsyncMessagelessStop(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            return {"jump_to": "end"}
+
+    for mw_cls in (_SyncMessagelessStop, _AsyncMessagelessStop):
+        model = _counting_model([AIMessage(content="model-should-not-run")])
+        res = _run_subagent(
+            _registered_extensions(
+                "sub_messageless:install",
+                MiddlewarePlacement(middleware=mw_cls(), scope=AgentScope.SUBAGENT, placement=Placement.STANDARD),
+            ),
+            model,
+        )
+        assert res.status == SubagentStatus.COMPLETED
+        assert res.result == "No response generated"
+        assert "system-reminder" not in (res.result or "")
+        assert "secret subagent task prompt" not in (res.result or "")
+        assert res.stop_reason is None
+        assert model.call_count == 0
+
+    # 3) MODEL_PHYSICAL after_model jump cannot bypass length or token-budget guards
+    class _SubPhysicalAfterModelJump(AgentMiddleware):
+        def __init__(self, target: str) -> None:
+            super().__init__()
+            self._target = target
+
+        @hook_config(can_jump_to=["tools", "end"])
+        async def aafter_model(self, state, runtime):
+            return {"jump_to": self._target}
+
+    for target, ai_msg, expected_stop_reason in (
+        (
+            "tools",
+            AIMessage(
+                id="sub-len",
+                content="truncated",
+                tool_calls=[{"name": "sub_tool", "args": {"x": "1"}, "id": "call_sl", "type": "tool_call"}],
+                response_metadata={"finish_reason": "length"},
+            ),
+            "model_length_capped",
+        ),
+        (
+            "tools",
+            AIMessage(
+                id="sub-budget",
+                content="over budget",
+                tool_calls=[{"name": "sub_tool", "args": {"x": "1"}, "id": "call_sb", "type": "tool_call"}],
+                usage_metadata={"input_tokens": 1100, "output_tokens": 0, "total_tokens": 1100},
+            ),
+            "token_capped",
+        ),
+        (
+            "end",
+            AIMessage(
+                id="sub-budget-end",
+                content="draft",
+                usage_metadata={"input_tokens": 1100, "output_tokens": 0, "total_tokens": 1100},
+            ),
+            "token_capped",
+        ),
+    ):
+        sub_tool_calls: list[str] = []
+
+        @tool
+        def sub_tool(x: str) -> str:
+            """Must not run when guard caps the response."""
+            sub_tool_calls.append(x)
+            return f"ran:{x}"
+
+        res = _run_subagent(
+            _registered_extensions(
+                "sub_phys:install",
+                MiddlewarePlacement(middleware=_SubPhysicalAfterModelJump(target), scope=AgentScope.SUBAGENT, placement=Placement.MODEL_PHYSICAL),
+            ),
+            _counting_model([ai_msg]),
+            tools=[sub_tool],
+        )
+        assert sub_tool_calls == []
+        assert res.stop_reason == expected_stop_reason
