@@ -165,12 +165,7 @@ def test_invalid_gateway_timeout_does_not_block_stop(tmp_path: Path) -> None:
 def test_frontend_wait_tracks_the_launched_process(tmp_path: Path) -> None:
     result = _run_launcher(tmp_path, timeout="5", ready_at=0)
     assert result.returncode == 0, result.stdout + result.stderr
-    waits = {
-        port: child_pid
-        for port, child_pid in (
-            line.split() for line in (tmp_path / "wait-args").read_text(encoding="utf-8").splitlines()
-        )
-    }
+    waits = {port: child_pid for port, child_pid in (line.split() for line in (tmp_path / "wait-args").read_text(encoding="utf-8").splitlines())}
     assert waits["8001"].isdigit()
     assert waits["3000"].isdigit()
     assert waits["2026"].isdigit()
