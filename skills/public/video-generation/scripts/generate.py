@@ -481,9 +481,15 @@ def _generate_video_gemini(prompt: str, reference_images: list[str], output_file
         allow_redirects=False,
     )
     _require_success(response)
-    video = _poll_gemini_interaction(gemini_api_key, response.json()["id"])
+    interaction_id = response.json()["id"]
+    video = _poll_gemini_interaction(gemini_api_key, interaction_id)
     if video.get("data"):
-        content = base64.b64decode(video["data"])
+        try:
+            content = base64.b64decode(video["data"], validate=True)
+        except ValueError:
+            content = b""
+        if not content:
+            raise ValueError(f"Gemini video interaction {interaction_id} returned invalid or empty video data")
         _ensure_output_dir(output_file)
         with open(output_file, "wb") as f:
             f.write(content)

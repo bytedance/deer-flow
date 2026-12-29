@@ -611,6 +611,21 @@ def test_gemini_interaction_without_video_is_reported(monkeypatch, tmp_path, int
     assert not out.exists()
 
 
+@pytest.mark.parametrize("data", ["!!!!", " \n", "==", "TVA0*REFU"], ids=["not-base64", "whitespace", "only-padding", "one-bad-character"])
+def test_unreadable_inline_video_preserves_output(monkeypatch, tmp_path, data):
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    interaction = completed_interaction({"type": "video", "mime_type": "video/mp4", "data": data})
+    monkeypatch.setattr(vid.requests, "post", lambda *a, **kw: FakeResp({"id": "v1_test"}))
+    monkeypatch.setattr(vid.requests, "get", lambda *a, **kw: FakeResp(interaction))
+    pf = tmp_path / "p.json"
+    pf.write_text("x", encoding="utf-8")
+    out = tmp_path / "v.mp4"
+    out.write_bytes(b"previous video")
+    with pytest.raises(ValueError, match="v1_test returned invalid or empty video data"):
+        vid.generate_video(str(pf), [], str(out), "16:9")
+    assert out.read_bytes() == b"previous video"
+
+
 def test_gemini_full_flow(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     captured = {}
