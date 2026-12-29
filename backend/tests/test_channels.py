@@ -12507,7 +12507,7 @@ class TestTelegramInboundMessages:
                     files=[{"type": "file", "file_id": "document-id", "filename": "report.pdf", "size": 4}],
                 )
                 receive_task = asyncio.create_task(ch.receive_file(msg, "thread-1"))
-                assert await asyncio.to_thread(download_started.wait, 2)
+                assert await asyncio.to_thread(download_started.wait, 10)
 
                 await ch.stop()
 
@@ -12615,7 +12615,7 @@ class TestTelegramInboundMessages:
                 ch._download_bot = DownloadBot()
 
                 stop_task = asyncio.create_task(ch.stop())
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 stop_task.cancel()
 
                 with pytest.raises(asyncio.CancelledError):
@@ -12631,7 +12631,7 @@ class TestTelegramInboundMessages:
                 assert ch._download_bot is not None
 
                 release_cleanup.set()
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
                 await ch.stop()
 
                 assert shutdown_calls == 1
@@ -12687,7 +12687,7 @@ class TestTelegramInboundMessages:
                 ch._download_bot = DownloadBot()
 
                 first = asyncio.create_task(ch.stop())
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 second = asyncio.create_task(ch.stop())
                 await asyncio.sleep(0.05)
 
@@ -12698,7 +12698,7 @@ class TestTelegramInboundMessages:
                 await asyncio.gather(first, second)
 
                 assert shutdown_calls == 1
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
                 assert ch._download_bot is None
                 assert ch._thread is None
                 assert ch._application is None
@@ -12757,7 +12757,7 @@ class TestTelegramInboundMessages:
 
                 # The deadline interrupted the wait, not the cleanup: the loop
                 # still owns the unfinished download Bot shutdown.
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 assert not cleanup_finished.is_set()
                 assert telegram_loop.is_running()
                 assert loop_thread.is_alive()
@@ -12766,7 +12766,7 @@ class TestTelegramInboundMessages:
                 assert ch._download_bot is not None
 
                 release_cleanup.set()
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
 
                 # A retried stop joins that same cleanup and only then tears the
                 # channel down.

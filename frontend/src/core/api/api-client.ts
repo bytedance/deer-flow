@@ -643,10 +643,7 @@ async function* handleInactiveRunStream({
 // The SDK also emits an event that a closed connection cut short, with the ID
 // of the event before it. An empty name makes it drop the cut event, which then
 // arrives whole after reconnecting.
-async function fetchWholeEvents(
-  ...args: Parameters<typeof fetch>
-): Promise<Response> {
-  const response = await fetch(...args);
+function dropCutEvent(response: Response): Response {
   if (!response.headers.get("Content-Type")?.includes("text/event-stream")) {
     return response;
   }
@@ -675,6 +672,38 @@ class StreamRecoveryClient extends RunsClient {
   }
 }
 
+const failedResponseSignals = new WeakMap<Response, AbortSignal>();
+
+// The SDK retries an aborted request with backoff, and keeps its queue slot,
+// unless the error message starts with "AbortError".
+async function fetchWithoutAbortRetries(
+  ...args: Parameters<typeof fetch>
+): Promise<Response> {
+  try {
+    const response = await fetch(...args);
+    if (!response.ok && args[1]?.signal) {
+      failedResponseSignals.set(response, args[1].signal);
+    }
+    return response;
+  } catch (error) {
+    const stopsRetries =
+      error instanceof Error && error.message.startsWith("AbortError");
+    if (args[1]?.signal?.aborted && !stopsRetries) {
+      throw new DOMException("AbortError", "AbortError");
+    }
+    throw error;
+  }
+}
+
+// The SDK calls this after it has read the body of a failed response and before
+// it waits for the next attempt. The request can be aborted while it reads.
+async function stopRetriesAfterAbort(response?: Response): Promise<boolean> {
+  if (response && failedResponseSignals.get(response)?.aborted) {
+    throw new DOMException("AbortError", "AbortError");
+  }
+  return true;
+}
+
 function createCompatibleClient(isMock?: boolean): LangGraphClient {
   if (isStaticWebsiteOnly()) {
     return createStaticClient();
@@ -683,7 +712,11 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
-    callerOptions: { fetch: fetchWholeEvents },
+    callerOptions: {
+      fetch: (...args: Parameters<typeof fetch>) =>
+        fetchWithoutAbortRetries(...args).then(dropCutEvent),
+      onFailedResponseHook: stopRetriesAfterAbort,
+    },
     onRequest: withGatewaySession,
   });
 
@@ -695,7 +728,10 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   // recovery client needs no hook of its own.
   const streamRecoveryClient = new StreamRecoveryClient({
     apiUrl,
-    callerOptions: { fetch: fetchWholeEvents },
+    callerOptions: {
+      fetch: (...args: Parameters<typeof fetch>) =>
+        fetch(...args).then(dropCutEvent),
+    },
   });
   const runCreationClient = new RunsClient({
     apiUrl,
@@ -704,7 +740,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
       fetch: (...args: Parameters<typeof fetch>) =>
         args[1]?.method === "GET"
           ? streamRecoveryClient.fetchWithRetries(...args)
-          : fetchWholeEvents(...args),
+          : fetch(...args).then(dropCutEvent),
     },
     onRequest: withGatewaySession,
   });

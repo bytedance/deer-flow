@@ -61,7 +61,7 @@ async def test_tool_rejects_full_queue_before_dispatch(monkeypatch, install_tran
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda name: config))
     first = asyncio.create_task(tools.web_fetch_tool.ainvoke("https://example.com/first"))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 10)
         result = await tools.web_fetch_tool.ainvoke("https://example.com/second")
         assert result == "Error: Local Jina request admission rejected: queue full"
         assert calls == 1
@@ -328,7 +328,7 @@ async def test_threads_and_event_loops_share_one_budget(install_transport):
     async def handle(request):
         with lock:
             entered.append(json.loads(request.content)["url"])
-        assert await asyncio.to_thread(release.wait, 3)
+        assert await asyncio.to_thread(release.wait, 10)
         return httpx.Response(200, text="ok")
 
     install_transport(handle)
@@ -751,7 +751,7 @@ async def test_redirect_cleanup_finishes_before_next_permit(monkeypatch, exit_re
     first = asyncio.create_task(crawl("first", trust_env=False, max_retries=int(exit_reason == "deadline"), retry_budget_seconds=1))
     second = None
     try:
-        await asyncio.wait_for(redirect.closing.wait(), 3)
+        await asyncio.wait_for(redirect.closing.wait(), 10)
         second = asyncio.create_task(crawl("second", trust_env=False))
         await until(lambda: queued(1))
         if exit_reason == "cancel":

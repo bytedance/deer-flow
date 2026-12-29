@@ -1584,7 +1584,7 @@ Clientes autenticados com `threads:read` podem chamar `POST /api/scheduled-tasks
 
 A resposta contém `cron` e `timezone` normalizados, o `start_at` efetivo em UTC e `occurrences` com `run_at` em UTC e `local_time` com offset. Neste exemplo, a primeira ocorrência é `2026-09-14T01:00:00Z` / `2026-09-14T09:00:00+08:00`.
 
-`count` é um inteiro de 1 a 10 (padrão 5). `start_at` precisa incluir um fuso horário; omita-o para capturar a hora do servidor uma única vez. As expressões cron usam a sintaxe de cinco campos do scheduler (máximo de 256 caracteres); nomes de fuso horário têm no máximo 128 caracteres. Entradas inválidas ou agendamentos sem as ocorrências futuras pedidas retornam 422. A pré-visualização compartilha o comportamento de horário de verão do scheduler, não cria tarefa, thread ou run e não reserva execução. É uma capacidade da API; o formulário do workspace ainda não exibe essas ocorrências.
+`count` é um inteiro de 1 a 10 (padrão 5). `start_at` precisa incluir um fuso horário; omita-o para capturar a hora do servidor uma única vez. A pré-visualização aceita a mesma sintaxe cron de cinco campos usada para criar e atualizar tarefas, sem impor um limite adicional de caracteres. Os nomes de fuso horário têm no máximo 128 caracteres. Entradas inválidas ou agendamentos sem as ocorrências futuras pedidas retornam 422. A pré-visualização compartilha o comportamento de horário de verão do scheduler, não cria tarefa, thread ou run e não reserva execução. O formulário do workspace solicita e exibe o horário da próxima execução.
 
 ### Notas de atualização
 

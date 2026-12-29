@@ -148,6 +148,67 @@ afterEach(() => {
   rs.unstubAllGlobals();
 });
 
+test("legacy resume sends the original ordered IDs and rejects any mixed batch", async () => {
+  const ids = [null, "shared", "shared"];
+  mocks.interrupt = {
+    value: {
+      ...request,
+      pending_tool_call_ids: ids,
+      actions: ids.map((id) => ({
+        ...request.actions[0],
+        tool_call_id: id,
+        request_id: `req:${id}`,
+      })),
+    },
+  };
+  const { useThreadStream } = await import("@/core/threads/hooks");
+  const rendered = renderHook(
+    () =>
+      useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId: "thread-1",
+      }),
+    { wrapper },
+  );
+  await act(async () => undefined);
+  const legacy = rendered.result.current.approvalRequests[0]!;
+  const batch = createHitlApprovalResponses(
+    legacy,
+    Object.fromEntries(
+      legacy.actions.map((action) => [action.tool_call_id, "reject"]),
+    ),
+  )!;
+  await act(async () => {
+    expect(
+      await rendered.result.current.submitHitlApproval("thread-1", legacy, [
+        { ...batch[0]!, option_id: "approve" },
+        ...batch.slice(1),
+      ]),
+    ).toBe(false);
+    expect(mocks.submit).not.toHaveBeenCalled();
+    expect(
+      await rendered.result.current.submitHitlApproval(
+        "thread-1",
+        legacy,
+        batch,
+      ),
+    ).toBe(true);
+  });
+  expect(mocks.submit.mock.calls[0]?.[1]).toMatchObject({
+    checkpoint: null,
+    command: {
+      resume: {
+        responses: ids.map((id) => ({
+          tool_call_id: id,
+          request_id: `req:${id}`,
+          option_id: "reject",
+        })),
+      },
+    },
+  });
+  expect(rendered.result.current.hasPendingApproval).toBe(false);
+});
+
 test("resume keeps paused send context, clears stale pending state, and never submits while streaming", async () => {
   const { useThreadStream } = await import("@/core/threads/hooks");
   const rendered = renderHook(
@@ -1257,11 +1318,13 @@ async function renderWorker({
   history = Response.json(workerHistory(request)),
   metadata,
   runs = [],
+  streamRun,
 }: {
   cached?: ReturnType<typeof workerMetadata>;
   history?: Response | Promise<Response>;
   metadata: (signal?: AbortSignal | null) => Response | Promise<Response>;
   runs?: unknown[];
+  streamRun?: (body: unknown) => Response;
 }) {
   mocks.sdk = await rs.importActual<Sdk>("@langchain/langgraph-sdk/react");
   const { useThreadMetadata, useThreadStream } =
@@ -1280,6 +1343,11 @@ async function renderWorker({
         has_more: false,
         next_before_seq: null,
       });
+    }
+    if (streamRun && url.includes("/runs/stream")) {
+      if (typeof init?.body !== "string")
+        throw new Error("Expected a JSON body");
+      return streamRun(JSON.parse(init.body));
     }
     if (url.includes("/runs")) return Response.json(runs);
     if (url.endsWith("/history")) return getHistory();
@@ -1316,6 +1384,70 @@ async function renderWorker({
   await waitFor(() => expect(getHistory).toHaveBeenCalledTimes(1));
   return { ...rendered, queryClient, getMetadata, getHistory };
 }
+
+test("SDK resumes a persisted legacy approval from REST without pinning the history checkpoint", async () => {
+  const ids = [null, "", "", " ", "same", "same"];
+  const actions = ids.map((id) => ({
+    ...request.actions[0],
+    tool_call_id: id,
+    request_id: `hitl_approval:ai-1:${id ?? "None"}`,
+  }));
+  const value = {
+    ...request,
+    request_id: actions[0]!.request_id,
+    actions,
+    pending_tool_call_ids: ids,
+  };
+  const streamRun = rs.fn(
+    (_body: unknown) =>
+      new Response("event: end\ndata: {}\n\n", {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": `/threads/${workerId}/runs/run-legacy`,
+        },
+      }),
+  );
+  const { result } = await renderWorker({
+    history: Response.json(workerHistory()),
+    metadata: () =>
+      Response.json({
+        ...workerMetadata(),
+        status: "interrupted",
+        interrupts: { task: [{ id: "old", value }] },
+      }),
+    streamRun,
+  });
+  await waitFor(() =>
+    expect(result.current.stream.approvalRequests).toHaveLength(1),
+  );
+  const legacy = result.current.stream.approvalRequests[0]!;
+  const batch = createHitlApprovalResponses(
+    legacy,
+    Object.fromEntries(
+      legacy.actions.map((action) => [action.tool_call_id, "reject"]),
+    ),
+  )!;
+  await act(async () => {
+    expect(
+      await result.current.stream.submitHitlApproval(workerId, legacy, batch),
+    ).toBe(true);
+  });
+  expect(streamRun).toHaveBeenCalledTimes(1);
+  const body = streamRun.mock.calls[0]![0];
+  expect(body).toMatchObject({
+    command: {
+      resume: {
+        responses: actions.map(({ request_id, tool_call_id }) => ({
+          request_id,
+          tool_call_id,
+          option_id: "reject",
+        })),
+      },
+    },
+  });
+  expect(body).not.toHaveProperty("checkpoint_id");
+  expect(body).not.toHaveProperty("checkpoint.checkpoint_id");
+});
 
 test("fresh thread metadata supersedes stale stream approval after an external resume completes", async () => {
   let serverThread = workerMetadata(request);

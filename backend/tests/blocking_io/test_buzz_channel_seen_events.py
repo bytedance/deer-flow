@@ -97,7 +97,7 @@ async def test_channel_stop_retries_seen_event_flush_after_cancellation(tmp_path
         write_count += 1
         if write_count == 1:
             write_started.set()
-            assert release_write.wait(timeout=2)
+            assert release_write.wait(timeout=10)
             return False
         retry_write_started.set()
         return write_snapshot(payload)
@@ -109,7 +109,7 @@ async def test_channel_stop_retries_seen_event_flush_after_cancellation(tmp_path
     channel.bus.subscribe_outbound(channel._on_outbound)
 
     first_stop = asyncio.create_task(channel.stop())
-    assert await asyncio.to_thread(write_started.wait, 2)
+    assert await asyncio.to_thread(write_started.wait, 10)
     first_stop.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first_stop

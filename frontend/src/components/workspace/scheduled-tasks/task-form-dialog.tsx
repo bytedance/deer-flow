@@ -35,15 +35,15 @@ import {
 } from "@/components/workspace/scheduled-task-schedule-input";
 import { listAgents } from "@/core/agents/api";
 import { useAgentsApiEnabled } from "@/core/agents/hooks";
+import { GatewayApiError } from "@/core/api/errors";
 import { useI18n } from "@/core/i18n/hooks";
 import type {
   ScheduledTaskPayload,
   ScheduledTaskUpdatePayload,
 } from "@/core/scheduled-tasks/api";
 import {
-  editedZonedLocalToUtcIso,
   hasScheduleSpec,
-  onceRunAtInstant,
+  onceWallMinute,
   parseCron,
   serializeCron,
   storedScheduleSpec,
@@ -61,6 +61,7 @@ import { cn } from "@/lib/utils";
 
 import { NotificationGroupSelect } from "./notification-group";
 import { DEFAULT_ASSISTANT_ID, fill, isFrequentSchedule } from "./shared";
+import { savedTime, TimePreview, useTimePreview } from "./time-preview";
 
 export type TaskFormMode = "create" | "edit" | "duplicate";
 
@@ -136,7 +137,9 @@ export function initialFormState(
   const endAtPassed =
     request.mode === "duplicate" && instantMs(task.end_at) <= now.getTime();
   const endAt = endAtPassed ? null : task.end_at;
-  const local = endAt ? utcToZonedLocalInput(endAt, schedule.timezone) : "";
+  const local = endAt
+    ? utcToZonedLocalInput(endAt, schedule.timezone, task.local_times?.end_at)
+    : "";
   return {
     state: {
       title:
@@ -168,13 +171,7 @@ function sameSchedule(task: ScheduledTask, value: ScheduleValue): boolean {
   const next = value.schedule_spec;
   switch (value.schedule_type) {
     case "once":
-      if (spec.run_at === next.run_at) return true;
-      return (
-        typeof spec.run_at === "string" &&
-        typeof next.run_at === "string" &&
-        Date.parse(onceRunAtInstant(spec.run_at, timezone)) ===
-          Date.parse(onceRunAtInstant(next.run_at, timezone))
-      );
+      return !value.onceEdited && spec.run_at === next.run_at;
     case "interval":
       return spec.every_seconds === next.every_seconds;
     case "cron": {
@@ -203,13 +200,10 @@ export type FormValidation =
       error: "required" | "invalidMaxRuns" | "invalidEndAt" | "goalNeedsFresh";
     };
 
-/**
- * `storedEndAt` is the source task's end time (edit and duplicate): kept
- * as is while the end-time field still shows it.
- */
+/** Only a stored instant or a matching server preview can supply the cutoff. */
 export function validateForm(
   state: TaskFormState,
-  storedEndAt?: string | null,
+  resolvedEndAt?: string | null,
 ): FormValidation {
   if (
     !state.title.trim() ||
@@ -227,16 +221,9 @@ export function validateForm(
     }
     maxRuns = value;
   }
-  let endAt: string | null = null;
-  if (state.endAtLocal) {
-    endAt = editedZonedLocalToUtcIso(
-      state.endAtLocal,
-      state.schedule.timezone || browserTimeZone(),
-      storedEndAt,
-    );
-    if (!endAt) {
-      return { ok: false, error: "invalidEndAt" };
-    }
+  const endAt = state.endAtLocal ? (resolvedEndAt ?? null) : null;
+  if (state.endAtLocal && !endAt) {
+    return { ok: false, error: "invalidEndAt" };
   }
   if (state.contextMode === "reuse_thread" && normalizeText(state.goal)) {
     return { ok: false, error: "goalNeedsFresh" };
@@ -373,7 +360,7 @@ function TaskForm({
   const st = t.scheduledTasks;
   const ids = useId();
   const id = (name: string) => `${ids}-${name}`;
-  const { mode, task } = request;
+  const [{ mode, task }] = useState(request);
   const editing = mode === "edit" && task !== undefined;
   const [initial] = useState(() =>
     initialFormState(request, st.form.copySuffix),
@@ -440,6 +427,47 @@ function TaskForm({
     unsupported && state.schedule.schedule_type === "once";
   const cannotCopy =
     mode === "duplicate" && (unavailableRunAt || state.endAtLocal === null);
+  const { schedule_type: kind, schedule_spec: spec } = state.schedule;
+  const unchanged = task && sameSchedule(task, state.schedule);
+  const keepSchedule = editing && unchanged;
+  const runPreview = useTimePreview(
+    timeZone,
+    keepSchedule || cannotCopy
+      ? undefined
+      : kind === "once"
+        ? spec.run_at
+        : spec.cron,
+    { cron: kind === "cron" },
+  );
+  const changedZone = timeZone !== initial.state.schedule.timezone;
+  const keepEnd =
+    task?.end_at &&
+    state.endAtLocal &&
+    state.endAtLocal === initial.state.endAtLocal &&
+    !changedZone;
+  const endPreview = useTimePreview(
+    timeZone,
+    keepEnd || cannotCopy ? undefined : state.endAtLocal,
+    {
+      stored: changedZone ? (task?.end_at ?? undefined) : undefined,
+    },
+  );
+  const ready =
+    !cannotCopy &&
+    runPreview.ready &&
+    endPreview.ready &&
+    hasScheduleSpec(spec);
+
+  // A copy of a chat task repeats the definition under today's rules. An
+  // edit opens on the persisted occurrence, even after a zone rule change.
+  const storedRun = savedTime(
+    task?.next_run_at ?? scheduleInitial.schedule_spec.run_at,
+    task?.local_times?.next_run_at ?? task?.local_times?.run_at,
+  );
+  const initialRunAtLocal =
+    (mode === "duplicate" && scheduleInitial.schedule_spec.run_at
+      ? onceWallMinute(scheduleInitial.schedule_spec.run_at)
+      : undefined) ?? storedRun?.local_time.slice(0, 16);
 
   const applyRecipe = (recipe: Recipe) => {
     const labels = st.recipes[recipe.titleKey];
@@ -455,8 +483,11 @@ function TaskForm({
   };
 
   const submit = () => {
-    if (cannotCopy) return;
-    const valid = validateForm(state, task?.end_at);
+    if (pending || !ready) return;
+    const valid = validateForm(
+      state,
+      keepEnd ? task.end_at : endPreview.time?.run_at,
+    );
     if (!valid.ok) {
       setError(
         valid.error === "required"
@@ -470,17 +501,37 @@ function TaskForm({
       return;
     }
     setError(null);
+    // Pin a new one-time input to the exact preview. Cron and unchanged
+    // copies retain their definition, so guard the next occurrence instead.
+    const applyPreview = (payload: ScheduledTaskUpdatePayload) => {
+      if (!runPreview.time || runPreview.sample) return;
+      if (kind === "once" && !unchanged) {
+        payload.schedule_spec = { run_at: runPreview.time.run_at };
+      } else {
+        payload.expected_next_run_at = runPreview.time.run_at;
+      }
+    };
+    const onError = (cause: unknown) => {
+      if (cause instanceof GatewayApiError && cause.code === "task_changed") {
+        runPreview.retry();
+      }
+    };
     if (editing) {
       // Edit sends the stop condition only while its field is shown; a hidden
       // field is left untouched on the server.
       const updates = updatePayload(task, state, valid, {
         includeStopCondition: toolEnabled,
       });
+      applyPreview(updates);
+      if (runPreview.time || "end_at" in updates) {
+        updates.expected_updated_at = task.updated_at;
+      }
       if (Object.keys(updates).length === 0) {
         onClose();
         return;
       }
       updateTask.mutate(updates, {
+        onError,
         onSuccess: (saved) => {
           toast.success(st.feedback.saved);
           onClose();
@@ -492,7 +543,10 @@ function TaskForm({
     // Create and Duplicate always send it: a duplicate copies the source's
     // stop condition even while the field is hidden (the run is then told
     // the condition without being given the tool, spec 3.4).
-    createTask.mutate(createPayload(state, valid), {
+    const payload = createPayload(state, valid);
+    applyPreview(payload);
+    createTask.mutate(payload, {
+      onError,
       onSuccess: (created) => {
         toast.success(st.feedback.created);
         onClose();
@@ -581,10 +635,20 @@ function TaskForm({
             <ScheduledTaskScheduleInput
               key={scheduleNonce}
               initial={scheduleInitial}
+              initialRunAtLocal={initialRunAtLocal}
+              invalidOnceTime={kind === "once" && runPreview.invalid}
               onChange={(value) => set("schedule", value)}
               scheduleTypeLocked={editing}
               timezoneUnavailable={unsupported}
               minIntervalSeconds={minIntervalSeconds}
+            />
+          )}
+          {!unavailableRunAt && kind !== "interval" && (
+            <TimePreview
+              preview={runPreview}
+              timezone={timeZone}
+              field={kind}
+              saved={keepSchedule ? storedRun : undefined}
             />
           )}
         </fieldset>
@@ -667,6 +731,7 @@ function TaskForm({
                 value={state.endAtLocal ?? storedTimeText(task?.end_at ?? "")}
                 disabled={unsupported || state.endAtLocal === null}
                 className="disabled:opacity-75"
+                aria-invalid={endPreview.invalid}
                 aria-describedby={
                   initial.endAtDropped ? `${id("end-at")}-hint` : undefined
                 }
@@ -686,6 +751,18 @@ function TaskForm({
             </div>
           </Field>
         </div>
+        {state.endAtLocal && (
+          <TimePreview
+            preview={endPreview}
+            timezone={timeZone}
+            field="end"
+            saved={
+              keepEnd
+                ? savedTime(task.end_at, task.local_times?.end_at)
+                : undefined
+            }
+          />
+        )}
         {showFrequentWarning && (
           <p
             role="note"
@@ -802,15 +879,7 @@ function TaskForm({
           >
             {t.common.cancel}
           </Button>
-          <Button
-            type="button"
-            onClick={submit}
-            disabled={
-              pending ||
-              cannotCopy ||
-              !hasScheduleSpec(state.schedule.schedule_spec)
-            }
-          >
+          <Button type="button" onClick={submit} disabled={pending || !ready}>
             {editing ? st.form.save : st.form.create}
           </Button>
         </DialogFooter>

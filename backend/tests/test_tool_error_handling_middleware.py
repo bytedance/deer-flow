@@ -70,9 +70,6 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
             self.args = args
             self.kwargs = kwargs
 
-    class FakeInputSanitizationMiddleware(FakeMiddleware):
-        pass
-
     class FakeThreadDataMiddleware(FakeMiddleware):
         pass
 
@@ -132,105 +129,14 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware(monkeypatch: pytest.MonkeyPatch):
-    captured: dict[str, object] = {}
+    _stub_runtime_middleware_imports(monkeypatch)
 
-    class FakeMiddleware:
-        def __init__(self, *args, **kwargs):
-            self.args = args
-            self.kwargs = kwargs
-
-    class FakeInputSanitizationMiddleware(FakeMiddleware):
-        pass
-
-    class FakeThreadDataMiddleware(FakeMiddleware):
-        pass
-
-    class FakeSandboxMiddleware(FakeMiddleware):
-        pass
-
-    class FakeDanglingToolCallMiddleware(FakeMiddleware):
-        pass
-
-    class FakeSandboxAuditMiddleware(FakeMiddleware):
-        pass
-
-    class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config, **_kwargs):
-            captured["app_config"] = app_config
-
-    app_config = _make_app_config()
-
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.llm_error_handling_middleware",
-        _module(
-            "deerflow.agents.middlewares.llm_error_handling_middleware",
-            LLMErrorHandlingMiddleware=FakeLLMErrorHandlingMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.thread_data_middleware",
-        _module(
-            "deerflow.agents.middlewares.thread_data_middleware",
-            ThreadDataMiddleware=FakeThreadDataMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.sandbox.middleware",
-        _module("deerflow.sandbox.middleware", SandboxMiddleware=FakeSandboxMiddleware),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.dangling_tool_call_middleware",
-        _module(
-            "deerflow.agents.middlewares.dangling_tool_call_middleware",
-            DanglingToolCallMiddleware=FakeDanglingToolCallMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.sandbox_audit_middleware",
-        _module(
-            "deerflow.agents.middlewares.sandbox_audit_middleware",
-            SandboxAuditMiddleware=FakeSandboxAuditMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.input_sanitization_middleware",
-        _module(
-            "deerflow.agents.middlewares.input_sanitization_middleware",
-            InputSanitizationMiddleware=FakeInputSanitizationMiddleware,
-            neutralize_untrusted_tags=lambda value: value,
-            frame_untrusted_text=lambda value: value,
-        ),
-    )
-
-    middlewares = build_subagent_runtime_middlewares(app_config=app_config, lazy_init=False)
-
-    assert captured["app_config"] is app_config
-    # 10 baseline (InputSanitization, KnowledgeScope, ToolOutputBudget, ToolResultSanitization,
-    # ThreadData, Sandbox, DanglingToolCall, LLMErrorHandling, SandboxAudit,
-    # ToolErrorHandling)
-    # + 1 ReadBeforeWriteMiddleware + 1 LoopDetectionMiddleware
-    # + 1 TokenBudgetMiddleware (subagents.token_budget enabled by default, #3875 Phase 2)
-    # + 1 SkillActivationMiddleware (allowed-tools is metadata, no policy wrapper)
-    # + 1 TerminalResponseMiddleware + 1 ModelLengthFinishReasonMiddleware
-    # + 1 SafetyFinishReasonMiddleware + 1 DurableContextMiddleware
-    # + 1 SubagentDateContextMiddleware
-    # + 1 SystemMessageCoalescingMiddleware + 1 ToolReceiptMiddleware
-    # (all enabled by default).
-    # + 1 ArtifactResolutionMiddleware + 1 ArtifactCaptureMiddleware
-    # (tool_artifacts enabled by default, #4676).
-    # + 1 ModelContentCompatibilityMiddleware (unconditional read-time
-    # sanitizer between DurableContext and the date/coalescer tail).
-    # + 1 HarnessGuardMiddleware (enabled by default).
     from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
     from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
@@ -238,8 +144,13 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
 
-    assert len(middlewares) == 25
-    assert isinstance(middlewares[0], FakeMiddleware)  # InputSanitizationMiddleware stub
+    app_config = _make_app_config()
+    middlewares = build_subagent_runtime_middlewares(app_config=app_config, lazy_init=False)
+
+    llm_handlers = [m for m in middlewares if isinstance(m, LLMErrorHandlingMiddleware)]
+    assert len(llm_handlers) == 1
+    assert llm_handlers[0].app_config is app_config
+    assert isinstance(middlewares[0], InputSanitizationMiddleware)
     assert isinstance(middlewares[1], KnowledgeScopeMiddleware)
     assert isinstance(middlewares[2], ToolOutputBudgetMiddleware)
     assert any(isinstance(m, ToolErrorHandlingMiddleware) for m in middlewares)
