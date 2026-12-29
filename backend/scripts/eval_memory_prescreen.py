@@ -429,23 +429,25 @@ def load_records(path: Path, filters: Sequence[tuple[str, str]] = ()) -> LoadRes
     blank = 0
     read = 0
     filtered = 0
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            blank += 1
-            continue
-        try:
-            raw = json.loads(line)
-        except json.JSONDecodeError:
-            malformed += 1
-            continue
-        if not isinstance(raw, Mapping):
-            malformed += 1
-            continue
-        read += 1
-        if filters and not record_matches(raw, filters):
-            filtered += 1
-            continue
-        records.append(parse_record(number, raw))
+    # JSON strings may contain Unicode separators that splitlines() treats as new records.
+    with path.open(encoding="utf-8") as stream:
+        for number, line in enumerate(stream, start=1):
+            if not line.strip():
+                blank += 1
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                malformed += 1
+                continue
+            if not isinstance(raw, Mapping):
+                malformed += 1
+                continue
+            read += 1
+            if filters and not record_matches(raw, filters):
+                filtered += 1
+                continue
+            records.append(parse_record(number, raw))
     return LoadResult(records=tuple(records), read=read, filtered_out=filtered, malformed_lines=malformed, blank_lines=blank)
 
 
