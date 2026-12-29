@@ -93,6 +93,8 @@ export function combineNativeApprovals(
   requests: HitlApprovalRequest[],
 ): HitlApprovalRequest[] {
   if (requests.length < 2) return requests;
+  // Recovery is only valid for a single persisted v1 pause.
+  if (requests.some((request) => request.legacyToolCallIds)) return [];
   const first = requests[0]!;
   return [
     {

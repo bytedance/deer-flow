@@ -99,7 +99,12 @@ def test_legacy_xls_cache_reopens_complete_read_only_tables(
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(tmp_path / "cache")
     for _ in range(2):
-        with analysis["open_analysis_cache"]([str(FIXTURE)]) as (con, table_map):
+        with analysis["open_analysis_cache"]([str(FIXTURE)]) as (
+            con,
+            table_map,
+            complete,
+        ):
+            assert complete
             assert table_map == {"owner's sales": "owner_s_sales", "Mixed": "Mixed"}
             output = analysis["action_query"](
                 con,
@@ -112,6 +117,83 @@ def test_legacy_xls_cache_reopens_complete_read_only_tables(
         monkeypatch.setitem(
             scope, "load_files", lambda *_: pytest.fail("cache hit must not reload XLS")
         )
+
+
+def test_failed_sheet_is_retried_without_advertising_a_temporary_sql_name(
+    analysis, tmp_path, monkeypatch, capsys, caplog
+):
+    import pandas
+
+    cache = tmp_path / "cache"
+    analysis["main"].__globals__["CACHE_DIR"] = str(cache)
+    csv = tmp_path / "owner_s_sales.csv"
+    csv.write_text("amount\n500\n400\n", encoding="utf-8")
+    files = [str(FIXTURE), str(csv)]
+    args = [str(SCRIPT), "--files", *files, "--action"]
+    monkeypatch.setattr(sys, "argv", [*args, "inspect"])
+    parse = pandas.ExcelFile.parse
+
+    def fail_sales(workbook, sheet_name, **kwargs):
+        if sheet_name == "owner's sales":
+            raise OSError("temporary read failure")
+        return parse(workbook, sheet_name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pandas.ExcelFile, "parse", fail_sales)
+        with analysis["open_analysis_cache"](files) as (con, tables, complete):
+            assert not complete
+            assert tables == {"Mixed": "Mixed", "owner_s_sales": "owner_s_sales"}
+            assert con.execute("SELECT SUM(amount) FROM owner_s_sales").fetchone() == (
+                900,
+            )
+            with pytest.raises(duckdb.Error, match="read-only"):
+                con.execute("CREATE TABLE forbidden (value INTEGER)")
+
+        for command in (
+            ["inspect"],
+            ["summary", "--table", "sales"],
+            ["query", "--sql", "SELECT SUM(amount) FROM sales"],
+            ["query", "--sql", "SELECT SUM(amount) FROM owner_s_sale"],
+        ):
+            patch.setattr(sys, "argv", [*args, *command])
+            caplog.clear()
+            with pytest.raises(SystemExit) as exc:
+                analysis["main"]()
+            assert exc.value.code == 1
+            diagnostic = caplog.records[-1].getMessage()
+            assert "inspect again" in diagnostic
+            assert "owner_s_sales" not in diagnostic
+            assert "Did you mean" not in diagnostic
+            assert "Available tables" not in diagnostic
+            assert not capsys.readouterr().out
+
+        patch.setattr(
+            sys,
+            "argv",
+            [*args, "query", "--sql", "SELECT SUM(amount) FROM owner_s_sales"],
+        )
+        analysis["main"]()
+        assert capsys.readouterr().out.splitlines()[2].strip() == "900"
+        patch.setattr(sys, "argv", [*args, "summary", "--table", "owner_s_sales"])
+        analysis["main"]()
+        assert "Total rows: 2" in capsys.readouterr().out
+
+    assert not list((cache / "generations-v1").iterdir())
+    # The recovered sheet takes the name the CSV held during the partial load.
+    analysis["main"]()
+    assert 'SQL name: "owner_s_sales_1"' in capsys.readouterr().out
+    sql = (
+        "SELECT (SELECT SUM(amount) FROM owner_s_sales) AS workbook, "
+        "(SELECT SUM(amount) FROM owner_s_sales_1) AS csv"
+    )
+    monkeypatch.setattr(sys, "argv", [*args, "query", "--sql", sql])
+    analysis["main"]()
+    assert capsys.readouterr().out.splitlines()[2].replace(" ", "") == "10|900"
+
+    # A complete cache hit can safely list the stable names.
+    monkeypatch.setattr(sys, "argv", [*args, "summary", "--table", "sales"])
+    analysis["main"]()
+    assert "owner_s_sales_1" in capsys.readouterr().out
 
 
 def test_missing_legacy_dependency_cleans_unpublished_cache(
@@ -265,15 +347,19 @@ def test_legacy_xls_cli_runs_offline_with_empty_extension_directory(
         timeout=30,
         check=False,
     )
-    assert inspected.returncode == 0, inspected.stderr
     assert "Traceback" not in inspected.stderr
     if unreadable_kind:
+        assert inspected.returncode == 1
         assert "Failed to load workbook" in inspected.stderr
         assert str(unreadable) in inspected.stderr
-    assert "owner's sales" in inspected.stdout
-    assert "Mixed" in inspected.stdout
+        assert "inspect again" in inspected.stderr
+        assert not inspected.stdout
+    else:
+        assert inspected.returncode == 0, inspected.stderr
+        assert "owner's sales" in inspected.stdout
+        assert "Mixed" in inspected.stdout
 
-    # A second process reopens the published cache and reads the actual cells.
+    # A second process should only reuse a complete import.
     queried = subprocess.run(
         [
             *command,
@@ -290,6 +376,12 @@ def test_legacy_xls_cli_runs_offline_with_empty_extension_directory(
     )
     assert queried.returncode == 0, queried.stderr
     assert queried.stdout.splitlines()[2].strip() == "10"
+    if unreadable_kind:
+        assert "Failed to load workbook" in queried.stderr
+        assert str(unreadable) in queried.stderr
+        assert not list((tmp_path / "cache" / "generations-v1").iterdir())
+    else:
+        assert "Cache hit!" in queried.stderr
     assert not list((tmp_path / "extensions").rglob("*"))
 
 

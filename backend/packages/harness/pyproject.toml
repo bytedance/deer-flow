@@ -80,9 +80,10 @@ groundroute = []
 ollama = ["langchain-ollama>=0.3.0"]
 postgres = [
     "asyncpg>=0.29",
-    # 3.1.2 finds plain-value delta seeds (upstream #8535); 3.1.3 fixes the
-    # paged ancestor-walk cursor (upstream #8556).
-    "langgraph-checkpoint-postgres>=3.1.3,<3.2",
+    # 3.1.2 finds plain-value delta seeds (upstream #8535), 3.1.3 fixes the
+    # paged ancestor-walk cursor (upstream #8556), and 3.2.1 lets pooled
+    # async reads overlap (upstream #9638).
+    "langgraph-checkpoint-postgres>=3.2.1,<3.3",
     "psycopg[binary]>=3.3.3",
     "psycopg-pool>=3.3.0",
 ]

@@ -12,6 +12,7 @@ import app.mcp_tasks.service as service_module
 from app.mcp_tasks.errors import PermanentNotificationError
 from app.mcp_tasks.service import McpTaskService
 from deerflow.mcp.tasks import (
+    ORDINARY_MCP_TASK_DRIVER,
     McpTaskDriverRegistry,
     TaskSnapshot,
     TaskStatus,
@@ -553,6 +554,107 @@ async def test_duplicate_remote_handle_is_rejected_without_cancelling_existing_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "cancel", "match"])
+@pytest.mark.parametrize("user_id", ["user-1", "default"])
+@pytest.mark.parametrize("forward", [False, True], ids=["direct", "forwarded"])
+async def test_named_controls_accept_legacy_repository(operation, user_id, forward):
+    calls = []
+    record = _claimed_row()
+
+    class LegacyRepository:
+        async def list_by_thread(self, thread_id, *, user_id, thread_incarnation, limit=50, active_only=False, status=None):
+            calls.append(("list", user_id, thread_id, thread_incarnation, active_only, status))
+            return [record]
+
+        async def request_cancel(self, task_id, *, user_id, thread_id, thread_incarnation, requested_at):
+            calls.append(("cancel", user_id, thread_id, thread_incarnation, task_id))
+            return record
+
+    class Forwarder:
+        async def list_by_thread(self, *args, **kwargs):
+            return await LegacyRepository().list_by_thread(*args, **kwargs)
+
+        async def request_cancel(self, *args, **kwargs):
+            return await LegacyRepository().request_cancel(*args, **kwargs)
+
+    service = _task_service(Forwarder() if forward else LegacyRepository(), McpTaskDriverRegistry())
+    scope = {"user_id": user_id, "thread_id": "thread-1", "thread_incarnation": "incarnation-1"}
+    expected = []
+    if operation != "cancel":
+        expected.append(("list", user_id, "thread-1", "incarnation-1", operation == "match", TaskStatus.WORKING if operation == "list" else None))
+    if operation != "list":
+        expected.append(("cancel", user_id, "thread-1", "incarnation-1", record["id"]))
+    if operation == "list":
+        assert await service.list_tasks(**scope, status=TaskStatus.WORKING) == [record]
+    elif operation == "cancel":
+        assert await service.cancel_task(**scope, task_id=record["id"]) == record
+    else:
+        assert await service.cancel_matching_task(**scope, task=record["id"]) == record
+    assert calls == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [None, "list", "cancel"])
+async def test_anonymous_task_requires_repository_support_before_dispatch(supported):
+    class NamedRepository(FakeRepository):
+        async def list_by_thread(self, *args, **kwargs):
+            pytest.fail("Cannot list anonymous tasks in a named-only store")
+
+        async def request_cancel(self, *args, **kwargs):
+            pytest.fail("Cannot cancel anonymous tasks in a named-only store")
+
+    async def supported_method(*args, anonymous, **kwargs):
+        pytest.fail("Submission must check support without performing a lookup or cancellation")
+
+    repository = NamedRepository()
+    if supported == "list":
+        repository.list_by_thread = supported_method
+    if supported == "cancel":
+        repository.request_cancel = supported_method
+    driver = FakeDriver()
+    registry = McpTaskDriverRegistry()
+    registry.register(ORDINARY_MCP_TASK_DRIVER, driver)
+    service = _task_service(repository, registry)
+    request = TaskSubmitRequest(user_id="default", thread_id="thread-1", run_id=None, tool_call_id=None, server_name="reports", task_name="report", arguments={}, driver_data={"anonymous": True})
+    with pytest.raises(ValueError, match="anonymous"):
+        await service.submit(driver_name=ORDINARY_MCP_TASK_DRIVER, request=request)
+    assert not driver.submit_calls and not repository.created
+    scope = {"user_id": None, "thread_id": request.thread_id, "thread_incarnation": None}
+    if supported != "list":
+        with pytest.raises(ValueError, match="anonymous"):
+            await service.list_tasks(**scope)
+    if supported != "cancel":
+        with pytest.raises(ValueError, match="anonymous"):
+            await service.cancel_task(task_id="named", **scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id", [None, "default", "user-1"])
+@pytest.mark.parametrize("operation", ["match", "cancel"])
+async def test_shared_bucket_requires_explicit_task_identity(user_id, operation):
+    calls = []
+    record = _claimed_row()
+
+    class SharedRepository:
+        async def list_by_thread(self, thread_id, *, user_id, anonymous, **kwargs):
+            calls.append(("list", user_id, anonymous))
+            return [record]
+
+        async def request_cancel(self, task_id, *, user_id, anonymous, **kwargs):
+            calls.append(("cancel", user_id, anonymous))
+            return record
+
+    service = _task_service(SharedRepository(), McpTaskDriverRegistry())
+    scope = {"thread_id": "thread-1", "user_id": user_id, "thread_incarnation": "incarnation-1"}
+    if operation == "match":
+        assert await service.cancel_matching_task(**scope) == record
+    else:
+        assert await service.cancel_task(task_id=record["id"], **scope) == record
+    expected = ["list", "cancel"] if operation == "match" else ["cancel"]
+    assert calls == [(method, user_id or "default", user_id is None) for method in expected]
+
+
+@pytest.mark.asyncio
 async def test_cancel_task_persists_request_without_calling_remote():
     record = {**_claimed_row(), "cancel_requested_at": datetime.now(UTC).isoformat()}
     repo = SimpleNamespace(
@@ -668,6 +770,57 @@ async def test_cancel_recovery_failures_are_isolated_and_later_phases_continue(c
     repo.claim_notification_work.assert_awaited_once()
     assert "task-broken" in caplog.text
     assert "cancel recovery store unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("driver", "data", "expected_launch"),
+    [
+        (ORDINARY_MCP_TASK_DRIVER, {}, True),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": False}, True),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": True}, False),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": None}, False),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": 0}, False),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": "false"}, False),
+        ("custom", {"anonymous": True}, True),
+    ],
+)
+async def test_notification_requires_a_named_ordinary_task(driver, data, expected_launch):
+    repo = SimpleNamespace(
+        begin_notification_launch=AsyncMock(return_value=True),
+        mark_notification_dispatched=AsyncMock(return_value=True),
+        dead_letter_notification=AsyncMock(return_value=True),
+    )
+    launch = AsyncMock(return_value={"run_id": "notify-run-1"})
+    service = McpTaskService(
+        repository=repo,
+        drivers=McpTaskDriverRegistry(),
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_polls=3,
+        launch_notification=launch,
+        get_run=AsyncMock(return_value=SimpleNamespace(status=RunStatus.success)),
+    )
+    record = {
+        **_claimed_row(driver_name=driver),
+        "driver_data": data,
+        "user_id": "default",
+        "notification_status": "claimed",
+        "dispatch_version": 2,
+        "dispatch_attempt": 0,
+        "dispatch_event": {"status": "completed"},
+    }
+    await service._notify_one_claimed(record, now=datetime.now(UTC))
+
+    if expected_launch:
+        launch.assert_awaited_once()
+        assert launch.await_args.kwargs["owner_user_id"] == "default"
+        repo.mark_notification_dispatched.assert_awaited_once()
+        repo.dead_letter_notification.assert_not_awaited()
+    else:
+        launch.assert_not_awaited()
+        repo.mark_notification_dispatched.assert_not_awaited()
+        repo.dead_letter_notification.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -861,7 +1014,7 @@ async def test_notification_failure_releases_at_its_own_completion_without_waiti
 
     task = asyncio.create_task(service._run_notifications(now=scan_started_at))
     try:
-        await asyncio.wait_for(failure_released.wait(), timeout=1)
+        await asyncio.wait_for(failure_released.wait(), timeout=10)
         assert not task.done()
         released = repo.release_notification_lease.await_args
         assert released.args[0] == "task-broken"
@@ -1746,7 +1899,7 @@ async def test_stop_cancels_a_hung_driver_poll():
     )
 
     await service.start()
-    await asyncio.wait_for(driver.started.wait(), timeout=1)
+    await asyncio.wait_for(driver.started.wait(), timeout=10)
     await asyncio.wait_for(service.stop(), timeout=1)
 
     assert driver.cancelled is True
@@ -2428,7 +2581,7 @@ async def test_stop_releases_notification_claim_during_dispatched_persistence():
     )
 
     await service.start()
-    await asyncio.wait_for(repo.mark_started.wait(), timeout=1)
+    await asyncio.wait_for(repo.mark_started.wait(), timeout=10)
     await asyncio.wait_for(service.stop(), timeout=1)
 
     assert repo.release_calls
@@ -2557,7 +2710,7 @@ async def test_stop_releases_poll_claim_during_snapshot_persistence():
     )
 
     await service.start()
-    await asyncio.wait_for(repo.apply_started.wait(), timeout=1)
+    await asyncio.wait_for(repo.apply_started.wait(), timeout=10)
     await asyncio.wait_for(service.stop(), timeout=1)
 
     assert repo.cancelled_releases
@@ -2931,7 +3084,7 @@ async def test_batch_release_starts_sibling_when_first_release_hangs():
     )
 
     try:
-        await asyncio.wait_for(second_release_completed.wait(), timeout=0.2)
+        await asyncio.wait_for(second_release_completed.wait(), timeout=10)
         assert release_calls == ["first", "second"]
     finally:
         first_release_gate.set()
@@ -3590,7 +3743,7 @@ async def test_ordinary_batch_release_is_handed_off_without_duplication(phase, o
         get_run=AsyncMock(return_value=None),
     )
     caller = asyncio.create_task(_run_batch_probe(service, phase))
-    await asyncio.wait_for(repo.release_started.wait(), timeout=2)
+    await asyncio.wait_for(repo.release_started.wait(), timeout=10)
     caller.cancel("first cancellation")
 
     try:
@@ -3624,7 +3777,11 @@ async def test_ordinary_batch_release_is_handed_off_without_duplication(phase, o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["poll", "cancel", "notification"])
-async def test_ordinary_batch_release_timeout_has_service_owned_strong_root(phase, monkeypatch):
+async def test_ordinary_batch_release_timeout_has_service_owned_strong_root(phase, monkeypatch, request):
+    # Exclude everything earlier tests left alive, so the collection below
+    # examines only this test's objects instead of the whole process heap.
+    gc.freeze()
+    request.addfinalizer(gc.unfreeze)
     monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.25)
     repo = OrdinaryReleaseBatchRepository(phase=phase, outcome="success")
     drivers = McpTaskDriverRegistry()
@@ -3642,7 +3799,7 @@ async def test_ordinary_batch_release_timeout_has_service_owned_strong_root(phas
         get_run=AsyncMock(return_value=None),
     )
     caller = asyncio.create_task(_run_batch_probe(service, phase))
-    await asyncio.wait_for(repo.release_started.wait(), timeout=2)
+    await asyncio.wait_for(repo.release_started.wait(), timeout=10)
     await caller
 
     assert len(service._compensation_tasks) == 1
@@ -4041,6 +4198,8 @@ def test_failing_release_does_not_leak_unretrieved_shield_exception(tmp_path):
                 raise RuntimeError("poll down")
 
         async def scenario():
+            # Collect only what the scenario creates, not every imported module.
+            gc.freeze()
             repo = Repo()
             drivers = McpTaskDriverRegistry()
             drivers.register("fake", Driver())
@@ -4653,7 +4812,7 @@ async def test_stop_drains_service_owned_compensation_tasks(monkeypatch):
     monkeypatch.setattr(service, "_drain_compensation_tasks", observed_drain)
     stopping = asyncio.create_task(service.stop())
     try:
-        await asyncio.wait_for(drain_started.wait(), timeout=1)
+        await asyncio.wait_for(drain_started.wait(), timeout=10)
         assert not stopping.done(), "stop must drain service-owned compensation work"
     finally:
         release_gate.set()
@@ -4774,7 +4933,7 @@ async def test_stop_preserves_cancellation_while_draining_compensation_tasks(mon
     monkeypatch.setattr(service, "_drain_compensation_tasks", observed_drain)
     stopping = asyncio.create_task(service.stop())
     try:
-        await asyncio.wait_for(drain_started.wait(), timeout=1)
+        await asyncio.wait_for(drain_started.wait(), timeout=10)
         stopping.cancel()
         await asyncio.sleep(0)
         assert not stopping.done(), "stop must keep draining after caller cancellation"

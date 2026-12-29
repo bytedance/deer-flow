@@ -730,11 +730,7 @@ export const zhCN: Translations = {
     reasoningEffortMaxDescription: "使用提供商允许的最大推理预算",
     surpriseMe: "小惊喜",
     surpriseMePrompt: "给我一个小惊喜吧",
-    followupLoading: "正在生成可能的后续问题...",
-    followupConfirmTitle: "发送建议问题？",
-    followupConfirmDescription: "当前输入框已有内容，选择发送方式。",
-    followupConfirmAppend: "追加并发送",
-    followupConfirmReplace: "替换并发送",
+    acceptSuggestion: "采纳",
     suggestionPlaceholderRequired: "发送前请先填写建议模板中的占位内容。",
     goalCommandDescription: "设置、查看或清除当前目标",
     compactCommandDescription: "压缩早期上下文，保留完整聊天记录",
@@ -1175,6 +1171,13 @@ export const zhCN: Translations = {
     title: "子智能体批处理",
     description: "在后台执行并保留进度的批量任务。",
     followUpPending: "这批任务结束后，会继续完成你要求的后续工作。",
+    followUpUnknown: "存在结果未知的条目，后续工作将继续等待。",
+    outcomeUnknown: "结果未知",
+    outcomeUnknownCount: (count) => `${count} 项结果未知`,
+    outcomeUnknownHint:
+      "操作可能已生效，但结果尚未保存。系统不会自动重试，依赖该条目的任务将继续等待。",
+    errorDetails: "错误详情",
+    attemptId: "执行尝试 ID",
     followUpStopped: "已停止自动接续。",
     workerUnavailable:
       "批处理 worker 未运行。历史批次仍可查看和导出，当前为只读模式。",
@@ -1217,6 +1220,16 @@ export const zhCN: Translations = {
 
   // 定时任务
   scheduledTasks: {
+    timePreview: {
+      loading: "正在向服务器核对时间…",
+      failed: "无法向服务器核对时间。",
+      retry: "重试预览",
+      scheduled: "计划执行时间为 {time}",
+      next: "下一次执行时间为 {time}",
+      random: "此计划在保存时随机选择执行时间，例如 {time}。",
+      end: "截止于 {time}",
+      different: "浏览器将同一时刻显示为 {time}。排期以服务器的时区规则为准。",
+    },
     scheduleType: {
       cron: "重复",
       once: "单次",
@@ -1240,6 +1253,8 @@ export const zhCN: Translations = {
       runAt: "运行时间",
       invalidRunAt: "所选时区中不存在这个本地时间，请选择其他时间。",
       timezone: "时区",
+      unsupportedTimezone:
+        "当前浏览器不支持 {tz}。如需编辑或复制单次执行计划或结束时间，请使用支持该时区的浏览器。",
       intervalAmount: "每",
       intervalUnit: "间隔单位",
       intervalUnitSeconds: "秒",
@@ -1919,6 +1934,7 @@ export const zhCN: Translations = {
     reconnect: "重新连接",
     addConnection: "添加连接",
     reconnectForNotifications: "重新绑定以接收通知",
+    linkPrivateChat: "绑定私聊",
     unlinkMyAccount: "解绑我的账号",
     accountUnlinked: "账号已解绑",
     channelAdministration: "渠道管理",
@@ -2041,6 +2057,10 @@ export const zhCN: Translations = {
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "在「设置 → 渠道」获取 /connect 命令，私聊发给钉钉机器人后即可开启通知。",
+      dingtalkRestricted:
+        "管理员限制了这个钉钉机器人能给谁发消息，你绑定的账号不在名单里。请联系管理员添加，或绑定其他私聊账号。",
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",
       unsupported: "定时任务通知：此应用暂不支持",
@@ -2149,6 +2169,8 @@ export const zhCN: Translations = {
       reject: "拒绝",
       approveAll: "全部批准",
       rejectAll: "全部拒绝并结束",
+      legacyRecovery:
+        "这条旧版审批的工具调用 ID 缺失或重复。全部拒绝后即可继续对话，以下操作均不会执行。",
       submitDecisions: "提交所选决定",
       reasonLabel: "拒绝理由（可选）",
       reasonPlaceholder: "告诉智能体不应执行这些工具的原因……",
@@ -2207,7 +2229,7 @@ export const zhCN: Translations = {
       "暂无 Token 用量。只有模型成功返回且供应商提供 usage_metadata 时才会显示。",
     unavailableShort: "未返回用量",
     collecting: "统计中",
-    note: "顶部总量优先使用后端持久化的线程用量；当当前回复仍在流式返回时，还会叠加可见的进行中用量。每轮和调试用量只来自当前可见消息，可能与平台账单页不完全一致。",
+    note: "顶部总量包含已上报的子代理用量，回复期间会定期刷新，可能晚于任务卡片更新。每轮和调试用量只来自当前可见消息。总量可能与平台账单不完全一致。",
     presets: {
       off: "关闭",
       summary: "总览",
@@ -2886,6 +2908,7 @@ export const zhCN: Translations = {
           wecom: "企业微信",
           wechat: "微信",
           qq: "QQ",
+          dingtalk: "钉钉（仅私聊）",
         },
         toggleLabel: (provider: string) => `${provider}定时任务通知`,
         eventsTitle: "普通任务与目标提醒",

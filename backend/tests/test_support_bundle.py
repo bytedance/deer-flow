@@ -17,7 +17,11 @@ from support.shell import require_script_bash
 
 @pytest.fixture(autouse=True)
 def _isolate_runtime_paths(monkeypatch):
-    for name in ("DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE"):
+    # When the inspected project has no config.yaml, the harness falls back to
+    # the checkout it is installed from; a developer's own file must not stand
+    # in for the project under test.
+    monkeypatch.setattr("deerflow.config.app_config._legacy_config_candidates", lambda: ())
+    for name in ("DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE", "DEER_FLOW_CONFIG_PATH"):
         monkeypatch.delenv(name, raising=False)
 
 

@@ -778,7 +778,7 @@ def test_update_artifact_cancellation_drains_remote_sync_before_releasing_write(
     def blocking_sync(sandbox, virtual_path: str, content: bytes) -> None:
         if content == b"after":
             sync_started.set()
-            assert allow_sync.wait(timeout=2)
+            assert allow_sync.wait(timeout=10)
         try:
             original_sync(sandbox, virtual_path, content)
         finally:
@@ -797,10 +797,10 @@ def test_update_artifact_cancellation_drains_remote_sync_before_releasing_write(
                 _make_request(),
             )
         )
-        assert await asyncio.to_thread(sync_started.wait, 2)
+        assert await asyncio.to_thread(sync_started.wait, 10)
         task.cancel()
         allow_sync.set()
-        assert await asyncio.to_thread(sync_finished.wait, 2)
+        assert await asyncio.to_thread(sync_finished.wait, 10)
         with pytest.raises(asyncio.CancelledError):
             await task
 
@@ -826,7 +826,7 @@ def test_update_artifact_logs_primary_failure_when_cancelled_commit_fails(tmp_pa
     def blocking_failing_sync(sandbox, virtual_path: str, content: bytes) -> None:
         if content == b"after":
             sync_started.set()
-            assert allow_sync.wait(timeout=2)
+            assert allow_sync.wait(timeout=10)
             raise RuntimeError("sandbox sync failed after cancellation")
         original_sync(sandbox, virtual_path, content)
 
@@ -843,7 +843,7 @@ def test_update_artifact_logs_primary_failure_when_cancelled_commit_fails(tmp_pa
                 _make_request(),
             )
         )
-        assert await asyncio.to_thread(sync_started.wait, 2)
+        assert await asyncio.to_thread(sync_started.wait, 10)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()

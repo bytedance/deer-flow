@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 70
+config_version: 72
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -32,11 +32,13 @@ config_version: 70
 # Optional per-model request pacing (inside a models[] entry):
 # request_admission:
 #   requests_per_minute: 60
+#   tokens_per_minute: 100000       # optional, estimated tokens in a rolling 60s window
+#   output_reserve_tokens: 0        # extra tokens per attempt when TPM is enabled
 #   group: shared-provider-account  # optional; defaults to the model config name
 #   max_wait_seconds: 300
 #   max_queue_size: 256
-# Off unless configured. Shared groups require identical settings; restart after
-# changes. Process-local RPM only, not TPM or a cluster-wide quota. See the
+# Off unless configured. Budgets apply per process. Shared groups require
+# identical settings. Restart after changes. See the
 # "Model request admission" section in backend/docs/CONFIGURATION.md.
 
 # ============================================================================
@@ -114,15 +116,41 @@ token_budget:
 # ============================================================================
 # Recursion Limits
 # ============================================================================
-# A run's recursion_limit caps the number of LangGraph super-steps (each is at
-# least one LLM call). Clients may override the default per request; invalid or
-# non-positive client values fall back to this configured default.
+# LangGraph's recursion_limit counts super-steps (graph node executions), NOT
+# model/tool turns. create_agent compiles each middleware hook into its own
+# node, so one turn can spend many super-steps.
+#
+# Lead Agent runs default to lead_agent.max_turns below, converted to
+# super-steps from the actually assembled middleware chain. A valid explicit
+# recursion_limit in a run request overrides that default and is treated as a
+# raw super-step budget (clamped by max_recursion_limit).
+#
+# recursion_limit is the raw super-step fallback used when lead_agent.max_turns
+# is null (or the run uses a bare graph) and the request supplies no explicit
+# recursion_limit. Invalid or non-positive request values fall back to this
+# configured default.
 recursion_limit: 100
 
-# The Gateway never trusts a configured or client-supplied value above this
-# ceiling, preventing runaway API cost / DoS. Raise it only if you legitimately
-# run very deeply nested subagent graphs.
+# Hard server-side ceiling for raw recursion_limit values (this fallback and
+# explicit request values). Values above it are clamped. It does not clamp the
+# budget resolved from lead_agent.max_turns; a resolved budget above this
+# ceiling logs a warning and is honored.
 max_recursion_limit: 1000
+
+# ============================================================================
+# Lead Agent Budget
+# ============================================================================
+# Operator-facing turn budget for Lead Agent runs: one turn = one model call
+# plus the tools it runs. The number of graph steps depends on the assembled
+# middleware chain. Even the default 50 turns can exceed max_recursion_limit.
+# In that case the agent logs a warning and runs with the full turn budget.
+# Raise max_turns for longer tasks (cost and runaway-loop exposure grow with it).
+# Set null to disable the turn budget and fall back to recursion_limit above.
+# Unmigrated configs that customize recursion_limit / max_recursion_limit and
+# omit lead_agent.max_turns load with the turn budget disabled so their raw
+# limits keep governing; set lead_agent.max_turns explicitly to opt in.
+lead_agent:
+  max_turns: 50
 
 
 # ============================================================================
@@ -1590,12 +1618,10 @@ tool_artifacts:
 # ============================================================================
 # Suggestions Configuration
 # ============================================================================
-# Configure whether the agent automatically generates follow-up question
-# suggestions at the end of each response.
-
+# Show one editable next-message suggestion in the empty composer when a
+# successful reply has a clear next step.
 suggestions:
   enabled: true
-  max_suggestions: 3
 
 
 # ============================================================================
@@ -1870,6 +1896,10 @@ uploads:
 # Serves workspace file operations
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
+  # Startup-only namespace for new, external, or migrated sandbox providers
+  # (default: {}). Built-in providers keep their existing top-level fields;
+  # provider-specific option key checks currently run via resolve_and_validate_sandbox_config().
+  # options: {}
   # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
   # sandbox work with the first model call. Disabled by default; ignored by
   # other providers.
@@ -2333,6 +2363,9 @@ subagent_runtime:
 # - running: items from one batch allowed to hold real execution slots
 subagent_batches:
   enabled: false
+  # Frozen for each newly submitted batch. conservative blocks automatic replay
+  # after dispatch when the outcome is unknown; existing batches keep their policy.
+  recovery_policy: retry  # retry | conservative
   poll_interval_seconds: 1
   lease_seconds: 120
   max_items_per_batch: 5000
@@ -2972,6 +3005,8 @@ skill_evolution:
 #   type: sqlite
 #   # A filesystem path or ':memory:'; SQLite `file:` URIs are rejected.
 #   connection_string: checkpoints.db
+#   # Optional: normal | full. Inherits database.sqlite_synchronous when unset.
+#   sqlite_synchronous: full
 #
 # checkpointer:
 #   type: postgres
@@ -3078,6 +3113,14 @@ skill_evolution:
 database:
   backend: sqlite
   sqlite_dir: .deer-flow/data
+  # Commit durability of every connection that writes deerflow.db. Restart required.
+  #   full:   sync at every commit, so a power loss or OS crash keeps committed data
+  #           if the disk honors sync requests (macOS: OS crash only).
+  #   normal: sync at WAL checkpoints, so such a crash can lose the latest commits.
+  # When unset, application tables use normal, and the checkpointer, Store and
+  # migrations keep the default of the SQLite build (usually full).
+  # See "SQLite commit durability" in backend/docs/CONFIGURATION.md.
+  # sqlite_synchronous: full
 
 # ============================================================================
 # Inbound webhook dedupe storage (cross-pod redelivery dedup — issue #4120)
@@ -3137,22 +3180,21 @@ database:
 # ============================================================================
 # Run Events Configuration
 # ============================================================================
-# Storage backend for run events (messages + execution traces).
+# The chat history and execution traces use this store. Checkpoints can
+# contain only the latest messages after context compaction.
 #
-# backend: memory  -- No persistence, data lost on restart (default)
-# backend: db      -- SQL database via ORM, full query capability (production)
+# backend: db      -- Use the configured SQLite or PostgreSQL database (default).
+#                     With database.backend: memory, events stay in memory.
+# backend: memory  -- Lose history on Gateway restart, even with a persistent database.
 # backend: jsonl   -- Append-only JSONL files (lightweight single-node persistence)
 # backend: <name>  -- A store registered by an enabled extension; Gateway startup
 #                     stops if no loaded extension provides that name
 #
-# run_events:
-#   backend: memory
-#   max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
-#   track_token_usage: true     # Accumulate token counts to RunRow
+# Export any chats held in memory before restarting the Gateway to change stores.
 run_events:
-  backend: memory
-  max_trace_content: 10240
-  track_token_usage: true
+  backend: db
+  max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
+  track_token_usage: true     # Accumulate token counts to RunRow
   # With a fencing-capable SQL RunStore and DB event store:
   # off: host-authorized writes still check Run incarnation, epoch and state;
   #      stale Journal flushes after takeover or deletion may be rejected.
@@ -3199,9 +3241,9 @@ agent_storage:
 # max_concurrent_runs, max_concurrent_runs_per_user, queue_timeout_seconds,
 # min_once_delay_seconds) are restart-required.
 # recursion_limit is read at dispatch and applies to the next scheduled run
-# without a Gateway restart. The default (1000) matches the web UI's
-# interactive budget so scheduled and interactive runs behave identically out
-# of the box. Values above max_recursion_limit are clamped.
+# without a Gateway restart. It is passed as an explicit request value, so it
+# overrides lead_agent.max_turns, the turn budget interactive runs use by
+# default. Values above max_recursion_limit are clamped.
 #
 # Execution slots are shared fairly between task owners. Each owner may hold at
 # most max_concurrent_runs_per_user launching/running scheduled runs (manual
@@ -3238,7 +3280,7 @@ agent_storage:
 #   max_concurrent_runs_per_user: 2  # Per-owner cap (0 = off); never more than max_concurrent_runs
 #   queue_timeout_seconds: 3600  # Maximum durable queue wait before an occurrence fails
 #   min_once_delay_seconds: 60   # Floor for one-time run_at offset and interval every_seconds
-#   recursion_limit: 1000        # LangGraph super-step cap for scheduled runs (matches the web UI)
+#   recursion_limit: 1000        # LangGraph super-step cap for scheduled runs (overrides lead_agent.max_turns)
 scheduler:
   enabled: false
   tool_enabled: false          # Offer schedule tools to authorized Gateway conversations
@@ -3380,7 +3422,9 @@ run_ownership:
 #   type: redis                  # recommended for Docker / multi-worker gateway
 #   redis_url: redis://redis:6379/0
 #   queue_maxsize: 256           # data events retained per run (Redis MAXLEN, min: 1).
-#                                # Older valid cursors receive SSE `gap`.
+#                                # Older valid cursors receive SSE `gap`. Also bounds
+#                                # the per-run queue of message frames awaiting a
+#                                # batched Redis write (backpressure when full).
 #   heartbeat_interval_seconds: 15  # idle interval (max: 86400) between
 #                                   # heartbeats sent to SSE, wait, and internal
 #                                   # stream consumers.
@@ -4001,6 +4045,7 @@ authorization:
 #         # allowed_email_domains:          # Restrict to specific email domains
 #         #   - example.com
 #         admin_emails: []                 # Auto-grant admin role to these emails
+#         # groups_claim: groups          # Claim that lists the user's groups, read at every login; lets admins share agents with groups
 #
 #         # Security features (enabled by default):
 #         pkce_enabled: true               # PKCE (S256) for authorization code flow

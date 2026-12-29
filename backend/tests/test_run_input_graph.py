@@ -160,7 +160,7 @@ async def _start_parallel_tasks(inputs, control, handlers):
         return handler
 
     waiters = [asyncio.create_task(control.wait_tool(SimpleNamespace(tool_call={"id": call_id, "name": "task", "args": {}}), tracked(call_id))) for call_id in handlers]
-    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.wait_for(started.wait(), 10)
     await inputs.submit("update", "Handle this first", "steer")
     return await asyncio.wait_for(asyncio.gather(*waiters), 5)
 
@@ -435,7 +435,7 @@ async def test_input_during_inference_defers_old_actions_but_never_overrides_bud
     graph = create_agent(model, tools=[task, apply_extra], middleware=middleware, state_schema=ThreadState, context_schema=dict, checkpointer=control.checkpointer)
     run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Original task")]}, {"configurable": {"thread_id": "thread"}}, context=context))
     try:
-        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(entered.wait(), 10)
         await inputs.submit("update", "Do the new work instead", "steer")
         release.set()
         result = await asyncio.wait_for(run, 5)

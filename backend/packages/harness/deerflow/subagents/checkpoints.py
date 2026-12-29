@@ -142,7 +142,13 @@ async def subagent_checkpoint_runtime(config: AppConfig, parent_saver: BaseCheck
             if runtime.loop is not None and not runtime.closed:
                 await await_drained(_on_isolated_loop(runtime.stop, loop=runtime.loop))
         finally:
-            if registered and runtime.closed:
+            # Drop the registration even when teardown could not complete on
+            # its owner loop: a stale entry keeps has_checkpoint_runtimes() and
+            # capture_checkpoint_runtime() pointing at a dead runtime and blocks
+            # a later registration on a reused id(parent_saver). Capture fences
+            # already-held references through ``closing`` instead.
+            runtime.closing = True
+            if registered:
                 with _registry_lock:
                     _runtimes.pop(id(parent_saver), None)
 

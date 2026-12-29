@@ -44,6 +44,45 @@ detector reconciles results against the admitted batch. A successful
 reads of the same path. The next read observes the current version and
 completed results remain in the repetition window.
 
+### File edits
+
+For the built-in `write_file` and `str_replace` tools, rewording the UI
+`description` keeps the same retry count. Invalid descriptions such as
+`null` stay distinct so the agent can correct them. An explicit `append=false` or
+single-edit `replace_all=false` has the same key as omitting the flag. The
+path, text, batch edits, and other arguments still count. These comparisons
+leave tool inputs and validation intact, including the ban on `replace_all`
+alongside `edits`.
+
+A first-match replacement can return `OK` six times while replacing six
+different occurrences. For such an edit the detector also compares the
+target's full-file digest from the last successful `read_file` in the
+window. A ranged read carries the same digest. A successful write invalidates
+older marks. A missing or conflicting mark keeps the previous retry count
+until a fresh read establishes a change. Returning to a previously observed
+version reuses its count. A write that leaves the target unchanged, including
+a write to another file, preserves the retry count for a failing edit.
+
+This uses the read-before-write mark already attached to the result. It
+performs no file I/O and grants no permission to write. If no usable mark
+was ever observed, the call and result still count. Appends, overwrites,
+batch edits, replace-all, and replacements that put the search text back
+also use the call and result. This keeps repeated appends bounded even as
+the file grows.
+
+Within the sliding window, a new file version can allow another attempt
+without clearing completed failures of the same first-match edit. With the
+defaults, five confirmed failures in repeated call sets block the sixth
+attempt, even if every reread finds a different version. The ordinary
+same-version check can still block the fifth. A successful replacement
+ends that edit's streak even when it runs separately. Parallel edits that
+take turns failing do not share a streak.
+
+For the same `write_file` or `str_replace` request, different error classes
+count together even after a write. For example, switching from `NotFoundError`
+to `PermissionError` does not restart the count. Verification commands can
+still distinguish changed error classes after an edit.
+
 ## Detection layers
 
 Three layers report through `_LoopDecision.detection_layer`, and each one keeps
@@ -59,8 +98,9 @@ Layers are evaluated in that order and the first triggered decision wins.
 
 ## Ping-pong cycles
 
-An `A → B → A → B` alternation has no two identical consecutive calls, so the
-hash layer never accumulates a count. A cycle step is keyed by a semantic
+An `A → B → A → B` alternation can revisit the same two targets with different
+arguments. Exact repeats still accumulate in the sliding window. The cycle
+layer requires a repeating error step. A cycle step is keyed by a semantic
 signature rather than the call hash: the tool names, the normalized target
 (file path, command, or URL), and — for a result that failed — the error
 signature. Two consecutive occurrences of the same signature mean the run
@@ -75,7 +115,16 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
-   command/file/URL tools). Tokenization preserves Unicode words
+   command/file/URL tools). Successful `grep` calls must also use the same
+   file scope. The built-in sandbox matches `*.py` and `**/*.py` at any
+   depth, so they count together. In patterns with a slash, redundant `.`
+   segments and repeated separators are ignored, and consecutive `**`
+   segments count as one. The root-only `./*.py` and a different extension
+   such as `*.yaml` each count separately.
+   Changing only `max_results` keeps the same search scope. Repeated errors
+   such as an invalid regex still count across filters.
+
+   Tokenization preserves Unicode words
    (including accented Latin, Cyrillic, and Korean) and splits Han/Kana
    runs into character bigrams (with single-character fallback). In CJK text
    single letters and digits also count, so `F 股价` and `T 股价` remain distinct.
@@ -112,14 +161,21 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
    attributed to that specific tool with no intervening file write or success
    triggers the same warn/hard-stop thresholds and resets immediately after any
-   file edit or success. Unclassified `error_type="unknown"` exits stay on
+   file edit or success. In a batch of parallel calls, one successful call of
+   the tool counts as a success unless it repeats an earlier call with the same
+   result. That is decided once, when the batch finishes, against the calls
+   still in the window. A success whose output differs every time, such as a
+   passing test run that prints its duration, therefore always counts as new and
+   keeps resetting the streak. Unclassified `error_type="unknown"` exits stay on
    Layer 1 exact-call detection rather than merging across unrelated commands.
 3. **Unconverged cross-edit error churn**: a single error-class change across a
    file edit counts as progress, but repeatedly editing and failing on the same
    target with zero passing runs — either oscillating back to an earlier error
    class (e.g. `TypeError -> KeyError -> TypeError`) or churning through
    unbounded distinct failure classes — still escalates to a warning and hard
-   stop until a passing run resets the streak.
+   stop until a passing run resets the streak. A parallel success of the same
+   tool resets it too, under the same rule as in item 2: `git diff` next to a
+   failing test run resets the streak whenever its output is new.
 
 `read_file` is deliberately outside `_JITTER_TRACKED_TOOLS`. Sequential pages of
 one file are near-identical arguments by construction, and `_normalized_read_range`
