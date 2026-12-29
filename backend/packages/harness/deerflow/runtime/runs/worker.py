@@ -702,6 +702,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__tool_approval_runtime",
             LEAD_TURN_BUDGET_CONTEXT_KEY,
             "_hitl_disabled_resume_escape",
+            "_legacy_approval_rejection",
             THREAD_INCARNATION_CONTEXT_KEY,
             THREAD_INCARNATION_METADATA_GUARD_KEY,
             "is_subagent",
@@ -839,6 +840,7 @@ class RunContext:
     scheduled_task_runtime: Mapping[str, Any] | None = field(default=None)
     # Host-only preflight under durable run ownership; failures reject execution.
     verify_artifacts: Any | None = field(default=None)
+    legacy_approval_rejection: bool = False
     # Bound only by the Gateway for a recovered worker approval, never by request config.
     resolve_worker_approval: Callable[[Any, str, str, Any], Awaitable[list[Mapping[str, Any]]]] | None = None
 
@@ -1639,11 +1641,13 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         hitl_app_config = ctx.app_config
-        all_reject_hitl_resume = _is_all_reject_hitl_resume(graph_input)
-        if hitl_app_config is None and all_reject_hitl_resume:
+        # The v1 node consumes its own pause. Enabling the v2 hook here would
+        # also deny new tool calls during goal continuation.
+        v2_reject_resume = not ctx.legacy_approval_rejection and _is_all_reject_hitl_resume(graph_input)
+        if hitl_app_config is None and v2_reject_resume:
             hitl_app_config = get_app_config()
         hitl_config = getattr(hitl_app_config, "hitl_approval", None)
-        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and all_reject_hitl_resume
+        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and v2_reject_resume
         agent_app_config = ctx.app_config
         if hitl_resume_escape:
             agent_app_config = hitl_app_config.model_copy(deep=True)
@@ -1665,6 +1669,8 @@ async def run_agent(
         # A disabled all-reject escape still needs the HITL hook to consume the
         # pending interrupt. The assembly marker makes that hook deny rather
         # than pause again; all other runs cannot inject this internal mode.
+        if ctx.legacy_approval_rejection:
+            runtime_ctx["_legacy_approval_rejection"] = True
         runtime_ctx.pop("_hitl_disabled_resume_escape", None)
         if hitl_resume_escape:
             runtime_ctx["_hitl_disabled_resume_escape"] = True
@@ -1855,14 +1861,14 @@ async def run_agent(
                 target = config.get("configurable", {})
                 if resolve_approval := getattr(ctx, "resolve_worker_approval", None):
                     selected_id = target.get("checkpoint_id")
-                    if not selected_id or target.get("checkpoint_ns") or not all_reject_hitl_resume:
+                    if not selected_id or target.get("checkpoint_ns") or not v2_reject_resume:
                         raise CheckpointResumeRejected(f"Run {run_id} cannot recover this worker approval")
                     actions = await resolve_approval(checkpointer, thread_id, selected_id, graph_input.resume)
                     if not actions:
                         raise CheckpointResumeRejected(f"Run {run_id} no longer targets the pending worker approval")
                     verified_worker_pause_id = selected_id
                 else:
-                    actions = await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
+                    actions = [] if ctx.legacy_approval_rejection else await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
                 if journal is not None and actions:
                     journal.adopt_resumed_tool_calls(_hitl_action_calls(actions))
 
