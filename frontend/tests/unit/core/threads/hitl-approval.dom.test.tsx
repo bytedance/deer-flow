@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { invalidateWorkerThreadQueries } from "@/core/coordination/hooks";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -276,6 +277,63 @@ test("resume keeps paused send context, clears stale pending state, and never su
     ).toBe(false);
   });
   expect(mocks.submit).toHaveBeenCalledTimes(2);
+});
+
+test("resume and regenerate replace a stored mode the policy no longer allows", async () => {
+  // The composer locks its mode menu while an approval is pending, so the user
+  // cannot replace the stored mode before answering.
+  const baseFetch = globalThis.fetch;
+  const loaded = rs.fn();
+  rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+    if (String(input).endsWith("/runs/regenerate/prepare"))
+      return Response.json({ input: null, checkpoint: null, metadata: {} });
+    if (!String(input).endsWith("/api/features"))
+      return baseFetch(input as RequestInfo, init);
+    loaded();
+    return Response.json({
+      tool_approval: {
+        enabled: true,
+        default_mode: "ask",
+        allowed_modes: ["ask", "auto"],
+      },
+    });
+  });
+  const { useThreadStream } = await import("@/core/threads/hooks");
+  const context = {
+    ...DEFAULT_LOCAL_SETTINGS.context,
+    tool_approval_mode: "full" as const,
+  };
+  const rendered = renderHook(
+    () => useThreadStream({ context, threadId: "thread-1" }),
+    {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(
+          AuthQueryScopeContext.Provider,
+          { value: "user-1" },
+          wrapper({ children }),
+        ),
+    },
+  );
+  await waitFor(() => expect(loaded).toHaveBeenCalled());
+  await act(async () => undefined);
+
+  await act(async () => {
+    await rendered.result.current.submitHitlApproval(
+      "thread-1",
+      request,
+      createHitlApprovalResponses(request, { "call-1": "reject" })!,
+    );
+  });
+  await act(async () => {
+    await rendered.result.current.regenerateMessage("thread-1", "ai-1");
+  });
+  expect(
+    mocks.submit.mock.calls.map(
+      ([, options]) =>
+        (options?.context as { tool_approval_mode?: string })
+          .tool_approval_mode,
+    ),
+  ).toEqual(["ask", "ask"]);
 });
 
 test("queued resume stays pending until accepted and guards duplicate submits", async () => {

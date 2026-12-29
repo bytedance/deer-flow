@@ -256,7 +256,7 @@ def _approval_request_id(client, tid, tool_call_id):
     return next(action["request_id"] for group in state["interrupts"].values() for item in group for action in item["value"]["actions"] if action["tool_call_id"] == tool_call_id)
 
 
-def _resume(client, csrf, tid, option_id, value=None, *, tool_call_id="call_hitl_1", request_id=None):
+def _resume(client, csrf, tid, option_id, value=None, *, tool_call_id="call_hitl_1", request_id=None, **body):
     response = {
         "option_id": option_id,
         "tool_call_id": tool_call_id,
@@ -264,7 +264,7 @@ def _resume(client, csrf, tid, option_id, value=None, *, tool_call_id="call_hitl
     }
     if value is not None:
         response["value"] = value
-    return _run(client, csrf, tid, {"command": {"resume": {"responses": [response]}}})
+    return _run(client, csrf, tid, {"command": {"resume": {"responses": [response]}}, **body})
 
 
 def _feed_tool_result_ids(client, tid):
@@ -760,7 +760,25 @@ def test_duplicate_resume_ids_are_422_without_creating_a_run(isolated_app):
         assert any("second rejected" in str(message.get("content")) for message in tool_messages)
 
 
-def test_disabled_resume_409_and_all_reject_escape(isolated_app):
+@pytest.mark.parametrize("carrier", [lambda mode: {"context": mode}, lambda mode: {"config": {"context": mode}}], ids=["context", "config"])
+def test_mode_outside_policy_is_rejected_only_while_approval_is_enabled(isolated_app, carrier):
+    """A client can keep sending a mode that an earlier policy allowed."""
+    _enable_approval()
+    with patch(_MODEL_PATCH, new=_fake_model), TestClient(isolated_app) as client:
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        body = _run_body(**carrier({"tool_approval_mode": "full"}))
+        rejected = _run(client, csrf, tid, body)
+        assert (rejected.status_code, rejected.json()["detail"]["code"]) == (422, "invalid_approval_mode")
+
+        get_app_config().hitl_approval.enabled = False
+        accepted = _run(client, csrf, tid, body)
+        assert accepted.status_code == 200, accepted.text
+        assert _wait_run_terminal(client, tid, accepted.json()["run_id"])["status"] == "success"
+
+
+@pytest.mark.parametrize("stale_mode", [None, "full"])
+def test_disabled_resume_409_and_all_reject_escape(isolated_app, stale_mode):
     _enable_approval()
     with patch(_MODEL_PATCH, new=_fake_two_step_model), TestClient(isolated_app) as client:
         csrf = _register_user(client)
@@ -771,7 +789,8 @@ def test_disabled_resume_409_and_all_reject_escape(isolated_app):
         disabled = _resume(client, csrf, tid, "approve")
         assert disabled.status_code == 409
         assert disabled.json()["detail"]["code"] == "hitl_approval_disabled"
-        escape = _resume(client, csrf, tid, "reject")
+        context = {"tool_approval_mode": stale_mode} if stale_mode else {}
+        escape = _resume(client, csrf, tid, "reject", context=context)
         assert escape.status_code == 200, escape.text
         terminal = _wait_run_terminal(client, tid, escape.json()["run_id"])
         assert terminal["status"] == "success"
@@ -780,6 +799,8 @@ def test_disabled_resume_409_and_all_reject_escape(isolated_app):
         contents = [m.get("content") for m in state_tools]
         assert "OK" not in contents
         assert len(contents) == 2
+        # The re-enabled gate resolves a usable mode for the call after the pause.
+        assert "does not support approval resume" in contents[1]
         # The escape run adopts the paused call, so its denial reaches the history feed.
         assert _feed_tool_result_ids(client, tid) == [m["id"] for m in state_tools]
         assert "call_hitl_1" in _run_tool_result_call_ids(client, tid, escape.json()["run_id"])
