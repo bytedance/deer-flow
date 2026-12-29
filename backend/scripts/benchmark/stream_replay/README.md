@@ -26,10 +26,17 @@ The default replay takes four batches of 64. Each invocation uses a fresh key
 prefix and cleans it up afterwards.
 
 The runner executes baseline, candidate, candidate, baseline. Each invocation
-warms up three times, then times `--rounds` groups (default 25). The JSON
-report pools both sets of wall times per revision and gives the median time
-in milliseconds until the whole group finishes. Use zero-length text as a
-control. Timing depends on the host and network.
+warms up three times, then times `--rounds` groups (default 25). For each
+revision the JSON report pools both runs. Median, P95 and P99 are interpolated
+percentiles of whole-group wall times in milliseconds. Throughput counts
+completed subscriber replays per second of timed work. For tail measurements
+increase `--rounds` and inspect the raw samples. Use zero-length text as a
+control and `--events 1` to compare single-batch and multi-batch replay.
+
+The difference in main-thread user and system CPU counters from `INFO CPU`
+gives mean Redis CPU milliseconds per group. These counters include background
+work and **all clients**. Run on a dedicated instance, with no other traffic.
+CPU time and wall time measure different costs and may move independently.
 
 A separate observer uses `CLIENT LIST` to sample only the named subscriber
 connections before and after timing. The report gives mean bytes sent and

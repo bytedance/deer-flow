@@ -8,25 +8,36 @@ import subprocess
 from pathlib import Path
 
 
-def summarize(first: dict, second: dict, third: dict, last: dict) -> dict:
-    case = {key: first[key] for key in ("redis_version", "events", "head_bytes", "subscribers", "rounds")}
-    for result in (second, third, last):
+def summarize(base_first: dict, candidate_first: dict, candidate_last: dict, base_last: dict) -> dict:
+    """Pool samples by revision, preserving both runs' contribution to tail latency."""
+    case = {key: base_first[key] for key in ("redis_version", "events", "head_bytes", "subscribers", "rounds")}
+    for result in (base_first, candidate_first, candidate_last, base_last):
+        if len(result["samples_ms"]) != case["rounds"]:
+            raise ValueError("Incomplete replay samples")
         if any(result[key] != value for key, value in case.items()):
             raise ValueError("Replay inputs or Redis version changed between runs")
-    if first["revision"] == second["revision"]:
+    if base_first["revision"] == candidate_first["revision"]:
         raise ValueError("Use two different checkout revisions")
 
-    def combine(a: dict, b: dict) -> dict:
-        if a["revision"] != b["revision"]:
+    def combine(first: dict, last: dict) -> dict:
+        if first["revision"] != last["revision"]:
             raise ValueError("Checkout revision changed between runs")
-        samples = a["samples_ms"] + b["samples_ms"]
-        metrics = {"revision": a["revision"], "median_ms": statistics.median(samples), "samples_ms": samples}
-        for field in ("redis_input_bytes_per_round", "redis_output_bytes_per_round"):
-            values = (a[field], b[field])
+        samples = first["samples_ms"] + last["samples_ms"]
+        percentiles = statistics.quantiles(samples, n=100, method="inclusive")
+        metrics = {
+            "revision": first["revision"],
+            "median_ms": statistics.median(samples),
+            "p95_ms": percentiles[94],
+            "p99_ms": percentiles[98],
+            "replays_per_second": case["subscribers"] * len(samples) * 1000 / sum(samples),
+            "samples_ms": samples,
+        }
+        for field in ("redis_input_bytes_per_round", "redis_output_bytes_per_round", "redis_main_cpu_ms_per_round"):
+            values = (first[field], last[field])
             metrics[field] = None if None in values else statistics.mean(values)
         return metrics
 
-    return {**case, "rounds": 2 * case["rounds"], "baseline": combine(first, last), "candidate": combine(second, third)}
+    return {**case, "rounds": 2 * case["rounds"], "baseline": combine(base_first, base_last), "candidate": combine(candidate_first, candidate_last)}
 
 
 def main() -> None:

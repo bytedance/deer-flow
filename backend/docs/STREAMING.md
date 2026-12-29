@@ -171,7 +171,10 @@ data: {"code":"stream_replay_gap","run_id":"...","requested_event_id":"...","ear
 
 Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。
 
-每轮订阅在同一事务中用 Lua 读取保留范围，用非阻塞 `XREAD` 取回事件。脚本在 Redis 内执行 `XRANGE` 和 `XREVRANGE`，只返回首尾 ID 和末条是否为 `end`，避免每批都把首尾事件的正文传给 Gateway。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
+每轮订阅在同一事务中用 Lua 校验游标，用非阻塞 `XREAD` 取回事件。脚本只返回校验所需的元数据，避免每批都把首尾事件的正文传给 Gateway。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
+
+- 若整个保留窗口能装进一批，脚本检查尾 ID 不早于游标，并返回 `XLEN` 和结束标志。由于 `XREAD` 不包含游标本身，读到全部保留事件说明游标早于首条。此时可从这批事件中直接取得首尾 ID。
+- 对更长的流，或账号不允许 `XLEN` 时，脚本用 `XRANGE` 精确查找游标。命中即确认游标仍在保留范围内。若无法确认，脚本读取实际首尾 ID，区分裁剪、未来游标和处于两个 ID 之间的合法游标。
 
 每个 bridge 首次读取时用 `EVAL` 发送脚本，之后用 `EVALSHA` 只发送脚本 ID。Redis 返回 `NOSCRIPT` 时，bridge 丢弃这次读取的结果，重新发送脚本并在同一事务内重读事件，确保边界和事件来自同一份快照。若订阅账号没有脚本权限，bridge 在收到 `NOPERM` 后沿用原有的 `XRANGE`、`XREVRANGE` 和 `XREAD` 事务，仍需具备这些读取权限，且每批会传输完整首尾事件。
 

@@ -16,6 +16,7 @@ from deerflow.runtime.stream_bridge.redis import RedisStreamBridge
 
 
 async def replay(bridge: RedisStreamBridge, cursor: str, events: int) -> None:
+    """Consume one replay, verifying every message and the terminal marker."""
     received = 0
     async for item in bridge.subscribe("run", last_event_id=cursor):
         if item is END_SENTINEL:
@@ -28,10 +29,10 @@ async def replay(bridge: RedisStreamBridge, cursor: str, events: int) -> None:
     raise AssertionError("Missing END")
 
 
-def bytes_per_round(before: list[dict], after: list[dict], name: str, rounds: int) -> tuple[float | None, float | None]:
+def bytes_per_round(before: list[dict], after: list[dict], client_name: str, rounds: int) -> tuple[float | None, float | None]:
     """Count only the warmed subscriber pool, excluding the observer and other clients."""
-    start = {row["id"]: row for row in before if row["name"] == name}
-    end = {row["id"]: row for row in after if row["name"] == name}
+    start = {row["id"]: row for row in before if row["name"] == client_name}
+    end = {row["id"]: row for row in after if row["name"] == client_name}
     if not start or start.keys() != end.keys():
         raise ValueError("Subscriber connections missing or changed during measurement")
     if "tot-net-in" not in next(iter(start.values())):
@@ -43,7 +44,14 @@ def bytes_per_round(before: list[dict], after: list[dict], name: str, rounds: in
     return delta("tot-net-in"), delta("tot-net-out")
 
 
+async def main_thread_cpu_ms(observer: Redis) -> float:
+    """Read cumulative CPU time for the entire Redis main thread."""
+    cpu = await observer.info("cpu")
+    return 1000 * (cpu["used_cpu_user_main_thread"] + cpu["used_cpu_sys_main_thread"])
+
+
 async def measure(client: Redis, observer: Redis, prefix: str, url: str, args: argparse.Namespace) -> dict:
+    """Time warmed subscriber groups and sample Redis outside the timed loop."""
     bridge = RedisStreamBridge(redis_url=url, client=client, key_prefix=prefix, queue_maxsize=args.events + 1)
 
     async def catch_up() -> None:
@@ -64,14 +72,17 @@ async def measure(client: Redis, observer: Redis, prefix: str, url: str, args: a
 
         elapsed_ms = []
         before = await observer.client_list()
+        cpu_start = await main_thread_cpu_ms(observer)
         for _ in range(args.rounds):
             start = time.perf_counter_ns()
             await catch_up()
             elapsed_ms.append((time.perf_counter_ns() - start) / 1e6)
+        cpu_elapsed = await main_thread_cpu_ms(observer) - cpu_start
         redis_input, redis_output = bytes_per_round(before, await observer.client_list(), prefix, args.rounds)
         return {
             "median_ms": statistics.median(elapsed_ms),
             "samples_ms": elapsed_ms,
+            "redis_main_cpu_ms_per_round": cpu_elapsed / args.rounds,
             "redis_output_bytes_per_round": redis_output,
             "redis_input_bytes_per_round": redis_input,
         }

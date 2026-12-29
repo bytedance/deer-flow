@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -301,14 +302,14 @@ class _FakeRedisPipeline:
         self.ops.append(("expire", name, seconds))
         return self
 
-    def eval(self, script, numkeys, name):
+    def eval(self, script, numkeys, name, cursor, count):
         assert script == _READ_RETAINED_BOUNDS_SCRIPT and numkeys == 1
-        self.ops.append(("eval", name))
+        self.ops.append(("eval", name, cursor, count))
         return self
 
-    def evalsha(self, sha, numkeys, name):
+    def evalsha(self, sha, numkeys, name, cursor, count):
         assert numkeys == 1
-        self.ops.append(("evalsha", name))
+        self.ops.append(("evalsha", name, cursor, count))
         return self
 
     def xread(self, streams, count=None, block=None):
@@ -325,14 +326,18 @@ class _FakeRedisPipeline:
                 _, name, seconds = op
                 results.append(await self.redis.expire(name, seconds))
             elif op[0] in ("eval", "evalsha"):
-                command, name = op
+                command, name, cursor, count = op
                 self.redis.bounds_commands.append(command)
                 if command == "evalsha" and not self.redis.bounds_cached:
                     raise NoScriptError("script evicted")
                 self.redis.bounds_cached = True
-                first = await self.redis.xrange(name, count=1)
-                last = await self.redis.xrevrange(name, count=1)
-                results.append([first[0][0], last[0][0], int(self.redis._tail_is_end(name))] if first else [])
+                entries = self.redis.streams.get(name, [])
+                if not entries:
+                    results.append([])
+                elif len(entries) <= count and not _stream_id_gt(cursor, entries[-1][0]):
+                    results.append([len(entries), int(self.redis._tail_is_end(name))])
+                else:
+                    results.append([entries[0][0], entries[-1][0], int(self.redis._tail_is_end(name))])
             elif op[0] == "xread":
                 _, streams, count, block = op
                 results.append(await self.redis.xread(streams, count=count, block=block))
@@ -787,7 +792,7 @@ async def test_redis_replay_reuses_bounds_script_and_recovers_after_eviction(red
     await redis_bridge.publish("run", "values", {"step": 2})
     await redis_bridge.publish_end("run")
 
-    async def check_replay():
+    async def check_replay() -> None:
         replay = [item async for item in redis_bridge.subscribe("run", last_event_id="1-0")]
         assert [entry.data for entry in replay[:-1]] == [{"step": 2}]
         assert replay[-1] is END_SENTINEL
@@ -2910,8 +2915,69 @@ async def test_redis_integration_replay_transfers_only_requested_payloads(real_r
             assert event.data == {"text": "next-token"}
         finally:
             await stream.aclose()
-    expected = [[first[0], last[0], 0]]
+    # The entire stream fits in one read. Only the retained count and END
+    # flag are needed to decide whether the cursor precedes the first ID.
+    expected = [[2, 0]]
     assert bounds == {"EVAL": expected, "EVALSHA": expected}
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [63, 64, 65, 67])
+async def test_redis_integration_replay_checks_the_cursor_across_batches(real_redis_bridge, size: int):
+    bridge = real_redis_bridge
+    key = bridge._stream_key("replay")
+    end_id = f"{size * 2}-0"
+    async with bridge._redis.pipeline(transaction=False) as pipe:
+        for index in range(1, size):
+            pipe.xadd(key, {"kind": "event", "data": str(index)}, id=f"{index * 2}-0")
+        pipe.xadd(key, {"kind": "end"}, id=end_id)
+        await pipe.execute()
+
+    # The first cursor exists. The second falls between two retained IDs.
+    for cursor in ("2-0", "3-0"):
+        with anyio.fail_after(3):
+            items = [item async for item in bridge.subscribe("replay", last_event_id=cursor)]
+        assert [item.data for item in items[:-1]] == list(range(2, size))
+        assert items[-1] is END_SENTINEL
+    for cursor in ("1-0", f"{size * 2 + 1}-0"):
+        with anyio.fail_after(3):
+            assert [item async for item in bridge.subscribe("replay", last_event_id=cursor)] == [StreamGap(cursor, "2-0", end_id)]
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+async def test_redis_integration_trim_between_script_miss_and_retry(real_redis_bridge, monkeypatch):
+    """A failed EXEC can already contain rows that the retry must discard."""
+    bridge = real_redis_bridge
+    client = bridge._redis
+    key = bridge._stream_key("retry")
+    await bridge.publish("retry", "messages", {"step": 1})
+    await bridge.publish("retry", "messages", {"step": 2})
+    await bridge.publish_end("retry")
+    first, _, end = await client.xrange(key)
+    assert [item async for item in bridge.subscribe("retry", last_event_id=end[0])] == [END_SENTINEL]
+
+    # Force a real NOSCRIPT without flushing other users' scripts. Trim only
+    # after Redis executed the failed transaction and before the next one.
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._READ_RETAINED_BOUNDS_SHA", "0" * 40)
+    pipeline = client.pipeline
+
+    @asynccontextmanager
+    async def trim_on_miss(*args, **kwargs):
+        try:
+            async with pipeline(*args, **kwargs) as pipe:
+                yield pipe
+        except NoScriptError:
+            await client.xtrim(key, maxlen=1, approximate=False)
+            raise
+
+    monkeypatch.setattr(client, "pipeline", trim_on_miss)
+    with anyio.fail_after(3):
+        items = [item async for item in bridge.subscribe("retry", last_event_id=first[0])]
+    assert items == [StreamGap(first[0], end[0], end[0])]
 
 
 @pytest.mark.integration
@@ -3177,8 +3243,8 @@ async def restricted_redis(real_redis_bridge, request):
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
-@pytest.mark.parametrize("restricted_redis", [["-eval"], ["-evalsha"]], indirect=True, ids=["no-eval", "no-evalsha"])
-async def test_redis_integration_stream_reader_without_script_permissions(real_redis_bridge, restricted_redis):
+@pytest.mark.parametrize("restricted_redis", [["-eval"], ["-evalsha"], ["-xlen"]], indirect=True, ids=["no-eval", "no-evalsha", "no-xlen"])
+async def test_redis_integration_stream_reader_with_restricted_commands(real_redis_bridge, restricted_redis):
     await real_redis_bridge.publish("run", "messages", {"step": 1})
     await real_redis_bridge.publish_end("run")
     key = real_redis_bridge._stream_key("run")

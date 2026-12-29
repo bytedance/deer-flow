@@ -89,6 +89,20 @@ end
 _READ_RETAINED_BOUNDS_SCRIPT = (
     _ENTRY_IS_END_LUA
     + """
+local cursor = ARGV[1]
+local size = redis.pcall("xlen", KEYS[1])
+if size == 0 then return {} end
+if type(size) == "number" and size <= tonumber(ARGV[2]) then
+  -- A full-window XREAD distinguishes a trimmed cursor by returning all
+  -- retained entries. Restrict the tail lookup to rule out a future cursor.
+  local tail = redis.call("xrevrange", KEYS[1], "+", cursor, "COUNT", 1)
+  if #tail > 0 then return {size, entry_is_end(tail[1][2]) and 1 or 0} end
+else
+  -- A retained cursor proves membership even if XREAD hits its count limit.
+  local at_cursor = redis.call("xrange", KEYS[1], cursor, cursor, "COUNT", 1)
+  if #at_cursor > 0 then return {0, entry_is_end(at_cursor[1][2]) and 1 or 0} end
+end
+-- Missing or future cursor: report exact bounds, including holes between IDs.
 local first = redis.call("xrange", KEYS[1], "-", "+", "COUNT", 1)
 if #first == 0 then return {} end
 local last = redis.call("xrevrange", KEYS[1], "+", "-", "COUNT", 1)
@@ -846,14 +860,13 @@ class RedisStreamBridge(StreamBridge):
         key: str,
         stream_id: str,
     ) -> tuple[str | None, str | None, bool, list[Any]]:
-        """Atomically read retained bounds and entries after ``stream_id``.
+        """Atomically validate ``stream_id`` and read the next batch.
 
         A blocking ``XREAD`` cannot participate in a Redis transaction. Live
         subscribers therefore use this non-blocking atomic snapshot for
         correctness, and a separate blocking read only as a wake-up signal.
-        Project the bounds inside Redis so a large first or last event is not
-        transferred again with every batch. Keep XREAD in the same transaction
-        so trimming cannot race with the bounds check.
+        Return exact bounds for gaps. A proven in-range cursor needs only a
+        singleton interval containing that ID. END matters only on empty reads.
         """
         if self._bounds_script_allowed:
             try:
@@ -876,12 +889,12 @@ class RedisStreamBridge(StreamBridge):
         return self._decode(first[0][0]), self._decode(last[0][0]), ended, response
 
     async def _read_projected_snapshot(self, key: str, stream_id: str) -> tuple[str | None, str | None, bool, list[Any]]:
-        async def read_batch(*, cached: bool):
+        async def read_batch(*, cached: bool) -> list[Any]:
             async with self._redis.pipeline(transaction=True) as pipe:
                 if cached:
-                    pipe.evalsha(_READ_RETAINED_BOUNDS_SHA, 1, key)
+                    pipe.evalsha(_READ_RETAINED_BOUNDS_SHA, 1, key, stream_id, _XREAD_COUNT)
                 else:
-                    pipe.eval(_READ_RETAINED_BOUNDS_SCRIPT, 1, key)
+                    pipe.eval(_READ_RETAINED_BOUNDS_SCRIPT, 1, key, stream_id, _XREAD_COUNT)
                 pipe.xread({key: stream_id}, count=_XREAD_COUNT)
                 return await pipe.execute()
 
@@ -895,6 +908,14 @@ class RedisStreamBridge(StreamBridge):
         self._bounds_script_loaded = True
         if not bounds:
             return None, None, False, response
+        if len(bounds) == 2:
+            size, ended = bounds
+            if size and response and len(response[0][1]) == size:
+                # XREAD is exclusive. Seeing the entire window proves that
+                # the cursor precedes it, and the batch supplies both gap IDs.
+                entries = response[0][1]
+                return self._decode(entries[0][0]), self._decode(entries[-1][0]), bool(ended), response
+            return stream_id, stream_id, bool(ended), response
         earliest, latest, ended = bounds
         return self._decode(earliest), self._decode(latest), bool(ended), response
 
