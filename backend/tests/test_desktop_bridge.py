@@ -141,6 +141,45 @@ async def test_initialize_with_sse_events(bridge_module, prefix, status):
             assert response.json()["result"]["protocolVersion"] == "2025-03-26"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ping_prefix", "return_error"),
+    [
+        ("\ufeffdata: ", False),
+        ("multiline", False),
+        ("data: ", True),
+    ],
+    ids=["bom-ping-then-result", "multiline-ping-then-result", "ping-then-error"],
+)
+async def test_sse_skips_same_id_server_request_until_response(bridge_module, ping_prefix, return_error):
+    class PingBeforeReplyDriver(FakeDriver):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            reply = super().__call__(request)
+            req = json.loads(request.content)
+            if req["method"] != "tools/call":
+                return reply
+            upstream_id = req["id"]
+            ping = {"jsonrpc": "2.0", "id": upstream_id, "method": "ping"}
+            if ping_prefix == "multiline":
+                ping_event = "".join(f"data: {line}\r\n" for line in json.dumps(ping, indent=2).splitlines()) + "\r\n"
+            else:
+                ping_event = f"{ping_prefix}{json.dumps(ping)}\r\n\r\n"
+            final = {"jsonrpc": "2.0", "id": upstream_id, "error": {"code": -32000, "message": "driver busy"}} if return_error else reply.json()
+            reply_event = "".join(f"data: {line}\r\n" for line in json.dumps(final, indent=2).splitlines()) + "\r\n"
+            return httpx.Response(200, text=ping_event + reply_event, headers={"content-type": "text/event-stream"})
+
+    async with _client(bridge_module, PingBeforeReplyDriver()) as client:
+        response = await _rpc(client, "tools/call", {"name": "list_windows", "arguments": {}}, request_id=42)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["id"] == 42
+        assert "method" not in payload
+        if return_error:
+            assert payload["error"] == {"code": -32000, "message": "driver busy"}
+        else:
+            assert payload["result"]["structuredContent"]["windows"][0]["window_id"] == 7
+
+
 def test_settings_refuse_an_unsafe_bridge(bridge_module):
     with pytest.raises(bridge_module.BridgeConfigError, match="at least 32"):
         bridge_module.BridgeSettings(token="short")

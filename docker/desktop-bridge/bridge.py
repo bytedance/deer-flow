@@ -173,7 +173,7 @@ def _parse_upstream_body(response: httpx.Response, request_id: int) -> dict[str,
                 if not payload_text:
                     continue
                 candidate = json.loads(payload_text)
-                if isinstance(candidate, dict) and candidate.get("id") == request_id:
+                if _is_matching_response(candidate, request_id):
                     return candidate
             raise UpstreamError("no matching event")
         payload = response.json()
@@ -186,6 +186,10 @@ def _parse_upstream_body(response: httpx.Response, request_id: int) -> dict[str,
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_matching_response(candidate: Any, request_id: int) -> bool:
+    return isinstance(candidate, dict) and _is_int(candidate.get("id")) and candidate["id"] == request_id and "method" not in candidate and ("result" in candidate or "error" in candidate)
 
 
 class Bridge:
