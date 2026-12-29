@@ -121,7 +121,11 @@ Manual compaction also returns HTTP 409 when execution is pending or the checkpo
 
 While a reply is streaming and the header total is enabled, the visible chat checks the Gateway every five seconds for thread usage, including sub-agent usage already reported to the parent run. A sub-agent card can update before that usage reaches the thread total.
 
-When streaming ends or you stop the reply, the header and its menu return to settled usage. A follow-up read checks for a late update. If it fails, an earlier successful read can still supply the total. A tracked total can decrease to zero when a refresh covers the runs seen while streaming. A pending reply may be missing even from the live count. If the live total stayed at zero, the completed count must also advance beyond the count cached when streaming began, or beyond the first live count if there was no history. The header remembers that correction across navigation while the thread stays cached. A new stream or an increase in the settled run count ends that confirmation. Without that confirmation, if the only cached total is zero, the header and menu show usage from visible messages.
+When streaming ends or you stop the reply, the header and its menu return to settled usage. A follow-up read checks for a late update. After Stop, this check still runs if you start another reply right away. If a refresh fails, an earlier successful read can still supply the total.
+
+A pending reply can be missing from the live count. Before replacing usage from visible messages with zero, the header checks that the refresh covers the runs seen while streaming. If the live total stayed at zero, the completed count must also exceed the highest count already seen before the turn, or the first live count when there was no history.
+
+Leaving a thread discards unfinished checks. A confirmed zero survives navigation while the thread stays cached, until a new stream starts or the settled run count increases. Without confirmation, a cached zero falls back to usage from visible messages.
 
 If `run_events.track_token_usage` is off, the Gateway marks active snapshots with `active_usage_tracked: false`. The header keeps using settled usage plus visible in-flight usage, or visible messages alone when no settled usage is available.
 

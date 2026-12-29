@@ -858,6 +858,178 @@ test("a partial zero can be confirmed later, even after remounting", async () =>
   await view.checkMenu(0);
 });
 
+test.each([
+  "partial",
+  "failed",
+  "streaming",
+  "before deadline",
+  "same page",
+  "untracked",
+])("unconfirmed tracking belongs to the observed page (%s)", async (mode) => {
+  const view = mountUsage();
+  view.first.reply(0, 200, undefined, "A", 0);
+  view.active().reply(0, 200, mode !== "untracked");
+  await view.tick();
+  if (mode !== "streaming") {
+    view.notify();
+    view.update(false);
+    const status = mode === "failed" ? 503 : 200;
+    view.latest().reply(0, status);
+    await view.tick();
+    if (mode !== "before deadline") {
+      await view.tick(view.delay);
+      view.latest().reply(0, status);
+      await view.tick();
+    }
+    view.check(68);
+  }
+  if (mode === "same page" || mode === "untracked") {
+    view.remount();
+    void view.refetch();
+  } else {
+    view.switchTo("B");
+    view.latest().reply(0);
+    await view.tick();
+    view.switchTo("A");
+  }
+  const read = view.latest();
+  read.reply(0, 200, undefined, "A", 2);
+  await view.tick(view.delay);
+  const expected = mode === "same page" ? 0 : 68;
+  view.check(expected);
+  await view.checkMenu(expected);
+  expect(view.latest()).toBe(read);
+});
+
+test.each([2, 3])(
+  "a smaller manual read cannot erase settled history (%i runs)",
+  async (runs) => {
+    const view = mountUsage(false);
+    view.update(false);
+    view.first.reply(0, 200, undefined, "A", 2);
+    await view.tick();
+    void view.refetch();
+    view.latest().reply(0, 200, undefined, "A", 1);
+    await view.tick();
+    view.update(true);
+    view.active().reply(0, 200, true, "A", 2);
+    await view.tick();
+    (await view.finish()).reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    view.check(runs === 2 ? 68 : 0);
+    await view.checkMenu(runs === 2 ? 68 : 0);
+  },
+);
+
+test.each(["pending", "smaller", "progress", "navigation"])(
+  "a partial zero advances the next turn's baseline (%s)",
+  async (mode) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", 0);
+    view.active().reply(0, 200, true);
+    await view.tick();
+    view.notify();
+    view.update(false);
+    view.latest().reply(0);
+    await view.tick(view.delay);
+    view.latest().reply(0, 200, undefined, "A", mode === "smaller" ? 0 : 1);
+    await view.tick();
+    view.check(68);
+    if (mode === "navigation") {
+      view.switchTo("B");
+      view.switchTo("A");
+      view.latest().reply(null, 503);
+      await view.tick();
+    }
+    view.update(true);
+    const runs = mode === "progress" ? 2 : 1;
+    view.active().reply(0, 200, true, "A", runs);
+    await view.tick();
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", runs);
+    await view.tick();
+    const expected = runs === 2 ? 0 : 68;
+    view.check(expected);
+    await view.tick(view.delay);
+    view.latest().reply(null, 503);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+  },
+);
+
+test.each([
+  ["same", 1, 68],
+  ["same", 2, 0],
+  ["foreign", 1, 0],
+  ["evicted", 1, 0],
+] as const)(
+  "a stopped run settling during a restart cannot prove the new turn (%s, %i runs)",
+  async (source, runs, expected) => {
+    const view = mountUsage();
+    view.first.reply(0, 200, undefined, "A", 0);
+    view.active().reply(0, 200, true, source === "foreign" ? "B" : "A", 1);
+    await view.tick();
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", 0);
+    await view.tick(500);
+    if (source === "evicted") {
+      view.switchTo("B");
+      view.client.removeQueries({ queryKey: view.queryKey });
+      view.switchTo("A");
+      view.latest().reply(0, 200, undefined, "A", 0);
+      await view.tick();
+    }
+    view.update(true);
+    view.active().reply(0, 200, true, "A", 1);
+    await view.tick(view.delay - 500);
+    if (source !== "evicted") {
+      expect(view.reads()).toHaveLength(3);
+      view.latest().reply(0, 200, undefined, "A", 1);
+      await view.tick();
+    }
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", runs);
+    await view.tick(view.delay);
+    view.latest().reply(null, 503);
+    await view.tick();
+    view.check(expected);
+    await view.checkMenu(expected);
+  },
+);
+
+test.each(["off", "live", "EOF first", "next EOF"])(
+  "a Stop follow-up survives an immediate restart (%s)",
+  async (mode) => {
+    const visible = mode !== "off";
+    const view = mountUsage(visible);
+    view.first.reply(100);
+    await view.tick();
+    if (mode === "EOF first") view.update(false);
+    await view.stop();
+    view.update(false, visible);
+    view.latest().reply(100);
+    await view.tick(500);
+    view.update(true, visible);
+    if (visible) view.check(111);
+    if (mode === "next EOF") view.update(false);
+    await view.tick(view.delay - 501);
+    expect(view.reads()).toHaveLength(2);
+    await view.tick();
+    expect(view.reads()).toHaveLength(3);
+    view.latest().reply(144);
+    await view.tick();
+    const expected = mode === "next EOF" ? 144 : 155;
+    if (visible) view.check(expected);
+    await view.checkMenu(expected);
+    await view.tick(500);
+    expect(view.reads()).toHaveLength(mode === "next EOF" ? 4 : 3);
+  },
+);
+
 test.each(["leave", "restart"] as const)(
   "retiring a settled view before the deadline cancels the refresh (%s)",
   async (action) => {

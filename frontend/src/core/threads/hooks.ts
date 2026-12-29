@@ -2096,7 +2096,9 @@ function usageQuery(client: QueryClient, threadId: string | undefined) {
 // The query owns overlapping requests, even across changes of observer.
 type UsageReads = {
   pending: Set<AbortController>;
-  stream?: { history?: number; polled: boolean };
+  pages: number;
+  observedRuns?: number;
+  stream?: { history?: number; polled: boolean; stopped?: boolean };
   coverage?: {
     baseline: number;
     runs: number;
@@ -2104,7 +2106,8 @@ type UsageReads = {
     settledRuns?: number;
   };
   zeros?: WeakSet<object>;
-  timer?: ReturnType<typeof setTimeout>;
+  eofTimer?: ReturnType<typeof setTimeout>;
+  stopTimer?: ReturnType<typeof setTimeout>;
   nextRead: number;
   contextRead: number;
 };
@@ -2114,7 +2117,7 @@ const usageReads = new WeakMap<Query, UsageReads>();
 function readsFor(query: Query): UsageReads {
   let reads = usageReads.get(query);
   if (!reads) {
-    reads = { pending: new Set(), nextRead: 0, contextRead: 0 };
+    reads = { pending: new Set(), pages: 0, nextRead: 0, contextRead: 0 };
     usageReads.set(query, reads);
   }
   return reads;
@@ -2137,6 +2140,11 @@ async function readSettledUsage(
   if (usage && usage.thread_id !== threadId)
     throw new Error("Mismatched thread usage");
   if (!usage || !reads || signal.aborted) return usage;
+  // Even a partial settlement can advance the next turn's baseline.
+  // Keep the current turn's starting count fixed across manual refreshes.
+  const runs = usage.total_runs;
+  if (Number.isSafeInteger(runs) && runs >= 0)
+    reads.observedRuns = Math.max(reads.observedRuns ?? 0, runs);
   const previous = query?.state.data as
     | ThreadTokenUsageResponse
     | null
@@ -2156,7 +2164,6 @@ async function readSettledUsage(
       : Math.max(coverage.runs, coverage.baseline + 1);
     // A later idle read may include another reply the header never saw.
     // Bind evidence to the first covering settlement, even if nonzero.
-    const runs = usage.total_runs;
     if (Number.isSafeInteger(runs) && runs >= minimum) {
       coverage.settledRuns ??= runs;
       if (runs > coverage.settledRuns) reads.coverage = undefined;
@@ -2270,16 +2277,24 @@ async function refreshSettledUsage(
   }
 }
 
-// Stop and EOF share the query's deadline. Remounting the indicator
-// must not cancel it while the page still observes the settled query.
-function scheduleFinalRefresh(client: QueryClient, threadId: string) {
+// Stop owns the deadline for a cancelled turn. A subsequent stream can
+// retire an EOF-only refresh, but still needs the stopped run's total.
+function scheduleFinalRefresh(
+  client: QueryClient,
+  threadId: string,
+  source: "stop" | "eof",
+) {
   const query = usageQuery(client, threadId);
   if (!query) return;
   startSettlement(query);
   const reads = readsFor(query);
-  clearTimeout(reads.timer);
-  reads.timer = setTimeout(() => {
-    reads.timer = undefined;
+  if (source === "stop" && reads.stream) reads.stream.stopped = true;
+  if (source === "eof" && reads.stream?.stopped) return;
+  const timer = source === "stop" ? "stopTimer" : "eofTimer";
+  clearTimeout(reads.eofTimer);
+  if (source === "stop") clearTimeout(reads.stopTimer);
+  reads[timer] = setTimeout(() => {
+    reads[timer] = undefined;
     if (query.isActive() && usageQuery(client, threadId) === query)
       void refreshSettledUsage(client, threadId, "final");
   }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
@@ -2296,7 +2311,7 @@ export async function stopThreadAndInvalidateCaches(
   } finally {
     invalidateStoppedThreadCaches(queryClient, threadId, isMock);
     if (!isMock) {
-      if (threadId) scheduleFinalRefresh(queryClient, threadId);
+      if (threadId) scheduleFinalRefresh(queryClient, threadId, "stop");
       globalThis.setTimeout(() => {
         invalidateStoppedThreadViews(queryClient, threadId, false);
       }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
@@ -5104,6 +5119,26 @@ export function useThreadTokenUsage(
     placeholderData: (previous) =>
       retainThreadTokenUsagePlaceholder(previous, threadId),
   });
+  // The page owns the observation window, even if its indicator remounts.
+  // Once everyone leaves, only a previously confirmed zero can be reused.
+  useEffect(() => {
+    if (!threadId || !enabled) return;
+    const query = usageQuery(client, threadId);
+    if (!query) return;
+    const reads = readsFor(query);
+    reads.pages++;
+    return () => {
+      if (--reads.pages) return;
+      clearTimeout(reads.eofTimer);
+      clearTimeout(reads.stopTimer);
+      reads.stream = undefined;
+      const data = query.state.data;
+      if (!data || typeof data !== "object" || !reads.zeros?.has(data)) {
+        reads.coverage = undefined;
+        reads.zeros = undefined;
+      }
+    };
+  }, [client, enabled, threadId]);
   return {
     data,
     // Opening the context ring must not cancel a pending settlement.
@@ -5159,20 +5194,24 @@ export function useActiveThreadTokenUsage(
     if (!query) return;
     const reads = readsFor(query);
     if (!streaming) {
-      if (reads.stream?.polled) scheduleFinalRefresh(queryClient, threadId);
+      if (reads.stream?.polled)
+        scheduleFinalRefresh(queryClient, threadId, "eof");
       reads.stream = undefined;
       return;
     }
     // Remounting the indicator during the same stream is not a new turn.
     if (!reads.stream) {
       // A manual refresh may already include this turn by the time the
-      // first poll resolves. Only the pre-stream count is history.
+      // first poll resolves. Freeze the count before accepting live data.
       const cached = query.state.data as
         | ThreadTokenUsageResponse
         | null
         | undefined;
-      reads.stream = { history: cached?.total_runs, polled: false };
-      clearTimeout(reads.timer);
+      reads.stream = {
+        history: reads.observedRuns ?? cached?.total_runs,
+        polled: false,
+      };
+      clearTimeout(reads.eofTimer);
       reads.zeros = undefined;
       reads.coverage = undefined;
     }
@@ -5185,6 +5224,9 @@ export function useActiveThreadTokenUsage(
     }
     const { runs, tokens } = active.data;
     if (!Number.isSafeInteger(runs) || runs < 0) return;
+    // A stopped run can enter the settled count after the next turn
+    // starts. It was already visible here, so it belongs to history then.
+    reads.observedRuns = Math.max(reads.observedRuns ?? 0, runs);
     const coverage = (reads.coverage ??= {
       // On a cold start the first poll itself is our only baseline.
       baseline: reads.stream.history ?? runs,
