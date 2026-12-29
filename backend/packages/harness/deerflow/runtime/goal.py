@@ -48,6 +48,8 @@ MAX_GOAL_CONVERSATION_CHARS = 12000
 MAX_GOAL_CONVERSATION_MESSAGES = 30
 MAX_GOAL_TOOL_VALUE_CHARS = 200
 MAX_GOAL_TOOL_STEP_CHARS = 600
+# Keep enough of a long report to identify the work even when its checklist is large.
+_MIN_TASK_REPORT_CHARS = 100
 MAX_GOAL_REQUEST_CHARS = 2000
 # Evidence line for a user's answer to a Human Input Card; unlike "User: " lines it is not a request.
 GOAL_CARD_ANSWER_PREFIX = "User (Human Input Card answer): "
@@ -291,6 +293,35 @@ def _one_line(value: Any) -> str:
     return _truncate(" ".join(str(value).split()), MAX_GOAL_TOOL_VALUE_CHARS)
 
 
+def _shorten_checked_task(message: Any, text: str) -> str:
+    """Make room for existing task checks without enlarging the escaped evidence line."""
+    from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
+    from deerflow.subagents.acceptance_checks import visible_acceptance_sections
+    from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_STATUS_KEY
+
+    attrs = _additional_kwargs(message)
+    if attrs.get(SUBAGENT_STATUS_KEY) != "completed" or TOOL_TRANSFORMS_KEY in attrs:
+        return text
+    sections = visible_acceptance_sections(text, attrs.get(SUBAGENT_ACCEPTANCE_VERDICT_KEY))
+    if sections is None:
+        return text
+
+    report, checklist, compact = sections
+    escaped_budget = len(_json_inline(text[:MAX_GOAL_TOOL_STEP_CHARS]))
+    marker = " ... [shortened] ... "
+    minimum = min(len(report), _MIN_TASK_REPORT_CHARS)
+    for tail in (checklist, compact):
+        keep = min(len(report), MAX_GOAL_TOOL_STEP_CHARS - len(marker) - len(tail))
+        if keep < minimum:
+            continue
+        # Each character removed saves at least one character after JSON escaping.
+        overflow = len(_json_inline(report[:keep] + marker + tail)) - escaped_budget
+        keep -= max(0, overflow)
+        if keep >= minimum:
+            return report[:keep] + marker + tail
+    return text
+
+
 def _format_tool_call(call: dict[str, Any]) -> str:
     args = _json_inline(_shorten_tool_value(call.get("args") or {}))
     return "Assistant tool call: " + _truncate(f"{_one_line(call.get('name') or 'tool')} {args}", MAX_GOAL_TOOL_STEP_CHARS)
@@ -300,6 +331,8 @@ def _format_tool_result(message: Any, call_name: str | None) -> str:
     name = _one_line(_message_field(message, "name") or call_name or "tool")
     label = f"{name}, error" if _message_field(message, "status") == "error" else name
     text = message_to_text(message)
+    if len(text) > MAX_GOAL_TOOL_STEP_CHARS and call_name == "task" and _message_field(message, "name") == "task" and _message_field(message, "status") != "error":
+        text = _shorten_checked_task(message, text)
     # JSON-escaped so line breaks stay visible: one name per line must not read as one line of names.
     shown = _json_inline(text[:MAX_GOAL_TOOL_STEP_CHARS])
     if len(text) > MAX_GOAL_TOOL_STEP_CHARS:

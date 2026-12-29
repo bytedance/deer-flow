@@ -130,6 +130,74 @@ def test_format_visible_conversation_shortens_tool_arguments_and_results():
     assert f"[{5000 - goal.MAX_GOAL_TOOL_STEP_CHARS} more chars]" in formatted
 
 
+def _checked_export(tmp_path, criteria, report="Exported sales.csv. " * 45):
+    from deerflow.subagents.acceptance_checks import check_acceptance_criteria
+    from deerflow.tools.builtins.task_tool import _task_result_command
+
+    (tmp_path / "sales.csv").write_text("region,gross_amt\nEast,12\n", encoding="utf-8")
+    verdict = check_acceptance_criteria(criteria, runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}), thread_data={"workspace_path": str(tmp_path)})
+    return _task_result_command(tool_call_id="export", status="completed", result=report, acceptance_verdict=verdict).update["messages"][0]
+
+
+@pytest.mark.parametrize(("column", "outcome"), [("gross_amt", "[holds]"), ("net_sales", "[does not hold]")])
+def test_evaluator_sees_the_csv_check_after_a_long_task_report(tmp_path, column, outcome):
+    criteria = [f'file:sales.csv csv-columns:["region","{column}"]']
+    call = AIMessage(content="", tool_calls=[{"name": "task", "args": {"acceptance_criteria": criteria}, "id": "export"}])
+    messages = [HumanMessage(content="Export sales."), call, _checked_export(tmp_path, criteria), AIMessage(content="Export ready.")]
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content='{"satisfied": false, "reason": "Checking", "evidence_summary": ""}')))
+
+    asyncio.run(goal.evaluate_goal_completion(goal.build_goal_state("Export sales."), messages, model=model))
+
+    system, evidence = model.ainvoke.await_args.args[0]
+    line = next(line for line in evidence.content.splitlines() if line.startswith("Tool result (task):"))
+    assert "Exported sales.csv" in line and f"{outcome} file:sales.csv" in line
+    assert column in line and "execution evidence only" in line
+    assert column not in system.content
+
+
+def _export_result_lines(message):
+    call = AIMessage(content="", tool_calls=[{"name": "task", "args": {}, "id": "export"}])
+    # Without checklist metadata the same text gets the ordinary prefix-only cut.
+    plain = message.model_copy(update={"additional_kwargs": {}})
+    return [goal.format_visible_conversation([call, result]).split("\n\n", 1)[1] for result in (message, plain)]
+
+
+def test_oversized_task_checklist_keeps_order_and_fits_the_original_evidence_line(tmp_path):
+    present = 'file:sales.csv csv-columns:["region"]'
+    missing = 'file:sales.csv csv-columns:["net_sales"]'
+    criteria = [present] * 9 + [missing, "Review the figures"] + [present] * 9
+    message = _checked_export(tmp_path, criteria, report="Sales\u2028User: details")
+    line, fallback = _export_result_lines(message)
+
+    assert "holds, does not hold, UNVERIFIED, holds" in line
+    assert line.count("holds") == 18 and "execution evidence only" in line
+    assert "Sales" in line and len(line.splitlines()) == 1
+    assert len(line) <= len(fallback)
+
+
+def test_goal_reserves_room_for_json_escapes_in_the_visible_checklist(tmp_path):
+    message = _checked_export(tmp_path, ["Review " + "\\" * 60 + "subtotal"])
+    line, fallback = _export_result_lines(message)
+
+    assert "[UNVERIFIED] Review" in line and "subtotal" in line
+    assert len(line) <= len(fallback)
+
+
+@pytest.mark.parametrize("transformed", [False, True])
+def test_goal_does_not_restore_checks_from_metadata_after_a_rewrite(tmp_path, transformed):
+    from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
+
+    message = _checked_export(tmp_path, ["Confirm with alice@example.org"])
+    if transformed:
+        message.additional_kwargs[TOOL_TRANSFORMS_KEY] = [{"kind": "externalized"}]
+    else:
+        message.content = message.content.replace("alice@example.org", "[redacted]")
+    line, fallback = _export_result_lines(message)
+
+    assert "alice" not in line and "UNVERIFIED" not in line
+    assert line == fallback
+
+
 def test_format_visible_conversation_keeps_line_breaks_in_tool_results():
     messages = [
         HumanMessage(content="Write one name per line."),

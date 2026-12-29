@@ -20,6 +20,7 @@ After each Gateway-backed run, DeerFlow evaluates the visible conversation, incl
 Each automatic continuation starts a new turn. If that turn ends with only a direct tool result, an earlier assistant reply cannot trigger another continuation.
 
 The evaluator keeps recent work and the latest user request within a fixed evidence budget, using spare room to retain more of long user input.
+When a long subagent report ends with its original acceptance checklist, the evaluator keeps the checks alongside an excerpt of the report. If the checklist is too long, it keeps the outcomes in checklist order. These checks describe what ran or was verified. They do not establish that the subagent's claims are correct.
 If a normally completed evaluator response has an invalid verdict format, DeerFlow evaluates the same evidence once more unless you cancel or change the thread. Both calls are counted; a second failure stops automatic continuation without repeating the task or its tools.
 
 For tool-using turns, successful operation results drive the no-progress count: changing only reply wording or a sandbox tool's UI explanation does not reset it, while newly observed work can keep it going. Text-only turns keep their reply-based check. An unmet goal still stops automatic continuation after a token or loop-detection hard stop, or when the run reaches its step limit, and stays active for a later user turn.
