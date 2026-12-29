@@ -1173,6 +1173,31 @@ function approvalRequests(): HitlApprovalRequest[] {
   ];
 }
 
+it("offers only rejection when the worker recovers a checkpoint approval", async () => {
+  const threadId = "coord-worker-review";
+  const item = task(threadId, false, "running");
+  const [request] = approvalRequests();
+  mocks.approvalRequests = [request!];
+  item.waiting_for_input = true;
+  item.execution = {
+    id: "recovered",
+    run_id: "retry",
+    status: "waiting_for_input",
+    pause_kind: "interrupt",
+    pending_input: {
+      kind: "hitl_approval",
+      request: { ...request!, allowed_decisions: ["reject"] },
+    },
+  };
+  mocks.fetch.mockResolvedValueOnce(Response.json(item));
+  showChat(threadId);
+  await screen.findByRole("link", { name: "Back to parent conversation" });
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Reject" }).disabled,
+  ).toBe(false);
+});
+
 it("keeps approvals read-only until the lookup confirms an authorized worker", async () => {
   const threadId = "coord-worker-review";
   const item = task(threadId, false, "running");
