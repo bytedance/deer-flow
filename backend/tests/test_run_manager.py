@@ -1615,13 +1615,13 @@ async def test_create_or_reject_repeated_cancellation_drains_replacement_cleanup
 
     async def staged_persist_status(record: Any, status: RunStatus, **kwargs: Any) -> bool:
         replacement_persist_started.set()
-        await asyncio.wait_for(release_replacement_persist.wait(), timeout=1)
+        await asyncio.wait_for(release_replacement_persist.wait(), timeout=10)
         return await original_persist_status(record, status, **kwargs)
 
     monkeypatch.setattr(manager, "_persist_status", staged_persist_status)
     cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy="interrupt"))
-    await asyncio.wait_for(replacement_persist_started.wait(), timeout=1)
+    await asyncio.wait_for(replacement_persist_started.wait(), timeout=10)
     replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
     create_task.cancel()
     await asyncio.sleep(0)

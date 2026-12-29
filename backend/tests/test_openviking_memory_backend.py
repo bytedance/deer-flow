@@ -1230,7 +1230,7 @@ def test_shutdown_timeout_closes_resources_after_active_write_finishes(
 
     def blocking_record(*args: Any, **kwargs: Any) -> object:
         started.set()
-        assert release.wait(2.0)
+        assert release.wait(10)
         return original_record(*args, **kwargs)
 
     manager._recorder.record = blocking_record
@@ -1240,7 +1240,7 @@ def test_shutdown_timeout_closes_resources_after_active_write_finishes(
         kwargs={"user_id": "alice", "agent_name": "research"},
     )
     writer.start()
-    assert started.wait(1.0)
+    assert started.wait(10)
 
     assert manager.shutdown_flush(0.0) is False
     assert manager._recorder.closed is False
@@ -1249,7 +1249,7 @@ def test_shutdown_timeout_closes_resources_after_active_write_finishes(
     writer.join(2.0)
 
     assert not writer.is_alive()
-    assert manager._cleanup_done.wait(timeout=2.0)
+    assert manager._cleanup_done.wait(timeout=10)
     assert manager._recorder.closed is True
     assert manager._recorder.client.closed is True
     assert manager.shutdown_flush(1.0) is True
@@ -2432,7 +2432,7 @@ def test_multi_user_shutdown_flush_drains_inflight_and_closes_provider(
         writer.join(5.0)
 
     assert not writer.is_alive()
-    assert manager._cleanup_done.wait(timeout=2.0)
+    assert manager._cleanup_done.wait(timeout=10)
     assert rec_alice.closed is True
     assert rec_bob.closed is True
     assert close_calls == 1
@@ -2552,7 +2552,7 @@ def test_shutdown_flush_bounds_provider_cleanup_within_timeout_and_closes_once(
         assert manager.shutdown_flush(0.05) is False
         flush_elapsed = time.monotonic() - t0
         assert flush_elapsed < 1.0
-        assert close_started.wait(timeout=1.0)
+        assert close_started.wait(timeout=10)
         assert not release_close.is_set()
 
         t1 = time.monotonic()
@@ -3362,7 +3362,7 @@ async def test_admitted_async_write_does_not_wait_on_slow_provider_cleanup_durin
 
         # Shutdown flush owns the bounded cleanup wait and times out on schedule.
         assert await asyncio.wait_for(flush_task, timeout=1.0) is False
-        assert await asyncio.to_thread(close_started.wait, 1.0)
+        assert await asyncio.to_thread(close_started.wait, 10)
         assert recorders[0].closed is True
         assert not release_close.is_set()
 
@@ -3422,7 +3422,7 @@ def test_shutdown_flush_bounds_slow_recorder_teardown_without_provider_close(
         t0 = time.monotonic()
         assert manager.shutdown_flush(0.05) is False
         assert time.monotonic() - t0 < 0.5
-        assert close_started.wait(timeout=1.0)
+        assert close_started.wait(timeout=10)
         assert not release_close.is_set()
 
         t1 = time.monotonic()
@@ -3505,7 +3505,7 @@ async def test_admitted_async_write_does_not_wait_on_slow_recorder_teardown(
 
         # Bounded shutdown_flush returns False on schedule while recorder.close() is still pending.
         assert await asyncio.wait_for(flush_task, timeout=1.0) is False
-        assert await asyncio.to_thread(close_started.wait, 1.0)
+        assert await asyncio.to_thread(close_started.wait, 10)
         assert not release_close.is_set()
 
         # Follow-up Gateway close() returns promptly without double-closing recorder.

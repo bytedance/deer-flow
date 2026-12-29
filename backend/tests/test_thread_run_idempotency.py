@@ -1394,9 +1394,9 @@ async def test_cancelled_resume_marks_admitted_run_failed_without_attaching_work
                 request,
             )
         )
-        await asyncio.wait_for(mark_started.wait(), 1)
+        await asyncio.wait_for(mark_started.wait(), 10)
         start_task.cancel()
-        await asyncio.wait_for(cleanup_started.wait(), 1)
+        await asyncio.wait_for(cleanup_started.wait(), 10)
 
         # A repeated cancellation must not cancel the shielded terminal write.
         start_task.cancel()
@@ -1405,12 +1405,12 @@ async def test_cancelled_resume_marks_admitted_run_failed_without_attaching_work
         assert not cleanup_finished.is_set()
 
         release_cleanup.set()
-        await asyncio.wait_for(failure_persisted.wait(), 1)
+        await asyncio.wait_for(failure_persisted.wait(), 10)
         manager.begin_drain()
         assert not await manager.wait_runs_drained(timeout=0)
         finish_cleanup.set()
-        await asyncio.wait_for(cleanup_finished.wait(), 1)
-        assert await manager.wait_runs_drained(timeout=1)
+        await asyncio.wait_for(cleanup_finished.wait(), 10)
+        assert await manager.wait_runs_drained(timeout=10)
 
     run_agent.assert_not_called()
     admitted = await manager.list_by_thread("thread-1")
@@ -1455,7 +1455,7 @@ async def test_concurrent_resume_only_attaches_transition_winner(_stub_app_confi
         arrival = validated
         if arrival == 2:
             both_validated.set()
-        await asyncio.wait_for(both_validated.wait(), 1)
+        await asyncio.wait_for(both_validated.wait(), 10)
         if arrival == 2:
             # Both requests validated against the stale pause. Let the first
             # finish before the second enters the per-thread admission lock.

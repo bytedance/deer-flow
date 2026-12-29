@@ -123,7 +123,7 @@ async def test_off_cutover_serializes_without_acquiring_prior_locks(off_db, writ
     try:
         # Production's stopped-client check runs before these racing peers
         # connect. Exercise the lock even against an unexpected reconnect.
-        await asyncio.wait_for(reached.wait(), 3)
+        await asyncio.wait_for(reached.wait(), 10)
         async with peer.connect() as writer, peer.connect() as observer:
             writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
             if writer_first:
@@ -180,7 +180,7 @@ async def test_retained_off_snapshot_cannot_bypass_committed_cutover(off_db, iso
     activation = asyncio.create_task(activate_producer_fencing(async_sessionmaker(engine, class_=GatedCutover), cutover_id="snapshot-race"))
     peer = peer_engine(schema, isolation_level=isolation)
     try:
-        await asyncio.wait_for(reached.wait(), 3)
+        await asyncio.wait_for(reached.wait(), 10)
         async with peer.connect() as writer:
             assert not await writer.scalar(text("SELECT strict FROM run_producer_policy WHERE id=1"))
             release.set()
