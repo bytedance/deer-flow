@@ -546,6 +546,65 @@ async def test_sdk_task_uses_process_config(standalone_mcp_config, direct_mcp_ta
 
 
 @pytest.mark.no_auto_user
+@pytest.mark.parametrize("factory", ["lead", "sdk"])
+@pytest.mark.parametrize("primary", ["omitted", None, "desk"])
+@pytest.mark.parametrize("secondary", ["omitted", None, "other"])
+def test_direct_task_uses_one_installation(tmp_path, monkeypatch, standalone_mcp_config, direct_mcp_task, real_subagents, owner_catalog, discovery_session, factory, primary, secondary):
+    """Observe the actual destination when two valid worker settings compete."""
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.subagents import SubagentRuntime
+
+    def server(name):
+        return {"type": "sse", "url": f"https://{name}.example", "tool_name_prefix": True, "capability": {"id": name}}
+
+    owner_catalog("alice", "alice", desk=server("desk"), other=server("other"))
+    child = build_single_tool_call_model(tool_name="desk_search", tool_args={})
+    child.responses[0].tool_calls.append({"name": "other_search", "args": {}, "id": "other", "type": "tool_call"})
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: child)
+    app = standalone_mcp_config
+    context = {"thread_id": "lookup", "user_id": "alice", "subagent_enabled": True}
+    config = {"configurable": {"thread_id": "lookup"}, "context": context}
+    if factory == "lead":
+        # The named override takes precedence over the worker definition.
+        worker = {"description": "Search", "system_prompt": "Search tickets"}
+        if secondary != "omitted":
+            worker["mcp_plugins"] = [secondary] if secondary else None
+        override = {} if primary == "omitted" else {"mcp_plugins": [primary] if primary else None}
+        app.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"tickets": override}, custom_agents={"tickets": worker})
+        directory = tmp_path / "users" / "alice" / "agents" / "demo"
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").write_text("name: demo\nmcp_plugins: []\n", encoding="utf-8")
+        (directory / "SOUL.md").write_text("Delegate.", encoding="utf-8")
+        context["agent_name"] = "demo"
+        lead = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "tickets"})
+        monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: lead)
+        graph = lead_agent_module.make_lead_agent(config)
+    else:
+        # The explicit SDK binding takes precedence over the request snapshot.
+        def snapshot(plugin):
+            host = app.model_copy(deep=True)
+            host.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": [plugin]}})
+            return host
+
+        runtime = None
+        if primary != "omitted":
+            runtime = SubagentRuntime(app_config=snapshot(primary) if primary else None)
+        if secondary != "omitted":
+            context["app_config"] = snapshot(secondary) if secondary else None
+        config["metadata"] = {"model_name": "safe-model", "mcp_plugins": []}
+        graph = create_deerflow_agent(direct_mcp_task[0], features=RuntimeFeatures(subagent=True), subagent_runtime=runtime)
+    result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+    (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+    assert receipt["subagent_status"] == "completed"
+    expected = next((name for name in (primary, secondary) if name in {"desk", "other"}), None)
+    assert discovery_session.sse_calls == ([("search", server(expected)["url"])] if expected else [])
+
+
+@pytest.mark.no_auto_user
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["recover", "excluded", "empty"])
 async def test_direct_task_retries_only_missing_selected_servers(monkeypatch, standalone_mcp_config, direct_mcp_task, owner_catalog, discovery_session, scenario):
