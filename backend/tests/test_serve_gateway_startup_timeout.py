@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -43,12 +44,20 @@ sh() {
         *uvicorn*)
             printf 'Gateway is still initializing\n' > logs/gateway.log
             touch "$TEST_STARTED"
+            exec >/dev/null 2>&1
+            while [ ! -f "$TEST_STOP" ]; do /bin/sleep 0.05; done
             ;;
     esac
 }
 nohup() { sh "$@"; }
 bash() {
-    if [ "$1" = ./scripts/wait-for-port.sh ] && [ "$2" != 8001 ]; then return 0; fi
+    if [ "$1" = ./scripts/wait-for-port.sh ]; then
+        printf '%s %s\n' "$2" "${5:-}" >> "$TEST_WAIT_ARGS"
+        if [ "$2" != 8001 ]; then
+            touch "$TEST_STOP"
+            return 0
+        fi
+    fi
     command "$TEST_BASH" "$@"
 }
 export -f lsof sleep ss netstat powershell.exe
@@ -76,6 +85,8 @@ def _run_launcher(tmp_path: Path, *, timeout: str | None, ready_at: int = 145, a
         TEST_CLOCK=(tmp_path / "clock").as_posix(),
         TEST_STARTED=(tmp_path / "started").as_posix(),
         TEST_CLEANUP=(tmp_path / "cleanup").as_posix(),
+        TEST_WAIT_ARGS=(tmp_path / "wait-args").as_posix(),
+        TEST_STOP=(tmp_path / "stop").as_posix(),
         TEST_READY_AT=str(ready_at),
         DEER_FLOW_HOME=(tmp_path / "runtime").as_posix(),
         DEER_FLOW_PROJECT_ROOT=checkout.as_posix(),
@@ -86,16 +97,19 @@ def _run_launcher(tmp_path: Path, *, timeout: str | None, ready_at: int = 145, a
             (checkout / ".env").write_text(f"DEER_FLOW_GATEWAY_STARTUP_TIMEOUT={timeout}\n", encoding="utf-8", newline="\n")
         else:
             env["DEER_FLOW_GATEWAY_STARTUP_TIMEOUT"] = timeout
-    return subprocess.run(
-        [bash, "-c", _PRELUDE, "startup-timeout-test", (scripts / "serve.sh").as_posix(), "--skip-install", *args],
-        cwd=checkout,
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            [bash, "-c", _PRELUDE, "startup-timeout-test", (scripts / "serve.sh").as_posix(), "--skip-install", *args],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    finally:
+        (tmp_path / "stop").touch()
 
 
 @pytest.mark.parametrize("args", [("--dev",), ("--prod",), ("--dev", "--daemon")])
@@ -146,3 +160,55 @@ def test_invalid_gateway_timeout_does_not_block_stop(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "cleanup").exists()
     assert not (tmp_path / "started").exists()
+
+
+def test_frontend_wait_tracks_the_launched_process(tmp_path: Path) -> None:
+    result = _run_launcher(tmp_path, timeout="5", ready_at=0)
+    assert result.returncode == 0, result.stdout + result.stderr
+    waits = {
+        port: child_pid
+        for port, child_pid in (
+            line.split() for line in (tmp_path / "wait-args").read_text(encoding="utf-8").splitlines()
+        )
+    }
+    assert waits["8001"].isdigit()
+    assert waits["3000"].isdigit()
+    assert waits["2026"].isdigit()
+
+
+def test_wait_for_port_rejects_a_listener_when_the_watched_process_exited(tmp_path: Path) -> None:
+    bash = require_script_bash()
+    pid_file = tmp_path / "watched.pid"
+    env = os.environ.copy()
+    env["WATCHED_PID_FILE"] = pid_file.as_posix()
+    subprocess.run(
+        [bash, "-c", 'echo $$ > "$WATCHED_PID_FILE"'],
+        env=env,
+        check=True,
+    )
+    watched_pid = pid_file.read_text(encoding="utf-8").strip()
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        port = listener.getsockname()[1]
+        result = subprocess.run(
+            [
+                bash,
+                str(REPO_ROOT / "scripts" / "wait-for-port.sh"),
+                str(port),
+                "5",
+                "Frontend",
+                watched_pid,
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    finally:
+        listener.close()
+
+    assert result.returncode == 2, result.stdout + result.stderr

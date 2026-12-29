@@ -540,17 +540,24 @@ run_service() {
     else
         sh -c "$cmd" &
     fi
+    local child_pid=$!
 
-    bash ./scripts/wait-for-port.sh "$port" "$timeout" "$name" || {
+    local wait_status=0
+    bash ./scripts/wait-for-port.sh "$port" "$timeout" "$name" "$child_pid" || wait_status=$?
+    if [ "$wait_status" -ne 0 ]; then
         local logfile="logs/$(echo "$name" | tr '[:upper:]' '[:lower:]' | tr ' ' '-').log"
-        echo "✗ $name failed to start."
+        if [ "$wait_status" -eq 2 ]; then
+            echo "✗ $name exited before listening on port $port."
+        else
+            echo "✗ $name failed to start."
+        fi
         [ -f "$logfile" ] && tail -20 "$logfile"
         if [ "$name" = "Gateway" ]; then
             echo "  Check logs/gateway.log for startup errors. If Gateway is still initializing,"
             echo "  increase DEER_FLOW_GATEWAY_STARTUP_TIMEOUT (seconds; current: $GATEWAY_STARTUP_TIMEOUT)."
         fi
         cleanup 1
-    }
+    fi
     echo "✓ $name started on localhost:$port"
 }
 
