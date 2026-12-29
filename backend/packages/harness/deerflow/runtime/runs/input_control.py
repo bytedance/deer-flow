@@ -106,16 +106,9 @@ class RunInputControl:
                 return key
         return None
 
-    def child(self, call_id: str, dispatch_message_id: str | None = None) -> ChildInputGate:
-        if dispatch_message_id:
-            key: ChildKey = (dispatch_message_id, call_id)
-            if key in self.children and not self.children[key][0].closed:
-                return self.children[key][0]
-        else:
-            existing_key = self._find_child_key(call_id, only_open=True)
-            if existing_key is not None:
-                return self.children[existing_key][0]
-            key = call_id
+    def _reserve_child(self, key: ChildKey) -> ChildInputGate:
+        if key in self.children and not self.children[key][0].closed:
+            return self.children[key][0]
         # A provider can reuse a finished call's ID; no delivered steer holds the new work.
         self.interrupted_children.discard(key)
         gate = ChildInputGate(can_queue=not any(not old.resume.is_set() and not old.closed for old, _ in self.children.values()))
@@ -123,11 +116,23 @@ class RunInputControl:
         self.children[key] = (gate, None)
         return gate
 
+    def child(self, call_id: str, dispatch_message_id: str | None = None) -> ChildInputGate:
+        if dispatch_message_id:
+            return self._reserve_child((dispatch_message_id, call_id))
+        if call_id in self.children and not self.children[call_id][0].closed:
+            return self.children[call_id][0]
+        existing_key = self._find_child_key(call_id, only_open=True)
+        if existing_key is not None:
+            return self.children[existing_key][0]
+        return self._reserve_child(call_id)
+
     def bind_execution(self, call_id: str, execution_id: str, dispatch_message_id: str | None = None):
         if dispatch_message_id:
             key: ChildKey = (dispatch_message_id, call_id)
+        elif call_id in self.children and not self.children[call_id][0].closed:
+            key = call_id
         else:
-            key = self._find_child_key(call_id, only_open=True) or self._find_child_key(call_id) or call_id
+            key = self._find_child_key(call_id, only_open=True) or (call_id if call_id in self.children else None) or self._find_child_key(call_id) or call_id
         gate, _ = self.children[key]
         self.children[key] = (gate, execution_id)
 
@@ -201,7 +206,7 @@ class RunInputControl:
         self.finished_calls.discard(key)
         # Create the gate before scheduling: an immediately available input
         # can arrive before the tool handler reaches the native executor.
-        gate = self.child(call_id, dispatch_message_id=message_id)
+        gate = self._reserve_child(key)
         native = asyncio.create_task(handler(request))
         native.add_done_callback(lambda _: gate.close())
         self.tasks.add(native)

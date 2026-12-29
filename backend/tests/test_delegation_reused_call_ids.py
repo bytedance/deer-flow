@@ -16,10 +16,12 @@ from langchain.tools import ToolRuntime
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.message import add_messages
 
 from deerflow.agents.middlewares.delegation_ledger import extract_delegations
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.thread_state import ThreadState, merge_delegations
 from deerflow.runtime.runs.input_control import RunInputControl
@@ -369,6 +371,76 @@ async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids(
     finally:
         for release in releases.values():
             release.set()
+        await control.close()
+
+
+@pytest.mark.asyncio
+async def test_unscoped_reused_call_id_after_scoped_steer_keeps_distinct_pending_and_cancel_ids():
+    store = MemoryRunStore()
+    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
+    inputs = RunInputs(store, "run", "owner", "worker")
+    saver = InMemorySaver()
+    cancelled: list[ToolMessage] = []
+    control = RunInputControl(inputs, agent_runs=SimpleNamespace(), thread_id="thread", checkpointer=saver, on_result=cancelled.append)
+
+    entered = {1: asyncio.Event(), 2: asyncio.Event()}
+    release = asyncio.Event()
+    started = 0
+
+    @tool("task")
+    async def task(description: str, prompt: str, subagent_type: str) -> str:
+        """Long-running child kept open while both dispatches are steered."""
+        nonlocal started
+        started += 1
+        entered[started].set()
+        await release.wait()
+        return f"done {description}"
+
+    responses = [
+        AIMessage(content="", id="ai1", tool_calls=[_task_call(1, "call_0")]),
+        AIMessage(content="", id="", tool_calls=[_task_call(2, "call_0")]),
+        AIMessage(content="Waiting for both", id="ai3"),
+    ]
+    model = ScriptedModel(messages=iter(responses))
+    graph = create_agent(
+        model=model,
+        tools=[task],
+        middleware=[RunInputAdmissionMiddleware(), RunInputMiddleware()],
+        state_schema=ThreadState,
+        context_schema=dict,
+        checkpointer=saver,
+    )
+    config = {"configurable": {"thread_id": "thread"}}
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage("go", id="human-1")]}, config, context={INPUT_CONTEXT_KEY: control}))
+    try:
+        await asyncio.wait_for(entered[1].wait(), 5)
+        await inputs.submit("steer-1", "Start a second task", "steer")
+        await asyncio.wait_for(entered[2].wait(), 5)
+        await inputs.submit("steer-2", "Stop waiting on the second task too", "steer")
+
+        async with asyncio.timeout(5):
+            while True:
+                snapshot = await graph.aget_state(config)
+                if any(isinstance(msg, AIMessage) and msg.id == "ai3" for msg in snapshot.values.get("messages", [])):
+                    break
+                await asyncio.sleep(0.01)
+
+        pending = [msg for msg in snapshot.values["messages"] if isinstance(msg, ToolMessage) and msg.additional_kwargs.get("subagent_pending")]
+        assert len(pending) == 2
+        assert all(msg.id for msg in pending)
+        assert pending[0].id != pending[1].id
+
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await control.close()
+        assert len(cancelled) == 2
+        assert all(msg.id for msg in cancelled)
+        assert {msg.id for msg in cancelled} == {msg.id for msg in pending}
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
         await control.close()
 
 
