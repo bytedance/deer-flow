@@ -96,6 +96,24 @@ class UserScopedSkillStorage(LocalSkillStorage):
     # Per-user skill enabled state (CUSTOM / LEGACY only)
     # ------------------------------------------------------------------
 
+    def _load_skill_states_strict(self) -> dict[str, dict[str, bool]]:
+        """Read ``_skill_states.json`` without swallowing I/O or format errors.
+
+        Returns an empty dict only when the file genuinely does not exist. A
+        dangling symlink, unreadable file, invalid UTF-8/JSON payload, or
+        non-object root raises so access-control callers can fail closed.
+        """
+        try:
+            with open(self._skill_states_file, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            if self._skill_states_file.is_symlink():
+                raise
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("Skill states file must contain a JSON object")
+        return data
+
     def _read_skill_states(self) -> dict[str, dict[str, bool]]:
         """Read per-user skill enabled states from ``_skill_states.json``.
 
@@ -112,18 +130,26 @@ class UserScopedSkillStorage(LocalSkillStorage):
         named skill, where denying is the safe verdict.  The two are not in
         conflict; do not "align" them without deciding which side loses data.
         """
-        if not self._skill_states_file.exists():
-            return {}
         try:
-            with open(self._skill_states_file, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            return self._load_skill_states_strict()
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
             # A decode failure means the user's disabled set is discarded, and the
             # next toggle rewrites this file: keep the reason in the log.
             logger.warning("Failed to read skill states file %s: %s", self._skill_states_file, exc)
         return {}
+
+    def _get_skill_enabled_state_strict(self, skill_name: str) -> bool:
+        """Return the per-user enabled state, raising on unreadable or malformed state."""
+        states = self._load_skill_states_strict()
+        if skill_name not in states:
+            return True
+        entry = states[skill_name]
+        if not isinstance(entry, dict):
+            raise ValueError("Skill state entry must be a JSON object")
+        enabled = entry.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("Skill state 'enabled' field must be a boolean")
+        return enabled
 
     def _write_skill_states(self, states: dict[str, dict[str, bool]]) -> None:
         """Persist per-user skill enabled states to ``_skill_states.json``.

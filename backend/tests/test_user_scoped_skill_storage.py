@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import stat
 import zipfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from support.symlinks import symlink_or_skip
 
 from deerflow.config.paths import Paths
 from deerflow.skills.installer import SkillSecurityScanError
@@ -605,28 +610,136 @@ class TestSkillStateAtomicWrite:
 
 class TestSkillStateFailClosed:
     """P1-2: ``_is_disabled_skill_path`` must fail CLOSED (return True)
-    when the enabled state cannot be determined, so a corrupt
-    ``_skill_states.json`` or mid-write race never lets the agent read a
-    disabled skill's files.
+    when the enabled state cannot be determined, so a corrupt or unreadable
+    ``_skill_states.json`` or ``extensions_config.json`` never lets the agent
+    read a disabled skill's files or leaks host paths / resolved secrets.
     """
 
-    def test_returns_true_when_state_lookup_raises(self) -> None:
+    @staticmethod
+    @contextmanager
+    def _isolated_env(base_dir: Path, config, *, disable_extensions_config: bool = True):
+        with ExitStack() as stack:
+            stack.enter_context(patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)))
+            stack.enter_context(patch("deerflow.config.paths._paths", None))
+            stack.enter_context(patch("deerflow.config.get_app_config", return_value=config))
+            if disable_extensions_config:
+                stack.enter_context(patch("deerflow.config.extensions_config.ExtensionsConfig.resolve_config_path", return_value=None))
+            yield get_or_new_user_skill_storage("alice", app_config=config)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(b"{not valid json", id="corrupt-json"),
+            pytest.param(b"", id="empty-file"),
+            pytest.param(b"\xff\xfe\x00broken", id="invalid-utf8"),
+            pytest.param(b'["report-gen"]', id="non-dict-root"),
+            pytest.param(b'{"report-gen": null}', id="null-entry"),
+            pytest.param(b'{"report-gen": false}', id="non-dict-entry"),
+            pytest.param(b'{"report-gen": {"enabled": "false"}}', id="string-false-enabled"),
+            pytest.param(b'{"report-gen": {"enabled": 1}}', id="int-enabled"),
+            pytest.param(b'{"report-gen": {"enabled": null}}', id="null-enabled"),
+        ],
+    )
+    def test_fails_closed_on_corrupt_or_malformed_skill_states_file(self, base_dir: Path, config, payload: bytes) -> None:
         from deerflow.sandbox.tools import _is_disabled_skill_path
 
-        def _boom(_skill_name: str) -> bool:
-            raise OSError("storage unavailable")
+        with self._isolated_env(base_dir, config) as storage:
+            storage._skill_states_file.parent.mkdir(parents=True, exist_ok=True)
+            storage._skill_states_file.write_bytes(payload)
 
-        with patch("deerflow.skills.storage.user_scoped_skill_storage.UserScopedSkillStorage.get_skill_enabled_state", side_effect=_boom):
-            assert _is_disabled_skill_path("/mnt/skills/custom/report-gen/SKILL.md", user_id="default") is True
+            assert _is_disabled_skill_path("/mnt/skills/custom/report-gen/SKILL.md", user_id="alice") is True
 
-    def test_returns_true_when_public_extensions_config_raises(self) -> None:
+    def test_valid_skill_states_and_load_skills_fail_open_preserved(self, base_dir: Path, config) -> None:
         from deerflow.sandbox.tools import _is_disabled_skill_path
 
-        def _boom() -> bool:
-            raise OSError("extensions_config.json unreadable")
+        with self._isolated_env(base_dir, config) as storage:
+            # Missing state file defaults enabled.
+            assert _is_disabled_skill_path("/mnt/skills/custom/report-gen/SKILL.md", user_id="alice") is False
 
-        with patch("deerflow.config.extensions_config.ExtensionsConfig.from_file", side_effect=_boom):
-            assert _is_disabled_skill_path("/mnt/skills/public/bootstrap/SKILL.md", user_id="default") is True
+            storage._skill_states_file.parent.mkdir(parents=True, exist_ok=True)
+            storage._skill_states_file.write_text(
+                json.dumps({"enabled-skill": {"enabled": True}, "disabled-skill": {"enabled": False}}),
+                encoding="utf-8",
+            )
+            assert _is_disabled_skill_path("/mnt/skills/custom/enabled-skill/SKILL.md", user_id="alice") is False
+            assert _is_disabled_skill_path("/mnt/skills/custom/disabled-skill/SKILL.md", user_id="alice") is True
+            assert _is_disabled_skill_path("/mnt/skills/custom/unlisted-skill/SKILL.md", user_id="alice") is False
+
+            # Catalog reads (_read_skill_states) intentionally keep fail-open recovery.
+            storage._skill_states_file.write_bytes(b"{corrupt")
+            assert storage._read_skill_states() == {}
+
+    def test_fails_closed_on_broken_skill_states_symlink(self, base_dir: Path, config) -> None:
+        from deerflow.sandbox.tools import _is_disabled_skill_path
+
+        with self._isolated_env(base_dir, config) as storage:
+            storage._skill_states_file.parent.mkdir(parents=True, exist_ok=True)
+            symlink_or_skip(storage._skill_states_file, base_dir / "missing-target.json")
+
+            assert _is_disabled_skill_path("/mnt/skills/custom/report-gen/SKILL.md", user_id="alice") is True
+
+    @pytest.mark.skipif(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="POSIX non-root file permissions required",
+    )
+    def test_fails_closed_on_unreadable_skill_states_file(self, base_dir: Path, config) -> None:
+        from deerflow.sandbox.tools import _is_disabled_skill_path
+
+        with self._isolated_env(base_dir, config) as storage:
+            storage._skill_states_file.parent.mkdir(parents=True, exist_ok=True)
+            storage._skill_states_file.write_text(json.dumps({"report-gen": {"enabled": False}}), encoding="utf-8")
+            storage._skill_states_file.chmod(0o000)
+            try:
+                assert _is_disabled_skill_path("/mnt/skills/custom/report-gen/SKILL.md", user_id="alice") is True
+            finally:
+                storage._skill_states_file.chmod(0o600)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(b"{invalid json", id="invalid-json"),
+            pytest.param(b"\xff\xfe\x00bad", id="invalid-utf8"),
+            pytest.param(
+                json.dumps({"skills": "$DEERFLOW_TEST_EXT_SECRET"}).encode("utf-8"),
+                id="validation-error-with-env-secret",
+            ),
+        ],
+    )
+    def test_fails_closed_on_invalid_extensions_config_without_leaking_paths_or_secrets(
+        self,
+        base_dir: Path,
+        config,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        payload: bytes,
+    ) -> None:
+        from langchain_core.messages import ToolMessage
+
+        from deerflow.sandbox.tools import _is_disabled_skill_path, read_file_tool
+
+        ext_file = base_dir / "secret-host-dir" / "extensions_config.json"
+        ext_file.parent.mkdir(parents=True, exist_ok=True)
+        ext_file.write_bytes(payload)
+        secret_value = "resolved-secret-sentinel-987654"
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(ext_file))
+        monkeypatch.setenv("DEERFLOW_TEST_EXT_SECRET", secret_value)
+
+        runtime = SimpleNamespace(context={"user_id": "alice"}, tool_call_id="call-ext-fail", state={})
+        with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.tools"):
+            with self._isolated_env(base_dir, config, disable_extensions_config=False):
+                assert _is_disabled_skill_path("/mnt/skills/public/bootstrap/SKILL.md", user_id="alice") is True
+                assert _is_disabled_skill_path("/mnt/skills/custom/report-gen/SKILL.md", user_id="alice") is True
+
+                result = read_file_tool.func(runtime=runtime, path="/mnt/skills/public/bootstrap/SKILL.md")
+
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.additional_kwargs["deerflow_tool_meta"]["error_type"] == "permission"
+        assert "Skill 'bootstrap' is disabled" in result.content
+        assert str(ext_file) not in result.content
+        assert "secret-host-dir" not in result.content
+        assert secret_value not in caplog.text
+        assert str(ext_file) not in caplog.text
 
 
 class TestSkillLoadingRespectsGlobalDisable:
@@ -680,6 +793,54 @@ class TestSkillLoadingRespectsGlobalDisable:
                         assert len(shared) == 1
                         # AND-merge: per-user default True AND global False → False
                         assert shared[0].enabled is False
+
+    def test_is_disabled_skill_path_enforces_global_disable_across_all_categories(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from deerflow.sandbox.tools import _is_disabled_skill_path
+
+        base = tmp_path
+        skills_root = base / "skills"
+        (skills_root / "public").mkdir(parents=True)
+        (skills_root / "custom" / "shared-skill").mkdir(parents=True)
+        (skills_root / "custom" / "shared-skill" / "SKILL.md").write_text(
+            _skill_content("shared-skill"),
+            encoding="utf-8",
+        )
+        ext_file = base / "extensions_config.json"
+        ext_file.write_text(json.dumps({"skills": {"shared-skill": {"enabled": False}}}), encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(ext_file))
+
+        cfg = SimpleNamespace(
+            skills=SimpleNamespace(
+                get_skills_path=lambda: skills_root,
+                container_path="/mnt/skills",
+                use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+            ),
+        )
+        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base)):
+            with patch("deerflow.config.paths._paths", None):
+                with patch("deerflow.config.get_app_config", return_value=cfg):
+                    storage = get_or_new_user_skill_storage("alice", app_config=cfg)
+                    # Even an explicit per-user enable cannot override a global disable.
+                    storage.set_skill_enabled_state("shared-skill", True)
+
+                    for skill_path in (
+                        "/mnt/skills/public/shared-skill/SKILL.md",
+                        "/mnt/skills/custom/shared-skill/SKILL.md",
+                        "/mnt/skills/legacy/shared-skill/SKILL.md",
+                        "/mnt/skills/integrations/lark-cli/shared-skill/SKILL.md",
+                        "/mnt/skills/shared-skill/SKILL.md",
+                    ):
+                        assert _is_disabled_skill_path(skill_path, user_id="alice") is True, skill_path
+
+                    # Unrelated skills stay allowed across categories.
+                    assert _is_disabled_skill_path("/mnt/skills/public/other-skill/SKILL.md", user_id="alice") is False
+                    assert _is_disabled_skill_path("/mnt/skills/custom/other-skill/SKILL.md", user_id="alice") is False
+                    assert _is_disabled_skill_path("/mnt/skills/legacy/other-skill/SKILL.md", user_id="alice") is False
+                    assert _is_disabled_skill_path("/mnt/skills/integrations/lark-cli/other-skill/SKILL.md", user_id="alice") is False
 
 
 class TestEnabledSkillsByConfigCacheBounded:

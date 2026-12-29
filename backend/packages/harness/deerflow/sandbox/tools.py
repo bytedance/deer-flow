@@ -1,6 +1,5 @@
 import asyncio
 import io
-import json
 import logging
 import ntpath
 import os
@@ -305,16 +304,30 @@ def _extract_skill_name_from_skills_path(path: str) -> str | None:
 def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
     """Check if a path belongs to a disabled skill.
 
-    PUBLIC skill enabled state is read from the global
-    ``extensions_config.json``.  CUSTOM / LEGACY skill enabled state is
-    read from the per-user ``_skill_states.json`` so that two users with
-    same-named custom skills can toggle independently.
+    Every category respects global disables in ``extensions_config.json``
+    (matching ``UserScopedSkillStorage.load_skills``).  Non-public skills
+    (``custom``, ``legacy``, ``integrations``) additionally require the
+    per-user ``_skill_states.json`` entry to be enabled.  Unreadable or
+    malformed state fails closed (returns True).
 
     Returns False for non-skills paths or paths whose skill is enabled.
     """
     skill_name = _extract_skill_name_from_skills_path(path)
     if skill_name is None:
         return False
+    from deerflow.config.extensions_config import ExtensionsConfig, _describe_load_failure
+
+    try:
+        # Read fresh from disk rather than ``get_extensions_config()``, which
+        # retains the last-known-good revision on corrupt reloads.
+        ext_config = ExtensionsConfig.from_file()
+    except (OSError, ValueError, RuntimeError) as exc:
+        # ``from_file`` wraps non-JSON failures (OSError, UnicodeDecodeError,
+        # ValidationError) in RuntimeError and resolves ``$VAR`` placeholders
+        # before validation, so log only exception types and fail closed.
+        logger.warning("Failed to load extensions config while checking skill access (%s); denying access", _describe_load_failure(exc))
+        return True
+
     try:
         from deerflow.runtime.user_context import get_effective_user_id
         from deerflow.skills.storage import get_or_new_user_skill_storage
@@ -322,6 +335,7 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         # Determine the category from the path
         skills_prefix = normalize_sandbox_path(_get_skills_container_path())
         relative = normalize_sandbox_path(path)[len(skills_prefix) :].lstrip("/")
+        storage = None
         if relative.startswith("public/"):
             category = "public"
         elif relative.startswith("custom/"):
@@ -340,22 +354,22 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
                 return False  # Skill doesn't exist, not a disabled skill path
             category = matching.category.value
 
+        if not ext_config.is_skill_enabled(skill_name, category):
+            return True
         if category == "public":
-            from deerflow.config.extensions_config import ExtensionsConfig
+            return False
 
-            ext_config = ExtensionsConfig.from_file()
-            return not ext_config.is_skill_enabled(skill_name, category)
-        else:
-            # CUSTOM / LEGACY: use per-user state
+        # CUSTOM / LEGACY / INTEGRATIONS: also enforce strict per-user state.
+        if storage is None:
             effective_uid = user_id or get_effective_user_id()
             storage = get_or_new_user_skill_storage(effective_uid)
-            return not storage.get_skill_enabled_state(skill_name)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return not storage._get_skill_enabled_state_strict(skill_name)
+    except (OSError, ValueError, KeyError, UnicodeDecodeError) as exc:
         # Access-control check must fail closed: when we can't determine the
-        # enabled state (corrupt _skill_states.json, mid-write race, missing
-        # config), refuse access rather than silently serving a disabled
-        # skill's files. See review feedback on PR #3889.
-        logger.warning("Failed to determine enabled state, denying access: %s", exc)
+        # enabled state (corrupt _skill_states.json, mid-write race, unreadable
+        # file), refuse access rather than silently serving a disabled skill's
+        # files. See review feedback on PR #3889.
+        logger.warning("Failed to determine skill enabled state (%s); denying access", type(exc).__name__)
         return True
 
 
