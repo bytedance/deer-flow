@@ -27,7 +27,7 @@ from deerflow.persistence.run.sql import RunRepository
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.events.producer import HistorySeedAuthority, RunEventProducerRejected, current_producer
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard, allocate_event_seq
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user, resolve_user_id
 from deerflow.utils.time import coerce_iso
 
@@ -331,7 +331,7 @@ class DbRunEventStore(RunEventStore):
                 async with session.begin():
                     await self._admit_events(session, [{"thread_id": thread_id, "run_id": run_id, "user_id": user_id, "event_type": event_type}])
                     max_seq = await self._max_seq_for_thread(session, thread_id)
-                    seq = (max_seq or 0) + 1
+                    seq = allocate_event_seq(max_seq)
                     row = RunEventRow(
                         thread_id=thread_id,
                         run_id=run_id,
@@ -365,10 +365,9 @@ class DbRunEventStore(RunEventStore):
                     async with session.begin():
                         await self._admit_events(session, events)
                         max_seq = await self._max_seq_for_thread(session, thread_id)
-                        seq = max_seq or 0
+                        seq = allocate_event_seq(max_seq, count=len(events))
                         rows = []
                         for e in events:
-                            seq += 1
                             content = e.get("content", "")
                             category = e.get("category", "trace")
                             metadata = e.get("metadata")
@@ -388,7 +387,8 @@ class DbRunEventStore(RunEventStore):
                             )
                             session.add(row)
                             rows.append(row)
-                        await self._raise_seq_watermark(session, thread_id, seq)
+                            seq += 1
+                        await self._raise_seq_watermark(session, thread_id, seq - 1)
                         await session.flush()
                         commit_started = True
                     return [self._row_to_dict(r) for r in rows]
@@ -444,6 +444,7 @@ class DbRunEventStore(RunEventStore):
                     existing = await session.scalar(stmt)
                     if existing is not None:
                         return self._row_to_dict(existing), False
+                    seq = allocate_event_seq(max_seq)
                     row = RunEventRow(
                         thread_id=thread_id,
                         run_id=run_id,
@@ -453,7 +454,7 @@ class DbRunEventStore(RunEventStore):
                         content=db_content,
                         content_sha256=hashlib.sha256(db_content.encode("utf-8")).hexdigest(),
                         event_metadata=metadata,
-                        seq=(max_seq or 0) + 1,
+                        seq=seq,
                         created_at=_parse_created_at(created_at),
                     )
                     session.add(row)

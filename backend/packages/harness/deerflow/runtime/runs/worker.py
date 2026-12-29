@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import Context
 from dataclasses import dataclass, field
@@ -702,6 +702,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__tool_approval_runtime",
             LEAD_TURN_BUDGET_CONTEXT_KEY,
             "_hitl_disabled_resume_escape",
+            "_legacy_approval_rejection",
             THREAD_INCARNATION_CONTEXT_KEY,
             THREAD_INCARNATION_METADATA_GUARD_KEY,
             "is_subagent",
@@ -839,6 +840,9 @@ class RunContext:
     scheduled_task_runtime: Mapping[str, Any] | None = field(default=None)
     # Host-only preflight under durable run ownership; failures reject execution.
     verify_artifacts: Any | None = field(default=None)
+    legacy_approval_rejection: bool = False
+    # Bound only by the Gateway for a recovered worker approval, never by request config.
+    resolve_worker_approval: Callable[[Any, str, str, Any], Awaitable[list[Mapping[str, Any]]]] | None = None
 
 
 def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> None:
@@ -947,6 +951,10 @@ class _SubagentEventBuffer:
         self._consecutive_failures = 0
         self._unconfirmed_events = 0
         self._skipped_events = 0
+        #: Set when flush() drains a host-task cancellation (uncancel() brings
+        #: the count to zero before re-raising), so callers deciding whether a
+        #: CancelledError was an intentional interrupt can still see it.
+        self.host_cancellation_seen = False
         self._affected_tasks: set[str] = set()
 
     async def add(self, chunk: Any) -> None:
@@ -994,6 +1002,11 @@ class _SubagentEventBuffer:
                 host_task = asyncio.current_task()
                 if cancellation is None:
                     cancellation = exc
+                if host_task is not None and host_task.cancelling():
+                    # The uncancel() drain below erases the only evidence
+                    # that the host task itself was cancelled; remember it
+                    # explicitly for the interrupt-vs-error decision.
+                    self.host_cancellation_seen = True
                 while host_task is not None and host_task.cancelling():
                     host_task.uncancel()
 
@@ -1335,6 +1348,7 @@ async def run_agent(
     checkpoint_resume_rejected = False
     journal = None
     partial_assistant_response: _PartialAssistantResponseAccumulator | None = None
+    unexpected_cancellation = False
     seq_stamper: _MessageSeqStamper | None = None
     runtime_ctx: dict[str, Any] | None = None
     runtime: Any | None = None
@@ -1637,15 +1651,13 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         hitl_app_config = ctx.app_config
-        all_reject_hitl_resume = _is_all_reject_hitl_resume(graph_input)
-        if hitl_app_config is None and all_reject_hitl_resume:
+        # The v1 node consumes its own pause. Enabling the v2 hook here would
+        # also deny new tool calls during goal continuation.
+        v2_reject_resume = not ctx.legacy_approval_rejection and _is_all_reject_hitl_resume(graph_input)
+        if hitl_app_config is None and v2_reject_resume:
             hitl_app_config = get_app_config()
         hitl_config = getattr(hitl_app_config, "hitl_approval", None)
-        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and all_reject_hitl_resume
-        hitl_resume_actions = await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
-        hitl_resume_calls = _hitl_action_calls(hitl_resume_actions)
-        if journal is not None and hitl_resume_calls:
-            journal.adopt_resumed_tool_calls(hitl_resume_calls)
+        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and v2_reject_resume
         agent_app_config = ctx.app_config
         if hitl_resume_escape:
             agent_app_config = hitl_app_config.model_copy(deep=True)
@@ -1667,6 +1679,8 @@ async def run_agent(
         # A disabled all-reject escape still needs the HITL hook to consume the
         # pending interrupt. The assembly marker makes that hook deny rather
         # than pause again; all other runs cannot inject this internal mode.
+        if ctx.legacy_approval_rejection:
+            runtime_ctx["_legacy_approval_rejection"] = True
         runtime_ctx.pop("_hitl_disabled_resume_escape", None)
         if hitl_resume_escape:
             runtime_ctx["_hitl_disabled_resume_escape"] = True
@@ -1851,9 +1865,25 @@ async def run_agent(
                     pre_run_checkpoint_id = rollback_point.config.get("configurable", {}).get("checkpoint_id")
                     pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": list(rollback_point.messages)})
 
+                # Recover both execution and journal ownership from the same
+                # live pause. A recent-history scan can miss a deep backfill.
+                verified_worker_pause_id = None
+                target = config.get("configurable", {})
+                if resolve_approval := getattr(ctx, "resolve_worker_approval", None):
+                    selected_id = target.get("checkpoint_id")
+                    if not selected_id or target.get("checkpoint_ns") or not v2_reject_resume:
+                        raise CheckpointResumeRejected(f"Run {run_id} cannot recover this worker approval")
+                    actions = await resolve_approval(checkpointer, thread_id, selected_id, graph_input.resume)
+                    if not actions:
+                        raise CheckpointResumeRejected(f"Run {run_id} no longer targets the pending worker approval")
+                    verified_worker_pause_id = selected_id
+                else:
+                    actions = [] if ctx.legacy_approval_rejection else await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
+                if journal is not None and actions:
+                    journal.adopt_resumed_tool_calls(_hitl_action_calls(actions))
+
                 # Only normal user turns on the current head inherit pending
                 # results. Check the selector before delta replay consumes it.
-                target = config.get("configurable", {})
                 if rollback_point is not None and not _is_edit_replay_run(record) and not target.get("checkpoint_id") and not target.get("checkpoint_ns"):
                     incoming = _graph_input_messages(graph_input)
                     if isinstance(graph_input, dict) and incoming and all(isinstance(message, HumanMessage) for message in incoming):
@@ -1906,6 +1936,7 @@ async def run_agent(
                     thread_id=thread_id,
                     run_id=run_id,
                     resume_command=graph_input is None or _is_resume_command_input(graph_input),
+                    verified_worker_pause_id=verified_worker_pause_id,
                 )
             if resumed_messages is not None:
                 # The graph now starts from the selected state, so the
@@ -2391,8 +2422,59 @@ async def run_agent(
                 else:
                     terminal_error_frame = delivery_frame
 
-    except asyncio.CancelledError:
-        await _finish_cancellation(record.abort_action)
+    except asyncio.CancelledError as exc:
+        # A CancelledError escaping the agent is only an intentional
+        # interrupt when a stop was actually requested: the abort flag
+        # (user interrupt / rollback / coordinated shutdown sets it) or
+        # cancellation of this host task itself. A cancelled child task
+        # the agent awaited, or a bare CancelledError raised inside the
+        # agent, leaves both untouched — that is a run failure the user
+        # can retry, not an interrupt nobody asked for.
+        host_task = asyncio.current_task()
+        intentional = (
+            record.abort_event.is_set()
+            or record.coordination_shutdown
+            or (host_task is not None and host_task.cancelling() > 0)
+            # A host cancellation drained by the subagent-event flush has
+            # cancelling() == 0 by the time it re-raises here.
+            or (subagent_events is not None and subagent_events.host_cancellation_seen)
+        )
+        if intentional:
+            await _finish_cancellation(record.abort_action)
+        else:
+            # The run ends as `error`, but text already streamed to the user
+            # must still reach the journal (see the finally block).
+            unexpected_cancellation = True
+            error_msg = "Agent task was cancelled unexpectedly; please retry the run."
+            logger.warning("Run %s failed: %s", run_id, error_msg, exc_info=exc)
+            try:
+                from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
+
+                await cancel_sandbox_execution_lease_async(runtime_ctx)
+            except Exception:
+                logger.warning("Failed to stop commands after run failure", exc_info=True)
+            await _ensure_stream_producer_lease()
+            # Hold the finalizing barrier through terminal publication and
+            # the extension task-stop notification, as _finish_cancellation
+            # does for an intentional interrupt: this run is still cleaning
+            # up, and a same-thread replacement must not overlap it.
+            await run_manager.set_finalizing(run_id, True)
+            await _ensure_finalizing_before_edit_failure(run_manager, record)
+            cancel_action = await run_manager.set_status_if_not_cancelled(
+                run_id,
+                RunStatus.error,
+                error=error_msg,
+                **terminal_status_kwargs,
+            )
+            if cancel_action is not None:
+                # A real cancellation raced the terminal write; it wins.
+                await _finish_cancellation(cancel_action)
+            elif not record.ownership_lost:
+                error_frame = _run_error_frame(error_msg, exc)
+                if record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True):
+                    await bridge.publish(run_id, "error", error_frame)
+                else:
+                    terminal_error_frame = error_frame
 
     except Exception as exc:
         from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
@@ -2598,8 +2680,11 @@ async def run_agent(
                                 journal.record_initial_prompt(_graph_input_messages(graph_input))
                         except Exception:
                             logger.warning("Failed to journal the paused prompt for run %s", run_id, exc_info=True)
-                    if record.status == RunStatus.interrupted and partial_assistant_response is not None:
-                        journal.record_interrupted_ai_responses(partial_assistant_response.messages())
+                    if partial_assistant_response is not None and (record.status == RunStatus.interrupted or unexpected_cancellation):
+                        journal.record_interrupted_ai_responses(
+                            partial_assistant_response.messages(),
+                            failed=unexpected_cancellation and record.status != RunStatus.interrupted,
+                        )
                     try:
                         await journal.flush()
                     except Exception:
@@ -2645,7 +2730,21 @@ async def run_agent(
                         # RunRecord lifetime in integer seconds, including admission
                         # delay. Persist zero for sub-second successful turns.
                         duration = max(0, int((updated - created).total_seconds()))
-                        await _persist_run_duration(checkpointer=checkpointer, thread_id=thread_id, run_id=run_id, duration_seconds=duration)
+                        # A recovered worker can resume below history backfills.
+                        # LangGraph drops mapping-valued config metadata, so merge
+                        # the pre-run cache into the normal run-owned final write.
+                        if rollback_point and selected_checkpoint_id and (record.metadata or {}).get(RUN_GRANT_METADATA) and _is_resume_command_input(graph_input):
+                            history = rollback_point.metadata
+                            durations = history.get("run_durations")
+                            attribution = history.get(RUN_MESSAGE_IDS_METADATA_KEY)
+                            await persist_run_history_metadata(
+                                checkpointer=checkpointer,
+                                thread_id=thread_id,
+                                durations={**(durations if isinstance(durations, dict) else {}), run_id: duration},
+                                message_run_ids=attribution if isinstance(attribution, dict) else None,
+                            )
+                        else:
+                            await _persist_run_duration(checkpointer=checkpointer, thread_id=thread_id, run_id=run_id, duration_seconds=duration)
                     except Exception:
                         logger.debug("Failed to persist run duration for thread %s run %s (non-fatal)", thread_id, run_id)
 
@@ -4018,6 +4117,7 @@ async def _linearize_delta_checkpoint_resume(
     thread_id: str,
     run_id: str,
     resume_command: bool = False,
+    verified_worker_pause_id: str | None = None,
 ) -> list[Any] | None:
     """Replace a delta-mode checkpoint fork with an equivalent linear write.
 
@@ -4066,6 +4166,12 @@ async def _linearize_delta_checkpoint_resume(
     if configurable.get("checkpoint_ns"):
         # Subgraph namespaces have their own lineage; the Gateway only selects
         # root checkpoints, so leave anything else untouched.
+        return None
+
+    if resume_command and checkpoint_id == verified_worker_pause_id:
+        # Only title/history copies separate this pause from the head. No
+        # sibling wrote messages, and a state rewrite would discard the task
+        # and its earlier answers. Resume it with its pending writes intact.
         return None
 
     head_config: dict[str, Any] = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}

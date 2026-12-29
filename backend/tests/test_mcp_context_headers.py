@@ -716,7 +716,7 @@ async def test_durable_status_poll_keeps_the_server_credential():
                 thread_id="thread-1",
                 server_name="reports",
                 remote_task_id="remote-1",
-                driver_data=dict(_DRIVER_DATA),
+                driver_data={**_DRIVER_DATA, "destination_digest": caller.deployment_destination_digest("reports")},
             )
         )
 
