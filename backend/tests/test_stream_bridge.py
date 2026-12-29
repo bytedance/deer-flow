@@ -1193,6 +1193,87 @@ async def test_redis_lease_rejection_precedes_later_disconnect(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_redis_callback_cannot_consume_owner_failure(redis_bridge, monkeypatch):
+    bridge = redis_bridge
+    fail = AsyncMock(side_effect=ResponseError("rejected token"))
+    monkeypatch.setattr(bridge, "_write_messages", fail)
+    try:
+        await bridge.start_producer_lease("r")
+        await bridge.publish("r", "messages", _token("a"))
+        with pytest.raises(ResponseError, match="rejected token"):
+            await asyncio.create_task(bridge.publish("r", "custom", {}))
+        with pytest.raises(ResponseError, match="rejected token"):
+            await bridge.publish("r", "messages", _token("b"))
+        await bridge.publish("r", "error", {})
+        await bridge.publish_end("r")
+        fail.assert_awaited_once()
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_interrupt_during_final_flush_still_sends_end(redis_bridge, monkeypatch):
+    from langchain_core.messages import AIMessageChunk
+
+    from deerflow.runtime.runs.manager import RunManager
+    from deerflow.runtime.runs.worker import RunContext, run_agent
+
+    bridge = redis_bridge
+    manager = RunManager()
+    record = await manager.create_or_reject("interrupted-flush")
+    run = record.run_id
+    flushing = asyncio.Event()
+
+    async def stream(*args, **kwargs):
+        yield "messages", (AIMessageChunk(content="a"), {})
+
+    async def fail(*args):
+        await flushing.wait()
+        owner.cancel()
+        raise ResponseError("rejected token")
+
+    async def produce():
+        await bridge.start_producer_lease(run)
+        publisher = bridge.message_publisher(run)
+        flush = publisher.flush
+
+        async def final_flush():
+            if publisher.writer is not None:
+                flushing.set()
+            await flush()
+
+        monkeypatch.setattr(publisher, "flush", final_flush)
+        await run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None), agent_factory=lambda **kwargs: SimpleNamespace(astream=stream), graph_input={}, config={}, stream_modes=["messages-tuple"])
+
+    write = AsyncMock(side_effect=fail)
+    monkeypatch.setattr(bridge, "_write_messages", write)
+    monkeypatch.setattr(bridge, "cleanup", AsyncMock())
+    owner = asyncio.create_task(produce())
+    try:
+        await owner
+        assert record.status == "interrupted"
+        assert [fields["kind"] for _, fields in bridge._redis.streams[bridge._stream_key(run)]] == ["event", "end"]
+        write.assert_awaited_once()
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_confirmed_end_rejects_late_token_immediately(redis_bridge):
+    bridge = redis_bridge
+    try:
+        await bridge.start_producer_lease("r")
+        await bridge.publish_end("r")
+        with pytest.raises(RuntimeError, match="already ended"):
+            await bridge.publish("r", "messages", _token("late"))
+        await bridge.publish_end("r")
+        assert not bridge._redis.batch_sizes
+        assert bridge._redis.counters[bridge._stream_key("r")] == 1
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_redis_oversize_chunk_stays_synchronous(redis_bridge):
     bridge = redis_bridge
     assert bridge.message_publisher("r") is None

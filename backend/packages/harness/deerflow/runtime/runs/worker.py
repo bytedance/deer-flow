@@ -2225,6 +2225,15 @@ async def run_agent(
                     finally:
                         if publisher is not None:
                             await publisher.flush()
+                except asyncio.CancelledError:
+                    # Cancellation wins over a concurrent write error. Observe
+                    # the settled batch separately so it cannot mask terminal END.
+                    if publisher is not None:
+                        try:
+                            await publisher.drain()
+                        except Exception:
+                            logger.warning("Stream write failed while cancelling run %s", run_id, exc_info=True)
+                    raise
                 except Exception:
                     if stream_error is None:
                         raise

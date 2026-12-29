@@ -178,6 +178,7 @@ class _ProducerLease:
     lost: bool = False
     stopped: bool = False
     release_completed: bool = False
+    end_confirmed: bool = False
     discard_tracking_requested: bool = False
     messages: _MessagePublisher | None = None
 
@@ -220,6 +221,9 @@ class _MessagePublisher:
             return
         if self.writer is not None and (self.writer.done() or len(self.pending) >= self.batch_limit or self.pending_bytes + size > self.byte_limit):
             await self.flush()
+        # A concurrent END may have completed while waiting for capacity.
+        if self.lease.end_confirmed:
+            raise RuntimeError(f"Redis stream for run {run_id} has already ended")
         self.pending.append((event, encoded))
         self.pending_bytes += size
         # Large batches can outrun XREAD indefinitely. Spend at most half
@@ -271,6 +275,11 @@ class _MessagePublisher:
             # Cancellation wins this await. Preserve a failed write for the
             # next barrier (including END). Lease loss is already persistent.
             keep_failure = not self.lease.lost and not task.cancelled() and task.exception() is not None
+            raise
+        except Exception:
+            # A best-effort callback can observe the same failure, but only
+            # the producer may consume it and proceed to error publication.
+            keep_failure = not self.lease.lost and not self.lease.stopped and asyncio.current_task() is not self.lease.owner_task
             raise
         finally:
             if self.writer is task:
@@ -664,6 +673,8 @@ class RedisStreamBridge(StreamBridge):
         kind = fields.get("kind", _KIND_EVENT)
         result = await self._redis.eval(*self._owned_append_args(run_id, lease, maxlen, kind, fields.get("event", ""), fields.get("data", "")))
         self._check_append_result(run_id, lease, kind, result)
+        if kind == _KIND_END:
+            lease.end_confirmed = True
 
     def _check_append_result(self, run_id: str, lease: _ProducerLease, kind: str, result: Any) -> None:
         if result == _XADD_BLOCKED:
