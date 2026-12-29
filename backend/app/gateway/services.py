@@ -57,6 +57,7 @@ from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, 
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
 from deerflow.approvals.protocol import ApprovalIdentity, LegacyRejection
@@ -214,6 +215,7 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             COMPUTER_OBSERVATION_MARKER_KEY,
             COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
+            APPROVED_ARGS_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
             TOOL_OUTPUT_BLOB_KEY,
