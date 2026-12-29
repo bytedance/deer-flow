@@ -178,9 +178,16 @@ class _ProducerLease:
     lost: bool = False
     stopped: bool = False
     release_completed: bool = False
-    end_confirmed: bool = False
+    end_drains: int = 0
+    end_sent: bool = False
     discard_tracking_requested: bool = False
     messages: _MessagePublisher | None = None
+
+    def check_event_allowed(self, run_id: str) -> None:
+        if self.end_sent:
+            raise RuntimeError(f"Redis stream for run {run_id} has already ended or END is awaiting confirmation")
+        if self.end_drains:
+            raise RuntimeError(f"Redis stream for run {run_id} is ending")
 
 
 class _MessagePublisher:
@@ -208,6 +215,7 @@ class _MessagePublisher:
         if run_id != self.run_id:
             raise ValueError("Cannot share a message publisher across runs")
         self._check_owner()
+        self.lease.check_event_allowed(run_id)
         # A full AIMessage can itself dispatch tools and has no last-chunk
         # marker. Unknown wire shapes and all non-message frames are barriers.
         message = data[0] if event.partition("|")[0] == "messages" and isinstance(data, list) and data else None
@@ -221,9 +229,8 @@ class _MessagePublisher:
             return
         if self.writer is not None and (self.writer.done() or len(self.pending) >= self.batch_limit or self.pending_bytes + size > self.byte_limit):
             await self.flush()
-        # A concurrent END may have completed while waiting for capacity.
-        if self.lease.end_confirmed:
-            raise RuntimeError(f"Redis stream for run {run_id} has already ended")
+            # END can start while this producer waits for capacity.
+            self.lease.check_event_allowed(run_id)
         self.pending.append((event, encoded))
         self.pending_bytes += size
         # Large batches can outrun XREAD indefinitely. Spend at most half
@@ -668,13 +675,26 @@ class RedisStreamBridge(StreamBridge):
         *,
         maxlen: int,
     ) -> None:
-        if lease.messages is not None:
-            await lease.messages.flush()
         kind = fields.get("kind", _KIND_EVENT)
+        if kind == _KIND_END:
+            # A failed drain must still allow the producer to report an error.
+            # One cancelled waiter must not reopen admission for another END.
+            lease.end_drains += 1
+            try:
+                if lease.messages is not None:
+                    await lease.messages.flush()
+            finally:
+                lease.end_drains -= 1
+            # Redis may commit even if the reply is lost. Keep events fenced
+            # and let retries validate ownership and deduplicate END in Lua.
+            lease.end_sent = True
+        else:
+            lease.check_event_allowed(run_id)
+            if lease.messages is not None:
+                await lease.messages.flush()
+                lease.check_event_allowed(run_id)
         result = await self._redis.eval(*self._owned_append_args(run_id, lease, maxlen, kind, fields.get("event", ""), fields.get("data", "")))
         self._check_append_result(run_id, lease, kind, result)
-        if kind == _KIND_END:
-            lease.end_confirmed = True
 
     def _check_append_result(self, run_id: str, lease: _ProducerLease, kind: str, result: Any) -> None:
         if result == _XADD_BLOCKED:

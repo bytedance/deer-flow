@@ -1259,6 +1259,77 @@ async def test_redis_interrupt_during_final_flush_still_sends_end(redis_bridge, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["drain", "reply", "cancel"])
+async def test_redis_end_fences_messages_before_ack(redis_bridge, monkeypatch, stage):
+    bridge = redis_bridge
+    fake = bridge._redis
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = fake.eval
+
+    async def gated(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        if ("messages" if stage == "drain" else "end") in args and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return result
+
+    await bridge.start_producer_lease("r")
+    monkeypatch.setattr(fake, "eval", gated)
+    if stage == "drain":
+        await bridge.publish("r", "messages", _token("accepted"))
+    end = asyncio.create_task(bridge.publish_end("r"))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if stage == "cancel":
+            end.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await end
+        with pytest.raises(RuntimeError, match="end"):
+            await bridge.publish("r", "messages|child", _token("late"))
+        release.set()
+        if stage != "cancel":
+            await end
+        await bridge.publish_end("r")
+        kinds = [fields["kind"] for _, fields in fake.streams[bridge._stream_key("r")]]
+        assert kinds == (["event", "end"] if stage == "drain" else ["end"])
+    finally:
+        release.set()
+        await asyncio.gather(end, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_cancel_one_end_drain_does_not_reopen_another(redis_bridge, monkeypatch):
+    bridge = redis_bridge
+    await bridge.start_producer_lease("r")
+    publisher = bridge.message_publisher("r")
+    entered = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def drain():
+        entered.put_nowait(None)
+        await release.wait()
+
+    monkeypatch.setattr(publisher, "drain", drain)
+    first, second = (asyncio.create_task(bridge.publish_end("r")) for _ in range(2))
+    try:
+        for _ in range(2):
+            await asyncio.wait_for(entered.get(), 5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(RuntimeError, match="ending"):
+            await bridge.publish("r", "messages", _token("late"))
+        release.set()
+        await second
+        assert bridge._redis.counters[bridge._stream_key("r")] == 1
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_redis_confirmed_end_rejects_late_token_immediately(redis_bridge):
     bridge = redis_bridge
     try:
@@ -3365,6 +3436,8 @@ async def test_redis_integration_end_retry_after_lost_ack_is_idempotent(real_red
         with pytest.raises(TimeoutError, match="lost Redis EVAL acknowledgement"):
             await real_redis_bridge.publish_end(run_id)
 
+        with pytest.raises(RuntimeError, match="end"):
+            await real_redis_bridge.publish(run_id, "messages", _token("late"))
         await real_redis_bridge.publish_end(run_id)
 
         entries = await lossy.xrange(key)
