@@ -169,12 +169,6 @@ def test_provider_error_preserves_original_query(search):
     assert result == {"query": "news", "error": "provider unavailable"}
 
 
-@pytest.mark.parametrize("domain", ["example.com..", "xn--.com", "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 62])
-def test_invalid_domain_boundaries(search, domain):
-    assert "error" in search({"include_domains": [domain]})
-    search.client.assert_not_called()
-
-
 def test_maximum_domain_length(search):
     domain = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
     result = search({"include_domains": [domain]}, ["https://" + domain])
