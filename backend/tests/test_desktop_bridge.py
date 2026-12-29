@@ -122,7 +122,7 @@ async def _call(client: httpx.AsyncClient, name: str, arguments: dict[str, Any],
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("prefix", "status"), [("id: 1\r\ndata:", 200), ("data: {broken", 502)])
+@pytest.mark.parametrize(("prefix", "status"), [("id: 1\r\ndata:", 200), ("data: {broken", 502), ("data:   ", 502), ("\ufeffdata: {broken", 502)])
 async def test_initialize_with_sse_events(bridge_module, prefix, status):
     class SseDriver(FakeDriver):
         def __call__(self, request: httpx.Request) -> httpx.Response:
