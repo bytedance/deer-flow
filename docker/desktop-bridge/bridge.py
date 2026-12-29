@@ -160,10 +160,18 @@ def _parse_upstream_body(response: httpx.Response, request_id: int) -> dict[str,
     content_type = response.headers.get("content-type", "").lower()
     try:
         if content_type.startswith("text/event-stream"):
-            for line in response.text.splitlines():
-                if not line.startswith("data:"):
+            data: list[str] = []
+            # An SSE event ends at a blank line. Also accept a final reply at EOF.
+            for line in re.split(r"\r\n?|\n", response.text) + [""]:
+                if line.startswith("data:"):
+                    data.append(line[5:].removeprefix(" "))
+                if line or not data:
                     continue
-                candidate = json.loads(line[5:])
+                payload_text = "\n".join(data)
+                data.clear()
+                if not payload_text.strip():
+                    continue
+                candidate = json.loads(payload_text)
                 if isinstance(candidate, dict) and candidate.get("id") == request_id:
                     return candidate
             raise UpstreamError("no matching event")
