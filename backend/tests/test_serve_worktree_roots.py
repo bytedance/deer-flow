@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -78,3 +80,54 @@ def test_repo_root_with_spaces_is_listed_once(tmp_path):
 
     assert roots.count(str(linked)) == 1
     assert set(roots) == {str(main), str(linked)}  # and no truncated fragment alongside them
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /proc process ownership")
+@pytest.mark.parametrize("service", ["backend", "frontend", "unrelated", "probe-failed"])
+def test_stop_without_lsof_checks_process_ownership_and_remaining_listeners(tmp_path, service):
+    checkout = tmp_path / "deer flow"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(SERVE_SH, scripts)
+    root = checkout if service in {"backend", "frontend"} else tmp_path / "deer flow-notes"
+    cwd = root / ("backend" if service == "backend" else "frontend")
+    cwd.mkdir(parents=True)
+    # Keep lsof off PATH even on developer machines. Limit discovery to a
+    # child we own and record signals without touching any host services.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("dirname", "awk", "sort", "sed", "tr", "grep", "readlink"):
+        (tools / name).symlink_to(shutil.which(name))
+    bash = require_script_bash()
+    launcher = r"""
+pgrep() { if [[ "$2" == "$PATTERN" ]]; then echo "$PID"; fi; }
+kill() { printf '%s\n' "$@" >> "$SIGNALS"; }
+sleep() { :; }
+ss() {
+    [ "$PROBE" != "probe-failed" ] || return 1
+    if [[ "$*" == *":$PORT"* ]] && [ ! -s "$SIGNALS" ]; then
+        echo "LISTEN 0 128 127.0.0.1:$PORT 0.0.0.0:*"
+    fi
+}
+source scripts/serve.sh --stop
+"""
+    signals = tmp_path / "signals"
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=cwd, stdin=subprocess.PIPE) as child:
+        env = {
+            "PATH": str(tools),
+            "PATTERN": "uvicorn app.gateway.app:app" if service == "backend" else "next-server",
+            "PID": str(child.pid),
+            "PORT": "8001" if service == "backend" else "3000",
+            "PROBE": service,
+            "SIGNALS": str(signals),
+        }
+        result = subprocess.run([bash, "-c", launcher], cwd=checkout, env=env, capture_output=True, text=True, timeout=10)
+
+    if root != checkout:
+        assert not signals.exists()
+        assert result.returncode != 0
+        assert ("3000" if service == "unrelated" else "Cannot verify") in result.stderr
+        assert "All services stopped" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert signals.is_file() and signals.read_text().splitlines() == [str(child.pid)]

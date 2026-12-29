@@ -126,6 +126,19 @@ _is_deerflow_pid() {
         return 0
     fi
 
+    # Foreground services have no daemon marker. Without lsof, only claim
+    # name matches running from a service directory used by run_service.
+    if ! command -v lsof >/dev/null 2>&1; then
+        local cwd
+        cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || return 1
+        while IFS= read -r root; do
+            case "$cwd" in
+                "$root/backend"|"$root/frontend") return 0 ;;
+            esac
+        done <<< "$DEERFLOW_ROOTS"
+        return 1
+    fi
+
     files=$(lsof -b -w -p "$pid" 2>/dev/null) || return 1
     while IFS= read -r root; do
         [ -n "$root" ] || continue
@@ -289,6 +302,20 @@ stop_all() {
     _kill_repo_port 3000
     _kill_repo_port 2026
     bash ./scripts/cleanup-containers.sh deer-flow-sandbox 2>/dev/null || true
+    # Without lsof the port-based reap cannot identify survivors. Never
+    # signal a process based on its port alone or claim an unverified stop.
+    if [ "$ACTION" = stop ] && [ -d /proc/self ] && ! command -v lsof >/dev/null 2>&1; then
+        local listeners
+        if ! listeners=$(ss -H -ltn '( sport = :8001 or sport = :3000 or sport = :2026 )' 2>/dev/null); then
+            echo "✗ Cannot verify shutdown. Install lsof or ss and retry make stop." >&2
+            return 1
+        fi
+        if [ -n "$listeners" ]; then
+            echo "✗ Service ports are still in use. Check the listeners before retrying make stop." >&2
+            echo "$listeners" >&2
+            return 1
+        fi
+    fi
     echo "✓ All services stopped"
 }
 
