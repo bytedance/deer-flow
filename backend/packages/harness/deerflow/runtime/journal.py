@@ -902,13 +902,26 @@ class RunJournal(BaseCallbackHandler):
                 msg = cast(ToolMessage, output)
                 self._persist_tool_result_message(msg)
             elif isinstance(output, Command):
-                cmd = cast(Command, output)
-                messages = cmd.update.get("messages", [])
-                # A non-empty ``artifacts`` update is only produced on the
-                # success path (e.g. present_files returns an error ToolMessage
-                # without touching state when validation fails), so its
-                # presence is the artifact-production signal (#4272 slice 1).
-                artifacts = cmd.update.get("artifacts")
+                update = output.update
+                # ToolNode accepts goto-only commands and tuple-form channel
+                # writes in dict-state graphs. Preserve repeated writes rather
+                # than collapsing them into a dict. A list-form Command update
+                # is reserved for message-list graphs, not DeerFlow's state.
+                if isinstance(update, Mapping):
+                    updates = update.items()
+                elif isinstance(update, tuple) and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update):
+                    updates = update
+                else:
+                    updates = ()
+                messages = []
+                artifacts = []
+                for key, value in updates:
+                    if key == "messages" and isinstance(value, list):
+                        messages.extend(value)
+                    # A non-empty artifacts update is the artifact-production
+                    # signal (#4272 slice 1); preserve every channel write.
+                    elif key == "artifacts" and isinstance(value, list):
+                        artifacts.extend(value)
                 artifact_tool_names: set[str] = set()
                 for message in messages:
                     if isinstance(message, BaseMessage):
