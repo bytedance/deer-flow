@@ -4422,60 +4422,6 @@ def test_fallback_switch_applies_the_fallbacks_own_window() -> None:
     assert [message.content for message in seen[0]] == ["current question"]
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("wiring", ["standalone", "inner"])
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_later_fallback_calls_stay_within_the_fallbacks_own_window(mode: str, wiring: str, caplog: pytest.LogCaptureFixture) -> None:
-    from deerflow.agents.middlewares import context_budget_middleware
-    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
-    from deerflow.models.fallbacks import ModelFallback
-
-    fallback = ModelFallback("backup", _FallbackModel("backup"), context_window=4000)
-    middleware = _build_middleware(retry_max_attempts=1)
-    middleware.primary_model_name = "primary"
-    middleware.fallback_models = (fallback,)
-    inner_budget = None
-    if wiring == "inner":
-        middleware.enable_inner_context_budget()
-        inner_budget = ContextBudgetMiddleware(200_000, output_reserve_tokens=4096, fallback_models=(fallback,))
-    runtime = SimpleNamespace(context={})
-    old = HumanMessage(content="word " * 3000)
-    questions = [HumanMessage(content="first question"), HumanMessage(content="follow-up")]
-    seen: list[_FallbackRequest] = []
-
-    def handler(request: _FallbackRequest) -> AIMessage:
-        seen.append(request)
-        if request.model.model_name == "primary":
-            raise FakeError("provider unavailable", status_code=503)
-        return AIMessage(content="ok")
-
-    async def async_handler(request: _FallbackRequest) -> AIMessage:
-        return handler(request)
-
-    def run_sync(request: _FallbackRequest) -> AIMessage:
-        if inner_budget is None:
-            return middleware.wrap_model_call(request, handler)
-        return middleware.wrap_model_call(request, lambda r: inner_budget.wrap_model_call(r, handler))
-
-    async def run_async(request: _FallbackRequest) -> AIMessage:
-        if inner_budget is None:
-            return await middleware.awrap_model_call(request, async_handler)
-        return await middleware.awrap_model_call(request, lambda r: inner_budget.awrap_model_call(r, async_handler))
-
-    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
-    for question in questions:
-        request = _FallbackRequest(model=_FallbackModel("primary"), messages=[old, question], runtime=runtime)
-        if mode == "sync":
-            result = run_sync(request)
-        else:
-            result = await run_async(request)
-        assert result.content == "ok"
-
-    assert [call.model.model_name for call in seen] == ["primary", "backup", "backup"]
-    assert [call.messages for call in seen[1:]] == [[question] for question in questions]
-    assert [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__] == [logging.WARNING, logging.DEBUG]
-
-
 def test_release_policy_lists_the_fallback_chain_without_credentials() -> None:
     from deerflow.models.fallbacks import ModelFallback
 
@@ -4547,11 +4493,13 @@ def test_graph_async_run_continues_on_the_fallback_model() -> None:
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str) -> None:
+def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str, caplog: pytest.LogCaptureFixture) -> None:
     from langchain_core.messages import ToolMessage
 
+    from deerflow.agents.middlewares import context_budget_middleware
     from deerflow.models.fallbacks import ModelFallback
 
+    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
     middleware = _build_middleware(retry_max_attempts=1)
     middleware.primary_model_name = "primary"
     small_fb = ModelFallback("backup", _FallbackModel("backup"), context_window=1_200, output_cap=200)
@@ -4594,18 +4542,22 @@ def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str) -
     # Both Call 1 and sticky Call 2+ enforce the fallback's context window.
     assert [m.content for m in delivered_by_call[0][1]] == ["turn 2 question"]
     assert delivered_by_call[1][1] == [turn_2_q, tool_call, tool_result]
+    trim_levels = [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__ and record.getMessage().startswith("Request trimmed to fit the model context window")]
+    assert trim_levels == [logging.WARNING, logging.DEBUG]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fallback_calls(mode: str) -> None:
+def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fallback_calls(mode: str, caplog: pytest.LogCaptureFixture) -> None:
     from langchain_core.messages import ToolMessage
     from langchain_core.tools import StructuredTool
 
+    from deerflow.agents.middlewares import context_budget_middleware
     from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
     from deerflow.models.fallbacks import ModelFallback
 
+    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
     primary_model = _FallbackModel("primary")
     small_model = _FallbackModel("small-backup")
     small_fb = ModelFallback("small-backup", small_model, context_window=1_800, output_cap=200)
@@ -4719,6 +4671,8 @@ def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fall
         assert old_q.content not in contents
         assert "keepable turn" in contents
         assert "latest question" in contents
+    trim_levels = [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__ and record.getMessage().startswith("Request trimmed to fit the model context window")]
+    assert trim_levels == [logging.WARNING, logging.DEBUG]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
