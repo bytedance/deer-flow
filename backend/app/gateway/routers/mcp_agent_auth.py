@@ -249,7 +249,7 @@ async def definition_digest(binding_id: BindingId, request: Request, owner: str 
     binding = _binding(config, binding_id)
 
     def compute() -> str | None:
-        from deerflow.config.agents_config import load_agent_config, load_agent_soul
+        from deerflow.config.agents_config import load_agent_definition
         from deerflow.mcp.agent_auth import agent_definition_digest
 
         if config.agent_storage.backend != "db":
@@ -260,10 +260,10 @@ async def definition_digest(binding_id: BindingId, request: Request, owner: str 
             except ValueError as exc:
                 raise _InvalidOwner(str(exc)) from None
         try:
-            agent_config = load_agent_config(binding.agent, user_id=owner)
+            agent = load_agent_definition(binding.agent, user_id=owner)
         except FileNotFoundError:
             return None
-        return agent_definition_digest(agent_config, load_agent_soul(binding.agent, user_id=owner) or "")
+        return agent_definition_digest(agent.config, agent.soul)
 
     try:
         digest = await asyncio.to_thread(compute)

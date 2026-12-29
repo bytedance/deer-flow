@@ -10,7 +10,23 @@ from types import SimpleNamespace
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-CONTEXT = multiprocessing.get_context("spawn")
+# A fork server that has imported the store modules, but never opened a database
+# connection, gives each actor its own process without repeating those imports.
+# Windows has no fork server.
+if "forkserver" in multiprocessing.get_all_start_methods():
+    CONTEXT = multiprocessing.get_context("forkserver")
+    CONTEXT.set_forkserver_preload(
+        [
+            "support.history_seed_process",
+            "deerflow.persistence.run.sql",
+            "deerflow.runtime",
+            "deerflow.runtime.events.store.db",
+            "deerflow.runtime.events.terminal",
+            "deerflow.runtime.journal",
+        ]
+    )
+else:
+    CONTEXT = multiprocessing.get_context("spawn")
 
 
 async def receive(pipe, timeout=12):

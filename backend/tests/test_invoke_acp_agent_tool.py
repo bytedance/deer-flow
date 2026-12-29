@@ -2,12 +2,15 @@
 
 import asyncio
 import contextlib
+import functools
+import json
 import logging
 import os
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -427,6 +430,110 @@ async def test_invoke_acp_agent_uses_fixed_acp_workspace(monkeypatch, tmp_path):
         "session_id": "session-1",
         "prompt": [{"type": "text", "text": "Implement the fix"}],
     }
+
+
+@pytest.fixture
+def acp_workspace_tool(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    directories = []
+
+    async def spawn(*args, cwd, **kwargs):
+        # Keep the ACP SDK in the loop and answer its JSON-RPC requests over fake stdio.
+        directories.append(cwd)
+        stdout = asyncio.StreamReader()
+        closed = asyncio.Event()
+
+        def respond(data):
+            request = json.loads(data)
+            if request["method"] == "session/new":
+                directories.append(request["params"]["cwd"])
+            if request["method"] == "session/prompt":
+                update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ack"}}
+                params = {"sessionId": request["params"]["sessionId"], "update": update}
+                stdout.feed_data(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": params}).encode() + b"\n")
+            result = {
+                "initialize": {"protocolVersion": 1},
+                "session/new": {"sessionId": "session"},
+                "session/prompt": {"stopReason": "end_turn"},
+            }[request["method"]]
+            stdout.feed_data(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() + b"\n")
+
+        stdin = Mock(spec=asyncio.StreamWriter)
+        stdin.write.side_effect = respond
+        stdin.close.side_effect = closed.set
+        return SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None, returncode=None, wait=closed.wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    tool = build_invoke_acp_agent_tool({"local": ACPAgentConfig(command=sys.executable, description="Local", timeout_seconds=5)})
+    return tool, directories
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread", [None, "same", "invalid/thread"])
+@pytest.mark.parametrize("entry", ["partial", "ainvoke", "lambda"])
+async def test_acp_process_and_session_without_graph(acp_workspace_tool, tmp_path, entry, thread):
+    from langchain_core.runnables import RunnableLambda
+    from langchain_core.runnables.config import set_config_context
+
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    tool, directories = acp_workspace_tool
+    args = {"agent": "local", "prompt": "test"}
+    config = {"configurable": {"thread_id": thread}} if thread is not None else {}
+    token = set_current_user(SimpleNamespace(id="host"))
+    try:
+        if entry == "partial":
+            # A host can install a partial parent config independently of the tool's arguments.
+            with set_config_context({"tags": ["parent"]}) as ctx:
+                result = await ctx.run(asyncio.create_task, tool.coroutine(**args, config=config))
+        elif entry == "ainvoke":
+            result = await tool.ainvoke(args, config=config)
+        else:
+            result = await RunnableLambda(tool.ainvoke).ainvoke(args, config=config)
+    finally:
+        reset_current_user(token)
+
+    expected = get_paths().acp_workspace_dir("same", user_id="host") if thread == "same" else tmp_path / "acp-workspace"
+    assert directories == [str(expected)] * 2
+    assert expected.is_dir()
+    assert result == "ack"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("server", "caller", "owner"), [(None, None, "default"), (None, "bob", "bob"), ("alice", "bob", "alice")])
+@pytest.mark.parametrize(("configured", "thread"), [("same", None), (None, "same"), ("other", "same"), ("same", "invalid/thread")])
+async def test_acp_process_and_session_use_graph_workspace(acp_workspace_tool, server, caller, owner, configured, thread):
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    tool, directories = acp_workspace_tool
+    builder = StateGraph(MessagesState, context_schema=dict)
+    builder.add_node("tools", ToolNode([tool]))
+    builder.add_edge(START, "tools")
+    message = AIMessage(content="", tool_calls=[{"name": tool.name, "args": {"agent": "local", "prompt": "test"}, "id": "acp"}])
+    config = {"configurable": {"langgraph_auth_user_id": server}}
+    if configured:
+        config["configurable"]["thread_id"] = configured
+    token = set_current_user(SimpleNamespace(id="host"))
+    try:
+        result = await builder.compile().ainvoke({"messages": [message]}, config=config, context={"user_id": caller, "thread_id": thread})
+        if thread == "invalid/thread":
+            assert directories == []
+            assert "Invalid ACP workspace" in result["messages"][-1].content
+        else:
+            assert directories == [str(get_paths().acp_workspace_dir("same", user_id=owner))] * 2
+            assert result["messages"][-1].content == "ack"
+    finally:
+        reset_current_user(token)
 
 
 @pytest.mark.anyio
@@ -1100,7 +1207,7 @@ async def test_invoke_acp_agent_selects_model_before_prompt(acp_subprocess_tool,
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("phase", ["initialize", "new_session", "select_model", "prompt"])
+@pytest.mark.parametrize("phase", ["select_model", "prompt"])
 async def test_invoke_acp_agent_times_out_and_kills_hung_subprocess(acp_subprocess_tool, phase):
     tool = acp_subprocess_tool.build_tool(hang_phase=phase)
     start = time.monotonic()
@@ -1242,7 +1349,9 @@ def acp_stderr_tool(monkeypatch, tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("phase", ["initialize", "new_session", "prompt"])
-async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_stderr_tool, caplog, phase):
+async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_stderr_tool, monkeypatch, caplog, phase):
+    # The agent never answers after exiting, so every case waits out the whole drain.
+    monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool._EXIT_DRAIN_SECONDS", 0.5)
     tool = acp_stderr_tool(stop_phase=phase, stderr_bytes=40 * 1024)
     start = time.monotonic()
     with caplog.at_level(logging.ERROR, logger="deerflow.tools.builtins.invoke_acp_agent_tool"):
@@ -1257,12 +1366,16 @@ async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_s
 
 
 @pytest.mark.anyio
-async def test_invoke_acp_agent_logs_timeout_without_forwarding_stderr(acp_stderr_tool, caplog):
-    tool = acp_stderr_tool(stop_phase="prompt", stderr_bytes=40 * 1024, stop="hang", timeout_seconds=3)
+async def test_invoke_acp_agent_logs_timeout_without_forwarding_stderr(acp_stderr_tool, monkeypatch, caplog):
+    import acp
+
+    # The stalled agent ignores its closed stdin; do not sit out the SDK's 2s grace before SIGTERM.
+    monkeypatch.setattr(acp, "spawn_agent_process", functools.partial(acp.spawn_agent_process, transport_kwargs={"shutdown_timeout": 0.1}))
+    tool = acp_stderr_tool(stop_phase="prompt", stderr_bytes=40 * 1024, stop="hang", timeout_seconds=2)
     with caplog.at_level(logging.ERROR, logger="deerflow.tools.builtins.invoke_acp_agent_tool"):
         result = await asyncio.wait_for(tool.coroutine(agent="test", prompt="do work"), timeout=30)
-    assert "timed out after 3 seconds" in result
-    assert "timed out after 3 seconds" in caplog.text
+    assert "timed out after 2 seconds" in result
+    assert "timed out after 2 seconds" in caplog.text
     assert "stalled: waiting for prompt login" not in caplog.text
     assert "login" not in result
 

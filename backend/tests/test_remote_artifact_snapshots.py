@@ -1,9 +1,6 @@
 """Execute the remote snapshot protocol against real POSIX files, offline."""
 
 import os
-import subprocess
-import sys
-from types import SimpleNamespace
 
 import pytest
 from deerflow_extension_api import AgentRunError
@@ -11,20 +8,6 @@ from deerflow_extension_api import AgentRunError
 from app.gateway.extension_artifacts import MAX_BYTES
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Descriptor-confined snapshots require POSIX")
-
-
-@pytest.fixture
-def remote(tmp_path):
-    root = tmp_path / "remote"
-    root.mkdir()
-
-    def command(script, **kwargs):
-        # The transport is replaced, not the script executed in the sandbox.
-        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0, result.stderr
-        return result.stdout
-
-    return SimpleNamespace(artifact_root=str(root), execute_command=command)
 
 
 @pytest.mark.parametrize("replacement", ["edit", "symlink", "directory", "hardlink"])

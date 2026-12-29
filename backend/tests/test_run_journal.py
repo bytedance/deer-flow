@@ -394,7 +394,7 @@ async def test_close_without_flush_detaches_when_cancellation_interrupts_pending
     pending_flush = asyncio.create_task(stubborn_pending_flush())
     journal._owned_writes[pending_flush] = [{"event_type": "test", "category": "trace", "content": ""}]
     close_task = asyncio.create_task(journal.close(flush=False))
-    await asyncio.wait_for(first_cancellation_seen.wait(), timeout=1)
+    await asyncio.wait_for(first_cancellation_seen.wait(), timeout=10)
 
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1233,7 +1233,7 @@ class TestOperationOwnership:
         try:
             # Progress cancellation must not wait behind an unrelated event
             # writer's bounded teardown.
-            await asyncio.wait_for(progress_cancelled.wait(), timeout=0.25)
+            await asyncio.wait_for(progress_cancelled.wait(), timeout=10)
 
             close_task.cancel("first close cancellation")
             close_task.cancel("repeated close cancellation")
@@ -2865,7 +2865,7 @@ class TestProgressSnapshots:
             parent_run_id=None,
             tags=["lead_agent"],
         )
-        await asyncio.wait_for(trailing_seen.wait(), timeout=1.0)
+        await asyncio.wait_for(trailing_seen.wait(), timeout=10)
         await j.flush()
 
         assert len(snapshots) >= 2

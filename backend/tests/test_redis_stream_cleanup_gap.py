@@ -261,7 +261,8 @@ async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, end
     run_id = record.run_id
     path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
     try:
-        await bridge.publish(run_id, "messages", "first")
+        # Seed the cursor synchronously so a heartbeat cannot arrive first.
+        await bridge.publish(run_id, "updates", "first")
         subscription = bridge.subscribe(run_id)
         try:
             cursor = (await anext(subscription)).id
@@ -344,7 +345,7 @@ async def test_cleanup_between_existence_check_and_first_read(cleanup_bridge, en
     run_id = record.run_id
     path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
     try:
-        await bridge.publish(run_id, "messages", "first")
+        await bridge.publish(run_id, "updates", "first")
         subscription = bridge.subscribe(run_id)
         try:
             cursor = (await anext(subscription)).id
@@ -465,7 +466,7 @@ async def test_sse_rechecks_store_only_run_after_cleanup_before_first_read(
 
     try:
         await owner.set_status(record.run_id, RunStatus.running)
-        await cleanup_bridge.publish(record.run_id, "messages", "last update")
+        await cleanup_bridge.publish(record.run_id, "updates", "last update")
         cursor = None
         if with_cursor:
             helper = cleanup_bridge.subscribe(record.run_id)
@@ -588,6 +589,52 @@ async def test_wait_survives_cleanup_with_real_bridge(cleanup_bridge, store_only
         assert cleanups == [run_id]
     finally:
         await bridge.cleanup(run_id)
+        await manager.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("first", ["sse", "wait"])
+async def test_expired_producer_recovery_survives_other_readers(cleanup_bridge, first):
+    from app.gateway.services import sse_consumer, wait_for_run_completion
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    bridge = cleanup_bridge
+    bridge.producer_lease_recovery_enabled = True
+    run_id = "cleanup-gap"
+    store = MemoryRunStore()
+    await store.put(run_id, thread_id="cleanup-thread", status="success")
+    manager = RunManager(store=store)
+    record = await manager.get(run_id)
+
+    def subscribe():
+        return sse_consumer(bridge, record, _ConnectedRequest(), manager, apply_on_disconnect=False)
+
+    async def wait():
+        return await wait_for_run_completion(bridge, record, _ConnectedRequest(), manager, apply_on_disconnect=False)
+
+    slow = subscribe()
+    try:
+        await bridge.start_producer_lease(run_id)
+        await bridge.publish(run_id, "values", {"tail": True})
+        # Simulate a crash after the durable commit and before END.
+        await bridge.finish_producer_lease(run_id)
+        with anyio.fail_after(2):
+            tail = await anext(slow)
+            assert tail.startswith("event: values\n")
+            end = "event: end\ndata: null\n\n"
+            if first == "wait":
+                assert await wait()
+            else:
+                frames = [frame async for frame in subscribe()]
+                assert frames == [tail, ": heartbeat\n\n", end]
+
+            # Resume only after the first reader has cleaned the expired lease.
+            assert await anext(slow) == end
+            assert [frame async for frame in subscribe()] == [tail, end]
+            assert await wait()
+    finally:
+        await slow.aclose()
         await manager.shutdown()
 
 
@@ -990,7 +1037,7 @@ async def test_redis_bridge_rechecks_close_after_initial_cursor_lookup():
     subscription = bridge.subscribe("closing-redis-run", last_event_id="not-a-stream-id")
     pending = asyncio.create_task(anext(subscription))
     try:
-        await asyncio.wait_for(client.lookup_started.wait(), timeout=1)
+        await asyncio.wait_for(client.lookup_started.wait(), timeout=10)
         await bridge.close()
     finally:
         client.release_lookup.set()

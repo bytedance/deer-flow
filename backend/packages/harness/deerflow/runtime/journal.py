@@ -308,6 +308,7 @@ def build_checkpoint_history_seed_events(
     *,
     thread_id: str,
     run_id_prefix: str,
+    checkpoint_id: str | None = None,
 ) -> list[dict]:
     """Serialize legacy checkpoint history for a thread's empty event feed.
 
@@ -315,11 +316,16 @@ def build_checkpoint_history_seed_events(
     grouping, but stamp migration-specific metadata so these rows are not
     misidentified as history inherited from another thread.
     """
+    # Hidden controls are absent from the feed. Pin the snapshot that owned
+    # them so replay can distinguish an inherited tail from a later wakeup.
+    metadata: dict[str, Any] = {"checkpoint_history_seed": True}
+    if checkpoint_id:
+        metadata["history_seed_checkpoint_id"] = checkpoint_id
     return _build_history_seed_events(
         messages,
         thread_id=thread_id,
         run_id_prefix=run_id_prefix,
-        seed_metadata={"checkpoint_history_seed": True},
+        seed_metadata=metadata,
     )
 
 
@@ -1046,13 +1052,16 @@ class RunJournal(BaseCallbackHandler):
             self._put(event_type=LLM_AI_RESPONSE_EVENT.event_type, category=LLM_AI_RESPONSE_EVENT.category, content=message.model_dump(), metadata={"caller": "lead_agent", "adjusted_by_input": True})
             self._record_message_summary(message, caller="lead_agent")
 
-    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage]) -> int:
+    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage], *, failed: bool = False) -> int:
         """Persist visible streamed text that never reached ``on_llm_end``.
 
         The worker calls this only after its agent stream has closed and the run
-        has resolved to ``interrupted``. Completed callback responses win the
-        cancellation race by message identity, and repeated finalization is a
-        no-op. These feed events intentionally do not enter checkpoint state.
+        has resolved to ``interrupted``, or to ``error`` after an unexpected
+        cancellation (``failed=True``: the text was already shown to the user,
+        so it stays in the journal, tagged as a failed partial instead of an
+        interrupted one). Completed callback responses win the cancellation
+        race by message identity, and repeated finalization is a no-op. These
+        feed events intentionally do not enter checkpoint state.
         """
         recorded = 0
         for message in messages:
@@ -1069,7 +1078,8 @@ class RunJournal(BaseCallbackHandler):
                 content=message.model_dump(),
                 metadata={
                     "caller": "lead_agent",
-                    "interrupted": True,
+                    "interrupted": not failed,
+                    **({"failed": True} if failed else {}),
                     "latency_ms": None,
                     "llm_call_index": max(1, self._llm_call_index),
                     "partial": True,

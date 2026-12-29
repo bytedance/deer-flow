@@ -1,7 +1,10 @@
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
@@ -1732,6 +1735,361 @@ async def _deliver_all(env, *, default_locale="en-US"):
     worker = NotificationDeliveryWorker(delivery_repo=env.deliveries, resolve_channel=lambda _provider: channel, resolve_run_summary=resolve_run_summary, default_locale=default_locale)
     await worker.run_once(now=datetime.now(UTC) + timedelta(days=1))
     return sent
+
+
+_DINGTALK_TOKEN = "/v1.0/oauth2/accessToken"
+_DINGTALK_SEND = "/v1.0/robot/oToMessages/batchSend"
+
+
+@pytest_asyncio.fixture
+async def dingtalk_binding(outbox, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.channels.dingtalk import DingTalkChannel
+    from app.channels.message_bus import MessageBus
+    from app.scheduler.notification_delivery import NotificationDeliveryWorker
+    from deerflow.persistence.channel_connections import ChannelConnectionRepository
+    from deerflow.persistence.user.im_notifications import ImNotificationPreferencesRepository
+
+    connections = ChannelConnectionRepository(outbox.sf)
+    preferences = ImNotificationPreferencesRepository(outbox.sf)
+    channel = DingTalkChannel(MessageBus(), {"connection_repo": connections, "allowed_users": ["staff"]})
+    channel._running = True
+    channel._client_id = "robot"
+    monkeypatch.setattr(channel, "_send_connection_reply", AsyncMock())
+
+    async def connect(robot="robot"):
+        code = f"test-code-{uuid4()}"
+        channel._client_id = robot
+        await connections.create_oauth_state(owner_user_id=NOTICE_OWNER, provider="dingtalk", state=code, expires_at=datetime.now(UTC) + timedelta(minutes=5))
+        await channel._bind_connection_from_connect_code(conversation_type="1", sender_staff_id="staff", sender_nick="Test", conversation_id="p2p", message_id=code, code=code)
+
+    await connect()
+    await _task(outbox)
+    worker = NotificationDeliveryWorker(
+        delivery_repo=outbox.deliveries,
+        resolve_channel=lambda _: channel,
+        resolve_connections=connections.list_connections,
+        resolve_notification_preferences=preferences.get,
+    )
+    return SimpleNamespace(channel=channel, connect=connect, connections=connections, preferences=preferences, worker=worker)
+
+
+@pytest.mark.asyncio
+async def test_dingtalk_default_off_blocks_enqueue_and_delivery(outbox, dingtalk_binding, monkeypatch):
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", lambda **_: pytest.fail("unexpected DingTalk request"))
+    occurrence_id, run_id = await _occurrence(outbox)
+    await _complete(outbox, occurrence_id, run_id)
+    assert await _notices(outbox) == []
+
+    # A pre-existing outbox row is not evidence of consent.
+    await outbox.deliveries.enqueue(task_id="task-a", task_run_id=occurrence_id, run_id=run_id, event="run_completed", provider="dingtalk", target="staff", owner_user_id=NOTICE_OWNER)
+    row = await _poll_dingtalk(outbox, dingtalk_binding.worker)
+    assert (row.status, row.last_error, row.attempts) == ("failed", "disabled_by_owner", 0)
+
+
+@pytest.mark.asyncio
+async def test_dingtalk_scheduled_notices_require_private_binding(outbox, dingtalk_binding):
+    for target, workspace, metadata in [
+        ("member", "group", {"conversation_type": "2", "robot_code": "robot"}),
+        ("legacy", None, {"conversation_type": "1"}),
+        ("mismatch", "group", {"conversation_type": "1", "robot_code": "robot"}),
+    ]:
+        await dingtalk_binding.connections.upsert_connection(owner_user_id=NOTICE_OWNER, provider="dingtalk", external_account_id=target, workspace_id=workspace, metadata=metadata)
+
+    await dingtalk_binding.preferences.patch(NOTICE_OWNER, {"dingtalk": True})
+    await _complete(outbox, *await _occurrence(outbox))
+    assert [(n["provider"], n["target"]) for n in await _notices(outbox)] == [("dingtalk", "staff")]
+
+
+@pytest_asyncio.fixture
+async def dingtalk_notice(outbox, dingtalk_binding):
+    await dingtalk_binding.preferences.patch(NOTICE_OWNER, {"dingtalk": True})
+    await _complete(outbox, *await _occurrence(outbox))
+    return dingtalk_binding
+
+
+async def _poll_dingtalk(outbox, worker, *, after=timedelta()):
+    from sqlalchemy import select
+
+    from deerflow.persistence.notification_deliveries import NotificationDeliveryRow
+    from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
+
+    await worker.run_once(now=datetime.now(UTC) + after)
+    async with outbox.sf() as session:
+        row = (await session.scalars(select(NotificationDeliveryRow))).one()
+        assert (await session.get(ScheduledTaskRunRow, row.task_run_id)).status == "success"
+        return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["revoked", "transferred", "robot_changed", "not_allowed"])
+async def test_dingtalk_rechecks_authorization_after_summary(outbox, dingtalk_notice, monkeypatch, change):
+    from unittest.mock import AsyncMock
+
+    connections = dingtalk_notice.connections
+    (binding,) = await connections.list_connections(NOTICE_OWNER)
+
+    async def change_binding(run_id, user_id):
+        if change == "revoked":
+            await connections.disconnect_connection(connection_id=binding["id"], owner_user_id=user_id)
+        elif change == "transferred":
+            await connections.upsert_connection(owner_user_id="other-owner", provider="dingtalk", external_account_id="staff", metadata=binding["metadata"])
+        elif change == "robot_changed":
+            dingtalk_notice.channel._client_id = "another-robot"
+        else:
+            dingtalk_notice.channel._allowed_users = frozenset({"other"})
+        return "Ready"
+
+    summary = AsyncMock(side_effect=change_binding)
+    monkeypatch.setattr(dingtalk_notice.worker, "_resolve_run_summary", summary)
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", lambda **_: pytest.fail("unauthorized DingTalk request"))
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    summary.assert_awaited_once()
+    assert (row.status, row.attempts, row.parked_attempts) == ("failed", 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["revoked", "reconnected", "transferred", "binding_robot_changed", "channel_robot_changed", "not_allowed"])
+async def test_dingtalk_rechecks_binding_after_token(outbox, dingtalk_notice, monkeypatch, change):
+    connections = dingtalk_notice.connections
+    (binding,) = await connections.list_connections(NOTICE_OWNER)
+    calls = []
+
+    async def handle(request):
+        calls.append(request.url.path)
+        if request.url.path == _DINGTALK_SEND:
+            return httpx.Response(200, json={"processQueryKey": "accepted"})
+        if change == "revoked":
+            assert await connections.disconnect_connection(connection_id=binding["id"], owner_user_id=NOTICE_OWNER)
+        elif change == "reconnected":
+            assert await connections.disconnect_connection(connection_id=binding["id"], owner_user_id=NOTICE_OWNER)
+            await dingtalk_notice.connect()
+        elif change == "transferred":
+            await connections.upsert_connection(owner_user_id="other-owner", provider="dingtalk", external_account_id="staff", metadata=binding["metadata"])
+        elif change == "binding_robot_changed":
+            await connections.upsert_connection(owner_user_id=NOTICE_OWNER, provider="dingtalk", external_account_id="staff", metadata={**binding["metadata"], "robot_code": "another-robot"})
+        elif change == "channel_robot_changed":
+            dingtalk_notice.channel._client_id = "another-robot"
+        else:
+            dingtalk_notice.channel._allowed_users = frozenset({"other"})
+        return httpx.Response(200, json={"accessToken": "test-token"})
+
+    async def open_client(*, timeout):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), timeout=timeout)
+
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", open_client)
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    assert calls == [_DINGTALK_TOKEN]
+    assert (row.status, row.attempts, row.parked_attempts) == ("failed", 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disconnect", "robots", "sent"),
+    [
+        pytest.param(True, ["robot"], False, id="reconnected"),
+        pytest.param(True, ["robot-b"], False, id="reconnected-to-another-robot"),
+        pytest.param(True, ["robot-b", "robot"], False, id="returned-after-disconnect"),
+        pytest.param(False, ["robot-b"], False, id="moved-to-another-robot"),
+        pytest.param(False, ["robot-b", "robot"], False, id="returned-to-first-robot"),
+        pytest.param(False, ["robot"], True, id="same-binding-confirmed-again"),
+    ],
+)
+async def test_dingtalk_notice_stays_with_its_original_binding(outbox, dingtalk_notice, monkeypatch, disconnect, robots, sent):
+    posts = []
+
+    def handle(request):
+        if request.url.path == _DINGTALK_TOKEN:
+            return httpx.Response(200, json={"accessToken": "test-token", "expireIn": 7200})
+        posts.append(json.loads(request.content)["robotCode"])
+        return httpx.Response(200, json={"processQueryKey": "accepted"})
+
+    async def open_client(*, timeout):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), timeout=timeout)
+
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", open_client)
+    (binding,) = await dingtalk_notice.connections.list_connections(NOTICE_OWNER)
+    if disconnect:
+        assert await dingtalk_notice.connections.disconnect_connection(connection_id=binding["id"], owner_user_id=NOTICE_OWNER)
+    for robot in robots:
+        await dingtalk_notice.connect(robot)
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    assert posts == (["robot"] if sent else [])
+    assert (row.status, row.attempts, row.parked_attempts) == ("sent" if sent else "failed", 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_dingtalk_parks_if_binding_lookup_fails_during_client_setup(outbox, dingtalk_notice, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.exc import OperationalError
+
+    channel = dingtalk_notice.channel
+    channel._cached_token = "cached"
+    channel._token_expires_at = float("inf")
+    lookup = AsyncMock(wraps=dingtalk_notice.connections.find_connection_by_external_identity, side_effect=OperationalError("private query", {}, OSError()))
+    posts = []
+
+    def handle(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, json={"processQueryKey": "accepted"})
+
+    async def open_client(*, timeout):
+        monkeypatch.setattr(dingtalk_notice.connections, "find_connection_by_external_identity", lookup)
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), timeout=timeout)
+
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", open_client)
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    lookup.assert_awaited_once()
+    assert posts == []
+    assert (row.status, row.attempts, row.parked_attempts) == ("pending", 0, 1)
+    assert "private query" not in row.last_error
+
+    lookup.side_effect = None
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker, after=timedelta(hours=1))
+    assert row.status == "sent"
+    assert posts == [_DINGTALK_SEND]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "fault"),
+    [
+        (_DINGTALK_TOKEN, httpx.ReadTimeout),
+        (_DINGTALK_TOKEN, httpx.ReadError),
+        (_DINGTALK_SEND, httpx.ConnectTimeout),
+        (_DINGTALK_SEND, httpx.ConnectError),
+        (_DINGTALK_SEND, httpx.PoolTimeout),
+        (_DINGTALK_SEND, httpx.ReadTimeout),
+        (_DINGTALK_SEND, httpx.WriteTimeout),
+        (_DINGTALK_SEND, httpx.ReadError),
+        (_DINGTALK_SEND, httpx.WriteError),
+        (_DINGTALK_SEND, httpx.CloseError),
+    ],
+)
+async def test_dingtalk_transport_parks_then_recovers(outbox, dingtalk_notice, monkeypatch, endpoint, fault):
+    calls = []
+    accepted = []
+
+    def handle(request):
+        path = request.url.path
+        calls.append(path)
+        if path == endpoint and calls.count(path) == 1:
+            raise fault("private transport detail", request=request)
+        if path == _DINGTALK_TOKEN:
+            return httpx.Response(200, json={"accessToken": "test-token", "expireIn": 7200})
+        accepted.append(json.loads(request.content))
+        return httpx.Response(200, json={"processQueryKey": "accepted"})
+
+    async def open_client(*, timeout):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), timeout=timeout)
+
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", open_client)
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    assert (row.status, row.attempts, row.parked_attempts) == ("pending", 0, 1)
+    assert "private transport detail" not in row.last_error
+    assert calls.count(endpoint) == 1 and not accepted
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker, after=timedelta(hours=1))
+    assert row.status == "sent"
+    assert calls.count(endpoint) == 2
+    assert calls.count(_DINGTALK_SEND) == (2 if endpoint == _DINGTALK_SEND else 1)
+    (body,) = accepted
+    assert body["robotCode"] == "robot"
+    assert body["userIds"] == ["staff"]
+    assert "Check the release checklist" in json.loads(body["msgParam"])["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status_code": 403, "json": {"code": "Forbidden"}},
+        {"status_code": 200, "headers": {"Content-Encoding": "gzip"}, "content": b"broken gzip"},
+        {"status_code": 200, "content": b'{"processQueryKey":'},
+        {"status_code": 200, "content": b'{"processQueryKey":"\xff"}'},
+    ],
+    ids=["forbidden", "corrupt_gzip", "truncated_json", "invalid_utf8"],
+)
+async def test_dingtalk_bad_response_uses_the_retry_budget(outbox, dingtalk_notice, monkeypatch, response):
+    """The platform answered, and may have accepted the message: parking would resend it for two days."""
+
+    def handle(request):
+        if request.url.path == _DINGTALK_TOKEN:
+            return httpx.Response(200, json={"accessToken": "test-token", "expireIn": 7200})
+        return httpx.Response(**response)
+
+    async def open_client(*, timeout):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), timeout=timeout)
+
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", open_client)
+    row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    assert (row.status, row.attempts, row.parked_attempts) == ("pending", 1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "close_error", "status", "attempts"),
+    [
+        pytest.param({"json": {"processQueryKey": "accepted"}}, httpx.CloseError, "sent", 0, id="accepted"),
+        pytest.param({"json": {"processQueryKey": "accepted"}}, RuntimeError, "sent", 0, id="unexpected-close-error"),
+        pytest.param({"json": {"processQueryKey": "rejected", "invalidStaffIdList": ["staff"]}}, httpx.CloseError, "failed", 5, id="rejected"),
+        pytest.param({"content": b"{"}, httpx.CloseError, "failed", 5, id="unreadable"),
+    ],
+)
+async def test_dingtalk_client_close_preserves_receipt(outbox, dingtalk_notice, monkeypatch, response, close_error, status, attempts):
+    from unittest.mock import AsyncMock
+
+    dingtalk_notice.channel._cached_token = "cached"
+    dingtalk_notice.channel._token_expires_at = float("inf")
+    posts = []
+    close = AsyncMock(side_effect=close_error("private cleanup detail"))
+
+    def handle(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, **response)
+
+    async def open_client(*, timeout):
+        transport = httpx.MockTransport(handle)
+        transport.aclose = close
+        return httpx.AsyncClient(transport=transport, timeout=timeout)
+
+    monkeypatch.setattr("app.channels.dingtalk._open_http_client", open_client)
+    # Poll past the five-attempt limit to catch a resend after success or exhaustion.
+    for hour in range(6):
+        row = await _poll_dingtalk(outbox, dingtalk_notice.worker, after=timedelta(hours=hour))
+    assert (row.status, row.attempts, row.parked_attempts) == (status, attempts, 0)
+    assert "private cleanup detail" not in (row.last_error or "")
+    assert posts == [_DINGTALK_SEND] * max(1, attempts)
+    assert close.await_count == len(posts)
+
+
+@pytest.mark.asyncio
+async def test_dingtalk_retries_after_peer_reads_post_and_drops_ack(outbox, dingtalk_notice, monkeypatch):
+    from support.local_sockets import LocalHttpServer
+
+    async with LocalHttpServer(body={"accessToken": "test-token", "processQueryKey": "accepted"}, drop_first_response_for=_DINGTALK_SEND) as server:
+        monkeypatch.setattr("app.channels.dingtalk.DINGTALK_API_BASE", server.url.removesuffix("/open"))
+        row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+        assert (row.status, row.attempts, row.parked_attempts) == ("pending", 0, 1)
+        row = await _poll_dingtalk(outbox, dingtalk_notice.worker, after=timedelta(hours=1))
+    received = [body for (method, path, _), body in zip(server.calls, server.requests, strict=True) if method == "POST" and path == _DINGTALK_SEND]
+    assert row.status == "sent"
+    assert len(received) == 2 and received[0] == received[1]
+    assert received[0]["userIds"] == ["staff"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("rejected", "status", "attempts"), [([], "sent", 0), (["staff"], "pending", 1)])
+async def test_dingtalk_delivery_requires_platform_acceptance(outbox, dingtalk_notice, monkeypatch, rejected, status, attempts):
+    from support.local_sockets import LocalHttpServer
+
+    async with LocalHttpServer(body={"accessToken": "test-token", "processQueryKey": "ack", "invalidStaffIdList": rejected}) as server:
+        monkeypatch.setattr("app.channels.dingtalk.DINGTALK_API_BASE", server.url.removesuffix("/open"))
+        row = await _poll_dingtalk(outbox, dingtalk_notice.worker)
+    assert [path for _, path, _ in server.calls] == [_DINGTALK_TOKEN, _DINGTALK_SEND]
+    assert (row.status, row.attempts, row.parked_attempts) == (status, attempts, 0)
 
 
 @pytest.mark.asyncio

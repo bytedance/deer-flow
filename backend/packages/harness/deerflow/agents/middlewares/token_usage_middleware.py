@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_data
+from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY, normalize_token_usage
 
 logger = logging.getLogger(__name__)
@@ -292,7 +293,10 @@ def _add_subagent_usage(message: AIMessage, usage: dict[str, int]) -> AIMessage:
     return message.model_copy(update={"usage_metadata": merged})
 
 
-def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[tuple[str, dict[str, int]]]) -> list[AIMessage]:
+DeferredSubagentUsage = tuple[str, dict[str, int]] | tuple[str, dict[str, int], str | None]
+
+
+def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[DeferredSubagentUsage]) -> list[AIMessage]:
     """Return AIMessage copies carrying usage of subagents that outlived their ToolMessage.
 
     A steered task's pending ToolMessage is no longer next to the latest
@@ -301,9 +305,23 @@ def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[tuple[
     """
     updates: dict[int, AIMessage] = {}
     indexes = [idx for idx in range(len(messages) - 1, -1, -1) if isinstance(messages[idx], AIMessage)]
-    for tool_call_id, usage in deferred:
-        # Compaction can drop the dispatch, so fall back to the newest AIMessage.
-        target = next((idx for idx in indexes if _has_tool_call(messages[idx], tool_call_id)), indexes[0] if indexes else None)
+    for entry in deferred:
+        if len(entry) == 3:
+            tool_call_id, usage, dispatch_message_id = entry
+        else:
+            tool_call_id, usage = entry
+            dispatch_message_id = None
+        target = None
+        if dispatch_message_id:
+            target = next(
+                (idx for idx in indexes if messages[idx].id == dispatch_message_id and _has_tool_call(messages[idx], tool_call_id)),
+                None,
+            )
+        else:
+            target = next((idx for idx in indexes if _has_tool_call(messages[idx], tool_call_id)), None)
+        if target is None:
+            # Compaction can drop the dispatch, so fall back to the newest AIMessage.
+            target = indexes[0] if indexes else None
         if target is None:
             logger.warning("Token budget missed subagent usage for %s: no AIMessage to charge", tool_call_id)
             continue
@@ -322,11 +340,13 @@ def _attribute_completed_subagent_usage(messages: list[Any]) -> dict[int, AIMess
     state_updates: dict[int, AIMessage | ToolMessage] = {}
     if len(messages) >= 2:
         idx = len(messages) - 2
-        # DurableContextMiddleware persists its hidden update right before the
-        # reply that follows a tool batch. It is not a turn boundary, so step
-        # over it. A genuine user message still ends the walk: a steered task's
-        # usage is charged by attribute_deferred_subagent_usage instead.
-        while idx >= 0 and is_durable_context_data(messages[idx]):
+        # DurableContextMiddleware and TodoMiddleware persist hidden updates
+        # (durable-context records and todo reminders / clear notices) right
+        # before the reply that follows a tool batch. Neither is a turn
+        # boundary, so step over them. A genuine user message still ends the
+        # walk: a steered task's usage is charged by
+        # attribute_deferred_subagent_usage instead.
+        while idx >= 0 and (is_durable_context_data(messages[idx]) or is_todo_reminder_message(messages[idx])):
             idx -= 1
         while idx >= 0:
             tool_msg = messages[idx]

@@ -1098,6 +1098,7 @@ def test_client_skill_surface_uses_one_effective_user(monkeypatch):
     from langchain_core.runnables import RunnableConfig
 
     from deerflow.client import DeerFlowClient
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     app_config = _make_app_config()
     _enable_authz(app_config)
@@ -1149,8 +1150,6 @@ def test_client_skill_surface_uses_one_effective_user(monkeypatch):
     monkeypatch.setattr("deerflow.client.apply_prompt_template", lambda **kw: "")
     monkeypatch.setattr("deerflow.client.get_thread_state_schema", lambda *a, **kw: object())
     monkeypatch.setattr("deerflow.client.normalize_middleware_state_schemas", lambda schemas, mode, freq: [])
-    # No user_id in configurable: the effective id must come from here.
-    monkeypatch.setattr("deerflow.client.get_effective_user_id", lambda: "user-123")
 
     client = DeerFlowClient.__new__(DeerFlowClient)
     client._app_config = app_config
@@ -1162,7 +1161,11 @@ def test_client_skill_surface_uses_one_effective_user(monkeypatch):
     client._agent_cache = None
     client._checkpointer = object()
 
-    client._ensure_agent(RunnableConfig(configurable={"user_role": "user"}))
+    token = set_current_user(SimpleNamespace(id="user-123"))
+    try:
+        client._ensure_agent(RunnableConfig(configurable={"user_role": "user"}))
+    finally:
+        reset_current_user(token)
 
     # The filter, the candidate pre-load, and the catalog all used the
     # context-scoped effective user, never the global bucket.

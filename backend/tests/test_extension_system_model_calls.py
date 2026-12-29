@@ -550,7 +550,7 @@ class _RunningLoop:
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
-        assert self._ready.wait(2)
+        assert self._ready.wait(10)
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)

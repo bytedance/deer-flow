@@ -23,6 +23,8 @@ export type ScheduledTask = {
   timezone: string;
   status: ScheduledTaskStatus;
   next_run_at: string | null;
+  /** Gateway projections of the stored instants, including their UTC offsets. */
+  local_times?: { next_run_at?: string; end_at?: string; run_at?: string };
   last_run_at: string | null;
   last_run_id: string | null;
   last_thread_id: string | null;
@@ -133,6 +135,7 @@ export type ScheduledTaskTriggerResult = {
 
 /** Optional body of a resume: new safety caps; `null` clears that cap. */
 export type ScheduledTaskRenewal = {
+  expected_updated_at?: string;
   max_runs?: number | null;
   end_at?: string | null;
 };
