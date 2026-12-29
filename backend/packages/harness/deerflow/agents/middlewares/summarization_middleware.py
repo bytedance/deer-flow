@@ -25,6 +25,7 @@ from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.context_window import user_request_indices
 from deerflow.agents.middlewares.durable_context_middleware import durable_context_history_to_keep, durable_context_messages_to_rescue, is_durable_context_data
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
@@ -316,6 +317,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         policy: dict[str, object] = {
             "trigger": plain_size(self.trigger),
             "keep": plain_size(self.keep),
+            "preserve_current_request_references": True,
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
             "source_coverage": "chronological_chunks",
             "max_summary_chunks": _MAX_SUMMARY_CHUNKS,
@@ -973,20 +975,17 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if cutoff_index <= 0:
             return None
 
-        # The latest real user message (the current request) must survive: peer
-        # rescue no longer covers it (see _preserve_required_context), so
-        # lock its id here and rescue by exact id. This keeps the current request
-        # without "moving cutoff" — which would also retain early AI/Tool turns and
-        # never compress a first-turn long analysis. A Human Input Card reply is
-        # hidden from the UI but is still the user's current request.
-        latest_user_id: str | None = None
-        for msg in reversed(messages):
-            if is_genuine_user_message(msg):
-                latest_user_id = msg.id
+        # The cutoff can fall between a quoted passage and its question.
+        # Collect their IDs before partitioning and leave the cutoff in place
+        # so early tool exchanges still compress during a long first turn.
+        current_request_ids: set[str] = set()
+        for index in reversed(range(len(messages))):
+            if is_genuine_user_message(messages[index]):
+                current_request_ids = {message_id for i in user_request_indices(messages, index) if (message_id := messages[i].id) is not None}
                 break
 
         messages_to_summarize, preserved_messages = self._partition_messages(messages, cutoff_index)
-        messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, latest_user_id=latest_user_id)
+        messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, current_request_ids=current_request_ids)
         if not messages_to_summarize:
             return None
         if replayed:
@@ -1221,7 +1220,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize: list[AnyMessage],
         preserved_messages: list[AnyMessage],
         *,
-        latest_user_id: str | None = None,
+        current_request_ids: set[str],
     ) -> tuple[list[AnyMessage], list[AnyMessage]]:
         """Keep system messages, tagged dynamic-context reminders and the current user request out of compression.
 
@@ -1229,15 +1228,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         survive compaction, including legacy untagged reminders and extension
         instructions. Transient instructions should be injected into requests,
         not state. Tagged reminders (including their ``__memory`` peers) and the
-        latest real user message are also rescued. A subagent keeps its whole system
-        prompt as the leading ``SystemMessage`` in state (``create_agent`` is built
-        with ``system_prompt=None``), so compressing it would leave every later
-        call without its instructions. The untagged ``__user`` peer is deliberately NOT
-        rescued by ID-swap prefix: it is a stale historical request that must be
-        allowed to compress — the source of cross-turn prompt contamination. The
-        *current* request is instead identified by ``latest_user_id``, so a
-        first-turn long analysis keeps its ``__user`` request while its early
-        AI/Tool turns still compress.
+        latest user request with its references are also rescued. A subagent
+        keeps its whole system prompt as the leading ``SystemMessage`` in state
+        (``create_agent`` uses ``system_prompt=None``), so compressing it would
+        leave every later call without its instructions.
+
+        Match ``current_request_ids`` exactly. Matching a reminder's ID prefix
+        would also rescue a stale ``__user`` peer from an earlier turn.
 
         Durable-context data messages ride along the same way. They are the
         persisted summary/ledger/registry view, and compressing them would make
@@ -1253,7 +1250,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
-            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id) or id(msg) in rescued_durable:
+            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or msg.id in current_request_ids or id(msg) in rescued_durable:
                 rescued.append(msg)
             elif not is_durable_context_data(msg):
                 remaining.append(msg)

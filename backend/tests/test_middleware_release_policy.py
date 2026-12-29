@@ -447,6 +447,15 @@ def test_safety_text_only_stop_policy_changes_assembly_identity(monkeypatch):
     assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
 
 
+def test_compaction_reference_retention_changes_assembly_identity(monkeypatch):
+    current = _make_summarization_middleware()
+    previous = _make_summarization_middleware()
+    previous_params = previous.release_policy_parameters()
+    assert previous_params.pop("preserve_current_request_references") is True
+    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
+    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
+
+
 def test_counting_replayed_reasoning_changes_assembly_identity():
     from langchain_core.messages.utils import count_tokens_approximately
 
