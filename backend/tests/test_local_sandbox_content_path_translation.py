@@ -491,3 +491,44 @@ def test_append_to_a_named_pipe_does_not_block_while_classifying(tmp_path, name)
     assert errors == []
     reader_thread.join(5)
     assert received == ["ready\n"]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_read_file_partial_slice_restores_virtual_paths(tmp_path, newline):
+    """A partial line slice must restore virtual paths without leaking host paths."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    content = newline.join(
+        [
+            "#!/bin/sh",
+            "cat /mnt/user-data/outputs/data.csv",
+            "echo /mnt/user-data/workspace/done.txt",
+            "",
+        ]
+    )
+    sandbox.write_file(virtual, content)
+
+    stored = (tmp_path / "workspace" / "run.sh").read_text(encoding="utf-8")
+    assert host in stored
+
+    prefix_slice = sandbox.read_file(virtual, start_line=1, end_line=2)
+    assert prefix_slice == "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv"
+    assert host not in prefix_slice
+
+    middle_slice = sandbox.read_file(virtual, start_line=2, end_line=2)
+    assert middle_slice == "cat /mnt/user-data/outputs/data.csv"
+    assert host not in middle_slice
+
+
+def test_read_file_partial_slice_restores_paths_across_unterminated_append(tmp_path):
+    """An append completing a line must still restore on a partial slice before EOF."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    sandbox.write_file(virtual, "#!/bin/sh\ncp /mnt/user-data/outputs/in.csv")
+    sandbox.write_file(virtual, " /mnt/user-data/workspace/out.csv\necho /mnt/user-data/workspace/tail.txt\n", append=True)
+
+    partial = sandbox.read_file(virtual, start_line=1, end_line=2)
+    assert partial == "#!/bin/sh\ncp /mnt/user-data/outputs/in.csv /mnt/user-data/workspace/out.csv"
+    assert host not in partial

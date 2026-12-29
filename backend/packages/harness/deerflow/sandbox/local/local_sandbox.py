@@ -835,6 +835,31 @@ class LocalSandbox(Sandbox):
         except OSError:
             return None
 
+    @staticmethod
+    def _translated_ranges_for_write(encoded_content: bytes, *, base_offset: int) -> tuple[_TranslatedRange, ...]:
+        """Partition *encoded_content* on LF into verifiable per-line byte ranges.
+
+        Recording one range per line lets sliced ``read_file`` calls verify and
+        restore virtual paths within the read prefix without reading the rest
+        of the file.
+        """
+        ranges: list[_TranslatedRange] = []
+        cursor = 0
+        total = len(encoded_content)
+        while cursor < total:
+            newline = encoded_content.find(b"\n", cursor)
+            end = total if newline < 0 else newline + 1
+            chunk = encoded_content[cursor:end]
+            ranges.append(
+                _TranslatedRange(
+                    base_offset + cursor,
+                    base_offset + end,
+                    hashlib.sha256(chunk).digest(),
+                )
+            )
+            cursor = end
+        return tuple(ranges)
+
     def _remember_agent_written_revision(self, resolved_path: str, ranges: tuple[_TranslatedRange, ...]) -> None:
         identity = self._agent_written_identity(resolved_path)
         if identity is None:
@@ -1615,7 +1640,7 @@ class LocalSandbox(Sandbox):
             if track_write:
                 previous = self._agent_written_paths.get(resolved_path)
                 ranges = previous.ranges if append and previous is not None else ()
-                ranges = ranges + (_TranslatedRange(range_offset, range_offset + len(encoded_content), hashlib.sha256(encoded_content).digest()),)
+                ranges = ranges + self._translated_ranges_for_write(encoded_content, base_offset=range_offset)
                 self._remember_agent_written_revision(resolved_path, ranges)
             else:
                 self._agent_written_paths.pop(resolved_path, None)
