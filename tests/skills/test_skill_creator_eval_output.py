@@ -76,21 +76,37 @@ def test_evaluator_import_preserves_bytecode_setting(monkeypatch, tmp_path):
     assert sys.dont_write_bytecode is False
 
 
-@pytest.mark.parametrize("second_label", [True, False])
-def test_optimizer_rejects_duplicate_queries_before_evaluation(tmp_path, second_label):
+def _run_optimizer(tmp_path, rows, *extra_args):
     eval_set = tmp_path / "eval.json"
-    rows = [{"query": "Summarize this PDF", "should_trigger": label} for label in (True, second_label)]
     eval_set.write_text(json.dumps(rows), encoding="utf-8")
     args = ["--skill-path", str(SKILL_ROOT), "--eval-set", str(eval_set), "--model", "offline-test", "--report", "none", "--max-iterations", "1"]
-    result = subprocess.run(
-        [sys.executable, "-B", "-m", "scripts.run_loop", *args],
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "scripts.run_loop", *args, *extra_args],
         cwd=tmp_path,
         env={**os.environ, "PATH": "", "PYTHONPATH": str(SKILL_ROOT)},
         capture_output=True,
         text=True,
         timeout=15,
     )
+
+
+@pytest.mark.parametrize("second_label", [True, False])
+def test_optimizer_rejects_duplicate_queries_before_evaluation(tmp_path, second_label):
+    rows = [{"query": "Summarize this PDF", "should_trigger": label} for label in (True, second_label)]
+    result = _run_optimizer(tmp_path, rows)
     assert result.returncode != 0
     assert "duplicate query" in result.stderr
     assert "use --runs-per-query" in result.stderr
     assert not result.stdout
+
+
+@pytest.mark.parametrize("runs", [0, -1])
+def test_optimizer_rejects_nonpositive_runs_per_query(tmp_path, runs):
+    rows = [{"query": f"Query {i}", "should_trigger": i < 2} for i in range(4)]
+    results_dir = tmp_path / "results"
+    result = _run_optimizer(tmp_path, rows, "--runs-per-query", str(runs), "--results-dir", str(results_dir))
+
+    assert result.returncode == 2
+    assert "--runs-per-query must be at least 1" in result.stderr
+    assert not result.stdout
+    assert not results_dir.exists()
