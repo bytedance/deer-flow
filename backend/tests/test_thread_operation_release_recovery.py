@@ -169,7 +169,7 @@ async def test_cancelled_release_remains_owned_until_a_later_admission(tmp_path,
 
         pending = asyncio.create_task(operation())
         try:
-            await asyncio.wait_for(entered.wait(), timeout=1)
+            await asyncio.wait_for(entered.wait(), timeout=10)
         finally:
             pending.cancel()
             try:

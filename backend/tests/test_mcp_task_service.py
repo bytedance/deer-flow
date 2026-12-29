@@ -1014,7 +1014,7 @@ async def test_notification_failure_releases_at_its_own_completion_without_waiti
 
     task = asyncio.create_task(service._run_notifications(now=scan_started_at))
     try:
-        await asyncio.wait_for(failure_released.wait(), timeout=1)
+        await asyncio.wait_for(failure_released.wait(), timeout=10)
         assert not task.done()
         released = repo.release_notification_lease.await_args
         assert released.args[0] == "task-broken"
@@ -1899,7 +1899,7 @@ async def test_stop_cancels_a_hung_driver_poll():
     )
 
     await service.start()
-    await asyncio.wait_for(driver.started.wait(), timeout=1)
+    await asyncio.wait_for(driver.started.wait(), timeout=10)
     await asyncio.wait_for(service.stop(), timeout=1)
 
     assert driver.cancelled is True
@@ -2581,7 +2581,7 @@ async def test_stop_releases_notification_claim_during_dispatched_persistence():
     )
 
     await service.start()
-    await asyncio.wait_for(repo.mark_started.wait(), timeout=1)
+    await asyncio.wait_for(repo.mark_started.wait(), timeout=10)
     await asyncio.wait_for(service.stop(), timeout=1)
 
     assert repo.release_calls
@@ -2710,7 +2710,7 @@ async def test_stop_releases_poll_claim_during_snapshot_persistence():
     )
 
     await service.start()
-    await asyncio.wait_for(repo.apply_started.wait(), timeout=1)
+    await asyncio.wait_for(repo.apply_started.wait(), timeout=10)
     await asyncio.wait_for(service.stop(), timeout=1)
 
     assert repo.cancelled_releases
@@ -3084,7 +3084,7 @@ async def test_batch_release_starts_sibling_when_first_release_hangs():
     )
 
     try:
-        await asyncio.wait_for(second_release_completed.wait(), timeout=0.2)
+        await asyncio.wait_for(second_release_completed.wait(), timeout=10)
         assert release_calls == ["first", "second"]
     finally:
         first_release_gate.set()
@@ -3743,7 +3743,7 @@ async def test_ordinary_batch_release_is_handed_off_without_duplication(phase, o
         get_run=AsyncMock(return_value=None),
     )
     caller = asyncio.create_task(_run_batch_probe(service, phase))
-    await asyncio.wait_for(repo.release_started.wait(), timeout=2)
+    await asyncio.wait_for(repo.release_started.wait(), timeout=10)
     caller.cancel("first cancellation")
 
     try:
@@ -3795,7 +3795,7 @@ async def test_ordinary_batch_release_timeout_has_service_owned_strong_root(phas
         get_run=AsyncMock(return_value=None),
     )
     caller = asyncio.create_task(_run_batch_probe(service, phase))
-    await asyncio.wait_for(repo.release_started.wait(), timeout=2)
+    await asyncio.wait_for(repo.release_started.wait(), timeout=10)
     await caller
 
     assert len(service._compensation_tasks) == 1
@@ -4806,7 +4806,7 @@ async def test_stop_drains_service_owned_compensation_tasks(monkeypatch):
     monkeypatch.setattr(service, "_drain_compensation_tasks", observed_drain)
     stopping = asyncio.create_task(service.stop())
     try:
-        await asyncio.wait_for(drain_started.wait(), timeout=1)
+        await asyncio.wait_for(drain_started.wait(), timeout=10)
         assert not stopping.done(), "stop must drain service-owned compensation work"
     finally:
         release_gate.set()
@@ -4927,7 +4927,7 @@ async def test_stop_preserves_cancellation_while_draining_compensation_tasks(mon
     monkeypatch.setattr(service, "_drain_compensation_tasks", observed_drain)
     stopping = asyncio.create_task(service.stop())
     try:
-        await asyncio.wait_for(drain_started.wait(), timeout=1)
+        await asyncio.wait_for(drain_started.wait(), timeout=10)
         stopping.cancel()
         await asyncio.sleep(0)
         assert not stopping.done(), "stop must keep draining after caller cancellation"

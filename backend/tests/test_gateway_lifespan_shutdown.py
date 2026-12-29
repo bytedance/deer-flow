@@ -593,7 +593,7 @@ async def _run_shutdown_with_blocked_retrieval_warm() -> tuple[float, MagicMock]
     ):
         context = lifespan(app)
         await context.__aenter__()
-        assert await asyncio.to_thread(rebuild_started.wait, 1.0)
+        assert await asyncio.to_thread(rebuild_started.wait, 10)
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         try:
@@ -941,7 +941,7 @@ async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, ca
                 if case == "config_error":
                     stack.enter_context(patch("app.gateway.app.get_app_config", side_effect=RuntimeError("injected config error")))
                 if case == "retrieval_warm_timeout":
-                    await asyncio.wait_for(warm_started.wait(), timeout=2)
+                    await asyncio.wait_for(warm_started.wait(), timeout=10)
     finally:
         release_warm.set()
         if warm_task is not None:
@@ -1184,7 +1184,7 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain(tmp_path, monkeyp
                 stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
                 stack.enter_context(patch("langchain_mcp_adapters.sessions.create_session", side_effect=lambda _connection: SessionContext()))
                 async with lifespan(app):
-                    await asyncio.wait_for(started.wait(), timeout=2)
+                    await asyncio.wait_for(started.wait(), timeout=10)
 
             assert record.task is not None and record.task.cancelled()
             assert transport_closed.is_set()

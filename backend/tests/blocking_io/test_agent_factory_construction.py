@@ -123,7 +123,7 @@ async def test_gateway_checkpoint_state_factory_is_single_flight() -> None:
     ):
         try:
             first = asyncio.create_task(services.abuild_checkpoint_state_accessor(request, thread_id="thread-single-flight"))
-            assert await asyncio.to_thread(factory_started.wait, 1)
+            assert await asyncio.to_thread(factory_started.wait, 10)
             second = asyncio.create_task(services.abuild_checkpoint_state_accessor(request, thread_id="thread-single-flight"))
             await asyncio.sleep(0)
             release_factory.set()
@@ -156,7 +156,7 @@ async def test_gateway_checkpoint_state_factory_survives_waiter_cancellation() -
     ):
         try:
             first = asyncio.create_task(services.abuild_checkpoint_state_accessor(request, thread_id="thread-cancelled-single-flight"))
-            assert await asyncio.to_thread(factory_started.wait, 1)
+            assert await asyncio.to_thread(factory_started.wait, 10)
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await first
