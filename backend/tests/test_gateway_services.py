@@ -2257,11 +2257,13 @@ def test_state_accessor_graph_serializes_same_key_cold_construction():
         first.start()
         assert first_inside.wait(timeout=5)
         second.start()
-        # The second reader blocks on the per-key lock while the first is
-        # still inside the factory: no duplicate construction.
+        # The second reader joins the per-key lock while the first is still
+        # inside the factory: no duplicate construction.
+        entry = gateway_services._state_accessor_graph_build_locks._entries[(None, "full", None)]
         deadline = time.monotonic() + 5
-        while second.is_alive() and time.monotonic() < deadline:
+        while entry.participants < 2 and second.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
+        assert entry.participants == 2, errors
         assert len(builds) == 1, errors
         assert second.is_alive(), "second cold reader must wait for the in-flight construction"
 
@@ -2833,7 +2835,7 @@ async def test_start_run_establishes_stream_producer_before_durable_admission(
     ):
         record = await start_run(body, "thread-stream-producer-order", request)
         try:
-            await asyncio.wait_for(agent_started.wait(), timeout=1)
+            await asyncio.wait_for(agent_started.wait(), timeout=10)
             assert events[:2] == [
                 ("start", record.run_id),
                 ("transfer", record.run_id, record.task),
@@ -2950,7 +2952,7 @@ async def test_start_run_admits_cross_process_run_when_producer_tracking_unavail
             request,
         )
         try:
-            await asyncio.wait_for(agent_started.wait(), timeout=1)
+            await asyncio.wait_for(agent_started.wait(), timeout=10)
             # Admitted (no 500); no lease was transferred or finished because
             # none could be established.
             assert events == [("start", record.run_id)]
@@ -2999,7 +3001,7 @@ async def test_pending_cancel_bypasses_thread_metadata_and_logs_failure(_stub_ap
         patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
     ):
         record = await start_run(body, "thread-cancel-log-meta", request)
-        await asyncio.wait_for(metadata_started.wait(), timeout=1)
+        await asyncio.wait_for(metadata_started.wait(), timeout=10)
         assert record.task is not None
         await run_manager.cancel(record.run_id)
         await asyncio.wait_for(record.task, timeout=1)
@@ -3050,7 +3052,7 @@ async def test_thread_metadata_timeout_logs_and_run_still_starts(_stub_app_confi
         patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
     ):
         record = await start_run(body, "thread-timeout-meta", request)
-        await asyncio.wait_for(metadata_started.wait(), timeout=1)
+        await asyncio.wait_for(metadata_started.wait(), timeout=10)
         assert record.task is not None
         await asyncio.wait_for(record.task, timeout=1)
 

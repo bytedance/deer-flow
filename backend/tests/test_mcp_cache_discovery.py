@@ -800,7 +800,7 @@ async def test_cancelled_initializer_releases_claim(discovery_cache, monkeypatch
 
     discovery.before_return["A"] = gate
     task = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

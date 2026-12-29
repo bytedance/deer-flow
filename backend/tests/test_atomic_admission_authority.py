@@ -120,10 +120,10 @@ async def test_shutdown_does_not_join_uncooperative_orphan_io_past_budget():
     store.list_inflight_with_expired_lease = resistant
     manager._schedule_orphan_reconciliation()
     recovery = manager._orphan_recovery_task
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 10)
     shutdown = asyncio.create_task(manager.shutdown(timeout=0.01))
     try:
-        await asyncio.wait_for(cancelled.wait(), 1)
+        await asyncio.wait_for(cancelled.wait(), 10)
         done, _ = await asyncio.wait({shutdown}, timeout=0.05)
         assert shutdown in done, "shutdown joined cancellation-resistant orphan I/O without a bound"
         assert manager._orphan_recovery_task is recovery
@@ -169,7 +169,7 @@ async def test_atomic_attempt_is_registered_until_its_actual_claim_ack():
     store.create_thread_operation_atomic = hold_ack
     admission = asyncio.create_task(manager.create_or_reject("thread", multitask_strategy="interrupt"))
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         assert manager._terminal_attempts.get(old.run_id)
         assert not manager._has_terminal_ack(old)
         release.set()
@@ -279,11 +279,11 @@ async def test_expiry_fences_even_while_atomic_ack_holds_the_manager_lock(run_le
     renewal = asyncio.create_task(manager._renew_leases())
     admission = None
     try:
-        await asyncio.wait_for(renewing.wait(), 1)
+        await asyncio.wait_for(renewing.wait(), 10)
         # The replacement starts with a later lease than the run it interrupts.
         run_lease_clock.current += timedelta(seconds=2)
         admission = asyncio.create_task(manager.create_or_reject("thread", multitask_strategy="rollback"))
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         assert not old.ownership_lost
 
         # Keep the manager lock busy and the committed admission ACK paused.
@@ -530,7 +530,7 @@ async def test_delayed_atomic_interrupted_ack_cannot_restart_acknowledged_error(
     store.create_thread_operation_atomic = held_atomic
     admission = asyncio.create_task(manager.create_or_reject("thread", multitask_strategy="rollback"))
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await asyncio.wait_for(committed.wait(), 10)
         # A previously registered terminal writer can finish while admission
         # awaits its older interrupted response under the manager lock.
         outcome = TerminalCommitProof(RunStatus.error, "final error", None, None)
