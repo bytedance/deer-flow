@@ -1,0 +1,111 @@
+name: Merge Queue Regression Pilot
+
+on:
+  workflow_dispatch:
+  merge_group:
+    types: [checks_requested]
+  # Exercise the pilot itself in this draft PR, not on every ordinary PR.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/merge-queue-regressions.json'
+      - '.github/workflows/merge-queue-regressions.yml'
+      - 'scripts/merge_queue_regressions.py'
+      - 'backend/tests/test_merge_queue_regressions.py'
+
+permissions:
+  contents: read
+
+# No existing job or ruleset is changed. Do not require these checks yet.
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      frontend: ${{ steps.scope.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Plan from complete candidate diff
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || '' }}
+        run: |
+          python3 scripts/merge_queue_regressions.py plan --event "$GITHUB_EVENT_NAME" --base-sha "$BASE_SHA" --report regression-results/plan.json >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: merge-queue-regression-plan
+          path: regression-results/plan.json
+          retention-days: 14
+
+  backend-regression:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.1'
+          enable-cache: false
+      - name: Install locked default backend environment
+        working-directory: backend
+        run: uv sync --locked --group dev
+      - name: Run focused backend sample
+        run: python3 scripts/merge_queue_regressions.py run --suite backend --junit regression-results/backend.xml --report regression-results/backend.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: merge-queue-regression-backend
+          path: regression-results/
+          retention-days: 14
+
+  frontend-regression:
+    needs: plan
+    if: needs.plan.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble
+      options: --ipc=host
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.1'
+          enable-cache: false
+      - name: Install container-compatible Python
+        run: uv python install 3.12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Enable pinned pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.26.2 --activate
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Run focused model-selection sample
+        run: uv run --no-project --python 3.12 python scripts/merge_queue_regressions.py run --suite frontend --junit regression-results/frontend.xml --report regression-results/frontend.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: merge-queue-regression-frontend
+          path: regression-results/
+          retention-days: 14

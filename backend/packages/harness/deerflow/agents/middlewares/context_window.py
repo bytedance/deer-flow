@@ -11,7 +11,7 @@ Nothing here mutates the messages it receives; callers pass request copies.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -331,10 +331,17 @@ def _active_turn_start(messages: list[Any]) -> int:
         )
     if start is None:
         return next((i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)), 0)
+    return min(user_request_indices(messages, start))
 
-    # The UI sends quotes and sidecar context before the question. The server
-    # can insert a date or memory reminder between them.
-    for index in reversed(range(start)):
+
+def user_request_indices(messages: Sequence[object], user_index: int) -> Iterator[int]:
+    """Yield the question and its attached references, newest first.
+
+    Trimming protects the turn from its earliest reference. Compaction needs
+    just the input messages, even across an intervening date or memory reminder.
+    """
+    yield user_index
+    for index in reversed(range(user_index)):
         message = messages[index]
         if isinstance(message, (AIMessage, ToolMessage)):
             break
@@ -342,10 +349,9 @@ def _active_turn_start(messages: list[Any]) -> int:
             continue
         kwargs = message.additional_kwargs
         if kwargs.get("hide_from_ui") and (kwargs.get("conversation_quote_context") is True or kwargs.get("sidecar_context") is True):
-            start = index
+            yield index
         elif _is_caller_input(message):
             break
-    return start
 
 
 def _ends_with_notice(messages: Any, *names: str) -> bool:
