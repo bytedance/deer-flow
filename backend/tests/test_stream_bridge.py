@@ -6,6 +6,7 @@ import os
 import re
 import uuid
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 import anyio
 import pytest
 from pydantic import ValidationError
+from redis.exceptions import NoScriptError
 
 from deerflow.config.stream_bridge_config import (
     MAX_HEARTBEAT_INTERVAL_SECONDS,
@@ -27,6 +29,7 @@ from deerflow.runtime import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridg
 # directly from the submodule.
 from deerflow.runtime.stream_bridge.redis import (
     _COMPARE_XADD_SCRIPT,
+    _READ_RETAINED_BOUNDS_SCRIPT,
     _RECOVER_EXPIRED_PRODUCER_SCRIPT,
     _XADD_IF_NO_ACTIVE_PRODUCER_SCRIPT,
     RedisStreamBridge,
@@ -58,6 +61,8 @@ class _FakeRedis:
         self.closed = False
         self.ping_calls = 0
         self.ping_error: Exception | None = None
+        self.bounds_cached = False
+        self.bounds_commands = []
         self.round_trips = 0
         self._eval_lock = asyncio.Lock()
 
@@ -306,12 +311,9 @@ class _FakeRedisPipeline:
         self.ops.append(("expire", name, seconds))
         return self
 
-    def xrange(self, name, min="-", max="+", count=None):
-        self.ops.append(("xrange", name, min, max, count))
-        return self
-
-    def xrevrange(self, name, max="+", min="-", count=None):
-        self.ops.append(("xrevrange", name, max, min, count))
+    def evalsha(self, sha, numkeys, name, cursor, count):
+        assert numkeys == 1
+        self.ops.append(("bounds", "evalsha", name, cursor, count))
         return self
 
     def xread(self, streams, count=None, block=None):
@@ -319,7 +321,11 @@ class _FakeRedisPipeline:
         return self
 
     def eval(self, script, numkeys, *args):
-        self.ops.append(("eval", script, numkeys, args))
+        if script == _READ_RETAINED_BOUNDS_SCRIPT:
+            assert numkeys == 1
+            self.ops.append(("bounds", "eval", *args))
+        else:
+            self.ops.append(("eval", script, numkeys, args))
         return self
 
     async def execute(self, raise_on_error=True):
@@ -332,12 +338,19 @@ class _FakeRedisPipeline:
             elif op[0] == "expire":
                 _, name, seconds = op
                 results.append(await self.redis.expire(name, seconds))
-            elif op[0] == "xrange":
-                _, name, min_id, max_id, count = op
-                results.append(await self.redis.xrange(name, min=min_id, max=max_id, count=count))
-            elif op[0] == "xrevrange":
-                _, name, max_id, min_id, count = op
-                results.append(await self.redis.xrevrange(name, max=max_id, min=min_id, count=count))
+            elif op[0] == "bounds":
+                _, command, name, cursor, count = op
+                self.redis.bounds_commands.append(command)
+                if command == "evalsha" and not self.redis.bounds_cached:
+                    raise NoScriptError("script evicted")
+                self.redis.bounds_cached = True
+                entries = self.redis.streams.get(name, [])
+                if not entries:
+                    results.append([])
+                elif len(entries) <= count and not _stream_id_gt(cursor, entries[-1][0]):
+                    results.append([len(entries), int(self.redis._tail_is_end(name))])
+                else:
+                    results.append([entries[0][0], entries[-1][0], int(self.redis._tail_is_end(name))])
             elif op[0] == "xread":
                 _, streams, count, block = op
                 results.append(await self.redis.xread(streams, count=count, block=block))
@@ -792,6 +805,28 @@ async def test_redis_publish_subscribe(redis_bridge: RedisStreamBridge):
     assert [entry.event for entry in received[:-1]] == ["metadata", "values"]
     assert received[0].data == {"run_id": run_id}
     assert received[-1] is END_SENTINEL
+
+
+@pytest.mark.anyio
+async def test_redis_replay_reuses_bounds_script_and_recovers_after_eviction(redis_bridge: RedisStreamBridge):
+    fake = redis_bridge._redis
+    await redis_bridge.publish("run", "values", {"step": 1})
+    await redis_bridge.publish("run", "values", {"step": 2})
+    await redis_bridge.publish_end("run")
+
+    async def check_replay() -> None:
+        replay = [item async for item in redis_bridge.subscribe("run", last_event_id="1-0")]
+        assert [entry.data for entry in replay[:-1]] == [{"step": 2}]
+        assert replay[-1] is END_SENTINEL
+
+    await check_replay()
+    await check_replay()
+    assert fake.bounds_commands == ["eval", "evalsha"]
+
+    fake.bounds_cached = False
+    await check_replay()
+    assert [item async for item in redis_bridge.subscribe("run", last_event_id="3-0")] == [END_SENTINEL]
+    assert fake.bounds_commands[2:] == ["evalsha", "eval", "evalsha"]
 
 
 @pytest.mark.anyio
@@ -3563,6 +3598,153 @@ async def test_redis_integration_owned_end_recreates_missing_buffer_with_live_le
 @pytest.mark.integration
 @requires_redis
 @pytest.mark.anyio
+async def test_redis_integration_replay_transfers_only_requested_payloads(real_redis_bridge):
+    """A retained boundary must not send an extra copy of its data to the subscriber."""
+    bridge = real_redis_bridge
+    run_id = "integ-replay-bounds"
+    await bridge.publish(run_id, "values", {"text": "already-seen"})
+    # Use a synchronous frame so both entries are visible before XRANGE.
+    await bridge.publish(run_id, "updates", {"text": "next-token"})
+    key = bridge._stream_key(run_id)
+    first, last = await bridge._redis.xrange(key)
+
+    # Inspect just this client's script responses on both cold and warm reads.
+    bounds = defaultdict(list)
+
+    def capture(command, reply, **kwargs):
+        bounds[command].append(reply)
+        return reply
+
+    for command in ("EVAL", "EVALSHA"):
+        bridge._redis.set_response_callback(command, partial(capture, command))
+    for _ in range(2):
+        stream = bridge.subscribe(run_id, last_event_id=first[0])
+        try:
+            with anyio.fail_after(2):
+                event = await anext(stream)
+            assert event.id == last[0]
+            assert event.data == {"text": "next-token"}
+        finally:
+            await stream.aclose()
+    # The entire stream fits in one read. Only the retained count and END
+    # flag are needed to decide whether the cursor precedes the first ID.
+    expected = [[2, 0]]
+    assert bounds == {"EVAL": expected, "EVALSHA": expected}
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [63, 64, 65, 67])
+async def test_redis_integration_replay_checks_the_cursor_across_batches(real_redis_bridge, size: int):
+    bridge = real_redis_bridge
+    key = bridge._stream_key("replay")
+    end_id = f"{size * 2}-0"
+    async with bridge._redis.pipeline(transaction=False) as pipe:
+        for index in range(1, size):
+            pipe.xadd(key, {"kind": "event", "data": str(index)}, id=f"{index * 2}-0")
+        pipe.xadd(key, {"kind": "end"}, id=end_id)
+        await pipe.execute()
+
+    # The first cursor exists. The second falls between two retained IDs.
+    for cursor in ("2-0", "3-0"):
+        with anyio.fail_after(3):
+            items = [item async for item in bridge.subscribe("replay", last_event_id=cursor)]
+        assert [item.data for item in items[:-1]] == list(range(2, size))
+        assert items[-1] is END_SENTINEL
+    for cursor in ("1-0", f"{size * 2 + 1}-0"):
+        with anyio.fail_after(3):
+            assert [item async for item in bridge.subscribe("replay", last_event_id=cursor)] == [StreamGap(cursor, "2-0", end_id)]
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("eval", """ERR unknown command 'EVAL', with args beginning with: 'if fields[index] == "kind"'"""),
+        ("evalsha", "ERR unknown command 'EVALSHA', with args beginning with:"),
+        ("evalsha", "ERR unknown command `EVALSHA`, with args beginning with:"),
+    ],
+)
+async def test_redis_integration_replay_without_scripting_command(real_redis_bridge, monkeypatch, command, error):
+    """A renamed EVALSHA can fail only after the first 64 events were delivered."""
+    bridge = real_redis_bridge
+    key = bridge._stream_key("replay")
+    async with bridge._redis.pipeline(transaction=False) as pipe:
+        for index in range(65):
+            pipe.xadd(key, {"kind": "event", "data": str(index)})
+        pipe.xadd(key, {"kind": "end"})
+        await pipe.execute()
+
+    # Have Redis return the server error through redis-py's real pipeline
+    # without renaming a command for every client of the test server.
+    attempts = 0
+
+    def unavailable(pipe, *args):
+        nonlocal attempts
+        attempts += 1
+        return pipe.execute_command("EVAL", "return redis.error_reply(ARGV[1])", 0, error)
+
+    monkeypatch.setattr(f"redis.asyncio.client.Pipeline.{command}", unavailable)
+    with anyio.fail_after(3):
+        items = [item async for item in bridge.subscribe("replay")]
+    assert attempts == 1
+    assert [item.data for item in items[:-1]] == list(range(65))
+    assert items[-1] is END_SENTINEL
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", ["unknown command 'EVALSHA_RO'", "unknown command 'XREAD'", "other failure in EVALSHA"])
+async def test_redis_integration_replay_propagates_unrelated_errors(real_redis_bridge, monkeypatch, error):
+    from redis.exceptions import ResponseError
+
+    await real_redis_bridge.publish_end("replay")
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._READ_RETAINED_BOUNDS_SCRIPT", f'return redis.error_reply("ERR {error}")')
+    with pytest.raises(ResponseError, match=error):
+        await anext(real_redis_bridge.subscribe("replay"))
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+async def test_redis_integration_trim_between_script_miss_and_retry(real_redis_bridge, monkeypatch):
+    """A failed EXEC can already contain rows that the retry must discard."""
+    bridge = real_redis_bridge
+    client = bridge._redis
+    key = bridge._stream_key("retry")
+    await bridge.publish("retry", "messages", {"step": 1})
+    await bridge.publish("retry", "messages", {"step": 2})
+    await bridge.publish_end("retry")
+    first, _, end = await client.xrange(key)
+    assert [item async for item in bridge.subscribe("retry", last_event_id=end[0])] == [END_SENTINEL]
+
+    # Force a real NOSCRIPT without flushing other users' scripts. Trim only
+    # after Redis executed the failed transaction and before the next one.
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.redis._READ_RETAINED_BOUNDS_SHA", "0" * 40)
+    pipeline = client.pipeline
+
+    @asynccontextmanager
+    async def trim_on_miss(*args, **kwargs):
+        try:
+            async with pipeline(*args, **kwargs) as pipe:
+                yield pipe
+        except NoScriptError:
+            await client.xtrim(key, maxlen=1, approximate=False)
+            raise
+
+    monkeypatch.setattr(client, "pipeline", trim_on_miss)
+    with anyio.fail_after(3):
+        items = [item async for item in bridge.subscribe("retry", last_event_id=first[0])]
+    assert items == [StreamGap(first[0], end[0], end[0])]
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
 async def test_redis_integration_replays_after_last_event_id(real_redis_bridge):
     run_id = "integ-replay"
     await real_redis_bridge.publish(run_id, "metadata", {"run_id": run_id})
@@ -3583,6 +3765,13 @@ async def test_redis_integration_replays_after_last_event_id(real_redis_bridge):
 
     assert [e.event for e in received[:-1]] == ["values"]
     assert received[-1] is END_SENTINEL
+
+    # At the END cursor XREAD is empty. The snapshot must still signal completion.
+    key = real_redis_bridge._stream_key(run_id)
+    end_id = (await real_redis_bridge._redis.xrevrange(key, count=1))[0][0]
+    with anyio.fail_after(2):
+        terminal = [item async for item in real_redis_bridge.subscribe(run_id, last_event_id=end_id)]
+    assert terminal == [END_SENTINEL]
 
 
 @pytest.mark.integration
@@ -3791,27 +3980,76 @@ async def test_redis_end_scan_switch_and_tail_fast_path(owned, enabled):
         await bridge.close()
 
 
-@pytest.mark.integration
-@requires_redis
-@pytest.mark.anyio
-@pytest.mark.parametrize("owned", [False, True], ids=["recovery", "owner"])
-@pytest.mark.parametrize("enabled", [True, False], ids=["compatibility-scan", "tail-only"])
-async def test_redis_integration_end_scan_switch_with_xrange_denied(real_redis_bridge, owned, enabled):
-    """Deny XRANGE so real Lua proves that tail-only END never scans history."""
+@pytest.fixture
+async def restricted_redis(real_redis_bridge, request):
     from redis.asyncio import ConnectionPool, Redis
-    from redis.exceptions import ResponseError
 
     admin = real_redis_bridge._redis
     server = await admin.info("server")
     if int(server["redis_version"].split(".", 1)[0]) < 6:
-        pytest.skip("This scan-path probe uses Redis 6+ ACLs")
-    username = "end-scan-" + uuid.uuid4().hex
+        pytest.skip("This probe uses Redis 6+ ACLs")
+    username = "stream-acl-" + uuid.uuid4().hex
     prefix = real_redis_bridge._key_prefix
-    await admin.acl_setuser(username, enabled=True, reset=True, passwords=["+fixture-password"], keys=[f"{prefix}:*"], categories=["+all"], commands=["-xrange"])
+    await admin.acl_setuser(username, enabled=True, reset=True, passwords=["+fixture-password"], keys=[f"{prefix}:*"], categories=["+all"], commands=request.param)
     pool = ConnectionPool.from_url(REDIS_TEST_URL, decode_responses=True)
     pool.connection_kwargs.update(username=username, password="fixture-password")
     client = Redis(connection_pool=pool)
-    bridge = RedisStreamBridge(redis_url=REDIS_TEST_URL, queue_maxsize=8, key_prefix=prefix, legacy_end_scan_enabled=enabled, client=client)
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        await pool.disconnect()
+        await admin.acl_deluser(username)
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("restricted_redis", [["-eval"], ["-evalsha"], ["-xlen"]], indirect=True, ids=["no-eval", "no-evalsha", "no-xlen"])
+async def test_redis_integration_stream_reader_with_restricted_commands(real_redis_bridge, restricted_redis):
+    await real_redis_bridge.publish("run", "messages", {"step": 1})
+    await real_redis_bridge.publish_end("run")
+    key = real_redis_bridge._stream_key("run")
+    end_id = (await real_redis_bridge._redis.xrevrange(key, count=1))[0][0]
+    reader = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=real_redis_bridge._key_prefix, client=restricted_redis)
+    try:
+        with anyio.fail_after(3):
+            for _ in range(2):
+                items = [item async for item in reader.subscribe("run")]
+                assert [event.data for event in items[:-1]] == [{"step": 1}]
+                assert items[-1] is END_SENTINEL
+            assert [item async for item in reader.subscribe("run", last_event_id=end_id)] == [END_SENTINEL]
+    finally:
+        await reader.close()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("restricted_redis", [["-eval", "-xread"]], indirect=True, ids=["no-xread"])
+async def test_redis_integration_script_fallback_propagates_denied_reads(real_redis_bridge, restricted_redis):
+    from redis.exceptions import NoPermissionError
+
+    reader = RedisStreamBridge(redis_url=REDIS_TEST_URL, key_prefix=real_redis_bridge._key_prefix, client=restricted_redis)
+    try:
+        with pytest.raises(NoPermissionError, match="(?i)xread"):
+            await anext(reader.subscribe("run"))
+    finally:
+        await reader.close()
+
+
+@pytest.mark.integration
+@requires_redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("restricted_redis", [["-xrange"]], indirect=True, ids=["no-xrange"])
+@pytest.mark.parametrize("owned", [False, True], ids=["recovery", "owner"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["compatibility-scan", "tail-only"])
+async def test_redis_integration_end_scan_switch_with_xrange_denied(real_redis_bridge, restricted_redis, owned, enabled):
+    """Deny XRANGE so real Lua proves that tail-only END never scans history."""
+    from redis.exceptions import ResponseError
+
+    admin = real_redis_bridge._redis
+    bridge = RedisStreamBridge(redis_url=REDIS_TEST_URL, queue_maxsize=8, key_prefix=real_redis_bridge._key_prefix, legacy_end_scan_enabled=enabled, client=restricted_redis)
     run_id = "scan-switch-acl"
     try:
         if owned:
@@ -3828,9 +4066,4 @@ async def test_redis_integration_end_scan_switch_with_xrange_denied(real_redis_b
                 await bridge.publish(run_id, "late", {})
             assert [fields["kind"] for _, fields in await admin.xrange(bridge._stream_key(run_id))] == ["event", "end"]
     finally:
-        try:
-            await bridge.close()
-        finally:
-            await client.aclose()
-            await pool.disconnect()
-            await admin.acl_deluser(username)
+        await bridge.close()
