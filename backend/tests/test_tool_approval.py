@@ -1,6 +1,7 @@
 """Behavioral suite for tool approval policy, call-id binding, reviewer, store, migration, and runtime execution."""
 
 import asyncio
+import copy
 import json
 import sqlite3
 import threading
@@ -1393,9 +1394,11 @@ async def test_a_recorded_human_answer_cannot_be_contradicted_by_a_terminal_writ
         await store.decide("request", answer, scope=SCOPE, fingerprint="fingerprint")
         assert (await bridge.record_decision(_runtime_plan(), "reject")).decision == "approve"
         row = await store.get("request", scope=SCOPE)
-        # The contradicting write is refused, so the row keeps the answer.
-        assert row["status"] == "decided"
-        assert row["decision"] is None
+        # The contradicting write is refused, so the row keeps the answer and
+        # is consumed with it, rather than being left decided for the run
+        # teardown to cancel.
+        assert row["status"] == "consumed"
+        assert row["decision"] == "approve"
         assert row["response"] == answer
     finally:
         await bridge.close()
@@ -1467,11 +1470,12 @@ async def test_the_middleware_acts_on_the_decision_that_is_in_effect():
 
 @pytest.mark.asyncio
 async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
-    """An edit that lost the race is not run with the arguments of the winner.
+    """An edit that won the race runs with the arguments it recorded.
 
     The recorded decision is an edit, so the arguments that belong to it are
     the ones the row recorded. This call carries different arguments, so the
-    operation is refused rather than run with arguments nobody approved.
+    tool runs with the recorded ones rather than with arguments nobody
+    approved.
     """
     scope = ("owner", "thread", "incarnation")
     store = ApprovalStore()
@@ -1501,8 +1505,9 @@ async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
         await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
         row = await store.get(action["request_id"], scope=scope)
         assert row["decision"] == "edit"
-        # The tool did not run, so no arguments were used that nobody approved.
-        assert calls == []
+        # The tool ran with the arguments the edit recorded, not with the ones
+        # this call carried.
+        assert calls == ["recorded"]
     finally:
         await bridge.close()
 
@@ -1531,8 +1536,9 @@ async def test_a_replayed_rejection_records_the_evidence_without_rejudging_an_an
         assert recorded.decision == "approve"
         row = await store.get("request", scope=scope)
         assert row["response"] == answer
-        assert row["decision"] is None
-        assert row["status"] == "decided"
+        # The answer is settled with itself, so the replay cannot rewrite it.
+        assert row["decision"] == "approve"
+        assert row["status"] == "consumed"
     finally:
         await bridge.close()
 
@@ -1578,5 +1584,233 @@ async def test_a_replayed_rejection_keeps_the_evidence_on_an_audit_row():
         row = await store.get("audit-request", scope=scope)
         assert row["decision"] == "reject"
         assert row["response"]["prior_authorization"] is True
+    finally:
+        await bridge.close()
+
+
+class _GatedCommitStore(ApprovalStore):
+    """An approval store whose answer commits after the deadline's last read.
+
+    The runtime polls the store every 0.25s and, when the deadline passes,
+    reads the store one more time before it rejects an approval nobody
+    answered. This store holds the answer's commit until that read has
+    completed, so the answer lands in exactly the window between the
+    deadline's last read and the terminal write that follows it.
+
+    The commit is released by the read itself, so the interleaving is fixed by
+    construction rather than by a timing threshold.
+    """
+
+    def __init__(self, session_factory, answer):
+        super().__init__(session_factory)
+        self.answer = answer
+        self.reads = 0
+        self.decided = False
+        self.first_read = asyncio.Event()
+        self.released = asyncio.Event()
+
+    async def get(self, request_id, *, scope):
+        self.reads += 1
+        row = await super().get(request_id, scope=scope)
+        if self.reads == 1:
+            # The poll loop's read. The answer is written after it, so the
+            # answer is not committed while the poll loop is running.
+            self.first_read.set()
+        elif self.decided and row is not None and row["status"] == "pending":
+            # The read that follows the answer's write cannot see it, because
+            # the answer has not committed yet. The commit is released here.
+            self.released.set()
+        return row
+
+    async def decide(self, request_id, response, *, scope, fingerprint):
+        now = time.time()
+        async with self.sf() as session:
+            result = await session.execute(
+                sa.update(ToolApprovalRow)
+                .where(
+                    *self._scope(scope),
+                    ToolApprovalRow.request_id == request_id,
+                    ToolApprovalRow.fingerprint == fingerprint,
+                    ToolApprovalRow.status == "pending",
+                    (ToolApprovalRow.expires_at.is_(None) | (ToolApprovalRow.expires_at > now)),
+                )
+                .values(status="decided", response=copy.deepcopy(response))
+            )
+            if result.rowcount != 1:
+                raise ApprovalConflict("Approval expired, was cancelled, or already has a different answer")
+            self.decided = True
+            # The row is updated but not committed yet, so a read from another
+            # session cannot see the answer. The commit waits for the read that
+            # follows the deadline.
+            try:
+                await asyncio.wait_for(self.released.wait(), timeout=5.0)
+            except TimeoutError:
+                # The read did not arrive. The answer still commits after the
+                # deadline's last read, which is the window under test.
+                pass
+            await session.commit()
+
+
+def _gated_store(tmp_path, answer):
+    """A SQLite store whose answer commits after the deadline's last read."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'gated.db'}")
+
+    async def create():
+        async with engine.begin() as connection:
+            await connection.run_sync(lambda sync: ToolApprovalRow.__table__.create(sync))
+
+    return engine, create, _GatedCommitStore(async_sessionmaker(engine, expire_on_commit=False), answer)
+
+
+async def _answer_after_the_deadline(store, bridge, plan, answer):
+    """Run the deadline path with the answer committing across its last read.
+
+    The answer is written while the deadline's last read is in flight, so it
+    commits in the window between that read and the terminal write that
+    follows it. The answer the runtime rejects with is the synthesized one,
+    because the answer was not committed yet when it read the store.
+    """
+    waiting = asyncio.create_task(bridge.wait_for_decision(plan, {"version": 2}))
+    # The poll loop's read has to happen before the answer is written, so the
+    # answer cannot be seen by the poll loop.
+    await store.first_read.wait()
+    writing = asyncio.create_task(store.decide(plan["request_id"], answer, scope=bridge.scope, fingerprint=plan["fingerprint"]))
+    await asyncio.gather(writing, waiting)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_commits_after_the_deadline_is_consumed_and_keeps_its_grant(tmp_path):
+    """A human answer that lands after the deadline's last read still wins.
+
+    The deadline expires while the answer is being written. The answer commits
+    after the deadline's last read and before the terminal write, so the
+    terminal write is refused. The answer that is recorded is the
+    authoritative one: it is recovered whole, consumed before the tool is
+    dispatched, and the thread grant it carries stays in effect.
+    """
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve_thread"}]}
+    engine, create, store = _gated_store(tmp_path, answer)
+    scope = ("owner", "thread", "incarnation")
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=0.05, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    plan = _runtime_plan()
+    try:
+        await create()
+        await _answer_after_the_deadline(store, bridge, plan, answer)
+        row = await store.get("request", scope=scope)
+        assert row["status"] == "decided"
+        assert row["decision"] is None
+
+        recorded = await bridge.record_decision(plan, "reject")
+        # The recorded answer is the decision in effect, not the reject.
+        assert recorded.decision == "approve_thread"
+        row = await store.get("request", scope=scope)
+        # The answer was consumed before the tool was dispatched, so the run
+        # teardown cannot cancel it and destroy the grant.
+        assert row["status"] == "consumed"
+        assert row["decision"] == "approve_thread"
+        assert await store.has_grant("fingerprint", scope=scope)
+
+        # The teardown that follows the dispatch leaves the grant in effect.
+        await bridge.close()
+        row = await store.get("request", scope=scope)
+        assert row["status"] == "consumed"
+        assert row["decision"] == "approve_thread"
+        assert await store.has_grant("fingerprint", scope=scope)
+    finally:
+        await bridge.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_winning_edit_keeps_its_arguments(tmp_path):
+    """A winning edit is applied with the arguments the human approved.
+
+    The same window, with an edit as the answer. The edited arguments belong
+    to the answer that is in effect, so they are recovered with it rather than
+    taken from the call that lost the race.
+    """
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "edited"}}]}
+    engine, create, store = _gated_store(tmp_path, answer)
+    scope = ("owner", "thread", "incarnation")
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=0.05, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    plan = _runtime_plan()
+    try:
+        await create()
+        await _answer_after_the_deadline(store, bridge, plan, answer)
+        recorded = await bridge.record_decision(plan, "reject", arguments={"value": "original"})
+        assert recorded.decision == "edit"
+        assert recorded.arguments == {"value": "edited"}
+        row = await store.get("request", scope=scope)
+        assert row["status"] == "consumed"
+        assert row["decision"] == "edit"
+    finally:
+        await bridge.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_journal_records_the_effective_decision(tmp_path):
+    """The journal records the decision in effect, not the one that lost.
+
+    The journal is what an operator reads to see what was decided, so it has
+    to carry the decision that was actually applied.
+    """
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve_thread"}]}
+    engine, create, store = _gated_store(tmp_path, answer)
+    scope = ("owner", "thread", "incarnation")
+    journal = SimpleNamespace(record_middleware=Mock())
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=0.05, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()), journal=journal)
+    plan = _runtime_plan()
+    try:
+        await create()
+        await _answer_after_the_deadline(store, bridge, plan, answer)
+        await bridge.record_decision(plan, "reject")
+        # The effective decision was journalled, not the rejected one.
+        assert journal.record_middleware.call_args.kwargs["action"] == "approve_thread"
+    finally:
+        await bridge.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_without_recoverable_arguments_is_not_run():
+    """An edit whose arguments cannot be recovered is not run.
+
+    The edit was decided for another call, so the arguments that belong to it
+    are not known. Running the call with this call's own arguments would use
+    arguments nobody approved, so the operation is refused.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    graph, config, calls = graph_fixture()
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "thread"}
+    try:
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        # The row records an edit for a different call, so its arguments do
+        # not belong to this one.
+        await store.create(
+            {
+                "request_id": action["request_id"],
+                "user_id": scope[0],
+                "thread_id": scope[1],
+                "incarnation": scope[2],
+                "run_id": "run",
+                "fingerprint": action["fingerprint"],
+                "kind": "live",
+                "status": "consumed",
+                "decision": "edit",
+                "payload": {},
+                "response": {"responses": [{"request_id": "other-request", "tool_call_id": "other-call", "option_id": "edit", "args": {"value": "recorded"}}]},
+                "created_at": time.time(),
+                "expires_at": None,
+            }
+        )
+        await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["decision"] == "edit"
+        # The tool did not run, so no arguments were used that nobody approved.
+        assert calls == []
     finally:
         await bridge.close()

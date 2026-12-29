@@ -300,6 +300,26 @@ class ToolApprovalMiddleware(AgentMiddleware):
             raise ValueError("Edited arguments contain unknown or injected fields.")
         return decision, args
 
+    def _validated_edit(self, plan, arguments):
+        """The edited arguments a recorded answer carries, or None when unusable.
+
+        The arguments are validated the same way a live answer is, so a
+        recovered edit cannot carry arguments that a live edit could not.
+        """
+        if not isinstance(arguments, dict):
+            return None
+        if len(canonical_json(arguments).encode()) > self.policy.max_payload_bytes:
+            return None
+        schema = plan["descriptor"]["schema"]
+        try:
+            Draft202012Validator(schema).validate(arguments)
+        except Exception:
+            return None
+        properties = schema.get("properties")
+        if isinstance(properties, dict) and set(arguments) - set(properties):
+            return None
+        return arguments
+
     async def _decide(self, request, plan):
         context = _context(request)
         if plan["policy_digest"] != self.policy_digest or plan["owner"] != context.get("user_id") or plan["thread_id"] != context.get("thread_id"):
@@ -344,15 +364,22 @@ class ToolApprovalMiddleware(AgentMiddleware):
             # The store holds the decision that is in effect. A write that lost
             # a race does not decide the outcome here, so the settled decision
             # is used instead of the one this call wanted to write.
-            if settled is not None and settled != decision:
+            if settled == "edit":
+                # An edit carries the arguments the human approved, and those
+                # are the arguments that belong to the decision in effect. They
+                # are recovered from the record, so a winning edit is applied
+                # with its own arguments and not with the ones this call
+                # carried. They are validated the same way a live answer is.
+                edited = self._validated_edit(plan, recorded.arguments)
+                if edited is None:
+                    return denial(request, "The approval was settled with a different decision.")
+                decision = settled
+                args = edited
+            elif settled is not None and settled != decision:
                 # The recorded decision and this call's response are not the
                 # same answer, so this call's arguments do not belong to the
                 # decision in effect. An approve runs the call as it was
-                # proposed, and an edit needs arguments this call does not
-                # carry, so the operation is refused rather than run with
-                # arguments nobody approved.
-                if settled == "edit":
-                    return denial(request, "The approval was settled with a different decision.")
+                # proposed.
                 decision = settled
                 args = plan["args"]
         if decision == "reject":

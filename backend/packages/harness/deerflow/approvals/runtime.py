@@ -21,10 +21,15 @@ class RecordedDecision(NamedTuple):
     ``prior_authorization`` reports that an earlier authorization may already
     have taken effect, which happens when a checkpoint replays an approval
     that was answered before the tool result was saved.
+
+    ``arguments`` are the arguments that belong to the decision in effect. An
+    edit carries the arguments the human approved, so they are recovered with
+    the decision rather than taken from the call that lost the race.
     """
 
     decision: str | None
     prior_authorization: bool
+    arguments: dict | None = None
 
 
 def _settled_decision(row):
@@ -41,6 +46,37 @@ def _settled_decision(row):
     for item in recorded:
         if isinstance(item, dict) and item.get("option_id"):
             return item["option_id"]
+    return None
+
+
+def _recovered_answer(row, plan):
+    """The answer a row recorded for this call, and the arguments it carries.
+
+    A recorded answer is authoritative, so the whole answer is recovered
+    rather than only its option. An edit carries the arguments the human
+    approved, and those are the arguments the call has to run with.
+
+    Returns None when the row records no usable answer for this call.
+    """
+    if not row:
+        return None
+    recorded = (row.get("response") or {}).get("responses") or []
+    for item in recorded:
+        if not isinstance(item, dict):
+            continue
+        if item.get("request_id") != plan["request_id"] or item.get("tool_call_id") != plan["tool_call_id"]:
+            continue
+        option = item.get("option_id")
+        if option not in ("approve", "approve_thread", "edit", "reject"):
+            return None
+        if option == "approve_thread" and "grant_allowed" in plan and not plan["grant_allowed"]:
+            # The answer asks for a persistent grant on a call that does not
+            # support one, so it is not an answer this call can honour.
+            return None
+        if option != "edit":
+            return option, None
+        args = item.get("args")
+        return option, args if isinstance(args, dict) else None
     return None
 
 
@@ -157,26 +193,52 @@ class ApprovalRuntime:
         if decision == "reject" and row is not None and row["kind"] == "audit":
             prior_authorization = row["decision"] in ("approve", "approve_thread", "edit", "allow") or (row["response"] or {}).get("prior_authorization") is True
         response = {**(row["response"] or {}), "prior_authorization": True} if prior_authorization else None
+        effective_arguments = arguments
         try:
             settled = await self.store.finish(plan["request_id"], scope=self.scope, decision=decision, response=response)
         except ApprovalConflict:
-            # The approval was settled by another writer. The decision that is
-            # already in effect is the authoritative one, so report it rather
-            # than the one that lost the race.
+            # The approval was settled by another writer, or a human answer
+            # landed after this call read the row. The answer that is recorded
+            # is the authoritative one, so it is recovered whole and consumed
+            # here, before the caller acts on it. Leaving it as `decided`
+            # would let the run teardown cancel it, which would destroy a
+            # thread grant that is already in effect.
             current = await self.store.get(plan["request_id"], scope=self.scope)
             if current is None or current["status"] not in ("pending", "decided", "consumed"):
                 # The request is no longer active at all, e.g. it was revoked
                 # or cancelled. That is not a lost race, and the caller has to
                 # see it.
                 raise
-            settled = _settled_decision(current)
-            if settled is None:
-                raise
+            recovered = _recovered_answer(current, plan)
+            if recovered is None:
+                settled = _settled_decision(current)
+                if settled is None:
+                    raise
+                if settled == "edit":
+                    # The edit was decided by a write for another call, so the
+                    # arguments that belong to it are not known here. They are
+                    # not this call's arguments either, so no arguments are
+                    # reported and the caller refuses the operation.
+                    effective_arguments = None
+            else:
+                settled, effective_arguments = recovered
+                # Consume the answer that is in effect. The write is refused
+                # when another writer settled the row differently, so the
+                # decision that is in effect is still the one reported.
+                try:
+                    settled = await self.store.finish(plan["request_id"], scope=self.scope, decision=settled, response=current["response"])
+                except ApprovalConflict:
+                    latest = await self.store.get(plan["request_id"], scope=self.scope)
+                    if latest is None or latest["status"] not in ("pending", "decided", "consumed"):
+                        raise
+                    settled = _settled_decision(latest)
+                    if settled is None:
+                        raise
         if self.journal is not None:
             self.journal.record_middleware(
-                "tool_approval", name="ToolApprovalMiddleware", hook="wrap_tool_call", action=decision, changes={"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "tool_name": plan["tool_name"], "mode": plan["mode"]}
+                "tool_approval", name="ToolApprovalMiddleware", hook="wrap_tool_call", action=settled, changes={"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "tool_name": plan["tool_name"], "mode": plan["mode"]}
             )
-        return RecordedDecision(decision=settled, prior_authorization=prior_authorization)
+        return RecordedDecision(decision=settled, prior_authorization=prior_authorization, arguments=effective_arguments)
 
     async def record_usage(self, response, model_name):
         if self.journal is None:
