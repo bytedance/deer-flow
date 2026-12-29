@@ -1,5 +1,12 @@
 import type { Run } from "@langchain/langgraph-sdk";
-import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  rs,
+  test,
+} from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
@@ -355,6 +362,7 @@ function mockGateway() {
     requests: [] as string[],
     failures: 0,
     down: false,
+    stateFailures: 0,
     readRun: () => Promise.resolve(Response.json(run())),
     fail: (): Response => {
       throw new TypeError("Failed to fetch");
@@ -365,20 +373,29 @@ function mockGateway() {
       gateway.status = "success";
       gateway.saved.push({ ...reply(), content: "12" });
     },
+    cut(text: string) {
+      gateway.connection.enqueue(encode(frame(2).split(text)[0] + text));
+      gateway.connection.close();
+    },
+    start() {
+      turn += 1;
+      input = { messages: [{ id: "q", type: "human", content: "Count" }] };
+      gateway.saved.push(...input.messages);
+    },
     end() {
       gateway.saveReply();
       gateway.connection.enqueue(encode("event: end\ndata: null\n\n"));
     },
   };
   let turn = 0;
-  let input: { messages: typeof gateway.saved };
+  let input: { messages: ({ id?: string } & (typeof gateway.saved)[0])[] };
   const reply = () => ({ id: `answer-${turn}`, type: "ai", content: "" });
   const encode = (text: string) => new TextEncoder().encode(text);
   const frame = (part: number) =>
-    `id: ${part}-0\nevent: messages\ndata: ${JSON.stringify([
+    `event: messages\ndata: ${JSON.stringify([
       { ...reply(), content: String(part) },
       {},
-    ])}\n\n`;
+    ])}\nid: ${part}-0\n\n`;
   const sse = (text: string) =>
     new Response(
       new ReadableStream<Uint8Array>({
@@ -397,6 +414,7 @@ function mockGateway() {
   const run = () => ({
     run_id: `run-${turn}`,
     status: gateway.status,
+    error: gateway.status === "error" ? "The model failed" : undefined,
     kwargs: { input },
   });
   const runs = getAPIClient(true).runs;
@@ -417,6 +435,10 @@ function mockGateway() {
     if (gateway.down) return gateway.fail();
     if (pathname.endsWith(`/runs/run-${turn}`)) return gateway.readRun();
     if (pathname.endsWith("/state")) {
+      if (gateway.stateFailures > 0) {
+        gateway.stateFailures -= 1;
+        return new Response("", { status: 503 });
+      }
       return Response.json({ values: { messages: gateway.saved } });
     }
     if (pathname.includes("/messages/page")) {
@@ -446,7 +468,7 @@ function mockGateway() {
     }
     const end =
       gateway.status === "success" ? "event: end\ndata: null\n\n" : "";
-    return sse((cursor === "1-0" ? "" : frame(1)) + frame(2) + end);
+    return sse(cursor === "1-0" ? frame(2) + end : frame(1));
   });
   return gateway;
 }
@@ -598,4 +620,82 @@ test("Stop still cancels the run during the last check", async () => {
   expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
   expect(toastMockState.error).not.toHaveBeenCalled();
   unmount();
+});
+
+// The Gateway writes an event's ID after its data.
+test.each(["data: ", "{}]", "\nid: ", "\nid: 2", "\nid: 2-0\n"])(
+  "shows an event once when the response ends after %j",
+  async (text) => {
+    const gateway = mockGateway();
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    await act(async () => {
+      gateway.cut(text);
+      await rs.advanceTimersByTimeAsync(100);
+    });
+    await waitSeconds(5);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(gateway.requests).toEqual(["send", "1-0"]);
+    unmount();
+  },
+);
+
+describe.each(["sent", "reopened"])("a %s question", (opened) => {
+  test.each([
+    ["409", "success", 0],
+    ["409", "running", 0],
+    ["409", "error", 0],
+    ["409", "waiting_for_input", 0],
+    ["409", "success", 20],
+    ["refused", "success", 0],
+    ["refused", "running", 0],
+    ["refused", "running", 20],
+  ])(
+    "shows the saved reply (stream %s, run %s, %d failed reads)",
+    async (stream, status, stateFailures) => {
+      const gateway = mockGateway();
+      if (opened === "reopened") {
+        gateway.start();
+        window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+      }
+      const { result, unmount } = renderThread();
+      await flushFrames();
+      if (opened === "sent") await send(result, "Count");
+      const first = gateway.requests.length;
+      expect(first).toBe(1);
+      gateway.failures = Infinity;
+      if (stream === "409") {
+        gateway.fail = () =>
+          Response.json(
+            {
+              detail:
+                "Run run-1 is not active on this worker and cannot be streamed",
+            },
+            { status: 409 },
+          );
+      }
+      gateway.stateFailures = stateFailures;
+      if (status !== "running") gateway.saveReply();
+      gateway.status = status;
+      act(() => gateway.connection.error(new TypeError("network error")));
+      await waitSeconds(240);
+      expect(toastMockState.error.mock.calls).toEqual(
+        {
+          running: [["network error"]],
+          error: [["The model failed"]],
+        }[status] ?? [],
+      );
+      expect(shownText(result)).toEqual(
+        status === "running" ? ["Count"] : ["Count", "12"],
+      );
+
+      if (status === "running") gateway.saveReply();
+      await waitSeconds(10);
+      expect(shownText(result)).toEqual(["Count", "12"]);
+      expect(result.current.thread.isLoading).toBe(false);
+      expect(new Set(gateway.requests.slice(first))).toEqual(new Set(["1-0"]));
+      unmount();
+    },
+  );
 });

@@ -424,6 +424,48 @@ function isDisconnectError(error: unknown): boolean {
   return Number(Reflect.get(Object(error), "status") ?? 500) >= 500;
 }
 
+// Returns undefined while the Gateway cannot be reached.
+async function loadSavedReply(
+  client: LangGraphClient,
+  threadId: string,
+  runId: string,
+  signal?: AbortSignal,
+  submittedInput?: unknown,
+) {
+  try {
+    const run = await client.runs
+      .get(threadId, runId, { signal })
+      .catch((error: unknown) => {
+        if (isDisconnectError(error)) throw error;
+        // The Gateway can be back without this run.
+        return undefined;
+      });
+    const { values } = await client.threads.getState(threadId, undefined, {
+      signal,
+    });
+    const snapshot = await loadReconnectInputSnapshot(
+      client,
+      threadId,
+      runId,
+      run,
+      values,
+      signal,
+      submittedInput,
+    );
+    const status = run?.status ?? "";
+    return {
+      values: snapshot ?? values ?? {},
+      finished:
+        TERMINAL_RUN_STATUSES.has(status) &&
+        !["error", "timeout"].includes(status),
+      error: run && Reflect.get(run, "error"),
+    };
+  } catch (error) {
+    if (isDisconnectError(error)) return undefined;
+    throw new StreamDisconnectedError(error);
+  }
+}
+
 async function* recoverStreamReplayGaps({
   client,
   threadId,
@@ -472,53 +514,42 @@ async function* recoverStreamReplayGaps({
         throw new TypeError("The connection closed before the reply finished.");
       }
     } catch (error) {
-      // A restart can leave the run on disk but lose the unfinished reply.
-      if (isInactiveRunStreamError(error)) throw disconnectError ?? error;
       const runId = expectedRunId();
-      // The cut itself can break an event. One that is still broken after
-      // reconnecting is stored that way.
-      let disconnected =
-        isDisconnectError(error) &&
-        !(error instanceof SyntaxError && reconnectAttempts > 0);
       if (
         typeof window === "undefined" ||
         signal?.aborted ||
         !threadId ||
         !runId ||
-        !lastEventId
+        !lastEventId ||
+        // A gap has just loaded the saved reply.
+        (!disconnectError && isInactiveRunStreamError(error))
       ) {
         throw error;
       }
-      let run: typeof reconnectRun;
-      if (!disconnected || reconnectAttempts >= MAX_STREAM_RECONNECTS) {
-        try {
-          run = await client.runs.get(threadId, runId, { signal });
-        } catch (readError) {
-          // The Gateway can be back without this run.
-          disconnected &&= isDisconnectError(readError);
-        }
-      }
-      signal?.throwIfAborted();
-      // While nothing on the Gateway answers, keep the place and try again.
-      if (run || !disconnected) {
-        // The SDK would join a run it remembers from the start.
-        clearReconnectRun(threadId, runId);
-        // Finishing normally loads the saved reply.
-        if (run && TERMINAL_RUN_STATUSES.has(run.status)) return;
-        // Drop the unfinished part, or it would hide the saved reply later.
-        const snapshot = await loadReconnectInputSnapshot(
+      disconnectError ??= error as Error;
+      // Trying again cannot fix an event that was stored broken, and a restart
+      // can leave the run on disk but lose the unfinished reply.
+      const canResume =
+        isDisconnectError(error) && !(error instanceof SyntaxError);
+      if (!canResume || reconnectAttempts >= MAX_STREAM_RECONNECTS) {
+        const saved = await loadSavedReply(
           client,
           threadId,
           runId,
-          run,
-          undefined,
           signal,
           submittedInput,
         );
-        if (snapshot) yield { event: "values", data: snapshot };
-        throw new StreamDisconnectedError(error);
+        signal?.throwIfAborted();
+        // While nothing on the Gateway answers, keep the place and try again.
+        if (saved) {
+          // The SDK would join a run it remembers from the start.
+          clearReconnectRun(threadId, runId);
+          // Drop the unfinished part, or it would hide the saved reply.
+          yield { event: "values", data: saved.values };
+          if (saved.finished) return;
+          throw new StreamDisconnectedError(saved.error ?? disconnectError);
+        }
       }
-      disconnectError ??= error as Error;
       if (reconnectAttempts > 0) {
         await waitForStreamRetry(reconnectAttempts, signal);
       }
@@ -609,6 +640,33 @@ async function* handleInactiveRunStream({
   }
 }
 
+// The SDK also emits an event that a closed connection cut short, with the ID
+// of the event before it. An empty name makes it drop the cut event, which then
+// arrives whole after reconnecting.
+async function fetchWholeEvents(
+  ...args: Parameters<typeof fetch>
+): Promise<Response> {
+  const response = await fetch(...args);
+  if (!response.headers.get("Content-Type")?.includes("text/event-stream")) {
+    return response;
+  }
+  let lineEnded = true;
+  const body = response.body?.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (chunk.length) lineEnded = chunk.at(-1) === 10;
+        controller.enqueue(chunk);
+      },
+      flush(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(lineEnded ? "event:\n" : "\nevent:\n"),
+        );
+      },
+    }),
+  );
+  return new Response(body, response);
+}
+
 // Reuse the SDK's retry budget, backoff and HTTP error handling for recovery
 // requests that have already been prepared by the run-creation client.
 class StreamRecoveryClient extends RunsClient {
@@ -625,6 +683,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
+    callerOptions: { fetch: fetchWholeEvents },
     onRequest: withGatewaySession,
   });
 
@@ -634,7 +693,10 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   // GETs, which must retain normal HTTP retries (including transient 5xx).
   // Those GETs arrive already prepared by ``withGatewaySession`` below, so the
   // recovery client needs no hook of its own.
-  const streamRecoveryClient = new StreamRecoveryClient({ apiUrl });
+  const streamRecoveryClient = new StreamRecoveryClient({
+    apiUrl,
+    callerOptions: { fetch: fetchWholeEvents },
+  });
   const runCreationClient = new RunsClient({
     apiUrl,
     callerOptions: {
@@ -642,7 +704,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
       fetch: (...args: Parameters<typeof fetch>) =>
         args[1]?.method === "GET"
           ? streamRecoveryClient.fetchWithRetries(...args)
-          : fetch(...args),
+          : fetchWholeEvents(...args),
     },
     onRequest: withGatewaySession,
   });
