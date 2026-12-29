@@ -1321,6 +1321,21 @@ async def test_list_by_thread_merges_store_runs_newest_first():
 
 
 @pytest.mark.anyio
+async def test_waiting_run_filter_precedes_limit_and_respects_local_status():
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    local = await manager.create("thread-1")
+    # A stale persisted pause must not override the local non-waiting record.
+    await store.put(local.run_id, thread_id="thread-1", status="waiting_for_input", created_at="2026-01-02T00:00:00+00:00")
+    await store.put("paused", thread_id="thread-1", status="waiting_for_input", created_at="2026-01-01T00:00:00+00:00")
+    for attempt in range(12):
+        await store.put(f"retry-{attempt}", thread_id="thread-1", status="error", created_at="2026-01-03T00:00:00+00:00")
+
+    runs = await manager.list_by_thread("thread-1", status=RunStatus.waiting_for_input, limit=1)
+    assert [run.run_id for run in runs] == ["paused"]
+
+
+@pytest.mark.anyio
 async def test_list_by_thread_limit_does_not_let_old_memory_hide_new_store_run():
     """A local row must not consume the store query's newest-run limit."""
     store = MemoryRunStore()

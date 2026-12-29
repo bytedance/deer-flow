@@ -19,7 +19,27 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    `extension:provision-approved`. The `extension` label is only for
    classification and is not provisioning approval. The separate approval
    label triggers a draft provisioning PR; its review and merge remain a
-   maintainer decision. Do not add the approval label during routine triage.
+   maintainer decision. The automatic draft uses the GitHub Issue author as
+   the proposed repository maintainer (Maintain access), not the free-text
+   maintainer field. Review and correct the proposed logins, roles and
+   attribution before merging. Do not add the approval label during routine triage.
+5. For organization hosting, after the provisioning PR is merged, Terraform
+   creates the repository and
+   the seed workflow opens an initialization/import PR. Accept the repository
+   invitation and review the imported source, attribution and CI before merge.
+   Coordinate the one-time PyPI Trusted Publisher setup with the maintainers
+   after initialization is merged and main CI passes.
+6. Develop and test the actual extension, review its version change and push
+   the matching release tag. Do not publish an empty starter. For
+   organization-hosted extensions, DevOps detects matching GitHub Releases and
+   published PyPI wheels and opens a draft Registry PR. Self-hosted extensions
+   can submit their own Registry PR. Registry compatibility checks verify the
+   published wheel, and maintainers review and merge the admission PR before
+   the verified release appears in the Marketplace.
+
+For the full workflow and responsibilities, see
+[Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)
+([Chinese](https://deerflow.tech/zh/docs/harness/extensions/contributing)).
 
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.

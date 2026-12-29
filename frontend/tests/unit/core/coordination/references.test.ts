@@ -18,6 +18,10 @@ import {
   workerDisplayTitle,
 } from "@/core/coordination/references";
 import { type TaskSummary } from "@/core/coordination/types";
+import {
+  type ModelControlDecision,
+  modelTaskInput,
+} from "@/core/models/control";
 
 describe("worker references", () => {
   it("round trips Unicode and characters that delimit reference tokens", () => {
@@ -129,6 +133,78 @@ describe("worker references", () => {
         mention_spans?.map(({ start, end }) => readable.slice(start, end)),
       ).toEqual(mention_spans?.map(() => `@${title}`));
     }
+  });
+
+  it.each([
+    ["turn", "这次用 ds：", " "],
+    ["conversation", "以后用 ds：", "  🚀 "],
+    ["turn", "这次用 🚀ds：", "  🚀 "],
+    ["task", "让 ds 处理", " "],
+  ] as const)(
+    "keeps same-title workers in their own clauses for %s (%s)",
+    (scope, prefix, gap) => {
+      const a = referenceToken("worker", "a", "日报");
+      const b = referenceToken("worker", "b", "日报");
+      const draft = `${prefix}${gap}取消 ${a} 并保留 ${b}  `;
+      const original = readableReferences(draft);
+      const metadata = workerReferenceMetadata(draft);
+      const input = modelTaskInput(
+        original,
+        {
+          status: "resolved",
+          scope,
+          query: "ds",
+          model_name: "ds",
+          candidates: [],
+          task_offset: Array.from(prefix).length,
+        },
+        metadata,
+      );
+      const text =
+        scope === "task" ? original : `${gap}取消 @日报 并保留 @日报`.trim();
+      expect(input.text).toBe(text);
+      const kwargs = { ...metadata, ...input.additionalKwargs };
+      const workerAt = (task_id: string, start: number) => ({
+        task_id,
+        title: "日报",
+        mention_spans: [{ start, end: start + 3 }],
+      });
+      expect(kwargs.worker_references).toEqual([
+        workerAt("a", text.indexOf("@")),
+        workerAt("b", text.lastIndexOf("@")),
+      ]);
+      expect(
+        buildWorkerReferenceMetadata(readWorkerReferences(kwargs, original)),
+      ).toEqual(metadata.worker_references);
+    },
+  );
+
+  it("does not rebind a stripped worker to plain text during Edit & Rerun", () => {
+    const prefix = `这次用 ${referenceToken("worker", "a", "ds")}模型：`;
+    const draft = `${prefix}取消 @ds`;
+    const original = readableReferences(draft);
+    const metadata = workerReferenceMetadata(draft);
+    const choice: ModelControlDecision = {
+      status: "resolved",
+      scope: "turn",
+      query: "@ds",
+      model_name: "ds",
+      candidates: [],
+      task_offset: readableReferences(prefix).length,
+    };
+    const input = modelTaskInput(original, choice, metadata);
+    const kwargs = { ...metadata, ...input.additionalKwargs };
+    const workers = readWorkerReferences(kwargs, original);
+    const edit = startWorkerReferenceEdit(original, workers, kwargs);
+    const updated = updateWorkerReferenceEdit(edit, original + "！", workers);
+    expect(buildWorkerReferenceMetadata(updated.references)).toEqual([]);
+    expect(kwargs.worker_references).toEqual([]);
+
+    const legacy = { task_id: "legacy", title: "other" };
+    const mixed = modelTaskInput(original, choice, {
+      worker_references: [...(metadata.worker_references ?? []), legacy],
+    });
+    expect(mixed.additionalKwargs.worker_references).toEqual([legacy]);
   });
 
   it("validates, bounds and sorts stored spans against the authored text", () => {

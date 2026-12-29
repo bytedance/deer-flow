@@ -189,7 +189,6 @@ export type SendMessageOptions = {
   onSent?: () => void;
 };
 
-export const THREAD_RUN_RECURSION_LIMIT = 1000;
 export const HITL_APPROVAL_ACCEPTANCE_TIMEOUT_MS = 10_000;
 
 type PausedRunContext = {
@@ -224,10 +223,7 @@ export function deriveHitlApprovalState({
   next: readonly string[];
   answeredRequestIds: ReadonlySet<string>;
 }) {
-  const requests = extractHitlApprovalRequests([
-    ...extractHitlApprovalRequests(liveInterrupt),
-    ...extractHitlApprovalRequests(restInterrupts),
-  ]);
+  const requests = extractHitlApprovalRequests([liveInterrupt, restInterrupts]);
   const pendingRequests = requests.filter(
     (request) => !answeredRequestIds.has(request.request_id),
   );
@@ -258,7 +254,6 @@ export function buildHitlApprovalSubmitOptions({
     command: { resume: { responses } },
     streamMode: ["values" as const],
     streamResumable: true,
-    config: { recursion_limit: THREAD_RUN_RECURSION_LIMIT },
     context: buildRunContext({
       settings,
       threadId,
@@ -2818,8 +2813,8 @@ export function useThreadStream({
       // still advertised as pending; completed historical answers stay hidden.
       const stillPendingRequestIds = new Set(
         extractHitlApprovalRequests([
-          ...extractHitlApprovalRequests(liveInterruptRef.current),
-          ...extractHitlApprovalRequests(restInterruptsRef.current),
+          liveInterruptRef.current,
+          restInterruptsRef.current,
         ]).map((request) => request.request_id),
       );
       setAnsweredApprovalState((current) => {
@@ -3591,9 +3586,6 @@ export function useThreadStream({
             // custom events, while subgraph frames would leak a delegated
             // subagent's values/messages into the thread view (#4399).
             streamResumable: true,
-            config: {
-              recursion_limit: THREAD_RUN_RECURSION_LIMIT,
-            },
             context: buildRunContext({
               settings: { ...context, ...options?.resolvedSelection },
               threadId,
@@ -3668,13 +3660,18 @@ export function useThreadStream({
       const responseIds = new Set<string>();
       const valid =
         responses.length === request.actions.length &&
-        responses.every((response) => {
-          const action = request.actions.find(
-            (candidate) => candidate.tool_call_id === response.tool_call_id,
-          );
+        responses.every((response, index) => {
+          const action = request.legacyToolCallIds
+            ? request.actions[index]
+            : request.actions.find(
+                (candidate) => candidate.tool_call_id === response.tool_call_id,
+              );
           if (
             !action ||
-            responseIds.has(response.tool_call_id) ||
+            responseIds.has(action.tool_call_id) ||
+            (request.legacyToolCallIds &&
+              (response.option_id !== "reject" ||
+                response.tool_call_id !== request.legacyToolCallIds[index])) ||
             response.request_id !== action.request_id ||
             response.source !== "hitl_approval" ||
             response.response_kind !== "option" ||
@@ -3684,7 +3681,7 @@ export function useThreadStream({
           ) {
             return false;
           }
-          responseIds.add(response.tool_call_id);
+          responseIds.add(action.tool_call_id);
           return true;
         });
       if (!valid || responseIds.size !== expected.size) return false;
@@ -3892,9 +3889,6 @@ export function useThreadStream({
           metadata: prepared.metadata,
           // No streamSubgraphs — same contract as the main submit path (#4399).
           streamResumable: true,
-          config: {
-            recursion_limit: THREAD_RUN_RECURSION_LIMIT,
-          },
           // Replaying a turn never carries conversation references: the grant
           // is per send, so a regenerate or edit runs without them unless the
           // user attaches them again.

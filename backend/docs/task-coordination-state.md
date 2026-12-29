@@ -197,9 +197,16 @@ Input receipts follow the replacement Run. Until it is admitted the inputs
 are pending. Starting the Run atomically clears eligibility for this retry. A started
 worker can continue from its own pending checkpoint. Without a safe
 continuation, the task fails and queued inputs remain unadmitted. The thread
-input list reports these as `not_applied` so the chat stops polling. Pending
-approvals still require an explicit response. Recovery finishes outstanding
-cancellations without replaying the cancelled work.
+input list reports these as `not_applied` so the chat stops polling. Recovery
+finishes outstanding cancellations without replaying the cancelled work.
+
+Pending approvals still require an explicit response. If the original Run
+acknowledged a reply that failed before graph entry, the recovered checkpoint
+offers only rejection. An unsupported decision leaves the pause intact.
+Recovery follows the original approval through title generation and history
+backfills, even if the head changes between reads. An earlier text answer
+in the same task does not count as a tool decision. On rejection, the worker
+retains its title and the cached run durations and message attribution.
 
 A background worker's update is linked to its parent Run in the admission
 transaction. At startup the Gateway checks that the update still belongs to

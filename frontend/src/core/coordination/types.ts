@@ -29,6 +29,7 @@ export type PendingInput = {
   raw_value?: unknown;
   request?: {
     request_id?: string;
+    allowed_decisions?: string[];
     actions?: Array<{ request_id?: string }>;
   } | null;
 };
