@@ -230,8 +230,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         self._thread_sandboxes: dict[tuple[str, str], str] = {}
         self._warm_pool: dict[str, tuple[OpenSandboxSandbox, float]] = {}
         self._reserved_creates: set[str] = set()
-        # Remotes out of the pool whose deletion is not confirmed yet: id -> monotonic release time,
-        # or None while the deletion runs or when the remote has no server-side lifetime.
+        # A retirement is in flight (None) or retryable until its monotonic deadline
+        # (math.inf for remotes without a server-side lifetime). Both consume a slot.
         self._retiring: dict[str, float | None] = {}
         self._pending_deletions: dict[str, dict[str, str]] = {}
         self._acquire_serializer: AcquireSerializer[str] = AcquireSerializer(thread_name_prefix="opensandbox-acquire-wait")
@@ -416,22 +416,29 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         except Exception as exc:
             lifetime = self._config["sandbox_timeout"]
             with self._lock:
-                if retiring_key in self._retiring:
-                    self._retiring[retiring_key] = None if lifetime is None else time.monotonic() + lifetime
-                    # The SDK client is closed even on failure. Retry by remote ID on thread deletion or shutdown.
-                    self._pending_deletions.setdefault(sandbox.id, {})[retiring_key] = sandbox.remote_id
+                if retiring_key not in self._retiring:
+                    # Workspace handoff already confirmed deletion while destroy() was in flight.
+                    return True
+                self._retiring[retiring_key] = math.inf if lifetime is None else time.monotonic() + lifetime
             fallback = "the Gateway restarts" if lifetime is None else "its server-side lifetime ends"
             logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until deletion is confirmed or %s", sandbox.id, reason, exc, fallback)
             return False
         with self._lock:
-            self._retiring.pop(retiring_key, None)
+            self._clear_retiring_locked(sandbox.id, retiring_key)
         return True
 
     def _mark_retiring_locked(self, sandbox: OpenSandboxSandbox) -> str:
         """Count an untracked remote against the hard cap until ``_retire`` confirms its deletion."""
         key = f"{sandbox.id}#{uuid.uuid4().hex[:8]}"
         self._retiring[key] = None
+        # Handoff must be able to match this generation before the first DELETE starts.
+        self._pending_deletions.setdefault(sandbox.id, {})[key] = sandbox.remote_id
         return key
+
+    def _retryable_deletions_locked(self, sandbox_id: str) -> list[tuple[str, str]]:
+        # Thread deletion and shutdown must not retry a DELETE that is still running.
+        pending = self._pending_deletions.get(sandbox_id, {})
+        return [(key, remote_id) for key, remote_id in pending.items() if self._retiring.get(key) is not None]
 
     def _retire_scope_sandbox(self, sandbox: OpenSandboxSandbox, *, reason: str) -> None:
         """Untrack this exact active or warm remote so nothing reuses it, then destroy it."""
@@ -735,7 +742,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
 
         def confirm_terminated(remote_id: str) -> None:
             pending.discard(remote_id)
-            # A timed-out eviction may still count this remote alongside other generations.
+            # An in-flight or timed-out eviction can still count this generation.
             with self._lock:
                 for key, target in list(self._pending_deletions.get(sandbox_id, {}).items()):
                     if target == remote_id:
@@ -886,15 +893,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             remotes = remotes[:1]
                         for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
                             self._thread_sandboxes.pop(key, None)
-                        existing_pending = self._pending_deletions.get(sandbox_id)
-                        retrying = list(existing_pending.items()) if existing_pending else []
-                        newly_retiring = []
-                        if remotes:
-                            pending = self._pending_deletions.setdefault(sandbox_id, {})
-                            for sandbox in remotes:
-                                retiring_key = self._mark_retiring_locked(sandbox)
-                                pending[retiring_key] = sandbox.remote_id
-                                newly_retiring.append((retiring_key, sandbox))
+                        retrying = self._retryable_deletions_locked(sandbox_id)
+                        newly_retiring = [(self._mark_retiring_locked(sandbox), sandbox) for sandbox in remotes]
 
                     first_error: Exception | None = None
                     for retiring_key, sandbox in newly_retiring:
@@ -904,7 +904,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             lifetime = self._config["sandbox_timeout"]
                             with self._lock:
                                 if retiring_key in self._retiring:
-                                    self._retiring[retiring_key] = None if lifetime is None else time.monotonic() + lifetime
+                                    self._retiring[retiring_key] = math.inf if lifetime is None else time.monotonic() + lifetime
                             if first_error is None:
                                 first_error = exc
                         else:
@@ -1446,7 +1446,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             if self._pending_deletions:
                 self._retiring_count_locked()
             sandboxes = list(self._sandboxes.values()) + [entry for entry, _ in self._warm_pool.values()]
-            pending_remote_ids = [remote_id for pending in self._pending_deletions.values() for remote_id in pending.values()]
+            pending_remote_ids = [remote_id for sandbox_id in self._pending_deletions for _, remote_id in self._retryable_deletions_locked(sandbox_id)]
             self._pending_deletions.clear()
             self._sandboxes.clear()
             self._warm_pool.clear()
