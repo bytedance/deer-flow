@@ -191,7 +191,10 @@ directories) as incomplete results, even when no entries were returned. A
 missing start path is reported separately as “Directory not found.”
 
 The optional [Tenki cloud sandbox provider](../../backend/packages/harness/deerflow/community/tenki/README.md)
-uses Tenki SDK 1.4.0 or newer. Timed-out commands preserve partial output and
+uses Tenki SDK 1.15.0 or newer. Leave `home_dir` unset to back `/mnt/user-data`
+with the session's home (`/home/tenki` on v1, `/home/sandbox` on v2). The SDK
+accepts both `lx_` and `tk_` keys and defaults to `https://api.luxor.ai`.
+Timed-out commands preserve partial output and
 report `Exit Code: 124`; unsuccessful health checks cannot reclaim a warm sandbox.
 Health probes tolerate login-shell output around the `ok` line, and failures log
 the sandbox ID and probe output before replacing the sandbox.

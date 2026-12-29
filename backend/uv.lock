@@ -1175,7 +1175,7 @@ requires-dist = [
     { name = "regex", specifier = ">=2026.4.4" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3.0" },
     { name = "tavily-python", specifier = ">=0.7.17" },
-    { name = "tenki", marker = "extra == 'tenki'", specifier = ">=1.4.0" },
+    { name = "tenki", marker = "extra == 'tenki'", specifier = ">=1.15.0" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=0.80" },
     { name = "tiktoken", specifier = ">=0.8.0" },
     { name = "tzdata", specifier = ">=2025.1" },
@@ -4987,16 +4987,16 @@ wheels = [
 
 [[package]]
 name = "tenki"
-version = "1.4.0"
+version = "1.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/62/64/232ea63ec1473c8ee8050881cb547e4176ea63fe1c1591a3bf19e111e379/tenki-1.4.0.tar.gz", hash = "sha256:eec11071341c2da5c439ad4316896c04bf29abe92e8ab4fd229011dd5499930e", size = 288846, upload-time = "2026-09-30T04:51:36.806Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/99/88/3c89ffb21dcfe6667a13b39c659c64a48370c6ba7b0c553fdeaea55537f6/tenki-1.15.0.tar.gz", hash = "sha256:0638011885ba08e6ce47ae3ecade769dee295592f1e4cd86fc8ceb21fbefdc59", size = 568361, upload-time = "2026-12-29T08:18:19.397Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/5b/c435195220f11ee46cb0a585f4abc4770f69a32626211523acb9b1a43798/tenki-1.4.0-py3-none-any.whl", hash = "sha256:8a2c4da58d807313d6f4da7d0bc0aa7c3db4001bbd751f84aac0130437624b2f", size = 198601, upload-time = "2026-09-30T04:51:35.24Z" },
+    { url = "https://files.pythonhosted.org/packages/51/58/dfe2731de78030294f8479555cdf0ecd1f208e124015011f95bdb5f98c1a/tenki-1.15.0-py3-none-any.whl", hash = "sha256:ca332cfd3ed08205b099b74bbbcd5a63b1941fbdcc57dfeb26a1589d53d9c829", size = 325094, upload-time = "2026-12-29T08:18:17.89Z" },
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 """``TenkiSandboxProvider`` — DeerFlow :class:`SandboxProvider` backed by Tenki.
 
-Integrates `Tenki <https://tenki.cloud>`_ cloud sandboxes as a DeerFlow sandbox
+Integrates `Tenki <https://luxor.ai>`_ cloud sandboxes as a DeerFlow sandbox
 backend. Each sandbox is an isolated cloud microVM created from a stock base
 image; the provider creates one per ``(user, thread)`` and reuses it within the
 process, parking released sandboxes in a warm pool (shared
@@ -37,7 +37,7 @@ from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
 from deerflow.sandbox.warm_pool import WarmPoolLifecycleMixin
 
-from .sandbox import DEFAULT_TENKI_HOME_DIR, TenkiSandbox
+from .sandbox import TenkiSandbox
 
 if TYPE_CHECKING:
     from tenki_sandbox import Client
@@ -61,7 +61,7 @@ _BOOTSTRAP_TIMEOUT = 30.0
 def _bootstrap_script(home_dir: str) -> str:
     """Materialise DeerFlow's virtual path layout inside the sandbox.
 
-    Tenki sandboxes run as the unprivileged ``tenki`` user with ``/mnt``
+    Tenki sandboxes run as the unprivileged guest user with ``/mnt``
     root-owned, so ``mkdir -p /mnt/user-data/...`` fails with Permission denied.
     Mirroring ``community/e2b_sandbox``, we create the real backing directories
     under the writable HOME and best-effort ``sudo``-symlink ``/mnt/user-data``
@@ -69,7 +69,7 @@ def _bootstrap_script(home_dir: str) -> str:
     sudo is unavailable the symlink step is skipped; the file APIs keep working
     via :meth:`TenkiSandbox._resolve_path`'s home remap.
 
-    ``sudo -n`` (non-interactive) is deliberate: if the tenki user's sudoers
+    ``sudo -n`` (non-interactive) is deliberate: if the guest user's sudoers
     entry needs a password, a bare ``sudo`` on a tty-allocating exec would block
     on the password prompt and — with this call's exec timeout — stall the whole
     acquire. ``-n`` fails fast instead, and the existing ``|| true`` swallows it.
@@ -177,10 +177,10 @@ class TenkiSandboxProvider(WarmPoolLifecycleMixin[TenkiSandbox], SandboxProvider
             # between turns, so host pinning only matters to deployments that
             # also pause/resume; expose it rather than decide for them.
             "sticky": TypeAdapter(bool).validate_python(sticky) if sticky is not None else False,
-            "api_key": api_key,  # None → SDK falls back to TENKI_API_KEY / TENKI_AUTH_TOKEN
+            "api_key": api_key,  # None → SDK resolves Luxor or legacy Tenki credentials
             "base_url": _opt("base_url"),
             "image": _opt("image"),  # None → Tenki account default base image
-            "home_dir": _opt("home_dir") or DEFAULT_TENKI_HOME_DIR,
+            "home_dir": _opt("home_dir"),
             "workspace_id": _opt("workspace_id"),
             "cpu_cores": _opt("cpu_cores"),
             "memory_mb": _opt("memory_mb"),
@@ -382,10 +382,17 @@ class TenkiSandboxProvider(WarmPoolLifecycleMixin[TenkiSandbox], SandboxProvider
             self._terminate_orphan(sandbox_id, remote)
             raise
 
+        sandbox = TenkiSandbox(
+            sandbox_id,
+            remote,
+            default_env=self._config["environment"],
+            home_dir=self._config["home_dir"],
+            on_terminal_failure=lambda failed_id, reason: self._invalidate_sandbox(failed_id, reason, expected_sandbox=sandbox),
+        )
         # Materialise DeerFlow's virtual path layout under the writable HOME.
         # Best-effort: on failure the file APIs still work via the home remap.
         try:
-            result = remote.exec("sh", "-lc", _bootstrap_script(self._config["home_dir"]), timeout=_BOOTSTRAP_TIMEOUT)
+            result = remote.exec("sh", "-lc", _bootstrap_script(sandbox.artifact_root), timeout=_BOOTSTRAP_TIMEOUT)
             if result.timed_out or result.exit_code not in (0, None) or "BOOTSTRAP_OK" not in (result.stdout_text or ""):
                 logger.warning(
                     "Tenki bootstrap for %s exited code=%s timed_out=%s stderr=%s",
@@ -397,13 +404,6 @@ class TenkiSandboxProvider(WarmPoolLifecycleMixin[TenkiSandbox], SandboxProvider
         except Exception as e:
             logger.warning("Tenki bootstrap for %s raised: %s", sandbox_id, e)
         logger.info("Created Tenki sandbox %s (name=%s)", sandbox_id, self._sandbox_name(sandbox_id))
-        sandbox = TenkiSandbox(
-            sandbox_id,
-            remote,
-            default_env=self._config["environment"],
-            home_dir=self._config["home_dir"],
-            on_terminal_failure=lambda failed_id, reason: self._invalidate_sandbox(failed_id, reason, expected_sandbox=sandbox),
-        )
         return sandbox
 
     def _terminate_orphan(self, sandbox_id: str, remote: Any) -> None:

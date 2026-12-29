@@ -1,6 +1,6 @@
 # Tenki backend
 
-Runs each DeerFlow sandbox as a [Tenki](https://tenki.cloud) cloud sandbox — an
+Runs each DeerFlow sandbox as a [Tenki](https://luxor.ai) cloud sandbox — an
 isolated microVM created from a stock base image, with no daemon or local
 virtualization to manage. A cloud-hosted alternative to the container-based AIO
 sandbox and the local-virtualization BoxLite backend.
@@ -10,8 +10,8 @@ sandbox and the local-virtualization BoxLite backend.
 ```yaml
 sandbox:
   use: deerflow.community.tenki:TenkiSandboxProvider
-  api_key: $TENKI_API_KEY   # falls back to TENKI_API_KEY / TENKI_AUTH_TOKEN env var
-  base_url: https://tenki.cloud  # optional; SDK default when omitted
+  # api_key: $LUXOR_API_KEY  # optional; omit to use SDK environment variables
+  # base_url: https://api.luxor.ai  # SDK default
   image: my-base-image      # optional; Tenki account default base image when omitted
   workspace_id: ws_...       # optional; auto-selected if the account has exactly one
   cpu_cores: 2               # optional per-sandbox vCPUs
@@ -20,7 +20,7 @@ sandbox:
   idle_timeout: 600          # warm microVM idle seconds before terminate; 0 disables
   max_duration: 14400        # Tenki sandbox lifetime in seconds (default: 4h); 0 uses the account default
   sticky: false              # pin the microVM to its host (only matters with pause/resume)
-  home_dir: /home/tenki      # writable dir backing /mnt/user-data (default: /home/tenki)
+  # home_dir: /custom  # optional; defaults to the guest home on v1 and v2
   environment:               # injected into every command (and as create-time env)
     PYTHONUNBUFFERED: "1"
 ```
@@ -44,9 +44,9 @@ image; the next `uv sync` then keeps the SDK, at the version in
 A non-empty `UV_EXTRAS` replaces the extras detected from `config.yaml`, so
 list every extra you need, e.g. `UV_EXTRAS=postgres,tenki`.
 
-The `tenki>=1.4.0` package (which provides the `tenki_sandbox` module) is an optional
+The `tenki>=1.15.0` package (which provides the `tenki_sandbox` module) is an optional
 DeerFlow harness extra, not part of the default install. Get an API key from
-<https://tenki.cloud/docs/sandbox/sdk>.
+<https://luxor.ai/docs/sandbox/sdk>.
 
 ## Design
 
@@ -81,7 +81,9 @@ mirroring `e2b_sandbox`:
 - `download_file` — native `fs.read_stream`, restricted to the `/mnt/user-data` prefix; the 100 MB cap is enforced on bytes actually received, so a file growing mid-transfer cannot slip past it.
 - `list_dir` / `glob` / `grep` — `find` / `grep` with busybox-portable flags (the fs API is single-level and has no content search); results filtered/capped in Python and reported back under `/mnt/user-data`.
 
-Tenki sandboxes run as the unprivileged `tenki` user with `/mnt` root-owned, so
+The SDK reads `LUXOR_AUTH_TOKEN` or `LUXOR_API_KEY` and still accepts
+`TENKI_AUTH_TOKEN` and `TENKI_API_KEY`. Leave `home_dir` unset to use
+`/home/tenki` on v1 or `/home/sandbox` on v2. Both images have a root-owned `/mnt`, so
 DeerFlow's `/mnt/user-data` virtual prefix is remapped under the writable
 `home_dir` (like `e2b_sandbox`). The provider also best-effort `sudo`-symlinks
 `/mnt/user-data` → `home_dir` at create time so agent shell commands using the
