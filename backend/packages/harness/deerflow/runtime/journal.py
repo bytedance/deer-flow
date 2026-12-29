@@ -916,23 +916,26 @@ class RunJournal(BaseCallbackHandler):
                 messages = []
                 artifacts = []
                 for key, value in updates:
-                    if key == "messages" and isinstance(value, list):
-                        messages.extend(value)
+                    if key == "messages":
+                        if isinstance(value, ToolMessage):
+                            messages.append(value)
+                        elif isinstance(value, list):
+                            messages.extend(value)
                     # A non-empty artifacts update is the artifact-production
                     # signal (#4272 slice 1); preserve every channel write.
                     elif key == "artifacts" and isinstance(value, list):
                         artifacts.extend(value)
                 artifact_tool_names: set[str] = set()
                 for message in messages:
-                    if isinstance(message, BaseMessage):
+                    if isinstance(message, ToolMessage):
                         self._persist_tool_result_message(message)
-                        if artifacts and isinstance(message, ToolMessage):
+                        if artifacts:
                             tool_call_id = getattr(message, "tool_call_id", None)
                             if isinstance(tool_call_id, str):
                                 tool_name = self._current_run_tool_call_names.get(tool_call_id)
                                 if tool_name:
                                     artifact_tool_names.add(tool_name)
-                    else:
+                    elif not isinstance(message, BaseMessage):
                         logger.warning(f"on_tool_end {run_id}: command update message is not BaseMessage: {type(message)}")
                 if artifacts:
                     artifact_tool_name = active_tool_name
