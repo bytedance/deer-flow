@@ -13,6 +13,7 @@ from langchain_core.messages import ToolCall, ToolMessage
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.community.infoquest import infoquest_client, tools
 from deerflow.community.infoquest.infoquest_client import InfoQuestClient
+from deerflow.config.tool_config import ToolConfig
 from deerflow.trace_context import request_trace_context
 
 
@@ -702,6 +703,115 @@ def mock_infoquest_http(monkeypatch):
 
 async def _call_infoquest_tool(tool, args) -> ToolMessage:
     return await tool.ainvoke(ToolCall(name=tool.name, args=args, id="infoquest-test", type="tool_call"))
+
+
+def _configure_search(monkeypatch, **settings):
+    config = ToolConfig(name="web_search", group="web", use="deerflow.community.infoquest.tools:web_search_tool", **settings)
+    app = SimpleNamespace(get_tool_config=lambda name: config if name == "web_search" else None)
+    monkeypatch.setattr(tools, "get_app_config", lambda: app)
+
+
+def _search_response(pages, stories):
+    results = {"organic": pages, "top_stories": {"items": stories}}
+    return httpx.Response(200, json={"search_result": {"results": [{"content": {"results": results}}]}})
+
+
+@pytest.mark.anyio
+async def test_infoquest_domain_filters_pages_and_news_before_deduplication(mock_infoquest_http, monkeypatch):
+    _configure_search(monkeypatch, search_time_range=10, include_domains=["EXAMPLE.com.", "paper.localhost"], exclude_domains=["ads.example.com"])
+    outcomes, requests = mock_infoquest_http
+    pages = [
+        {"url": "https://ads.example.com/ad"},
+        {"url": "https://notexample.com/page"},
+        {"url": "https://paper.localhost/private"},
+        {"url": " " + _PUBLIC_URL, "title": "Malformed"},
+        {"url": _PUBLIC_URL, "title": "Page", "desc": "摘要"},
+    ]
+    stories = [
+        {"url": _PUBLIC_URL, "title": "Duplicate"},
+        {"url": "https://live.ads.example.com/story", "title": "Excluded"},
+        {"url": "https://example.com.evil.test/story", "title": "Lookalike"},
+        {"url": "https://news.example.com/story", "title": "Story", "source": "Wire", "time_frame": "Today"},
+    ]
+    outcomes.append(_search_response(pages, stories))
+
+    message = await _call_infoquest_tool(tools.web_search_tool, {"query": "test"})
+
+    (request,) = requests
+    assert json.loads(request.content) == {"format": "JSON", "query": "test", "time_range": 10}
+    assert message.artifact is None
+    assert json.loads(message.content) == [
+        {"type": "page", "title": "Page", "url": _PUBLIC_URL, "desc": "摘要", "snippet": "摘要"},
+        {"type": "news", "title": "Story", "url": "https://news.example.com/story", "source": "Wire", "time_frame": "Today"},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("settings", [{"include_domains": ["other.org"]}, {"exclude_domains": ["example.com"]}])
+async def test_infoquest_domain_filters_can_remove_every_result(mock_infoquest_http, monkeypatch, settings):
+    _configure_search(monkeypatch, **settings)
+    outcomes, requests = mock_infoquest_http
+    outcomes.append(_search_response([{"url": _PUBLIC_URL}], [{"url": "https://news.example.com/story", "title": "Story"}]))
+
+    message = await _call_infoquest_tool(tools.web_search_tool, {"query": "test"})
+
+    assert len(requests) == 1
+    assert message.content == "[]"
+    assert message.artifact is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("settings", [{}, {"include_domains": [], "exclude_domains": []}], ids=["omitted", "empty"])
+async def test_infoquest_disabled_domain_filters_keep_url_cleanup_and_serialization(mock_infoquest_http, monkeypatch, settings):
+    _configure_search(monkeypatch, **settings)
+    outcomes, _ = mock_infoquest_http
+    story = {"title": "新闻", "url": "https://other.org/story"}
+    outcomes.append(_search_response([{"url": " " + _PUBLIC_URL}], [{"title": "Duplicate", "url": _PUBLIC_URL}, story]))
+
+    message = await _call_infoquest_tool(tools.web_search_tool, {"query": "test"})
+
+    expected = [{"type": "page", "url": _PUBLIC_URL}, {"type": "news", **story}]
+    assert message.content == json.dumps(expected, indent=2, ensure_ascii=False)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("field", "value"), [("include_domains", None), ("exclude_domains", ["https://private.example/path"])])
+async def test_infoquest_invalid_domain_filters_stop_before_http(mock_infoquest_http, monkeypatch, caplog, field, value):
+    _configure_search(monkeypatch, **{field: value})
+    _, requests = mock_infoquest_http
+
+    message = await _call_infoquest_tool(tools.web_search_tool, {"query": "private query"})
+
+    assert not requests
+    assert message.artifact is None
+    assert message.content.startswith("Error: ") and field in message.content
+    assert field in caplog.text
+    for private in ("private.example", "private query"):
+        assert private not in message.content and private not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_infoquest_domain_filters_do_not_affect_fetch_or_image_search(mock_infoquest_http, monkeypatch):
+    _configure_search(monkeypatch, include_domains=None, exclude_domains=["example.com"])
+    outcomes, requests = mock_infoquest_http
+    outcomes.append(httpx.Response(200, json={"reader_result": "<html><body>Page text</body></html>"}))
+    outcomes.append(httpx.Response(200, json={"search_result": {"results": [{"content": {"results": _SEARCH_RESULTS}}]}}))
+
+    assert "Page text" in await tools.web_fetch_tool.ainvoke({"url": _PUBLIC_URL})
+    assert json.loads(await tools.image_search_tool.ainvoke({"query": "test"})) == [{"image_url": "https://example.com/image.jpg", "title": _ERROR_TEXT}]
+    assert len(requests) == 2
+
+
+@pytest.mark.anyio
+async def test_infoquest_domain_filters_preserve_http_failure(mock_infoquest_http, monkeypatch):
+    _configure_search(monkeypatch, include_domains=["example.com"])
+    outcomes, _ = mock_infoquest_http
+    outcomes.append(httpx.Response(429))
+
+    message = await _call_infoquest_tool(tools.web_search_tool, {"query": "test"})
+
+    assert message.artifact == {"deerflow_http_response": {"status_code": 429}}
+    assert message.content.startswith("Error: ")
 
 
 @pytest.mark.anyio

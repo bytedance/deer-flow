@@ -1666,6 +1666,19 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### InfoQuest source filters
+
+On the InfoQuest `web_search` entry in `config.yaml`, set `include_domains`
+and `exclude_domains` to filter both web pages and `top_stories` news by
+their original result URLs. Each list accepts up to 10 domains under the
+[DuckDuckGo domain rules](#duckduckgo-source-filters). Domains match the
+exact host and its subdomains. Exclusions take precedence.
+
+Omit either list or use `[]` to leave it unrestricted. Invalid settings
+return an error before any request. DeerFlow filters locally, keeps the
+original order and returns `[]` if no results remain. The provider request,
+`web_fetch` and `image_search` are unchanged.
+
 #### Serper source filters
 
 ```yaml

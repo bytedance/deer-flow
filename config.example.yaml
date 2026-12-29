@@ -1107,6 +1107,9 @@ tools:
   #   use: deerflow.community.infoquest.tools:web_search_tool
   #   # Used to limit the scope of search results, only returns content within the specified time range. Set to -1 to disable time filtering
   #   search_time_range: 10
+  #   # Optional local filters for pages and news. Exclusions take precedence.
+  #   # include_domains: [example.com]
+  #   # exclude_domains: [ads.example.com]
 
   # Web search tool (uses Tencent Cloud Web Search API, requires a service API key)
   # Create a service API key in the Tencent Cloud WSA console, then set

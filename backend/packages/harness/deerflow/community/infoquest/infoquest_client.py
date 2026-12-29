@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
 from typing import Any, Self
 
 import httpx
@@ -57,13 +58,24 @@ class InfoQuestResponseError(ValueError):
 class InfoQuestClient:
     """Client for interacting with the InfoQuest web search and fetch API."""
 
-    def __init__(self, fetch_time: int = -1, fetch_timeout: int = -1, fetch_navigation_timeout: int = -1, search_time_range: int = -1, image_search_time_range: int = -1, image_size: str = "i"):
+    def __init__(
+        self,
+        fetch_time: int = -1,
+        fetch_timeout: int = -1,
+        fetch_navigation_timeout: int = -1,
+        search_time_range: int = -1,
+        image_search_time_range: int = -1,
+        image_size: str = "i",
+        *,
+        search_url_filter: Callable[[object], bool] | None = None,
+    ):
         logger.info("\n============================================\n🚀 BytePlus InfoQuest Client Initialization 🚀\n============================================")
 
         self.fetch_time = fetch_time
         self.fetch_timeout = fetch_timeout
         self.fetch_navigation_timeout = fetch_navigation_timeout
         self.search_time_range = search_time_range
+        self.search_url_filter = search_url_filter
         self.image_search_time_range = image_search_time_range
         self.image_size = image_size
         self.api_key_set = resolve_api_key(os.getenv("INFOQUEST_API_KEY")) is not None
@@ -298,9 +310,15 @@ class InfoQuestClient:
         return rows
 
     @classmethod
-    def clean_results(cls, raw_results: list[dict[str, dict[str, dict[str, Any]]]]) -> list[dict]:
+    def clean_results(cls, raw_results: list[dict[str, dict[str, dict[str, Any]]]], *, url_filter: Callable[[object], bool] | None = None) -> list[dict]:
         """Clean results from InfoQuest Web-Search API."""
         logger.debug("Processing web-search results")
+
+        def result_url(value: object) -> str:
+            # Match the original URL before safety screening trims whitespace.
+            if url_filter is not None and not url_filter(value):
+                return ""
+            return _safe_public_url(value)
 
         seen_urls = set()
         clean_results = []
@@ -318,7 +336,7 @@ class InfoQuestClient:
                     clean_result["desc"] = result["desc"]
                     clean_result["snippet"] = result["desc"]
                 if "url" in result:
-                    url = _safe_public_url(result["url"])
+                    url = result_url(result["url"])
                     if not url or url in seen_urls:
                         continue
                     clean_result["url"] = url
@@ -338,7 +356,7 @@ class InfoQuestClient:
                     if "source" in obj:
                         clean_result["source"] = obj["source"]
                     title = obj.get("title")
-                    url = _safe_public_url(obj.get("url"))
+                    url = result_url(obj.get("url"))
                     if title:
                         clean_result["title"] = title
                     if url:
@@ -392,7 +410,9 @@ class InfoQuestClient:
                 # A missing or null ``results`` is an empty search; a container
                 # that is not a list, or one holding no usable entry, is the
                 # provider's format error (raised by ``clean_results``).
-                cleaned_results = self.clean_results(results.get("results") if results.get("results") is not None else [])
+                rows = results.get("results")
+                # IDNA matching can load the Punycode codec from disk.
+                cleaned_results = await asyncio.to_thread(self.clean_results, rows if rows is not None else [], url_filter=self.search_url_filter)
 
                 result_json = json.dumps(cleaned_results, indent=2, ensure_ascii=False)
 
