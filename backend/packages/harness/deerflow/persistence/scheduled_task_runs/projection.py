@@ -25,13 +25,13 @@ async def set_next_run(task: ScheduledTaskRow, next_at: datetime | None, *, resc
     # must survive that no-op just like an active task's pending instant.
     if not rescheduled and coerce_iso(next_at) == coerce_iso(task.next_run_at):
         return
+    # A fast completion can exhaust the limit before the launch returns.
+    if protect_terminal and task.status == "completed":
+        return
     local = None
     if next_at is not None and task.schedule_type == "cron":
         clock = fixed_cron_time(task.schedule_spec)
         if clock is not None:
-            # A fast completion can exhaust the limit before the launch returns.
-            if protect_terminal and task.status == "completed":
-                return
             # A cold ZoneInfo lookup reads from disk. Keep the ORM row on the event loop.
             local = await asyncio.to_thread(cron_cursor_local, clock, task.timezone, next_at)
     task.next_run_at = next_at

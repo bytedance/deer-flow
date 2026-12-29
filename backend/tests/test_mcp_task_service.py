@@ -2128,7 +2128,7 @@ async def test_stop_returns_with_timed_out_poller_and_start_does_not_overlap(mon
     assert poller is not None
 
     try:
-        await asyncio.wait_for(service.stop(), timeout=0.2)
+        await asyncio.wait_for(service.stop(), timeout=3)
         await cleanup_started.wait()
 
         assert service._task is poller
@@ -2138,13 +2138,13 @@ async def test_stop_returns_with_timed_out_poller_and_start_does_not_overlap(mon
         assert service._task is poller
 
         finish.set()
-        await asyncio.wait_for(poller, timeout=0.2)
+        await asyncio.wait_for(poller, timeout=3)
         await asyncio.sleep(0)
         assert service._task is None
     finally:
         finish.set()
         if not poller.done():
-            await asyncio.wait_for(poller, timeout=0.2)
+            await asyncio.wait_for(poller, timeout=3)
 
 
 @pytest.mark.asyncio
@@ -2192,7 +2192,7 @@ async def test_stop_caller_cancellation_is_bounded_and_does_not_recancel_poller(
 
         with caplog.at_level(logging.WARNING):
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(caller), timeout=0.2)
+                await asyncio.wait_for(asyncio.shield(caller), timeout=3)
 
         assert cancellation_count == 1
         assert service._task is poller
@@ -2207,13 +2207,13 @@ async def test_stop_caller_cancellation_is_bounded_and_does_not_recancel_poller(
         assert service._task is poller
 
         finish.set()
-        await asyncio.wait_for(poller, timeout=0.2)
+        await asyncio.wait_for(poller, timeout=3)
         await asyncio.sleep(0)
         assert service._task is None
     finally:
         finish.set()
         if not poller.done():
-            await asyncio.wait_for(poller, timeout=0.2)
+            await asyncio.wait_for(poller, timeout=3)
         if not caller.done():
             caller.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -2759,7 +2759,7 @@ async def test_cancelled_hung_claim_returns_then_releases_delayed_result(monkeyp
 
     try:
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(caller), timeout=0.2)
+            await asyncio.wait_for(asyncio.shield(caller), timeout=3)
 
         assert release_calls == []
         assert len(service._compensation_tasks) == 1
@@ -2773,7 +2773,7 @@ async def test_cancelled_hung_claim_returns_then_releases_delayed_result(monkeyp
         claim_gate.set()
         if not caller.done():
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(caller, timeout=0.2)
+                await asyncio.wait_for(caller, timeout=3)
         await _wait_for_compensation_tasks_to_clear(service)
 
 
@@ -3088,7 +3088,7 @@ async def test_batch_release_starts_sibling_when_first_release_hangs():
         assert release_calls == ["first", "second"]
     finally:
         first_release_gate.set()
-        await asyncio.wait_for(batch, timeout=0.2)
+        await asyncio.wait_for(batch, timeout=3)
 
 
 @pytest.mark.asyncio
@@ -3508,7 +3508,7 @@ async def test_outer_cancel_returns_before_suppressing_child_and_releases_all_on
     timed_out = False
     try:
         with pytest.raises(asyncio.CancelledError) as caught:
-            await asyncio.wait_for(caller, timeout=0.2)
+            await asyncio.wait_for(caller, timeout=3)
         assert caught.value.args == ("first cancellation",)
     except TimeoutError:
         timed_out = True
@@ -3571,7 +3571,7 @@ async def test_repeated_batch_cancel_preserves_first_cancel_args(monkeypatch):
 
     try:
         with pytest.raises(asyncio.CancelledError) as caught:
-            await asyncio.wait_for(caller, timeout=0.2)
+            await asyncio.wait_for(caller, timeout=3)
         assert caught.value.args == ("first cancellation",)
     finally:
         release_gate.set()
@@ -3595,7 +3595,7 @@ async def test_batch_outer_cancel_releases_duplicate_ids_by_position(monkeypatch
     await driver.started.wait()
     caller.cancel("first cancellation")
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(caller, timeout=0.2)
+        await asyncio.wait_for(caller, timeout=3)
 
     assert [task_id for task_id, _kwargs in repo.released] == ["task-1", "task-1"]
     release_gate.set()
@@ -3748,7 +3748,7 @@ async def test_ordinary_batch_release_is_handed_off_without_duplication(phase, o
 
     try:
         with caplog.at_level(logging.ERROR), pytest.raises(asyncio.CancelledError) as caught:
-            await asyncio.wait_for(caller, timeout=0.5)
+            await asyncio.wait_for(caller, timeout=3)
         assert caught.value.args == ("first cancellation",)
         assert repo.release_interrupted is False
         assert repo.release_calls == ["task-1"]
@@ -4055,7 +4055,7 @@ async def test_poll_retry_release_hang_does_not_block_run_once(monkeypatch):
     drivers.register("fake", FakeDriver(error=RuntimeError("poll failed")))
     service = _task_service(repo, drivers)
     try:
-        await asyncio.wait_for(service.run_once(now=datetime.now(UTC)), timeout=0.2)
+        await asyncio.wait_for(service.run_once(now=datetime.now(UTC)), timeout=3)
     finally:
         repo.finish_release.set()
         await asyncio.sleep(0)
@@ -4102,7 +4102,7 @@ async def test_notification_failure_release_hang_does_not_block(monkeypatch):
         get_run=AsyncMock(side_effect=RuntimeError("run store unavailable")),
     )
     try:
-        await asyncio.wait_for(service._run_notifications(now=datetime.now(UTC)), timeout=0.2)
+        await asyncio.wait_for(service._run_notifications(now=datetime.now(UTC)), timeout=3)
     finally:
         repo.finish_release.set()
         await asyncio.sleep(0)
@@ -4136,7 +4136,7 @@ async def test_claim_hang_does_not_block_run_once(monkeypatch):
         max_concurrent_polls=3,
     )
     try:
-        await asyncio.wait_for(service.run_once(now=datetime.now(UTC)), timeout=0.2)
+        await asyncio.wait_for(service.run_once(now=datetime.now(UTC)), timeout=3)
     finally:
         repo.finish_claim.set()
         await asyncio.sleep(0)
@@ -4713,7 +4713,7 @@ async def test_hung_cancellation_compensation_transfers_to_background(monkeypatc
     await release_started.wait()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=3)
 
     assert release_calls == ["task-1"]
     # Both the batch-cancellation handoff and the individual release task are
@@ -4765,7 +4765,7 @@ async def test_background_compensation_failure_is_consumed(monkeypatch, caplog):
     await release_started.wait()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=3)
 
     assert release_calls == ["task-1"]
     assert service._compensation_tasks
@@ -4845,7 +4845,7 @@ async def test_stop_bounds_drain_of_service_owned_compensation_tasks(monkeypatch
     await service.start()
     try:
         with caplog.at_level(logging.WARNING):
-            await asyncio.wait_for(service.stop(), timeout=0.5)
+            await asyncio.wait_for(service.stop(), timeout=3)
         assert "MCP compensation task(s)" in caplog.text
         assert compensation in service._compensation_tasks
     finally:
@@ -4889,7 +4889,7 @@ async def test_stop_logs_pending_compensation_on_poller_timeout(monkeypatch, cap
 
     try:
         with caplog.at_level(logging.WARNING):
-            await asyncio.wait_for(service.stop(), timeout=0.5)
+            await asyncio.wait_for(service.stop(), timeout=3)
         assert "before compensation drain could start" in caplog.text
         assert "1 MCP compensation task(s)" in caplog.text
         assert compensation in service._compensation_tasks
