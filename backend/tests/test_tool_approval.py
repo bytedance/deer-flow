@@ -502,7 +502,7 @@ async def test_reviewer_model_permission_denial_falls_back_without_calling_model
 # --- test_tool_approval_runtime ---
 
 
-def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=None, tool_name="external_write"):
+def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=None, tool_name="external_write", pii=False, saver=None):
     calls = []
 
     @tool(tool_name)
@@ -513,8 +513,12 @@ def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=Non
 
     policy = HitlApprovalConfig(enabled=True, tools=[tool_name], default_mode=mode, **{"allowed_modes": ["ask", "auto", "full"], **(policy_overrides or {})})
     middleware = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy), reviewer=reviewer)
+    if pii:
+        from deerflow.config.pii_redaction_config import PiiRedactionConfig
+
+        middleware.app_config.pii_redaction = PiiRedactionConfig(enabled=True, token_secret="approval-test-fixture")
     model = build_single_tool_call_model(tool_name=tool_name, tool_args={"value": "original"}, tool_call_id="call")
-    graph = create_agent(model, tools=[external_write], middleware=[middleware, *([inner] if inner else [])], checkpointer=InMemorySaver())
+    graph = create_agent(model, tools=[external_write], middleware=[middleware, *([inner] if inner else [])], checkpointer=saver if saver is not None else InMemorySaver())
     return graph, {"configurable": {"thread_id": "approval-thread"}}, calls
 
 
@@ -593,6 +597,7 @@ async def test_reject_replayed_approval_reports_uncertain_execution(first):
         result = await graph.ainvoke(Command(resume=response(paused, "reject", value="stop now")), config, context=context)
         message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
         assert message.status == "error"
+        assert "deerflow_approval_edit" not in message.additional_kwargs
         if first == "revoked":
             assert message.content.startswith("The approval could not be processed.")
             assert "unavailable" not in message.content
@@ -710,8 +715,8 @@ def test_sync_graph_suspends_before_execution():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_child_in_an_isolated_loop_waits_for_parent_decision(cancel):
+@pytest.mark.parametrize("decision", ["approve", "edit", "cancel"])
+async def test_child_in_an_isolated_loop_waits_for_parent_decision(decision):
     import asyncio
     import threading
     from types import SimpleNamespace
@@ -720,6 +725,7 @@ async def test_child_in_an_isolated_loop_waits_for_parent_decision(cancel):
     from deerflow.approvals.store import ApprovalStore
 
     store = ApprovalStore()
+    cancel = decision == "cancel"
     scope = ("owner", "parent-thread", "incarnation")
     bridge = ApprovalRuntime(store, scope=scope, run_id="parent-run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
     bridge.set_user_messages(["write original"])
@@ -736,9 +742,17 @@ async def test_child_in_an_isolated_loop_waits_for_parent_decision(cancel):
             await bridge.close()
         else:
             action = row["payload"]["actions"][0]
-            await store.decide(row["request_id"], {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "approve"}]}, scope=scope, fingerprint=row["fingerprint"])
-        await running
-    assert calls == ([] if cancel else ["original"])
+            answer = {"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": decision}
+            if decision == "edit":
+                answer["args"] = {"value": "replacement"}
+            await store.decide(row["request_id"], {"responses": [answer]}, scope=scope, fingerprint=row["fingerprint"])
+        state = await running
+    assert calls == ([] if cancel else ["replacement" if decision == "edit" else "original"])
+    if decision == "edit":
+        from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
+
+        result = next(m for m in state["messages"] if isinstance(m, ToolMessage))
+        assert "replacement" in json.loads(tool_result_for_model(result).content)["reviewer_edit"]
     assert (await store.get(row["request_id"], scope=scope))["status"] == ("cancelled" if cancel else "consumed")
     await bridge.close()
 
@@ -983,3 +997,149 @@ async def test_cancelled_or_expired_child_cannot_be_approved_or_granted(store):
             await store.finish(request_id, scope=SCOPE, decision="approve_thread")
     await store.delete_thread("thread", user_id="owner")
     assert await store.list(scope=SCOPE) == []
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_edit_is_visible_without_rewriting_the_proposal(sync):
+    from deerflow.runtime.goal import format_visible_conversation
+
+    graph, config, calls = graph_fixture()
+
+    def invoke(*args):
+        return graph.invoke(*args) if sync else asyncio.run(graph.ainvoke(*args))
+
+    paused = invoke({"messages": [("user", "write original")]}, config)
+    state = invoke(Command(resume=response(paused, "edit", args={"value": "edited"})), config)
+    assert calls == ["edited"]
+    (proposal,) = [m for m in state["messages"] if isinstance(m, AIMessage) and m.tool_calls]
+    (result,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert proposal.tool_calls[0]["args"] == {"value": "original"}
+    assert result.content == "written"
+
+    assert "edited" in format_visible_conversation(state["messages"])
+
+
+def test_nested_edit_keeps_small_fields_and_distinguishes_removal():
+    from deerflow.approvals.middleware import _approval_edit
+
+    message = {"to": "A", "body": "x" * 2000}
+    before = {"message": message, "a.b": None}
+    after = {"message": {**message, "to": "B"}}
+    assert _approval_edit(before, after, redact=False) == {"changes": [{"path": ["a.b"], "removed": True}, {"path": ["message", "to"], "value": "B"}], "omitted": False}
+
+
+@pytest.mark.parametrize("recipient", [False, True])
+def test_large_edit_keeps_path_and_other_changes(recipient):
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, approval_notice
+    from deerflow.approvals.middleware import _approval_edit
+
+    after = {"body": "界" * 2000}
+    if recipient:
+        after["to"] = "B"
+    edit = _approval_edit({"message": {"body": "old"}}, {"message": after}, redact=False)
+    assert edit["changes"][0] == {"path": ["message", "body"], "omitted": True}
+    assert not edit["omitted"]
+    notice = approval_notice({APPROVED_ARGS_KEY: edit})
+    assert "body" in notice and "界" not in notice and ('"B"' in notice) == recipient
+    assert _approval_edit({}, {"x" * 2000: 1}, redact=False) == {"changes": [], "omitted": True}
+
+
+@pytest.mark.asyncio
+async def test_parallel_edit_marks_only_the_matching_result():
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
+
+    graph, config, calls = _parallel_approval_graph()
+    paused = await graph.ainvoke({"messages": [("user", "write a and b")]}, config)
+    resume = {}
+    for item in reversed(paused["__interrupt__"]):
+        action = item.value["actions"][0]
+        call = action["tool_call_id"]
+        answer = {"option_id": "edit", "args": {"value": "changed"}} if call == "a" else {"option_id": "approve"}
+        resume[item.id] = {"responses": [{"request_id": action["request_id"], "tool_call_id": call, **answer}]}
+    state = await graph.ainvoke(Command(resume=resume), config)
+    assert sorted(calls) == ["b", "changed"]
+    assert {m.tool_call_id: APPROVED_ARGS_KEY in m.additional_kwargs for m in state["messages"] if isinstance(m, ToolMessage)} == {"a": True, "b": False}
+
+
+def test_missing_edit_result_logs_no_values(caplog):
+    from deerflow.approvals.middleware import _record_edit
+
+    _record_edit(Command(update={"other": "private"}), "a", {"changes": ["private"]})
+    assert "No matching tool result" in caplog.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize("write_pii", [True, False])
+@pytest.mark.parametrize("read_pii", [True, False])
+def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii):
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
+    from deerflow.runtime.goal import format_visible_conversation
+
+    db = str(tmp_path / "mail.sqlite")
+    address = "b@example.org"
+    with SqliteSaver.from_conn_string(db) as saver:
+        graph, config, calls = graph_fixture(tool_name="send_email", pii=write_pii, saver=saver)
+        paused = graph.invoke({"messages": [("user", "send")]}, config)
+        graph.invoke(Command(resume=response(paused, "edit", args={"value": address})), config)
+        assert calls == [address]
+    with SqliteSaver.from_conn_string(db) as saver:
+        graph, config, _ = graph_fixture(tool_name="send_email", pii=read_pii, saver=saver)
+        history = graph.get_state(config).values["messages"]
+    result = next(m for m in history if isinstance(m, ToolMessage))
+    assert result.content == "written"
+    assert (address in json.dumps(result.additional_kwargs)) == (not write_pii)
+    notice = json.loads(tool_result_for_model(result, redact=read_pii).content)["reviewer_edit"]
+    for text in (notice, format_visible_conversation(history, redact=read_pii)):
+        assert "original proposal" in text
+        assert (address in text) == (not write_pii and not read_pii)
+
+
+@pytest.mark.parametrize("action", ["approve", "edit"])
+def test_unmodified_approval_preserves_tool_result(action):
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
+
+    graph, config, calls = graph_fixture()
+    paused = graph.invoke({"messages": [("user", "write original")]}, config)
+    extra = {"args": {"value": "original"}} if action == "edit" else {}
+    state = graph.invoke(Command(resume=response(paused, action, **extra)), config)
+    result = next(m for m in state["messages"] if isinstance(m, ToolMessage))
+    assert calls == ["original"]
+    assert result.content == "written"
+    assert APPROVED_ARGS_KEY not in result.additional_kwargs
+
+
+@pytest.mark.parametrize("kind", ["role", "type"])
+@pytest.mark.parametrize("named", [False, True])
+def test_approved_command_dict_keeps_the_edit_and_sibling_state(kind, named):
+    from langchain_core.messages import convert_to_messages
+
+    from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
+    from deerflow.approvals.middleware import _record_edit
+    from deerflow.runtime.goal import format_visible_conversation
+
+    call = {"id": "a", "name": "reserve", "args": {"slot": "A"}}
+    identity = {"changes": [{"path": ["slot"], "value": "B"}], "omitted": False}
+    other = {"role": "tool", "tool_call_id": "b", "content": "other"}
+    raw = {kind: "tool", "tool_call_id": "a", "content": "OK", "additional_kwargs": {"ui_hidden": True}}
+    if named:
+        raw["name"] = "reserve"
+    result = _record_edit(Command(update={"messages": [other, raw], "history": ["saved"]}), "a", identity)
+    assert result.update["history"] == ["saved"]
+    assert result.update["messages"][0] == {"role": "tool", "tool_call_id": "b", "content": "other"}
+    message = convert_to_messages(result.update["messages"])[1]
+    assert message.content == "OK" and message.additional_kwargs["ui_hidden"]
+    history = [AIMessage(content="", tool_calls=[call]), message]
+    assert '"B"' in json.loads(tool_result_for_model(message).content)["reviewer_edit"]
+    assert "Reviewer edit:" in format_visible_conversation(history)
+
+
+@pytest.mark.parametrize("name", [None, "alias"])
+def test_edit_notice_survives_guard_and_keeps_result_name(name):
+    from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
+    from deerflow.approvals.middleware import _record_edit
+
+    blocked = ToolMessage(content="Denied", status="error", tool_call_id="a", name=name)
+    projected = tool_result_for_model(_record_edit(blocked, "a", {"changes": [], "omitted": True}))
+    assert "reviewer_edit" in json.loads(projected.content)
+    assert blocked.name == name and blocked.content == "Denied" and projected.status == "error"
