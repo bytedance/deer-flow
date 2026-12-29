@@ -159,7 +159,7 @@ Run {run_id} could not materialize resume checkpoint {checkpoint_id}
 
 **原因**：上游缺陷 [langgraph #8448](https://github.com/langchain-ai/langgraph/issues/8448)，已由 PR #8556 在 `langgraph-checkpoint-postgres` 3.1.3 中修复。受影响的版本在目标检查点超出第一页分页结果时，从尚未加载的父级推导回走游标；游标随后一直停在 `None`，导致旧检查点物化为空。
 
-**处理**：使用 `langgraph-checkpoint-postgres>=3.1.3,<3.2`。DeerFlow 的依赖下限会排除受影响版本，`test_long_chain_history_survives_pagination` 无条件将每个物化检查点与 `InMemorySaver` 预言机对照。
+**处理**：使用 `langgraph-checkpoint-postgres>=3.2.1,<3.3`。DeerFlow 的依赖下限会排除受影响版本，`test_long_chain_history_survives_pagination` 无条件将每个物化检查点与 `InMemorySaver` 预言机对照。
 
 ## 缓存
 
