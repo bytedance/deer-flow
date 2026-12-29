@@ -147,6 +147,39 @@ def test_import_route_without_agent_name_persists_default_bucket_markdown(tmp_pa
 
 
 @pytest.mark.parametrize("agent_name", [None, "researcher"])
+def test_memory_backup_preserves_fact_review_metadata(tmp_path, agent_name: str | None) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
+    params = {"agent_name": agent_name} if agent_name else {}
+    review = {"expected_valid_days": 14, "lastConfirmedAt": "2026-03-21T00:00:00Z", "confirmationCount": 2}
+    facts = [
+        {"id": "recent", "content": "Use SQLite during the trial", "createdAt": "2025-08-01T00:00:00Z", **review},
+        {"id": "legacy", "content": "Use PostgreSQL in production", "expected_valid_days": True},
+        {"id": "trial", "content": "Rotate support weekly", "expected_valid_days": 7.5},
+    ]
+    try:
+        manager.import_memory({"facts": facts}, user_id="alice", agent_name=agent_name)
+        with (
+            patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+            patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+            TestClient(app) as client,
+        ):
+            backup = client.get("/api/memory/export", params=params)
+            assert backup.status_code == 200
+            manager.clear_memory(user_id="alice", agent_name=agent_name)
+            restored = client.post("/api/memory/import", params=params, json=backup.json())
+            assert restored.status_code == 200, restored.text
+        reloaded = manager.reload_memory(user_id="alice", agent_name=agent_name)
+        by_id = {fact["id"]: fact for fact in reloaded["facts"]}
+        assert {key: by_id["recent"].get(key) for key in review} == review
+        assert review.keys().isdisjoint(by_id["legacy"])
+        assert by_id["trial"]["expected_valid_days"] == 7
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("agent_name", [None, "researcher"])
 @pytest.mark.parametrize("backup_revision", [1, "omitted", None, True, "1", 1.0], ids=["older", "omitted", "null", "boolean", "string", "integral-float"])
 def test_import_route_restores_edited_fact_from_backup(tmp_path, agent_name: str | None, backup_revision: object) -> None:
     app = make_authed_test_app()

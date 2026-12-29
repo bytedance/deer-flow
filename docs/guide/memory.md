@@ -193,6 +193,9 @@ DeerMem backup imports restore saved fact contents even after those facts have
 been edited, using the current stored revisions to protect the restore. Older
 backups may omit fact revisions. Backup revisions are validated before the
 importer substitutes current revisions. Rejected imports preserve stored memory.
+Gateway backups preserve each fact's review window (`expected_valid_days`) and
+existing confirmation history (`lastConfirmedAt` and `confirmationCount`).
+Restoring a backup does not count as a new confirmation.
 Backups with duplicate fact IDs are rejected before replacing the selected bucket.
 The import endpoint requires an explicit `facts` array. Omitting it returns
 HTTP 422, while `facts: []` explicitly clears the selected fact bucket.
