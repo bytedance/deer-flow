@@ -587,6 +587,20 @@ async def _orphan_recovery_observed_after_heartbeat(
                 StreamProducerLeaseState.active,
             ):
                 return None
+            if not check_missing_stream and state == StreamProducerLeaseState.untracked:
+                # Cleanup may run between the existence probe and this lookup,
+                # deleting both the stream and its tracking keys. Recheck before
+                # treating orphan recovery as an END for an established reader.
+                try:
+                    if not bool(await stream_exists(record.run_id)):
+                        return None
+                except Exception:
+                    logger.debug(
+                        "Failed to recheck stream existence after untracked producer on run %s",
+                        sanitize_log_param(record.run_id),
+                        exc_info=True,
+                    )
+                    return None
             if state == StreamProducerLeaseState.expired:
                 return _TERMINAL_STREAM_PRODUCER_EXPIRED
         return _TERMINAL_STREAM_RECOVERED
