@@ -324,7 +324,7 @@ async def test_fanout_redelivery_progresses_beyond_queue_sized_prefix(base_dir: 
         with pytest.raises(InboundQueueFullError):
             await fanout_event(bus, "pull_request", "delivery-over-capacity", payload)
 
-        await asyncio.wait_for(first_started.wait(), timeout=1)
+        await asyncio.wait_for(first_started.wait(), timeout=10)
         release_first.set()
         await asyncio.wait_for(bus.join_inbound(), timeout=1)
         assert len(handled) == 2

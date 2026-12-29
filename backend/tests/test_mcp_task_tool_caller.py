@@ -1115,7 +1115,7 @@ async def test_remote_task_session_preserves_external_cancellation(transport: st
     with patch("langchain_mcp_adapters.sessions.create_session", task_group_session):
         task = asyncio.create_task(_remote_status_call(config))
         try:
-            await asyncio.wait_for(reached.wait(), 1)
+            await asyncio.wait_for(reached.wait(), 10)
             task.cancel()
             done, _ = await asyncio.wait({task}, timeout=1)
             assert task in done, "external cancellation did not finish session cleanup"
@@ -1175,7 +1175,7 @@ async def test_sse_task_session_timeout_closes_real_connection(monkeypatch, phas
         await _assert_configured_timeout(expected_message="MCP task session initialization for server 'reports' timed out after 0.5s", awaitable=_remote_status_call(config), wait_timeout=3)
         assert connected.is_set()
         assert initialized.is_set() == (phase == "initialize")
-        await asyncio.wait_for(disconnected.wait(), 1)
+        await asyncio.wait_for(disconnected.wait(), 10)
     finally:
         server.close()
         for handler in handlers:

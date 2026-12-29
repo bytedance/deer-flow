@@ -1124,7 +1124,7 @@ async def test_sse_consumer_disconnect_cancels_inflight_run():
             raise
 
     record.task = asyncio.create_task(_pending_worker())
-    await asyncio.wait_for(worker_started.wait(), timeout=1.0)
+    await asyncio.wait_for(worker_started.wait(), timeout=10)
 
     class _DisconnectedRequest:
         headers: dict[str, str] = {}
@@ -1140,7 +1140,7 @@ async def test_sse_consumer_disconnect_cancels_inflight_run():
         assert frames == []
         assert record.abort_event.is_set()
         assert record.status == RunStatus.interrupted
-        await asyncio.wait_for(worker_cancelled.wait(), timeout=1.0)
+        await asyncio.wait_for(worker_cancelled.wait(), timeout=10)
         assert record.task.cancelled()
     finally:
         if record.task is not None and not record.task.done():

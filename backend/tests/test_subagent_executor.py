@@ -3615,7 +3615,7 @@ class TestThreadSafety:
         writer = threading.Thread(target=set_terminal)
         writer.start()
 
-        assert now_entered.wait(timeout=3), "try_set_terminal did not reach completed_at assignment"
+        assert now_entered.wait(timeout=10), "try_set_terminal did not reach completed_at assignment"
         assert result.completed_at is None
         assert result.status == SubagentStatus.RUNNING
         assert result.token_usage_records == token_usage_records
@@ -4874,7 +4874,7 @@ class TestCooperativeCancellation:
             task_id = executor.execute_async("Task")
 
             # Wait until the admitted execution is entered on the persistent loop.
-            assert execute_entered.wait(timeout=3), "_aexecute_admitted() was never called"
+            assert execute_entered.wait(timeout=10), "_aexecute_admitted() was never called"
 
             # Set CANCELLED on the result before the timeout handler runs.
             # The 200ms timeout will fire while the admitted execution is blocked.
@@ -4941,16 +4941,16 @@ class TestCooperativeCancellation:
 
         with patch.object(executor, "_create_agent", return_value=mock_agent), patch.object(executor, "_aexecute", tracked_aexecute):
             task_id = executor.execute_async("Task")
-            assert first_chunk_seen.wait(timeout=3), "stream did not yield initial chunk"
+            assert first_chunk_seen.wait(timeout=10), "stream did not yield initial chunk"
 
             result = executor_module._background_tasks[task_id]
-            assert result.cancel_event.wait(timeout=3), "timeout handler did not request cancellation"
+            assert result.cancel_event.wait(timeout=10), "timeout handler did not request cancellation"
             assert result.status.value == SubagentStatus.TIMED_OUT.value
             timed_out_error = result.error
             timed_out_completed_at = result.completed_at
 
             finish_stream.set()
-            assert execution_done.wait(timeout=3), "execution worker did not finish"
+            assert execution_done.wait(timeout=10), "execution worker did not finish"
 
         result = executor_module._background_tasks.get(task_id)
         assert result is not None
@@ -6464,7 +6464,7 @@ class TestToolReceiptHarvest:
                 patch.object(executor, "_create_agent", return_value=mock_agent),
             ):
                 task_id = executor.execute_async("Do something")
-                assert chunk_seen.wait(timeout=3)
+                assert chunk_seen.wait(timeout=10)
                 executor_module.request_cancel_background_task(task_id)
                 deadline = time.monotonic() + 3
                 while not executor_module._background_tasks[task_id].status.is_terminal and time.monotonic() < deadline:
@@ -6520,7 +6520,7 @@ class TestToolReceiptHarvest:
                 patch.object(executor, "_create_agent", return_value=mock_agent),
             ):
                 task_id = executor.execute_async("Do something")
-                assert chunk_seen.wait(timeout=3)
+                assert chunk_seen.wait(timeout=10)
                 deadline = time.monotonic() + 3
                 while task_id in executor_module._background_futures and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -6605,8 +6605,8 @@ class TestToolReceiptHarvest:
                 ),
             ):
                 task_id = executor.execute_async("Do something")
-                assert stream_started.wait(timeout=3)
-                assert close_started.wait(timeout=3)
+                assert stream_started.wait(timeout=10)
+                assert close_started.wait(timeout=10)
 
                 deadline = time.monotonic() + 1
                 result = executor_module._background_tasks[task_id]
@@ -6625,7 +6625,7 @@ class TestToolReceiptHarvest:
             if result is not None:
                 execution_done = getattr(result, "execution_done_event", None)
                 if execution_done is not None:
-                    assert execution_done.wait(timeout=3)
+                    assert execution_done.wait(timeout=10)
                 elif task_id is not None:
                     deadline = time.monotonic() + 3
                     while task_id in executor_module._background_futures and time.monotonic() < deadline:

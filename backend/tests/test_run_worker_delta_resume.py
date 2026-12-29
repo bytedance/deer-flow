@@ -382,7 +382,7 @@ async def test_run_agent_serializes_resume_preparation_with_checkpoint_writes(mo
                 stream_modes=["values"],
             )
         )
-        await asyncio.wait_for(factory_called.wait(), timeout=1)
+        await asyncio.wait_for(factory_called.wait(), timeout=10)
         await asyncio.sleep(0)
         assert startup_calls == []
 

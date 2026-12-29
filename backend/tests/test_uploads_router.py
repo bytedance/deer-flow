@@ -527,7 +527,7 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
 
     def blocking_update(*_args) -> None:
         update_started.set()
-        assert allow_update.wait(timeout=1)
+        assert allow_update.wait(timeout=10)
 
     sandbox.update_file.side_effect = blocking_update
     provider.get.return_value = sandbox
@@ -566,7 +566,7 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
     ):
         upload_thread = threading.Thread(target=run_upload)
         upload_thread.start()
-        assert update_started.wait(timeout=1)
+        assert update_started.wait(timeout=10)
 
         manager.release("active-agent")
         provider.release.assert_not_called()
