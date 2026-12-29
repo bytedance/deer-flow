@@ -122,20 +122,23 @@ async def _call(client: httpx.AsyncClient, name: str, arguments: dict[str, Any],
 
 
 @pytest.mark.asyncio
-async def test_initialize_accepts_empty_and_multiline_sse_events(bridge_module):
+@pytest.mark.parametrize(("prefix", "status"), [("id: 1\r\ndata:", 200), ("data: {broken", 502)])
+async def test_initialize_with_sse_events(bridge_module, prefix, status):
     class SseDriver(FakeDriver):
-        def __call__(self, request):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
             reply = super().__call__(request)
             if json.loads(request.content)["method"] != "initialize":
                 return reply
             data = json.dumps(reply.json(), indent=2)
-            body = "data:\r\n\r\n" + "".join(f"data: {line}\r\n" for line in data.splitlines()) + "\r\n"
+            other = 'data: {"jsonrpc":"2.0","id":-1,"result":{"protocolVersion":"wrong"}}'
+            body = f"{prefix}\r\n\r\n{other}\r\n\r\n" + "".join(f"data: {line}\r\n" for line in data.splitlines()) + "\r\n"
             return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
     async with _client(bridge_module, SseDriver()) as client:
         response = await _rpc(client, "initialize", {})
-        assert response.status_code == 200
-        assert response.json()["result"]["capabilities"] == {"tools": {}}
+        assert response.status_code == status
+        if status == 200:
+            assert response.json()["result"]["protocolVersion"] == "2025-03-26"
 
 
 def test_settings_refuse_an_unsafe_bridge(bridge_module):
