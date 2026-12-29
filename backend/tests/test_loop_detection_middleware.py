@@ -2234,6 +2234,25 @@ class TestStagnationCycleAndJitterDetection:
         "queries",
         [
             pytest.param([f"deerflow prompt cache guide{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="ascii"),
+            pytest.param(
+                [f'"deerflow" "prompt cache guide" {word}' for word in ("tips", "docs", "overview", "reference")] + ['"prompt cache guide" "deerflow" examples'],
+                id="same-quoted-targets",
+            ),
+            pytest.param(['"DeerFlow prompt cache"', '"deerflow  prompt cache"', '"DEERFLOW prompt cache"', '"DeerFlow prompt   cache"', '"deerflow prompt CACHE"'], id="quoted-case-space"),
+            pytest.param([f'"deerflow prompt cache guide{suffix}"' for suffix in ("", " tips", " docs", " overview", " reference")], id="quoted-qualifiers"),
+            pytest.param([f'"deerflow prompt cache guide{mark}"' for mark in ("", "?", "!", "...", "?!")], id="quoted-punctuation"),
+            pytest.param([f'"bump langgraph from 1.2.9 to 1.2.{v}"' for v in (10, 11, 10, 11, 10)], id="quoted-alternating"),
+            pytest.param(
+                [
+                    '"deerflow" prompt cache guide',
+                    'deerflow "prompt" cache guide help',
+                    '"DeerFlow prompt" cache guide',
+                    'deerflow prompt "cache guide" manual',
+                    "deerflow prompt cache guide",
+                ],
+                id="moving-quotes",
+            ),
+            pytest.param([f'"deerflow prompt cache {word}' for word in ("tips", "docs", "overview", "reference", "examples")], id="unclosed-quote"),
             pytest.param([f"deerflow prompt cache guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="mixed"),
             pytest.param([f"deerflow prompt cache guide 中文文档{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="long-cjk"),
             pytest.param([f"Windows 11 installation guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="integer-version"),
@@ -2981,7 +3000,79 @@ class TestStagnationCycleAndJitterDetection:
         assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3, 7]
         assert mw.consume_stop_reason("cities-r") is None
 
-    @pytest.mark.parametrize("query", ["北京天气预报", "Beijing weather forecast"])
+    @pytest.mark.parametrize(
+        "queries",
+        [
+            [
+                '"distinguish search regions in loop detection"',
+                '"distinguish time ranges in search results"',
+                '"handle time ranges in loop detection"',
+                '"improve search time ranges for loop detection"',
+                '"distinguish search time ranges in loop detection"',
+            ],
+            [f'site:example.org "gateway startup error" "E{code}"' for code in (1, 10, 100, 1000, 10000)],
+            [f'"bump langgraph from 1.2.9 to 1.2.{patch}"' for patch in range(10, 15)],
+        ],
+        ids=["titles", "codes", "versions"],
+    )
+    @pytest.mark.asyncio
+    async def test_distinct_quoted_searches_reach_the_first_hit(self, monkeypatch, queries):
+        from functools import partial
+
+        import httpx
+
+        from deerflow.community.searxng.tools import web_search_tool
+        from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+        from deerflow.config.tool_config import ToolConfig
+
+        requested = []
+        hit = {"title": queries[-1], "url": "https://example.org/result", "content": "Match"}
+
+        def search(request):
+            query = request.url.params["q"]
+            requested.append(query)
+            return httpx.Response(200, json={"results": [hit] if query == hit["title"] else []})
+
+        monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(search)))
+        tool = ToolConfig(name="web_search", group="web", use="deerflow.community.searxng.tools:web_search_tool", max_results=1)
+        calls = [{"id": f"q{i}", "name": "web_search", "args": {"query": q}} for i, q in enumerate(queries)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search_tool], middleware=[mw])
+        push_current_app_config(AppConfig(sandbox={"use": "test"}, tools=[tool]))
+        try:
+            result = await graph.ainvoke({"messages": [("user", "Check each exact phrase")]}, context={"thread_id": "quoted-t", "run_id": "quoted-r"})
+        finally:
+            pop_current_app_config()
+
+        assert requested == queries
+        results = [json.loads(m.content) for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert results[:-1] == [[], [], [], []]
+        assert results[-1][0]["url"] == hit["url"]
+        assert mw.consume_stop_reason("quoted-r") is None
+        assert len(model.seen_messages) == len(queries) + 1
+        assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
+
+    @pytest.mark.parametrize("mark", ["", "!"])
+    def test_quoted_retries_only_count_results_seen_for_that_target(self, mark):
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime()
+        messages = []
+        # Four misses, then a hit. Retrying the hit shouldn't inherit the
+        # misses, but cycling back to the first miss should still stop.
+        for i, version in enumerate((10, 11, 12, 13, 14, 14, 10)):
+            query = f'"bump langgraph from 1.2.9 to 1.2.{version}{mark if i >= 5 else ""}"'
+            call = {"id": f"q{i}", "name": "web_search", "args": {"query": query}}
+            messages.append(AIMessage(id=f"ai{i}", content="", tool_calls=[call]))
+            decision = mw.after_model({"messages": messages}, runtime)
+            if i == 6:
+                assert decision is not None and not decision["messages"][-1].tool_calls
+                assert mw.consume_stop_reason("test-run") == "loop_capped"
+            else:
+                assert decision is None
+                messages.append(ToolMessage(content='[{"title":"hit"}]' if version == 14 else "[]", tool_call_id=call["id"]))
+
+    @pytest.mark.parametrize("query", ["北京天气预报", "Beijing weather forecast", '"Beijing weather forecast"'])
     def test_search_time_ranges_are_distinct_targets(self, query):
         ran = []
 
