@@ -2086,10 +2086,13 @@ class FileMemoryStorage(MemoryStorage):
     ) -> list[dict[str, Any]]:
         if self._retrieval is not None:
             requested_keys = {self._cache_key(self._scope_kwargs(scope).get("agent_name"), user_id=self._scope_kwargs(scope).get("user_id")) for scope in scopes}
-            # Re-check after a refresh or overlapping publication, then use the
-            # canonical fallback under sustained contention instead of retrying forever.
-            for _ in range(2):
+            # Allow one post-rebuild FTS query after an overlapping publication,
+            # then use the canonical fallback under sustained contention.
+            max_attempts = 3
+            for attempt in range(max_attempts):
                 with self._cache_lock:
+                    if any(self._retrieval_pending_notifications.get(key) for key in requested_keys):
+                        break
                     dirty = requested_keys & self._retrieval_dirty_scopes
                     synced = {key: self._retrieval_synced_signatures.get(key) for key in requested_keys}
                     generation = self._retrieval_index_generation
@@ -2121,6 +2124,8 @@ class FileMemoryStorage(MemoryStorage):
                         if generation == self._retrieval_index_generation and all(scope_generations[key] == self._retrieval_scope_generations.get(key, 0) and not self._retrieval_pending_notifications.get(key) for key in requested_keys):
                             return results
                     continue
+                if attempt == max_attempts - 1:
+                    break
                 dirty_scopes = [{"userId": user_id, "agentName": agent_name} for user_id, agent_name in dirty]
                 rebuild_result = self.rebuild_index(dirty_scopes)
                 if rebuild_result.get("failed"):
