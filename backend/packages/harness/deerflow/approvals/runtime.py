@@ -234,6 +234,16 @@ class ApprovalRuntime:
                     settled = _settled_decision(latest)
                     if settled is None:
                         raise
+                    # The decision in effect is now the one another writer
+                    # settled with, so the arguments that belong to it have to
+                    # be recovered from that row as well. The arguments
+                    # recovered above belong to the answer this call read, and
+                    # they do not belong to this decision. When they cannot
+                    # be recovered, no arguments are reported and the caller
+                    # refuses the operation rather than running it with
+                    # arguments that belong to another decision.
+                    recovered = _recovered_answer(latest, plan)
+                    effective_arguments = recovered[1] if recovered is not None else None
         if self.journal is not None:
             self.journal.record_middleware(
                 "tool_approval", name="ToolApprovalMiddleware", hook="wrap_tool_call", action=settled, changes={"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "tool_name": plan["tool_name"], "mode": plan["mode"]}

@@ -1814,3 +1814,102 @@ async def test_an_edit_without_recoverable_arguments_is_not_run():
         assert calls == []
     finally:
         await bridge.close()
+
+
+class _NestedRaceStore(ApprovalStore):
+    """A store where a second writer settles the row between the two writes.
+
+    The runtime writes the terminal state twice when it loses a race: once to
+    discover the conflict, and once to consume the answer that won. The
+    second write can lose as well. This store lets that second write be
+    pre-empted by a writer that settles the row with a different edit, so the
+    decision in effect and the arguments recovered from the row before it
+    belong to different answers.
+    """
+
+    def __init__(self, other_response):
+        super().__init__()
+        self.other_response = other_response
+        self.finish_calls = 0
+
+    async def finish(self, request_id, *, scope, decision, response=None):
+        self.finish_calls += 1
+        if self.finish_calls == 1:
+            # The first write loses the race against the recorded answer.
+            raise ApprovalConflict("Approval already has a different answer")
+        # The second write loses it as well: another writer settled the row in
+        # the meantime, with its own edit.
+        row = self.rows[request_id]
+        row.update(status="consumed", decision="edit", response={"responses": [self.other_response]})
+        raise ApprovalConflict("Approval already settled with a different decision")
+
+
+@pytest.mark.asyncio
+async def test_a_nested_race_recovers_the_arguments_of_the_decision_in_effect():
+    """A second writer's edit does not run with the previous answer's arguments.
+
+    The runtime writes the terminal state twice when it loses a race: once to
+    discover the conflict, and once to consume the answer that won. The second
+    write can lose as well, so the decision in effect and the arguments
+    recovered from the row before it can belong to different answers. The
+    arguments that belong to the decision in effect are recovered from the row
+    that settled it.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = _NestedRaceStore({"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "other"}})
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        await store.create(pending())
+        await store.decide("request", {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "first"}}]}, scope=scope, fingerprint="fingerprint")
+        recorded = await bridge.record_decision(_runtime_plan(), "reject", arguments={"value": "original"})
+        # The decision in effect is the other writer's edit, and the arguments
+        # that belong to it are the ones that writer recorded.
+        assert recorded.decision == "edit"
+        assert recorded.arguments == {"value": "other"}
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_nested_race_without_recoverable_arguments_is_not_run():
+    """A nested race that recovers no arguments does not run the tool.
+
+    The other writer settled the row with an answer for another call, so the
+    arguments that belong to the decision in effect are not known. Running
+    the call with the arguments of the answer this call read would use
+    arguments that belong to a different decision, so the operation is
+    refused.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = _NestedRaceStore({"request_id": "other-request", "tool_call_id": "other-call", "option_id": "edit", "args": {"value": "other"}})
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    graph, config, calls = graph_fixture()
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "thread"}
+    try:
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        await store.create(
+            {
+                "request_id": action["request_id"],
+                "user_id": scope[0],
+                "thread_id": scope[1],
+                "incarnation": scope[2],
+                "run_id": "run",
+                "fingerprint": action["fingerprint"],
+                "kind": "live",
+                "status": "decided",
+                "decision": None,
+                "payload": {},
+                "response": {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "edit", "args": {"value": "first"}}]},
+                "created_at": time.time(),
+                "expires_at": None,
+            }
+        )
+        await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["decision"] == "edit"
+        # The tool did not run, so no arguments were used that belong to
+        # another decision.
+        assert calls == []
+    finally:
+        await bridge.close()
