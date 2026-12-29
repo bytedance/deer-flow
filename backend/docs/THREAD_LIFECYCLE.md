@@ -67,6 +67,27 @@ A changed prompt can receive a new title when its replay base is untitled.
 A stopped turn is editable when its owner-scoped run journal shows a terminal
 assistant text reply and no pending clarification, even if the reply has yet to
 reach a checkpoint.
+Regenerate and Edit & Rerun rewind the checkpoint past the source prompt while
+hiding only one `regenerate_from_run_id` in the message journal, so both
+prepare endpoints return HTTP 409 when a hidden control run (such as a
+background worker wakeup) or another cross-run boundary sits between the source
+prompt and the target reply; sending a new message restores normal replay on
+subsequent turns. Same-run controls (such as in-run goal continuations),
+`summary` messages, and confirmed hidden `human_input_response` replies remain
+replayable. When a branch or checkpoint-seeded thread groups an inherited turn
+(including an inherited background update) under one synthetic `branch_seed` or
+`checkpoint_history_seed` run, immediate regeneration stays allowed until a new
+cross-run update arrives on that thread. Checkpoint history backfills record
+the source checkpoint ID so hidden controls after the last answer are covered
+only while they match the inherited snapshot. If an older backfill has no
+source ID, the exemption ends at the answer. The seed boundary follows the
+same linked checkpoint walk as the replay base. Journal lookups page back to
+the target answer and the latest confirmed input before it, including when
+a rolled-back retry left more recent events.
+Submitting a prepared replay rechecks the answer, owning Run and base checkpoint
+under the thread lock. A report that arrives between preparation and submission
+can invalidate either replay mode. The Gateway returns HTTP 409 before rewinding
+and the client must prepare again against the updated conversation.
 When the prompt changed, the edited message copies its uploaded files and
 quoted-message context from the source message. Its @ selections,
 `skill_references` and `extension_mentions`, are copied only while their

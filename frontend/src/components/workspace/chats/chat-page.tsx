@@ -60,6 +60,7 @@ import {
   useCoordinationTaskByThread,
   useThreadCoordinationTasks,
   useWorkerTaskInputs,
+  workerApprovalState,
   workerPauseKey,
   workerReplyState,
 } from "@/core/coordination";
@@ -303,8 +304,8 @@ export default function ChatPage() {
     isStreamActive,
     hasMoreHistory,
     loadMoreHistory,
-    approvalRequests,
-    hasPendingApproval,
+    approvalRequests: streamApprovals,
+    hasPendingApproval: streamHasPendingApproval,
     submitHitlApproval,
     waitingForInputRunIds,
   } = useThreadStream({
@@ -364,6 +365,12 @@ export default function ChatPage() {
     if (workerRunId) invalidateWorkerThreadQueries(queryClient, threadId);
   }, [queryClient, threadId, workerRunId, workerExecution?.status]);
   const pendingWorkerInput = workerExecution?.pending_input;
+  const { approvalRequests, approvalExecutionId } = workerApprovalState(
+    workerExecution,
+    streamApprovals,
+  );
+  const hasPendingApproval =
+    streamHasPendingApproval || approvalRequests.length > 0;
   const workerDrafts = useWorkerDrafts();
   const canReply = canCreateRuns && !hasPendingApproval;
   const viewingSearchResult = !!searchParams.get("message");
@@ -584,7 +591,11 @@ export default function ChatPage() {
         return;
       }
       const choice = await prepareModelControl(message.text);
-      const modelInput = modelTaskInput(message.text, choice);
+      const modelInput = modelTaskInput(
+        message.text,
+        choice,
+        options?.additionalKwargs,
+      );
       if (submissionEpochRef.current !== submissionEpoch)
         throw new Error("thread-submission-stale");
       const runModelContext: Record<string, unknown> = {};
@@ -997,6 +1008,7 @@ export default function ChatPage() {
                   isHistoryLoading={isHistoryLoading}
                   tokenUsageInlineMode={tokenUsageInlineMode}
                   approvalRequests={approvalRequests}
+                  approvalExecutionId={approvalExecutionId}
                   approvalMetadataLoading={
                     hasPendingApproval && approvalRequests.length === 0
                   }

@@ -13,7 +13,7 @@ import pytest
 from deerflow.skills.package_files import EXEC_SNIFF_BYTES, is_executable_binary_prefix
 from deerflow.skills.security_scanner import scan_skill_content
 from deerflow.skills.skillscan import StaticScanBlockedError, enforce_static_scan, scan_archive_preflight, scan_skill_dir
-from deerflow.skills.skillscan.orchestrator import _PYTHON_CLIENT_SPECS, MAX_FILE_BYTES
+from deerflow.skills.skillscan.orchestrator import _PYTHON_CLIENT_SPECS, MAX_FILE_BYTES, contains_sensitive_package_content
 
 _FINDING_FIELDS = {"rule_id", "severity", "file", "line", "message", "remediation", "evidence"}
 _CLIENT_SINK_METHODS = frozenset().union(*(spec.methods for spec in _PYTHON_CLIENT_SPECS.values()))
@@ -151,6 +151,31 @@ def test_sk_token_non_credentials_stay_unblocked(tmp_path: Path, text: str) -> N
 
     assert not any(finding["rule_id"] == "secret-cloud-token" for finding in result["findings"])
     assert result["blocked"] is False
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "AKIA" + "A1B2C3D4E5F6G7H8",
+        "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4",
+        "github_pat_" + "a1B2c3D4e5F6g7H8i9J0k1L2",
+        "xoxb-" + "a1B2c3D4e5F6g7H8i9J0",
+        "sk-" + "A1b2C3d4E5f6G7h8I9j0",
+        "AIza" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r",
+    ],
+)
+@pytest.mark.parametrize("template", ["密钥是{}", "{}是密钥", "キーは{}です"])
+def test_cloud_token_next_to_cjk_text_blocks(tmp_path: Path, token: str, template: str) -> None:
+    """CJK letters are Unicode word characters, so a Unicode ``\\b`` finds no edge beside them."""
+    text = template.format(token)
+    skill_dir = tmp_path / "demo-skill"
+    _write_skill(skill_dir, f"{text}\n")
+
+    result = scan_skill_dir(skill_dir)
+
+    assert _finding_by_rule(result["findings"], "secret-cloud-token")["severity"] == "CRITICAL"
+    assert result["blocked"] is True
+    assert contains_sensitive_package_content("references/notes.txt", text)
 
 
 @pytest.mark.parametrize("prefix", ["sk-", "sk-proj-", "sk-svcacct-", "sk-admin-", "sk-ant-api03-"])

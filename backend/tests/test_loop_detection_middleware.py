@@ -334,8 +334,8 @@ class TestGenericToolKey:
     Keying only the first salient field (``path``/``url``/``query``/...) collapsed
     distinct calls onto one key: paging a URL or a search, or rewriting one
     skill file with new content, hard-stopped on its fifth *distinct* call.
-    Only a sandbox tool's UI narration (``description``) may vary without
-    making a call new.
+    Sandbox UI narration and spelling out an equivalent file-tool default
+    do not make a call new.
     """
 
     @staticmethod
@@ -362,6 +362,9 @@ class TestGenericToolKey:
             ("ls", {"path": "/w"}),
             ("glob", {"path": "/w", "pattern": "*.py"}),
             ("grep", {"path": "/w", "pattern": "foo"}),
+            ("write_file", {"path": "/w/report", "content": "draft"}),
+            ("str_replace", {"path": "/w/report", "old_str": "draft", "new_str": "final"}),
+            ("str_replace", {"path": "/w/report", "edits": [{"old_str": "draft", "new_str": "final"}]}),
         ],
     )
     def test_sandbox_ui_narration_does_not_affect_hash(self, name, args):
@@ -370,6 +373,29 @@ class TestGenericToolKey:
         second = self._call(name, {**args, "description": "run it once more"})
 
         assert _hash_tool_calls([first]) == _hash_tool_calls([second])
+
+    @pytest.mark.parametrize(
+        ("name", "args", "flag"),
+        [
+            ("write_file", {"path": "/w/report", "content": "draft"}, "append"),
+            ("str_replace", {"path": "/w/report", "old_str": "draft", "new_str": "final"}, "replace_all"),
+        ],
+    )
+    def test_file_edit_flags_only_fold_explicit_false(self, name, args, flag):
+        omitted = _hash_tool_calls([self._call(name, args)])
+        explicit = self._call(name, {**args, flag: False, "description": "Save"})
+        original = copy.deepcopy(explicit)
+        assert _hash_tool_calls([explicit]) == omitted
+        assert explicit == original
+        assert _hash_tool_calls([self._call(name, {**args, "description": None})]) != omitted
+        for value in (True, None, 0, "false"):
+            assert _hash_tool_calls([self._call(name, {**args, flag: value})]) != omitted
+
+    def test_batch_cannot_omit_an_illegal_replace_all_flag_from_its_key(self):
+        args = {"path": "/w/report", "edits": [{"old_str": "draft", "new_str": "final"}]}
+        valid = self._call("str_replace", args)
+        invalid = self._call("str_replace", {**args, "replace_all": False})
+        assert _hash_tool_calls([valid]) != _hash_tool_calls([invalid])
 
     @pytest.mark.parametrize(
         ("name", "args"),
@@ -2744,6 +2770,53 @@ class TestStagnationCycleAndJitterDetection:
         _, tokens = feat
         assert expected_present <= tokens
         assert tokens.isdisjoint(expected_absent)
+
+    @pytest.mark.parametrize(
+        ("pattern", "globs", "stop_reason", "expected_warnings"),
+        [
+            pytest.param("RETRY_DELAY", ("**/*.py", "**/*.ts", "**/*.js", "**/*.toml", "**/*.yaml"), None, [], id="distinct-globs"),
+            pytest.param("RETRY_DELAY", ("*.py", "**/*.py", "./**/*.py", "**/**/*.py", "**//*.py"), "loop_capped", [3], id="equivalent-globs"),
+            pytest.param("RETRY_DELAY", ("./*.yaml", "././*.yaml", ".//*.yaml", "././/*.yaml", "*.yaml"), None, [3], id="root-only-to-recursive"),
+            pytest.param("RETRY_DELAY", None, "loop_capped", [3], id="only-result-limit"),
+            pytest.param("(", ("*.py", "*.ts", "*.js", "*.toml", "*.yaml"), "loop_capped", [3], id="invalid-regex"),
+        ],
+    )
+    def test_grep_jitter_distinguishes_file_filters(self, tmp_path, monkeypatch, pattern, globs, stop_reason, expected_warnings):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+        from deerflow.agents.thread_state import ThreadState
+        from deerflow.sandbox import tools
+        from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "settings.yaml").write_text("RETRY_DELAY: 30\n", encoding="utf-8", newline="\n")
+        sandbox = LocalSandbox("local")
+        monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda runtime: sandbox)
+        responses = []
+        for i, glob in enumerate(globs or ("**/*.py",) * 5, 1):
+            args = {"path": "/mnt/user-data/workspace", "pattern": pattern, "glob": glob}
+            if globs is None:
+                args["max_results"] = i
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"grep-{i}", "name": "grep", "args": args}]))
+        model = _CapturingFakeMessagesListChatModel(responses=[*responses, AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[tools.grep_tool], middleware=[ToolErrorHandlingMiddleware(), mw], state_schema=ThreadState)
+        state = {
+            "messages": [("user", "Find the retry delay.")],
+            "sandbox": {"sandbox_id": "local"},
+            "thread_data": {"workspace_path": str(tmp_path)},
+            "thread_directories_created": True,
+        }
+        result = graph.invoke(state, context={"thread_id": "grep-t", "run_id": "grep-r"})
+
+        results = [m.content for m in result["messages"] if isinstance(m, ToolMessage)]
+        warnings = [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)]
+        assert mw.consume_stop_reason("grep-r") == stop_reason
+        assert warnings == expected_warnings
+        if stop_reason is None:
+            assert len(results) == 5
+            assert "RETRY_DELAY: 30" in results[-1]
+        else:
+            assert len(results) == 4
 
     def test_distinct_cjk_grep_patterns_in_same_dir_do_not_trigger_jitter(self):
         from deerflow.agents.middlewares.loop_detection_middleware import (

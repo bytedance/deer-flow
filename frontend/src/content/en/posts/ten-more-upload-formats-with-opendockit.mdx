@@ -1,0 +1,255 @@
+---
+title: "Ten More File Formats for DeerFlow Uploads"
+description: "A DeerFlow agent spent three minutes and 750K tokens on a question about an HWPX upload, and found the answer on GitHub without reading the file. With the OpenDocKit extension it answered in 11 seconds."
+date: 2026-12-25
+tags:
+  - Extensions
+  - Documents
+  - Open Source
+authors:
+  - name: Hyeonsang Cho
+    url: https://github.com/hyeonsang010716
+---
+
+## Ten More File Formats for DeerFlow Uploads
+
+Upload an old Word `.doc`, a PowerPoint `.ppt` or an OpenDocument file to DeerFlow, and the upload succeeds. The file is stored and the agent is given its path. What the agent is not given is the text.
+
+For me that file is an HWP. In Korea, a notice from a government office usually arrives as an HWP or HWPX file, the two formats of Hancom's Hangul word processor. I wanted to see what the missing text costs, so I asked a question about one. This is `score-table.hwpx`, a small Hangul document with one table in it, as the word processor shows it:
+
+![A Hangul document. A boxed title, C반 기말고사, sits above a table with a blue header row, four rows of scores in Korean, English and math, and an empty total row in pink.](/images/blog/opendockit-score-table-hwpx.png)
+
+*The preview picture stored inside the file, a public test document from [hwpxlib](https://github.com/neolord0/hwpxlib) (Apache-2.0).*
+
+I uploaded it to DeerFlow and asked who has the highest English score, and what that student's average is.
+
+![A DeerFlow chat. Under the question, a step reads "View web page" with a GitHub API address in the hwpxlib repository. The run took 3m 6s and the token counter shows 751.6K. The answer names 팔푼이 with an English score of 88 and an average of 88.](/images/blog/opendockit-chat-without.png)
+
+*Without the extension. The interface counts the steps since the agent summarized its own history partway through; the stored run has 33 tool calls.*
+
+The answer is right. Now look at the step above it. The agent is on GitHub.
+
+It had tried the upload first. `grep` found nothing, and `read_file` said the file was binary. DeerFlow's upload hint says to fall back to web search when the file content is clearly insufficient, and the agent did. It searched for the file name and found the OpenDocKit repository, where this sample lives. A note in the repository pointed to the project the file came from. There it found a Java unit test with the expected text of the table, and it read the scores from the test. That took 33 tool calls, three minutes and about 750 thousand tokens, and the agent never read the upload.
+
+The files people really upload are not on GitHub. So I made a copy of the sample with a different title, different labels and different numbers, and asked which team has the largest approved budget.
+
+![A DeerFlow chat about training-budget.hwpx. The run took 5m 8s, the step list is folded at 52 more steps, the token counter shows 1239.7K, and there is no answer below the steps.](/images/blog/opendockit-chat-private-without.png)
+
+*Without the extension, on a document that exists nowhere else.*
+
+This time there was nothing to find. After 53 tool calls and five minutes, the run stopped at DeerFlow's step limit without an answer. It had used about 1.2 million tokens.
+
+Then I installed the OpenDocKit extension and asked the first question again.
+
+![The same DeerFlow chat with the extension. One step reads the file score-table.md, the run took 11s, the token counter shows 34.5K, and the answer lists the four English scores and ends with a summary: 팔푼이 has the highest English score, 88, and an average of 88.](/images/blog/opendockit-chat-with.png)
+
+*With the extension.*
+
+The agent listed the upload folder, read one file and answered. It did the same with the edited copy, and got that one right too.
+
+| Upload | Extension | Outcome | Tool calls | Time | Tokens |
+| --- | --- | --- | --- | --- | --- |
+| `score-table.hwpx` | no | Right, from the web | 33 | 3 min 6 s | 751.6K |
+| `score-table.hwpx` | yes | Right, from the file | 2 | 11 s | 34.5K |
+| The edited copy | no | No answer | 53 | 5 min 8 s | 1,239.7K |
+| The edited copy | yes | Right, from the file | 2 | 14 s | 34.6K |
+
+Each of these is a single run with one model, Gemini 3.8 Flash. The `config.yaml` was DeerFlow's default except for `uploads.auto_convert_documents`, which I set to `true`. I started a second run of the first case and stopped it after 18 tool calls, when it was on the same path. The default sandbox is the local one, where bash is off. In a container sandbox the agent has a shell, and an HWPX file is a ZIP archive of XML, so it may unpack the file by hand. I didn't test that.
+
+Nothing here is a fault in DeerFlow. It converts five formats itself and leaves the rest to extensions on purpose, and the agent kept trying, which is what I'd want from it.
+
+## What the model is told
+
+The difference starts before the first tool call. Without the extension, this is the entry for the upload in the model's prompt:
+
+```text
+- score-table.hwpx (19.5 KB)
+  Path: /mnt/user-data/uploads/score-table.hwpx
+  Use `grep` to search for keywords (e.g. `grep(pattern='keyword', path='/mnt/user-data/uploads/')`).
+```
+
+An HWPX file is a ZIP archive. The search in DeerFlow's local sandbox leaves binary files out, and `read_file` reads UTF-8 text only, so the hint leads nowhere. A `.doc`, a `.ppt` or an `.odt` gets the same entry, and it leads nowhere for the same reason.
+
+With the extension, the same upload gets this entry:
+
+```text
+- score-table.hwpx (19.5 KB)
+  Path: /mnt/user-data/uploads/score-table.hwpx
+  No structural headings detected. Document begins with:
+    > C반 기말고사
+    > | 이름 | 국어 | 영어 | 수학 |
+    > | --- | --- | --- | --- |
+    > | 개똥이 | 89 | 65 | 78 |
+    > | 칠득이 | 77 | 77 | 77 |
+  Use `grep` to search for keywords (e.g. `grep(pattern='keyword', path='/mnt/user-data/uploads/')`).
+```
+
+The title ("Class C final exam") and the first rows of the table are in the prompt before the agent has called a single tool. The rest is in `score-table.md`, the Markdown copy that DeerFlow keeps beside the upload, and that is the one file the agent read.
+
+The red word on the right of the picture, `날짜` ("date"), is the guide text of an empty form field. OpenDocKit leaves unfilled guide text out, so it isn't in the copy.
+
+I'm Hyeonsang Cho, a developer in Korea. I maintain [OpenDocKit](https://github.com/hyeonsang010716/OpenDocKit), an MIT-licensed Python library that converts documents to Markdown offline, and I've been sending pull requests to DeerFlow since August. The extension connects the two for ten kinds of upload.
+
+## What happens to these uploads today
+
+With `uploads.auto_convert_documents` turned on, DeerFlow converts five kinds of upload itself: PDF, `.docx`, `.pptx`, `.xls` and `.xlsx`. Each one gets a Markdown copy next to the original, called its companion. The model is shown the headings of that companion with their line numbers, or its first lines when it has no headings, so it can open the part it needs and leave the rest.
+
+Every other file is stored as it is. [#2002](https://github.com/bytedance/deer-flow/issues/2002) reported in April that `.doc` was listed as supported while its conversion was not reliable, and since [#9286](https://github.com/bytedance/deer-flow/pull/9286) DeerFlow no longer lists `.doc` and `.ppt`. I think that's a fair line for the core to draw. Each further format is one more parser for the host to carry, test and ship. [Spotlight 01](/blog/posts/deerflow-extension-ecosystem-architecture) makes that argument for extensions in general.
+
+The extension covers ten suffixes on the other side of that line:
+
+| Format | Suffixes |
+| --- | --- |
+| Legacy Word and PowerPoint | `.doc`, `.ppt` |
+| Hangul (HWP, HWPX) | `.hwp`, `.hwpx` |
+| OpenDocument | `.odt`, `.ods`, `.odp` |
+| Rich Text | `.rtf` |
+| Mail | `.eml`, `.mbox` |
+
+RTF and mail are a different case. They are text, so `grep` does reach them, but what it reaches is the raw file. In the sample mail, a line of the body stops at `before th=`, where the encoding wrapped the word "the", and the weekly meeting is a line that reads `RRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=4`.
+
+## Try it yourself
+
+> **Compatibility note.** The extension needs a host with `deerflow-extension-api>=0.2.16`. At the time of writing, that is the `main` branch (2.3.0-dev). DeerFlow 2.2.0 ships API 0.2.9, and the install fails there on that requirement. The chats above were run with the extension 0.1.0 and OpenDocKit 0.4.5 on `main` at [commit `86e0427`](https://github.com/bytedance/deer-flow/commit/86e0427604daef8e6b55294729a285aa522bf201), Extension API 0.2.16. Before publishing I repeated the install and the uploads below at [commit `245bf93`](https://github.com/bytedance/deer-flow/commit/245bf9372c788cb1d3aa3d0851de1953dda77246), and the output was the same. The [Registry entry](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-opendockit) names the host the release was verified on.
+
+Run these from the root of a DeerFlow checkout on `main`:
+
+```bash
+make extension-install SOURCE="deerflow-extension-opendockit==0.1.0"
+make extension-list
+```
+
+The first command asks you to confirm, because an extension runs with the privileges of the Gateway. Then it prints what it changed. Your OpenDocKit version may be newer than the one shown here:
+
+```text
+ - charset-normalizer==3.4.7
+ + charset-normalizer==3.5.3
+ + deerflow-extension-opendockit==0.1.0
+ + opendockit==0.4.5
+ + python-docx==1.2.0
+Installed and enabled opendockit (deerflow-extension-opendockit). Restart DeerFlow to load it.
+```
+
+Three new packages, and a newer version of one that was already there. I come back to that one below.
+
+The command also writes a record under `plugins:` in `config.yaml`. One setting is left to you:
+
+```yaml
+uploads:
+  auto_convert_documents: true
+```
+
+This switch belongs to DeerFlow, not to the extension, and it is off by default. It also turns on DeerFlow's conversion of PDF and Office files, which runs inside the Gateway process. The comment above it in `config.example.yaml` says when that is acceptable. Read it before you change the value.
+
+Restart DeerFlow and look for this line in the Gateway log:
+
+```text
+Extensions loaded: 1/1 (deerflow_extension_opendockit:install)
+```
+
+For Docker and Helm deployments, see [Operating Extensions](https://deerflow.tech/en/docs/harness/extensions/operations).
+
+### Ten uploads, without and with the extension
+
+The files I used are in [`examples/samples`](https://github.com/hyeonsang010716/OpenDocKit/tree/main/examples/samples) of the OpenDocKit repository, so you can repeat this. I uploaded ten of them over HTTP to a Gateway with conversion turned on, first without the extension and then with it.
+
+Without the extension, all ten uploads came back with `"markdown_file": null`. With it, all ten got a companion. `score-table.hwpx` is the one at the top of this article. Here is what five of the others hold:
+
+| Upload | What the companion holds |
+| --- | --- |
+| `table.hwp` | A table with a line break inside a cell, and its caption |
+| `numbered-outline.hwpx` | Nested numbered lists, and Korean outline numbering (`가.`, `1)`) as headings |
+| `quarterly-report.doc` | Five headings, two lists, and a table whose vertically merged cells are filled in on every row |
+| `launch-plan.ppt` | One heading per slide, the speaker notes, and a table |
+| `budget-review.eml` | The mail headers, the body with its table, and the meeting invitation as a list |
+
+A document with headings gets an outline in place of the preview. This is the entry for the legacy Word report:
+
+```text
+- quarterly-report.doc (46.5 KB)
+  Path: /mnt/user-data/uploads/quarterly-report.doc
+  Document outline (use `read_file` with line ranges to read sections):
+    L1: Quarterly Business Review
+    L5: 1. Summary
+    L13: 2. Revenue by region
+    L23: 2.1 Chart
+    L27: 3. Method
+```
+
+To answer a question about revenue, the agent can read lines 13 to 22 and leave the rest of the file alone.
+
+And the meeting in the sample mail, the `RRULE` line from before, comes out like this:
+
+```markdown
+Event:
+
+- Title: Budget review
+- Start: 2026-02-12 14:00 (Asia/Seoul)
+- End: 2026-02-12 15:00 (Asia/Seoul)
+- Repeats: weekly on Thursday, 4 times
+- Location: Room 7B
+```
+
+On my laptop the first conversion after a restart took between one and nine seconds, while OpenDocKit loaded its readers into a helper process. After that, each one took 0.2 seconds or less.
+
+The samples are small. For something closer to real use, I ran the same converter over 178 HWPX press releases from korea.kr that I keep as a test set. 177 converted, 170 of them with at least one table, at a median of half a second each. The last one is password-protected and is refused with a message that says so.
+
+## How it plugs in
+
+Spotlight 01 already shows the registration code, so I'll stay with the contract behind it. The capability came in with [#9465](https://github.com/bytedance/deer-flow/pull/9465), on top of the typed capability lookup that liaopinghua had added the day before in [#9374](https://github.com/bytedance/deer-flow/pull/9374). A converter is one type:
+
+```python
+DocumentConverter = Callable[[Path], str]
+```
+
+A converter registers for a list of suffixes, and the host refuses any suffix it converts itself. If you add `.pdf` to the extension's `suffixes`, the extension doesn't load, and the log says why:
+
+```text
+Document suffix '.pdf' is converted by DeerFlow itself and cannot be registered by converter 'opendockit'
+```
+
+OpenDocKit reads PDF and DOCX too, and I left them out on purpose. Installing an extension should not change how a deployment reads the files it already reads.
+
+The function is synchronous, and I found out why by trying the other way first. DeerFlow converts uploads in more than one place: thread uploads, queued attachments and project documents. Some of those paths start an event loop of their own for each call. My first version shared one asynchronous worker pool across all of them, and on those paths it failed, because the pool was bound to a different event loop. So the contract is a plain function. The host runs it in a thread, and the extension starts a process for each call.
+
+A failed conversion is an exception. The host logs `Failed to convert <name> to markdown` with the reason and keeps the upload without a companion. OpenDocKit's error messages are fixed sentences that never contain text from the document, so that log line is safe to keep.
+
+## What user-provided documents demand
+
+An upload is a file from a stranger, and a parser is the first code to touch it. So each conversion runs in a worker process of its own, with a limit on time and a limit on memory. If a conversion goes over either limit, only its worker process ends. The upload is kept without a companion, and the Gateway and the other conversions keep running.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `timeout_seconds` | `120` | Time limit of one conversion |
+| `memory_limit_mb` | `2048` | Memory limit of one conversion |
+| `max_concurrent` | `2` | Conversions running at the same time; further ones wait |
+
+Plan for up to `max_concurrent` times `memory_limit_mb` of memory, which is 4 GB with the defaults. Before the first release, zhfeng added a test that starts a real Gateway and uploads a damaged `.hwp` beside a good `.rtf` over HTTP. The good file gets its companion, the damaged one is stored without one, and both originals come back byte for byte.
+
+LibreOffice stays off. OpenDocKit reads `.doc` and `.ppt` in Python. It can also hand them to LibreOffice if it is installed on the machine, and the extension turns that off unless you set `libreoffice: true`. Whether an office suite starts on the Gateway host for a stranger's file is the operator's decision to make. The price is a few older variants: in Apache POI's test files, 4 of 159 `.doc` and 7 of 147 `.ppt` files needed LibreOffice and so got no companion.
+
+Installing the extension also upgrades one package the host already has. That is the `charset-normalizer` line in the install output: OpenDocKit needs 3.5 or later and DeerFlow locks 3.4.7. `uv pip check` gives the same result before and after the install, so it doesn't flag the upgrade. zhfeng asked me to measure it before the Registry listing. The extension's CI now builds the locked host with and without the extension on the same DeerFlow commit, lists the packages that differ, and runs the same host tests in both. It fails when another package changes or a new conflict appears.
+
+What the extension does not do:
+
+- It doesn't read text inside pictures. Conversion is offline, with no OCR and no model.
+- In the `.doc` sample, the equation and the picture are dropped. The same report saved as `.odt` keeps the equation as LaTeX and marks where the picture was.
+- A password-protected file is refused.
+- By default it converts only these ten suffixes.
+- It needs a development host until DeerFlow 2.3.0 is released.
+
+## From a proposal to the Registry
+
+I found DeerFlow in July, while studying agent harnesses at work. It fit well with LangChain and LangGraph, which I had been using, and I wanted to help make it better. So I started sending pull requests in August, learning as I went, and a little over 200 of them have been merged since. Along the way I set myself a goal for the year: to bring OpenDocKit, my own project, into DeerFlow, where it could help DeerFlow's users. When I opened the proposal, I was worried that nobody would answer.
+
+It took nine days. I opened [#9243](https://github.com/bytedance/deer-flow/issues/9243) on December 13. Two days later zhfeng offered to host the repository under the deer-flow organization, which I had not expected. The capability pull request was opened and merged on the 18th, version 0.1.0 was on PyPI on the 20th, and the [Registry entry](https://github.com/deer-flow/deer-flow-registry/pull/21) was merged on the 22nd. That was the thing I most wanted to do this year.
+
+If you're about to write an extension, two things from those nine days may save you time.
+
+The first is the order. Where the repository would live was agreed in the issue, and the shape of the host contract followed the RFC in [#9188](https://github.com/bytedance/deer-flow/issues/9188). Both were clear before I wrote the extension.
+
+The second is where you test. One of the three review findings on #9465 was that DeerFlow's embedded client ran extension converters even with conversion turned off. I had a test for that path. It passed because its mock configuration answered true to everything. All three findings were right. The test registry that the API package provides is also a stand-in. It records what you register, but it doesn't apply the host's own rules, such as refusing `.pdf`. So the extension's tests load it through the host's loader and convert through the host's function, and one of them goes over HTTP.
+
+When DeerFlow 2.3.0 is released, I'll test the extension against it and, once the tests pass, add it to the Registry entry as a verified host. Until then, if a document comes out wrong, please open an issue in [deer-flow/deerflow-extension-opendockit](https://github.com/deer-flow/deerflow-extension-opendockit/issues) and attach the file if you can share it publicly.
+
+Thank you to zhfeng, who gave the repository a home and helped me through its first release, and to WillemJiang, whose reviews and support have meant a lot to me. Thank you to everyone who has reviewed one of my pull requests since August. Many of them had shortcomings. You welcomed them anyway and helped me along the way. I'll keep contributing and doing my best to help DeerFlow grow.

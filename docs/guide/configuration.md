@@ -155,6 +155,12 @@ fences, including unclosed fences, in complete and streamed replies.
 
    InfoQuest web and image search screen result URLs through the shared public-URL policy and omit rejected rows. Responses without the required `search_result` envelope return a format error instead of exposing the raw provider payload.
 
+   If InfoQuest returns HTTP 403, check your account permissions and service availability in your region.
+   If you cannot use InfoQuest, replace the affected tool entry in `config.yaml` with its default from
+   [`config.example.yaml`](../../config.example.yaml). DuckDuckGo handles `web_search` and `image_search`,
+   and Jina AI Reader handles `web_fetch`. Keep one entry per tool name and restart the Gateway.
+   DeerFlow does not automatically send the failed request to another provider.
+
    Jina, Browserless, and InfoQuest web fetches resolve relative links and image sources using the requested page URL (or a usable HTML base URL), so returned Markdown includes complete destinations. Link resolution preserves the surrounding HTML source, including malformed-page formatting.
 
    Direct Python calls to `web_fetch_tool` return `(content, artifact)` so Browserless can keep the target page's HTTP status out of page prose. Callers that previously expected a string should unpack the tuple; Agent tool calls continue to expose content and artifact through LangChain's tool result.

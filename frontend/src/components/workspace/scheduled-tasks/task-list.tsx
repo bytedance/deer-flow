@@ -16,7 +16,11 @@ import {
 import { useI18n } from "@/core/i18n/hooks";
 import type { Translations } from "@/core/i18n/locales/types";
 import { describeTaskSchedule } from "@/core/scheduled-tasks/cron";
-import { displayTimeZone, formatTaskTime } from "@/core/scheduled-tasks/format";
+import {
+  displayTimeZone,
+  formatStoredTime,
+  formatTaskTime,
+} from "@/core/scheduled-tasks/format";
 import {
   agentStopTime,
   describeTaskOutcome,
@@ -64,7 +68,7 @@ export function taskListStatusLine(
   const status = presentTaskStatus(task);
   switch (status.key) {
     case "active": {
-      const next = time(task.next_run_at);
+      const next = formatStoredTime(task, "next_run_at", locale, st.time, now);
       return next
         ? { text: fill(st.list.next, { time: next }), tone: "ok", icon: Clock }
         : { text: st.status.enabled, tone: "ok", icon: CalendarClock };
@@ -184,7 +188,7 @@ export function TaskList({
                     )}
                     aria-hidden
                   />
-                  <span className="truncate">{line.text}</span>
+                  <span className="line-clamp-2">{line.text}</span>
                 </span>
               </span>
             </button>
