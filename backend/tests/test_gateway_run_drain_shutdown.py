@@ -726,7 +726,8 @@ async def test_shutdown_keeps_a_locally_delivered_rollback_action():
 
     record.task = asyncio.create_task(worker())
     await asyncio.sleep(0)
-    await rm.shutdown(timeout=5.0)
+    # The delivered cancel is not signalled again, so shutdown waits out this budget.
+    await rm.shutdown(timeout=0.1)
     assert record.abort_action == "rollback"
 
 

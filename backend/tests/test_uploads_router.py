@@ -1883,9 +1883,12 @@ def test_upload_files_closes_conversion_descriptor_when_cancelled_during_commit(
         task = asyncio.create_task(service.ingest_chunks(chunks(), display_name="report.pdf"))
         await asyncio.to_thread(started.wait, 5)
         task.cancel()
+        # An admitted commit is drained, so cancellation waits for its worker.
+        done, _ = await asyncio.wait({task}, timeout=0.05)
+        assert not done
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        release.set()
         for _ in range(100):
             if duplicated and duplicated[0] in closed:
                 break

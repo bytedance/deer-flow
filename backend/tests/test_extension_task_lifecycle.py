@@ -564,11 +564,13 @@ async def test_contributor_raising_cancellederror_cannot_interrupt_run_cleanup()
 
 
 @pytest.mark.asyncio
-async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed():
+async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed(monkeypatch):
     # CancelledError derives from BaseException, so the non-fatal `except
     # Exception` guard around the stop notification must not absorb it. The
     # stimulus has to be a genuine cancellation of the run task — a contributor
     # raising CancelledError is contained as an extension failure instead.
+    # The hook below never returns in time, so the run waits out this budget.
+    monkeypatch.setattr("deerflow.runtime.runs.worker._EXTENSION_TASK_NOTIFY_TIMEOUT_SECONDS", 0.25)
     entered = asyncio.Event()
 
     class _SlowRecorder(_RunRecorder):

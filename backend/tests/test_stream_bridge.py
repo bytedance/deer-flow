@@ -6,6 +6,7 @@ import os
 import re
 import uuid
 from collections import defaultdict, deque
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -1672,6 +1673,8 @@ async def test_redis_ambiguous_producer_start_fails_closed():
 
     fake.set = fail_tracking_write
     fake.mget = fail_readback
+    # Several failed read-backs still fit in this shorter rollback deadline.
+    bridge._rollback_producer_lease = partial(bridge._rollback_producer_lease, timeout=0.2)
 
     with pytest.raises(
         RuntimeError,

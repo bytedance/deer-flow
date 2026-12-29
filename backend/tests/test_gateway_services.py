@@ -2256,11 +2256,13 @@ def test_state_accessor_graph_serializes_same_key_cold_construction():
         first.start()
         assert first_inside.wait(timeout=5)
         second.start()
-        # The second reader blocks on the per-key lock while the first is
-        # still inside the factory: no duplicate construction.
+        # The second reader joins the per-key lock while the first is still
+        # inside the factory: no duplicate construction.
+        entry = gateway_services._state_accessor_graph_build_locks._entries[(None, "full", None)]
         deadline = time.monotonic() + 5
-        while second.is_alive() and time.monotonic() < deadline:
+        while entry.participants < 2 and second.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
+        assert entry.participants == 2, errors
         assert len(builds) == 1, errors
         assert second.is_alive(), "second cold reader must wait for the in-flight construction"
 

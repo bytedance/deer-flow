@@ -366,23 +366,29 @@ async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(ca
     repository.create_batch.assert_not_awaited()
 
 
+_DISCOVERY_POLLERS = {
+    "None": (None, {}, None),
+    "host": ("host", {}, None),
+    "server-id": (None, {"langgraph_auth_user_id": "host"}, None),
+    "matching": (None, {"langgraph_auth_user_id": "user-1"}, None),
+    "competing": ("host", {"langgraph_auth_user": {"identity": "user-1"}}, None),
+    "server-user": ("host", {"langgraph_auth_user": {"identity": "host"}}, None),
+    "context": (None, {}, {"user_id": "user-1"}),
+    "foreign-context": (None, {}, {"user_id": "host"}),
+    "foreign-server": (None, {"langgraph_auth_user_id": "host"}, {"user_id": "user-1"}),
+    "matching-server": (None, {"langgraph_auth_user_id": "user-1"}, {"user_id": "host"}),
+}
+# The poller's identity never reaches the database, so SQLite runs every poller.
+# PostgreSQL only has to return each kind of stored owner to a competing poller.
+_DISCOVERY_CASES = [("sqlite", poller, owner) for poller in _DISCOVERY_POLLERS for owner in ("user-1", "default", None)] + [("postgres", "competing", owner) for owner in ("user-1", "default", None)]
+
+
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", ["user-1", "default", None])
 @pytest.mark.parametrize(
-    ("ambient", "poll_config", "poll_context"),
-    [
-        pytest.param(None, {}, None, id="None"),
-        pytest.param("host", {}, None, id="host"),
-        pytest.param(None, {"langgraph_auth_user_id": "host"}, None, id="server-id"),
-        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, None, id="matching"),
-        pytest.param("host", {"langgraph_auth_user": {"identity": "user-1"}}, None, id="competing"),
-        pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, None, id="server-user"),
-        pytest.param(None, {}, {"user_id": "user-1"}, id="context"),
-        pytest.param(None, {}, {"user_id": "host"}, id="foreign-context"),
-        pytest.param(None, {"langgraph_auth_user_id": "host"}, {"user_id": "user-1"}, id="foreign-server"),
-        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, {"user_id": "host"}, id="matching-server"),
-    ],
+    ("batch_repository", "ambient", "poll_config", "poll_context", "owner"),
+    [pytest.param(backend, *_DISCOVERY_POLLERS[poller], owner, id=f"{backend}-{poller}-{owner}") for backend, poller, owner in _DISCOVERY_CASES],
+    indirect=["batch_repository"],
 )
 async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config, poll_context):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
@@ -406,6 +412,8 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
             "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
             "tool_search": {"enabled": False},
+            # The worker looks for the finished child once per interval.
+            "subagent_batches": {"poll_interval_seconds": 0.1},
         }
     )
     tool, calls = child_scope_tool
@@ -1083,17 +1091,16 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("status_code", "error_code", "pauses_batch", "tool_executed"),
+    ("policy", "terminal_status", "expected_status", "status_code", "error_code", "pauses_batch", "tool_executed"),
     [
-        (None, None, True, False),
+        ("retry", FakeStatus.FAILED, "pending", None, None, True, False),
         # The outage came after a tool ran, so the attempt cannot be refunded.
-        (None, None, True, True),
-        (429, "rate_limit_exceeded", False, True),
+        ("retry", FakeStatus.FAILED, "pending", None, None, True, True),
+        ("retry", FakeStatus.FAILED, "pending", 429, "rate_limit_exceeded", False, True),
+        # Conservative batches never reach the requeue, whose arguments the outage kind and tool use select.
+        ("conservative", FakeStatus.FAILED, "failed", None, None, True, False),
+        ("conservative", FakeStatus.TIMED_OUT, "outcome_unknown", 429, "rate_limit_exceeded", False, True),
     ],
-)
-@pytest.mark.parametrize(
-    ("policy", "terminal_status", "expected_status"),
-    [("retry", FakeStatus.FAILED, "pending"), ("conservative", FakeStatus.FAILED, "failed"), ("conservative", FakeStatus.TIMED_OUT, "outcome_unknown")],
 )
 @pytest.mark.asyncio
 async def test_executor_provider_outage_respects_recovery_policy(batch_repository, monkeypatch, status_code, error_code, pauses_batch, tool_executed, policy, terminal_status, expected_status) -> None:
