@@ -24,6 +24,7 @@ import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
+import { StreamDisconnectedError } from "../api/api-client";
 import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
@@ -2452,6 +2453,7 @@ export function useThreadStream({
   // onCreated fires only for runs this hook submitted. A failed submit stays
   // with the submit flow; only SDK reconnects are handed to recovery.
   const submittedRunIdRef = useRef<string | null>(null);
+  const disconnectedRunIdRef = useRef<string | null>(null);
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
@@ -2833,7 +2835,15 @@ export function useThreadStream({
           ? current
           : { threadId: current.threadId, requestIds };
       });
-      scheduleActiveRunRejoinRetry(run);
+      if (run && error instanceof StreamDisconnectedError) {
+        disconnectedRunIdRef.current = run.run_id;
+        // Without a stream, the runs read has to notice when the reply is done.
+        void queryClient.invalidateQueries({
+          queryKey: ["thread", run.thread_id],
+        });
+      } else {
+        scheduleActiveRunRejoinRetry(run);
+      }
       setOptimisticMessages([]);
       setOptimisticThreadId(null);
       setLiveMessagesThreadId(null);
@@ -3074,6 +3084,7 @@ export function useThreadStream({
       !resolvedThreadId ||
       !resolvedRunId ||
       completedRunIdsRef.current.has(resolvedRunId) ||
+      disconnectedRunIdRef.current === resolvedRunId ||
       rejoin.inFlight ||
       rejoin.retryTimer !== null ||
       rejoin.settled ||
@@ -3105,6 +3116,7 @@ export function useThreadStream({
 
   useEffect(
     () => () => {
+      disconnectedRunIdRef.current = null;
       const rejoin = activeRunRejoinRef.current;
       if (rejoin.threadId !== (onStreamThreadId ?? null)) {
         return;

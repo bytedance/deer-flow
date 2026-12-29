@@ -196,19 +196,13 @@ test.each([0, 1, 4, 5])(
         }
       }
     };
-    // The SDK retries four times after the initial HTTP attempt. Exhaustion
-    // must surface the error instead of starting a new run or retrying forever.
-    if (recoveryFailures === 5) {
-      await expect(consume()).rejects.toThrow("HTTP 504");
-    } else {
-      await consume();
-    }
+    // The SDK retries four times after the initial HTTP attempt. Then the
+    // stream is joined again from the same event.
+    await consume();
 
     expect(received).toEqual([
       { id: "1-0", event: "custom", data: { phase: "started" } },
-      ...(recoveryFailures === 5
-        ? []
-        : [{ id: "2-0", event: "end", data: null }]),
+      { id: "2-0", event: "end", data: null },
     ]);
     expect(requests).toEqual([
       {
@@ -216,8 +210,13 @@ test.each([0, 1, 4, 5])(
         method: "POST",
         lastEventId: null,
       },
-      ...Array.from({ length: Math.min(recoveryFailures + 1, 5) }, () => ({
-        url: "http://localhost:2026/mock/api/threads/thread-reconnect/runs/run-reconnect/stream?stream_mode=custom",
+      ...Array.from({ length: recoveryFailures + 1 }, (_, attempt) => ({
+        url:
+          attempt < 5
+            ? "http://localhost:2026/mock/api/threads/thread-reconnect/runs/run-reconnect/stream?stream_mode=custom"
+            : expect.stringContaining(
+                "/threads/thread-reconnect/runs/run-reconnect/stream?",
+              ),
         method: "GET",
         lastEventId: "1-0",
       })),

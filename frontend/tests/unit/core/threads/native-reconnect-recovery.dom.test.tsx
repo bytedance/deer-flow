@@ -16,6 +16,7 @@ import { useThreadStream } from "@/core/threads/hooks";
 // that runs inside the stream's try.
 
 const clientMockState = rs.hoisted(() => ({
+  cancel: rs.fn(async () => undefined),
   getHistory: rs.fn(async () => [] as unknown[]),
   stream: rs.fn(),
   joinStream: rs.fn(),
@@ -31,7 +32,7 @@ rs.mock("sonner", () => ({
 rs.mock("@/core/api", () => ({
   getAPIClient: () => ({
     runs: {
-      cancel: async () => undefined,
+      cancel: clientMockState.cancel,
       stream: clientMockState.stream,
       joinStream: clientMockState.joinStream,
       list: clientMockState.listRuns,
@@ -99,10 +100,13 @@ function renderThread(
 }
 
 beforeEach(() => {
-  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  rs.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
   window.sessionStorage.clear();
   clientMockState.listRuns.mockReset();
   clientMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
+  clientMockState.cancel.mockClear();
   clientMockState.stream.mockReset();
   clientMockState.joinStream.mockReset();
   clientMockState.getHistory.mockReset();
@@ -282,8 +286,9 @@ test.each(["offline", "local", "refused", "six drops", "restart"])(
             {},
           ];
           const frame = `id: ${part}-0\nevent: messages\ndata: ${JSON.stringify(data)}\n\n`;
-          stream.enqueue(new TextEncoder().encode(frame));
-          if (part > drops) stream.close();
+          const end = part > drops ? "event: end\ndata: null\n\n" : "";
+          stream.enqueue(new TextEncoder().encode(frame + end));
+          if (end) stream.close();
         },
       });
       return new Response(body, {
@@ -342,3 +347,255 @@ test.each(["offline", "local", "refused", "six drops", "restart"])(
     unmount();
   },
 );
+
+// A Gateway that sends "1" for each message, then "2" once it can be reached.
+function mockGateway() {
+  const gateway = {
+    status: "running",
+    requests: [] as string[],
+    failures: 0,
+    down: false,
+    readRun: () => Promise.resolve(Response.json(run())),
+    fail: (): Response => {
+      throw new TypeError("Failed to fetch");
+    },
+    connection: undefined as unknown as ReadableStreamDefaultController,
+    saved: [] as { type: string; content: unknown }[],
+    saveReply() {
+      gateway.status = "success";
+      gateway.saved.push({ ...reply(), content: "12" });
+    },
+    end() {
+      gateway.saveReply();
+      gateway.connection.enqueue(encode("event: end\ndata: null\n\n"));
+    },
+  };
+  let turn = 0;
+  let input: { messages: typeof gateway.saved };
+  const reply = () => ({ id: `answer-${turn}`, type: "ai", content: "" });
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const frame = (part: number) =>
+    `id: ${part}-0\nevent: messages\ndata: ${JSON.stringify([
+      { ...reply(), content: String(part) },
+      {},
+    ])}\n\n`;
+  const sse = (text: string) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(connection) {
+          gateway.connection = connection;
+          connection.enqueue(encode(text));
+        },
+      }),
+      {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": `/threads/thread-1/runs/run-${turn}`,
+        },
+      },
+    );
+  const run = () => ({
+    run_id: `run-${turn}`,
+    status: gateway.status,
+    kwargs: { input },
+  });
+  const runs = getAPIClient(true).runs;
+  clientMockState.stream.mockImplementation(runs.stream.bind(runs));
+  clientMockState.joinStream.mockImplementation(runs.joinStream.bind(runs));
+  clientMockState.listRuns.mockImplementation(async () => {
+    if (gateway.down) gateway.fail();
+    return turn > 0 ? [run() as unknown as Run] : [];
+  });
+  clientMockState.getHistory.mockImplementation(async () => {
+    if (gateway.down) gateway.fail();
+    const values = { messages: [...gateway.saved] };
+    return [{ values, next: [], tasks: [], checkpoint: {} }];
+  });
+  const otherFetch = globalThis.fetch;
+  rs.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const { pathname } = new URL(url, window.location.origin);
+    if (gateway.down) return gateway.fail();
+    if (pathname.endsWith(`/runs/run-${turn}`)) return gateway.readRun();
+    if (pathname.endsWith("/state")) {
+      return Response.json({ values: { messages: gateway.saved } });
+    }
+    if (pathname.includes("/messages/page")) {
+      const data = gateway.saved.map((content, index) => ({
+        seq: index + 1,
+        run_id: `run-${turn}`,
+        content,
+        metadata: {},
+        created_at: "2026-11-27T00:00:00Z",
+      }));
+      return Response.json({ data, has_more: false, next_before_seq: null });
+    }
+    if (!pathname.endsWith("/stream")) return otherFetch(url, init);
+    if (init.method === "POST") {
+      turn += 1;
+      gateway.status = "running";
+      ({ input } = JSON.parse(init.body as string));
+      gateway.saved.push(...input.messages);
+      gateway.requests.push("send");
+      return sse(frame(1));
+    }
+    const cursor = new Headers(init.headers).get("Last-Event-ID");
+    gateway.requests.push(cursor ?? "");
+    if (gateway.failures > 0) {
+      gateway.failures -= 1;
+      return gateway.fail();
+    }
+    const end =
+      gateway.status === "success" ? "event: end\ndata: null\n\n" : "";
+    return sse((cursor === "1-0" ? "" : frame(1)) + frame(2) + end);
+  });
+  return gateway;
+}
+
+async function send(
+  result: { current: ReturnType<typeof useThreadStream> },
+  text: string,
+) {
+  await act(async () => {
+    await result.current.sendMessage("thread-1", { text, files: [] });
+    await rs.advanceTimersByTimeAsync(100);
+  });
+}
+
+async function waitSeconds(seconds: number) {
+  for (let i = 0; i < seconds; i++) {
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(1000);
+    });
+  }
+}
+
+function shownText(result: { current: ReturnType<typeof useThreadStream> }) {
+  return result.current.thread.messages.map(({ content }) =>
+    typeof content === "string"
+      ? content
+      : content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+  );
+}
+
+test.each(["refused", "502", "closed early", "empty response"])(
+  "continues each reply where it stopped (%s)",
+  async (mode) => {
+    const gateway = mockGateway();
+    if (mode === "502") gateway.fail = () => new Response("", { status: 502 });
+    if (mode === "empty response") {
+      gateway.fail = () =>
+        new Response("", { headers: { "Content-Type": "text/event-stream" } });
+    }
+    const onFinish = rs.fn();
+    const { result, unmount } = renderThread(onFinish);
+    await flushFrames();
+
+    const shown: string[] = [];
+    for (const [index, question] of ["First", "Second"].entries()) {
+      gateway.requests = [];
+      gateway.failures = mode === "closed early" ? 0 : 5;
+      await send(result, question);
+      expect(shownText(result)).toEqual([...shown, question, "1"]);
+      act(() =>
+        mode === "closed early"
+          ? gateway.connection.close()
+          : gateway.connection.error(new TypeError("network error")),
+      );
+      await waitSeconds(60);
+
+      shown.push(question, "12");
+      expect(shownText(result)).toEqual(shown);
+      expect(new Set(gateway.requests)).toEqual(new Set(["send", "1-0"]));
+      expect(onFinish).toHaveBeenCalledTimes(index);
+
+      await act(async () => {
+        gateway.end();
+        await rs.advanceTimersByTimeAsync(100);
+      });
+      expect(shownText(result)).toEqual(shown);
+      expect(onFinish).toHaveBeenCalledTimes(index + 1);
+    }
+    expect(toastMockState.error).not.toHaveBeenCalled();
+    unmount();
+  },
+);
+
+test.each(["finished", "running", "502", "broken event", "missing run"])(
+  "shows the saved reply when the stream stays unreachable (%s)",
+  async (status) => {
+    const gateway = mockGateway();
+    gateway.failures = Infinity;
+    if (status === "502") {
+      gateway.fail = () => new Response("", { status: 502 });
+    }
+    if (status === "missing run") {
+      gateway.readRun = async () => new Response("", { status: 404 });
+    }
+    if (status === "broken event") {
+      gateway.fail = () =>
+        new Response("id: 2-0\nevent: messages\ndata: {\n\n", {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    act(() => gateway.connection.error(new TypeError("network error")));
+    if (status === "finished") gateway.saveReply();
+    await waitSeconds(status === "502" ? 240 : 60);
+    expect(toastMockState.error).toHaveBeenCalledTimes(
+      status === "finished" ? 0 : 1,
+    );
+    if (status === "broken event") {
+      expect(gateway.requests).toEqual(["send", "1-0"]);
+    }
+
+    if (status !== "finished") gateway.saveReply();
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    // Starting over would add the first part twice.
+    expect(new Set(gateway.requests)).toEqual(new Set(["send", "1-0"]));
+    unmount();
+  },
+);
+
+test("loads the reply once an unreachable Gateway is back", async () => {
+  const gateway = mockGateway();
+  const { result, unmount } = renderThread();
+  await flushFrames();
+  await send(result, "Count");
+  gateway.down = true;
+  act(() => gateway.connection.error(new TypeError("network error")));
+  await waitSeconds(300);
+  expect(shownText(result)).toEqual(["Count", "1"]);
+
+  gateway.saveReply();
+  gateway.down = false;
+  await waitSeconds(20);
+  expect(shownText(result)).toEqual(["Count", "12"]);
+  expect(result.current.thread.isLoading).toBe(false);
+  expect(new Set(gateway.requests)).toEqual(new Set(["send", "1-0"]));
+  expect(toastMockState.error).not.toHaveBeenCalled();
+  unmount();
+});
+
+test("Stop still cancels the run during the last check", async () => {
+  const gateway = mockGateway();
+  gateway.failures = Infinity;
+  gateway.readRun = rs.fn(() => new Promise<Response>(() => undefined));
+  const { result, unmount } = renderThread();
+  await flushFrames();
+  await send(result, "Count");
+  act(() => gateway.connection.error(new TypeError("network error")));
+  await waitSeconds(60);
+  expect(gateway.readRun).toHaveBeenCalled();
+
+  await act(async () => {
+    void result.current.thread.stop();
+    await rs.advanceTimersByTimeAsync(100);
+  });
+  expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+  expect(toastMockState.error).not.toHaveBeenCalled();
+  unmount();
+});

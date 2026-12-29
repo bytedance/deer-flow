@@ -87,6 +87,10 @@ const TERMINAL_RUN_STATUSES = new Set([
 // five recovery attempts can consume six streams in total.
 const MAX_STREAM_GAP_RECOVERIES = 5;
 
+// Attempts in a row without a new event, while the run itself can be read. The
+// waits add up to about a minute, plus the SDK's own retries after each 5xx.
+const MAX_STREAM_RECONNECTS = 7;
+
 export type StreamReplayGapData = {
   code: "stream_replay_gap";
   run_id: string;
@@ -224,6 +228,17 @@ async function loadReconnectInputSnapshot(
       throw error;
     }
     return undefined;
+  }
+}
+
+// The view already shows part of this run, so joining it again from the start
+// would add that part twice.
+export class StreamDisconnectedError extends Error {
+  readonly status: unknown;
+
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.status = Reflect.get(Object(cause), "status");
   }
 }
 
@@ -385,7 +400,10 @@ function rememberReconnectRun(
 // A local Gateway can still work when the browser reports it is offline.
 // After a failed reconnect, allow more time offline but always try again.
 async function waitForStreamRetry(attempt: number, signal?: AbortSignal) {
-  const delay = (navigator.onLine ? 500 : 2_000) * 3 ** (attempt - 1);
+  const delay = Math.min(
+    (navigator.onLine ? 500 : 2_000) * 3 ** (attempt - 1),
+    15_000,
+  );
   await new Promise<void>((resolve) => {
     const timer = setTimeout(finish, delay);
     function finish() {
@@ -398,6 +416,12 @@ async function waitForStreamRetry(attempt: number, signal?: AbortSignal) {
     signal?.addEventListener("abort", finish);
   });
   signal?.throwIfAborted();
+}
+
+// A lost connection has no status, and a proxy answers with a 5xx while the
+// Gateway is down.
+function isDisconnectError(error: unknown): boolean {
+  return Number(Reflect.get(Object(error), "status") ?? 500) >= 500;
 }
 
 async function* recoverStreamReplayGaps({
@@ -442,29 +466,59 @@ async function* recoverStreamReplayGaps({
         // The reply is complete, even if the connection drops before it closes.
         if (entry.event === "end") return;
       }
+      // Only `end` finishes a reply, and a gap is handled below. A proxy or a
+      // server shutdown can also close the response in the middle of one.
+      if (!gap && lastEventId && !signal?.aborted) {
+        throw new TypeError("The connection closed before the reply finished.");
+      }
     } catch (error) {
       // A restart can leave the run on disk but lose the unfinished reply.
-      if (disconnectError && isInactiveRunStreamError(error)) {
-        throw disconnectError;
-      }
-      // A broken response body throws TypeError. The SDK wraps a failed
-      // fetch as ConnectionError. Both must keep the last delivered cursor.
+      if (isInactiveRunStreamError(error)) throw disconnectError ?? error;
       const runId = expectedRunId();
-      const disconnected =
-        error instanceof TypeError ||
-        (error instanceof Error && error.name === "ConnectionError");
+      // The cut itself can break an event. One that is still broken after
+      // reconnecting is stored that way.
+      let disconnected =
+        isDisconnectError(error) &&
+        !(error instanceof SyntaxError && reconnectAttempts > 0);
       if (
-        !disconnected ||
         typeof window === "undefined" ||
         signal?.aborted ||
         !threadId ||
         !runId ||
-        !lastEventId ||
-        reconnectAttempts >= MAX_STREAM_GAP_RECOVERIES
+        !lastEventId
       ) {
         throw error;
       }
-      disconnectError ??= error;
+      let run: typeof reconnectRun;
+      if (!disconnected || reconnectAttempts >= MAX_STREAM_RECONNECTS) {
+        try {
+          run = await client.runs.get(threadId, runId, { signal });
+        } catch (readError) {
+          // The Gateway can be back without this run.
+          disconnected &&= isDisconnectError(readError);
+        }
+      }
+      signal?.throwIfAborted();
+      // While nothing on the Gateway answers, keep the place and try again.
+      if (run || !disconnected) {
+        // The SDK would join a run it remembers from the start.
+        clearReconnectRun(threadId, runId);
+        // Finishing normally loads the saved reply.
+        if (run && TERMINAL_RUN_STATUSES.has(run.status)) return;
+        // Drop the unfinished part, or it would hide the saved reply later.
+        const snapshot = await loadReconnectInputSnapshot(
+          client,
+          threadId,
+          runId,
+          run,
+          undefined,
+          signal,
+          submittedInput,
+        );
+        if (snapshot) yield { event: "values", data: snapshot };
+        throw new StreamDisconnectedError(error);
+      }
+      disconnectError ??= error as Error;
       if (reconnectAttempts > 0) {
         await waitForStreamRetry(reconnectAttempts, signal);
       }
