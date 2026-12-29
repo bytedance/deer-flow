@@ -38,6 +38,56 @@ afterEach(() => {
   rs.unstubAllGlobals();
 });
 
+test("Bot transport only joins its assigned Run, without Gateway credentials", async () => {
+  const fetchFn = rs.fn(async () =>
+    makeSSEResponse("event: end\ndata: null\n\n"),
+  );
+  rs.stubGlobal("fetch", fetchFn);
+  const scope = {
+    kind: "bot",
+    apiUrl: "http://127.0.0.1:8787",
+    bot: "one",
+    route: "desk-1",
+    seq: 1,
+    runId: "run-1",
+  } as const;
+  const client = getAPIClient(scope);
+  expect(client).not.toBe(getAPIClient({ ...scope, route: "desk-2" }));
+  expect(client).not.toBe(getAPIClient(false));
+  expect(getAPIClient({ kind: "classic" })).toBe(getAPIClient(false));
+  await expect(
+    client.runs.joinStream("bot-one", "other").next(),
+  ).rejects.toThrow();
+  await expect(
+    client.runs.joinStream("bot-two", "run-1").next(),
+  ).rejects.toThrow();
+  await expect(client.runs.cancel("bot-one", "run-1")).rejects.toThrow();
+  await expect(client.threads.create()).rejects.toThrow();
+  await expect(
+    getAPIClient({ ...scope, apiUrl: "https://example.org" })
+      .runs.joinStream("bot-one", "run-1")
+      .next(),
+  ).rejects.toThrow();
+  expect(fetchFn).not.toHaveBeenCalled();
+  const signal = new AbortController().signal;
+  await client.runs.joinStream("bot-one", "run-1", { signal }).next();
+  expect(fetchFn).toHaveBeenCalledTimes(1);
+  expect(fetchFn).toHaveBeenCalledWith(scope.apiUrl + "/stream", {
+    method: "POST",
+    credentials: "omit",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      bot: "one",
+      route: "desk-1",
+      seq: 1,
+      run_id: "run-1",
+    }),
+    signal,
+  });
+});
+
 test("identifies inactive run stream errors", () => {
   const error = Object.assign(
     new Error(
@@ -1643,4 +1693,169 @@ test("sends the Gateway session with every LangGraph request", async () => {
     expect(request.credentials).toBe("include");
     expect(request.csrf).toBe(request.method === "GET" ? null : "csrf-session");
   }
+});
+
+test("an aborted thread read sends no live request and frees its slot", async () => {
+  const requests: Array<{ path: string; aborted: boolean }> = [];
+  const releases: Array<() => void> = [];
+  const fetchFn = rs.fn(
+    (url: string | URL, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const signal = init?.signal;
+        requests.push({
+          path: new URL(url).pathname.replace("/mock/api", ""),
+          aborted: signal?.aborted ?? false,
+        });
+        const abort = () =>
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        if (signal?.aborted) abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        releases.push(() => resolve(Response.json([])));
+      }),
+  );
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage: makeSessionStorage(),
+  });
+  rs.stubGlobal("fetch", fetchFn);
+
+  const client = getAPIClient(true);
+  const owner = new AbortController();
+  const running = ["t-1", "t-2", "t-3", "t-4"].map((threadId) =>
+    client.threads.getHistory(threadId, { signal: owner.signal }),
+  );
+  const queued = client.threads.search({ limit: 1, signal: owner.signal });
+  const settled = Promise.allSettled([...running, queued]);
+  await rs.waitFor(() => expect(requests).toHaveLength(4));
+
+  owner.abort();
+  const next = client.threads.getHistory("t-next");
+  await rs.waitFor(() =>
+    expect(requests.map(({ path }) => path)).toContain(
+      "/threads/t-next/history",
+    ),
+  );
+  releases.at(-1)?.();
+  await expect(next).resolves.toEqual([]);
+
+  for (const outcome of await settled) {
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: { name: "AbortError" },
+    });
+  }
+  expect(
+    requests.filter(({ aborted }) => !aborted).map(({ path }) => path),
+  ).toEqual([
+    "/threads/t-1/history",
+    "/threads/t-2/history",
+    "/threads/t-3/history",
+    "/threads/t-4/history",
+    "/threads/t-next/history",
+  ]);
+});
+
+test("a join aborted during its preflight is not reported as finished", async () => {
+  const sessionStorage = makeSessionStorage();
+  sessionStorage.setItem("lg:stream:t-left", "r-left");
+  const paths: string[] = [];
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage,
+  });
+  rs.stubGlobal(
+    "fetch",
+    rs.fn((url: string | URL, init?: RequestInit) => {
+      paths.push(new URL(url).pathname);
+      return new Promise<Response>((_resolve, reject) => {
+        const abort = () =>
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        if (init?.signal?.aborted) abort();
+        init?.signal?.addEventListener("abort", abort, { once: true });
+      });
+    }),
+  );
+
+  const owner = new AbortController();
+  const joined = getAPIClient(true)
+    .runs.joinStream("t-left", "r-left", { signal: owner.signal })
+    .next();
+  await rs.waitFor(() => expect(paths).toHaveLength(1));
+  owner.abort();
+
+  await expect(joined).rejects.toMatchObject({ name: "AbortError" });
+  expect(paths).toEqual(["/mock/api/threads/t-left/runs/r-left"]);
+  expect(sessionStorage.getItem("lg:stream:t-left")).toBe("r-left");
+});
+
+test("a stopped run does not retry its stream recovery", async () => {
+  const encoder = new TextEncoder();
+  const owner = new AbortController();
+  let interruptStream!: () => void;
+  let recoveryStarted!: () => void;
+  const recovery = new Promise<void>((resolve) => {
+    recoveryStarted = resolve;
+  });
+  const requests: string[] = [];
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage: makeSessionStorage(),
+  });
+  rs.stubGlobal(
+    "fetch",
+    rs.fn(async (url: string | URL, init?: RequestInit) => {
+      requests.push(`${init?.method} ${new URL(url).pathname}`);
+      if (init?.method === "POST") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode('id: 1-0\nevent: custom\ndata: {"step":1}\n\n'),
+              );
+              interruptStream = () =>
+                controller.error(new TypeError("connection interrupted"));
+            },
+          }),
+          {
+            headers: {
+              "Content-Type": "text/event-stream",
+              Location: "/threads/t-stop/runs/r-stop/stream",
+            },
+          },
+        );
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        const abort = () =>
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        if (init?.signal?.aborted) abort();
+        init?.signal?.addEventListener("abort", abort, { once: true });
+        recoveryStarted();
+      });
+    }),
+  );
+  rs.stubGlobal("setTimeout", (callback: () => void) => {
+    callback();
+    return 0;
+  });
+
+  const consumed = (async () => {
+    for await (const entry of getAPIClient(true).runs.stream(
+      "t-stop",
+      "lead_agent",
+      { input: { messages: [] }, signal: owner.signal },
+    )) {
+      if ("id" in entry && entry.id === "1-0") interruptStream();
+    }
+  })();
+  const outcome = expect(consumed).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  await recovery;
+  owner.abort();
+  await outcome;
+
+  expect(requests).toEqual([
+    "POST /mock/api/threads/t-stop/runs/stream",
+    "GET /mock/api/threads/t-stop/runs/r-stop/stream",
+  ]);
 });

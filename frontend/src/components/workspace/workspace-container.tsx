@@ -22,6 +22,7 @@ import { WorkspaceSidebarTrigger } from "./workspace-sidebar-trigger";
 // and can therefore be linked to from the breadcrumb.
 const LINKABLE_SECTIONS: Record<string, true> = {
   agents: true,
+  bots: true,
   chats: true,
   "scheduled-tasks": true,
   usage: true,
@@ -143,6 +144,7 @@ function nameOfSegment(
   if (segment === "chats") return t.breadcrumb.chats;
   if (segment === "scheduled-tasks") return t.sidebar.scheduledTasks;
   if (segment === "agents") return t.sidebar.agents;
+  if (segment === "bots") return t.bots.title;
   if (segment === "usage") return t.usage.title;
   return segment[0]?.toUpperCase() + segment.slice(1);
 }

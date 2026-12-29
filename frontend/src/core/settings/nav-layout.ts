@@ -26,12 +26,8 @@ export interface NavItemShape {
 export interface NavGateContext {
   user: Pick<User, "permissions"> | null;
   staticMode: boolean;
-  /**
-   * The custom-agent API switch, the only switchable menu feature today.
-   * A future switchable entry adds its own boolean here and in `nav-gate.ts`,
-   * next to the hook that owns that feature's last-known cache.
-   */
   agentsEnabled: boolean;
+  botsEnabled: boolean;
 }
 
 export interface NavLayout {

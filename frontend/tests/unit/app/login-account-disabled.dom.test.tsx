@@ -9,11 +9,11 @@ import {
 
 import LoginPage from "@/app/(auth)/login/page";
 import type * as AuthProviderModule from "@/core/auth/AuthProvider";
-import { AuthDisabledContext, useAuth } from "@/core/auth/AuthProvider";
+import { AuthDisabledProvider, useAuth } from "@/core/auth/AuthProvider";
 import type * as Setup from "@/core/auth/setup";
 import { enUS } from "@/core/i18n/locales/en-US";
 
-// Keep the real module (AuthDisabledContext must be the same object the
+// Keep the real module (AuthDisabledProvider must feed the same context the
 // page consumes); override only the hook.
 rs.mock("@/core/auth/AuthProvider", () => ({
   ...(rs.requireActual<typeof AuthProviderModule>(
@@ -114,9 +114,9 @@ test("other rejections keep showing the backend message", async () => {
 
 test("a direct /login visit with a suspended session states the reason", () => {
   render(
-    <AuthDisabledContext.Provider value={true}>
+    <AuthDisabledProvider>
       <LoginPage />
-    </AuthDisabledContext.Provider>,
+    </AuthDisabledProvider>,
   );
 
   // SSR verdict, not a login attempt: the message is present on mount.

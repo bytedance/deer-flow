@@ -7,10 +7,13 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import type { ReactNode } from "react";
 
+import WorkspaceLayout from "@/app/workspace/layout";
 import { GatewayOfflineBanner } from "@/components/workspace/gateway-offline-banner";
 import { AuthProvider, useAuth } from "@/core/auth/AuthProvider";
 import type { User } from "@/core/auth/types";
+import { useBotDeskUrl } from "@/core/bots/use-bot-desk-url";
 
 // AuthProvider pulls useRouter/usePathname from next/navigation. Hand it a
 // no-op router so logout()'s `router.push("/")` stays inert under happy-dom
@@ -18,6 +21,19 @@ import type { User } from "@/core/auth/types";
 rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
   usePathname: () => "/workspace",
+  redirect: rs.fn(),
+}));
+rs.mock("@/core/auth/server", () => ({
+  getServerSideUser: async () => ({ tag: "gateway_unavailable" }),
+}));
+rs.mock("@/core/i18n/server", () => ({
+  detectLocaleServer: async () => "en-US",
+}));
+rs.mock("@/core/i18n/context", () => ({
+  I18nProvider: ({ children }: { children: ReactNode }) => children,
+}));
+rs.mock("@/app/workspace/workspace-content", () => ({
+  WorkspaceContent: ({ children }: { children: ReactNode }) => children,
 }));
 
 // Force the SPA (non-static) branch of AuthProvider.logout — that is the
@@ -201,4 +217,41 @@ it("applies the active recovery probe without a second auth request", async () =
 
   expect(await screen.findByText(user.id)).toBeTruthy();
   expect(fetch).toHaveBeenCalledOnce();
+});
+
+it("connects the owner desk when the Gateway recovers from an offline render", async () => {
+  const user: User = {
+    id: "recovered-account",
+    email: "recovered@example.com",
+    system_role: "user",
+    needs_setup: false,
+  };
+  const previous = process.env.DEER_FLOW_INTERNAL_BOT_DESK_URL;
+  process.env.DEER_FLOW_INTERNAL_BOT_DESK_URL = "http://127.0.0.1:8787";
+  rs.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(user));
+  function DeskProbe() {
+    return <output>{useBotDeskUrl() ?? "no desk"}</output>;
+  }
+  try {
+    render(
+      await WorkspaceLayout({
+        children: (
+          <>
+            <GatewayOfflineBanner gatewayUnavailable />
+            <DeskProbe />
+          </>
+        ),
+      }),
+    );
+    expect(screen.getByText("no desk")).toBeTruthy();
+    expect(
+      await screen.findByText(
+        window.location.origin + "/bot-desk/recovered-account",
+      ),
+    ).toBeTruthy();
+  } finally {
+    if (previous === undefined)
+      delete process.env.DEER_FLOW_INTERNAL_BOT_DESK_URL;
+    else process.env.DEER_FLOW_INTERNAL_BOT_DESK_URL = previous;
+  }
 });

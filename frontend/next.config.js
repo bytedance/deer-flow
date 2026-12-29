@@ -81,6 +81,17 @@ const config = {
       });
     }
 
+    const botDeskURL = getInternalServiceURL(
+      "DEER_FLOW_INTERNAL_BOT_DESK_URL",
+      "",
+    );
+    if (botDeskURL) {
+      rewrites.push({
+        source: "/bot-desk/:path*",
+        destination: `${botDeskURL}/:path*`,
+      });
+    }
+
     return rewrites;
   },
 };

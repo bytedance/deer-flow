@@ -139,6 +139,8 @@ function promptMessageFiles(message: PromptInputMessage) {
   );
 }
 
+class ParentChatLeftError extends Error {}
+
 export function SidecarPanel({ className }: { className?: string }) {
   const { t } = useI18n();
   const { user } = useAuth();
@@ -333,6 +335,9 @@ export function SidecarPanel({ className }: { className?: string }) {
         return sidecar.sidecarThreadId;
       }
       const restoredThreadId = await sidecar.restoreSidecarThread();
+      if (restoredThreadId === undefined) {
+        throw new ParentChatLeftError();
+      }
       if (restoredThreadId) {
         return restoredThreadId;
       }
@@ -528,9 +533,11 @@ export function SidecarPanel({ className }: { className?: string }) {
           onSent,
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : t.sidecar.sendFailed,
-        );
+        if (!(error instanceof ParentChatLeftError)) {
+          toast.error(
+            error instanceof Error ? error.message : t.sidecar.sendFailed,
+          );
+        }
         // Reject so PromptInput keeps the draft and attachments for a retry.
         throw error;
       }

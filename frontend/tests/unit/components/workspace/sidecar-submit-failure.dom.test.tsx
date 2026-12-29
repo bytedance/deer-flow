@@ -8,7 +8,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { useEffect, type ReactNode } from "react";
+import { StrictMode, useEffect, type ReactNode } from "react";
 
 import { ThreadContext } from "@/components/workspace/messages/context";
 import {
@@ -26,6 +26,7 @@ import { I18nProvider } from "@/core/i18n/context";
 
 const mocks = rs.hoisted(() => ({
   createSidecarThread: rs.fn(),
+  findLatestSidecarThread: rs.fn(),
   sendMessage: rs.fn(),
   toastError: rs.fn(),
   streamOptions: undefined as unknown,
@@ -59,7 +60,7 @@ rs.mock("@/core/models/hooks", () => ({
 
 rs.mock("@/core/sidecar/api", () => ({
   createSidecarThread: mocks.createSidecarThread,
-  findLatestSidecarThread: async () => null,
+  findLatestSidecarThread: mocks.findLatestSidecarThread,
 }));
 
 rs.mock("@/core/threads/hooks", () => ({
@@ -107,6 +108,7 @@ function Setup({ threadId }: { threadId: string | null }) {
 function renderPanel(
   threadId: string | null,
   locale: Locale = DEFAULT_LOCALE,
+  parentThreadId = "parent-1",
 ): ReactNode {
   return (
     <I18nProvider initialLocale={locale}>
@@ -120,9 +122,9 @@ function renderPanel(
             value={{ thread: { messages: [] } as never, isMock: false }}
           >
             <SidecarProvider
-              parentThreadId="parent-1"
+              parentThreadId={parentThreadId}
               isMock={false}
-              context={{ thread_id: "parent-1" } as never}
+              context={{ thread_id: parentThreadId } as never}
             >
               <Setup threadId={threadId} />
               <SidecarPanel />
@@ -152,6 +154,8 @@ async function settle() {
 
 beforeEach(() => {
   mocks.createSidecarThread.mockReset();
+  mocks.findLatestSidecarThread.mockReset();
+  mocks.findLatestSidecarThread.mockResolvedValue(null);
   mocks.sendMessage.mockReset();
   mocks.toastError.mockReset();
   mocks.streamOptions = undefined;
@@ -281,4 +285,132 @@ describe("SidecarPanel keeps the draft when a send fails", () => {
     await waitFor(() => expect(composer.value).toBe(""));
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
+});
+
+describe("SidecarProvider lookup lifetime", () => {
+  type Lookup = { parentThreadId: string; signal?: AbortSignal };
+  const lookups = () =>
+    mocks.findLatestSidecarThread.mock.calls.map(
+      ([lookup]) => lookup as Lookup,
+    );
+
+  function holdLookups() {
+    mocks.findLatestSidecarThread.mockImplementation(
+      ({ signal }: Lookup) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(new DOMException("AbortError", "AbortError")),
+          );
+        }),
+    );
+  }
+
+  function provider(parentThreadId: string, children?: ReactNode) {
+    return (
+      <SidecarProvider
+        parentThreadId={parentThreadId}
+        context={{ thread_id: parentThreadId } as never}
+      >
+        {children}
+      </SidecarProvider>
+    );
+  }
+
+  it("aborts the lookup when the chat or its thread is left", () => {
+    holdLookups();
+    const { rerender, unmount } = render(provider("parent-1"));
+    expect(lookups()).toHaveLength(1);
+    expect(lookups()[0]?.signal?.aborted).toBe(false);
+
+    rerender(provider("parent-2"));
+    expect(lookups().map(({ parentThreadId }) => parentThreadId)).toEqual([
+      "parent-1",
+      "parent-2",
+    ]);
+    expect(lookups().map(({ signal }) => signal?.aborted)).toEqual([
+      true,
+      false,
+    ]);
+
+    unmount();
+    expect(lookups()[1]?.signal?.aborted).toBe(true);
+  });
+
+  it("looks up again after a development remount", () => {
+    holdLookups();
+    const { unmount } = render(<StrictMode>{provider("parent-1")}</StrictMode>);
+    expect(lookups().at(-1)?.signal?.aborted).toBe(false);
+    unmount();
+  });
+
+  function holdAnswers() {
+    const answers: Array<{
+      resolve: (thread: { thread_id: string } | null) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    mocks.findLatestSidecarThread.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          answers.push({ resolve, reject });
+        }),
+    );
+    return answers;
+  }
+
+  it("sends into the side chat that the shared lookup finds", async () => {
+    const answers = holdAnswers();
+    render(renderPanel(null));
+    await submitDraft("my question");
+
+    await act(async () => {
+      answers[0]?.resolve({ thread_id: "sidecar-existing" });
+      answers
+        .slice(1)
+        .forEach(({ reject }) => reject(new Error("connection failed")));
+    });
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(1));
+
+    expect(mocks.sendMessage.mock.calls[0]?.[0]).toBe("sidecar-existing");
+    expect(mocks.createSidecarThread).not.toHaveBeenCalled();
+    expect(lookups()).toHaveLength(1);
+  });
+
+  it.each(["found", "missing", "failed"])(
+    "creates no side chat when the page is left before the lookup is %s",
+    async (outcome) => {
+      const answers = holdAnswers();
+      const { unmount } = render(renderPanel(null));
+      await submitDraft("my question");
+
+      unmount();
+      if (outcome === "found") answers[0]?.resolve({ thread_id: "sidecar-1" });
+      if (outcome === "missing") answers[0]?.resolve(null);
+      if (outcome === "failed") answers[0]?.reject(new Error("AbortError"));
+      await settle();
+
+      expect(mocks.createSidecarThread).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["found", "missing", "failed"])(
+    "keeps a lookup that is %s away from the next parent chat",
+    async (outcome) => {
+      const answers = holdAnswers();
+      const { rerender } = render(renderPanel(null));
+      const composer = await submitDraft("my question");
+
+      rerender(renderPanel(null, DEFAULT_LOCALE, "parent-2"));
+      if (outcome === "found") answers[0]?.resolve({ thread_id: "sidecar-1" });
+      if (outcome === "missing") answers[0]?.resolve(null);
+      if (outcome === "failed") answers[0]?.reject(new Error("AbortError"));
+      await settle();
+
+      expect(mocks.streamOptions).not.toMatchObject({ threadId: "sidecar-1" });
+      expect(mocks.createSidecarThread).not.toHaveBeenCalled();
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+      expect(composer.value).toBe("my question");
+    },
+  );
 });

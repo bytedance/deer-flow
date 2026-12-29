@@ -32,6 +32,11 @@ cd frontend && pnpm rstest run core/auth
 - **A sign-in bounce keeps path, query and fragment.** The workspace layout
   cannot read the URL, so the unauthenticated case renders
   `WorkspaceLoginRedirect` and not `redirect()`, and never renders `children`.
+- **A server layout renders `AuthDisabledProvider`, not
+  `AuthDisabledContext.Provider`.** Across the `"use client"` boundary the
+  context is a reference without a `Provider`, so the page answers 500.
+  happy-dom has no such boundary. `tests/e2e-auth` covers it with a real build
+  and a stub on the Gateway address of `playwright.auth.config.ts`.
 - **The admin users page parses both endpoints with `userSchema`**, so a
   malformed payload fails the load and no phantom row appears. It sends only
   `{disabled}`. Like model management, it does not query in static-website mode.

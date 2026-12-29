@@ -9,6 +9,7 @@ import { toast } from "sonner";
 
 import { type PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { ArtifactTrigger } from "@/components/workspace/artifacts";
+import { BotHandoff } from "@/components/workspace/bots/bot-handoff";
 import { BrowserTrigger } from "@/components/workspace/browser-view";
 import { ContextUsageBadge } from "@/components/workspace/context-usage-badge";
 import { ThreadWorkersTrigger } from "@/components/workspace/coordination/session-relations-card";
@@ -250,6 +251,7 @@ export default function ChatPage() {
   const [knowledgeScope, setKnowledgeScope] =
     useState<KnowledgeScopeSelection | null>(null);
   const previousConversationRef = useRef({ threadId, isNewThread });
+  const messagesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setKnowledgeScope((current) => {
@@ -941,13 +943,22 @@ export default function ChatPage() {
                 <ThreadWorkersTrigger />
                 <SidecarTrigger />
                 {browserEnabled && <BrowserTrigger />}
+                {!isNewThread &&
+                  !isMock &&
+                  !isManagedWorkerThread &&
+                  canCreateRuns && (
+                    <BotHandoff key={threadId} messagesRef={messagesRef} />
+                  )}
                 <ExportTrigger threadId={threadId} />
                 <ThreadExtensionActions threadId={threadId} />
                 <ArtifactTrigger />
               </div>
             </header>
             <main className="flex min-h-0 max-w-full grow flex-col">
-              <div className="flex min-h-0 flex-1 justify-center">
+              <div
+                ref={messagesRef}
+                className="flex min-h-0 flex-1 justify-center"
+              >
                 <MessageList
                   activeRunId={activeRunId}
                   activeRunStartedAt={activeRunStartedAt}

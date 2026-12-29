@@ -1,6 +1,7 @@
 import {
   BlocksIcon,
   BotIcon,
+  BotMessageSquare,
   CalendarClock,
   ChartColumn,
   MessageSquarePlus,
@@ -83,6 +84,22 @@ export const NAV_ITEMS: readonly NavItemDefinition[] = [
       href: "/workspace/chats",
       matches: (pathname) => pathname === "/workspace/chats",
     },
+  },
+  {
+    key: "bots",
+    configurable: true,
+    defaultGroup: "primary",
+    order: 15,
+    label: (t) => t.bots.title,
+    icon: BotMessageSquare,
+    target: {
+      kind: "link",
+      href: "/workspace/bots",
+      matches: (pathname) =>
+        pathname === "/workspace/bots" ||
+        pathname.startsWith("/workspace/bots/"),
+    },
+    isEnabled: (ctx) => ctx.botsEnabled === true,
   },
   {
     key: "agents",

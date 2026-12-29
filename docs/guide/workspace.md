@@ -139,6 +139,62 @@ If a background worker’s authorization expires, select **Renew authorization**
 in its panel or full conversation to resume sending messages and replying to
 requests.
 
+## Local Bots preview
+
+The **Bots** sidebar entry opens `/workspace/bots` alongside **Chats**. Each Bot has a separate conversation, memory and files in an external Bot Host. Creating a Bot does not create a regular Thread or change an existing one. This preview is off by default; it requires the companion Bot Host with workspace support, not just the DeerFlow Gateway.
+
+Use this local mode only in a trusted, single-user development environment with synthetic data. The desk has no account authentication here. Do not enable it for a shared service or expose it through a tunnel; for signed-in accounts use [Bots for signed-in accounts](#bots-for-signed-in-accounts). It accepts one configured workspace origin; every page at that origin can access the local Bot catalog. The browser talks directly to the desk without sending Gateway credentials.
+
+1. In an already configured [Bot Host checkout](https://github.com/YukoOshima/deerflow-bot-host), start `.venv/bin/python host.py --backend process serve`. In another terminal in the same directory, run `.venv/bin/python desk.py --port 8787 --workspace-origin http://localhost:2026`. Both commands must use the same state directory.
+2. For a local DeerFlow development stack already running in single-user mode (`DEER_FLOW_AUTH_DISABLED=1`), set `NEXT_PUBLIC_BOT_DESK_PORT=8787` before starting the frontend. Restart it after changing the port. In this mode the entry is unavailable on static sites, in authenticated workspaces and on non-loopback hosts.
+3. Open `http://localhost:2026/workspace/bots`. Match the origin exactly: localhost and 127.0.0.1 are different. Choose **Create Bot**, enter a name and optional instructions, then send the first message to wake the Bot. Use **All Bots** to switch and **Chats** to return to regular Threads.
+
+### Bots for signed-in accounts
+
+With authentication enabled, Bot Host can run in owner mode. Each Bot then belongs to one DeerFlow account, and nobody else can see or use it, including administrators. The operator starts both Bot Host processes with `--owner-gateway`, enrolls each account with a personal access token, and sets `DEER_FLOW_INTERNAL_BOT_DESK_URL` (for example `http://127.0.0.1:8787`) for the frontend at build time and at run time. The complete steps, the limits and the IM adapter interface are in `OWNER.md` of the Bot Host checkout.
+
+The workspace reaches the desk through `/bot-desk/` on its own origin, and the desk verifies the session with the Gateway on every request. Bot Host also verifies the owner before a Bot wakes and every 30 seconds while it is awake. If the account is disabled, the token is revoked or the Gateway cannot answer, live replies stop and the Bot is paused. Messages stay queued and run after the operator renews the authorization. An interrupted turn starts again, so its tools can run twice. The DeerFlow catalog below is not available in this mode.
+
+If your session ends or the account in this browser changes, the workspace hides your Bots, their settings and their conversations at the next request the desk refuses, and it discards unsent drafts. They stay hidden while Bot Host is unreachable, and return only after the desk verifies the same account again. An account that is not enrolled can open the page, but a refused **Create Bot** request also hides the page and discards the draft, because the desk gives the same answer when the account has changed. The message asks you to sign in again or have the operator enroll the account. Choose **Retry** to check access again. If the workspace opened while the Gateway was offline, **Bots** appears once the Gateway confirms your account.
+
+Choose a preset avatar or upload a JPEG, PNG or WebP up to 5 MB. The browser crops a square 96 px JPEG before saving. **Host default** uses the operator's model when configured, otherwise the offline demo. The demo echoes text and accepts commands like `remember cedar` and `recall`. Only a real model interprets instructions and the built-in summarization, translation and planning prompts. Keep secrets out of instructions.
+
+### Live Bot replies
+
+Sending a message queues it once. After the Bot starts its Run, the workspace joins that Run to show live assistant text. Switching back to Chats, opening another Bot or closing the tab disconnects the viewer without cancelling the work. Open the Bot again to see the latest history. A short reply may finish before the stream opens.
+
+If streaming is interrupted, the workspace keeps the last preview visible and tries to rejoin the same Run up to three times. Replayed text replaces the preview only after the same message ID and the full visible prefix match. If the beginning of a long reply is no longer available, the workspace shows new text below a partial-reply notice and keeps earlier fragments separate. If another reconnect skips more text, those fragments remain visible until the saved reply arrives. After 15 seconds of stable streaming, the next interruption gets a fresh set of retries. The workspace keeps checking for a saved reply and never resends the message. The saved reply replaces the preview when complete. Scroll up to pause automatic scrolling and return to the bottom to resume it.
+
+### Bot Items
+
+Open **Items** above a Bot conversation to see the durable work records of that Bot. Opening the section sends nothing. Choose **Wake Bot and load Items** to read them: Bot Host keeps no copy, so every listing or change wakes a sleeping Bot and can wait behind a running turn. The workspace never loads Items on a timer, on focus, after a reconnect or when you return to the page.
+
+The list shows the Items that need you with their question, the other open Items and the ones that closed last. You can create an Item and move it to another state. Moving it to **Needs you** requires a question. Closing an Item as done or canceled asks for a confirmation, because it cannot be opened again. Bot Host accepts at most 100 open Items and three that need you. Answer a question in the chat and then move the Item: a chat reply does not move it, and an Item does not send a message.
+
+Each move names the revision on screen. If the Item changed elsewhere, the Bot refuses the move, and the workspace reloads the list and leaves the decision to you. If a result is not confirmed, the change may already be saved. **Retry this change** repeats exactly the same request, which the Bot applies at most once. Nothing is repeated without that click. **Stop retrying** gives up the request. Then reload the Items to see whether it was saved before you make the change again.
+
+The Items, drafts and unconfirmed changes on screen are discarded when you sign out, switch the account or the Bot, open the settings, or when the settings, registration or owner authorization of the Bot change. The page does not send a discarded change again, but a request that already reached Bot Host can still finish there. Load the Items again to check. Items need a Bot Host and desk with the Item API, and a rebuilt image for cloud units.
+
+### Connect the DeerFlow catalog
+
+Start the matching Bot Host with `BOT_DEERFLOW_ROOT=/absolute/path/to/deer-flow` before the host command in step 1. Use the same trusted checkout, local data directory and operator environment as the single-user Gateway, with authorization disabled. The process and local container backends support this integration; Kubernetes does not. Without this setting, built-in choices still work.
+
+- **Models** lists configured and enabled managed profiles by name. Selecting one pins that profile, rather than changing the classic chat default. The host runs the native model client; provider credentials are not copied into the Bot. Models without incremental output return a completed reply.
+- **Skills** searches installed and enabled skills. Install or enable skills in Capability Center before selecting them. Only selected Markdown instructions are loaded (60 KiB total), not scripts, attachments or secret-dependent skills. A real model is needed to interpret them.
+- **MCP** lists tools from servers explicitly approved by the operator, for example `BOT_MCP_SERVERS=docs,search`. Configure these servers in the shared DeerFlow configuration, then restart Bot Host. Only trusted HTTP/SSE servers with read-only tools are supported. A read-only hint is a server declaration, not proof of safety. Do not approve an untrusted server. Local commands, OAuth and write tools are not enabled through this picker.
+
+Refresh settings after catalog changes. If a catalog fails to load, the editor keeps its unverified selections and excludes them from bulk removal. Retry to verify them, or explicitly remove an unverified selection before saving. If an MCP server fails discovery or its configuration changes (including header rotation), restart Bot Host with the updated configuration to refresh its tools. Replace or remove confirmed missing selections before saving. Changes take effect on the next boot. Personality revisions remain in local control storage until the Bot is deleted.
+
+In an existing chat, select a visible passage and choose **Hand off to Bot**. A selection inside one plain text fragment can prefill the draft. For longer selections, links or mixed formatting, paste the excerpt manually. Review the destination and text before sending. This adds one message to the selected Bot's conversation. It does not move the Thread or automatically copy history, files or future messages.
+
+Review file, memory, external write and shell permissions separately. Skills never grant tools. External writes still require a host grant. Shell access can read and modify sandbox files independently of file tools. New Bots leave shell and external writes off. Older Bots keep their original access until edited.
+
+If a turn blocks the queue, wait for the host to confirm that the Bot has stopped. You can then change an unavailable model or remove a missing skill in **Bot settings**. Review any tool side effects before confirming a retry: the same message starts a new attempt and tools may run twice. Later messages keep their order. If retry is unavailable, ask the host operator to verify shutdown and storage ownership.
+
+Open **Bot settings** in a conversation. Save after the Bot finishes its queue and sleeps; changes apply on its next wake. The desk shows the last 50 turns. **Delete Bot** requires confirmation, stops the Bot and starts permanent cleanup. A deleting Bot cannot chat or be edited. If cleanup is blocked, check the host and retry deletion from the Bot list. If any request is not confirmed, check **All Bots** before submitting again.
+
+Each settings page edits the version it opened, including the model, skills, tool permissions and avatar. If another tab or the host operator saves first, or the Bot is deleted and registered again under the same name, your draft cannot be saved, even if the settings have since returned to the same values. This keeps an old page from restoring a tool permission that someone revoked. The draft stays on screen so that you can copy text from it. Choose **Discard draft and load current settings** to continue. The notice can also appear after a save whose confirmation was lost; loading the current settings shows whether it took effect. Update Bot Host, its desk and the workspace together: the workspace does not save settings through a desk that reports no version, and Bot Host refuses a desk update without one. Commands of the host operator do not need a version.
+
 ## Customize the sidebar menu
 
 Open the **More** entry in the sidebar and choose **Customize menu**. Drag the

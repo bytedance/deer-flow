@@ -6,6 +6,7 @@ import {
   RunsClient,
 } from "@langchain/langgraph-sdk/client";
 
+import { isOwnerDesk, postToDesk } from "../bots/api";
 import { getLangGraphBaseURL } from "../config";
 import { isHiddenFromUIMessage } from "../messages/utils";
 import { isStaticWebsiteOnly } from "../static-mode";
@@ -503,6 +504,21 @@ class StreamRecoveryClient extends RunsClient {
   }
 }
 
+async function fetchWithoutAbortRetries(
+  ...args: Parameters<typeof fetch>
+): Promise<Response> {
+  try {
+    return await fetch(...args);
+  } catch (error) {
+    const stopsRetries =
+      error instanceof Error && error.message.startsWith("AbortError");
+    if (args[1]?.signal?.aborted && !stopsRetries) {
+      throw new DOMException("AbortError", "AbortError");
+    }
+    throw error;
+  }
+}
+
 function createCompatibleClient(isMock?: boolean): LangGraphClient {
   if (isStaticWebsiteOnly()) {
     return createStaticClient();
@@ -511,6 +527,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
+    callerOptions: { fetch: fetchWithoutAbortRetries },
     onRequest: withGatewaySession,
   });
 
@@ -520,7 +537,10 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   // GETs, which must retain normal HTTP retries (including transient 5xx).
   // Those GETs arrive already prepared by ``withGatewaySession`` below, so the
   // recovery client needs no hook of its own.
-  const streamRecoveryClient = new StreamRecoveryClient({ apiUrl });
+  const streamRecoveryClient = new StreamRecoveryClient({
+    apiUrl,
+    callerOptions: { fetch: fetchWithoutAbortRetries },
+  });
   const runCreationClient = new RunsClient({
     apiUrl,
     callerOptions: {
@@ -642,6 +662,7 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
           }),
       }),
     });
+    reconnectSignal?.throwIfAborted();
   } as typeof client.runs.joinStream;
 
   return client;
@@ -686,13 +707,66 @@ function createStaticClient(): LangGraphClient {
   return client as LangGraphClient<AgentThreadState>;
 }
 
+export type ChatTransportScope =
+  | { kind: "classic"; isMock?: boolean }
+  | {
+      kind: "bot";
+      apiUrl: string;
+      bot: string;
+      route: string;
+      seq: number;
+      runId: string;
+    };
+
+function createBotClient({
+  apiUrl,
+  bot,
+  route,
+  seq,
+  runId,
+}: Extract<ChatTransportScope, { kind: "bot" }>): LangGraphClient {
+  const target = new URL(`${apiUrl}/threads/bot-${bot}/runs/${runId}/stream`);
+  const allowed =
+    isOwnerDesk(apiUrl) ||
+    (target.origin === apiUrl &&
+      target.hostname === "127.0.0.1" &&
+      target.protocol === "http:");
+  return new LangGraphClient({
+    apiUrl,
+    apiKey: null,
+    callerOptions: {
+      maxRetries: 0,
+      async fetch(input, init) {
+        const url = new URL(String(input));
+        if (
+          !allowed ||
+          init?.method !== "GET" ||
+          url.origin !== target.origin ||
+          url.pathname !== target.pathname
+        ) {
+          throw new Error("Only the assigned Bot Run may be joined");
+        }
+        return postToDesk(
+          apiUrl + "/stream",
+          { bot, route, seq, run_id: runId },
+          init.signal ?? undefined,
+        );
+      },
+    },
+  });
+}
+
 const _clients = new Map<string, LangGraphClient>();
-export function getAPIClient(isMock?: boolean): LangGraphClient {
+export function getAPIClient(
+  scope?: boolean | ChatTransportScope,
+): LangGraphClient {
+  if (typeof scope === "object" && scope.kind === "bot") {
+    return createBotClient(scope);
+  }
+  const isMock = typeof scope === "object" ? scope.isMock : scope;
   const cacheKey = isStaticWebsiteOnly()
     ? "static"
-    : isMock
-      ? "mock"
-      : "default";
+    : JSON.stringify(["classic", getLangGraphBaseURL(isMock), !!isMock]);
   let client = _clients.get(cacheKey);
 
   if (!client) {

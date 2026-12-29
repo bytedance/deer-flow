@@ -164,4 +164,13 @@ describe("auth routes without a session", () => {
     expect(replace).not.toHaveBeenCalled();
     expect(push).not.toHaveBeenCalled();
   });
+
+  it("states the reason above a usable form for a disabled account", async () => {
+    await renderAuthRoute({ tag: "account_disabled" }, <LoginPage />);
+
+    expect(screen.getByText(enUS.login.errors.account_disabled)).toBeTruthy();
+    expect(screen.getByLabelText(enUS.login.email)).toBeTruthy();
+    expect(redirect).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+  });
 });

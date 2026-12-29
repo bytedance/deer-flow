@@ -6,6 +6,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -40,7 +41,7 @@ type SidecarContextValue = {
   setSidecarThreadId: (threadId: string | null) => void;
   restoreSidecarThread: (options?: {
     force?: boolean;
-  }) => Promise<string | null>;
+  }) => Promise<string | null | undefined>;
   addContextToConversation: (context: SidecarContext) => void;
   clearConversationQuotes: (ids?: number[]) => void;
   clearActiveReferences: () => void;
@@ -96,8 +97,18 @@ export function SidecarProvider({
   const sidecarThreadIdRef = useRef<string | null>(null);
   const restoreRequestRef = useRef<{
     parentThreadId: string;
-    promise: Promise<string | null>;
+    promise: Promise<string | null | undefined>;
   } | null>(null);
+  const lookupAbortRef = useRef<AbortController | null>(null);
+
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      restoreRequestRef.current = null;
+    };
+  }, [parentThreadId]);
 
   const updateSidecarThreadId = useCallback((threadId: string | null) => {
     sidecarThreadIdRef.current = threadId;
@@ -139,14 +150,20 @@ export function SidecarProvider({
         return restoreRequest.promise;
       }
 
+      const signal = lookupAbortRef.current?.signal;
+      const parentWasLeft = () =>
+        signal?.aborted === true ||
+        parentThreadIdRef.current !== parentThreadId;
+
       const promise = findLatestSidecarThread({
         parentThreadId,
         isMock,
+        signal,
       })
         .then((thread) => {
           const threadId = thread?.thread_id ?? null;
-          if (parentThreadIdRef.current !== parentThreadId) {
-            return null;
+          if (parentWasLeft()) {
+            return undefined;
           }
           // Reconcile the cache with the backend: adopt a freshly found
           // thread, and on a forced refresh clear a stale id when the backend
@@ -160,7 +177,7 @@ export function SidecarProvider({
           }
           return threadId;
         })
-        .catch(() => null)
+        .catch(() => (parentWasLeft() ? undefined : null))
         .finally(() => {
           if (restoreRequestRef.current?.promise === promise) {
             restoreRequestRef.current = null;

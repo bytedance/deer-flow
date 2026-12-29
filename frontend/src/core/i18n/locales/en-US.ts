@@ -61,6 +61,191 @@ export const enUS: Translations = {
     previewLimited:
       "Preview shows the first 512 KiB. Download for the complete file.",
   },
+  bots: {
+    items: "Items",
+    itemsWake:
+      "Items are this Bot's work records. Loading or changing them wakes a sleeping Bot. This page never loads them on its own.",
+    itemsLoad: "Wake Bot and load Items",
+    itemsReload: "Reload Items",
+    itemsBusy: "Waiting for the Bot… This can take up to a minute.",
+    itemsEmpty: "No Items yet. Enter a title to create one.",
+    itemsAsked: "Needs you",
+    itemsOpen: "Open",
+    itemsClosed: "Recently closed",
+    itemsVersionMissing:
+      "This Bot Host does not support Items here. Update and restart Bot Host and its desk.",
+    itemsUnavailable:
+      "Could not load Items. The Bot may be busy or unable to start, or Bot Host may need an update.",
+    itemsOutdated: "Could not reload Items. This list may be out of date.",
+    itemsChanged:
+      "This Bot's settings, registration or authorization changed, so its Items were closed here. Nothing was sent again. A change that was not confirmed may already be saved. Load the Items to check.",
+    itemsOwner:
+      "Bot Host could not verify the owner of this Bot, so its Items are hidden. A change that was not confirmed may already be saved. Ask the operator to check the authorization.",
+    itemTitle: "New Item",
+    itemCreate: "Create Item",
+    itemPrompt: "Question for you",
+    itemAsk: "Save question",
+    itemAnswerHint:
+      "Reply in the chat if the Bot needs your answer, then move this Item. A chat reply does not move it.",
+    itemFinal: "A closed Item cannot be opened again.",
+    itemKeep: "Keep open",
+    itemConfirm: "Confirm",
+    itemRefused:
+      "The Bot refused this change and saved nothing. Check the Items, then decide again.",
+    itemReason: "Reason",
+    itemUnknown:
+      "This change was not confirmed and may already be saved. Retry repeats the same request and cannot apply it twice.",
+    itemUnsent:
+      "The Bot could not take this change now, and nothing was saved. You can retry the same request.",
+    itemRetry: "Retry this change",
+    itemDismiss: "Stop retrying",
+    itemStates: {
+      planned: "Planned",
+      in_progress: "In progress",
+      waiting: "Waiting",
+      needs_you: "Needs you",
+      done: "Done",
+      canceled: "Canceled",
+    },
+    itemMoves: {
+      in_progress: "Start or resume",
+      waiting: "Set to waiting",
+      needs_you: "Needs me…",
+      done: "Mark done…",
+      canceled: "Cancel Item…",
+    },
+    handoffRejected:
+      "Bot Host rejected this attempt. Check the destination and its conversation before sending again.",
+    blockedEditable:
+      "The Bot has stopped after an error. Save any fixes here, then retry the queue from the conversation.",
+    retryBot: "Retry queue",
+    retryWarning:
+      "Retrying may run tools twice. Check for completed actions and fix the cause before continuing.",
+    retryConfirm: "Confirm retry",
+    retryUnknown:
+      "Could not confirm the retry. Check Bot Host and the queue before trying again.",
+    retryAccepted: "Bot Host accepted the retry. Check the queue status.",
+    handoff: "Hand off to Bot",
+    handoffScope:
+      "Select a passage in a chat message before opening this dialog, or paste text here. Only the excerpt you confirm goes to the Bot as a new message. Your chat stays unchanged.",
+    handoffTarget: "Destination Bot",
+    chooseTarget: "Choose a Bot…",
+    handoffExcerpt: "Plain text excerpt",
+    handoffLimit: "Shorten the excerpt to 1,500 characters or fewer.",
+    handoffEmpty: "No Bots are available. Create a Bot or check its status.",
+    handoffReview: "Preview handoff",
+    handoffBack: "Edit excerpt",
+    handoffSend: "Confirm and send",
+    handoffPending: "Sending…",
+    handoffChanged:
+      "The destination is no longer available or has changed. Close and select it again.",
+    handoffUnknown:
+      "Delivery is uncertain. Retry here with the same message ID, or check the Bot conversation before sending again.",
+    handoffDone: "Message queued for this Bot.",
+    handoffClose: "Close",
+    tooMany: "Choose up to 64 skills and 64 MCP tools per Bot.",
+    deerflowModels: "DeerFlow models",
+    searchModels: "Search models…",
+    marketplace: "DeerFlow skills",
+    marketHint:
+      "Only enabled skills are listed. Bots use SKILL.md instructions, not bundled scripts.",
+    marketLink: "Manage skills",
+    mcp: "MCP tools",
+    mcpHint:
+      "Choose individual read-only tools from servers approved by the host. Restart Bot Host after changing models or MCP settings.",
+    mcpLink: "Manage MCP servers",
+    searchMcp: "Search servers or tools…",
+    notOffered: "No entries available. Check the Bot Host configuration.",
+    missingChoice:
+      "Replace the unavailable model or remove unavailable selections before saving.",
+    discardMissing: "Remove unavailable selections",
+    catalogUnavailable: "Could not load all entries. Retry these catalogs",
+    unverifiedChoices:
+      "Retry, replace or remove unverified selections before saving",
+    removeUnverified: "Remove unverified selection",
+    edit: "Bot settings",
+    save: "Save changes",
+    saving: "Saving…",
+    saveFailed:
+      "Could not confirm changes. Check the Bot status and settings before retrying.",
+    profileChanged:
+      "These settings changed after you opened them, so your draft cannot be saved. Copy any text you want to keep, then load the current settings.",
+    reloadProfile: "Discard draft and load current settings",
+    versionMissing:
+      "This Bot Host cannot detect changes made elsewhere, so settings cannot be saved. Update and restart Bot Host and its desk.",
+    sleepFirst:
+      "Settings can be saved once the Bot finishes its queue and goes to sleep.",
+    avatar: "Avatar",
+    upload: "Upload image",
+    avatarError: "Choose a JPEG, PNG or WebP image up to 5 MB.",
+    model: "Model",
+    automatic: "Host default",
+    fixture: "Offline demo",
+    unavailable: "Unavailable",
+    skills: "Built-in skills",
+    skillHint:
+      "Add instructions to the model without granting tools. The offline demo does not interpret them.",
+    summarize: "Summarization",
+    translate: "Translation",
+    plan: "Task planning",
+    tools: "Tool permissions",
+    toolHint:
+      "Enable only what this Bot needs. External writes also require a host grant.",
+    read_file: "Read files",
+    write_file: "Write files",
+    memory_add: "Save memories",
+    memory_search: "Search memories",
+    external_write: "Write to external services",
+    bash: "Run shell commands",
+    remove: "Delete Bot",
+    confirm: "Permanently delete",
+    cancel: "Cancel",
+    warning:
+      "This stops the Bot and deletes its messages, files, memory and settings. This cannot be undone.",
+    deleting: "Deleting…",
+    cleanupFailed:
+      "Cleanup is incomplete. Check Bot Host, then retry deletion.",
+    deleteFailed: "Deletion not confirmed. Check the Bot list before retrying.",
+    title: "Bots",
+    create: "Create Bot",
+    name: "Bot name",
+    example: "Research assistant",
+    instructions: "Instructions",
+    hint: "Describe what this Bot does and how it should respond…",
+    intro:
+      "Each Bot has its own conversation, memory and files, separate from regular chats.",
+    local: "Local Bot Host · Single-user preview",
+    ownerDesk: "Bot Host · Private to your account",
+    denied:
+      "Your session ended or your account changed. Reload the page and sign in again.",
+    notEnrolled:
+      "If you are signed in to the right account, ask the operator to enroll it on Bot Host.",
+    held: "This Bot is paused because Bot Host cannot verify its owner. Your messages stay queued. Ask the operator to renew the authorization.",
+    privacy:
+      "Instructions are saved on the Bot Host and sent to the model. Do not include secrets.",
+    disabled:
+      "Bots are not enabled in this workspace. Ask the operator to connect Bot Host.",
+    offline:
+      "Cannot reach Bot Host. Check the local service and allowed workspace origin.",
+    retry: "Retry",
+    missing: "This Bot is no longer available.",
+    failed: "Creation not confirmed. Check your Bots before trying again.",
+    sendFailed:
+      "Delivery not confirmed. Retry the same message to check its receipt.",
+    back: "All Bots",
+    message: "Message this Bot…",
+    send: "Send",
+    waiting: "Waiting for a reply…",
+    partialReply:
+      "Showing the latest part. The full reply will appear when saved.",
+    empty: "Send a message to start this Bot.",
+    blocked:
+      "This Bot is paused by an error. Check Bot Host before continuing.",
+    sleeping: "Sleeping",
+    active: "Active",
+    history: "Latest 50 messages",
+    creating: "Creating…",
+  },
   usage: {
     title: "Token usage",
     description: "View input, output and cache-hit token usage.",
