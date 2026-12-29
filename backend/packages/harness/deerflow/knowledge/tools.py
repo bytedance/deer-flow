@@ -34,11 +34,14 @@ def _execution_agent_name(context: Mapping, config: object = None) -> str:
 
 
 def _http_status_artifact(exc: BaseException) -> dict[str, dict[str, int]] | None:
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-    if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
-        return {"deerflow_http_response": {"status_code": int(status)}}
+    try:
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
+            return {"deerflow_http_response": {"status_code": int(status)}}
+    except Exception:
+        return None
     return None
 
 

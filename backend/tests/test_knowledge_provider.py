@@ -13,6 +13,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from app.gateway.knowledge_scope_admission import admit_message_knowledge_scope
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.config.app_config import AppConfig
 from deerflow.config.tool_config import ToolConfig
@@ -560,6 +561,64 @@ async def test_knowledge_search_does_not_infer_http_status(caplog, exception_typ
     message = await _invoke_knowledge_tool(tool, config, caplog)
     retrieve.assert_awaited_once()
     _assert_knowledge_error(message, caplog, permission_denied=exception_type is PermissionError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["status_code", "response", "response_status_code", "int_conversion"])
+async def test_all_generic_tools_preserve_redaction_when_status_lookup_raises(failing_knowledge_tool, caplog, failure_point):
+    tool, config, retrieve = failing_knowledge_tool
+
+    class _ExplodingStatus(int):
+        def __int__(self) -> int:
+            raise ValueError("getter-secret-detail")
+
+    class _ExplodingResponse:
+        @property
+        def status_code(self):
+            raise ValueError("getter-secret-detail")
+
+    if failure_point == "status_code":
+
+        class _ProviderError(RuntimeError):
+            @property
+            def status_code(self):
+                raise ValueError("getter-secret-detail")
+
+        exc = _ProviderError("private provider details secret-token")
+    elif failure_point == "response":
+
+        class _ProviderError(RuntimeError):
+            @property
+            def response(self):
+                raise ValueError("getter-secret-detail")
+
+        exc = _ProviderError("private provider details secret-token")
+    elif failure_point == "response_status_code":
+        exc = RuntimeError("private provider details secret-token")
+        exc.response = _ExplodingResponse()
+    else:
+        exc = RuntimeError("private provider details secret-token")
+        exc.status_code = _ExplodingStatus(429)
+
+    retrieve.side_effect = exc
+    builder = StateGraph(MessagesState, context_schema=dict)
+    builder.add_node("tools", ToolNode([tool], handle_tool_errors=False, awrap_tool_call=ToolErrorHandlingMiddleware().awrap_tool_call))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    call = ToolCall(name=tool.name, args={"query": "q"}, id="lookup", type="tool_call")
+    with caplog.at_level(logging.WARNING, logger="deerflow"):
+        result = await builder.compile().ainvoke({"messages": [AIMessage(content="", tool_calls=[call])]}, context={"app_config": config, "user_id": "alice"})
+
+    retrieve.assert_awaited_once()
+    message = result["messages"][-1]
+    assert isinstance(message, ToolMessage)
+    _assert_knowledge_error(message, caplog)
+    formatted_logs = "\n".join(logging.Formatter().format(record) for record in caplog.records if record.name.startswith("deerflow."))
+    assert "Tool execution failed" not in formatted_logs
+    for leaked in ("secret-token", "private provider details", "getter-secret-detail"):
+        assert leaked not in message.content
+        assert leaked not in json.dumps(serialize_channel_values_for_api({"messages": [message]}))
+        assert leaked not in formatted_logs
 
 
 @pytest.mark.asyncio
