@@ -70,10 +70,10 @@ _STALE_SENDING_TIMEOUT_SECONDS = 600
 _STOP_TIMEOUT_SECONDS = 5.0
 
 
-def _current_task_is_cancelling() -> bool:
-    """Awaiting a cancelled dependency also raises CancelledError, without cancelling its caller."""
+def _cancellation_count() -> int:
+    """Compare around each await because handled cancellations can leave a nonzero count."""
     task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
+    return task.cancelling() if task is not None else 0
 
 
 class NotificationDeliveryWorker:
@@ -125,6 +125,7 @@ class NotificationDeliveryWorker:
             self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
+        cancellations_before = _cancellation_count()
         async with self._lifecycle_lock:
             task = self._task
             if task is None:
@@ -141,7 +142,7 @@ class NotificationDeliveryWorker:
                     task.cancel()
                     await task
             except asyncio.CancelledError:
-                if _current_task_is_cancelling():
+                if _cancellation_count() > cancellations_before:
                     raise
             finally:
                 if self._task is task:
@@ -156,10 +157,11 @@ class NotificationDeliveryWorker:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size, exclude_providers=excluded)
         remaining = iter(rows)
         for row in remaining:
+            cancellations_before = _cancellation_count()
             try:
                 await self._deliver_isolated(row)
             except asyncio.CancelledError:
-                if not _current_task_is_cancelling():
+                if _cancellation_count() <= cancellations_before:
                     # A cancelled ACK leaves delivery uncertain. Let stale recovery
                     # handle this claim while we continue with the other rows.
                     logger.warning("Dependency cancelled during notification delivery %s; leaving claim for stale recovery", row.get("id"))
@@ -518,10 +520,11 @@ class NotificationDeliveryWorker:
 
     async def _run_loop(self) -> None:
         while not self._stop.is_set():
+            cancellations_before = _cancellation_count()
             try:
                 await self.run_once(now=datetime.now(UTC))
             except asyncio.CancelledError:
-                if _current_task_is_cancelling():
+                if _cancellation_count() > cancellations_before:
                     raise
                 logger.warning("Notification poll dependency was cancelled; retrying next interval")
             except Exception:
