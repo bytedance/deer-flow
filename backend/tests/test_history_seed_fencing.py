@@ -280,7 +280,6 @@ async def test_seed_lease_is_rechecked_after_metadata_lock_wait(seed_db, trigger
     async with db.manager.reserve_thread_operation("thread", kind=ThreadOperationKind.checkpoint_write, user_id="alice") as reservation:
         async with db.sf() as session, session.begin():
             await session.execute(update(RunProducerPolicyRow).values(strict=trigger_active))
-            await session.execute(update(RunRow).where(RunRow.run_id == reservation.run_id).values(lease_expires_at=datetime.now(UTC) + timedelta(seconds=3)))
         authority = producer.history_seed_authority(reservation, db.thread, seed_kind="checkpoint")
         actors = HistorySeedActors(db.uri, db.schema, {"authority": authority.to_storage(), "events": history()}, db.engine)
         try:
@@ -288,6 +287,10 @@ async def test_seed_lease_is_rechecked_after_metadata_lock_wait(seed_db, trigger
             holder.send("go")
             assert (await receive(holder))["stage"] == "metadata_held"
             seed, seed_pid = await actors.start("seed")
+            # Start the lease only once both processes are up, so it is still live
+            # when the seed reaches the metadata lock.
+            async with db.sf() as session, session.begin():
+                await session.execute(update(RunRow).where(RunRow.run_id == reservation.run_id).values(lease_expires_at=datetime.now(UTC) + timedelta(seconds=1)))
             seed.send("go")
             await actors.blocked(seed_pid, holder_pid)
             async with asyncio.timeout(8):

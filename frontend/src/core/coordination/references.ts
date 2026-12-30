@@ -80,6 +80,22 @@ export function readWorkerReferences(
 ): WorkerReference[] {
   const raw = additionalKwargs?.[WORKER_REFERENCES_KWARG];
   if (!Array.isArray(raw)) return [];
+  // Older messages already store display offsets. Shift only when the editor
+  // restores the original control text and the stored body is its suffix.
+  const control = additionalKwargs?.model_control as
+    | Record<string, unknown>
+    | undefined;
+  const offset = control?.worker_span_offset;
+  const body = control?.execution_text;
+  const restore =
+    control?.version === 1 &&
+    typeof offset === "number" &&
+    Number.isSafeInteger(offset) &&
+    offset > 0 &&
+    text !== undefined &&
+    text === control.original_text &&
+    typeof body === "string" &&
+    text.trimEnd().slice(offset) === body;
   const seen = new Set<string>();
   const references: WorkerReference[] = [];
   for (const entry of raw) {
@@ -98,7 +114,7 @@ export function readWorkerReferences(
       continue;
     seen.add(task_id);
     const label = typeof title === "string" ? title : "";
-    const spans = readMentionSpans(mention_spans, text, label);
+    const spans = readMentionSpans(mention_spans, restore ? body : text, label);
     references.push({
       taskId: task_id,
       title: label,
@@ -109,7 +125,9 @@ export function readWorkerReferences(
     });
     if (references.length === MAX_WORKER_REFERENCES) break;
   }
-  return references;
+  return restore
+    ? shiftWorkerReferenceSpans(references, text, offset)
+    : references;
 }
 
 function readMentionSpans(
@@ -170,13 +188,14 @@ function overlaps(span: WorkerMentionSpan, other: WorkerMentionSpan) {
   return span.start < other.end && other.start < span.end;
 }
 
+const continuesLabel = /^[\p{L}\p{M}\p{N}_-]/u;
+
 function scanMentions(text: string, titles: readonly string[]) {
   const labels = [...new Set(titles)]
     .filter(Boolean)
     .sort((a, b) => b.length - a.length)
     .map((title) => ({ title, label: `@${title}` }));
   const matches = new Map<string, WorkerMentionSpan[]>();
-  const continuesLabel = /^[\p{L}\p{M}\p{N}_-]/u;
   let cursor = 0;
   for (const match of text.matchAll(/(?:^|[\s（(，,。:：])([*_~`]*)@/gu)) {
     const start = match.index + match[0].length - 1;
@@ -228,6 +247,7 @@ type WorkerReferenceEditSnapshot = {
 
 export type WorkerReferenceEdit = WorkerReferenceEditSnapshot & {
   text: string;
+  labels: readonly string[];
   detachedTaskIds: Set<string>;
   explicitlyRemovedTaskIds: Set<string>;
   history: Map<string, WorkerReferenceEditSnapshot>;
@@ -247,9 +267,27 @@ function rememberWorkerReferenceEdit(
   return { ...state, history };
 }
 
+function otherMentionLabels(additionalKwargs?: Record<string, unknown>) {
+  const labels = new Set<string>();
+  const skills = additionalKwargs?.skill_references;
+  const mentions = additionalKwargs?.extension_mentions;
+  if (Array.isArray(skills)) {
+    for (const name of skills) {
+      if (typeof name === "string") labels.add(name);
+    }
+  }
+  if (Array.isArray(mentions)) {
+    for (const mention of mentions) {
+      if (typeof mention?.label === "string") labels.add(mention.label);
+    }
+  }
+  return labels;
+}
+
 export function startWorkerReferenceEdit(
   text: string,
   original: readonly WorkerReference[],
+  additionalKwargs?: Record<string, unknown>,
 ): WorkerReferenceEdit {
   const valid = original.map((ref) =>
     withMentionSpans(ref, readMentionSpans(ref.mentionSpans, text, ref.title)),
@@ -268,25 +306,36 @@ export function startWorkerReferenceEdit(
     }
     maxEnd = Math.max(maxEnd, span.end);
   }
-  const matches = scanMentions(
-    text,
-    original.map((ref) => ref.title),
+  const known = valid.map((ref) =>
+    withMentionSpans(
+      ref,
+      (ref.mentionSpans ?? []).filter((span) => exclusive.has(span)),
+    ),
   );
+  const otherLabels = otherMentionLabels(additionalKwargs);
+  const labels = original.map((ref) => ref.title);
+  // A longer member label must not hide an authored worker from reselection.
+  for (const label of otherLabels) {
+    const competing = known.filter(
+      ({ title }) =>
+        title &&
+        label.startsWith(title) &&
+        !continuesLabel.test(label.slice(title.length)),
+    );
+    if (competing.length && competing.every((ref) => !ref.mentionSpans))
+      labels.push(label);
+  }
+  const matches = scanMentions(text, labels);
   const references: WorkerReference[] = [];
   const ambiguous: WorkerReference[] = [];
   const detachedTaskIds = new Set<string>();
-  for (const [title, group] of groupWorkers(valid)) {
-    const known = group.map((ref) =>
-      withMentionSpans(
-        ref,
-        (ref.mentionSpans ?? []).filter((span) => exclusive.has(span)),
-      ),
-    );
-    const placed = known.filter((ref) => ref.mentionSpans);
-    const unplaced = known.filter((ref) => !ref.mentionSpans);
-    const free = unclaimedSpans(matches.get(title) ?? [], placed);
+  for (const [title, group] of groupWorkers(known)) {
+    const placed = group.filter((ref) => ref.mentionSpans);
+    const unplaced = group.filter((ref) => !ref.mentionSpans);
+    const free = unclaimedSpans(matches.get(title) ?? [], known);
     references.push(...placed);
-    if (unplaced.length === 1 && free.length) {
+    // A legacy ID alone does not identify which repeated label was selected.
+    if (unplaced.length === 1 && free.length === 1 && !otherLabels.has(title)) {
       references.push(withMentionSpans(unplaced[0]!, free));
     } else if (free.length && free.length < unplaced.length) {
       ambiguous.push(...unplaced);
@@ -299,6 +348,7 @@ export function startWorkerReferenceEdit(
   }
   return {
     text,
+    labels,
     references,
     ambiguous,
     detachedTaskIds,
@@ -341,10 +391,9 @@ export function updateWorkerReferenceEdit(
       ambiguous: previous.ambiguous.filter(stillSelected),
     };
   }
-  const titles = original.map((ref) => ref.title);
   const before = state.text;
-  const oldMatches = scanMentions(before, titles);
-  const matches = scanMentions(text, titles);
+  const oldMatches = scanMentions(before, state.labels);
+  const matches = scanMentions(text, state.labels);
   const { prefix, suffix, limit } = unchangedEdges(before, text);
   const delta = text.length - before.length;
   const references: WorkerReference[] = [];
@@ -424,11 +473,11 @@ export function updateWorkerReferenceEdit(
         ...missing.filter((ref) => state.detachedTaskIds.has(ref.taskId)),
       );
     } else if (free.length && missing.length) {
-      const competingMatches =
-        hadSpans &&
-        (group.length > 1 ||
+      const competingMatches = hadSpans
+        ? group.length > 1 ||
           free.length > 1 ||
-          unclaimedSpans(previous, state.references).length > 0);
+          unclaimedSpans(previous, state.references).length > 0
+        : current.length < previous.length;
       if (pending || free.length < missing.length || competingMatches) {
         ambiguous.push(...missing);
       } else if (hadSpans) {
@@ -449,8 +498,7 @@ export function selectableWorkerReferences(
   span?: WorkerMentionSpan;
   occurrence?: number;
 }[] {
-  const titles = original.map((ref) => ref.title);
-  const matches = scanMentions(state.text, titles);
+  const matches = scanMentions(state.text, state.labels);
   return original.flatMap((reference) => {
     if (state.references.some((ref) => ref.taskId === reference.taskId))
       return [];

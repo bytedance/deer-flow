@@ -40,6 +40,18 @@ _executor_mock.get_background_task_result = MagicMock()
 sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
+@pytest.fixture(autouse=True)
+def _defer_terminal_cycle_collection():
+    """Keep the Gateway's periodic full ``gc.collect()`` out of unrelated tests.
+
+    It exists to bound a long-lived Gateway's heap. Here it walks every imported
+    test module after whichever run finishes ten seconds after the last pass.
+    """
+    worker = sys.modules.get("deerflow.runtime.runs.worker")
+    if worker is not None:
+        worker._TERMINAL_CYCLE_COLLECTION_INTERVAL_SECONDS = 86400.0
+
+
 @pytest.fixture
 def run_lease_clock(monkeypatch):
     """Control run and lease timestamps without changing SQLite or PostgreSQL server time."""
@@ -126,6 +138,37 @@ def provisioner_module():
             sys.modules.pop(spec.name, None)
         else:
             sys.modules[spec.name] = previous_module
+
+
+@pytest.fixture
+def provisioner_kubernetes(monkeypatch, provisioner_module):
+    """Exercise the real Kubernetes SDK with an offline HTTP transport."""
+    import json
+    from urllib.parse import urlsplit
+
+    import urllib3
+
+    configuration = provisioner_module.k8s_client.Configuration()
+    configuration.host = "http://kubernetes.test"
+    configuration.proxy = None
+    with provisioner_module.k8s_client.ApiClient(configuration) as api_client:
+        state = SimpleNamespace(module=provisioner_module, api_client=api_client, calls=[], dispatch=None)
+
+        def request(method, url, *, body=None, **kwargs):
+            path = urlsplit(url).path
+            payload = json.loads(body) if body else None
+            state.calls.append((method, path, payload))
+            assert state.dispatch is not None
+            status, response = state.dispatch(method, path, payload)
+            return urllib3.HTTPResponse(
+                status=status,
+                body=json.dumps(api_client.sanitize_for_serialization(response)).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+
+        monkeypatch.setattr(api_client.rest_client.pool_manager, "request", request)
+        monkeypatch.setattr(provisioner_module, "core_v1", provisioner_module.k8s_client.CoreV1Api(api_client))
+        yield state
 
 
 @pytest.fixture
@@ -293,6 +336,28 @@ def load_document_converter():
 
     yield load
     reset_loaded_extensions()
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """A POSIX file transport standing in for a remote snapshot sandbox.
+
+    Shared by the snapshot protocol suite and the extension agent-run suite,
+    so it lives here instead of either module importing the other's fixtures
+    (which breaks collection under --import-mode=importlib).
+    """
+    import subprocess
+
+    root = tmp_path / "remote"
+    root.mkdir()
+
+    def command(script, **kwargs):
+        # The transport is replaced, not the script executed in the sandbox.
+        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return SimpleNamespace(artifact_root=str(root), execute_command=command)
 
 
 @pytest.fixture(scope="session")

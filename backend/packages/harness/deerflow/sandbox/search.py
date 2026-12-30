@@ -103,6 +103,16 @@ class GrepMatch:
     line: str
 
 
+@dataclass
+class GrepCoverage:
+    """One local scan, including all mounts searched by the same call."""
+
+    files: int = 0
+    lines: int = 0
+    long_lines: int = 0
+    skipped_files: bool = False
+
+
 # ``should_ignore_name`` runs once per directory entry during glob/grep tree
 # walks, so we avoid ~50 ``fnmatch`` calls per name. Most ignore patterns are
 # literal names (O(1) set lookup after normcase); the few glob patterns are
@@ -527,6 +537,7 @@ def find_grep_matches(
     relative_prefix: str = "",
     user_data: bool = False,
     display_line: Callable[[str], str] | None = None,
+    coverage: GrepCoverage | None = None,
 ) -> tuple[list[GrepMatch], bool]:
     """Search text files under ``root``.
 
@@ -562,6 +573,8 @@ def find_grep_matches(
         # Entries may disappear or change type during enumeration or reading.
         if error.errno not in _GREP_RACE_ERRNOS:
             raise error
+        if coverage is not None:
+            coverage.skipped_files = True
 
     def candidate_files():
         if root_is_file:
@@ -584,6 +597,8 @@ def find_grep_matches(
 
         try:
             if not root_is_file and candidate_path.is_symlink():
+                if coverage is not None:
+                    coverage.skipped_files = True
                 continue
             file_path = candidate_path.resolve()
             if not root_is_file and not file_path.is_relative_to(root):
@@ -591,9 +606,9 @@ def find_grep_matches(
             file_stat = file_path.stat()
             if not stat.S_ISREG(file_stat.st_mode):
                 continue
-            if is_binary_file(file_path):
-                continue
-            if file_stat.st_size > size_limit and (not root_is_file or max_file_size is not None):
+            if is_binary_file(file_path) or (file_stat.st_size > size_limit and (not root_is_file or max_file_size is not None)):
+                if coverage is not None:
+                    coverage.skipped_files = True
                 continue
             # newline="\n" ends lines where LocalSandbox.read_file does, so a
             # hit's line_number is the start_line that reads it back; a bare
@@ -601,13 +616,17 @@ def find_grep_matches(
             # excludes LF. LocalSandbox also strips the CR in CRLF, so $ anchors
             # at the end of the line text for both line endings.
             with file_path.open(encoding="utf-8", errors="replace", newline="\n") as handle:
+                line_number = 0
                 for line_number, line in enumerate(handle, start=1):
                     if line.endswith("\r\n"):
                         line = line[:-2]
                     elif line.endswith("\n"):
                         line = line[:-1]
-                    if not literal and len(line) > _max_line_chars:
-                        continue
+                    if len(line) > _max_line_chars:
+                        if coverage is not None:
+                            coverage.long_lines += 1
+                        if not literal:
+                            continue
                     if matches_line(line):
                         matches.append(
                             GrepMatch(
@@ -619,6 +638,9 @@ def find_grep_matches(
                         if len(matches) >= max_results:
                             truncated = True
                             return matches, truncated
+                if coverage is not None:
+                    coverage.files += 1
+                    coverage.lines += line_number
         except OSError as exc:
             handle_search_error(exc)
 

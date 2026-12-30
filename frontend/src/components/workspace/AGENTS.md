@@ -1,7 +1,6 @@
 # Workspace components (`frontend/src/components/workspace/`)
 
-The signed-in workspace UI: sidebar, composer, artifact panel, settings dialogs,
-the Capability Center and plugin pages. Product contracts:
+The signed-in workspace UI. Product contracts:
 [capability center](../../../../docs/capability-center.md),
 [full-stack plugins](../../../../docs/full-stack-plugins.md#frontend-implementation-invariants).
 Message rendering rules are in the [frontend source guide](../../AGENTS.md).
@@ -17,9 +16,11 @@ pnpm catalog:sync   # after a change to the capability catalog
 
 ## Requests and dialogs
 
-- **A dialog aborts its requests when it closes**, and ignores a callback that
-  arrives for an earlier user, skill or thread. A late response must not write
-  into a dialog that now shows something else.
+- **`outcome_unknown` items stay unresolved, with no retry.** Localize status,
+  count and waiting follow-up; show errors and attempt IDs as plain text in
+  the result dialog.
+- **Dialogs abort requests on close.** Ignore callbacks for earlier users,
+  skills or threads so stale responses cannot overwrite current content.
 - **A write is never retried automatically.** Model import, plugin backend calls
   and deletion show the failure and let the user retry.
 - **A change to a connection's destination clears its credential draft.** A key

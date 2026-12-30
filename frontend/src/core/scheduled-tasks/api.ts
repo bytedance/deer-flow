@@ -83,6 +83,59 @@ export async function fetchScheduledTaskRuns(
   return response.json();
 }
 
+export type ScheduleTime = { run_at: string; local_time: string };
+
+/** Resolve one occurrence only. A preview never writes a task. */
+export async function previewScheduleTime(
+  input: { timezone: string } & (
+    | { time: string; stored?: string }
+    | { cron: string }
+  ),
+  signal: AbortSignal,
+): Promise<ScheduleTime> {
+  const cron = "cron" in input;
+  // On a zone switch the original cutoff can still be the displayed minute,
+  // including seconds or the later occurrence of a repeated hour.
+  if (!cron && input.stored) {
+    const stored = await previewScheduleTime(
+      { time: input.stored, timezone: input.timezone },
+      signal,
+    );
+    if (stored.local_time.slice(0, 16) === input.time) return stored;
+  }
+  const response = await fetch(
+    scheduledTasksUrl(cron ? "/preview-cron" : "/preview-time"),
+    {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify(
+        cron
+          ? { ...input, count: 1 }
+          : { timezone: input.timezone, time: input.time },
+      ),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    },
+  );
+  if (!response.ok) {
+    await throwGatewayApiError(response, "Failed to preview scheduled time");
+  }
+  const body: unknown = await response.json();
+  const time = cron
+    ? (body as { occurrences?: ScheduleTime[] })?.occurrences?.[0]
+    : (body as ScheduleTime);
+  if (
+    !time ||
+    typeof time.run_at !== "string" ||
+    typeof time.local_time !== "string" ||
+    !/(Z|\+00:00)$/.test(time.run_at) ||
+    !/(Z|[+-]\d\d:\d\d)$/.test(time.local_time) ||
+    Date.parse(time.run_at) !== Date.parse(time.local_time)
+  ) {
+    throw new Error("Invalid scheduled time preview");
+  }
+  return time;
+}
+
 export type ScheduledTaskPayload = {
   context_mode: "fresh_thread_per_run" | "reuse_thread";
   thread_id?: string | null;
@@ -93,6 +146,7 @@ export type ScheduledTaskPayload = {
   schedule_type: "once" | "cron" | "interval";
   schedule_spec: Record<string, unknown>;
   timezone: string;
+  expected_next_run_at?: string;
   goal_objective?: string | null;
   max_runs?: number | null;
   end_at?: string | null;
@@ -107,7 +161,9 @@ export type ScheduledTaskPayload = {
  * `schedule_type` is accepted (with `schedule_spec`), though the page keeps it
  * locked when editing.
  */
-export type ScheduledTaskUpdatePayload = Partial<ScheduledTaskPayload>;
+export type ScheduledTaskUpdatePayload = Partial<ScheduledTaskPayload> & {
+  expected_updated_at?: string;
+};
 
 export async function createScheduledTask(
   payload: ScheduledTaskPayload,

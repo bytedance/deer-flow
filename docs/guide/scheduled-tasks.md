@@ -2,7 +2,29 @@
 
 DeerFlow now includes a first-class scheduled-task MVP in the workspace.
 
+When you enter a one-time schedule, a recurring cron schedule or an end time,
+the form shows the Gateway's next run or cutoff in the selected timezone and
+in UTC. If your browser uses different timezone rules, the form also shows
+what your browser would display for that instant. Wait for the preview before
+saving. If the next cron occurrence passes, review the refreshed preview and
+save again. For a custom cron with a random field (`R`), the preview shows
+an example. The task list shows the time selected when you save.
+
+The task list and editor use the saved next run. Duplicating a task creates
+a new schedule. A copy keeps an explicit instant, while a local time without
+an offset is previewed under the Gateway's current rules.
+
 Editing a one-time task's title or prompt preserves its original execution time, including seconds and the selected occurrence during a daylight-saving clock rollback. Changing its date, time, or timezone recalculates the execution time. Switching tasks while editing loads the selected task's own title, prompt, and schedule.
+
+The timezone picker always includes UTC. It keeps a saved name such as
+`US/Eastern` if your browser recognizes it, even when the browser omits that
+alias from its list. You can switch away and select it again.
+
+If your browser does not recognize a saved timezone, you can still edit the
+title, instructions, interval or cron expression. The task keeps its original
+timezone and end time. You can also copy an interval or cron task without an
+end time. To edit or copy a one-time schedule or an end time, use a browser
+that supports the saved timezone.
 
 An unchanged one-time execution time can still be saved within `scheduler.min_once_delay_seconds` of its run. New execution times and reactivated finished tasks must satisfy that minimum delay.
 
@@ -33,6 +55,8 @@ Current MVP capabilities:
 - Sending `assistant_id: null` in a scheduled-task PATCH resets the task to `lead_agent`; omitting `assistant_id` preserves the current agent, including when that custom agent has since been deleted
 - Duplicate an existing task into the create form as an editable draft without copying its run history
 - Support `once`, `cron`, and `interval` schedules
+- When time zone rules change, a cron task with a single fixed hour and minute (such as `30 9 * * 1-5`) keeps its pending UTC time. After that run, the scheduler uses the new rules for the next matching local date. A later 09:30 on the same scheduled date does not use another run. Saving the same schedule while paused or raising a run limit preserves the next eligible date. Changing the time or time zone starts a new schedule.
+- For pending runs saved before this upgrade, the scheduler infers the original date from the nearest scheduled time. Large offset changes can make that date ambiguous. Tasks that already reached a limit before the upgrade have no saved date to use on renewal.
 - Editing or duplicating an interval task preserves its saved cadence until the interval is explicitly changed, including sub-minute intervals allowed by the operator's scheduler configuration
 - Run background scheduled executions as non-interactive DeerFlow runs (`ask_clarification` is not exposed there)
 - Persist a due execution as `queued` when its reused thread or the global execution budget is busy, then launch it when capacity is available; queued occurrences survive Gateway restarts and fail after `scheduler.queue_timeout_seconds`
@@ -46,7 +70,7 @@ Current MVP capabilities:
 - Pause, resume, trigger, inspect history, and delete tasks
 - Search task titles or prompts, combined with status/type filters and the current thread scope.
 - Execute scheduled work through the normal DeerFlow run lifecycle
-- When `channel_connections.enabled: true`, send scheduled task updates to the task owner's connected IM identities (outbox + delivery worker) on apps that support proactive push, which today is WeCom, Feishu/Lark, WeChat and QQ private chat; Settings → Notifications controls proactive updates per connected app, independently of browser notifications and ordinary chat replies. Each occurrence queues at most one message per target: a finished, failed or goal-missed run, the automatic pause after three missed goals, a pause by the agent (its stop condition was met) or the task finishing (all `max_runs` done, `end_at` reached); when several apply, the pause or finish wins and still says how the last run went. A one-time task sends only its run's outcome. The message is queued in the same database transaction that records the outcome, so runs finalized after a crash or a lost lease do not enqueue a duplicate notice for the same target. It reads on its own, in your web UI language (else `channel_connections.notification_locale`): the task title, what happened, a one-line result when the agent replied, and "Open DeerFlow → Scheduled tasks for details.", with no IDs and no links. Plain manual "run now" trials and interrupted runs stay silent, and so do occurrences that end without a finished run (launch error, queue timeout, interrupted by a restart). Channel/transport outages park deliveries without exhausting retries, for up to about a day; platform rejections retry for roughly 15 minutes before settling as `failed`. An identity you disconnect while a delivery is waiting is never pushed to: the row is dropped as `failed`.
+- When `channel_connections.enabled: true`, send scheduled task updates to the task owner's connected IM identities (outbox + delivery worker) on apps that support proactive push, which today is WeCom, Feishu/Lark, WeChat, QQ private chat and opt-in DingTalk private chat; Settings → Notifications controls proactive updates per connected app, independently of browser notifications and ordinary chat replies. Each occurrence queues at most one message per target: a finished, failed or goal-missed run, the automatic pause after three missed goals, a pause by the agent (its stop condition was met) or the task finishing (all `max_runs` done, `end_at` reached); when several apply, the pause or finish wins and still says how the last run went. A one-time task sends only its run's outcome. The message is queued in the same database transaction that records the outcome, so runs finalized after a crash or a lost lease do not enqueue a duplicate notice for the same target. It reads on its own, in your web UI language (else `channel_connections.notification_locale`): the task title, what happened, a one-line result when the agent replied, and "Open DeerFlow → Scheduled tasks for details.", with no IDs and no links. Plain manual "run now" trials and interrupted runs stay silent, and so do occurrences that end without a finished run (launch error, queue timeout, interrupted by a restart). Channel/transport outages park deliveries without exhausting retries, for up to about a day; platform rejections retry for roughly 15 minutes before settling as `failed`. An identity you disconnect while a delivery is waiting is never pushed to: the row is dropped as `failed`.
 - Browse execution history in pages of 50; older pages pause automatic refresh, with an explicit return to the latest runs. Counts appear only after a successful read; loading and failed reads are not reported as zero runs.
 
 Derived run summaries omit leading inline `<think>` reasoning before limiting the text, so a long thought does not replace the actual answer in previews or scheduled notices. Original response history and literal tags in the answer are unchanged; previously stored run summaries are not rewritten.
@@ -73,10 +97,12 @@ Presets cover minute 0-59, hour 0-23 and day of month 1-31. An expression outsid
 ## Control proactive IM notifications
 
 Open **Settings → Notifications → IM notifications** to turn scheduled-task
-updates on or off for each connected, push-capable app. Existing connections
-keep receiving updates until you opt out. Turning a channel off cancels its
-pending and retrying notices, including an explicitly selected group;
-turning it on again does not resend the old backlog. Notifications whose
+updates on or off for each connected, push-capable app. DingTalk starts off
+for both new and existing users. Send a fresh `/connect` code privately to the
+current robot before enabling it. Other apps keep their existing defaults.
+Turning a channel off cancels its pending and retrying notices, including
+those for an explicitly selected group. Turning it on again does not
+resend the old backlog. Notifications whose
 platform delivery already started may still arrive. Chat replies and scheduled
 execution are unaffected. All Gateway workers must run the upgraded version
 for the preference to be enforced.
@@ -210,7 +236,7 @@ strict. This policy also applies when conversation schedule tools are disabled;
 it does not authorize sensitive actions or substitute for user authorization.
 
 
-Scheduled runs use `scheduler.recursion_limit` in `config.yaml` (default `1000`, matching the web UI's interactive budget). Values above `max_recursion_limit` are clamped. This field is read at dispatch, so the next scheduled run picks it up without a Gateway restart.
+Scheduled runs use `scheduler.recursion_limit` in `config.yaml` (default `1000`) as a raw super-step cap. It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` are clamped. This field is read at dispatch, so the next scheduled run picks it up without a Gateway restart.
 
 The background scheduler is single-instance by default. For a multi-pod deployment, set `scheduler.multi_instance: true` and use shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`; startup and periodic recovery then preserve live peer runs, atomically return expired launch claims to the queue, take over only expired run leases, and fence stale launch writes. `max_concurrent_runs` is a shared global cap across Pods for `launching`/`running` occurrences; waiting `queued` rows do not consume it. Without those settings, enable the scheduler on exactly one Gateway pod. These scheduler fields are startup-only; restart all Gateway Pods together when changing them.
 
@@ -224,9 +250,11 @@ Authenticated clients with `threads:read` can call `POST /api/scheduled-tasks/pr
 
 The response contains normalized `cron`, `timezone`, the effective UTC `start_at`, and `occurrences` with UTC `run_at` and offset-bearing `local_time`. In this example the first occurrence is `2026-09-14T01:00:00Z` / `2026-09-14T09:00:00+08:00`.
 
-`count` is an integer from 1 to 10 (default 5). `start_at` must include a timezone; omit it to capture server time once. Cron expressions use the scheduler's five-field syntax (maximum 256 characters); timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution. This is an API capability; the workspace form does not yet display these occurrences.
+`count` is an integer from 1 to 10 (default 5). Omit `start_at` to use server time, or include a UTC offset. The `cron` field uses the same five-field syntax as task creation and updates, with no separate length limit for preview. Timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. The workspace form requests one occurrence. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution.
 
 ## Upgrade Notes
+
+- When upgrading the Gateway and web app separately, upgrade the Gateway first. The form needs `preview-time` to verify new one-time inputs and cutoffs. Existing API clients can continue using their current request bodies.
 
 - Occurrence ordering applies to rows admitted by upgraded Gateway instances, which project only sequenced occurrences onto the parent task and defer recovery while any occurrence is still live, whichever instance admitted it; a task whose history is entirely unsequenced keeps the previous timestamp ordering until its first sequenced admission. During a rolling upgrade, rows admitted by pre-upgrade instances are projected by those instances themselves, as before the upgrade, and the ordering guarantees hold once every Gateway writer runs the upgraded version. Existing history is not backfilled; the upgrade does not reconstruct past order or repair historical counts.
 - Before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either keep the scheduler on exactly one Gateway worker or configure `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The upgraded Gateway rejects the unsafe combination at startup instead of starting silently.

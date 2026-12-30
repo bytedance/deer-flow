@@ -15,6 +15,7 @@ import {
 import { MessageArtifactPathsContext } from "@/components/workspace/messages/markdown-link";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { extractHitlApprovalRequests } from "@/core/messages/human-input";
 import type {
   HitlApprovalRequest,
   HitlApprovalResponse,
@@ -234,6 +235,52 @@ describe("HumanInputCard form validation (DOM)", () => {
 });
 
 describe("ToolApprovalCard", () => {
+  it.each([
+    { ids: [null, "other"] },
+    { ids: ["dup", "dup"] },
+    { ids: ["", ""] },
+    { ids: [null, ""] },
+    { ids: [" ", " "] },
+    { ids: [""] },
+    { ids: [" "] },
+    { ids: ["real", ""] },
+    { ids: ["\ufeff"] },
+    { ids: ["\u0085"] },
+    { ids: ["real", "\t\ufeff\u001c\u0085\u3000"] },
+  ])("can only reject a legacy pause %#", async ({ ids }) => {
+    const actions = ids.map((id, i) => ({
+      ...approvalRequest.actions[i]!,
+      tool_call_id: id,
+      request_id: `request:${ids[i]}`,
+    }));
+    const [request] = extractHitlApprovalRequests({
+      task: [
+        {
+          value: { ...approvalRequest, actions, pending_tool_call_ids: ids },
+        },
+      ],
+    });
+    expect(request?.allowed_decisions).toEqual(["reject"]);
+    const onSubmit = rs.fn(
+      async (_req: HitlApprovalRequest, _batch: HitlApprovalResponse[]) => true,
+    );
+    renderApprovalCard({ request, onSubmit });
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reject all and finish" }),
+    );
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0]?.[1]).toEqual(
+      actions.map((action) =>
+        expect.objectContaining({
+          tool_call_id: action.tool_call_id,
+          request_id: action.request_id,
+          option_id: "reject",
+        }),
+      ),
+    );
+  });
+
   it("collects every action before one atomic mixed-decision submit", async () => {
     const onSubmit = rs.fn(
       async (

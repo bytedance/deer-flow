@@ -39,6 +39,16 @@ import { parseSubtaskResult } from "../tasks/subtask-result";
 // `deerflow/runtime/events/message_identity.py`.
 export const MESSAGE_SEQ_KEY = "deerflow_seq";
 
+// Checkpoint ordering evidence on a locally restored input. A server echo
+// with its own seq takes precedence over this fallback.
+const RECOVERED_INPUT_SEQ = Symbol("recovered input sequence");
+type RecoveredInput = Message & { [RECOVERED_INPUT_SEQ]?: number };
+
+export function withRecoveredInputSeq(message: Message, seq: number): Message {
+  const recovered: RecoveredInput = { ...message, [RECOVERED_INPUT_SEQ]: seq };
+  return recovered;
+}
+
 const INJECTED_USER_MESSAGE_ID_SUFFIX = "__user";
 
 export function messageIdentity(message: Message): string | undefined {
@@ -164,16 +174,21 @@ export function groupCheckpointTaskResults(
       !tools.some((slot) => slot.additional_kwargs?.subagent_pending === true)
     )
       continue;
+    const calls = getToolCalls(dispatch);
     const taskIds = new Set(
-      getToolCalls(dispatch)
-        .filter((call) => call.name === "task")
-        .map((call) => call.id),
+      calls.filter((call) => call.name === "task").map((call) => call.id),
+    );
+    if (!taskIds.size) continue;
+    const siblings = new Set(
+      calls.filter((call) => call.name !== "task").map((call) => call.id),
     );
     const run = taskRunId(dispatch);
-    const results: Message[] = [];
+    const results = new Set<Message>();
+    let hasTask = false;
     for (const slot of tools) {
-      if (slot.type !== "tool" || !slot.id || !taskIds.has(slot.tool_call_id))
-        continue;
+      if (slot.type !== "tool" || !slot.id) continue;
+      const isTask = taskIds.has(slot.tool_call_id);
+      if (!isTask && !siblings.has(slot.tool_call_id)) continue;
       const result = byId.get(slot.id);
       if (
         !result ||
@@ -190,18 +205,23 @@ export function groupCheckpointTaskResults(
         continue;
       if (taskRunId(slot) && taskRunId(slot) !== taskRunId(result)) continue;
       if (run && run !== taskRunId(result)) continue;
-      results.push(result);
-      moved.add(result);
+      results.add(result);
+      if (isTask) hasTask = true;
+      else siblings.delete(slot.tool_call_id);
     }
-    if (!results.length) continue;
-    // The first result can arrive after Steer or next to an unrelated
-    // result reusing the call ID. End the exact checkpoint group at Steer.
+    if (!hasTask) continue;
+    // Steer bounds the group even if a delayed result sorted the dispatch
+    // after it. Keep the dispatch in place if a sibling cannot move with it.
     const anchor =
-      steer && steer.type === "human" && !isHiddenFromUIMessage(steer)
+      siblings.size === 0 &&
+      steer &&
+      steer.type === "human" &&
+      !isHiddenFromUIMessage(steer)
         ? steer
         : dispatch;
     groups.set(anchor, [dispatch, ...results]);
     moved.add(dispatch);
+    for (const result of results) moved.add(result);
   }
   if (!moved.size) return merged;
   const display: Message[] = [];
@@ -216,6 +236,7 @@ export function groupCheckpointTaskResults(
 export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
   const lastIndexByIdentity = new Map<string, number>();
   const lastVisibleIndexByIdentity = new Map<string, number>();
+  const rekeyedHumanPosition = new Map<string, number>();
 
   // This is a UI-display dedupe rule, not a general LangChain message-stream
   // contract. Hidden messages that share an identity with a visible message are
@@ -226,9 +247,8 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
   messages.forEach((message, index) => {
     const identity = messageIdentity(message);
     if (identity) {
-      const previous =
-        lastVisibleIndexByIdentity.get(identity) ??
-        lastIndexByIdentity.get(identity);
+      const previousVisible = lastVisibleIndexByIdentity.get(identity);
+      const previous = previousVisible ?? lastIndexByIdentity.get(identity);
       if (
         previous !== undefined &&
         isStaleTaskPlaceholder(messages[previous]!, message)
@@ -237,6 +257,18 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
       }
       lastIndexByIdentity.set(identity, index);
       if (!isHiddenFromUIMessage(message)) {
+        if (
+          message.type === "human" &&
+          previousVisible !== undefined &&
+          messages[previousVisible]?.type === "human" &&
+          messages[previousVisible]?.id !== message.id
+        ) {
+          // Put the rekeyed echo's content in the existing turn's slot.
+          rekeyedHumanPosition.set(
+            identity,
+            rekeyedHumanPosition.get(identity) ?? previousVisible,
+          );
+        }
         lastVisibleIndexByIdentity.set(identity, index);
       }
       if (message.additional_kwargs?.turn_duration !== undefined) {
@@ -256,12 +288,17 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
       }
       const visibleIndex = lastVisibleIndexByIdentity.get(identity);
       if (visibleIndex !== undefined) {
-        return visibleIndex === index;
+        return (rekeyedHumanPosition.get(identity) ?? visibleIndex) === index;
       }
       return lastIndexByIdentity.get(identity) === index;
     })
-    .map((message) => {
-      const identity = messageIdentity(message);
+    .map((anchor) => {
+      const identity = messageIdentity(anchor);
+      const visibleIndex = identity
+        ? lastVisibleIndexByIdentity.get(identity)
+        : undefined;
+      const message =
+        visibleIndex === undefined ? anchor : messages[visibleIndex]!;
       if (
         identity &&
         preservedTurnDurations.has(identity) &&
@@ -368,6 +405,7 @@ export function mergeMessages(
   // re-keyed reminder can never drag the visible user turn to its own row.
   const visibleSeqByIdentity = new Map<string, number>();
   const anySeqByIdentity = new Map<string, number>();
+  const recoveredInputSeqByIdentity = new Map<string, number>();
   const savedTurnDurations = new Map<string, number>();
   const savedRunIds = new Map<string, string>();
   const savedSkillUsages = new Map<string, unknown[]>();
@@ -375,6 +413,11 @@ export function mergeMessages(
     const identity = messageIdentity(message);
     if (!identity) {
       return;
+    }
+    const recoveredSeq = (message as RecoveredInput)[RECOVERED_INPUT_SEQ];
+    if (recoveredSeq !== undefined) {
+      const known = recoveredInputSeqByIdentity.get(identity) ?? recoveredSeq;
+      recoveredInputSeqByIdentity.set(identity, Math.min(known, recoveredSeq));
     }
     const seq = trustedMessageSeq(message);
     if (seq === undefined) {
@@ -395,6 +438,11 @@ export function mergeMessages(
     identity === undefined
       ? undefined
       : (visibleSeqByIdentity.get(identity) ?? anySeqByIdentity.get(identity));
+  const positionOf = (identity: string | undefined) =>
+    trustedSeqOf(identity) ??
+    (identity === undefined
+      ? undefined
+      : recoveredInputSeqByIdentity.get(identity));
   for (const message of historyMessages) {
     collectTrustedSeq(message);
     const identity = messageIdentity(message);
@@ -466,12 +514,13 @@ export function mergeMessages(
       }
       continue;
     }
-    if (identity && trustedSeqOf(identity) !== undefined) {
+    const position = positionOf(identity);
+    if (identity && position !== undefined) {
       // A positioned live-only result also anchors its preceding steps.
       beforeAnchor.set(identity, pending);
       pending = [];
       skeletonLive.push(message);
-      trailingAnchorSeq = trustedSeqOf(identity);
+      trailingAnchorSeq = position;
       continue;
     }
     pending.push(message);
@@ -489,7 +538,7 @@ export function mergeMessages(
   let firstCanonicalSeq = Number.POSITIVE_INFINITY;
   for (const message of canonical) {
     const identity = messageIdentity(message);
-    const seq = trustedSeqOf(identity);
+    const seq = positionOf(identity);
     let major: number;
     let minor: number;
     if (seq !== undefined) {
@@ -521,7 +570,7 @@ export function mergeMessages(
     entries.push({ message: replacement ?? message, major, minor });
   }
   for (const message of skeletonLive) {
-    const seq = trustedSeqOf(messageIdentity(message));
+    const seq = positionOf(messageIdentity(message));
     if (seq !== undefined) {
       for (const segmentMessage of beforeAnchor.get(
         messageIdentity(message)!,
@@ -566,6 +615,13 @@ export function mergeMessages(
       return message;
     }
     const trustedSeq = trustedSeqOf(identity);
+    const recoveredSeq = recoveredInputSeqByIdentity.get(identity);
+    const positionedMessage =
+      trustedSeq === undefined &&
+      recoveredSeq !== undefined &&
+      (message as RecoveredInput)[RECOVERED_INPUT_SEQ] !== recoveredSeq
+        ? withRecoveredInputSeq(message, recoveredSeq)
+        : message;
     const shouldRestoreSeq =
       trustedSeq !== undefined && trustedMessageSeq(message) !== trustedSeq;
     // A pending task carries its own run in additional_kwargs. Do not
@@ -589,10 +645,10 @@ export function mergeMessages(
       !shouldRestoreTurnDuration &&
       !shouldRestoreSkillUsages
     ) {
-      return message;
+      return positionedMessage;
     }
     return {
-      ...message,
+      ...positionedMessage,
       ...(shouldRestoreRunId ? { run_id: runIdToRestore } : {}),
       additional_kwargs: {
         ...message.additional_kwargs,
