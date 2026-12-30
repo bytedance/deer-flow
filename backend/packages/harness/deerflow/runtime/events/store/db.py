@@ -678,8 +678,11 @@ class DbRunEventStore(RunEventStore):
                     # the re-keyed spelling of each possible human message.
                     candidates = prefilter_ids + [raw + INJECTED_USER_MESSAGE_ID_SUFFIX for raw in prefilter_ids]
                     ids = func.json_each(json.dumps(candidates, ensure_ascii=False)).table_valued("value")
-                    matches = func.json_extract(RunEventRow.content, "$.id").in_(select(ids.c.value))
-                    # Guard json_extract on the mixed TEXT column. Let Python
+                    # Raw JSON may repeat "id". json_extract sees only the first
+                    # value, while Python uses the last. Admit any top-level match.
+                    fields = func.json_each(RunEventRow.content).table_valued("key", "value")
+                    matches = select(1).select_from(fields).where(fields.c.key == "id", fields.c.value.in_(select(ids.c.value))).exists()
+                    # Guard json_each on the mixed TEXT column. Let Python
                     # handle objects SQLite rejects (e.g. legacy NaN values).
                     stmt = stmt.where(case((func.json_valid(RunEventRow.content), matches), else_=RunEventRow.content.startswith("{")))
                 else:
@@ -693,7 +696,7 @@ class DbRunEventStore(RunEventStore):
                     continue
                 try:
                     content = json.loads(raw)
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError, RecursionError):
                     continue
                 if not isinstance(content, dict):
                     continue

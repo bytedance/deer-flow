@@ -1891,6 +1891,16 @@ class TestGetMessageSeqs:
                 category="message",
                 content={"type": "human", "id": "u1__user", "content": "hello"},
             )
+            # A pre-serialized message can repeat a key. Python reads the last
+            # id, so the first row for result-1 must win on both query paths.
+            await s.put(
+                thread_id="t1",
+                run_id="r1",
+                event_type="llm.tool.result",
+                category="message",
+                content='{"type":"tool","id":"old","id":"result-1","tool_call_id":"call_1"}',
+                metadata={"content_is_json": True},
+            )
             await s.put(
                 thread_id="t1",
                 run_id="r1",
@@ -1906,15 +1916,15 @@ class TestGetMessageSeqs:
                 content={"type": "human", "id": "ignored"},
             )
 
-            assert await s.get_message_seqs("t1", ["message:u1", "message:result-1", "message:ignored"]) == {
-                "message:u1": 1,
-                "message:result-1": 2,
-            }
+            wanted = ["message:u1", "message:result-1", "message:ignored"] + [f"message:missing-{i}" for i in range(29)]
+            for count in (31, 32):
+                assert await s.get_message_seqs("t1", wanted[:count]) == {"message:u1": 1, "message:result-1": 2}
         finally:
             await close_engine()
 
     @pytest.mark.anyio
-    async def test_db_store_only_decodes_rows_that_can_match(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("count", [2, 32])
+    async def test_db_store_only_decodes_rows_that_can_match(self, tmp_path, monkeypatch, count):
         """Rows that cannot hold a wanted identity must not be fetched and
         JSON-decoded in Python.
 
@@ -1959,9 +1969,9 @@ class TestGetMessageSeqs:
 
             monkeypatch.setattr(db_module, "json", SimpleNamespace(loads=counting_loads, dumps=real_json.dumps, JSONDecodeError=real_json.JSONDecodeError))
 
-            # "message:in-flight" is not in the feed: without the SQL
-            # prefilter it would defeat the early exit and decode all rows.
-            assert await s.get_message_seqs("t1", ["message:u1", "message:in-flight"]) == {"message:u1": 1}
+            # Missing ids prevent an early exit from masking a full scan.
+            wanted = ["message:u1"] + [f"message:in-flight-{i}" for i in range(count - 1)]
+            assert await s.get_message_seqs("t1", wanted) == {"message:u1": 1}
             assert len(decoded) == 1
         finally:
             await close_engine()
@@ -1979,6 +1989,7 @@ class TestGetMessageSeqs:
             for content in (
                 {"type": "human", "id": 'odd%wild"card', "content": "hello"},
                 "plain text",
+                '{"nested":' + "[" * 10_000 + "]" * 10_000 + "}",  # Too deep for the JSON decoder.
                 {"type": "human", "id": "m0__user", "content": "first"},
                 {"type": "human", "id": "m1023", "content": "last"},
                 {"type": "human", "id": "m0", "content": "edited"},
@@ -1989,7 +2000,7 @@ class TestGetMessageSeqs:
 
             # One LIKE per checkpoint id would exceed SQLite's expression depth.
             wanted = [f"message:m{i}" for i in range(1024)]
-            assert await s.get_message_seqs("t1", wanted) == {"message:m0": 3, "message:m1023": 4, "message:m42": 6}
+            assert await s.get_message_seqs("t1", wanted) == {"message:m0": 4, "message:m1023": 5, "message:m42": 7}
         finally:
             await close_engine()
 
