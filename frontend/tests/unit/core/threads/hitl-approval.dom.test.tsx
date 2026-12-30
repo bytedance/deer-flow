@@ -301,22 +301,25 @@ test.each([
   },
 ])("resume and regenerate send Ask for a stored $stored mode", async (row) => {
   const baseFetch = globalThis.fetch;
-  const loaded = rs.fn();
   rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     if (String(input).endsWith("/runs/regenerate/prepare"))
       return Response.json({ input: null, checkpoint: null, metadata: {} });
     if (!String(input).endsWith("/api/features"))
       return baseFetch(input as RequestInfo, init);
-    loaded();
     return Response.json({ tool_approval: row.policy });
   });
   const { useThreadStream } = await import("@/core/threads/hooks");
+  const { useToolApprovalFeature } =
+    await import("@/core/threads/tool-approvals");
   const context = {
     ...DEFAULT_LOCAL_SETTINGS.context,
     tool_approval_mode: row.stored,
   };
   const rendered = renderHook(
-    () => useThreadStream({ context, threadId: "thread-1" }),
+    () => ({
+      policy: useToolApprovalFeature().data,
+      thread: useThreadStream({ context, threadId: "thread-1" }),
+    }),
     {
       wrapper: ({ children }: { children: ReactNode }) =>
         createElement(
@@ -326,18 +329,20 @@ test.each([
         ),
     },
   );
-  await waitFor(() => expect(loaded).toHaveBeenCalled());
-  await act(async () => undefined);
+  // Until the policy arrives, the stored mode is sent unchanged.
+  await waitFor(() =>
+    expect(rendered.result.current.policy).toEqual(row.policy),
+  );
 
   await act(async () => {
-    await rendered.result.current.submitHitlApproval(
+    await rendered.result.current.thread.submitHitlApproval(
       "thread-1",
       request,
       createHitlApprovalResponses(request, { "call-1": "reject" })!,
     );
   });
   await act(async () => {
-    await rendered.result.current.regenerateMessage("thread-1", "ai-1");
+    await rendered.result.current.thread.regenerateMessage("thread-1", "ai-1");
   });
   expect(
     mocks.submit.mock.calls.map(
