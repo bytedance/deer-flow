@@ -3161,7 +3161,14 @@ hitl_approval:
 Clients select `context.tool_approval_mode` per run from the operator's `allowed_modes`.
 The default ceiling permits Ask and Auto. Full requires explicitly adding `full`
 to that operator-owned list; the client selection is not persisted server-side
-and cannot extend the ceiling.
+and cannot extend the ceiling. While the gate is enabled, a mode outside
+`allowed_modes` is rejected with 422 `invalid_approval_mode`; while it is disabled,
+such a mode is ignored. All paused calls can still be rejected while the gate is
+disabled. The run that processes the rejection uses Ask for later calls, whatever
+the selected or default mode, and denies the ones that need approval. The web
+composer remembers the last selection per browser. If the policy no longer allows
+it, the composer shows and sends `default_mode`, or the strictest allowed mode when
+`default_mode` is more permissive than the selection.
 This setting is separate from Flash/Thinking/Pro/Ultra. `deny_tools` blocks in
 every mode. `always_ask_tools` requires a human in every mode and cannot receive
 a chat grant. Uninspectable tool implementations cannot receive chat grants.

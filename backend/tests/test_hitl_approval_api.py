@@ -25,6 +25,7 @@ from test_runtime_lifecycle_e2e import (  # noqa: F401
     isolated_deer_flow_home,
 )
 
+from deerflow.approvals.policy import resolve_mode
 from deerflow.config import get_app_config
 
 pytestmark = pytest.mark.no_auto_user
@@ -262,7 +263,7 @@ def _approval_request_id(client, tid, tool_call_id):
     return next(action["request_id"] for group in state["interrupts"].values() for item in group for action in item["value"]["actions"] if action["tool_call_id"] == tool_call_id)
 
 
-def _resume(client, csrf, tid, option_id, value=None, *, tool_call_id="call_hitl_1", request_id=None):
+def _resume(client, csrf, tid, option_id, value=None, *, tool_call_id="call_hitl_1", request_id=None, **body):
     response = {
         "option_id": option_id,
         "tool_call_id": tool_call_id,
@@ -270,7 +271,7 @@ def _resume(client, csrf, tid, option_id, value=None, *, tool_call_id="call_hitl
     }
     if value is not None:
         response["value"] = value
-    return _run(client, csrf, tid, {"command": {"resume": {"responses": [response]}}})
+    return _run(client, csrf, tid, {"command": {"resume": {"responses": [response]}}, **body})
 
 
 def _feed_tool_result_ids(client, tid):
@@ -766,18 +767,52 @@ def test_duplicate_resume_ids_are_422_without_creating_a_run(isolated_app):
         assert any("second rejected" in str(message.get("content")) for message in tool_messages)
 
 
-def test_disabled_resume_409_and_all_reject_escape(isolated_app):
+@pytest.mark.parametrize("carrier", [lambda mode: {"context": mode}, lambda mode: {"config": {"context": mode}}], ids=["context", "config"])
+def test_mode_outside_policy_is_rejected_only_while_approval_is_enabled(isolated_app, carrier):
+    """A client can keep sending a mode that an earlier policy allowed."""
     _enable_approval()
+    with patch(_MODEL_PATCH, new=_fake_model), TestClient(isolated_app) as client:
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        body = _run_body(**carrier({"tool_approval_mode": "full"}))
+        rejected = _run(client, csrf, tid, body)
+        assert (rejected.status_code, rejected.json()["detail"]["code"]) == (422, "invalid_approval_mode")
+
+        get_app_config().hitl_approval.enabled = False
+        accepted = _run(client, csrf, tid, body)
+        assert accepted.status_code == 200, accepted.text
+        assert _wait_run_terminal(client, tid, accepted.json()["run_id"])["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("policy", "resume_mode"),
+    [
+        ({}, None),
+        ({}, "full"),
+        ({"default_mode": "full", "allowed_modes": ["ask", "full"]}, "ask"),
+        ({"default_mode": "full", "allowed_modes": ["ask", "full"]}, "auto"),
+        ({"default_mode": "full", "allowed_modes": ["ask", "full"]}, "full"),
+        ({"default_mode": "full", "allowed_modes": ["ask", "full"]}, None),
+        ({"default_mode": "full", "allowed_modes": ["full"], "always_ask_tools": ["write_file"]}, None),
+    ],
+    ids=["default-ask", "stale-full", "ask", "stale-auto", "full", "default-full", "full-only"],
+)
+def test_disabled_resume_409_and_all_reject_escape(isolated_app, policy, resume_mode):
+    _enable_approval()
+    for name, value in policy.items():
+        setattr(get_app_config().hitl_approval, name, value)
+    initial_context = {"tool_approval_mode": "ask"} if "ask" in policy.get("allowed_modes", ()) else {}
     with patch(_MODEL_PATCH, new=_fake_two_step_model), TestClient(isolated_app) as client:
         csrf = _register_user(client)
         tid = _create_thread(client, csrf)
-        _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write"}]}))
+        _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write"}]}, context=initial_context))
         _wait_for_approval(client, tid)
         get_app_config().hitl_approval.enabled = False
         disabled = _resume(client, csrf, tid, "approve")
         assert disabled.status_code == 409
         assert disabled.json()["detail"]["code"] == "hitl_approval_disabled"
-        escape = _resume(client, csrf, tid, "reject")
+        context = {"tool_approval_mode": resume_mode} if resume_mode else {}
+        escape = _resume(client, csrf, tid, "reject", context=context)
         assert escape.status_code == 200, escape.text
         terminal = _wait_run_terminal(client, tid, escape.json()["run_id"])
         assert terminal["status"] == "success"
@@ -786,9 +821,55 @@ def test_disabled_resume_409_and_all_reject_escape(isolated_app):
         contents = [m.get("content") for m in state_tools]
         assert "OK" not in contents
         assert len(contents) == 2
+        # No selected or default mode lets the call after the pause run unasked,
+        # and restricting the run does not make the paused call look changed.
+        assert all("does not support approval resume" in content for content in contents)
         # The escape run adopts the paused call, so its denial reaches the history feed.
         assert _feed_tool_result_ids(client, tid) == [m["id"] for m in state_tools]
         assert "call_hitl_1" in _run_tool_result_call_ids(client, tid, escape.json()["run_id"])
+
+
+def test_disabled_all_reject_escape_gates_delegated_calls(isolated_app):
+    """A child of the escape run has no approval bridge, so its policy must not resolve to Full."""
+    _enable_approval()
+    policy = get_app_config().hitl_approval
+    policy.default_mode, policy.allowed_modes = "full", ["ask", "full"]
+    delegated = []
+
+    class DelegatingModel(_StateAwareModel):
+        def _generate(self, messages, *args, **kwargs):
+            tool_message_count = sum(isinstance(message, ToolMessage) for message in messages)
+            if tool_message_count == 0:
+                return super()._generate(messages, *args, **kwargs)
+            args = {"description": "write", "prompt": "write", "subagent_type": "general-purpose"}
+            tool_calls = [{"name": "task", "args": args, "id": "call_task"}] if tool_message_count == 1 else []
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="" if tool_calls else "final answer", tool_calls=tool_calls))])
+
+    def capture_executor(**kwargs):
+        delegated.append(kwargs)
+        raise RuntimeError("the child is not run")
+
+    with (
+        patch(_MODEL_PATCH, new=lambda *args, **kwargs: DelegatingModel(responses=[])),
+        patch("deerflow.tools.builtins.task_tool.SubagentExecutor", new=capture_executor),
+        TestClient(isolated_app) as client,
+    ):
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        context = {"tool_approval_mode": "ask", "subagent_enabled": True}
+        _run(client, csrf, tid, _run_body(input={"messages": [{"role": "user", "content": "write"}]}, context=context))
+        _wait_for_approval(client, tid)
+        policy.enabled = False
+        escape = _resume(client, csrf, tid, "reject", context={"subagent_enabled": True})
+        assert escape.status_code == 200, escape.text
+        _wait_run_terminal(client, tid, escape.json()["run_id"])
+    assert len(delegated) == 1
+    child_policy = delegated[0]["app_config"].hitl_approval
+    assert "approval_runtime" not in delegated[0]
+    assert child_policy.enabled
+    assert resolve_mode(child_policy, {}) == "ask"
+    # Only the escape run is restricted.
+    assert resolve_mode(policy, {}) == "full"
 
 
 @pytest.mark.parametrize("current_tools", [["bash"], []], ids=["changed", "cleared"])
