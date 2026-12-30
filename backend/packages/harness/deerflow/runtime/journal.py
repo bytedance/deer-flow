@@ -472,6 +472,7 @@ class RunJournal(BaseCallbackHandler):
         self._llm_call_index = 0
         self._seen_llm_starts: set[str] = set()  # langchain run_ids that fired on_chat_model_start
         self._current_run_tool_call_names: dict[str, str] = {}
+        self._current_run_task_call_ids: set[str] = set()
         self._current_tool_result_ids: dict[str, str] = {}
         self._active_tool_names: dict[str, str] = {}
         self._persisted_ai_message_identities: set[str] = set()
@@ -997,7 +998,10 @@ class RunJournal(BaseCallbackHandler):
             if not isinstance(tool_call_id, str) or not tool_call_id:
                 continue
             name = self._tool_call_value(tool_call, "name")
-            self._current_run_tool_call_names[tool_call_id] = str(name or "")
+            name_str = str(name or "")
+            self._current_run_tool_call_names[tool_call_id] = name_str
+            if name_str == "task":
+                self._current_run_task_call_ids.add(tool_call_id)
             # A newly emitted assistant call starts a distinct occurrence,
             # even when the provider reuses an earlier call ID in this run.
             self._current_tool_result_ids.pop(tool_call_id, None)
@@ -1013,13 +1017,15 @@ class RunJournal(BaseCallbackHandler):
         """
         for tool_call_id, name in calls.items():
             if isinstance(tool_call_id, str) and tool_call_id:
-                self._current_run_tool_call_names[tool_call_id] = str(name or "")
+                name_str = str(name or "")
+                self._current_run_tool_call_names[tool_call_id] = name_str
+                if name_str == "task":
+                    self._current_run_task_call_ids.add(tool_call_id)
 
     def _persist_tool_result_message(self, message: BaseMessage) -> None:
         # Tool callbacks run before the graph reducer assigns missing ids.
         # Assign on the returned object so the feed and checkpoint share the
         # same result identity even when a provider reuses its tool_call_id.
-        explicit_id = message.id if isinstance(message, ToolMessage) and isinstance(message.id, str) and message.id else None
         if isinstance(message, ToolMessage) and not message.id:
             message.id = str(uuid4())
         if isinstance(message, ToolMessage) and message.name == "task":
@@ -1027,8 +1033,8 @@ class RunJournal(BaseCallbackHandler):
 
             if read_subagent_result_metadata(message.additional_kwargs) is not None:
                 self._terminal_task_results.add(message.tool_call_id)
-                if explicit_id is not None:
-                    self._terminal_task_result_ids.add(explicit_id)
+                if isinstance(message.id, str) and message.id:
+                    self._terminal_task_result_ids.add(message.id)
         self._put(
             event_type=LLM_TOOL_RESULT_EVENT.event_type,
             category=LLM_TOOL_RESULT_EVENT.category,
@@ -1047,7 +1053,7 @@ class RunJournal(BaseCallbackHandler):
         A real on_tool_end result wins over a cancellation/failure fallback.
         This never rewrites the model's earlier pending ToolMessage.
         """
-        if self._closed or self._current_run_tool_call_names.get(message.tool_call_id) != "task":
+        if self._closed or message.tool_call_id not in self._current_run_task_call_ids:
             return
         message_id = message.id if isinstance(message.id, str) and message.id else None
         already_recorded = message_id in self._terminal_task_result_ids if message_id is not None else message.tool_call_id in self._terminal_task_results
@@ -2007,7 +2013,10 @@ class RunJournal(BaseCallbackHandler):
         self._llm_start_times.clear()
         self._seen_llm_starts.clear()
         self._current_run_tool_call_names.clear()
+        self._current_run_task_call_ids.clear()
         self._current_tool_result_ids.clear()
+        self._terminal_task_results.clear()
+        self._terminal_task_result_ids.clear()
         self._persisted_ai_message_identities.clear()
         self._persisted_tool_message_identities.clear()
         self._produced_artifacts.clear()

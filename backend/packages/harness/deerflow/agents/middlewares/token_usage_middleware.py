@@ -296,7 +296,7 @@ def _add_subagent_usage(message: AIMessage, usage: dict[str, int]) -> AIMessage:
 DeferredSubagentUsage = tuple[str, dict[str, int]] | tuple[str, dict[str, int], str | None] | tuple[str, dict[str, int], str | None, str | None]
 
 
-def _find_dispatch_for_tool_result_id(messages: list[Any], result_id: str, tool_call_id: str) -> int | None:
+def _find_dispatch_for_tool_result_id(messages: list[Any], result_id: str, tool_call_id: str, *, require_unscoped: bool = False) -> int | None:
     """Find the AIMessage that issued the ToolMessage identified by *result_id*."""
     for idx in range(len(messages) - 1, -1, -1):
         message = messages[idx]
@@ -304,6 +304,8 @@ def _find_dispatch_for_tool_result_id(messages: list[Any], result_id: str, tool_
             for dispatch_idx in range(idx - 1, -1, -1):
                 candidate = messages[dispatch_idx]
                 if isinstance(candidate, AIMessage) and _has_tool_call(candidate, tool_call_id):
+                    if require_unscoped and candidate.id:
+                        continue
                     return dispatch_idx
             return None
     return None
@@ -339,7 +341,7 @@ def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[Deferr
             )
         elif scoped:
             if result_id:
-                target = _find_dispatch_for_tool_result_id(messages, result_id, tool_call_id)
+                target = _find_dispatch_for_tool_result_id(messages, result_id, tool_call_id, require_unscoped=True)
             if target is None:
                 target = next(
                     (idx for idx in indexes if not messages[idx].id and _has_tool_call(messages[idx], tool_call_id)),
