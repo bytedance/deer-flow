@@ -163,7 +163,10 @@ _PYTEST_SKIP_REPORT_RE = re.compile(
     r"^SKIPPED[ \t]+(?:\[\d+\][ \t]+[^\r\n]+?\.py(?::\d+)?:[ \t]+"
     r"|[^\r\n:]+\.py::[^\r\n]+?[ \t]+-[ \t]+)"
 )
-_PYTEST_SKIP_PROGRESS_RE = re.compile(r"^(?!FAILED\b|ERROR\b|FAIL\b)[^\r\n:]+\.py::\S+[ \t]+SKIPPED[ \t]+\(")
+# In narrow terminals pytest can clip even the opening " (" of a -vv reason.
+_PYTEST_SKIP_PROGRESS_RE = re.compile(r"^(?!FAILED\b|ERROR\b|FAIL\b)[^\r\n:]+\.py::\S+[ \t]+SKIPPED")
+_PYTEST_PROGRESS_END_RE = re.compile(r"[ \t]+(?:\[ *\d+(?:%|/\d+)\]|\d+(?:\.\d+)?(?:us|ms|s|[hm] \d+[ms]))[ \t]*\r?$")
+_PYTEST_FAILURE_COUNTS_RE = re.compile(r"[ \t]*(?:\d+ \w+, )*\d+ (?:failed|errors?)(?:, \d+ \w+)*\s*", re.IGNORECASE)
 _NODE_TEST_SUMMARY_RE = re.compile(
     r"^(?P<prefix>\#|ℹ)[ \t]+tests (?P<total>[0-9]{1,9})\r?\n"
     r"(?P=prefix)[ \t]+suites [0-9]{1,9}\r?\n"
@@ -2199,22 +2202,37 @@ def _strip_pytest_skip_reasons(text: str) -> str:
 
     lines = text.split("\n")
     start = None
+    verbose = False
     for i, line in enumerate(lines):
         if _PYTEST_SKIP_REPORT_RE.match(line):
             lines[i] = ""
-            if start is None:
+            if start is None or verbose:
                 start = i
+            verbose = False
         elif _PYTEST_SKIP_PROGRESS_RE.match(line):
             lines[i] = ""
-            start = None
+            verbose = True
+            start = None if _PYTEST_PROGRESS_END_RE.search(line) else i
         elif start is not None:
-            # pytest prints multiline reasons verbatim. Only discard continuation
-            # lines if a timed pytest summary confirms skips in this run.
-            if _SIBLING_TEST_SUMMARY_RE.fullmatch(line):
-                if " skipped" in line and re.match(r"[ =\t]*\d+ ", line):
+            # A mixed runner log can interleave independent summaries with pytest.
+            if _MAVEN_TEST_SUMMARY_RE.fullmatch(line) or _GRADLE_TEST_SUMMARY_RE.fullmatch(line):
+                start = None
+            elif _SIBLING_TEST_SUMMARY_RE.fullmatch(line):
+                if not verbose and " skipped" in line and re.match(r"[ =\t]*\d+ ", line):
                     lines[start + 1 : i] = [""] * (i - start - 1)
                 start = None
-            elif not line.strip() or re.match(r"(?:FAILED|ERROR|FAIL|PASSED|XFAIL|XPASS)\b|\d+ (?:failed|errors?)\s*$|=+|---|# |ℹ ", line):
+            elif _PYTEST_FAILURE_COUNTS_RE.fullmatch(line) or re.search(r"\bBUILD FAILURE\b", line, re.IGNORECASE):
+                start = None
+            elif not line.strip() or re.match(r"(?:FAILED|ERROR|FAIL|PASSED|XFAIL|XPASS)\b|=+|---|# |ℹ ", line.lstrip()):
+                start = None
+            elif verbose and (
+                (")" in line and _PYTEST_PROGRESS_END_RE.search(line))
+                # Classic mode has no progress marker. A lone ')' can also
+                # close a parenthesis inside the reason, so require a break.
+                or (line.rstrip().endswith(")") and i + 1 < len(lines) and not lines[i + 1].strip() and not _TEST_FAIL_SHAPE_RE.search(line))
+            ):
+                # -vv wraps long reasons. Only consume through the closing marker.
+                lines[start + 1 : i + 1] = [""] * (i - start)
                 start = None
     return "\n".join(lines)
 

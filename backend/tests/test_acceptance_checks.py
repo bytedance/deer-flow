@@ -3045,6 +3045,21 @@ class TestTestsPassedLeaf:
             ("SKIPPED [1] test_demo.py:3: optional\n1 passed\n1 skipped in 0.01s", (False, False)),
             ("SKIPPED test_demo.py::test_optional - Skipped: optional\r\n1 passed\r\n1 skipped in 0.01s", (False, False)),
             ("SKIPPED [1] test_demo.py:3: optional\n1 passed in 0.02s\n1 skipped in 0.01s", (True, True)),
+            (
+                "test_s.py::test_preflight SKIPPED (Preflight: 0 passed out of 3 checks.\nRequires at least 1 passed check to proceed.)  [100%]\n1 skipped in 0.05s",
+                (False, False),
+            ),
+            ("test_s.py::test_s SKIPPED (optional\r\n1 failed check\r\nrequired) [ 50%]\r\n1 passed, 1 skipped in 0.05s", (True, True)),
+            ("SKIPPED [1] test_s.py:3: optional\n1 test completed, 1 failed\n1 passed, 1 skipped in 0.00s", (True, False)),
+            ("SKIPPED [1] test_s.py:3: optional\nTests run: 2, Failures: 1, Errors: 0, Skipped: 0\n1 passed, 1 skipped in 0.00s", (True, False)),
+            ("test_s.py::test_s SKIPPED (optional\n1 test completed, 1 failed\nmore) [100%]\n1 passed in 0.00s", (True, False)),
+            ("test_s.py::test_s SKIPPED (optional\n1 failed in 0.02s\nmore) [100%]\n1 passed in 0.00s", (True, False)),
+            ("SKIPPED [1] test_s.py:3: optional\n[INFO] BUILD FAILURE\n1 passed, 1 skipped in 0.00s", (True, False)),
+            ("SKIPPED [1] test_s.py:3: optional\n1 failed, 2 passed\n1 passed, 1 skipped in 0.00s", (True, False)),
+            ("test_s.py::test_s SKIPPED checks.\nRequires 1 passed check.) [1/1]\n1 skipped in 0.05s", (False, False)),
+            ("test_s.py::test_s SKIPPED (optional\nRequires 1 passed check.)\n\n1 skipped in 0.05s", (False, False)),
+            ("test_s.py::test_s SKIPPED\n1 failed (1s)\n1 passed in 0.01s", (True, False)),
+            ("test_s.py::test_s SKIPPED (Preflight (optional)\nRequires 1 passed check.) [100%]\n1 skipped in 0.05s", (False, False)),
         ],
     )
     def test_pytest_skip_reasons_are_not_test_counts(self, output, expected):
