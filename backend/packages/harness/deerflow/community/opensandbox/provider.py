@@ -22,7 +22,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit
 
 from deerflow.config import get_app_config
@@ -59,6 +59,13 @@ _SKILL_CATEGORIES = (SkillCategory.PUBLIC, SkillCategory.CUSTOM, SkillCategory.L
 # A thread view install that has not captured the host view yet.
 _NOT_CAPTURED = object()
 _PROTECTED_SKILLS_ROOTS = tuple(PurePosixPath(path) for path in ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin", "/sys", "/usr", "/var", "/mnt/user-data", "/mnt/acp-workspace"))
+
+
+class _DeletionRetry(NamedTuple):
+    sandbox_id: str
+    key: str
+    remote_id: str
+    deadline: float
 
 
 class _SkillUploadError(RuntimeError):
@@ -420,6 +427,11 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                     # Workspace handoff already confirmed deletion while destroy() was in flight.
                     return True
                 self._retiring[retiring_key] = math.inf if lifetime is None else time.monotonic() + lifetime
+                shutting_down = self._shutdown_called
+            if shutting_down:
+                self._retry_shutdown_deletions()
+                with self._lock:
+                    return retiring_key not in self._retiring
             fallback = "the Gateway restarts" if lifetime is None else "its server-side lifetime ends"
             logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until deletion is confirmed or %s", sandbox.id, reason, exc, fallback)
             return False
@@ -435,10 +447,61 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         self._pending_deletions.setdefault(sandbox.id, {})[key] = sandbox.remote_id
         return key
 
-    def _retryable_deletions_locked(self, sandbox_id: str) -> list[tuple[str, str]]:
-        # Thread deletion and shutdown must not retry a DELETE that is still running.
-        pending = self._pending_deletions.get(sandbox_id, {})
-        return [(key, remote_id) for key, remote_id in pending.items() if self._retiring.get(key) is not None]
+    def _claim_deletion_retries_locked(self, sandbox_id: str) -> list[_DeletionRetry]:
+        retries = []
+        for key, remote_id in self._pending_deletions.get(sandbox_id, {}).items():
+            deadline = self._retiring.get(key)
+            if deadline is not None:
+                # A manager retry owns the remote just like the original DELETE.
+                self._retiring[key] = None
+                retries.append(_DeletionRetry(sandbox_id, key, remote_id, deadline))
+        return retries
+
+    def _retry_deletions(self, retries: list[_DeletionRetry]) -> Exception | None:
+        if not retries:
+            return None
+        manager = None
+        first_error = None
+        try:
+            manager_cls, _ = _import_manager()
+            _, connection_config_cls, _ = self._get_sdk()
+            manager = manager_cls.create(self._new_connection_config(connection_config_cls))
+            for retry in retries:
+                try:
+                    manager.kill_sandbox(retry.remote_id)
+                except Exception as exc:
+                    if not _is_not_found(exc):
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                with self._lock:
+                    self._clear_retiring_locked(retry.sandbox_id, retry.key)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        finally:
+            if manager is not None:
+                try:
+                    manager.close()
+                except Exception as exc:
+                    logger.warning("Could not close OpenSandbox manager after deletion retry: %s", exc)
+            with self._lock:
+                for retry in retries:
+                    # Restore the original expiry only if handoff did not settle this generation.
+                    if retry.key in self._retiring:
+                        self._retiring[retry.key] = retry.deadline
+        return first_error
+
+    def _retry_shutdown_deletions(self) -> None:
+        # Shutdown skips in-flight requests. Their owners revisit cleanup on failure.
+        with self._lock:
+            if not self._shutdown_called or not self._pending_deletions:
+                return
+            self._retiring_count_locked()
+            retries = [retry for scope in self._pending_deletions for retry in self._claim_deletion_retries_locked(scope)]
+        error = self._retry_deletions(retries)
+        if error is not None:
+            logger.warning("Could not clean up pending OpenSandbox remotes during shutdown: %s", error)
 
     def _retire_scope_sandbox(self, sandbox: OpenSandboxSandbox, *, reason: str) -> None:
         """Untrack this exact active or warm remote so nothing reuses it, then destroy it."""
@@ -665,12 +728,6 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             self._reserved_creates.discard(sandbox_id)
 
     def _create_sandbox(self, sandbox_id: str, *, thread_id: str | None, user_id: str | None, purge: bool = False) -> OpenSandboxSandbox:
-        if self._config["overflow_policy"] != "reject":
-            replicas, total = self._replica_count()
-            if total >= replicas:
-                evicted = self._evict_oldest_warm()
-                self._log_replicas_soft_cap(replicas, sandbox_id, evicted)
-
         sandbox_cls, connection_config_cls, run_command_opts_cls = self._get_sdk()
         connection_config = self._new_connection_config(connection_config_cls)
         metadata = {"deer_flow_provider": "opensandbox"}
@@ -685,6 +742,14 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             metadata[THREAD_WORKSPACE_METADATA_KEY] = claim
             self._release_stale_claim_holders(claim, sandbox_id=sandbox_id)
             volumes = [_thread_workspace_volume(workspace, sandbox_id, discard_new_claim=purge)]
+
+        # Workspace handoff may have just freed a retiring slot.
+        if self._config["overflow_policy"] != "reject":
+            replicas, total = self._replica_count()
+            if total >= replicas:
+                evicted = self._evict_oldest_warm()
+                self._log_replicas_soft_cap(replicas, sandbox_id, evicted)
+
         remote = sandbox_cls.create(
             self._config["image"],
             timeout=None if self._config["sandbox_timeout"] is None else timedelta(seconds=self._config["sandbox_timeout"]),
@@ -893,7 +958,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             remotes = remotes[:1]
                         for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
                             self._thread_sandboxes.pop(key, None)
-                        retrying = self._retryable_deletions_locked(sandbox_id)
+                        retrying = self._claim_deletion_retries_locked(sandbox_id)
                         newly_retiring = [(self._mark_retiring_locked(sandbox), sandbox) for sandbox in remotes]
 
                     first_error: Exception | None = None
@@ -911,32 +976,11 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             with self._lock:
                                 self._clear_retiring_locked(sandbox_id, retiring_key)
 
-                    if retrying:
-                        manager = None
-                        try:
-                            manager_cls, _ = _import_manager()
-                            _, connection_config_cls, _ = self._get_sdk()
-                            manager = manager_cls.create(self._new_connection_config(connection_config_cls))
-                            for retiring_key, remote_id in retrying:
-                                try:
-                                    manager.kill_sandbox(remote_id)
-                                except Exception as exc:
-                                    if not _is_not_found(exc):
-                                        if first_error is None:
-                                            first_error = exc
-                                        continue
-                                with self._lock:
-                                    self._clear_retiring_locked(sandbox_id, retiring_key)
-                        except Exception as exc:
-                            if first_error is None:
-                                first_error = exc
-                        finally:
-                            if manager is not None:
-                                try:
-                                    manager.close()
-                                except Exception:
-                                    logger.warning("Failed to close OpenSandbox manager after thread deletion retry", exc_info=True)
+                    retry_error = self._retry_deletions(retrying)
+                    if first_error is None:
+                        first_error = retry_error
                     if first_error is not None:
+                        self._retry_shutdown_deletions()
                         raise first_error
 
             yield destroy_live_remotes
@@ -1433,9 +1477,11 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._shutdown_called:
-                return
+            already_shutdown = self._shutdown_called
             self._shutdown_called = True
+        if already_shutdown:
+            self._retry_shutdown_deletions()
+            return
         try:
             self._stop_idle_checker()
         except Exception:
@@ -1443,37 +1489,14 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 self._shutdown_called = False
             raise
         with self._lock:
-            if self._pending_deletions:
-                self._retiring_count_locked()
             sandboxes = list(self._sandboxes.values()) + [entry for entry, _ in self._warm_pool.values()]
-            pending_remote_ids = [remote_id for sandbox_id in self._pending_deletions for _, remote_id in self._retryable_deletions_locked(sandbox_id)]
-            self._pending_deletions.clear()
             self._sandboxes.clear()
             self._warm_pool.clear()
             self._thread_sandboxes.clear()
             self._acquire_serializer.close()
         for sandbox in sandboxes:
             self._destroy_quietly(sandbox, context="shutdown")
-        if pending_remote_ids:
-            manager = None
-            try:
-                manager_cls, _ = _import_manager()
-                _, connection_config_cls, _ = self._get_sdk()
-                manager = manager_cls.create(self._new_connection_config(connection_config_cls))
-                for remote_id in pending_remote_ids:
-                    try:
-                        manager.kill_sandbox(remote_id)
-                    except Exception as exc:
-                        if not _is_not_found(exc):
-                            logger.warning("Error terminating pending OpenSandbox %s during shutdown: %s", remote_id, exc)
-            except Exception as exc:
-                logger.warning("Could not clean up pending OpenSandbox remotes during shutdown: %s", exc)
-            finally:
-                if manager is not None:
-                    try:
-                        manager.close()
-                    except Exception as exc:
-                        logger.warning("Could not close OpenSandbox manager during shutdown: %s", exc)
+        self._retry_shutdown_deletions()
 
 
 __all__ = ["OpenSandboxProvider"]
