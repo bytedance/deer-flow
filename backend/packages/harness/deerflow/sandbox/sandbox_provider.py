@@ -317,6 +317,7 @@ class _BindingToken:
         "provider_borrowed",
         "app_config_snapshot",
         "sandbox_config_snapshot",
+        "validated_sandbox_config",
         "aio_enforced_shell_sessions",
         "effective_ownership",
         "skills_container_path",
@@ -327,6 +328,7 @@ class _BindingToken:
         *,
         app_config_snapshot: Any | None = None,
         sandbox_config_snapshot: Any | None = None,
+        validated_sandbox_config: Any | None = None,
         aio_enforced_shell_sessions: int | None = None,
         effective_ownership: tuple[Any, ...] | None = None,
         skills_container_path: str | None = None,
@@ -338,6 +340,7 @@ class _BindingToken:
         self.provider_borrowed = False
         self.app_config_snapshot = app_config_snapshot
         self.sandbox_config_snapshot = sandbox_config_snapshot
+        self.validated_sandbox_config = validated_sandbox_config
         self.aio_enforced_shell_sessions = aio_enforced_shell_sessions
         self.effective_ownership = effective_ownership
         self.skills_container_path = skills_container_path
@@ -462,17 +465,19 @@ def _sandbox_config_already_validated_for(provider_id: str, sandbox_config: obje
     """Return whether unified validation already audited *provider_id*'s config.
 
     Providers warn on unknown top-level keys themselves so standalone
-    construction and unit tests still report them. When an active binding or an
-    in-flight cold start has already validated the same provider, the provider's
-    own warning would duplicate ``resolve_and_validate_sandbox_config()``.
-
-    The pending cold-start path only suppresses the warning for the exact
-    ``sandbox`` config instance that was validated, so a hot reload during
-    provider construction still warns about newly introduced unknown keys.
+    construction and unit tests still report them. An active binding suppresses
+    the provider's own warning only for the exact validated startup ``sandbox``
+    config or its construction snapshot, so a different config for the same
+    provider still reports its unknown keys. The pending cold-start path only
+    suppresses the warning for the exact ``sandbox`` config instance that was
+    validated, so a hot reload during provider construction still warns about
+    newly introduced unknown keys.
     """
-    binding = get_active_sandbox_binding()
-    if binding is not None:
-        return binding.provider_id == provider_id
+    with _provider_lock:
+        binding = _active_sandbox_binding
+        binding_token = _active_binding_token
+    if binding is not None and binding_token is not None and binding.provider_id == provider_id and (sandbox_config is binding_token.validated_sandbox_config or sandbox_config is binding_token.sandbox_config_snapshot):
+        return True
     pending = _cold_start_validated_binding.get()
     if pending is None:
         return False
@@ -630,6 +635,7 @@ def _make_binding_token(
     *,
     app_config_snapshot: Any | None,
     sandbox_config_snapshot: Any | None,
+    validated_sandbox_config: Any | None = None,
 ) -> _BindingToken:
     """Build a ``_BindingToken`` with precomputed compatibility metadata outside ``_provider_lock``."""
     aio_enforced: int | None = None
@@ -653,6 +659,7 @@ def _make_binding_token(
     return _BindingToken(
         app_config_snapshot=app_config_snapshot,
         sandbox_config_snapshot=sandbox_config_snapshot,
+        validated_sandbox_config=validated_sandbox_config,
         aio_enforced_shell_sessions=aio_enforced,
         effective_ownership=effective_ownership,
         skills_container_path=skills_path,
@@ -878,6 +885,7 @@ def _bind_sandbox_config_with_ownership(
         candidate,
         app_config_snapshot=app_snapshot,
         sandbox_config_snapshot=sandbox_snapshot,
+        validated_sandbox_config=sandbox_config,
     )
     with _provider_lock:
         if _active_sandbox_binding is None:
@@ -1158,6 +1166,7 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
                 target_spec,
                 app_config_snapshot=unbound_app_snapshot,
                 sandbox_config_snapshot=unbound_sandbox_snapshot,
+                validated_sandbox_config=validated_sandbox_config,
             )
             construction_app_config = _build_bound_construction_app_config(unbound_token)
             # Provider constructors read the pushed construction snapshot, so

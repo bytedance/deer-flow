@@ -401,9 +401,9 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         model_extra = dict(getattr(sandbox_config, "model_extra", None) or {})
         unknown_top = sorted(set(model_extra) - VEFAAS_EXTRA_CONFIG_KEYS)
         # Unified startup validation already warned on top-level unknown keys,
-        # including during an in-flight unbound cold start. Post-startup
-        # hot-reloaded sandbox.* edits require a restart and are intentionally
-        # not re-warned here.
+        # including during an in-flight unbound cold start. Suppress only for
+        # the exact validated startup config or its construction snapshot, so a
+        # different hot-reloaded sandbox.* config still reports unknown keys.
         if unknown_top and not _sandbox_config_already_validated_for("vefaas", sandbox_config):
             logger.warning("VeFaaSSandboxProvider: unknown sandbox config fields: %s", ", ".join(unknown_top))
 

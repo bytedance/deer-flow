@@ -99,7 +99,10 @@ SANDBOX_USE_DETECTION = [
     pytest.param("aio", "http://provisioner:8002", "provisioner", id="short-aio-with-provisioner"),
     pytest.param('"aio"', "http://provisioner:8002", "provisioner", id="quoted-short-aio-with-provisioner"),
     pytest.param("deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider", "http://provisioner:8002", "provisioner", id="legacy-aio-with-provisioner"),
-    pytest.param('" aio "', None, "local", id="padded-short-aio-falls-back-to-local"),
+    pytest.param('" aio "', None, "aio", id="padded-quoted-short-aio"),
+    pytest.param("' aio '", None, "aio", id="padded-single-quoted-short-aio"),
+    pytest.param('" aio "', "http://provisioner:8002", "provisioner", id="padded-quoted-short-aio-with-provisioner"),
+    pytest.param('" deerflow.community.aio_sandbox:AioSandboxProvider "', None, "aio", id="padded-quoted-canonical-aio"),
     pytest.param("local", None, "local", id="local-short-id"),
     pytest.param("e2b", None, "local", id="e2b-short-id"),
 ]

@@ -54,6 +54,17 @@ printf '%s\n' "$config_text" | awk '
         sub(/[[:space:]]+$/, "", value)
         return value
     }
+    function trim_quoted_use(value,    quote, inner, length_value) {
+        length_value = length(value)
+        quote = substr(value, 1, 1)
+        if ((quote == "\"" || quote == "\047") && length_value >= 2 && substr(value, length_value, 1) == quote) {
+            inner = substr(value, 2, length_value - 2)
+            sub(/^[[:space:]]+/, "", inner)
+            sub(/[[:space:]]+$/, "", inner)
+            return quote inner quote
+        }
+        return value
+    }
     function empty_scalar(value) {
         value = trim(value)
         return value == "" || value ~ /^#/ || value ~ /^(null|Null|NULL|~)([[:blank:]]+#.*)?$/ || value ~ /^(""|\047\047)([[:blank:]]+#.*)?$/
@@ -100,6 +111,8 @@ printf '%s\n' "$config_text" | awk '
         # Keep the exact match below so truncated quoted values fall back to local.
         sub(/[[:blank:]]+#.*$/, "", sandbox_use)
         sub(/[[:space:]]+$/, "", sandbox_use)
+        # Match the catalog, which trims surrounding whitespace inside quotes too.
+        sandbox_use = trim_quoted_use(sandbox_use)
     }
     in_sandbox && indent == child_indent && take_key($0, "provisioner_url") {
         # A later duplicate key wins, as it does when the backend parses YAML.

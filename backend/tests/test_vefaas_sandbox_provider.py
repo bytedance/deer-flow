@@ -4554,6 +4554,25 @@ def test_vefaas_config_warns_about_unknown_top_level_fields_when_unbound(tmp_pat
         reset_sandbox_provider()
 
 
+def test_vefaas_config_warns_for_different_same_provider_config_than_bound(tmp_path, monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    validated_app_cfg = _make_app_config(tmp_path)
+    typo_app_cfg = _make_app_config(tmp_path, sandbox_overrides={"unexpected_top_field": True})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: typo_app_cfg)
+    provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+    try:
+        bind_sandbox_config(validated_app_cfg.sandbox)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "unexpected_top_field" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
 def test_vefaas_config_warns_when_another_provider_is_bound(tmp_path, monkeypatch, caplog):
     from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider

@@ -2286,9 +2286,10 @@ def install_lark_integration(
 def _lark_cli_sandbox_runtime_mode(config: AppConfig) -> LarkCliRuntimeMode:
     """Resolve the lark-cli runtime mode from the supplied sandbox config.
 
-    The explicit config is authoritative, matching previous behavior. After a
-    ``config.yaml`` hot reload these checks follow the reloaded config while
-    the live provider stays pinned to the startup binding (known boundary).
+    The supplied config is authoritative. Provider runtime checks pass their
+    pinned startup sandbox config here, while config-less install, diagnostic,
+    and status callers follow the current config, including after a
+    ``config.yaml`` hot reload.
     """
     return resolve_sandbox_capabilities(getattr(config, "sandbox", None)).lark_cli_runtime_mode
 

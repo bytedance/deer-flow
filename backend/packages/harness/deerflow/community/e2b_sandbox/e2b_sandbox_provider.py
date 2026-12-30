@@ -415,9 +415,9 @@ class E2BSandboxProvider(SandboxProvider):
         sandbox_config = app_config.sandbox
         unknown_keys = sorted(set(getattr(sandbox_config, "model_extra", None) or {}) - E2B_EXTRA_CONFIG_KEYS)
         # Unified startup validation already warned on top-level unknown keys,
-        # including during an in-flight unbound cold start. Post-startup
-        # hot-reloaded sandbox.* edits require a restart and are intentionally
-        # not re-warned here.
+        # including during an in-flight unbound cold start. Suppress only for
+        # the exact validated startup config or its construction snapshot, so a
+        # different hot-reloaded sandbox.* config still reports unknown keys.
         if unknown_keys and not _sandbox_config_already_validated_for("e2b", sandbox_config):
             logger.warning(
                 "E2BSandboxProvider: unknown sandbox config fields: %s",
