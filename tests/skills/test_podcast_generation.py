@@ -305,3 +305,25 @@ def test_tts_node_keeps_four_worker_default_for_volcengine(monkeypatch):
 
     assert pod.tts_node(script) == [b"x", b"x"]
     assert captured["max_workers"] == 4
+
+
+def test_generate_podcast_reads_bom_prefixed_script(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+
+    def fake_post(url, headers=None, json=None, **kw):
+        return FakeResp({"data": {"audio": b"chunk".hex(), "status": 2},
+                         "base_resp": {"status_code": 0}})
+
+    monkeypatch.setattr(pod.requests, "post", fake_post)
+    script = tmp_path / "s.json"
+    script.write_text(
+        '{"title":"T","locale":"en","lines":[{"speaker":"male","paragraph":"a"},'
+        '{"speaker":"female","paragraph":"b"}]}',
+        encoding="utf-8-sig",
+    )
+    out = tmp_path / "o.mp3"
+
+    msg = pod.generate_podcast(str(script), str(out), None)
+
+    assert out.read_bytes() == b"chunkchunk"
+    assert "Successfully generated podcast" in msg

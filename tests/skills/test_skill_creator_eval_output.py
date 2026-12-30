@@ -94,3 +94,87 @@ def test_optimizer_rejects_duplicate_queries_before_evaluation(tmp_path, second_
     assert "duplicate query" in result.stderr
     assert "use --runs-per-query" in result.stderr
     assert not result.stdout
+
+
+def _load_eval_viewer():
+    spec = importlib.util.spec_from_file_location(
+        "skill_creator_generate_review", SKILL_ROOT / "eval-viewer/generate_review.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+def _write_bom_json(path: Path, payload: object) -> None:
+    path.write_text(json.dumps(payload), encoding="utf-8-sig")
+
+
+def _make_viewer_run(tmp_path: Path) -> tuple[Path, Path]:
+    workspace = tmp_path / "workspace"
+    run_dir = workspace / "eval-1" / "with_skill" / "run-1"
+    (run_dir / "outputs").mkdir(parents=True)
+    (run_dir / "outputs" / "answer.txt").write_text("answer", encoding="utf-8")
+    return workspace, run_dir
+
+
+def test_eval_viewer_reads_bom_prefixed_metadata_and_grading(tmp_path):
+    viewer = _load_eval_viewer()
+    workspace, run_dir = _make_viewer_run(tmp_path)
+    _write_bom_json(run_dir / "eval_metadata.json", {"eval_id": 7, "prompt": "Do the thing"})
+    _write_bom_json(run_dir / "grading.json", {"summary": {"pass_rate": 1.0}})
+
+    runs = viewer.find_runs(workspace)
+
+    assert len(runs) == 1
+    assert runs[0]["prompt"] == "Do the thing"
+    assert runs[0]["eval_id"] == 7
+    assert runs[0]["grading"] == {"summary": {"pass_rate": 1.0}}
+
+
+def test_eval_viewer_restores_bom_prefixed_feedback(tmp_path):
+    viewer = _load_eval_viewer()
+    workspace, _ = _make_viewer_run(tmp_path)
+    run_id = viewer.find_runs(workspace)[0]["id"]
+    _write_bom_json(
+        workspace / "feedback.json",
+        {"reviews": [{"run_id": run_id, "feedback": "Keep this note"}]},
+    )
+
+    previous = viewer.load_previous_iteration(workspace)
+
+    assert previous[run_id]["feedback"] == "Keep this note"
+
+
+def test_eval_viewer_accepts_bom_prefixed_benchmark(tmp_path):
+    workspace, _ = _make_viewer_run(tmp_path)
+    benchmark = tmp_path / "benchmark.json"
+    payload = {"metadata": {"skill_name": "demo"}, "runs": [], "run_summary": {}}
+    _write_bom_json(benchmark, payload)
+    output = tmp_path / "review.html"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(SKILL_ROOT / "eval-viewer/generate_review.py"),
+            str(workspace),
+            "--benchmark",
+            str(benchmark),
+            "--static",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    html = output.read_text(encoding="utf-8")
+    assert '"benchmark":' in html
+    assert '"skill_name": "demo"' in html
+

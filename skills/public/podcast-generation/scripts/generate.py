@@ -331,7 +331,7 @@ def generate_markdown(script: Script, title: str = "Podcast Script") -> str:
 
 def generate_podcast(script_file: str, output_file: str,
                      transcript_file: str | None = None) -> str:
-    with open(script_file, encoding="utf-8") as f:
+    with open(script_file, encoding="utf-8-sig") as f:
         script_json = json.load(f)
     if "lines" not in script_json:
         raise ValueError(
