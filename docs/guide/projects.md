@@ -233,6 +233,10 @@ retention window; the window only bounds how long an entry may sit there
 before the retention sweep reclaims it. Restore returns the document to its
 origin project, or to a project you pick when the origin is gone or archived;
 if the target already holds an identical active file, the entries merge.
+Before merging, DeerFlow checks both original files against their recorded
+checksums. If either check fails or a file changes before the merge, the
+document stays in Trash. You can restore it to a different project to keep
+both copies.
 Deleting a project moves its entire shelf to trash in the same step.
 
 If the retention configuration cannot be read, automatic cleanup is deferred

@@ -389,16 +389,29 @@ class TestRestore:
         assert client.get(f"/api/projects/{project['id']}/documents").json()["total"] == 1
         assert client.get("/api/trash/documents").json()["total"] == 0
 
-    def test_restore_reports_merged_when_target_serves_identical_bytes(self, tmp_path):
+    @pytest.mark.parametrize("changed", [None, "source", "target"])
+    def test_restore_merges_only_identical_originals(self, tmp_path, changed):
         app = _build_app(tmp_path)
         client = TestClient(app)
         project = _create_project(client)
         old = _upload(client, project["id"], "report.txt", b"same bytes")
         _trash(client, project["id"], old["id"])
         new = _upload(client, project["id"], "report.txt", b"same bytes")
+        source = _original_path(app, _get_row(app, old["id"]))
+        target = _original_path(app, _get_row(app, new["id"]))
+        if changed:
+            # A same-length edit leaves both stored sizes and digests untouched.
+            (source if changed == "source" else target).write_bytes(b"diff bytes")
 
         response = client.post(f"/api/trash/documents/{old['id']}/restore")
 
+        if changed:
+            assert response.status_code == 409
+            assert response.json()["detail"] == "content_missing"
+            assert _get_row(app, old["id"])["trashed_at"]
+            assert source.read_bytes() == (b"diff bytes" if changed == "source" else b"same bytes")
+            assert target.read_bytes() == (b"diff bytes" if changed == "target" else b"same bytes")
+            return
         assert response.status_code == 200
         payload = response.json()
         assert payload["outcome"] == "merged"

@@ -1933,7 +1933,7 @@ Content-Type: application/json
 
 **Body:** `project_id` optional. Target = the body value, else `trash_origin.project_id` when that project still exists, is owned, and is active; otherwise `404` (the UI offers the project picker). A foreign or archived target is the same `404` as a missing one.
 
-**Response:** `{"outcome": "restored" | "merged", "document": <ProjectDocumentResponse>}`. `merged` means the target already had an active row with identical bytes: the trash row is deleted and `document` is the surviving active row. Restore re-points the row without moving any file. Missing or size-mismatched content answers `409` `"content_missing"` and leaves the row trashed.
+**Response:** `{"outcome": "restored" | "merged", "document": <ProjectDocumentResponse>}`. A restore re-points the row without moving any file. A merge deletes the trash row and returns the active document with identical bytes. Missing or size-mismatched content returns `409` `"content_missing"` and leaves the row in Trash. A merge also returns this conflict if either original fails its checksum check or changes before the locked recheck.
 
 #### Purge Document
 

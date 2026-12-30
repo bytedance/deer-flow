@@ -1,11 +1,10 @@
 """Trash tier service: restore orchestration, guarded purge, retention sweep.
 
 Phase-2 spec §8.2/§8.3. Restore is a database re-point (``stored_relpath`` is
-projects-root-relative, so no file ever moves, §10.6); the only filesystem
-work on the restore path is the post-commit merge cleanup of the discarded
-namespace, best-effort. Purge unlinks the
-original and ``derived/converted.md`` inside the repository's continuously
-row-locked transaction — ``FileNotFoundError`` counts as already removed, a
+projects-root-relative, so no file ever moves, §10.6). A merge verifies
+both originals before discarding the trashed namespace after commit.
+Purge unlinks the original and ``derived/converted.md`` inside the repository's
+continuously row-locked transaction — ``FileNotFoundError`` counts as already removed, a
 read-only file has its attribute cleared and is unlinked once more, and any
 other unlink error rolls the row deletion back and keeps the trashed row
 retryable. The retention sweep runs lazily on the trash listing and
@@ -20,6 +19,7 @@ anchors in ``tests/blocking_io/test_project_trash.py`` pin that.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -120,6 +120,27 @@ def _remove_namespace_tree(paths: Paths, *, user_id: str, relpath: str) -> None:
         parent = parent.parent
 
 
+def _merge_originals(paths: Paths, *, user_id: str, source: dict, target: dict, verify_digests: bool) -> dict[Path, tuple[int, ...]] | None:
+    """Hash both originals before locking, or collect only versions for the locked recheck."""
+    versions = {}
+    for row in (source, target):
+        try:
+            original = original_file_path(paths, user_id=user_id, row=row)
+            info = original.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != row["size_bytes"]:
+                return None
+            versions[original] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if verify_digests:
+                with original.open("rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        return None
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
+                        return None
+        except OSError:
+            return None
+    return versions
+
+
 async def restore_document(
     repo: ProjectDocumentRepository,
     paths: Paths,
@@ -130,19 +151,25 @@ async def restore_document(
 ) -> tuple[str, dict | None]:
     """Restore one trashed document into an active target project (§8.2).
 
-    Thin orchestration over the repository's locked restore: the post-commit
-    merge cleanup (unlinking the discarded source namespace, which no
-    surviving row can reference) is the only filesystem work here —
-    best-effort; a failure leaves the discarded namespace on disk (§8.2/§10.6).
-    Returns the repository's ``(outcome, row)`` pair unchanged.
+    A merge permanently removes the source. Verify both originals outside
+    the SQLite write transaction, then revalidate their file versions under
+    the row locks. Cleanup after commit remains best-effort (§8.2/§10.6).
     """
-    # Read-only probe: captures the discarded namespace a merge cleanup must
-    # remove. Every correctness check happens inside the repository's locked
-    # transaction, so this probe decides nothing (§15.5).
     source = await repo.get(document_id, include_trashed=True, user_id=user_id)
+    verified = None
+    if source is not None and source.get("trashed_at"):
+        candidate = await repo.find_active_by_sha256(target_project_id, source["sha256"], user_id=user_id)
+        if candidate is not None:
+            verified = await await_drained(run_file_io(_merge_originals, paths, user_id=user_id, source=source, target=candidate, verify_digests=True))
 
     async def _check(row: dict) -> bool:
-        return await check_document_content(paths, user_id=user_id, row=row)
+        if row["id"] == document_id:
+            return await check_document_content(paths, user_id=user_id, row=row)
+        # Only a merge checks a second row. A new or changed target has no
+        # matching verification, so preserve the trash entry for a retry.
+        if source is None or verified is None:
+            return False
+        return await run_file_io(_merge_originals, paths, user_id=user_id, source=source, target=row, verify_digests=False) == verified
 
     outcome, row = await repo.restore(document_id, target_project_id=target_project_id, check_content=_check, user_id=user_id)
     if outcome == "merged" and source is not None:
