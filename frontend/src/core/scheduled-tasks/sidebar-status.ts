@@ -130,8 +130,10 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
       createdAt,
       id: task.id,
       run,
-      // Task edits should not revive a dismissed occurrence result.
-      revision: `schedule:${task.id}:${task.last_run_id ?? task.last_run_at ?? task.latest_occurrence_created_at ?? task.updated_at}`,
+      // Task edits should not revive a dismissed occurrence result. When the
+      // last run belongs to an older occurrence, key the revision by the
+      // occurrence itself instead of reusing that stale run id.
+      revision: `schedule:${task.id}:${run?.id ?? task.latest_occurrence_created_at ?? task.last_run_at ?? task.updated_at}`,
     };
     const targets = [
       task.origin_thread_id,

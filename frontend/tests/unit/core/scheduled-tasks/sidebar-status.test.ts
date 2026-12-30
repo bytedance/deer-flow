@@ -101,6 +101,31 @@ describe("sidebar schedule markers", () => {
       ).toBe(scheduleStatus);
     },
   );
+  it("gives a queued failure after an older launched result its own revision", () => {
+    const launched = task({
+      last_run_id: "run-old",
+      last_run_at: "2027-01-01T09:00:00Z",
+      latest_occurrence_status: "failed",
+      latest_occurrence_created_at: "2027-01-01T09:00:00Z",
+    });
+    const queuedFailure = {
+      ...launched,
+      latest_occurrence_created_at: "2027-01-02T09:00:00Z",
+      updated_at: "2027-01-02T09:00:00Z",
+    };
+    const edited = {
+      ...queuedFailure,
+      title: "Renamed",
+      updated_at: "2027-01-02T10:00:00Z",
+    };
+    expect(markerFor([launched])?.revision).not.toBe(
+      markerFor([queuedFailure])?.revision,
+    );
+    expect(markerFor([queuedFailure])?.run).toBeNull();
+    expect(markerFor([edited])?.revision).toBe(
+      markerFor([queuedFailure])?.revision,
+    );
+  });
   it("does not treat a task edit as a result timestamp on older gateways", () => {
     const marker = markerFor([task({ latest_occurrence_status: "failed" })]);
     expect(
