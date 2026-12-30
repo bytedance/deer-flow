@@ -39,32 +39,60 @@ class ChildInputGate:
         self.paused = threading.Event()
         self._lock = threading.Lock()
         self._instructions: list[str] = []
+        # A new steer can arrive while a previous one still holds this child.
+        self.pending_steer = False
+        self._held_by_steer = False
+
+    def pause_for_pending_steer(self) -> None:
+        with self._lock:
+            if not self.closed:
+                self.pending_steer = True
+                self.resume.clear()
+
+    def resolve_steer(self, *, delivered: bool) -> None:
+        with self._lock:
+            if self.closed:
+                return
+            self.pending_steer = False
+            if delivered:
+                self._held_by_steer = True
+                self.resume.clear()
+            elif not self._held_by_steer:
+                self.resume.set()
 
     async def boundary(self):
-        if not self.resume.is_set():
-            self.paused.set()
-            while not self.resume.is_set():
+        try:
+            while True:
+                with self._lock:
+                    if self.resume.is_set():
+                        text = "\n".join(self._instructions)
+                        self._instructions.clear()
+                        break
+                    self.paused.set()
                 await asyncio.sleep(0.05)
+        finally:
             self.paused.clear()
-        with self._lock:
-            text = "\n".join(self._instructions)
-            self._instructions.clear()
         if text:
             return {"messages": [HumanMessage(content=text, additional_kwargs={"hide_from_ui": True, "untrusted_input": True})]}
         return None
 
-    def release(self, instructions=""):
+    def release(self, instructions: str = "", *, stopping: bool = False) -> bool:
         with self._lock:
             accepted = not self.closed
             if instructions and accepted:
                 self._instructions.append(instructions)
-        self.resume.set()
-        return accepted
+            # Continue can run alongside the tool that noticed the next steer.
+            self._held_by_steer = False
+            if stopping:
+                self.pending_steer = False
+            if not self.pending_steer:
+                self.resume.set()
+            return accepted
 
     def close(self):
         with self._lock:
             self.closed = True
-        self.resume.set()
+            self.resume.set()
 
     async def finish(self, stop_reason=None):
         if stop_reason in GOAL_RUN_HARD_STOP_REASONS:
@@ -153,14 +181,10 @@ class RunInputControl:
             self.abandoned = False
             self.steering_active = True
             self.interrupted_children = set(self.children)
-        else:
-            # A steer withdrawn before delivery starts no turn whose end would
-            # resume the children that wait_tool paused for it. Only the
-            # children a delivered steer interrupted may stay paused.
-            held = self.interrupted_children if self.steering_active else set()
-            for key, (gate, _) in self.children.items():
-                if key not in held:
-                    gate.release()
+        # A resumed background child's wait_tool has already returned.
+        # Delivery must pause it even if no tool saw the pending steer.
+        for gate, _ in self.children.values():
+            gate.resolve_steer(delivered=bool(entries))
         for entry in entries:
             self.delivered.add(entry["id"])
             direct = entry.get("source", "user") == "user"
@@ -212,9 +236,13 @@ class RunInputControl:
         self.tasks.add(native)
         try:
             while not native.done():
-                if await self.pending():
+                pending = await self.pending()
+                if pending:
                     for child_gate, _ in self.children.values():
-                        child_gate.resume.clear()
+                        child_gate.pause_for_pending_steer()
+                # A sibling can pause this child just before withdrawal. Its
+                # waiter must also return before the graph can reach deliver.
+                if pending or gate.pending_steer:
                     self.pending_calls.add(key)
                     self.observed_tasks.add(native)
                     watcher = asyncio.create_task(self._observe(native, call_id, dispatch))
@@ -290,7 +318,7 @@ class RunInputControl:
                 request_cancel_background_task(execution_id)
                 if result is not None:
                     results.append(result)
-            gate.release()
+            gate.release(stopping=True)
         for result in results:
             while not result.execution_done_event.is_set():
                 await asyncio.sleep(0.05)
@@ -326,7 +354,7 @@ class RunInputControl:
         for gate, execution_id in self.children.values():
             if execution_id:
                 request_cancel_background_task(execution_id)
-            gate.release()
+            gate.release(stopping=True)
         for task in self.tasks:
             if not task.done():
                 task.cancel()
