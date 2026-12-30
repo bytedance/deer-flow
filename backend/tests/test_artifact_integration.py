@@ -584,3 +584,64 @@ async def test_normalized_tool_failures_create_no_artifacts_before_or_after_comp
     assert not any(isinstance(message, ToolMessage) for message in [*after["messages"], *compacted_request])
     assert not after.get("tool_artifacts")
     assert not any("[available]" in str(message.content) for message in compacted_request)
+
+
+@pytest.mark.asyncio
+async def test_restored_legacy_content_analysis_task_failure_stays_absent_after_compaction():
+    summary = "Earlier delegated task failed."
+    model = RecordingToolCallingModel(
+        responses=[
+            AIMessage(content="Proceeding without nonexistent artifacts."),
+        ],
+    )
+    agent = create_agent(
+        model=model,
+        tools=[],
+        middleware=[
+            ArtifactCaptureMiddleware(),
+            DurableContextMiddleware(),
+            DeerFlowSummarizationMiddleware(
+                model=FakeMessagesListChatModel(responses=[AIMessage(content=summary)]),
+                trigger=("messages", 4),
+                keep=("messages", 2),
+                token_counter=len,
+            ),
+        ],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    context = {"thread_id": THREAD_ID}
+
+    restored_task_result = ToolMessage.model_validate_json(
+        ToolMessage(
+            content="Task failed. Diagnostic trace at /mnt/user-data/outputs/diag.pdf",
+            tool_call_id="call_restored_task",
+            name="task",
+            additional_kwargs={
+                TOOL_META_KEY: {"status": "success", "source": "content_analysis"},
+                "subagent_status": "failed",
+            },
+        ).model_dump_json()
+    )
+
+    await agent.ainvoke(
+        {
+            "messages": [
+                HumanMessage(content="Run delegated report."),
+                AIMessage(content="", tool_calls=[{"name": "task", "args": {"prompt": "write report"}, "id": "call_restored_task"}]),
+                restored_task_result,
+                AIMessage(content="The delegated task failed."),
+                HumanMessage(content="Continue with next steps."),
+            ]
+        },
+        config,
+        context=context,
+    )
+
+    after = (await agent.aget_state(config)).values
+    compacted_request = model.received[-1]
+    assert after["summary_text"] == summary
+    assert not any(isinstance(message, ToolMessage) for message in [*after["messages"], *compacted_request])
+    assert not after.get("tool_artifacts")
+    assert not any("[available]" in str(message.content) or "diag.pdf" in str(message.content) for message in compacted_request)

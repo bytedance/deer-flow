@@ -30,6 +30,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
     _http_error_category,
 )
 from deerflow.agents.thread_state import ArtifactEntry
+from deerflow.subagents.status_contract import SUBAGENT_RESULT_BRIEF_KEY, SUBAGENT_STATUS_KEY
 from deerflow.utils.bash_exit import BASH_TOOL_NAMES, bash_exit_status
 
 _HANDLE_PREFIX = "art_"
@@ -481,6 +482,35 @@ class _EntrySink:
         return entry
 
 
+def _receipt_matches_result(receipt: object, result: ToolMessage) -> bool:
+    """Return whether *receipt* is structurally valid and belongs to *result*."""
+    if not is_valid_receipt(receipt):
+        return False
+    call_id = result.tool_call_id
+    if not isinstance(call_id, str) or not call_id or receipt["tool_call_id"] != call_id:
+        return False
+    tool_name = result.name
+    if tool_name is not None:
+        if not isinstance(tool_name, str):
+            return False
+        if tool_name and receipt["tool_name"] != tool_name:
+            return False
+    return True
+
+
+def _is_subagent_failure(kwargs: Mapping[str, Any]) -> bool:
+    """Return whether persisted subagent metadata marks a failed delegation."""
+    subagent_status = kwargs.get(SUBAGENT_STATUS_KEY)
+    if not isinstance(subagent_status, str):
+        return False
+    if subagent_status in _SUBAGENT_FAILURE_STATUSES:
+        return True
+    if subagent_status == "max_turns_reached":
+        result_brief = kwargs.get(SUBAGENT_RESULT_BRIEF_KEY)
+        return not (isinstance(result_brief, str) and result_brief.strip())
+    return False
+
+
 def _is_error_tool_result(result: ToolMessage) -> bool:
     """Return whether *result* carries structured error status or failure metadata.
 
@@ -499,23 +529,14 @@ def _is_error_tool_result(result: ToolMessage) -> bool:
         meta_status = tool_meta.get("status")
         if meta_status == "error":
             return True
-        if isinstance(meta_status, str) and meta_status in {"success", "partial_success"}:
-            if (
-                meta_status == "success"
-                and tool_meta.get("source") == "content_analysis"
-                and isinstance(result.name, str)
-                and result.name in BASH_TOOL_NAMES
-                and isinstance(result.content, str)
-                and (bash_status := bash_exit_status(result.content)) is not None
-                and bash_status[0] == "error"
-            ):
-                return True
+        if meta_status == "partial_success":
+            return False
+        if meta_status == "success" and tool_meta.get("source") != "content_analysis":
             return False
     receipt = kwargs.get(TOOL_RECEIPT_KEY)
-    if is_valid_receipt(receipt) and receipt["status"] == "error":
+    if _receipt_matches_result(receipt, result) and receipt["status"] == "error":
         return True
-    subagent_status = kwargs.get("subagent_status")
-    if isinstance(subagent_status, str) and subagent_status in _SUBAGENT_FAILURE_STATUSES:
+    if _is_subagent_failure(kwargs):
         return True
     artifact = result.artifact if isinstance(result.artifact, Mapping) else None
     if artifact is not None:

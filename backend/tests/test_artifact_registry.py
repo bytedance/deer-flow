@@ -815,6 +815,153 @@ def test_extraction_preserves_partial_success_and_tolerates_malformed_metadata()
         assert extract_artifacts_from_result(nested_with_failure, thread_id="thread-1") == []
 
 
+def test_error_receipt_requires_matching_call_id_and_tool_name():
+    def _receipt(*, tool_call_id: str, tool_name: str, status: str = "error") -> dict[str, object]:
+        return {
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "status": status,
+            "args_sha256": "0" * 16,
+            "output_sha256": "1" * 16,
+            "output_bytes": 42,
+            "created_at": "2026-12-30T00:00:00+00:00",
+        }
+
+    wrong_call_id = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-other", tool_name="make_file")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(wrong_call_id, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    wrong_tool_name = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="other_tool")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(wrong_tool_name, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    blank_receipt_name = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(blank_receipt_name, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    empty_call_ids = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="", tool_name="make_file")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(empty_call_ids, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    matching = ToolMessage(
+        content="Failed writing /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="make_file")},
+    )
+    assert extract_artifacts_from_result(matching, thread_id="thread-1") == []
+
+    nameless_matching = ToolMessage(
+        content="Failed writing /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name=None,
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="make_file")},
+    )
+    assert extract_artifacts_from_result(nameless_matching, thread_id="thread-1") == []
+
+
+def test_legacy_content_analysis_success_yields_to_structured_failures():
+    stale_meta = {"status": "success", "source": "content_analysis"}
+
+    failed_task = ToolMessage(
+        content="Diagnostic log written to /mnt/user-data/outputs/diag.pdf",
+        tool_call_id="call-task-1",
+        name="task",
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta), "subagent_status": "failed"},
+    )
+    assert extract_artifacts_from_result(failed_task, thread_id="thread-1") == []
+
+    http_404 = ToolMessage(
+        content="Not found at https://files.example/missing.pdf",
+        tool_call_id="call-fetch-404",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 404}},
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta)},
+    )
+    assert extract_artifacts_from_result(http_404, thread_id="thread-1") == []
+
+    matching_error_receipt = ToolMessage(
+        content="Failed writing /mnt/user-data/outputs/receipt_stale.pdf",
+        tool_call_id="call-stale-receipt",
+        name="make_file",
+        additional_kwargs={
+            "deerflow_tool_meta": dict(stale_meta),
+            "deerflow_tool_receipt": {
+                "tool_call_id": "call-stale-receipt",
+                "tool_name": "make_file",
+                "status": "error",
+                "args_sha256": "0" * 16,
+                "output_sha256": "1" * 16,
+                "output_bytes": 55,
+                "created_at": "2026-12-30T00:00:00+00:00",
+            },
+        },
+    )
+    assert extract_artifacts_from_result(matching_error_receipt, thread_id="thread-1") == []
+
+    legacy_max_turns_failed = ToolMessage(
+        content="Stopped before creating /mnt/user-data/outputs/unfinished.pdf",
+        tool_call_id="call-task-legacy-fail",
+        name="task",
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta), "subagent_status": "max_turns_reached"},
+    )
+    assert extract_artifacts_from_result(legacy_max_turns_failed, thread_id="thread-1") == []
+
+    legacy_max_turns_recovered = ToolMessage(
+        content="Partial result saved to /mnt/user-data/outputs/partial_recovered.pdf",
+        tool_call_id="call-task-legacy-ok",
+        name="task",
+        additional_kwargs={
+            "deerflow_tool_meta": dict(stale_meta),
+            "subagent_status": "max_turns_reached",
+            "subagent_result_brief": "Saved /mnt/user-data/outputs/partial_recovered.pdf",
+        },
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(legacy_max_turns_recovered, thread_id="thread-1")] == ["/mnt/user-data/outputs/partial_recovered.pdf"]
+
+    clean_legacy_success = ToolMessage(
+        content="Fetched https://files.example/ok.pdf",
+        tool_call_id="call-fetch-200",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 200}},
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta)},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(clean_legacy_success, thread_id="thread-1")] == ["https://files.example/ok.pdf"]
+
+    explicit_producer_bash_success = ToolMessage(
+        content="Wrote /mnt/user-data/outputs/printed_marker.txt\nExit Code: 1",
+        tool_call_id="call-bash-ok",
+        name="bash",
+        additional_kwargs={"deerflow_tool_meta": {"status": "success", "source": "tool_return", "exit_code": 0}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(explicit_producer_bash_success, thread_id="thread-1")] == ["/mnt/user-data/outputs/printed_marker.txt"]
+
+    explicit_partial_success = ToolMessage(
+        content="Partial download from https://files.example/partial.pdf",
+        tool_call_id="call-partial-http",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 404}},
+        additional_kwargs={"deerflow_tool_meta": {"status": "partial_success", "source": "tool_return"}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(explicit_partial_success, thread_id="thread-1")] == ["https://files.example/partial.pdf"]
+
+
 def test_no_extraction_from_plain_text_without_refs():
     result = ToolMessage(content="All done", tool_call_id="call-6", name="mcp_server_analyze")
     entries = extract_artifacts_from_result(result, thread_id="thread-1")

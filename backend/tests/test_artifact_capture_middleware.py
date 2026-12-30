@@ -566,3 +566,90 @@ async def test_capture_hooks_tolerate_unhashable_persisted_meta_status(unhashabl
     assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
     assert [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]] == [(generate_handle("thread_1", "call_unhashable", 0, occurrence_id=persisted.id), "/mnt/user-data/outputs/recovered.md")]
     assert [(e["handle"], e["real_ref"]) for e in async_out["tool_artifacts"]] == [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receipt_call_id", "receipt_tool_name", "expect_captured"),
+    [
+        ("call_other", "make_file", True),
+        ("call_make_1", "other_tool", True),
+        ("call_make_1", "make_file", False),
+    ],
+    ids=["call-id-mismatch-retained", "tool-name-mismatch-retained", "matching-error-receipt-skipped"],
+)
+async def test_capture_hooks_verify_error_receipt_ownership(receipt_call_id, receipt_tool_name, expect_captured):
+    msg = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call_make_1",
+        name="make_file",
+        additional_kwargs={
+            "deerflow_tool_receipt": {
+                "tool_call_id": receipt_call_id,
+                "tool_name": receipt_tool_name,
+                "status": "error",
+                "args_sha256": "0" * 16,
+                "output_sha256": "1" * 16,
+                "output_bytes": 39,
+                "created_at": "2026-12-30T00:00:00+00:00",
+            }
+        },
+    )
+    persisted = ToolMessage.model_validate_json(msg.model_dump_json())
+    middleware = ArtifactCaptureMiddleware()
+
+    sync_out = middleware.before_model({"messages": [persisted]}, _runtime("thread_1"))
+    async_out = await middleware.abefore_model({"messages": [persisted]}, _runtime("thread_1"))
+
+    assert sync_out is not None and sync_out["tool_artifact_processed"]
+    assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
+    if expect_captured:
+        expected = [(generate_handle("thread_1", "call_make_1", 0, occurrence_id=persisted.id), "/mnt/user-data/outputs/report.pdf")]
+        assert [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]] == expected
+        assert [(e["handle"], e["real_ref"]) for e in async_out["tool_artifacts"]] == expected
+    else:
+        assert "tool_artifacts" not in sync_out
+        assert "tool_artifacts" not in async_out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "msg",
+    [
+        pytest.param(
+            ToolMessage(
+                content="Task failed. Diagnostic log: /mnt/user-data/outputs/diag.pdf",
+                tool_call_id="call_task_legacy",
+                name="task",
+                additional_kwargs={
+                    "deerflow_tool_meta": {"status": "success", "source": "content_analysis"},
+                    "subagent_status": "failed",
+                },
+            ),
+            id="legacy-content-analysis-subagent-failed",
+        ),
+        pytest.param(
+            ToolMessage(
+                content="HTTP 404 for https://files.example/missing.pdf",
+                tool_call_id="call_http_legacy",
+                name="web_fetch",
+                artifact={"deerflow_http_response": {"status_code": 404}},
+                additional_kwargs={
+                    "deerflow_tool_meta": {"status": "success", "source": "content_analysis"},
+                },
+            ),
+            id="legacy-content-analysis-http-404",
+        ),
+    ],
+)
+async def test_capture_hooks_let_structured_failures_override_legacy_content_analysis(msg):
+    persisted = ToolMessage.model_validate_json(msg.model_dump_json())
+    middleware = ArtifactCaptureMiddleware()
+
+    sync_out = middleware.before_model({"messages": [persisted]}, _runtime("thread_1"))
+    async_out = await middleware.abefore_model({"messages": [persisted]}, _runtime("thread_1"))
+
+    assert sync_out is not None and sync_out["tool_artifact_processed"]
+    assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
+    assert "tool_artifacts" not in sync_out
+    assert "tool_artifacts" not in async_out
