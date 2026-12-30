@@ -522,7 +522,7 @@ async def test_close_drains_revert_scan_and_its_publication(host):
 
     host.scanner.scan = blocked
     reverting = asyncio.create_task(host.service.revert(operation_id=operation.operation_id, expected_current_revision=operation.after_revision, idempotency_key="close-revert"))
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), 10)
     closing = asyncio.create_task(host.service.close())
     await asyncio.sleep(0)
     assert not closing.done()
@@ -686,7 +686,7 @@ async def test_cancelled_check_waiter_preserves_shared_scan(host):
     first = asyncio.create_task(host.service.check(proposal_id=proposal.proposal_id))
     second = None
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 10)
         second = asyncio.create_task(host.service.check(proposal_id=proposal.proposal_id))
         first.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -64,7 +64,9 @@ def _state_tool_messages(client, tid):
     return [message for message in state["values"]["messages"] if message.get("type") == "tool"]
 
 
-@pytest.mark.parametrize("decision", ["reject", "approve"])
+# The decision and the checkpoint mode are independent here. The mixed-decision
+# test below runs both decisions in both modes.
+@pytest.mark.parametrize(("isolated_app", "decision"), [("full", "approve"), ("delta", "reject")], indirect=["isolated_app"], ids=["full-approve", "delta-reject"])
 def test_resolved_call_reaches_the_history_feed_once(isolated_app, decision):  # noqa: F811
     _enable_approval()
     with patch(_MODEL_PATCH, new=_fake_model), TestClient(isolated_app) as client:

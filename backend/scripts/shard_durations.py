@@ -6,6 +6,7 @@ import heapq
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -36,30 +37,35 @@ def pytest_collection_finish(session):
     Path(path).write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def step_ratio(jobs: list[dict], splits: int) -> float | None:
-    """Compare only the test steps of complete, successful, same-size matrices."""
-    expected = {f"Run unit tests of backend (shard {i} of {splits})" for i in range(1, splits + 1)}
+def step_ratio(jobs: list[dict]) -> float | None:
+    """Compare only the test steps of complete, successful matrices of any size."""
     times = {}
+    expected = set()
     for job in jobs:
         for step in job["steps"]:
             name = step["name"]
-            if name not in expected:
+            match = re.fullmatch(r"Run unit tests of backend \(shard (\d+) of (\d+)\)", name)
+            if not match:
                 continue
+            expected.add(int(match[2]))
+            name = int(match[1])
             if name in times or step["conclusion"] != "success" or job["conclusion"] != "success":
                 return None
             seconds = (datetime.fromisoformat(step["completed_at"]) - datetime.fromisoformat(step["started_at"])).total_seconds()
             if seconds <= 0:
                 return None
             times[name] = seconds
-    return max(times.values()) / min(times.values()) if times.keys() == expected else None
+    if len(expected) != 1 or times.keys() != set(range(1, expected.pop() + 1)):
+        return None
+    return max(times.values()) / min(times.values())
 
 
-def recent_ratios(splits: int) -> list[float | None]:
+def recent_ratios() -> list[float | None]:
     def api(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"]))
 
     runs = api("workflows/backend-unit-tests.yml/runs?branch=main&event=push&status=success&per_page=3")
-    return [step_ratio(api(f"runs/{run['id']}/jobs?per_page=100")["jobs"], splits) for run in runs["workflow_runs"]]
+    return [step_ratio(api(f"runs/{run['id']}/jobs?per_page=100")["jobs"]) for run in runs["workflow_runs"]]
 
 
 def refresh_reason(missing: int, total: int, baseline_size: int, additions: list[int], ratios: list[float | None]) -> str:
@@ -82,7 +88,7 @@ def check(manifest: list[list[str]], ids: set[str]) -> None:
         additions = [int(line.split()[0]) for line in log.splitlines() if line.strip()]
         reason = refresh_reason(missing, len(ids), len(baseline), additions, [])
         if not reason:
-            ratios = recent_ratios(len(manifest))
+            ratios = recent_ratios()
             print("Recent slowest/fastest test step ratios:", ratios)
             reason = refresh_reason(missing, len(ids), len(baseline), additions, ratios)
 

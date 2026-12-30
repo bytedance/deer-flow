@@ -18,6 +18,7 @@ from test_extension_agent_runs import runtime as _runtime_fixture
 host = _host_fixture
 runtime = _runtime_fixture
 repo = _repo_fixture
+SELECTED_SCOPE = {"version": 1, "mode": "selected", "dataset_ids": ["approved"], "document_filters": [{"dataset_id": "approved", "document_ids": ["one"]}]}
 
 
 def graph_factory(factory, answer, schema=MessagesState):
@@ -288,11 +289,15 @@ async def test_revoked_original_authority_cannot_launch_followup(batch_host, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scope",
+    ("repo", "scope"),
     [
-        {"version": 1, "mode": "disabled"},
-        {"version": 1, "mode": "selected", "dataset_ids": ["approved"], "document_filters": [{"dataset_id": "approved", "document_ids": ["one"]}]},
+        ("sqlite", {"version": 1, "mode": "disabled"}),
+        ("sqlite", SELECTED_SCOPE),
+        # Both backends store the scope in the same JSON column, so the nested one is enough here.
+        ("postgres", SELECTED_SCOPE),
     ],
+    ids=["sqlite-scope0", "sqlite-scope1", "postgres-scope1"],
+    indirect=["repo"],
 )
 async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_host, monkeypatch, scope):
     from types import SimpleNamespace
@@ -432,18 +437,7 @@ async def test_followup_waits_for_an_actual_answer_without_a_goal(batch_host, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "reason", "cancelled"),
-    [
-        ("interrupted", None, True),
-        ("success", "token_capped", True),
-        ("error", "token_capped", True),
-        ("success", "loop_capped", True),
-        ("error", "loop_capped", True),
-        ("success", "subagent_limit_capped", False),
-    ],
-)
-async def test_source_completion_preserves_existing_hard_stop_policy(batch_host, status, reason, cancelled):
+async def test_source_completion_preserves_existing_hard_stop_policy(batch_host):
     from types import SimpleNamespace
 
     from deerflow.config.subagent_batches_config import SubagentBatchesConfig
@@ -452,9 +446,35 @@ async def test_source_completion_preserves_existing_hard_stop_policy(batch_host,
 
     controller, batch, repo, _, state, _ = batch_host
     state.subagent_batch_service = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), cancel_continuation=controller.cancel)
-    await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status=status, stop_reason=reason))
-    current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
-    assert (current["continuation_status"] == "cancelled") is cancelled
+    for index, (status, reason, cancelled) in enumerate(
+        [
+            ("interrupted", None, True),
+            ("success", "token_capped", True),
+            ("error", "token_capped", True),
+            ("success", "loop_capped", True),
+            ("error", "loop_capped", True),
+            ("success", "subagent_limit_capped", False),
+        ]
+    ):
+        # Each outcome gets its own source run with a finished batch and a claimed follow-up.
+        source = await create(
+            repo,
+            [{"key": "a", "prompt": "Read A"}],
+            batch_id=f"batch-{index}",
+            submission_key=f"run-{index}:call",
+            user_id=batch["user_id"],
+            thread_id=batch["thread_id"],
+            run_id=f"run-{index}",
+            continuation=batch["continuation"],
+        )
+        (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=120, limit=1)
+        assert await finish(repo, item)
+        (claimed,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="continuation-worker", lease_seconds=120)
+        assert claimed["id"] == source["id"]
+
+        await controller.source_finished(SimpleNamespace(run_id=claimed["run_id"], thread_id=batch["thread_id"], status=status, stop_reason=reason))
+        current = await repo.get_batch(source["id"], user_id=batch["user_id"])
+        assert (current["continuation_status"] == "cancelled") is cancelled, (status, reason)
 
 
 @pytest.mark.asyncio
@@ -551,7 +571,15 @@ async def test_source_error_preserves_accepted_items_and_suppresses_followups(ba
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["assistant-reply", "tool-only", "empty-reply", "thinking-only"])
+@pytest.mark.parametrize(
+    ("repo", "ending"),
+    [
+        *(("sqlite", ending) for ending in ("assistant-reply", "tool-only", "empty-reply", "thinking-only")),
+        # The last three endings differ only in the reply the worker reads, not in any SQL.
+        *(("postgres", ending) for ending in ("assistant-reply", "tool-only")),
+    ],
+    indirect=["repo"],
+)
 async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch, ending):
     from app.gateway import services
     from deerflow.agents.thread_state import ThreadState

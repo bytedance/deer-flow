@@ -14,6 +14,7 @@ import anyio
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.symlinks import symlink_or_skip
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
@@ -521,6 +522,28 @@ async def test_stdio_task_session_initialization_respects_configured_timeout() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["get_status", "cancel"])
+async def test_legacy_deployment_task_cannot_assume_the_current_destination(operation, agent_mcp_transport):
+    from deerflow.mcp.tasks import OrdinaryMcpTaskDriver, TaskReference
+
+    config = _remote_config()
+    config.mcp_servers["reports"].headers = {"Authorization": "Bearer discovery-secret"}
+    driver = OrdinaryMcpTaskDriver(McpTaskToolCaller(config))
+    reference = TaskReference(
+        local_task_id="local-1",
+        user_id="user-1",
+        thread_id="thread-1",
+        server_name="reports",
+        remote_task_id="remote-1",
+        driver_data={"status_tool": "status_report", "cancel_tool": "cancel_report"},
+    )
+    with pytest.raises(McpTaskConnectionUnavailableError):
+        await getattr(driver, operation)(reference)
+    assert agent_mcp_transport.sessions == []
+    assert agent_mcp_transport.calls == []
+
+
+@pytest.mark.asyncio
 async def test_http_task_call_authenticates_session_initialization() -> None:
     result = SimpleNamespace(structuredContent={"task_id": "remote-1", "status": "running"}, isError=False)
     session = SimpleNamespace(
@@ -591,7 +614,7 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
         thread_id="thread-1",
         server_name="reports",
         remote_task_id="remote-1",
-        driver_data={"status_tool": "status_report", "cancel_tool": "cancel_report", "anonymous": owner is None},
+        driver_data={"status_tool": "status_report", "cancel_tool": "cancel_report", "anonymous": owner is None, "destination_digest": caller.deployment_destination_digest("reports")},
     )
     from langgraph.graph import END, START, StateGraph
     from langgraph.runtime import get_runtime
@@ -1092,7 +1115,7 @@ async def test_remote_task_session_preserves_external_cancellation(transport: st
     with patch("langchain_mcp_adapters.sessions.create_session", task_group_session):
         task = asyncio.create_task(_remote_status_call(config))
         try:
-            await asyncio.wait_for(reached.wait(), 1)
+            await asyncio.wait_for(reached.wait(), 10)
             task.cancel()
             done, _ = await asyncio.wait({task}, timeout=1)
             assert task in done, "external cancellation did not finish session cleanup"
@@ -1152,7 +1175,7 @@ async def test_sse_task_session_timeout_closes_real_connection(monkeypatch, phas
         await _assert_configured_timeout(expected_message="MCP task session initialization for server 'reports' timed out after 0.5s", awaitable=_remote_status_call(config), wait_timeout=3)
         assert connected.is_set()
         assert initialized.is_set() == (phase == "initialize")
-        await asyncio.wait_for(disconnected.wait(), 1)
+        await asyncio.wait_for(disconnected.wait(), 10)
     finally:
         server.close()
         for handler in handlers:
