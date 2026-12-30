@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -149,17 +150,27 @@ class NotificationDeliveryWorker:
                     self._task = None
 
     async def run_once(self, *, now: datetime) -> None:
-        await self._recover_stale_sending(now)
+        # A handled TaskGroup failure can leave a cancellation request on its
+        # parent. Keep recovery's count out of the subsequent claim.
+        await asyncio.create_task(self._recover_stale_sending(now))
         excluded = self._current_exclusions()
         if excluded is None:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size)
         else:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size, exclude_providers=excluded)
-        remaining = iter(rows)
-        for row in remaining:
+        remaining = deque(rows)
+
+        async def deliver_next() -> None:
+            # Cancellation before this task starts must release its claim too.
+            await self._deliver_isolated(remaining.popleft())
+
+        while remaining:
+            row = remaining[0]
             cancellations_before = _cancellation_count()
             try:
-                await self._deliver_isolated(row)
+                # Isolate retry cancellation counts while keeping the send
+                # attached to the worker for shutdown.
+                await asyncio.create_task(deliver_next())
             except asyncio.CancelledError:
                 if _cancellation_count() <= cancellations_before:
                     # A cancelled ACK leaves delivery uncertain. Let stale recovery

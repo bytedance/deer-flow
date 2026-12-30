@@ -675,16 +675,24 @@ async def _handle_earlier_cancellation():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_claim_dependency_retries_on_the_next_poll():
+@pytest.mark.parametrize("earlier_failure", ["previous_poll", "same_poll_recovery"])
+async def test_cancelled_claim_dependency_retries_on_the_next_poll(earlier_failure):
     polled_again = asyncio.Event()
+    cancel_on_claim = 1 if earlier_failure == "same_poll_recovery" else 2
 
     class Repo(FakeDeliveryRepo):
+        async def reset_stale_sending_rows(self, **kwargs):
+            if earlier_failure == "same_poll_recovery" and not self.claims:
+                await _handle_earlier_cancellation()
+                raise RuntimeError("stale recovery failed")
+            return await super().reset_stale_sending_rows(**kwargs)
+
         async def claim_due_deliveries(self, **kwargs):
             rows = await super().claim_due_deliveries(**kwargs)
-            if len(self.claims) == 1:
+            if len(self.claims) < cancel_on_claim:
                 await _handle_earlier_cancellation()
                 return rows
-            if len(self.claims) == 2:
+            if len(self.claims) == cancel_on_claim:
                 query = asyncio.create_task(asyncio.Event().wait())
                 query.cancel()
                 await query
@@ -696,9 +704,32 @@ async def test_cancelled_claim_dependency_retries_on_the_next_poll():
     try:
         await asyncio.wait_for(polled_again.wait(), timeout=5)
         assert not worker._task.done()
-        assert worker._task.cancelling() == 1
+        assert worker._task.cancelling() == (0 if earlier_failure == "same_poll_recovery" else 1)
     finally:
         await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_delivery_task_starts_releases_the_whole_batch():
+    released = []
+
+    class Repo(FakeDeliveryRepo):
+        async def claim_due_deliveries(self, **kwargs):
+            rows = await super().claim_due_deliveries(**kwargs)
+            # Queue cancellation ahead of the first delivery task's initial step.
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            return rows
+
+        async def release_unstarted_deliveries(self, claims):
+            released.extend(claims)
+
+    repo = Repo([dict(_delivery_row(delivery_id=name), claim_token=name) for name in ("first", "second")])
+    channel = FakeChannel()
+    worker = _make_worker(repo, channel)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(worker.run_once(now=datetime.now(UTC)))
+    assert channel.sent == []
+    assert released == [("first", "first"), ("second", "second")]
 
 
 @pytest.mark.asyncio
