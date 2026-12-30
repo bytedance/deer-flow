@@ -1,3 +1,4 @@
+import enum
 import logging
 import os
 import threading
@@ -22,6 +23,7 @@ from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow_sandbox_api.config_view import (
     SandboxProviderConfigView,
     register_provider_config_view_resolver,
+    use_provider_config_view,
 )
 from deerflow_sandbox_api.exceptions import (
     SandboxRuntimeError as SandboxRuntimeError,
@@ -857,7 +859,7 @@ def check_sandbox_config_compatible(
 
 
 def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxProvider:
-    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _lifecycle_generation, _state_generation
+    global _default_sandbox_provider, _default_sandbox_factory_path, _default_sandbox_provider_binding, _active_sandbox_binding, _active_binding_token, _cached_provider_config_view_pair, _lifecycle_generation, _state_generation
     # Fast path: a single locked read so a concurrent reset/shutdown can't null
     # the global between the check and the return.
     with _provider_lock:
@@ -893,16 +895,25 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
             construction_app_config = _build_bound_construction_app_config(unbound_token)
         factory_path = target_spec.factory_path
         cls = resolve_class(factory_path, SandboxProvider)
-        if construction_app_config is not None:
-            from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+        construction_view: SandboxProviderConfigView | None = None
+        if bound is not None:
+            with _provider_lock:
+                cached = _cached_provider_config_view_pair
+                if cached is not None and cached[0] is target_spec:
+                    construction_view = cached[1]
+        if construction_view is None:
+            construction_view = _build_provider_config_view(target_spec)
+        with use_provider_config_view(construction_view):
+            if construction_app_config is not None:
+                from deerflow.config.app_config import pop_current_app_config, push_current_app_config
 
-            push_current_app_config(construction_app_config)
-            try:
+                push_current_app_config(construction_app_config)
+                try:
+                    provider = cls(**kwargs)
+                finally:
+                    pop_current_app_config()
+            else:
                 provider = cls(**kwargs)
-            finally:
-                pop_current_app_config()
-        else:
-            provider = cls(**kwargs)
 
         orphan: SandboxProvider | None = None
         conflicting_active: EffectiveSandboxBindingSpec | None = None
@@ -948,6 +959,8 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
                 if _active_sandbox_binding is None:
                     _active_sandbox_binding = target_spec
                     _active_binding_token = unbound_token if unbound_token is not None else _BindingToken()
+                if _active_sandbox_binding is target_spec:
+                    _cached_provider_config_view_pair = (target_spec, construction_view)
                 _default_sandbox_provider = provider
                 _default_sandbox_factory_path = factory_path
                 _default_sandbox_provider_binding = _active_sandbox_binding
@@ -1156,6 +1169,60 @@ def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None 
         discard_sandbox_lease_manager(previous)
 
 
+def _extract_exact_str(value: str) -> str:
+    """Return the exact underlying ``str`` without invoking overridden ``__str__``."""
+    if type(value) is str:
+        return value
+    if isinstance(value, enum.Enum) and type(value.value) is str:
+        return value.value
+    return str.__str__(value)
+
+
+def _normalize_host_option_value_for_view(value: Any) -> Any:
+    """Coerce host-accepted scalar/secret subclasses to exact immutable types for ``SandboxProviderConfigView``."""
+    from pydantic import SecretBytes, SecretStr
+
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return value
+    if isinstance(value, enum.Enum) and type(value.value) in (type(None), bool, int, float, str, bytes):
+        return value
+    if isinstance(value, SecretStr):
+        raw = value.get_secret_value()
+        return SecretStr(_extract_exact_str(raw) if isinstance(raw, str) else raw)
+    if isinstance(value, SecretBytes):
+        raw = value.get_secret_value()
+        if isinstance(raw, memoryview):
+            raw = raw.tobytes()
+        elif isinstance(raw, (bytearray, bytes)) and type(raw) is not bytes:
+            with memoryview(raw) as mv:
+                raw = mv.tobytes()
+        return SecretBytes(raw)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, str):
+        return _extract_exact_str(value)
+    if isinstance(value, Mapping):
+        return {(_extract_exact_str(k) if isinstance(k, str) else k): _normalize_host_option_value_for_view(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_normalize_host_option_value_for_view(item) for item in value)
+    if isinstance(value, list):
+        return [_normalize_host_option_value_for_view(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_normalize_host_option_value_for_view(item) for item in value)
+    return value
+
+
+def _build_provider_config_view(spec: EffectiveSandboxBindingSpec) -> SandboxProviderConfigView:
+    return SandboxProviderConfigView(
+        provider_id=spec.provider_id,
+        factory_path=spec.factory_path,
+        options=_normalize_host_option_value_for_view(spec.effective_options),
+        config_fingerprint=spec.config_fingerprint,
+    )
+
+
 def _host_provider_config_view_resolver() -> SandboxProviderConfigView | None:
     """Expose the active in-memory binding spec as a cached, zero-I/O sandbox API view."""
     global _cached_provider_config_view_pair
@@ -1167,12 +1234,7 @@ def _host_provider_config_view_resolver() -> SandboxProviderConfigView | None:
         cached = _cached_provider_config_view_pair
         if cached is not None and cached[0] is spec:
             return cached[1]
-    view = SandboxProviderConfigView(
-        provider_id=spec.provider_id,
-        factory_path=spec.factory_path,
-        options=spec.effective_options,
-        config_fingerprint=spec.config_fingerprint,
-    )
+    view = _build_provider_config_view(spec)
     with _provider_lock:
         if _active_sandbox_binding is spec:
             cached = _cached_provider_config_view_pair

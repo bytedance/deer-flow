@@ -875,10 +875,19 @@ instead of `deerflow-harness`. It ships the pure-stdlib `Sandbox` and
 To read active provider options without touching `config.yaml` or importing host
 internals, call `get_active_provider_config_view()`, which returns a narrow,
 deeply frozen `SandboxProviderConfigView` backed by the host's in-memory binding
-(`repr()` / `str()` print option keys only so values are not echoed in logs or
-tracebacks, while providers read configured values from `view.options`; note
-that Pydantic `SecretStr` entries from host config stay `SecretStr` objects and
-should be unwrapped with `.get_secret_value()` when needed). In
+both during cold-start provider construction (direct or pre-bound, even inside
+an outer `use_provider_config_view(None)`) and after initialization (`repr()` /
+`str()` print option keys only so values are not echoed in logs or tracebacks,
+while providers read configured values from `view.options`; note that Pydantic
+`SecretStr` entries from host config stay `SecretStr` objects and should be
+unwrapped with `.get_secret_value()` when needed). When constructing
+`SandboxProviderConfigView` directly, option leaf values must be exact
+immutable stdlib scalars (including `Decimal`, `UUID`, `date`/`time`/`datetime`
+with immutable `timezone`/`ZoneInfo`, `Path`, `re.Pattern`, `range`, `complex`),
+scalar `Enum` singletons (treated as immutable), or `SecretStr` / `SecretBytes`,
+while mappings, sequences (including `deque` and `array`), sets, and
+`bytearray` / `memoryview` buffers are recursively copied into immutable
+equivalents and unsupported mutable objects raise `TypeError`. In
 offline provider unit tests, bind a synthetic view with
 `with use_provider_config_view(view):` (or `use_provider_config_view(None)` to
 suppress any host binding) and run the provider's test suite with no DeerFlow

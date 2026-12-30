@@ -250,7 +250,50 @@ try:
     asyncio.run(provider.sync_agent_skills_async(sb_id, thread_id="t1", user_id="u1", projection=projection))
     assert provider.synced == [("sb-isolated", "t1", "u1", Path("/p"))]
 
-    view = SandboxProviderConfigView(provider_id="pilot", factory_path="pilot:Provider", options={"api_key": "secret"}, config_fingerprint="fp-1")
+    raw_q = __import__("collections").deque(["a"])
+    raw_buf = bytearray(b"abc")
+    raw_mv_buf = bytearray(b"xyz")
+    raw_arr = __import__("array").array("i", [1, 2])
+    raw_backing = {"k": "v"}
+    view = SandboxProviderConfigView(
+        provider_id="pilot",
+        factory_path="pilot:Provider",
+        options={
+            "api_key": "secret",
+            "queue": raw_q,
+            "buffer": raw_buf,
+            "view_buf": memoryview(raw_mv_buf),
+            "arr": raw_arr,
+            "proxy": __import__("types").MappingProxyType(raw_backing),
+        },
+        config_fingerprint="fp-1",
+    )
+    raw_q.append("b")
+    raw_buf[0] = ord("Z")
+    raw_mv_buf[0] = ord("Q")
+    raw_arr[0] = 99
+    raw_backing["k"] = "mutated"
+    assert view.options["queue"] == ("a",)
+    assert view.options["buffer"] == b"abc"
+    assert view.options["view_buf"] == b"xyz"
+    assert view.options["arr"] == (1, 2)
+    assert view.options["proxy"]["k"] == "v"
+    try:
+        view.options["buffer"][0] = ord("X")
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("view.options['buffer'] must be immutable")
+    assert raw_buf == bytearray(b"Zbc")
+
+    for bad_val in (SimpleNamespace(x=1), object(), __import__("io").BytesIO(b"secret")):
+        try:
+            SandboxProviderConfigView(provider_id="bad", factory_path="bad:P", options={"bad": bad_val})
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"Expected TypeError for {type(bad_val).__name__}")
+
     with use_provider_config_view(view):
         assert get_active_provider_config_view() is view
     assert get_active_provider_config_view() is None
@@ -696,6 +739,322 @@ def test_config_view_rejects_invalid_options_cycles_depth_and_non_str_keys() -> 
         cursor = nxt
     with pytest.raises(ValueError, match="maximum depth"):
         SandboxProviderConfigView(provider_id="x", factory_path="x:Y", options=deep)
+
+    # Mutable sequences/buffers/proxies freeze into isolated immutable equivalents.
+    import array
+    import datetime as dt
+    import decimal
+    import enum
+    import io
+    import re
+    import uuid
+    from collections import UserString, deque
+    from collections.abc import Set as AbstractSet
+    from pathlib import PurePosixPath
+    from types import MappingProxyType
+
+    from pydantic import SecretBytes, SecretStr
+
+    class _Mode(enum.StrEnum):
+        FAST = "fast"
+
+    class _OldStrEnum(str, enum.Enum):  # noqa: UP042
+        FAST = "fast"
+
+    class _IntMode(enum.IntEnum):
+        TWO = 2
+
+    class _MutableEnum(enum.Enum):
+        BAD = ["mutable"]
+
+    class _MutableTz(dt.tzinfo):
+        def __init__(self, minutes: int) -> None:
+            self.minutes = minutes
+
+        def utcoffset(self, d: dt.datetime | None) -> dt.timedelta:
+            return dt.timedelta(minutes=self.minutes)
+
+        def tzname(self, d: dt.datetime | None) -> str:
+            return "MUT"
+
+        def dst(self, d: dt.datetime | None) -> dt.timedelta:
+            return dt.timedelta(0)
+
+    class _MutableTzEnum(enum.Enum):
+        BAD = dt.datetime(2026, 12, 30, tzinfo=_MutableTz(0))
+
+    class _SubBytes(bytes):
+        pass
+
+    class _EvilByteArray(bytearray):
+        def __bytes__(self) -> bytes:
+            return _SubBytes(b"evil")
+
+    class _UnhashableElementSet(AbstractSet):
+        def __contains__(self, item: object) -> bool:
+            return False
+
+        def __iter__(self):
+            yield {"k": "v"}
+
+        def __len__(self) -> int:
+            return 1
+
+    class _MutableStr(str):
+        def __str__(self) -> str:
+            return "CORRUPT"
+
+    class _CustomMutable:
+        def __init__(self, secret: str) -> None:
+            self.secret = secret
+
+    raw_deque = deque([{"nested": bytearray(b"hi")}])
+    raw_buffer = bytearray(b"abc")
+    raw_evil_ba = _EvilByteArray(b"abc")
+    raw_mv_backing = bytearray(b"xyz")
+    raw_arr = array.array("i", [1, 2, 3])
+    raw_proxy_backing = {"inner": "orig"}
+    raw_secret = SecretStr("top-secret-str")
+    raw_secret_bytes = SecretBytes(b"top-secret-bytes")
+
+    frozen_view = SandboxProviderConfigView(
+        provider_id="freeze",
+        factory_path="freeze:Provider",
+        options={
+            "queue": raw_deque,
+            "buffer": raw_buffer,
+            "evil_ba": raw_evil_ba,
+            "mv": memoryview(raw_mv_backing),
+            "arr": raw_arr,
+            "proxy": MappingProxyType(raw_proxy_backing),
+            "mode": _Mode.FAST,
+            "old_mode": _OldStrEnum.FAST,
+            "int_mode": _IntMode.TWO,
+            "path": Path("/tmp/demo"),
+            "pure_path": PurePosixPath("/mnt/user-data"),
+            "pattern": re.compile(r"^foo\d+$"),
+            "span": range(3),
+            "z": complex(1, 2),
+            "amount": decimal.Decimal("1.25"),
+            "uid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+            "ts": dt.datetime(2026, 12, 30, tzinfo=dt.UTC),
+            "secret_str": raw_secret,
+            "secret_bytes": raw_secret_bytes,
+        },
+        config_fingerprint="fp-freeze",
+    )
+
+    # Mutating original inputs does not leak into the view.
+    raw_deque.append({"nested": bytearray(b"later")})
+    raw_buffer[0] = ord("Z")
+    raw_evil_ba[0] = ord("Q")
+    raw_mv_backing[0] = ord("Q")
+    raw_arr[0] = 99
+    raw_proxy_backing["inner"] = "mutated"
+    assert frozen_view.options["queue"] == (MappingProxyType({"nested": b"hi"}),)
+    assert frozen_view.options["buffer"] == b"abc"
+    assert type(frozen_view.options["evil_ba"]) is bytes
+    assert frozen_view.options["evil_ba"] == b"abc"
+    assert frozen_view.options["mv"] == b"xyz"
+    assert frozen_view.options["arr"] == (1, 2, 3)
+    assert frozen_view.options["proxy"]["inner"] == "orig"
+    assert frozen_view.options["old_mode"] is _OldStrEnum.FAST
+    assert frozen_view.options["int_mode"] is _IntMode.TWO
+    assert frozen_view.options["pure_path"] == PurePosixPath("/mnt/user-data")
+    assert frozen_view.options["span"] == range(3)
+    assert frozen_view.options["z"] == complex(1, 2)
+    assert frozen_view.options["secret_str"] == SecretStr("top-secret-str")
+    assert frozen_view.options["secret_str"] is not raw_secret
+    assert frozen_view.options["secret_bytes"] == SecretBytes(b"top-secret-bytes")
+    assert frozen_view.options["secret_bytes"] is not raw_secret_bytes
+
+    # Mutating the frozen view fails and leaves original inputs untouched.
+    with pytest.raises(TypeError):
+        frozen_view.options["buffer"][0] = ord("X")  # type: ignore[index]
+    assert raw_buffer == bytearray(b"Zbc")
+    with pytest.raises(TypeError):
+        frozen_view.options["arr"][0] = 42  # type: ignore[index]
+    assert raw_arr[0] == 99
+    with pytest.raises(TypeError):
+        frozen_view.options["proxy"]["inner"] = "overwrite"  # type: ignore[index]
+
+    cyclic_deque: deque[object] = deque()
+    cyclic_deque.append(cyclic_deque)
+    with pytest.raises(ValueError, match="circular"):
+        SandboxProviderConfigView(provider_id="x", factory_path="x:Y", options={"loop": cyclic_deque})
+
+    with pytest.raises(TypeError, match=r"options\.bad_set"):
+        SandboxProviderConfigView(provider_id="x", factory_path="x:Y", options={"bad_set": _UnhashableElementSet()})
+
+    # Unsupported mutable or custom objects fail closed without leaking values.
+    for unsupported in (
+        SimpleNamespace(secret="do-not-leak"),
+        object(),
+        io.BytesIO(b"do-not-leak"),
+        _CustomMutable("do-not-leak"),
+        _MutableStr("do-not-leak"),
+        UserString(""),
+        UserString("do-not-leak"),
+        dt.datetime(2026, 12, 30, tzinfo=_MutableTz(0)),
+        dt.time(12, 0, tzinfo=_MutableTz(0)),
+        _MutableEnum.BAD,
+        _MutableTzEnum.BAD,
+    ):
+        with pytest.raises(TypeError, match=r"options\.bad") as exc_info:
+            SandboxProviderConfigView(provider_id="x", factory_path="x:Y", options={"bad": unsupported})
+        assert "do-not-leak" not in str(exc_info.value)
+
+    # Host Python API may pass str/int/float/Enum/SecretStr subclasses through bind_sandbox_config();
+    # the host view resolver must normalize them without calling overridden __str__/__int__/__float__
+    # or corrupting (str, enum.Enum) values/keys/secrets.
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox import bind_sandbox_config
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    class _SubInt(int):
+        def __int__(self) -> int:
+            return 99
+
+    class _SubFloat(float):
+        def __float__(self) -> float:
+            return 9.9
+
+    class _SubSecretStr(SecretStr):
+        pass
+
+    reset_sandbox_provider()
+    try:
+        bind_sandbox_config(
+            SandboxConfig(
+                use="example.external_sandbox:ExternalSandboxProvider",
+                options={
+                    _MutableStr("label"): _MutableStr("hello"),
+                    _OldStrEnum.FAST: _OldStrEnum.FAST,
+                    "str_enum": _Mode.FAST,
+                    "int_enum": _IntMode.TWO,
+                    "count": _SubInt(7),
+                    "ratio": _SubFloat(1.5),
+                    "token": _SubSecretStr("subclass-secret"),
+                    "enum_secret": SecretStr(_OldStrEnum.FAST),
+                },
+            )
+        )
+        host_sub_view = get_active_provider_config_view()
+        assert host_sub_view is not None
+        assert type(host_sub_view.options["label"]) is str
+        assert host_sub_view.options["label"] == "hello"
+        assert host_sub_view.options["fast"] is _OldStrEnum.FAST
+        assert host_sub_view.options["fast"] == "fast"
+        assert host_sub_view.options["str_enum"] is _Mode.FAST
+        assert host_sub_view.options["int_enum"] is _IntMode.TWO
+        assert type(host_sub_view.options["count"]) is int
+        assert host_sub_view.options["count"] == 7
+        assert type(host_sub_view.options["ratio"]) is float
+        assert host_sub_view.options["ratio"] == 1.5
+        assert type(host_sub_view.options["token"]) is SecretStr
+        assert host_sub_view.options["token"].get_secret_value() == "subclass-secret"
+        assert type(host_sub_view.options["enum_secret"]) is SecretStr
+        assert host_sub_view.options["enum_secret"].get_secret_value() == "fast"
+    finally:
+        reset_sandbox_provider()
+
+
+def test_config_view_available_during_direct_and_prebound_cold_start_construction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox import bind_sandbox_config, get_active_sandbox_binding, get_sandbox_provider
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    observed_during_init: list[tuple[SandboxProviderConfigView | None, object]] = []
+
+    class _RegionExternalProvider(_RecordingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            view = get_active_provider_config_view()
+            observed_during_init.append((view, get_active_sandbox_binding()))
+            self.seen_view = view
+            self.region = view.options["region"] if view is not None else "fallback-region"
+
+    class _FailingExternalProvider(_RecordingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            view = get_active_provider_config_view()
+            assert view is not None
+            assert view.options["region"] == "region-a"
+            assert get_active_sandbox_binding() is None
+            raise RuntimeError("constructor failed")
+
+    factory_path = "example.external_sandbox:RegionExternalProvider"
+    sandbox_cfg = SandboxConfig(use=factory_path, options={"region": "region-a"})
+    app_cfg = AppConfig(sandbox=sandbox_cfg)
+
+    reset_sandbox_provider()
+    try:
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_app_config", lambda: app_cfg)
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.resolve_class", lambda path, base: _RegionExternalProvider)
+
+        # 1. Direct, unbound cold start: constructor sees validated options while global binding stays unpublished.
+        direct_provider = get_sandbox_provider()
+        assert isinstance(direct_provider, _RegionExternalProvider)
+        assert direct_provider.region == "region-a"
+        assert direct_provider.seen_view is not None
+        assert direct_provider.seen_view.options["region"] == "region-a"
+        assert observed_during_init[-1][1] is None  # global binding unpublished until install succeeds
+        post_direct_view = get_active_provider_config_view()
+        assert post_direct_view is not None
+        assert post_direct_view == direct_provider.seen_view
+        assert dict(post_direct_view.options) == dict(direct_provider.seen_view.options)
+
+        # 2. Pre-bound start without pre-warmed cache populates cache and matches constructor view.
+        reset_sandbox_provider()
+        observed_during_init.clear()
+        bound_spec = bind_sandbox_config(sandbox_cfg)
+        prebound_cold_provider = get_sandbox_provider()
+        assert isinstance(prebound_cold_provider, _RegionExternalProvider)
+        assert prebound_cold_provider.region == "region-a"
+        assert prebound_cold_provider.seen_view is not None
+        assert get_active_provider_config_view() is prebound_cold_provider.seen_view
+        assert dict(prebound_cold_provider.seen_view.options) == dict(direct_provider.seen_view.options)
+        assert observed_during_init[-1][1] is bound_spec
+
+        # 3. Pre-bound start with pre-warmed view cache reuses the cached view instance.
+        reset_sandbox_provider()
+        observed_during_init.clear()
+        bound_spec = bind_sandbox_config(sandbox_cfg)
+        precached_view = get_active_provider_config_view()
+        assert precached_view is not None
+        prebound_provider = get_sandbox_provider()
+        assert isinstance(prebound_provider, _RegionExternalProvider)
+        assert prebound_provider.region == "region-a"
+        assert prebound_provider.seen_view is precached_view
+        assert get_active_provider_config_view() is precached_view
+        assert prebound_provider.seen_view.provider_id == direct_provider.seen_view.provider_id
+        assert prebound_provider.seen_view.factory_path == direct_provider.seen_view.factory_path
+        assert prebound_provider.seen_view.config_fingerprint == direct_provider.seen_view.config_fingerprint
+        assert dict(prebound_provider.seen_view.options) == dict(direct_provider.seen_view.options)
+        assert observed_during_init[-1][1] is bound_spec
+
+        # 4. Outer use_provider_config_view(None) does not blind cold-start construction and restores afterward.
+        reset_sandbox_provider()
+        observed_during_init.clear()
+        with use_provider_config_view(None):
+            suppressed_outer_provider = get_sandbox_provider()
+            assert isinstance(suppressed_outer_provider, _RegionExternalProvider)
+            assert suppressed_outer_provider.region == "region-a"
+            assert get_active_provider_config_view() is None
+        post_suppressed = get_active_provider_config_view()
+        assert post_suppressed is not None
+        assert post_suppressed.options["region"] == "region-a"
+
+        # 5. Failing unbound constructor leaves global binding unpublished and view cleared.
+        reset_sandbox_provider()
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.resolve_class", lambda path, base: _FailingExternalProvider)
+        with pytest.raises(RuntimeError, match="constructor failed"):
+            get_sandbox_provider()
+        assert get_active_sandbox_binding() is None
+        assert get_active_provider_config_view() is None
+    finally:
+        reset_sandbox_provider()
 
 
 def test_config_view_contextvar_override_suppression_and_host_binding(monkeypatch: pytest.MonkeyPatch) -> None:

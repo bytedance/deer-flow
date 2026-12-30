@@ -27,6 +27,8 @@ from deerflow_sandbox_api import (
 )
 ```
 
+In DeerFlow hosts, `get_active_provider_config_view()` is available both inside a provider's constructor during cold start and after initialization. Option containers (mappings, sequences, sets, and `bytearray`/`memoryview` buffers) are deeply frozen into immutable copies; option leaves must be exact immutable stdlib scalars, scalar `Enum` singletons, or `SecretStr`/`SecretBytes`, and unsupported mutable objects raise `TypeError`.
+
 In offline provider tests, bind a synthetic configuration view without reading `config.yaml`:
 
 ```python
