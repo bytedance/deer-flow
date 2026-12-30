@@ -618,6 +618,37 @@ def _is_reasoning_effort_none(model_settings: dict) -> bool:
     return isinstance(reasoning, dict) and reasoning.get("effort") == "none"
 
 
+# Where the output cap of one call is kept: OpenAI and Anthropic ``max_tokens``,
+# Gemini ``max_output_tokens``, Ollama ``num_predict``.
+_OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict")
+
+
+def output_cap_of(source: object, fields: tuple[str, ...] = _OUTPUT_CAP_FIELDS) -> int | None:
+    """Return the output cap that a chat model or a model entry holds as a number."""
+    for field in fields:
+        value = getattr(source, field, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def configured_output_cap(model: object, model_config: object, model_overrides: dict | None = None) -> int | None:
+    """Return the output cap that *model* runs with, or ``None`` if nobody configured one.
+
+    The built model answers before its entry, because :func:`create_chat_model` and the
+    provider classes have the last word: ``$VAR`` strings become numbers, and a custom
+    agent or a thinking template replaces the cap. If the model holds none, ``max_tokens``
+    of the entry counts, also for Codex, which does not send it.
+
+    A cap that a provider class fills in by itself does not count. ``ChatAnthropic`` asks
+    for the model's maximum, and reserving that would take a third of the window from the
+    history.
+    """
+    if not any(getattr(model_config, field, None) for field in _OUTPUT_CAP_FIELDS) and not (model_overrides or {}).get("max_tokens"):
+        return None
+    return output_cap_of(model) or output_cap_of(model_config, ("max_tokens",))
+
+
 def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, model_overrides: dict | None = None, **kwargs) -> BaseChatModel:
     """Create a chat model instance from the config.
 
