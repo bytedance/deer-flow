@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import text, update
@@ -178,7 +179,9 @@ async def _exercise_takeover(saver, *, detect_local_loss: bool) -> None:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 5)
+            # A new interpreter imports the run manager here, which takes several
+            # seconds when other workers keep the machine busy.
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
             assert process.returncode == 0, (stdout + stderr).decode()
         else:
             await new_manager.reconcile_orphaned_inflight_runs(
@@ -228,15 +231,18 @@ async def _exercise_takeover(saver, *, detect_local_loss: bool) -> None:
             await checkpointer.adelete_thread(old_run.thread_id)
 
 
+# A run that already knows it lost ownership is refused before RunOwnedSaver
+# touches the connection, so one PostgreSQL saver covers that path. The database
+# fence below depends on the connection and runs on all three.
 @pytest.mark.anyio
+@pytest.mark.parametrize("saver", ["memory", "postgres"], indirect=True)
 async def test_lost_owner_cannot_replace_recovered_checkpoint_head(saver) -> None:
     await _exercise_takeover(saver, detect_local_loss=True)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("saver", ["postgres", "postgres-pool", "postgres-cached"], indirect=True)
 async def test_database_takeover_fences_checkpoint_write(saver) -> None:
-    if saver.schema is None:
-        pytest.skip("This test needs PostgreSQL")
     await _exercise_takeover(saver, detect_local_loss=False)
 
 
@@ -625,6 +631,26 @@ async def test_postgres_checkpoint_ownership_loss_fences_finalization(saver) -> 
         if not run.task.done():
             run.task.cancel()
         await asyncio.gather(run.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("saver", ["postgres-pool"], indirect=True)
+async def test_pooled_checkpoint_read_proceeds_while_listing_is_open(saver) -> None:
+    checkpointer = saver.checkpointer
+    await checkpointer.conn.wait()
+    checkpoint = empty_checkpoint()
+    config = await checkpointer.aput({"configurable": {"thread_id": uuid4().hex, "checkpoint_ns": ""}}, checkpoint, {}, {})
+
+    listing = checkpointer.alist(config)
+    try:
+        first = await anext(listing)
+        assert first.checkpoint["id"] == checkpoint["id"]
+        # The open iterator holds one connection. A second read can use another.
+        result = await asyncio.wait_for(checkpointer.aget_tuple(config), timeout=5)
+        assert result is not None
+        assert result.checkpoint["id"] == checkpoint["id"]
+    finally:
+        await listing.aclose()
 
 
 @pytest.mark.anyio

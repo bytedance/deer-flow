@@ -44,6 +44,45 @@ detector reconciles results against the admitted batch. A successful
 reads of the same path. The next read observes the current version and
 completed results remain in the repetition window.
 
+### File edits
+
+For the built-in `write_file` and `str_replace` tools, rewording the UI
+`description` keeps the same retry count. Invalid descriptions such as
+`null` stay distinct so the agent can correct them. An explicit `append=false` or
+single-edit `replace_all=false` has the same key as omitting the flag. The
+path, text, batch edits, and other arguments still count. These comparisons
+leave tool inputs and validation intact, including the ban on `replace_all`
+alongside `edits`.
+
+A first-match replacement can return `OK` six times while replacing six
+different occurrences. For such an edit the detector also compares the
+target's full-file digest from the last successful `read_file` in the
+window. A ranged read carries the same digest. A successful write invalidates
+older marks. A missing or conflicting mark keeps the previous retry count
+until a fresh read establishes a change. Returning to a previously observed
+version reuses its count. A write that leaves the target unchanged, including
+a write to another file, preserves the retry count for a failing edit.
+
+This uses the read-before-write mark already attached to the result. It
+performs no file I/O and grants no permission to write. If no usable mark
+was ever observed, the call and result still count. Appends, overwrites,
+batch edits, replace-all, and replacements that put the search text back
+also use the call and result. This keeps repeated appends bounded even as
+the file grows.
+
+Within the sliding window, a new file version can allow another attempt
+without clearing completed failures of the same first-match edit. With the
+defaults, five confirmed failures in repeated call sets block the sixth
+attempt, even if every reread finds a different version. The ordinary
+same-version check can still block the fifth. A successful replacement
+ends that edit's streak even when it runs separately. Parallel edits that
+take turns failing do not share a streak.
+
+For the same `write_file` or `str_replace` request, different error classes
+count together even after a write. For example, switching from `NotFoundError`
+to `PermissionError` does not restart the count. Verification commands can
+still distinguish changed error classes after an edit.
+
 ## Detection layers
 
 Three layers report through `_LoopDecision.detection_layer`, and each one keeps
@@ -59,8 +98,9 @@ Layers are evaluated in that order and the first triggered decision wins.
 
 ## Ping-pong cycles
 
-An `A → B → A → B` alternation has no two identical consecutive calls, so the
-hash layer never accumulates a count. A cycle step is keyed by a semantic
+An `A → B → A → B` alternation can revisit the same two targets with different
+arguments. Exact repeats still accumulate in the sliding window. The cycle
+layer requires a repeating error step. A cycle step is keyed by a semantic
 signature rather than the call hash: the tool names, the normalized target
 (file path, command, or URL), and — for a result that failed — the error
 signature. Two consecutive occurrences of the same signature mean the run

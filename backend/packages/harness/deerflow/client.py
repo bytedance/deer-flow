@@ -60,6 +60,7 @@ from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
 from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
+from deerflow.models.factory import configured_output_cap
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
 from deerflow.runtime import CheckpointStateAccessor
 from deerflow.runtime.checkpoint_mode import (
@@ -601,6 +602,7 @@ class DeerFlowClient:
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
                 model_fallbacks=model_fallbacks,
+                output_cap=configured_output_cap(chat_model, self._app_config.get_model_config(model_name), agent_model_overrides),
             ),
             outcome=layer_one,
             context=cfg,

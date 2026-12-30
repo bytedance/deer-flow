@@ -147,7 +147,8 @@ _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet",
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
 
 type _RunScopeKey = tuple[str, str | None]
-type _ObservationKey = tuple[str, str | None]
+type _FileVersions = frozenset[tuple[str, str]]
+type _ObservationKey = tuple[str, str | None, _FileVersions]
 
 # Deeply nested args cannot be serialized for a key; they collapse to one opaque key.
 _UNSERIALIZABLE_ARGS = "<unserializable>"
@@ -246,14 +247,6 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
         start_line, end_line, start_column = _normalized_read_range(args)
         return f"{path}:{start_line}-{end_line if end_line is not None else _OPEN_ENDED_READ}:{start_column}"
 
-    # write_file / str_replace are content-sensitive: same path may be updated
-    # with different payloads during iteration. Using only salient fields (path)
-    # can collapse distinct calls, so we hash full args to reduce false positives.
-    if name in {"write_file", "str_replace"}:
-        if fallback_key is not None:
-            return fallback_key
-        return _stable_args_key(args) or _UNSERIALIZABLE_ARGS
-
     if fallback_key is not None:
         return fallback_key
 
@@ -263,7 +256,18 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
     # single key, so the fifth *distinct* call hard-stopped the run. A sandbox
     # tool's UI narration is dropped, so rewording it cannot make a repeated
     # call look new (#1905).
-    if name in _UI_NARRATION_TOOLS:
+    if name in _FILE_WRITE_TOOLS:
+        # Only a valid description is UI narration. A corrected call must
+        # still run after validation failures such as description=null.
+        args = args.copy()
+        if isinstance(args.get("description"), str):
+            del args["description"]
+        if name == "write_file" and args.get("append") is False:
+            del args["append"]
+        # Even an explicit false is illegal alongside a batch of edits.
+        if name == "str_replace" and "edits" not in args and args.get("replace_all") is False:
+            del args["replace_all"]
+    elif name in _UI_NARRATION_TOOLS:
         args = {field: value for field, value in args.items() if field != "description"}
     return _stable_args_key(args) or _UNSERIALIZABLE_ARGS
 
@@ -551,6 +555,8 @@ class _CallObservation:
     result_hash: str | None = None
     raw_result_hash: str | None = None
     written_paths: frozenset[str] = frozenset()
+    read_versions: _FileVersions = frozenset()
+    edit_versions: _FileVersions = frozenset()
     tool_names: tuple[str, ...] = ()
     jitter_feature: tuple[str, frozenset[str]] | None = None
     target_signature: str | None = None
@@ -581,7 +587,14 @@ class _CallObservation:
 
     @property
     def key(self) -> _ObservationKey:
-        return self.call_hash, self.result_hash
+        return self.call_hash, self.result_hash, self.edit_versions
+
+    @property
+    def warning_key(self) -> _ObservationKey:
+        # A new version can justify a retry, but should not repeat the warning.
+        if self.edit_versions:
+            return self.call_hash, None, frozenset()
+        return self.key
 
     @property
     def cycle_signature(self) -> tuple[object, ...]:
@@ -593,31 +606,18 @@ class _CallObservation:
         return ("exact", self.call_hash, self.result_hash)
 
 
-def _tool_result_hash(result: ToolMessage, *, distinguish_error_signature: bool = False) -> str | None:
-    """Fingerprint successful data, ignoring receipt IDs and diagnostic churn."""
-    metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
-    meta = metadata.get(TOOL_META_KEY)
-    # Read structured producer status, never infer errors from prose.
-    # Without an intervening file write, repeated failures collapse to
-    # ``_ERROR_RESULT_HASH`` so changing attempt numbers never look like progress.
-    # After a file edit, distinguishing structured exception classes (e.g.
-    # ``ImportError`` -> ``AssertionError``) prevents false loop warnings during
-    # legitimate iterative debugging.
-    if result.status == "error" or (isinstance(meta, dict) and meta.get("status") == "error"):
-        if distinguish_error_signature:
-            sig = _extract_error_signature(result)
-            if sig is not None:
-                return f"{_ERROR_RESULT_HASH}:{sig}"
-        return _ERROR_RESULT_HASH
+def _read_version(metadata: dict) -> tuple[str, str] | None:
+    """Reuse the read gate's full-file digest, including for a ranged read."""
+    mark = metadata.get("deerflow_read_mark")
+    if isinstance(mark, dict):
+        path, digest = mark.get("path"), mark.get("hash")
+        if isinstance(path, str) and path and isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            return path, digest.lower()
+    return None
 
-    # Ranged reads may return identical lines while the rest of a file changes.
-    # Consume the gate's existing full-file version without importing its I/O code.
-    read_mark = metadata.get("deerflow_read_mark")
-    version = None
-    if isinstance(read_mark, dict):
-        path, digest = read_mark.get("path"), read_mark.get("hash")
-        if isinstance(path, str) and path and isinstance(digest, str) and len(digest) == 64 and all(char in "0123456789abcdefABCDEF" for char in digest):
-            version = (path, digest.lower())
+
+def _success_result_hash(result: ToolMessage, version: tuple[str, str] | None) -> str | None:
+    """Fingerprint successful data, ignoring receipt IDs and diagnostic churn."""
     # Compare the data the tool returned, not per-call bytes around it: a budget
     # replacement names a per-call externalized file, and converted content
     # blocks (every MCP result) carry a fresh random block id.
@@ -634,6 +634,66 @@ def _tool_file_path(tool_call: dict) -> str | None:
     args, _ = _normalize_tool_call_args(tool_call.get("args", {}))
     path = args.get("path")
     return posixpath.normpath(path) if isinstance(path, str) and path else None
+
+
+def _first_match_path(call: dict) -> str | None:
+    """The same first-match edit can consume a different occurrence each time."""
+    if call.get("name") != "str_replace":
+        return None
+    args, _ = _normalize_tool_call_args(call.get("args"))
+    if "edits" in args or args.get("replace_all", False) is not False:
+        return None
+    old, new = args.get("old_str"), args.get("new_str")
+    if not isinstance(old, str) or not old or not isinstance(new, str):
+        return None
+    # Putting the match back can grow a file indefinitely, just like append.
+    # The sandbox may preserve CRLF even when the replacement spells LF.
+    if old.replace("\r\n", "\n") in new.replace("\r\n", "\n"):
+        return None
+    return _tool_file_path(call)
+
+
+def _edit_versions(history: Sequence[_CallObservation], call_hash: str, paths: set[str]) -> _FileVersions:
+    """Change an edit's repetition group only on a confirmed new read."""
+    if not paths:
+        return frozenset()
+    pending = paths.copy()
+    versions: dict[str, str] = {}
+    for entry in reversed(history):
+        # A parallel read cannot establish that it ran after a sibling write.
+        pending.difference_update(entry.written_paths)
+        if entry.settled and entry.read_versions:
+            counts = Counter(path for path, _ in entry.read_versions)
+            for path, digest in entry.read_versions:
+                if path in pending and counts[path] == 1:
+                    versions[path] = digest
+            pending.difference_update(counts)
+        if len(versions) == len(paths):
+            break
+        if entry.call_hash == call_hash:
+            # Lost, ambiguous or invalidated marks are not evidence of progress.
+            # Retain the previous count without treating the mark as write access.
+            for path, digest in entry.edit_versions:
+                versions.setdefault(path, digest)
+            break
+    return frozenset(versions.items())
+
+
+def _failed_edit_count(history: Sequence[_CallObservation], call_hash: str, calls: Sequence[dict]) -> int:
+    """Count completed batches in which the same first-match edit kept failing."""
+    failures = 0
+    candidates = {_hash_tool_calls([call]) for call in calls if _first_match_path(call) is not None}
+    for entry in reversed(history):
+        if not entry.settled or "str_replace" not in entry.tool_names:
+            continue
+        # Only a complete batch accounts for every edit. A successful retry
+        # ends that edit's streak even when it ran without its siblings.
+        candidates.difference_update(key for name, key, _ in entry.successes if name == "str_replace")
+        if not candidates:
+            break
+        if entry.call_hash == call_hash and "str_replace" in entry.failed_tools:
+            failures += 1
+    return failures
 
 
 def _previous_observation(messages: Sequence, *, distinguish_error_signature: bool = False) -> _CallObservation | None:
@@ -661,6 +721,7 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             return observation
         outcomes = []
         written_paths: set[str] = set()
+        read_versions = set()
         any_error = False
         error_sigs: list[str] = []
         failed_tools: set[str] = set()
@@ -670,30 +731,38 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             result = occurrence.result
             if result is None:
                 continue
+            call = occurrence.tool_call
+            call_name = str(call.get("name") or "")
+            call_hash = _hash_tool_calls([call])
             metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
             meta = metadata.get(TOOL_META_KEY)
             is_err = result.status == "error" or (isinstance(meta, dict) and meta.get("status") == "error")
-            result_hash = _tool_result_hash(result, distinguish_error_signature=distinguish_error_signature)
-            if result_hash is None:
-                continue
-            call = occurrence.tool_call
-            call_name = str(call.get("name") or "")
-            outcomes.append((_hash_tool_calls([call]), result_hash))
             if is_err:
                 any_error = True
                 if call_name:
                     failed_tools.add(call_name)
                 sig = _extract_error_signature(result)
+                # A changed error class after a write can signal progress for
+                # verification commands. Edits already track the target version.
+                # Switching error keys on any write would reset even a no-op retry.
+                use_signature = distinguish_error_signature and call_name not in _FILE_WRITE_TOOLS
+                result_hash = f"{_ERROR_RESULT_HASH}:{sig}" if use_signature and sig else _ERROR_RESULT_HASH
                 if sig is not None:
                     error_sigs.append(sig)
                     if call_name:
                         tool_error_pairs.add((call_name, sig))
-            elif call_name:
-                successes.add((call_name, _hash_tool_calls([call]), result_hash))
-            if result.status == "success" and not is_err and call_name in _FILE_WRITE_TOOLS:
-                path = _tool_file_path(call)
-                if path is not None:
+            else:
+                version = _read_version(metadata)
+                result_hash = _success_result_hash(result, version)
+                if result_hash is None:
+                    continue
+                if call_name:
+                    successes.add((call_name, call_hash, result_hash))
+                if call_name == "read_file" and version and version[0] == _tool_file_path(call):
+                    read_versions.add(version)
+                if result.status == "success" and call_name in _FILE_WRITE_TOOLS and (path := _tool_file_path(call)) is not None:
                     written_paths.add(path)
+            outcomes.append((call_hash, result_hash))
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
         raw_result_hash = outcomes[0][1] if len(outcomes) == 1 and len(ids) == 1 else None
         merged_err_sig = ",".join(sorted(set(error_sigs))) if error_sigs else None
@@ -702,6 +771,7 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             result_hash=result_hash,
             raw_result_hash=raw_result_hash,
             written_paths=frozenset(written_paths),
+            read_versions=frozenset(read_versions),
             is_error=any_error,
             error_signature=merged_err_sig,
             failed_tools=frozenset(failed_tools),
@@ -718,6 +788,7 @@ def _predict_result_hash(
     read_paths: set[str],
     *,
     has_bash: bool = False,
+    edit_versions: _FileVersions = frozenset(),
 ) -> str | None:
     for entry in reversed(history):
         # A completed write can invalidate an older read result or alter the
@@ -726,7 +797,7 @@ def _predict_result_hash(
             return None
         if has_bash and entry.written_paths:
             return None
-        if entry.call_hash == call_hash:
+        if entry.call_hash == call_hash and entry.edit_versions == edit_versions:
             return entry.result_hash
     return None
 
@@ -913,7 +984,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v1",
+            "repetition_key": "call_and_result_v3",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -1420,20 +1491,20 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_calls = getattr(last_msg, "tool_calls", None)
         call_hash = _hash_tool_calls(tool_calls) if tool_calls else ""
         read_paths = {path for call in tool_calls or () if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
+        edit_paths = {path for call in tool_calls or () if (path := _first_match_path(call)) is not None}
         has_bash = any((call.get("name") in _BASH_TOOL_NAMES) for call in tool_calls or ())
 
         with self._lock:
-            existing_history = self._history.get(scope_key)
-            has_prior_write = any(bool(entry.written_paths) for entry in existing_history) if existing_history else False
-            previous = _previous_observation(messages, distinguish_error_signature=has_prior_write)
-
             history = self._history.get(scope_key)
+            has_prior_write = any(entry.written_paths for entry in history or ())
+            previous = _previous_observation(messages, distinguish_error_signature=has_prior_write) if history else None
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
                 # Keep the grouping chosen before this call ran.
                 seen = {item for entry in history[:-1] for item in entry.successes}
                 history[-1] = replace(
                     previous,
                     search_key=history[-1].search_key,
+                    edit_versions=history[-1].edit_versions,
                     new_success_tools=frozenset(item[0] for item in previous.successes - seen),
                 )
             if not tool_calls:
@@ -1452,7 +1523,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # This preserves warning/stop timing for stagnant calls while a new
             # successful outcome separates prior observations instead of resetting
             # the entire budget (so repeated result cycles still accumulate).
-            result_hash = _predict_result_hash(history, call_hash, read_paths, has_bash=has_bash)
+            edit_versions = _edit_versions(history, call_hash, edit_paths)
+            result_hash = _predict_result_hash(history, call_hash, read_paths, has_bash=has_bash, edit_versions=edit_versions)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
             tool_names_tuple = tuple(str(tc.get("name") or "?") for tc in tool_calls)
             feature = _extract_jitter_feature(tool_calls)
@@ -1460,6 +1532,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 call_hash,
                 message_id,
                 result_hash,
+                edit_versions=edit_versions,
                 tool_names=tool_names_tuple,
                 jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
@@ -1471,11 +1544,16 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             warned_hashes = self._warned.get(scope_key)
             if warned_hashes is not None:
-                warned_hashes.intersection_update(entry.key for entry in history)
+                warned_hashes.intersection_update(entry.warning_key for entry in history)
                 if not warned_hashes:
                     self._warned.pop(scope_key, None)
 
             count = sum(entry.key == observation.key for entry in history)
+            if edit_versions:
+                # A reread can reveal a newly available match. Give the new
+                # version a chance, but never renew a whole budget on each read.
+                # Only confirmed failures count across versions, not this attempt.
+                count = max(count, _failed_edit_count(history, call_hash, tool_calls))
             tool_names = list(tool_names_tuple)
 
             # --- Layer 1: hash-based (identical call sets) ---
@@ -1504,7 +1582,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # call has been checked. Only the selected warning is marked/logged.
             warning: _LoopDecision | None = None
             stagnation_warn_key: str | None = None
-            if count >= self.warn_threshold and observation.key not in self._warned.get(scope_key, set()):
+            if count >= self.warn_threshold and observation.warning_key not in self._warned.get(scope_key, set()):
                 warning = _LoopDecision(
                     message=_WARNING_MSG,
                     action="warn",
@@ -1583,7 +1661,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             if warning is not None:
                 if warning.detection_layer == "identical_call_set":
-                    self._warned[scope_key].add(observation.key)
+                    self._warned[scope_key].add(observation.warning_key)
                 elif stagnation_warn_key is not None:
                     self._stagnation_warned[scope_key].add(stagnation_warn_key)
                 logger.warning(

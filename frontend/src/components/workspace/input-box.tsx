@@ -128,6 +128,7 @@ import {
   buildComposerDraftKey,
   clearComposerDraft,
   getSessionComposerDraftStorage,
+  onWorkerDraftReceipt,
   readComposerDraft,
   resolveComposerDraft,
   retireSentComposerDraft,
@@ -150,6 +151,7 @@ import {
   type UploadLimitViolation,
 } from "@/core/uploads";
 import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
+import { uuid } from "@/core/utils/uuid";
 import { appendVoiceTranscript } from "@/core/voice-input/api";
 import { useVoiceInputCapability } from "@/core/voice-input/capability";
 import { useVoiceInput } from "@/core/voice-input/use-voice-input";
@@ -283,7 +285,9 @@ function escapeXmlAttribute(value: string) {
     .replace(/>/g, "&gt;");
 }
 
-export type InputBoxSubmitOptions = SendMessageOptions;
+export type InputBoxSubmitOptions = SendMessageOptions & {
+  workerRequestId?: string;
+};
 
 function buildHiddenConversationQuoteMessage({
   contexts,
@@ -360,6 +364,7 @@ export function InputBox({
   canCreateRuns = true,
   inputLocked = false,
   managedWorkerMode = false,
+  workerTaskId,
   agentSkillNames,
   agentSkillsLoading = false,
   contextUsageBreakdown = null,
@@ -373,6 +378,7 @@ export function InputBox({
   /** Prevent new input while retaining cancellation of a live run. */
   inputLocked?: boolean;
   managedWorkerMode?: boolean;
+  workerTaskId?: string;
   context: Omit<
     AgentThreadContext,
     "thread_id" | "is_plan_mode" | "thinking_enabled" | "subagent_enabled"
@@ -1160,6 +1166,14 @@ export function InputBox({
               reconciled.edits,
             )),
       };
+      const previous = latestDraftRef.current;
+      if (
+        previous?.key === key &&
+        previous.draft.text.trim() === draft.text.trim() &&
+        previous.draft.workerInput
+      ) {
+        draft.workerInput = previous.draft.workerInput;
+      }
       latestDraftRef.current = { key, draft };
       cancelDraftSaveTimer();
       draftSaveGenerationRef.current += 1;
@@ -1234,6 +1248,8 @@ export function InputBox({
 
   useLayoutEffect(() => {
     composerLifetimeRef.current += 1;
+    runInputInFlight.current = false;
+    setRunInputSending(false);
     setSuggestionPlaceholder("");
     promptHistoryIndexRef.current = null;
     promptHistoryDraftRef.current = "";
@@ -1266,6 +1282,37 @@ export function InputBox({
   ]);
 
   useLayoutEffect(() => {
+    return onWorkerDraftReceipt(({ key, sentTexts, workerInput }) => {
+      const latest = latestDraftRef.current;
+      if (
+        key !== draftKey ||
+        latest?.key !== key ||
+        (workerTaskId && workerTaskId !== workerInput.taskId) ||
+        latest.draft.workerInput?.taskId !== workerInput.taskId ||
+        latest.draft.workerInput.requestId !== workerInput.requestId ||
+        !sentTexts.includes(latest.draft.text) ||
+        latest.draft.text !== textInput.value
+      )
+        return;
+      invalidateDraftSaveTimer();
+      acceptedDraftRef.current = {
+        key,
+        text: latest.draft.text,
+        skillName: null,
+      };
+      pendingDraftSubmissionRef.current = null;
+      latestDraftRef.current = null;
+      setTextInput("");
+    });
+  }, [
+    draftKey,
+    invalidateDraftSaveTimer,
+    setTextInput,
+    textInput.value,
+    workerTaskId,
+  ]);
+
+  useLayoutEffect(() => {
     const handlePageHide = () => flushLatestDraft();
     window.addEventListener("pagehide", handlePageHide);
     return () => window.removeEventListener("pagehide", handlePageHide);
@@ -1288,6 +1335,8 @@ export function InputBox({
       return;
     }
 
+    if (savedDraft.workerInput)
+      latestDraftRef.current = { key: draftKey, draft: savedDraft };
     const resolvedDraft = resolveComposerDraft(savedDraft, enabledSkillNames);
     const restoredText =
       resolvedDraft.skillName &&
@@ -1725,7 +1774,31 @@ export function InputBox({
           : {}),
         ...(stagedFiles.length > 0 ? { files: stagedFiles } : {}),
       };
+      // Save before dispatch, including when Queue is clicked before the
+      // debounced draft write. Only this tab, user, thread and task may retry it.
+      let workerInput: ComposerDraft["workerInput"];
+      if (workerTaskId) {
+        const previous = latestDraftRef.current;
+        const saved =
+          previous?.key === draftKey &&
+          previous.draft.text.trim() === message.text
+            ? previous.draft.workerInput
+            : undefined;
+        workerInput =
+          saved?.taskId === workerTaskId
+            ? saved
+            : { taskId: workerTaskId, requestId: uuid() };
+        invalidateDraftSaveTimer();
+        const draft = {
+          text: textInput.value,
+          skillName: null,
+          workerInput,
+        };
+        latestDraftRef.current = { key: draftKey, draft };
+        writeComposerDraft(getSessionComposerDraftStorage(), draftKey, draft);
+      }
       const submitOptions: InputBoxSubmitOptions = {
+        ...(workerInput ? { workerRequestId: workerInput.requestId } : {}),
         attachmentUploads,
         // Enter can precede the effect that updates the chat's run context.
         resolvedSelection: pendingSelection,
@@ -1755,6 +1828,7 @@ export function InputBox({
               getSessionComposerDraftStorage(),
               draftKey,
               sentDraftTexts,
+              workerInput,
             );
             retireProjectAttachments(threadId, projectAttachments);
             return;
@@ -1787,6 +1861,7 @@ export function InputBox({
       textInput.value,
       conversationReferences,
       draftKey,
+      workerTaskId,
       attachmentUploads,
       invalidateDraftSaveTimer,
       onSubmit,
@@ -1906,14 +1981,20 @@ export function InputBox({
           }
           if (unfinishedSuggestion) rejectUnfinishedSuggestion(draftText);
           abortVoiceInput();
+          const lifetime = composerLifetimeRef.current;
           runInputInFlight.current = true;
           setRunInputSending(true);
           try {
-            await onBusySubmit(message.text, runInputMode, files);
+            // Run Inputs scopes its IDs to a run. Worker Queue and Send must
+            // use the same task endpoint even when streaming changes mid-retry.
+            if (managedWorkerMode) await submitThreadMessage(message);
+            else await onBusySubmit(message.text, runInputMode, files);
             return;
           } finally {
-            runInputInFlight.current = false;
-            setRunInputSending(false);
+            if (lifetime === composerLifetimeRef.current) {
+              runInputInFlight.current = false;
+              setRunInputSending(false);
+            }
           }
         }
         toast.info(t.inputBox.pleaseWaitStreaming);

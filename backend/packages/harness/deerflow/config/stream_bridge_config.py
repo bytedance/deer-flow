@@ -26,7 +26,7 @@ class StreamBridgeConfig(BaseModel):
     queue_maxsize: int = Field(
         default=256,
         ge=1,
-        description="Maximum number of events retained per run (memory bridge queue size / redis stream MAXLEN).",
+        description="Maximum number of events retained per run (memory bridge queue size / redis stream MAXLEN). The redis bridge also bounds the per-run queue of message frames awaiting a batched write with it.",
     )
     heartbeat_interval_seconds: float = Field(
         default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,

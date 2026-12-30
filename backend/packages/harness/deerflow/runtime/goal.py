@@ -26,6 +26,7 @@ import deerflow.utils.llm_text as llm_text
 from deerflow.agents.goal_state import GoalBlocker, GoalEvaluation, GoalOutcomeState, GoalState
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.interaction_policy import RunInteractionPolicy
+from deerflow.agents.middlewares.tool_result_meta import approval_notice
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.models import create_chat_model
 from deerflow.runtime.goal_progress import previous_goal_operations
@@ -296,7 +297,7 @@ def _format_tool_call(call: dict[str, Any]) -> str:
     return "Assistant tool call: " + _truncate(f"{_one_line(call.get('name') or 'tool')} {args}", MAX_GOAL_TOOL_STEP_CHARS)
 
 
-def _format_tool_result(message: Any, call_name: str | None) -> str:
+def _format_tool_result(message: Any, call_name: str | None, *, redact: bool) -> str:
     name = _one_line(_message_field(message, "name") or call_name or "tool")
     label = f"{name}, error" if _message_field(message, "status") == "error" else name
     text = message_to_text(message)
@@ -304,7 +305,9 @@ def _format_tool_result(message: Any, call_name: str | None) -> str:
     shown = _json_inline(text[:MAX_GOAL_TOOL_STEP_CHARS])
     if len(text) > MAX_GOAL_TOOL_STEP_CHARS:
         shown += f"... [{len(text) - MAX_GOAL_TOOL_STEP_CHARS} more chars]"
-    return f"Tool result ({label}): {shown}"
+    notice = approval_notice(_additional_kwargs(message), redact=redact)
+    prefix = f"Reviewer edit: {_json_inline(notice)} " if notice else ""
+    return f"{prefix}Tool result ({label}): {shown}"
 
 
 def _cap_evidence(lines: list[str]) -> str:
@@ -375,7 +378,7 @@ def _evidence_window(messages: list[Any]) -> list[Any]:
     return messages[visible_positions[-MAX_GOAL_CONVERSATION_MESSAGES:][0] :] if visible_positions else []
 
 
-def format_visible_conversation(messages: list[Any]) -> str:
+def format_visible_conversation(messages: list[Any], *, redact: bool = False) -> str:
     """Return the conversation evidence for goal evaluation.
 
     The window holds the last ``MAX_GOAL_CONVERSATION_MESSAGES`` user-visible messages. The
@@ -416,7 +419,7 @@ def format_visible_conversation(messages: list[Any]) -> str:
             call_name, call_hidden = calls.get(str(_message_field(message, "tool_call_id")), (None, False))
             # The web UI shows a clarification prompt as its own card even when its call is hidden.
             if not call_hidden or _message_field(message, "name") == "ask_clarification":
-                lines.append(_format_tool_result(message, call_name))
+                lines.append(_format_tool_result(message, call_name, redact=redact))
     return _cap_evidence(lines)
 
 
@@ -484,7 +487,8 @@ async def evaluate_goal_completion(
     from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 
     pii_redaction = getattr(app_config, "pii_redaction", None)
-    conversation = format_visible_conversation(redact_queued_messages(_evidence_window(messages), pii_redaction) if pii_redaction is not None and pii_redaction.enabled else messages)
+    redact = pii_redaction is not None and pii_redaction.enabled
+    conversation = format_visible_conversation(redact_queued_messages(_evidence_window(messages), pii_redaction) if redact else messages, redact=redact)
     if not conversation or not has_visible_assistant_evidence(messages):
         return GoalEvaluation(
             satisfied=False,
