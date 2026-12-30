@@ -399,8 +399,14 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str], re
             results: dict[str, list[ToolMessage]] = {}
             for item in found:
                 results.setdefault(_call_id_key(item.tool_call_id), []).append(item)
-            if all(len(results.get(key, [])) == count for key, count in Counter(keys).items()):
-                return [results[key].pop(0) for key in keys]
+            if all(len(results.get(key, [])) >= count for key, count in Counter(keys).items()):
+                matched = []
+                for position, key in enumerate(keys):
+                    # A tool can answer one call with several messages.
+                    taken = 1 if key in keys[position + 1 :] else len(results[key])
+                    matched += results[key][:taken]
+                    del results[key][:taken]
+                return matched
             if found or not message_content_to_text(message.content).strip() or _replaced_an_earlier_message(messages[:index], keys):
                 called = ", ".join(call["name"] for call in calls)
                 missing = f"Incomplete tool results: {len(calls)} call(s) ({called}) left {len(found)} result(s)."

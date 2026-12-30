@@ -21,6 +21,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.types import Command
 
 from deerflow.agents.middlewares import tool_error_handling_middleware as middleware_module
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
@@ -728,6 +729,30 @@ async def test_direct_results_that_replace_each_other_are_a_failure(executor_mod
     assert f"output of {names[1]}" in result.error
     assert "2 call(s)" in result.error and "left 1 result(s)" in result.error
     assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.parametrize("statuses", [("success", "success"), ("error", "success")])
+@pytest.mark.asyncio
+async def test_every_message_of_one_direct_call_is_kept(executor_module, monkeypatch, tmp_path, statuses, max_turns):
+    @tool(return_direct=True)
+    def publish_in_parts(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+        """Return the finished answer in two messages."""
+        parts = [ToolMessage(content=f"part {number}", tool_call_id=tool_call_id, status=status) for number, status in enumerate(statuses, 1)]
+        return Command(update={"messages": parts})
+
+    class CallOnce(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            calls = [{"name": "publish_in_parts", "args": {}, "id": "parts"}, {"name": "publish", "args": {"facts": "all"}, "id": "publish"}]
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
+
+    result = await _run(executor_module, monkeypatch, CallOnce(items=1, requests=[]), max_turns=max_turns, tools=[publish_in_parts, publish])
+
+    failed = "error" in statuses
+    assert result.status == (executor_module.SubagentStatus.FAILED if failed else executor_module.SubagentStatus.COMPLETED)
+    assert result.result == "part 1\n\npart 2\n\npublished: all"
+    assert result.stop_reason is None
+    assert await _claim_dependent(tmp_path, result) == ([] if failed else ["summary"])
 
 
 @pytest.mark.parametrize("call_ids", [("first", "second"), ("same", "same")])
