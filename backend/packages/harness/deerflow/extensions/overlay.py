@@ -54,10 +54,11 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -106,12 +107,13 @@ for entry in sys.path:
         continue
     for dist in candidates:
         try:
-            name = dist.metadata["Name"]
-            version = dist.version
+            metadata = dist.metadata
+            name = metadata["Name"]
+            version = metadata["Version"]
         except Exception:
             continue
         if name and version:
-            found.setdefault(re.sub(r"[-_.]+", "-", name).lower(), version)
+            found.setdefault(re.sub(r"[-_.]+", "-", name).lower(), [version, metadata.get_all("Requires-Dist", [])])
 print(json.dumps(found))
 """
 
@@ -235,7 +237,13 @@ def _runtime_python(backend_dir: Path) -> str:
     return str(candidate) if candidate.is_file() else sys.executable
 
 
-def _host_versions(backend_dir: Path) -> dict[str, str]:
+@dataclass(frozen=True)
+class _Package:
+    version: str
+    requires: tuple[str, ...] = ()
+
+
+def _host_packages(backend_dir: Path) -> dict[str, _Package]:
     """Snapshot the Gateway interpreter's own distributions, overlay excluded.
 
     A subprocess that never activates the overlay is what makes "the host
@@ -255,17 +263,16 @@ def _host_versions(backend_dir: Path) -> dict[str, str]:
             except ValueError:
                 continue
             if isinstance(data, dict):
-                return {str(name): str(version) for name, version in data.items()}
+                return {name: _Package(version, tuple(requires)) for name, (version, requires) in data.items()}
     detail = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else f"exit status {completed.returncode}"
     raise RuntimeError(f"could not inspect the host Python environment with {python}: {detail}")
 
 
-def _available_version(name: str) -> str | None:
-    """Version importable right now: the host plus every activated overlay directory."""
+def _runtime_package(name: str) -> _Package | None:
+    """Read version and requirements from the same winning distribution."""
     try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
-        return None
+        metadata = importlib.metadata.distribution(name).metadata
+        return _Package(metadata["Version"], tuple(metadata.get_all("Requires-Dist", [])))
     except Exception:
         return None
 
@@ -279,7 +286,7 @@ def _satisfies(requirement: Requirement, version: str | None) -> bool:
         return False
 
 
-def _applicable_requirements(requires: list[str]) -> list[Requirement]:
+def _applicable_requirements(requires: Sequence[str], extras: frozenset[str] = frozenset()) -> list[Requirement]:
     parsed: list[Requirement] = []
     for line in requires:
         try:
@@ -288,7 +295,7 @@ def _applicable_requirements(requires: list[str]) -> list[Requirement]:
             continue
         if requirement.marker is not None:
             try:
-                if not requirement.marker.evaluate({"extra": ""}):
+                if not any(requirement.marker.evaluate({"extra": extra}) for extra in ("", *extras)):
                     continue
             except Exception:
                 continue
@@ -393,37 +400,26 @@ def _valid_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [entry for entry in manifest["extensions"] if isinstance(entry, dict)]
 
 
-def _provided_packages(entry: dict[str, Any]) -> dict[str, str]:
-    """Every package version one overlay entry puts on ``sys.path``.
-
-    Its own distribution counts, so an extension that depends on another
-    installed extension reuses it instead of shadowing it with a second copy.
-    """
-    provided: dict[str, str] = {}
-    package = _entry_package(entry)
-    version = entry.get("version")
-    if package and isinstance(version, str):
-        provided[canonicalize_name(package)] = version
-    dependencies = entry.get("dependencies")
-    if isinstance(dependencies, dict):
-        for name, dependency_version in dependencies.items():
-            if isinstance(name, str) and isinstance(dependency_version, str):
-                provided.setdefault(canonicalize_name(name), dependency_version)
-    return provided
+def _installed_packages(root: Path, entry: dict[str, Any]) -> dict[str, _Package]:
+    """The manifest can outlive a directory or individual distributions."""
+    site_rel = entry.get("site_packages")
+    if not isinstance(site_rel, str) or not (root / site_rel).is_dir():
+        return {}
+    return {canonicalize_name(name): _Package(version, tuple(requires)) for _, name, version, requires in _iter_distributions(root / site_rel)}
 
 
-def _existing_overlay_dependencies(
-    entries: list[Any],
-    *,
-    exclude_package: str,
-) -> dict[str, str]:
-    """What the other overlay entries provide, which a new install must fit."""
-    resolved: dict[str, str] = {}
+def _overlay_packages(
+    root: Path,
+    entries: list[dict[str, Any]],
+    replaced: dict[str, Any] | None,
+    staged: dict[str, _Package] | None = None,
+) -> dict[str, _Package]:
+    """Keep the first available distribution in manifest order, including upgrades in place."""
+    resolved: dict[str, _Package] = {}
     for entry in entries:
-        if not isinstance(entry, dict) or _same_distribution(_entry_package(entry), exclude_package):
-            continue
-        for name, version in _provided_packages(entry).items():
-            resolved.setdefault(name, version)
+        packages = (staged or {}) if entry is replaced else _installed_packages(root, entry)
+        for name, package in packages.items():
+            resolved.setdefault(name, package)
     return resolved
 
 
@@ -434,15 +430,24 @@ def _entry_requirements(entry: dict[str, Any]) -> list[Requirement]:
     return _applicable_requirements([str(line) for line in requires])
 
 
-def _dependent_requirements(root: Path, entry: dict[str, Any]) -> Iterator[Requirement]:
-    yield from _entry_requirements(entry)
-    # The manifest records only the extension's direct requirements. Helpers
-    # installed beside it can also rely on a shared package.
-    site_rel = entry.get("site_packages")
-    if isinstance(site_rel, str):
-        for _, name, _, requires in _iter_distributions(root / site_rel):
-            if not _same_distribution(name, _entry_package(entry)):
-                yield from _applicable_requirements(requires)
+def _walk_requirements(
+    label: str,
+    requirements: list[Requirement],
+    lookup: Callable[[str], _Package | None],
+) -> Iterator[tuple[str, Requirement, _Package | None]]:
+    """Check each incoming constraint, expanding each package/extra set once."""
+    pending = [(label, req) for req in requirements]
+    expanded: set[tuple[str, frozenset[str]]] = set()
+    while pending:
+        parent, req = pending.pop()
+        name = canonicalize_name(req.name)
+        selected = lookup(name)
+        yield parent, req, selected
+        key = (name, frozenset(req.extras))
+        if selected is None or key in expanded:
+            continue
+        expanded.add(key)
+        pending.extend((name, child) for child in _applicable_requirements(selected.requires, key[1]))
 
 
 def _check_dependents(
@@ -450,49 +455,35 @@ def _check_dependents(
     entries: list[dict[str, Any]],
     *,
     replaced: dict[str, Any],
-    host: dict[str, str],
-    staged_versions: dict[str, str] | None = None,
+    host: dict[str, _Package],
+    staged: dict[str, _Package] | None = None,
 ) -> None:
     """Check shared requirements before publishing an upgrade or removal."""
-    action = "removal" if staged_versions is None else "upgrade"
-    # Match a fresh interpreter: host first, then the manifest in order.
-    # The new directory replaces the old one in place, never at the end.
-    available_versions = dict(host)
-    provided = _provided_packages(replaced)
-    affected = provided.keys() | (staged_versions or {}).keys()
-    for entry in entries:
-        if entry is replaced:
-            packages = staged_versions or {}
-        else:
-            site_rel = entry.get("site_packages")
-            if not isinstance(site_rel, str) or not (root / site_rel).is_dir():
-                continue
-            packages = _provided_packages(entry)
-        for name, version in packages.items():
-            available_versions.setdefault(name, version)
-
+    action = "removal" if staged is None else "upgrade"
+    available = {**_overlay_packages(root, entries, replaced, staged), **host}
+    provided = _installed_packages(root, replaced)
+    affected = provided.keys() | (staged or {}).keys()
     for candidate in entries:
         if candidate is replaced:
             continue
-        for requirement in _dependent_requirements(root, candidate):
+        for _, requirement, selected in _walk_requirements(_entry_label(candidate), _entry_requirements(candidate), available.get):
             package = canonicalize_name(requirement.name)
             if package not in affected or package in host:
                 continue
-            available = available_versions.get(package)
-            if _satisfies(requirement, available):
+            if selected and _satisfies(requirement, selected.version):
                 continue
+            replacement = selected.version if selected else "nothing"
             if package not in provided:
-                raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this upgrade would provide {package} {available}")
-            replacement = available if available is not None else "nothing"
-            raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this {action} would replace {package} {provided[package]} with {replacement}")
+                raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this upgrade would provide {package} {replacement}")
+            raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this {action} would replace {package} {provided[package].version} with {replacement}")
 
 
 def _pending_requirements(
     label: str,
     requires: list[str],
     *,
-    host: dict[str, str],
-    existing_dependencies: dict[str, str],
+    host: dict[str, _Package],
+    existing: dict[str, _Package],
 ) -> list[str]:
     """Return requirements the overlay must install, rejecting conflicts.
 
@@ -505,70 +496,45 @@ def _pending_requirements(
     pending: list[str] = []
     for requirement in _applicable_requirements(requires):
         name = canonicalize_name(requirement.name)
-        host_version = host.get(name)
-        if name in _HOST_PROVIDED:
-            if not _satisfies(requirement, host_version):
-                detail = host_version if host_version is not None else "nothing"
-                raise ValueError(f"{label} requires {requirement}, but the host provides {detail} for {name}")
-            continue
-        if host_version is not None:
-            if _satisfies(requirement, host_version):
-                continue
-            raise ValueError(f"{label} requires {requirement}, but the host provides {name} {host_version}")
-        if name in existing_dependencies:
-            version = existing_dependencies[name]
-            if _satisfies(requirement, version):
-                continue
-            raise ValueError(f"{label} requires {requirement}, but an installed overlay extension provides {name} {version}")
-        pending.append(str(requirement))
+        if name in _HOST_PROVIDED and name not in host:
+            raise ValueError(f"{label} requires {requirement}, but the host provides nothing for {name}")
+        selected = host.get(name) or existing.get(name)
+        if selected is None:
+            pending.append(str(requirement))
+        elif not _satisfies(requirement, selected.version):
+            provider = "the host" if name in host else "an installed overlay extension"
+            raise ValueError(f"{label} requires {requirement}, but {provider} provides {name} {selected.version}")
+        # Validate extras after staging so other pending packages can supply them.
     return pending
 
 
 def _validate_staged_requirements(
     site_dir: Path,
     *,
-    host: dict[str, str],
-    existing_dependencies: dict[str, str],
-) -> dict[str, str]:
-    """Validate every requirement of every staged distribution.
-
-    The host wins. Reject conflicting overlay copies even for transitive
-    dependencies, since an upgrade retains its original import position.
-    """
-    distributions = list(_iter_distributions(site_dir))
-    staged_versions: dict[str, str] = {}
-    for _, name, version, _ in distributions:
+    host: dict[str, _Package],
+    existing: dict[str, _Package],
+    label: str,
+    requires: list[str],
+) -> dict[str, _Package]:
+    """Validate the selected dependency graph, including reused extras."""
+    staged: dict[str, _Package] = {}
+    for _, name, version, dependencies in _iter_distributions(site_dir):
         package = canonicalize_name(name)
-        previous = existing_dependencies.get(package)
-        if previous is not None and previous != version and package not in host:
-            raise ValueError(f"staged {package} {version} conflicts with installed overlay version {previous}")
-        staged_versions[package] = version
+        previous = existing.get(package)
+        if previous is not None and previous.version != version and package not in host:
+            raise ValueError(f"staged {package} {version} conflicts with installed overlay version {previous.version}")
+        staged[package] = _Package(version, tuple(dependencies))
 
-    for _, name, _, requires in distributions:
-        label = f"{name} {staged_versions[canonicalize_name(name)]}"
-        for requirement in _applicable_requirements(requires):
-            package = canonicalize_name(requirement.name)
-            host_version = host.get(package)
-            if package in _HOST_PROVIDED:
-                if not _satisfies(requirement, host_version):
-                    detail = host_version if host_version is not None else "nothing"
-                    raise ValueError(f"{label} requires {requirement}, but the host provides {detail} for {package}")
-                continue
-            if host_version is not None:
-                if _satisfies(requirement, host_version):
-                    continue
-                raise ValueError(f"{label} requires {requirement}, but the host provides {package} {host_version}")
-            if package in existing_dependencies:
-                version = existing_dependencies[package]
-                if _satisfies(requirement, version):
-                    continue
-                raise ValueError(f"{label} requires {requirement}, but an installed overlay extension provides {package} {version}")
-            if package in staged_versions:
-                if _satisfies(requirement, staged_versions[package]):
-                    continue
-                raise ValueError(f"{label} requires {requirement}, but the staged install resolves {package} {staged_versions[package]}")
-            raise ValueError(f"{label} requires {requirement}, but no compatible version is available")
-    return staged_versions
+    available = {**staged, **existing, **host}
+    for parent, requirement, selected in _walk_requirements(label, _applicable_requirements(requires), available.get):
+        name = canonicalize_name(requirement.name)
+        if name in _HOST_PROVIDED and name not in host:
+            raise ValueError(f"{parent} requires {requirement}, but the host provides nothing for {name}")
+        if selected is None or not _satisfies(requirement, selected.version):
+            detail = f"available version is {selected.version}" if selected else "no compatible version is available"
+            source = label if parent == label else f"{label} via {parent}"
+            raise ValueError(f"{source} requires {requirement}, but {detail}")
+    return staged
 
 
 def install_overlay_extension(
@@ -594,7 +560,7 @@ def install_overlay_extension(
     if any(_same_distribution(plugin.get("package"), distribution) for plugin in configured):
         raise ValueError(f"config.yaml already configures {distribution}; remove its plugins entry before installing it into the overlay")
     backend_dir = Path(project_root) / "backend"
-    host = _host_versions(backend_dir)
+    host = _host_packages(backend_dir)
     with _overlay_lock(root):
         manifest = _read_manifest(root)
         entries = _valid_entries(manifest)
@@ -605,13 +571,13 @@ def install_overlay_extension(
             raise ValueError(f"extension {distribution!r} is not installed; use install")
         # The host's copy always wins on sys.path, so an overlay install of a
         # distribution the host ships would never be the code that loads.
-        host_version = host.get(distribution)
-        if host_version is not None:
-            raise ValueError(f"the host environment already provides {distribution} {host_version}; the overlay installs only extensions the host does not ship")
-        existing_dependencies = _existing_overlay_dependencies(entries, exclude_package=distribution)
-        shadowed_by = existing_dependencies.get(distribution)
+        host_package = host.get(distribution)
+        if host_package is not None:
+            raise ValueError(f"the host environment already provides {distribution} {host_package.version}; the overlay installs only extensions the host does not ship")
+        providers = _overlay_packages(root, entries, existing)
+        shadowed_by = providers.get(distribution)
         if shadowed_by is not None:
-            raise ValueError(f"an installed overlay extension already provides {distribution} {shadowed_by}; remove that extension first")
+            raise ValueError(f"an installed overlay extension already provides {distribution} {shadowed_by.version}; remove that extension first")
 
         installs = root / "installs"
         installs.mkdir(parents=True, exist_ok=True)
@@ -634,19 +600,19 @@ def install_overlay_extension(
                     raise ValueError(f"entry point {use} is already provided by overlay extension {_entry_label(candidate)}")
                 if candidate.get("name") == entry_name:
                     raise ValueError(f"extension name {entry_name!r} is already used by overlay extension {_entry_label(candidate)}")
-            pending = _pending_requirements(dist_name, requires, host=host, existing_dependencies=existing_dependencies)
+            pending = _pending_requirements(dist_name, requires, host=host, existing=providers)
             if pending:
                 _run_uv_target(site_dir, ["--", *pending], backend_dir=backend_dir)
-            staged_versions = _validate_staged_requirements(site_dir, host=host, existing_dependencies=existing_dependencies)
+            staged = _validate_staged_requirements(site_dir, host=host, existing=providers, label=dist_name, requires=requires)
             if existing is not None:
                 _check_dependents(
                     root,
                     entries,
                     replaced=existing,
                     host=host,
-                    staged_versions=staged_versions,
+                    staged=staged,
                 )
-            dependencies = {package: staged_version for package, staged_version in staged_versions.items() if package != canonicalize_name(dist_name)}
+            dependencies = {package: pkg.version for package, pkg in staged.items() if package != canonicalize_name(dist_name)}
             artifact_sha256 = _artifact_sha256(dist_info)
 
             entry = {
@@ -744,7 +710,7 @@ def remove_overlay_extension(identifier: str, *, project_root: Path) -> str | No
                 root,
                 entries,
                 replaced=entry,
-                host=_host_versions(project_root / "backend"),
+                host=_host_packages(project_root / "backend"),
             )
         manifest["extensions"] = [candidate for candidate in manifest["extensions"] if candidate is not entry]
         _write_manifest(root, manifest)
@@ -801,6 +767,7 @@ def overlay_plugin_specs(configured: Sequence[ExtensionSpec] = ()) -> tuple[list
         return [], [OverlayIssue(str(error))]
     entries = _valid_entries(manifest)
     missing = _activate_directories(root, entries)
+    lookup = cache(_runtime_package)
     specs: list[ExtensionSpec] = []
     issues: list[OverlayIssue] = []
     for index, entry in enumerate(entries):
@@ -815,7 +782,7 @@ def overlay_plugin_specs(configured: Sequence[ExtensionSpec] = ()) -> tuple[list
         active = bool(entry.get("enabled", True))
         required = bool(entry.get("required", False)) and active
         if active:
-            messages = [missing[index]] if index in missing else _compatibility_messages(entry)
+            messages = [missing[index]] if index in missing else _compatibility_messages(entry, lookup)
             if messages:
                 issues.extend(OverlayIssue(message, required=required) for message in messages)
                 continue
@@ -834,17 +801,15 @@ def overlay_plugin_specs(configured: Sequence[ExtensionSpec] = ()) -> tuple[list
     return specs, issues
 
 
-def _compatibility_messages(entry: dict[str, Any]) -> list[str]:
+def _compatibility_messages(entry: dict[str, Any], lookup: Callable[[str], _Package | None]) -> list[str]:
     messages: list[str] = []
     distribution = _entry_label(entry)
-    for requirement in _entry_requirements(entry):
-        # The effective sys.path now holds the host entries and every overlay
-        # directory, so a satisfied requirement may come from any.
-        available = _available_version(requirement.name)
-        if _satisfies(requirement, available):
+    for parent, requirement, selected in _walk_requirements(distribution, _entry_requirements(entry), lookup):
+        if selected and _satisfies(requirement, selected.version):
             continue
-        detail = f"available version is {requirement.name} {available}" if available is not None else "no compatible version is installed"
-        messages.append(f"extension {distribution} requires {requirement}, but {detail}")
+        detail = f"available version is {requirement.name} {selected.version}" if selected else "no compatible version is installed"
+        source = distribution if parent == distribution else f"{distribution} via {parent}"
+        messages.append(f"extension {source} requires {requirement}, but {detail}")
     return messages
 
 

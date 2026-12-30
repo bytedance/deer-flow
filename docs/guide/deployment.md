@@ -732,6 +732,9 @@ How the Gateway loads the directory:
 - The installed packages are appended to `sys.path` after the image's own, so
   the image's versions always win. The Gateway adds all overlay directories
   before checking requirements, so extensions can depend on later entries.
+  It checks transitive dependencies and requested extras against the packages
+  that Python will import. If a reused package lacks a dependency needed for
+  an extra, installation fails before the manifest changes.
 - An install is refused when the image already provides the distribution, when
   `config.yaml` already configures it, or when the image or another installed
   extension provides one of its dependencies in an incompatible version.

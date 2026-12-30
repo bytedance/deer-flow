@@ -37,7 +37,7 @@ DEFAULT_REQUIRES = (
     "demo-dep>=2",
     'pytest>=8; extra == "dev"',
 )
-HOST_VERSIONS = {"deerflow-extension-api": "0.2.0", "deerflow-harness": "2.3.0"}
+HOST_PACKAGES = {"deerflow-extension-api": overlay._Package("0.2.0"), "deerflow-harness": overlay._Package("2.3.0")}
 # Top-level modules the fake installer writes. Only these are evicted from
 # sys.modules: a prefix match on "deerflow_extension_" would also drop the
 # public `deerflow_extension_api` contract and split its classes in two.
@@ -49,7 +49,7 @@ def overlay_env(monkeypatch, tmp_path):
     root = tmp_path / "overlay"
     monkeypatch.setenv(overlay.OVERLAY_ENV, str(root))
     monkeypatch.setenv(overlay.INSTALLER_ENV, "tester@ci")
-    monkeypatch.setattr(overlay, "_host_versions", lambda backend_dir: dict(HOST_VERSIONS))
+    monkeypatch.setattr(overlay, "_host_packages", lambda backend_dir: dict(HOST_PACKAGES))
     overlay._ACTIVATED.clear()
     saved_path = list(sys.path)
     yield root
@@ -261,7 +261,7 @@ def test_cli_config_replaces_the_overlay_entry_config(overlay_env, tmp_path, mon
 def test_overlay_install_rejects_a_host_dependency_conflict(overlay_env, tmp_path, monkeypatch):
     project, _ = _write_project(tmp_path)
     monkeypatch.setattr(overlay, "_run_uv", _installer(_default_packages(), []))
-    monkeypatch.setattr(overlay, "_host_versions", lambda backend_dir: {**HOST_VERSIONS, "demo-dep": "1.0.0"})
+    monkeypatch.setattr(overlay, "_host_packages", lambda backend_dir: {**HOST_PACKAGES, "demo-dep": overlay._Package("1.0.0")})
 
     with pytest.raises(ValueError, match="host provides demo-dep 1.0.0"):
         ExtensionManager(project).install("deerflow-extension-demo==1.2.3", yes=True)
@@ -273,7 +273,7 @@ def test_overlay_install_rejects_a_distribution_the_host_already_provides(overla
     project, _ = _write_project(tmp_path)
     calls: list[list[str]] = []
     monkeypatch.setattr(overlay, "_run_uv", _installer(_default_packages(), calls))
-    monkeypatch.setattr(overlay, "_host_versions", lambda backend_dir: {**HOST_VERSIONS, "deerflow-extension-demo": "1.0.0"})
+    monkeypatch.setattr(overlay, "_host_packages", lambda backend_dir: {**HOST_PACKAGES, "deerflow-extension-demo": overlay._Package("1.0.0")})
 
     # The host's copy wins on sys.path, so this would record a version the
     # Gateway never imports. Refused before anything is downloaded.
@@ -715,20 +715,21 @@ def test_malformed_manifest_is_reported_without_raising(overlay_env):
     assert [issue.message for issue in spec_issues] == ["extension overlay manifest is unreadable"]
 
 
-def test_host_versions_read_the_runtime_interpreter_without_the_overlay(monkeypatch, tmp_path):
+def test_host_packages_read_the_runtime_interpreter_without_the_overlay(monkeypatch, tmp_path):
     overlay_only = tmp_path / "overlay-site"
     _write_dist(overlay_only, name="overlay-only-package", version="9.9.9", requires=())
     saved_path = list(sys.path)
     site.addsitedir(str(overlay_only))
     try:
         assert importlib.metadata.version("overlay-only-package") == "9.9.9"
-        versions = overlay._host_versions(BACKEND_DIR)
+        versions = overlay._host_packages(BACKEND_DIR)
     finally:
         sys.path[:] = saved_path
 
     assert "overlay-only-package" not in versions
     for name in ("packaging", "pytest", "deerflow-extension-api"):
-        assert versions[name] == importlib.metadata.version(name), name
+        assert versions[name].version == importlib.metadata.version(name), name
+        assert versions[name].requires == tuple(importlib.metadata.requires(name) or ()), name
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX virtualenv layout")
@@ -851,3 +852,79 @@ def test_make_extension_config(overlay_env, tmp_path, monkeypatch):
     result = subprocess.run(["make", "extension-config", "NAME=demo", 'CONFIG={"top_k":7}'], cwd=project, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert _manifest(overlay_env)["extensions"][0]["config"] == {"top_k": 7}
+
+
+@pytest.mark.parametrize("provider", ["host", "overlay"])
+def test_reused_extra_requires_selected_providers_dependencies(overlay_env, tmp_path, monkeypatch, provider):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    extra = ('review-socks>=1; extra == "socks"',)
+    packages["demo-dep"]["requires"] = extra
+    packages["other"] = {"version": "1", "module": "deerflow_extension_other", "requires": ("demo-dep[socks]>=2",)}
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    if provider == "host":
+        monkeypatch.setitem(HOST_PACKAGES, "demo-dep", overlay._Package("2", extra))
+    else:
+        manager.install("deerflow-extension-demo", yes=True)
+    manifest = overlay_env / "manifest.json"
+    before = manifest.read_bytes() if manifest.exists() else None
+    with pytest.raises(ValueError, match="review-socks"):
+        manager.install("other", yes=True, required=True)
+    assert (manifest.read_bytes() if manifest.exists() else None) == before
+    assert not (overlay_env / "installs" / "other").exists()
+    monkeypatch.setitem(HOST_PACKAGES, "review-socks", overlay._Package("1"))
+    manager.install("other", yes=True, required=True)
+    assert _manifest(overlay_env)["extensions"][-1]["dependencies"] == {}
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_restart_checks_shared_helper_against_new_host(overlay_env, tmp_path, monkeypatch, required):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["demo-dep"]["requires"] = ("review-lib<2",)
+    packages["other"] = {"version": "1", "module": "deerflow_extension_other", "requires": ("demo-dep>=2",)}
+    monkeypatch.setitem(HOST_PACKAGES, "review-lib", overlay._Package("1"))
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    manager.set_enabled("demo", enabled=False)
+    manager.install("other", yes=True, required=required)
+    _write_dist(tmp_path, name="review-lib", version="2", requires=())
+    script = """
+import sys
+from deerflow.extensions.loader import ExtensionLoadError, load_extensions
+sys.path.insert(0, sys.argv[1])
+try:
+    _, diagnostics = load_extensions([])
+except ExtensionLoadError as error:
+    assert sys.argv[2] == "True" and "review-lib<2" in str(error)
+else:
+    assert sys.argv[2] == "False"
+    assert any(d.level == "warning" and "review-lib<2" in d.message for d in diagnostics)
+assert "deerflow_extension_other" not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(required)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("missing", ["directory", "metadata"])
+def test_missing_provider_cannot_supply_a_shared_dependency(overlay_env, tmp_path, monkeypatch, missing):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["other"] = {"version": "1", "module": "deerflow_extension_other", "requires": ("demo-dep>=2",)}
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    site_dir = overlay_env / _manifest(overlay_env)["extensions"][0]["site_packages"]
+    shutil.rmtree(site_dir if missing == "directory" else site_dir / "demo_dep-2.0.0.dist-info")
+    before = (overlay_env / "manifest.json").read_bytes()
+    packages["demo-dep"]["version"] = "1"
+    with pytest.raises(ValueError, match="demo-dep>=2"):
+        manager.install("other", yes=True, required=True)
+    assert (overlay_env / "manifest.json").read_bytes() == before
+    packages["demo-dep"]["version"] = "2.0.0"
+    manager.install("other", yes=True, required=True)
+    entry = _manifest(overlay_env)["extensions"][1]
+    assert entry["dependencies"] == {"demo-dep": "2.0.0"}
+    assert (overlay_env / entry["site_packages"] / "demo_dep-2.0.0.dist-info" / "METADATA").exists()
