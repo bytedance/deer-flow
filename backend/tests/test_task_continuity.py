@@ -1378,6 +1378,34 @@ async def test_history_search_single_cjk_after_compaction(role_runtime, async_mo
     assert query in row["excerpt"]
 
 
+@pytest.mark.parametrize(
+    ("query", "order", "expected"),
+    [
+        ("税 VAT", "relevance", ["code", "quote"]),
+        ("税 VAT", "latest", ["quote", "code"]),
+        ("税 费", "latest", ["quote", "shipping"]),
+    ],
+)
+def test_history_search_archived_han_in_multi_term_query(role_runtime, query, order, expected):
+    import json
+
+    messages = [
+        HumanMessage(content="VAT code EU-7", id="code"),
+        HumanMessage(content="运费", id="shipping"),
+        HumanMessage(content="private quote", id="unrelated"),
+        HumanMessage(content="private " + "Straße " * 120 + "报价已经含税", id="quote"),
+        AIMessage(content="含税 VAT", id="assistant"),
+    ]
+    role_runtime.state = {"task_history": archive.capture({}, role_runtime, messages, TaskContinuityConfig(enabled=True))}
+    result = json.loads(history_search.invoke({"runtime": role_runtime, "query": query, "role": "user", "order": order}))
+    assert [row["message_id"] for row in result["results"]] == expected
+    # The "vat" inside "private" must not move the excerpt away from the Han match.
+    row = next(row for row in result["results"] if row["message_id"] == "quote")
+    assert row["excerpt_match"] and "含税" in row["excerpt"]
+    source = json.loads(history_read.invoke({"runtime": role_runtime, "source_id": row["id"]}))
+    assert source["text"][row["excerpt_start"] : row["excerpt_end"]] == row["excerpt"]
+
+
 def test_non_han_queries_keep_exact_archived_token_matching(scoped):
     message = HumanMessage(content="budget 预算 カタカナ 한글 123", id="non-han")
     history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
