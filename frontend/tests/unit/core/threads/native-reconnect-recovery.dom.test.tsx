@@ -638,7 +638,7 @@ function mockGateway() {
     const { pathname } = new URL(url, window.location.origin);
     if (gateway.down) return gateway.fail();
     if (pathname.endsWith(`/runs/run-${turn}`)) return gateway.readRun();
-    if (pathname.endsWith("/runs") && init.method === "GET") {
+    if (pathname.endsWith("/runs") && init.method !== "POST") {
       return Response.json(await clientMockState.listRuns("thread-1"));
     }
     if (pathname.endsWith("/state")) {
@@ -770,7 +770,8 @@ test.each(["finished", "running", "502", "broken event", "missing run"])(
     await flushFrames();
     await send(result, "Count");
     act(() => gateway.connection.error(new TypeError("network error")));
-    if (status === "finished") gateway.saveReply();
+    const saved = status === "finished" || status === "missing run";
+    if (saved) gateway.saveReply();
     await waitSeconds(status === "502" ? 240 : 60);
     expect(toastMockState.error).toHaveBeenCalledTimes(
       status === "finished" ? 0 : 1,
@@ -779,7 +780,7 @@ test.each(["finished", "running", "502", "broken event", "missing run"])(
       expect(gateway.requests).toEqual(["send", "1-0"]);
     }
 
-    if (status !== "finished") gateway.saveReply();
+    if (!saved) gateway.saveReply();
     await waitSeconds(10);
     expect(shownText(result)).toEqual(["Count", "12"]);
     expect(result.current.thread.isLoading).toBe(false);
@@ -986,3 +987,27 @@ describe.each(["sent", "reopened"])("a %s question", (opened) => {
     unmount();
   });
 });
+
+test.each(["missing", "failed"])(
+  "is done with a %s run while the runs list hangs",
+  async (ending) => {
+    const gateway = mockGateway();
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    gateway.failures = Infinity;
+    gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    gateway.saveReply();
+    if (ending === "missing") {
+      gateway.readRun = async () => new Response("", { status: 404 });
+    } else {
+      gateway.status = "error";
+    }
+    clientMockState.listRuns.mockReturnValue(new Promise(() => undefined));
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.activeRunId).toBeUndefined();
+    unmount();
+  },
+);

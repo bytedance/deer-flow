@@ -236,7 +236,10 @@ async function loadReconnectInputSnapshot(
 export class StreamDisconnectedError extends Error {
   readonly status: unknown;
 
-  constructor(cause: unknown) {
+  constructor(
+    cause: unknown,
+    readonly runEnded = false,
+  ) {
     super(cause instanceof Error ? cause.message : String(cause));
     this.status = Reflect.get(Object(cause), "status");
   }
@@ -433,13 +436,18 @@ async function loadSavedReply(
   submittedInput?: unknown,
 ) {
   try {
-    // The Gateway can be back without this run, or fail only this read.
-    const run =
-      (await getReconnectRun(client, threadId, runId, signal)) ??
-      (await client.runs
-        .list(threadId, { signal })
-        .then((runs) => runs.find((item) => item.run_id === runId))
-        .catch(() => undefined));
+    const run = await client.runs
+      .get(threadId, runId, { signal })
+      .catch((error: unknown) =>
+        Reflect.get(Object(error), "status") === 404
+          ? // The Gateway no longer has this run.
+            null
+          : // Maybe only this read fails. The runs list has the status too.
+            client.runs
+              .list(threadId, { signal })
+              .then((runs) => runs.find((item) => item.run_id === runId))
+              .catch(() => undefined),
+      );
     const { values } = await client.threads.getState(threadId, undefined, {
       signal,
     });
@@ -447,17 +455,17 @@ async function loadSavedReply(
       client,
       threadId,
       runId,
-      run,
+      run ?? undefined,
       values,
       signal,
       submittedInput,
     );
     const status = run?.status ?? "";
+    const ended = run === null || TERMINAL_RUN_STATUSES.has(status);
     return {
       values: snapshot ?? values ?? {},
-      finished:
-        TERMINAL_RUN_STATUSES.has(status) &&
-        !["error", "timeout"].includes(status),
+      ended,
+      finished: run && ended && !["error", "timeout"].includes(status),
       error: run && Reflect.get(run, "error"),
     };
   } catch (error) {
@@ -547,7 +555,10 @@ async function* recoverStreamReplayGaps({
           // Drop the unfinished part, or it would hide the saved reply.
           if (saved.values) yield { event: "values", data: saved.values };
           if (saved.finished) return;
-          throw new StreamDisconnectedError(saved.error ?? disconnectError);
+          throw new StreamDisconnectedError(
+            saved.error ?? disconnectError,
+            saved.ended,
+          );
         }
       }
       if (reconnectAttempts > 0) {
@@ -594,7 +605,7 @@ async function* recoverStreamReplayGaps({
         if (error instanceof Error && error.name === "AbortError") {
           throw error;
         }
-        // Only the saved state can replace what is missing, so wait for it.
+        // Keep trying: only the saved state has the part inside the gap.
         if (typeof window === "undefined" || !isDisconnectError(error)) {
           throw new StreamReplayGapError(gap, recoveryAttempts, error);
         }

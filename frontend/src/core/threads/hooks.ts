@@ -2484,7 +2484,7 @@ export function useThreadStream({
   // onCreated fires only for runs this hook submitted. A failed submit stays
   // with the submit flow; only SDK reconnects are handed to recovery.
   const submittedRunIdRef = useRef<string | null>(null);
-  // A run whose stream was given up while the view shows part of its reply.
+  // A run this page stopped streaming but that may still be going.
   const [disconnectedRun, setDisconnectedRun] = useState<{
     threadId: string;
     runId: string;
@@ -2869,12 +2869,16 @@ export function useThreadStream({
           : { threadId: current.threadId, requestIds };
       });
       if (run && error instanceof StreamDisconnectedError) {
-        setDisconnectedRun({
-          threadId: run.thread_id,
-          runId: run.run_id,
-          since: Date.now(),
-        });
-        // Without a stream, the runs read has to notice when the reply is done.
+        if (error.runEnded) {
+          completedRunIdsRef.current.add(run.run_id);
+        } else {
+          setDisconnectedRun({
+            threadId: run.thread_id,
+            runId: run.run_id,
+            since: Date.now(),
+          });
+        }
+        // Without a stream, the runs list has to show when the run is over.
         void queryClient.invalidateQueries({
           queryKey: ["thread", run.thread_id],
         });
@@ -3079,7 +3083,7 @@ export function useThreadStream({
   );
 
   const inputActiveRunId = inputQuery.data?.active_run_id;
-  // Until the runs read answers again, only the disconnect tells of its run.
+  // Treat it as still going until a newer runs list arrives.
   const disconnectedRunId =
     disconnectedRun &&
     disconnectedRun.threadId === onStreamThreadId &&
