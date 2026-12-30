@@ -125,6 +125,20 @@ def _summary_message(message: AnyMessage) -> AnyMessage:
     return message.model_copy(update={"content": content}) if changed else message
 
 
+def _summary_tool_result(message: ToolMessage) -> ToolMessage:
+    """Project a tool result for compaction without touching stored messages.
+
+    SDK tools can return text-only content block lists. Flatten those on a
+    request-local copy so the shared string projection preserves execution
+    status alongside the original text and any approval notice; document blocks
+    and mixed media keep their existing rendering path.
+    """
+    content = message.content
+    if isinstance(content, list) and content and all(isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) for block in content):
+        message = message.model_copy(update={"content": str(message.text)})
+    return tool_result_for_model(message)
+
+
 class _ReusedSummary(str):
     """Marks a summary reused from an identical, previously no-op prompt (no LLM call)."""
 
@@ -450,7 +464,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # a failed tool call and a successful read of the same diagnostic text produce
         # distinct summary inputs. The view is a copy; stored checkpoint messages and
         # their raw text stay untouched.
-        projected = [tool_result_for_model(message) if isinstance(message, ToolMessage) else message for message in messages]
+        projected = [_summary_tool_result(message) if isinstance(message, ToolMessage) else message for message in messages]
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.

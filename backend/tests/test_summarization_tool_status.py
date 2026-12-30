@@ -137,3 +137,96 @@ def test_summary_projection_keeps_approval_notice():
     assert envelope["deerflow_tool_meta"]["status"] == "error"
     assert envelope["content"] == _DIAGNOSTIC
     assert "Approved changes" in envelope["reviewer_edit"]
+
+
+def _history_text_blocks(status: str, *, approval_edit: bool = False) -> list:
+    call = {"name": "read_file", "args": {"path": _PATH}, "id": "read-1"}
+    kwargs = {TOOL_META_KEY: {"status": status, "source": "tool_return"}}
+    if approval_edit:
+        kwargs["deerflow_approval_edit"] = {"changes": [{"field": "path", "before": "old", "after": _PATH}], "omitted": False}
+    result = ToolMessage(
+        content=[{"type": "text", "text": _DIAGNOSTIC}],
+        name="read_file",
+        tool_call_id="read-1",
+        status=status,
+        additional_kwargs=kwargs,
+    )
+    return [
+        HumanMessage(content=f"Read {_PATH}."),
+        AIMessage(content="", tool_calls=[call]),
+        result,
+        AIMessage(content="Read attempted."),
+    ]
+
+
+@pytest.mark.parametrize("status", ("error", "success"))
+def test_summary_prompt_preserves_tool_status_for_text_block_lists(status: str):
+    middleware = _middleware()
+
+    prompt = middleware._build_summary_prompt(_history_text_blocks(status))
+
+    assert prompt is not None
+    assert _DIAGNOSTIC in prompt
+    assert f'"status": "{status}"' in prompt
+    assert '"source": "tool_return"' in prompt
+
+
+def test_summary_prompt_distinguishes_text_block_statuses():
+    middleware = _middleware()
+
+    failed = middleware._build_summary_prompt(_history_text_blocks("error"))
+    succeeded = middleware._build_summary_prompt(_history_text_blocks("success"))
+
+    assert failed is not None and succeeded is not None
+    assert failed != succeeded
+    assert '"status": "error"' in failed
+    assert '"status": "success"' in succeeded
+
+
+def test_text_block_projection_keeps_approval_notice_and_status():
+    middleware = _middleware()
+    stored = _history_text_blocks("error", approval_edit=True)[2]
+    original_content = list(stored.content)
+    original_kwargs = dict(stored.additional_kwargs)
+
+    source = middleware._summary_source_text([stored])
+
+    envelope = json.loads(source.split("Tool: ", 1)[1])
+    assert envelope["deerflow_tool_meta"]["status"] == "error"
+    assert envelope["content"] == _DIAGNOSTIC
+    assert "Approved changes" in envelope["reviewer_edit"]
+    assert stored.content == original_content
+    assert stored.additional_kwargs == original_kwargs
+
+
+def test_text_block_projection_keeps_documents_on_existing_path():
+    middleware = _middleware()
+    result = ToolMessage(
+        content=[{"type": "document", "title": "diag", "source": {"type": "text", "data": _DIAGNOSTIC}}],
+        name="read_file",
+        tool_call_id="read-1",
+        status="error",
+        additional_kwargs={TOOL_META_KEY: {"status": "error", "source": "tool_return"}},
+    )
+
+    source = middleware._summary_source_text([result])
+
+    assert "Document:" in source
+    assert _DIAGNOSTIC in source
+    assert "deerflow_tool_meta" not in source
+
+
+def test_text_block_projection_keeps_mixed_media_on_existing_path():
+    middleware = _middleware()
+    result = ToolMessage(
+        content=[{"type": "text", "text": _DIAGNOSTIC}, {"type": "image", "url": "https://example.com/a.png"}],
+        name="read_file",
+        tool_call_id="read-1",
+        status="error",
+        additional_kwargs={TOOL_META_KEY: {"status": "error", "source": "tool_return"}},
+    )
+
+    source = middleware._summary_source_text([result])
+
+    assert "deerflow_tool_meta" not in source
+    assert source == get_buffer_string([result])
