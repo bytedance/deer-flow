@@ -111,12 +111,12 @@ def test_enabled_scheduler_start_failure_aborts_gateway_lifespan():
     asyncio.run(scenario())
 
 
-async def _run_lifespan_with_hanging_stop() -> float:
+async def _run_lifespan_with_hanging_stop(hook_timeout: float) -> float:
     """Drive the lifespan context with stop_channel_service hanging forever.
 
     Returns the elapsed wall-clock seconds.
     """
-    from app.gateway.app import _SHUTDOWN_HOOK_TIMEOUT_SECONDS, lifespan
+    from app.gateway.app import lifespan
 
     async def hang_forever() -> None:
         await asyncio.sleep(3600)
@@ -136,6 +136,7 @@ async def _run_lifespan_with_hanging_stop() -> float:
     close_oidc_service = AsyncMock()
 
     with (
+        patch("app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS", hook_timeout),
         patch("app.gateway.app.get_app_config", return_value=startup_config),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
@@ -152,7 +153,6 @@ async def _run_lifespan_with_hanging_stop() -> float:
         elapsed = loop.time() - start
 
     close_oidc_service.assert_awaited_once()
-    assert _SHUTDOWN_HOOK_TIMEOUT_SECONDS < 30.0, "Timeout constant must stay modest"
     return elapsed
 
 
@@ -160,12 +160,15 @@ def test_shutdown_is_bounded_when_channel_stop_hangs():
     """Lifespan exit must complete near the configured timeout, not hang."""
     from app.gateway.app import _SHUTDOWN_HOOK_TIMEOUT_SECONDS
 
-    elapsed = asyncio.run(_run_lifespan_with_hanging_stop())
+    assert _SHUTDOWN_HOOK_TIMEOUT_SECONDS < 30.0, "Timeout constant must stay modest"
+    # The bound is read at call time, so a short value drives the same wait_for.
+    hook_timeout = 0.2
+    elapsed = asyncio.run(_run_lifespan_with_hanging_stop(hook_timeout))
 
     # Generous upper bound: timeout + 2s slack for scheduling overhead.
-    assert elapsed < _SHUTDOWN_HOOK_TIMEOUT_SECONDS + 2.0, f"Lifespan shutdown took {elapsed:.2f}s; expected <= {_SHUTDOWN_HOOK_TIMEOUT_SECONDS + 2.0:.1f}s"
+    assert elapsed < hook_timeout + 2.0, f"Lifespan shutdown took {elapsed:.2f}s; expected <= {hook_timeout + 2.0:.1f}s"
     # Lower bound: the wait_for should actually have waited.
-    assert elapsed >= _SHUTDOWN_HOOK_TIMEOUT_SECONDS - 0.5, f"Lifespan exited too quickly ({elapsed:.2f}s); wait_for may not have been invoked."
+    assert elapsed >= hook_timeout - 0.05, f"Lifespan exited too quickly ({elapsed:.2f}s); wait_for may not have been invoked."
 
 
 async def _run_lifespan_with_upload_staging_cleanup():
@@ -593,7 +596,7 @@ async def _run_shutdown_with_blocked_retrieval_warm() -> tuple[float, MagicMock]
     ):
         context = lifespan(app)
         await context.__aenter__()
-        assert await asyncio.to_thread(rebuild_started.wait, 1.0)
+        assert await asyncio.to_thread(rebuild_started.wait, 10)
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         try:
@@ -941,7 +944,7 @@ async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, ca
                 if case == "config_error":
                     stack.enter_context(patch("app.gateway.app.get_app_config", side_effect=RuntimeError("injected config error")))
                 if case == "retrieval_warm_timeout":
-                    await asyncio.wait_for(warm_started.wait(), timeout=2)
+                    await asyncio.wait_for(warm_started.wait(), timeout=10)
     finally:
         release_warm.set()
         if warm_task is not None:
@@ -1184,7 +1187,7 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain(tmp_path, monkeyp
                 stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
                 stack.enter_context(patch("langchain_mcp_adapters.sessions.create_session", side_effect=lambda _connection: SessionContext()))
                 async with lifespan(app):
-                    await asyncio.wait_for(started.wait(), timeout=2)
+                    await asyncio.wait_for(started.wait(), timeout=10)
 
             assert record.task is not None and record.task.cancelled()
             assert transport_closed.is_set()

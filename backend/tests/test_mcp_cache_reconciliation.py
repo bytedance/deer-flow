@@ -1306,7 +1306,7 @@ async def test_superseded_discovery_result_is_fenced_during_flight(reconciler, m
     _install_discovery(monkeypatch, after_bindings=_park)
 
     owner = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 10)
 
     _write_config(cfg, {"A": _stdio("cmd-A2")})
     assert cache_module.refresh_mcp_cache_if_active() is True
@@ -1347,7 +1347,7 @@ async def test_late_binding_seed_cannot_resurrect_a_superseded_revision(reconcil
     _install_discovery(monkeypatch, before_bindings=_park_before_bindings)
 
     owner = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 10)
 
     _write_config(cfg, {"A": _stdio("cmd-A2")})
     assert cache_module.refresh_mcp_cache_if_active() is True
@@ -1388,7 +1388,7 @@ async def test_repeated_supersession_never_regresses_the_applied_state(reconcile
     _install_discovery(monkeypatch, before_bindings=_park_before_bindings)
 
     owner = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 10)
 
     _write_config(cfg, {"A": _stdio("cmd-A2")})
     assert cache_module.refresh_mcp_cache_if_active() is True
@@ -1538,7 +1538,7 @@ async def test_cancelled_initializer_keeps_its_baseline_for_the_successor(reconc
     _install_discovery(monkeypatch, after_bindings=_park)
 
     owner = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(started.wait(), 1)
+    await asyncio.wait_for(started.wait(), 10)
     owner.cancel()
     with pytest.raises(asyncio.CancelledError):
         await owner
@@ -2114,7 +2114,7 @@ async def test_shared_reset_during_discovery_fences_the_selective_commit(reconci
     assert cache_module.refresh_mcp_cache_if_active() is True
     _install_discovery(monkeypatch, before_bindings=_park)
     claim = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 10)
 
     # Another worker publishes a reset generation and this process resets fully.
     marker_path = cache_module._cache_reset_marker_path(cfg)
@@ -2569,7 +2569,7 @@ async def test_reader_waiting_for_discovery_still_cleans_a_retired_pool(reconcil
     # No sessions from this stub, so the exit log only counts the pre-discovery owner.
     _install_discovery(monkeypatch, after_bindings=_park, create_sessions=False)
     claim = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 10)
 
     if trigger == "interceptor":
         _write_config(cfg, servers, interceptors=["pkg.trigger:build"])

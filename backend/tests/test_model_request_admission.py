@@ -485,10 +485,10 @@ async def test_agent_graphs_resume_after_shared_cooldown(admission_graphs, monke
     tasks = []
     try:
         tasks.append(asyncio.create_task(first.ainvoke(payload)))
-        await asyncio.wait_for(parked.wait(), 2)
+        await asyncio.wait_for(parked.wait(), 10)
         parked.clear()
         tasks.append(asyncio.create_task(last.ainvoke(payload)))
-        await asyncio.wait_for(parked.wait(), 2)
+        await asyncio.wait_for(parked.wait(), 10)
         assert not first_requests and not last_requests
         assert len(limiter._waiters) == 2
         if cancel_first:

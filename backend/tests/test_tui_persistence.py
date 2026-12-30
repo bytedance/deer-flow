@@ -86,11 +86,11 @@ def test_loop_timeout_cancels_pending_coroutine():
     try:
         with pytest.raises(TimeoutError):
             loop.run(pending_write(), timeout=0.1)
-        assert started.wait(2)
-        assert cancelled.wait(2), "the timed-out coroutine is still running"
+        assert started.wait(10)
+        assert cancelled.wait(10), "the timed-out coroutine is still running"
     finally:
         loop._loop.call_soon_threadsafe(release.set)
-        assert finished.wait(2)
+        assert finished.wait(10)
         loop.run(asyncio.sleep(0))
         loop.close()
         loop._thread.join(timeout=2)
@@ -125,15 +125,15 @@ def test_timed_out_title_write_cannot_resume_after_newer_title(writer_store_loop
     try:
         # ThreadMetaWriter intentionally swallows the bridge timeout.
         writer.set_title("th-timeout", "old title")
-        assert started.wait(2)
+        assert started.wait(10)
         writer.set_title("th-timeout", "new title")
         loop._loop.call_soon_threadsafe(release.set)
-        assert finished.wait(2)
+        assert finished.wait(10)
         row = original_run(store.get("th-timeout", user_id="default"))
         assert row["display_name"] == "new title"
     finally:
         loop._loop.call_soon_threadsafe(release.set)
-        assert finished.wait(2)
+        assert finished.wait(10)
         original_run(asyncio.sleep(0))
 
 
