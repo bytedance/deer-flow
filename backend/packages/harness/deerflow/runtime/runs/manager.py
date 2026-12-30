@@ -720,6 +720,10 @@ class RunManager:
     def _has_final_terminal_ack(self, record: RunRecord) -> bool:
         return not record.rollback_finalization_pending and self._has_terminal_ack(record)
 
+    def _has_durable_terminal_ack(self, record: RunRecord) -> bool:
+        """Whether this worker holds a persisted terminal ACK that releases lease fencing."""
+        return record.terminal_status_persisted and self._has_final_terminal_ack(record)
+
     def _confirmed_terminal_time(self, record: RunRecord) -> str | None:
         if record.status in (RunStatus.pending, RunStatus.running):
             return None
@@ -740,7 +744,7 @@ class RunManager:
 
     def can_release_terminal_barrier(self, record: RunRecord) -> bool:
         """Keep durable ownership barriers through rollback's final error ACK."""
-        return not self.heartbeat_enabled or self._store is None or record.ownership_lost or self._has_final_terminal_ack(record)
+        return not self.heartbeat_enabled or self._store is None or record.ownership_lost or self._has_durable_terminal_ack(record)
 
     def _begin_terminal_attempt(self, record: RunRecord) -> asyncio.Future[bool]:
         future = asyncio.get_running_loop().create_future()
@@ -755,7 +759,7 @@ class RunManager:
         if not attempts:
             self._terminal_attempts.pop(record.run_id)
 
-    def _acknowledge_terminal(self, record: RunRecord, outcome: TerminalCommitProof, staged_revision: int) -> None:
+    def _acknowledge_terminal(self, record: RunRecord, outcome: TerminalCommitProof, staged_revision: int, *, persisted: bool = True) -> None:
         if self._runs.get(record.run_id) is not record or record.ownership_lost:
             return
         # Publish the acknowledged outcome without an await. A stale durable
@@ -774,7 +778,7 @@ class RunManager:
             record.goal_verdict = copy.deepcopy(authoritative.goal_verdict)
         if authoritative.status == RunStatus.error:
             record.rollback_finalization_pending = False
-        record.terminal_status_persisted = self._has_final_terminal_ack(record)
+        record.terminal_status_persisted = persisted and self._has_final_terminal_ack(record)
         if record.terminal_status_persisted:
             record.terminal_commit_pending = False
             self._clear_lease_deadline(record.run_id)
@@ -1751,6 +1755,7 @@ class RunManager:
         previous_paused_worker_proof = record.paused_worker_terminal_proof
         staged_revision = previous_terminal_revision + 1
         outcome = self._terminal_outcome(record, RunStatus.success)
+        attempt: asyncio.Future[bool] | None = None
         async with self._lock:
             if not record.store_only:
                 current = self._runs.get(record.run_id)
@@ -1771,8 +1776,9 @@ class RunManager:
                 # evidence and usage. ACK this concrete outcome before store I/O so
                 # those consumers do not mistake the answered run for an unfinished
                 # terminal transition. Durability remains gated separately below.
-                self._acknowledge_terminal(record, outcome, staged_revision)
-                record.terminal_status_persisted = self._store is None
+                self._acknowledge_terminal(record, outcome, staged_revision, persisted=self._store is None)
+                if self._store is not None and not record.ownership_lost:
+                    attempt = self._begin_terminal_attempt(record)
 
         async def restore_local_record() -> None:
             if record.store_only:
@@ -1787,10 +1793,13 @@ class RunManager:
                     record.terminal_status_revision = previous_terminal_revision
                     record.terminal_status_persisted = previous_terminal_persisted
                     record.terminal_commit_pending = previous_terminal_commit_pending
+                    if self._awaits_terminal_commit(record):
+                        self._arm_lease_deadline(record)
 
-        answered_updated_at = record.updated_at
-        answered_payload = self._store_put_payload(record)
+        committed = False
         try:
+            answered_updated_at = record.updated_at
+            answered_payload = self._store_put_payload(record)
             if self._store is not None:
                 answered = await self._call_store_with_retry(
                     "answer_approval",
@@ -1805,6 +1814,7 @@ class RunManager:
                 if not answered:
                     await restore_local_record()
                     return None
+            committed = True
             # The fenced answer CAS atomically persists every field changed by
             # this transition: status, approval metadata, and updated_at. A
             # subsequent full-row put is redundant and could fail after the
@@ -1815,10 +1825,17 @@ class RunManager:
         except BaseException:
             await restore_local_record()
             raise
-        if not record.store_only:
-            async with self._lock:
-                if self._runs.get(record.run_id) is record and record.terminal_status_revision == staged_revision and record.terminal_commit_proof == outcome:
-                    record.terminal_status_persisted = self._has_final_terminal_ack(record) if self.heartbeat_enabled and self._store is not None else True
+        else:
+            if not record.store_only:
+                async with self._lock:
+                    if self._runs.get(record.run_id) is record and record.terminal_status_revision == staged_revision and record.terminal_commit_proof == outcome:
+                        record.terminal_status_persisted = self._has_final_terminal_ack(record) if self.heartbeat_enabled and self._store is not None else True
+                        if self._has_durable_terminal_ack(record):
+                            record.terminal_commit_pending = False
+                            self._clear_lease_deadline(record.run_id)
+        finally:
+            if attempt is not None:
+                self._end_terminal_attempt(record, attempt, committed)
         # Reconcile a worker update made during the CAS, without replaying the
         # older answered snapshot. The approval answer itself is already durable.
         async with self._lock:
@@ -1880,6 +1897,8 @@ class RunManager:
                     record.terminal_status_revision = answer.previous_terminal_revision
                     record.terminal_status_persisted = answer.previous_terminal_persisted
                     record.terminal_commit_pending = answer.previous_terminal_commit_pending
+                    if self._awaits_terminal_commit(record):
+                        self._arm_lease_deadline(record)
         return True
 
     async def persist_metadata(self, run_id: str) -> bool:
@@ -3357,7 +3376,7 @@ class RunManager:
                 return False
         if record.ownership_lost:
             return True
-        if self._has_final_terminal_ack(record):
+        if self._has_durable_terminal_ack(record):
             record.terminal_commit_pending = False
             return False
         self._clear_lease_deadline(record.run_id)
@@ -3473,7 +3492,7 @@ class RunManager:
         """Wait only for local attempts, never infer attribution from a row read."""
         deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
         while not record.ownership_lost:
-            if self._has_final_terminal_ack(record):
+            if self._has_durable_terminal_ack(record):
                 record.scheduled_goal_cleanup_pending = False
                 record.terminal_commit_pending = False
                 return True
@@ -3495,14 +3514,14 @@ class RunManager:
 
     def _arm_lease_deadline(self, record: RunRecord) -> None:
         self._clear_lease_deadline(record.run_id)
-        if not self.heartbeat_enabled or self._store is None or record.ownership_lost or self._has_final_terminal_ack(record):
+        if not self.heartbeat_enabled or self._store is None or record.ownership_lost or self._has_durable_terminal_ack(record):
             return
         expiry = self._parse_lease_deadline(record.lease_expires_at)
         remaining = max(0.0, (expiry - datetime.now(UTC)).total_seconds()) if expiry else 0.0
 
         def expired() -> None:
             self._lease_deadlines.pop(record.run_id, None)
-            if self._runs.get(record.run_id) is not record or record.ownership_lost or self._has_final_terminal_ack(record):
+            if self._runs.get(record.run_id) is not record or record.ownership_lost or self._has_durable_terminal_ack(record):
                 return
             current = self._parse_lease_deadline(record.lease_expires_at)
             if current is not None and current > datetime.now(UTC):
@@ -3598,7 +3617,7 @@ class RunManager:
 
     async def _renew_one_lease_locked(self, record: RunRecord) -> str | None:
         assert self._store is not None and self._run_ownership_config is not None
-        if self._has_final_terminal_ack(record):
+        if self._has_durable_terminal_ack(record):
             await self._release_confirmed_terminal_barrier(record, timeout=0)
             return
         self._arm_lease_deadline(record)
@@ -3657,7 +3676,7 @@ class RunManager:
                     else:
                         logger.warning("Lease renewal failed for run %s; will retry before expiry", record.run_id)
                     return
-                if self._has_final_terminal_ack(record):
+                if self._has_durable_terminal_ack(record):
                     await self._release_confirmed_terminal_barrier(record, timeout=0)
                     return
                 if record.ownership_lost or self._runs.get(record.run_id) is not record:
