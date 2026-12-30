@@ -43,6 +43,7 @@ def test_computer_use_defaults_disabled():
     assert cfg.remote.allow_insecure_http is False
     assert cfg.local_driver.allow_agent_install is False
     assert cfg.local_driver.apps == []
+    assert cfg.secrets == {}
 
 
 def test_computer_use_rejects_unknown_keys():
@@ -134,6 +135,44 @@ def test_numeric_fields_reject_booleans():
         ComputerRemoteConfig(timeout_seconds=True)
     with pytest.raises(ValidationError):
         ComputerUseConfig(idle_timeout_seconds=True)
+
+
+def test_secrets_map_reference_names_to_environment_variable_names():
+    cfg = ComputerUseConfig(secrets={"crm_password": "CRM_DESKTOP_PASSWORD", "vpn.otp-seed": "_VPN_SEED"})
+    assert cfg.secrets == {"crm_password": "CRM_DESKTOP_PASSWORD", "vpn.otp-seed": "_VPN_SEED"}
+    assert ComputerUseConfig(secrets=None).secrets == {}
+
+    for bad_ref in ["", "-leading-dash", "has space", "x" * 65, "semi;colon"]:
+        with pytest.raises(ValidationError, match="reference names must be"):
+            ComputerUseConfig(secrets={bad_ref: "SOME_VAR"})
+
+    with pytest.raises(ValidationError, match="at most 32"):
+        ComputerUseConfig(secrets={f"ref{i}": "SOME_VAR" for i in range(33)})
+    with pytest.raises(ValidationError, match="must be a mapping"):
+        ComputerUseConfig(secrets=["CRM_DESKTOP_PASSWORD"])
+
+
+@pytest.mark.parametrize("bad_env_name", ["$CRM_DESKTOP_PASSWORD", "plain-secret-value!", "9STARTS_WITH_DIGIT", "", "has space"])
+def test_secrets_reject_non_names_without_echoing_the_value(bad_env_name: str):
+    with pytest.raises(ValidationError, match=r"computer_use\.secrets\.crm must be a bare environment variable name") as exc_info:
+        ComputerUseConfig(secrets={"crm": bad_env_name})
+    if bad_env_name:
+        assert bad_env_name not in str(exc_info.value)
+
+
+def test_secrets_written_as_dollar_reference_fail_to_load_without_leaking_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # AppConfig substitutes ``$NAME`` at load time, so the validator sees the plaintext.
+    monkeypatch.setenv("CRM_DESKTOP_PASSWORD", "pa55word-with/symbols!")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\ncomputer_use:\n  secrets:\n    crm: $CRM_DESKTOP_PASSWORD\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(ValidationError) as exc_info:
+        AppConfig.from_file(str(config_path))
+    assert "pa55word-with/symbols!" not in str(exc_info.value)
+    assert "computer_use.secrets.crm must be a bare environment variable name" in str(exc_info.value)
 
 
 def test_example_config_keeps_computer_use_disabled():

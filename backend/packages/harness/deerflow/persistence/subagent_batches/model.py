@@ -25,6 +25,7 @@ class SubagentBatchRow(Base):
     max_live_items: Mapped[int] = mapped_column(Integer)
     max_running_items: Mapped[int] = mapped_column(Integer)
     max_attempts: Mapped[int] = mapped_column(Integer)
+    recovery_policy: Mapped[str | None] = mapped_column(String(24), nullable=True)
     execution_spec: Mapped[dict[str, Any]] = mapped_column(JSON)
     continuation_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     continuation_status: Mapped[str | None] = mapped_column(String(24), nullable=True, index=True)
@@ -36,6 +37,7 @@ class SubagentBatchRow(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "submission_key", name="uq_subagent_batches_user_submission"),
         Index("ix_subagent_batches_thread_created", "thread_id", "created_at"),
+        Index("ix_subagent_batches_claim_order", "created_at", "id"),
     )
 
 
@@ -54,6 +56,8 @@ class SubagentBatchItemRow(Base):
     acceptance_verdict: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(24), index=True)
     attempt: Mapped[int] = mapped_column(Integer, default=0)
+    attempt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     retry_generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     provider_retries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

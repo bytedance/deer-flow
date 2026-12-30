@@ -67,10 +67,7 @@ from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
-from deerflow.sandbox.sandbox import Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
-
-from ..aio_sandbox.ownership import (
+from deerflow.sandbox.ownership import (
     OwnershipBackendError,
     RenewOutcome,
     SandboxOwnershipStore,
@@ -79,6 +76,9 @@ from ..aio_sandbox.ownership import (
     make_sandbox_ownership_store,
     resolve_ownership_config,
 )
+from deerflow.sandbox.sandbox import Sandbox
+from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
+
 from .capacity import (
     CapacityBackendError,
     ReserveStatus,

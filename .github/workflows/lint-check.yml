@@ -112,6 +112,9 @@ jobs:
         run: |
           uv sync --group dev
 
+      - name: Validate labels before sync
+        run: uv run --no-sync --project backend python scripts/sync_labels.py --dry-run
+
       - name: Lint backend
         working-directory: backend
         run: make lint

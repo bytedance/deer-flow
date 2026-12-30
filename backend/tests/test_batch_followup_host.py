@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import MessagesState, StateGraph
 from test_batch_dependencies import create, finish
 from test_batch_dependencies import repo as _repo_fixture
@@ -18,6 +18,7 @@ from test_extension_agent_runs import runtime as _runtime_fixture
 host = _host_fixture
 runtime = _runtime_fixture
 repo = _repo_fixture
+SELECTED_SCOPE = {"version": 1, "mode": "selected", "dataset_ids": ["approved"], "document_filters": [{"dataset_id": "approved", "document_ids": ["one"]}]}
 
 
 def graph_factory(factory, answer, schema=MessagesState):
@@ -288,11 +289,15 @@ async def test_revoked_original_authority_cannot_launch_followup(batch_host, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scope",
+    ("repo", "scope"),
     [
-        {"version": 1, "mode": "disabled"},
-        {"version": 1, "mode": "selected", "dataset_ids": ["approved"], "document_filters": [{"dataset_id": "approved", "document_ids": ["one"]}]},
+        ("sqlite", {"version": 1, "mode": "disabled"}),
+        ("sqlite", SELECTED_SCOPE),
+        # Both backends store the scope in the same JSON column, so the nested one is enough here.
+        ("postgres", SELECTED_SCOPE),
     ],
+    ids=["sqlite-scope0", "sqlite-scope1", "postgres-scope1"],
+    indirect=["repo"],
 )
 async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_host, monkeypatch, scope):
     from types import SimpleNamespace
@@ -343,8 +348,35 @@ async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_h
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer))
     thread = await runs.create_thread(thread_id="scoped-resume")
-    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "scoped work", "additional_kwargs": {KNOWLEDGE_SCOPE_KEY: scope}}]})
-    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+    # Hold the pause write until wait() has observed the still-active database row.
+    paused, release = asyncio.Event(), asyncio.Event()
+    update_status = state.run_store.update_status
+    get_run = state.run_store.get
+
+    async def hold_pause(run_id, status, **kwargs):
+        if status == "waiting_for_input":
+            paused.set()
+            await release.wait()
+        return await update_status(run_id, status, **kwargs)
+
+    async def observe_poll(run_id, **kwargs):
+        row = await get_run(run_id, **kwargs)
+        if run_id == first.run_id and row["status"] == "running":
+            release.set()
+        return row
+
+    with monkeypatch.context() as staged:
+        staged.setattr(state.run_store, "update_status", hold_pause)
+        try:
+            first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "scoped work", "additional_kwargs": {KNOWLEDGE_SCOPE_KEY: scope}}]})
+            await asyncio.wait_for(paused.wait(), 5)
+            assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "waiting_for_input"
+            staged.setattr(state.run_store, "get", observe_poll)
+            assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+            assert release.is_set()
+            assert (await get_run(first.run_id, user_id=str(request.state.user.id)))["status"] == "waiting_for_input"
+        finally:
+            release.set()
     resumed = await runs.resume(thread_id=thread, resume="yes")
     assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
     assert observed == [scope]
@@ -384,7 +416,10 @@ async def test_followup_waits_for_an_actual_answer_without_a_goal(batch_host, mo
     async def ask():
         asked = await runs.start(thread_id=batch["thread_id"], input={"messages": [{"role": "user", "content": "ask"}]})
         assert (await runs.wait(thread_id=batch["thread_id"], run_id=asked.run_id, timeout=5)).status == "success"
-        assert (await state.run_manager.get(asked.run_id)).human_input_request == question
+        record = await state.run_manager.get(asked.run_id)
+        # The worker attaches the question after it commits the status.
+        await asyncio.wait_for(asyncio.shield(record.task), 5)
+        assert record.human_input_request == question
 
     await ask()
     assert await controller.dispatch(batch) == {"status": "waiting"}
@@ -402,18 +437,7 @@ async def test_followup_waits_for_an_actual_answer_without_a_goal(batch_host, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "reason", "cancelled"),
-    [
-        ("interrupted", None, True),
-        ("success", "token_capped", True),
-        ("error", "token_capped", True),
-        ("success", "loop_capped", True),
-        ("error", "loop_capped", True),
-        ("success", "subagent_limit_capped", False),
-    ],
-)
-async def test_source_completion_preserves_existing_hard_stop_policy(batch_host, status, reason, cancelled):
+async def test_source_completion_preserves_existing_hard_stop_policy(batch_host):
     from types import SimpleNamespace
 
     from deerflow.config.subagent_batches_config import SubagentBatchesConfig
@@ -422,9 +446,35 @@ async def test_source_completion_preserves_existing_hard_stop_policy(batch_host,
 
     controller, batch, repo, _, state, _ = batch_host
     state.subagent_batch_service = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), cancel_continuation=controller.cancel)
-    await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status=status, stop_reason=reason))
-    current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
-    assert (current["continuation_status"] == "cancelled") is cancelled
+    for index, (status, reason, cancelled) in enumerate(
+        [
+            ("interrupted", None, True),
+            ("success", "token_capped", True),
+            ("error", "token_capped", True),
+            ("success", "loop_capped", True),
+            ("error", "loop_capped", True),
+            ("success", "subagent_limit_capped", False),
+        ]
+    ):
+        # Each outcome gets its own source run with a finished batch and a claimed follow-up.
+        source = await create(
+            repo,
+            [{"key": "a", "prompt": "Read A"}],
+            batch_id=f"batch-{index}",
+            submission_key=f"run-{index}:call",
+            user_id=batch["user_id"],
+            thread_id=batch["thread_id"],
+            run_id=f"run-{index}",
+            continuation=batch["continuation"],
+        )
+        (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=120, limit=1)
+        assert await finish(repo, item)
+        (claimed,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="continuation-worker", lease_seconds=120)
+        assert claimed["id"] == source["id"]
+
+        await controller.source_finished(SimpleNamespace(run_id=claimed["run_id"], thread_id=batch["thread_id"], status=status, stop_reason=reason))
+        current = await repo.get_batch(source["id"], user_id=batch["user_id"])
+        assert (current["continuation_status"] == "cancelled") is cancelled, (status, reason)
 
 
 @pytest.mark.asyncio
@@ -521,24 +571,67 @@ async def test_source_error_preserves_accepted_items_and_suppresses_followups(ba
 
 
 @pytest.mark.asyncio
-async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch):
+@pytest.mark.parametrize(
+    ("repo", "ending"),
+    [
+        *(("sqlite", ending) for ending in ("assistant-reply", "tool-only", "empty-reply", "thinking-only")),
+        # The last three endings differ only in the reply the worker reads, not in any SQL.
+        *(("postgres", ending) for ending in ("assistant-reply", "tool-only")),
+    ],
+    indirect=["repo"],
+)
+async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, monkeypatch, ending):
     from app.gateway import services
     from deerflow.agents.thread_state import ThreadState
     from deerflow.runtime.goal import build_goal_state, write_thread_goal
+    from deerflow.subagents.batch_runtime import BatchSubmitRequest
 
-    controller, batch, _, runs, state, _ = batch_host
+    tool_only = ending != "assistant-reply"
+    controller, batch, repo, runs, state, _ = batch_host
     goal = build_goal_state("Finish the requested work", max_continuations=2)
     goal["last_evaluation"] = {"blocker": "external_wait", "stand_down_reason": "blocked:external_wait"}
     await write_thread_goal(state.checkpointer, batch["thread_id"], goal)
     batch["continuation"]["goal"] = {key: goal[key] for key in ("created_at", "status", "objective")}
     observed = []
+    evaluations = []
     factory = services.resolve_agent_factory("lead_agent")
 
     async def answer(values):
         observed.append(values["goal"]["continuation_count"])
+        if tool_only and len(observed) == 1:
+            (source,) = await state.run_manager.list_by_thread(batch["thread_id"], user_id=batch["user_id"], limit=1)
+            await state.subagent_batch_service.submit(
+                BatchSubmitRequest(
+                    batch["user_id"],
+                    batch["thread_id"],
+                    source.run_id,
+                    "second",
+                    "second",
+                    "Second batch",
+                    "general-purpose",
+                    [{"key": "b", "prompt": "Read B"}],
+                    1,
+                    1,
+                    {"thread_incarnation": batch["continuation"]["thread_incarnation"]},
+                    continuation="Combine results",
+                    continuation_authority=runs,
+                    continuation_context={"goal": batch["continuation"]["goal"]},
+                )
+            )
+            call_id = f"batch-{len(observed)}"
+            call = AIMessage(content="", tool_calls=[{"name": "batch_task", "args": {}, "id": call_id}])
+            messages = [call, ToolMessage(content="Second batch submitted", name="batch_task", tool_call_id=call_id)]
+            if ending == "empty-reply":
+                messages.append(AIMessage(content=""))
+            elif ending == "thinking-only":
+                messages.append(AIMessage(content=[{"type": "thinking", "thinking": "Waiting for the second batch."}]))
+            return {"messages": messages}
         return {"messages": [AIMessage(content="The requested work is finished.")]}
 
     async def evaluated(*args, **kwargs):
+        evaluations.append(True)
+        if tool_only and len(observed) == 1:
+            return {"satisfied": False, "blocker": "goal_not_met_yet", "reason": "Summary missing"}
         return {"satisfied": True, "blocker": "none", "reason": "The controlled work finished"}
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer, ThreadState))
@@ -552,11 +645,36 @@ async def test_worker_wakes_the_same_waiting_goal_and_accounts_once(batch_host, 
     assert record is not None and record.task is not None
     await asyncio.wait_for(asyncio.shield(record.task), timeout=5)
     result = await runs.get_state(thread_id=batch["thread_id"])
-    assert result["values"]["goal_outcome"]["status"] == "achieved"
-    assert result["values"]["goal_outcome"]["continuation_count"] == 1
+    if tool_only:
+        assert not evaluations
+        goal = result["values"]["goal"]
+        assert goal["continuation_count"] == 1
+        assert goal["last_evaluation"]["blocker"] == "external_wait"
+        assert goal["last_evaluation"]["stand_down_reason"] == "blocked:external_wait"
+        assert goal["last_evaluation"]["reason"] == "No durable assistant end-of-turn receipt was available."
+    else:
+        assert result["values"]["goal_outcome"]["status"] == "achieved"
+        assert result["values"]["goal_outcome"]["continuation_count"] == 1
     assert observed == [1]
     assert await controller.dispatch(batch) == launched
     assert observed == [1]
+
+    if tool_only:
+        (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=120, limit=1)
+        assert await finish(repo, item)
+        (second,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="second-worker", lease_seconds=120)
+        followup = await controller.dispatch(second)
+        assert followup["status"] == "dispatched"
+        assert followup["run_id"] != launched["run_id"]
+        record = await state.run_manager.get(followup["run_id"], user_id=batch["user_id"])
+        await asyncio.wait_for(asyncio.shield(record.task), timeout=5)
+        assert observed == [1, 2]
+        assert evaluations == [True]
+        result = await runs.get_state(thread_id=batch["thread_id"])
+        assert result["values"]["goal_outcome"]["status"] == "achieved"
+        assert result["values"]["goal_outcome"]["continuation_count"] == 2
+        assert await controller.dispatch(second) == followup
+        assert observed == [1, 2]
 
 
 @pytest.mark.asyncio

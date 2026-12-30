@@ -100,6 +100,29 @@ function renderList(messages: Message[]) {
   );
 }
 
+describe("MessageList with ordinary tool history", () => {
+  it.each([
+    [
+      "JSON-encoded calls",
+      JSON.stringify([{ id: "c1", name: "bash", args: {} }]),
+    ],
+    ["a missing tool name", [{ id: "c1", args: {} }]],
+  ] as const)("renders the conversation with %s", (_, toolCalls) => {
+    renderList([
+      { id: "h1", type: "human", content: "Check the output" },
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: toolCalls,
+      } as unknown as Message,
+      { id: "ai-2", type: "ai", content: "The check finished." },
+    ]);
+
+    expect(screen.getByText("The check finished.")).toBeDefined();
+  });
+});
+
 describe("MessageList background-task layout", () => {
   it("groups parallel receipts into one tight row and omits an empty processing row", () => {
     const { container } = renderList([

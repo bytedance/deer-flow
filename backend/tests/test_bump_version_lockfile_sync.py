@@ -18,7 +18,7 @@ Measured on ``3a862780`` (``main``, version ``2.1.0-rc0``) before this fix::
     error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
 
 The release commit that the script claims is verified turns PR CI red, and
-``uv sync --locked`` (``e2e-tests.yml``, ``jev-plugin-package.yml``) refuses the
+``uv sync --locked`` in ``e2e-tests.yml`` refuses the
 tree. ``RELEASING.md`` only mentions the manual ``cd backend && uv lock`` step in
 the pre-release section, so a normal release hit this every time.
 

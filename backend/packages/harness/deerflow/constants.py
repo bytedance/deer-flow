@@ -32,6 +32,13 @@ CONVERSATION_TOOL_NAME = "read_conversation"
 # stable receipt projections.
 DELIVERY_PRESENTATION_TOOL_NAMES = ("present_files", "present_shared_artifact")
 
+# Internal top-level RunnableConfig marker set by Gateway ``build_run_config``:
+# whether the caller supplied a valid explicit ``recursion_limit``. The run
+# worker pops it before invoking the graph and uses it to decide whether the
+# Lead Agent's turn-budget resolution may supply the run budget. Admission
+# always overwrites it, so a client copy cannot spoof it.
+RECURSION_LIMIT_EXPLICIT_CONFIG_KEY = "__deerflow_recursion_limit_explicit"
+
 # Hidden subdirectory (under a thread's outputs dir) that holds the browser
 # tools' per-step screenshots. These are transient live-progress frames, not
 # deliverables, so the workspace-changes scanner excludes this directory. Both
@@ -88,6 +95,10 @@ MCP_TASK_POLL_AFTER_MAX_SECONDS = 86_400
 # initialize deerflow.runtime just to validate storage constraints.
 RUN_EVENT_TYPE_MAX_LENGTH = 32
 RUN_EVENT_CATEGORY_MAX_LENGTH = 16
+# ``run_events.seq`` maps to a 32-bit INTEGER on PostgreSQL, so larger cursor
+# or reference values fail at the driver instead of returning an empty page.
+# Widen this together with the column if the sequence ever becomes BIGINT.
+MAX_EVENT_SEQ = 2**31 - 1
 
 # Workspace changes are produced below the runtime layer, so their persisted
 # event identity also lives here rather than in the runtime event catalog.

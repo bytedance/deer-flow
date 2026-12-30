@@ -27,6 +27,8 @@ rewriting the *request view* at the model boundary:
   cannot fetch (anything outside ``http``/``https``/``data``) becomes the same
   placeholder — local images are meant to reach the model through the
   ``view_image`` tool, not as unresolvable URLs.
+- for Chat Completions, bare strings inside a tool result list become
+  ``text`` parts. A string is valid as the entire result but not as a list item.
 - a ``ToolMessage`` whose content is an empty list becomes a short text note.
   An MCP tool that returns nothing (a FastMCP tool returning ``None``)
   produces ``content=[]``, which serializes as ``"content": []``; Chat
@@ -50,6 +52,20 @@ rewriting the *request view* at the model boundary:
 Configured text-only models also receive text placeholders for standard, legacy,
 and native OpenAI Responses image blocks. Original messages retain their image
 payloads so a later vision-capable turn can still consume them.
+
+Image blocks carry no ``text`` data field, so an image block carrying a
+``text`` key is rewritten on the request copy: the key is stripped, the
+stripped image still goes through the normal image URL checks (so a
+non-fetchable or malformed URL still downgrades to a text placeholder), and a
+non-empty string caption becomes a following text block. Leaving any ``text``
+key on the image makes LangChain select its data-block converter, which rejects
+the Anthropic-style nested ``source`` shape before either OpenAI adapter sends
+the request. For ``text-plain`` document blocks, ``ChatAnthropic`` keeps the
+native text document while adapters that reject it (such as OpenAI and Gemini)
+receive a plain text block; a ``text-plain`` block without inline text (for
+example ``url``, ``base64``, or ``file_id``) becomes a resource placeholder.
+All rewrites apply only to the request view, so stored results keep the
+original block and metadata.
 
 Resource-link placeholder text comes from ``resource_placeholder_text`` in
 ``deerflow.tools.resource_placeholder`` — the same formatter the conversion
@@ -162,17 +178,54 @@ def _accepts_http_file_urls(model: Any) -> bool:
     return isinstance(model, ChatAnthropic)
 
 
-def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any:
-    """Return *block* unchanged, or its text-placeholder replacement.
+def _accepts_plaintext_document(model: Any) -> bool:
+    """Whether *model*'s serializer accepts native ``text-plain`` document blocks.
 
-    Identity is the unchanged signal for the caller: the same object comes back
-    when nothing was rewritten.
+    Anthropic translates ``{"type": "text-plain", "text": ...}`` to a native
+    ``document`` block; OpenAI (Chat Completions and Responses) and Gemini
+    reject ``text-plain`` during request serialization.
+    """
+    return isinstance(model, ChatAnthropic)
+
+
+def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any:
+    """Return *block* unchanged, or its replacement block(s).
+
+    A list is returned when one block becomes several, for example an image
+    caption split out of its image block. Identity is the unchanged signal for
+    the caller: the same object comes back when nothing was rewritten.
     """
     if not isinstance(block, dict):
         return block
     block_type = block.get("type")
-    if block_type in _IMAGE_BLOCK_TYPES and supports_vision is False:
-        return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
+    if block_type in _IMAGE_BLOCK_TYPES:
+        if supports_vision is False:
+            return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
+        if "text" in block:
+            # Image types have no ``text`` data field. LangChain's
+            # ``is_data_content_block`` checks key presence (not value type),
+            # so any ``text`` key on an image block selects the data-block
+            # converter, which rejects Anthropic-style nested ``source`` shapes
+            # before either OpenAI adapter sends the request. Strip the key,
+            # run the normal image URL checks on the stripped block, and keep a
+            # non-empty string caption as its own text block on the request copy.
+            caption = block["text"]
+            image = {key: value for key, value in block.items() if key != "text"}
+            sanitized_image = _sanitize_block(image, model, supports_vision)
+            if isinstance(caption, str) and caption:
+                return [sanitized_image, {"type": "text", "text": caption}]
+            return sanitized_image
+    if block_type == "text-plain":
+        if isinstance(block.get("text"), str):
+            if _accepts_plaintext_document(model):
+                return block
+            return {"type": "text", "text": block["text"]}
+        # ``text-plain`` blocks carrying ``url``/``base64``/``file_id`` instead
+        # of inline ``text`` fail serialization across OpenAI and Anthropic
+        # adapters alike; downgrade them to the standard resource placeholder.
+        url = _str_or_none(block.get("url"))
+        mime = _str_or_none(block.get("mime_type")) or "text/plain"
+        return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(mime), url=_neutralize(model_visible_location(url)))}
     if block_type == "file":
         # URL-sourced file blocks are rejected by Chat Completions whenever a
         # ``url`` KEY is present — langchain-core raises even for an empty
@@ -210,10 +263,10 @@ def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any
 _EMPTY_TOOL_RESULT_TEXT = "[The tool completed without returning any text content.]"
 
 
-def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool | None) -> AnyMessage:
+def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool | None, *, text_only_tools: bool) -> AnyMessage:
     """Return *message* unchanged, or a copy with incompatible blocks replaced.
 
-    Role-agnostic on purpose: any message with list-form content can carry a
+    Only tool results need string wrapping. Any role can carry a
     persisted or imported URL block that Chat Completions cannot serialize.
     """
     content = message.content
@@ -221,18 +274,32 @@ def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool | N
         return message
     if not content and isinstance(message, ToolMessage):
         return message.model_copy(update={"content": [{"type": "text", "text": _EMPTY_TOOL_RESULT_TEXT}]})
-    patched = [_sanitize_block(block, model, supports_vision) for block in content]
-    if all(new is old for new, old in zip(patched, content, strict=True)):
+    wrap_strings = text_only_tools and isinstance(message, ToolMessage)
+    patched: list[Any] = []
+    changed = False
+    for block in content:
+        if wrap_strings and isinstance(block, str):
+            patched.append({"type": "text", "text": block})
+            changed = True
+            continue
+        replacement = _sanitize_block(block, model, supports_vision)
+        if isinstance(replacement, list):
+            patched.extend(replacement)
+            changed = True
+        else:
+            patched.append(replacement)
+            changed = changed or replacement is not block
+    if not changed:
         return message
     return message.model_copy(update={"content": patched})
 
 
-def _sanitize_messages(messages: list[AnyMessage], model: Any, supports_vision: bool | None) -> list[AnyMessage] | None:
+def _sanitize_messages(messages: list[AnyMessage], model: Any, supports_vision: bool | None, *, text_only_tools: bool) -> list[AnyMessage] | None:
     """Rewrite *messages* for the model request, or ``None`` when nothing changed."""
     updated: list[AnyMessage] = []
     changed = False
     for message in messages:
-        patched = _sanitize_message(message, model, supports_vision)
+        patched = _sanitize_message(message, model, supports_vision, text_only_tools=text_only_tools)
         changed = changed or patched is not message
         updated.append(patched)
     return updated if changed else None
@@ -253,15 +320,20 @@ def _sends_text_only_tool_results(request: ModelRequest) -> bool:
     call: the model's own settings, the request's model settings and its
     provider tools. So a built-in tool such as ``{"type": "web_search"}`` or a
     Responses-only setting such as ``reasoning`` selects the Responses API, as
-    it does for the call. Function tools never select it, so only dict tools
-    are converted. A middleware inside this one runs after the rewrite, so a
+    it does for the call. Match bind_tools by converting every bound tool
+    (including custom tools), but keep the configured tools when the agent
+    uses bind instead. A middleware inside this one runs after the rewrite, so a
     tool or setting that it adds is not part of the check.
     """
     model = request.model
     if not isinstance(model, BaseChatOpenAI):
         return False
-    provider_tools = [convert_to_openai_tool(tool) for tool in request.tools if isinstance(tool, dict)]
-    return not model._use_responses_api({**model._default_params, **request.model_settings, "tools": provider_tools})
+    params = {**model._default_params, **request.model_settings}
+    # Structured output also calls bind_tools, replacing defaults even with
+    # no explicit tools. Any added schema tools are ordinary functions.
+    if request.tools or request.response_format is not None:
+        params["tools"] = [convert_to_openai_tool(tool) for tool in request.tools]
+    return not model._use_responses_api(params)
 
 
 def _is_tool_image(block: Any) -> bool:
@@ -420,8 +492,9 @@ class ModelContentCompatibilityMiddleware(AgentMiddleware[AgentState]):
 
     def _sanitize_request(self, request: ModelRequest) -> ModelRequest:
         supports_vision = self._supports_vision_for(request.model)
-        patched = _sanitize_messages(request.messages, request.model, supports_vision)
-        if supports_vision is True and _sends_text_only_tool_results(request):
+        text_only_tools = _sends_text_only_tool_results(request)
+        patched = _sanitize_messages(request.messages, request.model, supports_vision, text_only_tools=text_only_tools)
+        if supports_vision is True and text_only_tools:
             patched = _move_tool_images_to_user_message(patched if patched is not None else request.messages) or patched
         if patched is None:
             return request

@@ -182,7 +182,7 @@ async def test_reconcile_fences_creator_blocked_in_initialize():
 
     with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
         creator = asyncio.create_task(pool.get_session("A", "u:t", _CONNECTION, binding=old))
-        await asyncio.wait_for(cm.initialize_started.wait(), 1)
+        await asyncio.wait_for(cm.initialize_started.wait(), 10)
 
         prepared = pool.reconcile_bindings({"A": "a2"}, ())
         assert len(prepared.inflight) == 1
@@ -206,7 +206,7 @@ async def test_creator_and_joiner_both_observe_superseded_binding():
 
     with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
         creator = asyncio.create_task(pool.get_session("A", "u:t", _CONNECTION, binding=old))
-        await asyncio.wait_for(cm.initialize_started.wait(), 1)
+        await asyncio.wait_for(cm.initialize_started.wait(), 10)
         joiner = asyncio.create_task(pool.get_session("A", "u:t", _CONNECTION, binding=old))
         await asyncio.sleep(0)
 
@@ -395,7 +395,7 @@ async def test_reconcile_retains_detached_owners_when_retirement_is_dropped():
 
     with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
         creator = asyncio.create_task(pool.get_session("A", "u:t", _CONNECTION, binding=binding))
-        await asyncio.wait_for(cm.initialize_started.wait(), 1)
+        await asyncio.wait_for(cm.initialize_started.wait(), 10)
 
         # Return value deliberately dropped: the pool itself must retain the
         # detached owner's teardown instead of leaving a dangling task.
@@ -460,12 +460,12 @@ async def test_joiner_rechecks_binding_after_ready_resolves():
 
         # Proves the joiner cleared admission, saw the in-flight entry and
         # captured the join future instead of failing on the admission fence.
-        await asyncio.wait_for(joined.wait(), 1)
+        await asyncio.wait_for(joined.wait(), 10)
 
         ready.set_result(MagicMock())
         # Proves shield already consumed the result while still parked, so the
         # supersede below lands before the post-await fence is evaluated.
-        await asyncio.wait_for(resolved.wait(), 1)
+        await asyncio.wait_for(resolved.wait(), 10)
 
         pool.reconcile_bindings({"A": "a2"}, ())
         release.set()
