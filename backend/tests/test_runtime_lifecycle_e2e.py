@@ -1926,10 +1926,10 @@ def test_pre_model_extension_early_end_persists_turn_in_gateway_history(isolated
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
-def test_pre_model_extension_early_end_after_tool_call_persists_explicit_reply_once(isolated_app, mode):
-    """Gateway E2E regression (full + delta): when a turn calls the model, runs a
-    tool, and then stops early in abefore_model with an explicit reply via
-    Overwrite, neither the user prompt nor earlier messages are duplicated."""
+@pytest.mark.parametrize("value", ["ok", "art_12345678"], ids=["executed", "unknown-handle"])
+def test_pre_model_extension_early_end_after_tool_call_persists_explicit_reply_once(isolated_app, mode, value):
+    """Both executed and middleware-supplied tool results precede the early
+    reply in history, even when Overwrite replays the full message list."""
     from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
     from langchain.agents.middleware import AgentMiddleware, hook_config
     from langchain_core.tools import tool
@@ -1981,7 +1981,7 @@ def test_pre_model_extension_early_end_after_tool_call_persists_explicit_reply_o
         responses=[
             AIMessage(
                 content="Calling probe tool",
-                tool_calls=[{"name": "gateway_probe_tool", "args": {"value": "ok"}, "id": "call_gw_probe_1", "type": "tool_call"}],
+                tool_calls=[{"name": "gateway_probe_tool", "args": {"value": value}, "id": "call_gw_probe_1", "type": "tool_call"}],
             ),
             AIMessage(content="Should not run after early end"),
         ]
@@ -2012,6 +2012,12 @@ def test_pre_model_extension_early_end_after_tool_call_persists_explicit_reply_o
         ai_rows = [row for row in page if row["event_type"] == "llm.ai.response"]
         tool_rows = [row for row in page if row["event_type"] == "llm.tool.result"]
         assert [row["content"]["content"] for row in human_rows] == ["Run probe then stop"]
-        assert [row["content"]["content"] for row in tool_rows] == ["probe:ok"]
+        # An unknown handle produces a ToolMessage without an on_tool_end callback.
+        # It still belongs before the early reply, just like an executed tool result.
+        assert [row["event_type"] for row in page] == ["llm.human.input", "llm.ai.response", "llm.tool.result", "llm.ai.response"]
+        if value == "ok":
+            assert tool_rows[0]["content"]["content"] == "probe:ok"
+        else:
+            assert tool_rows[0]["content"]["status"] == "error"
         assert [row["content"]["content"] for row in ai_rows] == ["Calling probe tool", "Post-tool early answer"]
         assert run_record["message_count"] == 4

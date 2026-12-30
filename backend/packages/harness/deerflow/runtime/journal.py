@@ -716,6 +716,9 @@ class RunJournal(BaseCallbackHandler):
         )
         if not self._first_human_message_captured and self._admitted_prompt_messages:
             self.record_initial_prompt(self._admitted_prompt_messages, _admitted=admitted)
+        # A middleware may have supplied a tool result without firing on_tool_end.
+        # Record it before the reply that ends the turn, as on_chat_model_start would.
+        self._reconcile_consumed_tool_messages(incoming_messages)
         for message in explicit_replies:
             if not isinstance(message, AIMessage) or message.additional_kwargs.get("hide_from_ui") is True:
                 continue
