@@ -226,8 +226,10 @@ a positive baseline against the supplied values. For example, a decrease from
 inputs, a zero or negative baseline, or incompatible units return `not_checkable`.
 A `match` means only that the arithmetic agrees at the reported precision; it is
 not proof that the inputs were copied accurately, the source is authentic or the
-claim is supported. See the [offline walkthrough](../../skills/public/deep-research/examples/acceptance.md)
-for example reports, reproducible commands and output semantics.
+claim is supported. Malformed command-line arguments also return `not_checkable`
+JSON with a diagnostic on stderr and exit code 2. For repository-only prompts
+and grading instructions, see the [evaluation walkthrough](../../skills/public/deep-research/evals/acceptance.md).
+The runnable CLI examples are in the claim-to-evidence workflow above.
 
 For BytePlus Agent Plan, the [video-generation skill](../../skills/public/video-generation/SKILL.md)
 accepts `BYTEPLUS_AGENTPLAN_API_KEY` (auto-selected when neither Gemini nor

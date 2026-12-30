@@ -18,19 +18,20 @@ For conflicting passages, repeat the claim ID on separate rows. When material is
 
 ## Deterministic arithmetic (optional)
 
-The bundled Python helper checks a signed percentage change from a positive baseline. Run it with the path to the installed skill's script:
+The bundled [Python helper](../scripts/check_percent_change.py) checks a signed percentage change from a positive baseline. Run these examples from the installed `deep-research` directory (or from `skills/public/deep-research` in a checkout):
 
 ~~~bash
-python /path/to/deep-research/scripts/check_percent_change.py --baseline 10 --current 8 --baseline-unit minutes --current-unit minutes --claimed-percent=-40
+python scripts/check_percent_change.py --baseline 50 --current 45 --baseline-unit seconds --current-unit seconds --claimed-percent=-10
+python scripts/check_percent_change.py --baseline 50 --current 45 --baseline-unit seconds --current-unit seconds --claimed-percent=10
 ~~~
+
+Both compute -10%. The first claim matches (exit 0); the second reverses the sign (exit 1).
 
 The sign convention is 100 × (current − baseline) ÷ baseline: negative means a decrease, positive means an increase. Pass the claimed numeric percentage without a percent sign, using its reported decimal places. The helper compares after rounding to that precision (ties to even) and uses exact rational arithmetic. Inputs use finite plain decimals (up to 24 integer and 12 fractional digits). Both unit labels must match; normalize genuinely convertible values explicitly from the source before calling the helper. It does not convert units, infer missing inputs or evaluate arbitrary formulas.
 
 It prints a JSON arithmetic result:
 - `match` (exit 0): given inputs yield the reported percentage at the specified precision.
 - `mismatch` (exit 1): the computed signed percentage differs.
-- `not_checkable` (exit 2): the input is insufficient or outside these supported conditions.
+- `not_checkable` (exit 2): an argument cannot be parsed, or the supplied inputs are insufficient or unsupported. The JSON includes the reason.
 
 Nonzero exits include a diagnostic on stderr. Never use `match` as a source or semantic verification status. The helper checks supplied values only; a separate comparison to the original passage is still required.
-
-For an offline walkthrough, see [the offline acceptance guide](../examples/acceptance.md) alongside the two fictional weekly reports.

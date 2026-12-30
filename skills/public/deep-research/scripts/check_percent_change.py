@@ -8,6 +8,12 @@ import sys
 from fractions import Fraction
 
 
+class ArithmeticParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # Malformed argv uses the same machine-readable contract as invalid values.
+        raise ValueError(message)
+
+
 def parse_decimal(value: str | None, name: str) -> tuple[Fraction, int]:
     if value is None or not value.strip():
         raise ValueError(f"{name} is missing")
@@ -28,15 +34,15 @@ def format_scaled(value: int, places: int) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArithmeticParser(description=__doc__)
     parser.add_argument("--baseline", help="Original value; must be positive")
     parser.add_argument("--current", help="New value")
     parser.add_argument("--baseline-unit", help="Unit of the original value")
     parser.add_argument("--current-unit", help="Unit of the new value")
     parser.add_argument("--claimed-percent", help="Signed numeric percent, without %%")
-    args = parser.parse_args()
 
     try:
+        args = parser.parse_args()
         baseline, _ = parse_decimal(args.baseline, "baseline")
         current, _ = parse_decimal(args.current, "current")
         claimed, places = parse_decimal(args.claimed_percent, "claimed percent")
