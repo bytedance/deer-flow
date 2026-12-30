@@ -1804,3 +1804,39 @@ async def test_later_same_scope_acquire_finishes_an_abandoned_failed_return(monk
         assert attempts[-1] == new
     finally:
         manager.close()
+
+
+def test_is_borrowed_binding_tracks_borrow_replacement_and_release() -> None:
+    provider = _LeaseProvider()
+    manager = SandboxLeaseManager(provider)
+    try:
+        assert manager.is_borrowed_binding("unknown") is False
+
+        borrowed_id = manager.reuse_or_acquire(
+            "borrower",
+            "shared",
+            thread_id="child",
+            user_id="user-1",
+            release_on_last=False,
+            allow_unscoped_borrow=True,
+        )
+        assert borrowed_id == "shared"
+        assert manager.is_borrowed_binding("borrower") is True
+
+        replaced_id = manager.reuse_or_acquire(
+            "replacer",
+            "evicted",
+            thread_id="child",
+            user_id="user-1",
+            release_on_last=False,
+            allow_unscoped_borrow=True,
+        )
+        assert replaced_id == "shared"
+        assert manager.is_borrowed_binding("replacer") is False
+
+        manager.release("borrower")
+        assert manager.is_borrowed_binding("borrower") is False
+        manager.release("replacer")
+        assert manager.is_borrowed_binding("replacer") is False
+    finally:
+        manager.close()

@@ -1120,6 +1120,12 @@ class SandboxLeaseManager:
             binding = self._bindings_by_owner.get(owner_id)
             return _resource_id(binding.resource) if binding is not None else None
 
+    def is_borrowed_binding(self, owner_id: str) -> bool:
+        """Return whether ``owner_id`` currently holds a non-releasing borrowed lease."""
+        with self._metadata_lock:
+            binding = self._bindings_by_owner.get(owner_id)
+            return binding is not None and not binding.release_on_last
+
     def close(self) -> None:
         """Stop accepting new transitions and let submitted cleanup finish."""
         self._serializer.close()

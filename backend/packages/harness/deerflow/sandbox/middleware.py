@@ -714,14 +714,22 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         sandbox, fork_restored = unwrap_sandbox(state.get("sandbox"))
         if sandbox is not None:
             sandbox_id = sandbox["sandbox_id"]
+            owner_id = sandbox_lease_owner(runtime.context)
             if fork_restored:
                 # The wrapped value replays the parent thread's sandbox state;
-                # releasing it here would evict the parent's warm sandbox.
-                logger.info(f"Not releasing fork-restored sandbox {sandbox_id}")
+                # an unowned run must not park the parent's warm sandbox, while
+                # a leased execution still releases its own holder (cleaning its
+                # command scope or releasing an owned replacement without
+                # parking a borrowed parent).
+                if owner_id is not None:
+                    provider = get_initialized_sandbox_provider()
+                    if provider is not None:
+                        get_sandbox_lease_manager(provider).release(owner_id)
+                else:
+                    logger.info(f"Not releasing fork-restored sandbox {sandbox_id}")
                 return None
             logger.info(f"Releasing sandbox {sandbox_id}")
             provider = get_sandbox_provider()
-            owner_id = sandbox_lease_owner(runtime.context)
             if owner_id is not None:
                 get_sandbox_lease_manager(provider).release(owner_id)
             elif not supports_instance_recovery(provider):
@@ -752,15 +760,19 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         sandbox, fork_restored = unwrap_sandbox(state.get("sandbox"))
         if sandbox is not None:
             sandbox_id = sandbox["sandbox_id"]
+            owner_id = sandbox_lease_owner(runtime.context)
             if fork_restored:
-                # The wrapped value replays the parent thread's sandbox state;
-                # releasing it here would evict the parent's warm sandbox.
-                logger.info(f"Not releasing fork-restored sandbox {sandbox_id}")
+                if owner_id is not None:
+                    provider = get_initialized_sandbox_provider()
+                    if provider is not None:
+                        await get_sandbox_lease_manager(provider).release_async(owner_id)
+                else:
+                    logger.info(f"Not releasing fork-restored sandbox {sandbox_id}")
                 return None
             logger.info(f"Releasing sandbox {sandbox_id}")
             await self._release_sandbox_async(
                 sandbox_id,
-                owner_id=sandbox_lease_owner(runtime.context),
+                owner_id=owner_id,
             )
             return None
 
@@ -838,6 +850,18 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             return None
         return SandboxMiddleware._read_sandbox_id_from_state(runtime.state)
 
+    @staticmethod
+    def _read_sandbox_state_from_request(request: ToolCallRequest) -> tuple[str | None, bool]:
+        """Read ``(sandbox_id, fork_restored)`` from ``runtime.state``."""
+        runtime = request.runtime
+        if runtime is None or not isinstance(runtime.state, dict):
+            return None, False
+        sandbox_state, fork_restored = unwrap_sandbox(runtime.state.get("sandbox"))
+        if not isinstance(sandbox_state, dict):
+            return None, fork_restored
+        sandbox_id = sandbox_state.get("sandbox_id")
+        return (sandbox_id if isinstance(sandbox_id, str) else None), fork_restored
+
     @override
     def wrap_tool_call(
         self,
@@ -845,14 +869,14 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
         with sandbox_tool_lease_scope(request.runtime):
-            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            prev_sandbox_id, prev_fork_restored = self._read_sandbox_state_from_request(request)
             result = handler(request)
-            curr_sandbox_id = self._read_sandbox_id_from_request(request)
-            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+            curr_sandbox_id, curr_fork_restored = self._read_sandbox_state_from_request(request)
+            if curr_sandbox_id is not None and (curr_sandbox_id != prev_sandbox_id or (prev_fork_restored and not curr_fork_restored)):
                 result = self._attach_sandbox_update(
                     result,
                     curr_sandbox_id,
-                    overwrite=prev_sandbox_id is not None,
+                    overwrite=prev_sandbox_id is not None or prev_fork_restored,
                 )
             return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
 
@@ -863,18 +887,18 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
         async with sandbox_tool_lease_scope_async(request.runtime) as lease:
-            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            prev_sandbox_id, prev_fork_restored = self._read_sandbox_state_from_request(request)
             operation = handler(request)
             if lease is not None:
                 result = await lease.run_tool(operation)
             else:
                 result = await operation
-            curr_sandbox_id = self._read_sandbox_id_from_request(request)
-            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+            curr_sandbox_id, curr_fork_restored = self._read_sandbox_state_from_request(request)
+            if curr_sandbox_id is not None and (curr_sandbox_id != prev_sandbox_id or (prev_fork_restored and not curr_fork_restored)):
                 result = self._attach_sandbox_update(
                     result,
                     curr_sandbox_id,
-                    overwrite=prev_sandbox_id is not None,
+                    overwrite=prev_sandbox_id is not None or prev_fork_restored,
                 )
             sandbox_id = curr_sandbox_id or prev_sandbox_id
             if sandbox_id is None:
