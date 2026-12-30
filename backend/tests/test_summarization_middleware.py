@@ -1487,6 +1487,17 @@ def test_compaction_assigns_unnamed_result_without_dropping_named_output() -> No
     assert owners[1] == 0
     assert {owners[0], owners[2]} == {1, 2}
 
+    # Unnamed results before named ones must also leave compatible declarations
+    # for the named results that still need them.
+    earlier_unnamed = [(3, "b"), (6, "b"), (8, "a"), (13, None)]
+    earlier_results = [
+        (11, ToolMessage(content="R0", tool_call_id="call_0", name=None)),
+        (12, ToolMessage(content="R1", tool_call_id="call_0", name=None)),
+        (14, ToolMessage(content="R2", tool_call_id="call_0", name="b")),
+        (15, ToolMessage(content="R3", tool_call_id="call_0", name="b")),
+    ]
+    assert _assign_result_owners(earlier_unnamed, earlier_results) == [8, 3, 6, 13]
+
     middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
     messages = [
         HumanMessage(content="first request", id="first"),
