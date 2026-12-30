@@ -12,6 +12,38 @@ from deerflow.community.ragflow.client import (
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("dataset_id", ["", ".", "..", "../other", "a/../../other", "a/b", "a\\b", "%2e%2e", "%252f", "a%2fb", "a?x=y", "a#fragment", "a b", " a", "a\n", "资料"])
+async def test_list_documents_rejects_unsafe_path_ids_without_http_request(dataset_id):
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"code": 0, "data": {"docs": []}})
+
+    client = RAGFlowClient(base_url="http://ragflow.test", api_key="secret", transport=httpx.MockTransport(handler))
+    with pytest.raises(ValueError, match="Invalid RAGFlow dataset ID") as exc:
+        await client.list_documents(dataset_id, params=[])
+    assert str(exc.value) == "Invalid RAGFlow dataset ID."
+    assert requests == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dataset_id", ["dataset-1", "kb_ABC123", "0123456789abcdef0123456789abcdef"])
+async def test_list_documents_keeps_valid_ids_in_one_path_segment(dataset_id):
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        assert request.url.path == f"/api/v1/datasets/{dataset_id}/documents"
+        assert dict(request.url.params) == {"page": "1"}
+        return httpx.Response(200, json={"code": 0, "data": {"docs": []}})
+
+    client = RAGFlowClient(base_url="http://ragflow.test", api_key="secret", transport=httpx.MockTransport(handler))
+    assert await client.list_documents(dataset_id, params=[("page", "1")]) == {"code": 0, "data": {"docs": []}}
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio
 async def test_list_datasets_filters_by_bound_id_in_one_request() -> None:
     requests: list[httpx.Request] = []
 
@@ -167,10 +199,44 @@ async def test_retrieve_rejects_empty_dataset_ids_before_request() -> None:
 
 
 @pytest.mark.anyio
-async def test_nonzero_api_code_is_normalized_and_redacts_api_key() -> None:
+async def test_retrieve_sends_nonempty_document_filter_and_rejects_empty_filter() -> None:
+    requests: list[dict] = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
         return httpx.Response(
             200,
+            json={"code": 0, "data": {"chunks": [], "doc_aggs": [], "total": 0}},
+        )
+
+    client = RAGFlowClient(
+        base_url="http://ragflow.test",
+        api_key="ragflow-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    await client.retrieve(
+        "annual leave",
+        dataset_ids=["dataset-1"],
+        document_ids=["document-1"],
+    )
+    assert requests[0]["document_ids"] == ["document-1"]
+
+    with pytest.raises(ValueError, match="document_ids must be omitted or non-empty"):
+        await client.retrieve(
+            "annual leave",
+            dataset_ids=["dataset-1"],
+            document_ids=[],
+        )
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [200, 401, 503])
+async def test_nonzero_api_code_is_normalized_and_redacts_api_key(status: int) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
             json={"code": 102, "message": "invalid credential ragflow-secret"},
         )
 
@@ -184,15 +250,17 @@ async def test_nonzero_api_code_is_normalized_and_redacts_api_key() -> None:
         await client.list_datasets(dataset_id="dataset-1")
 
     assert exc_info.value.code == 102
+    assert exc_info.value.status_code == (status if status >= 400 else None)
     assert "invalid credential" in str(exc_info.value)
     assert "ragflow-secret" not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
 
 
 @pytest.mark.anyio
-async def test_timeout_is_english_and_does_not_leak_api_key(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("error_type", [httpx.ReadTimeout, httpx.ConnectError])
+async def test_connection_failure_is_english_and_does_not_leak_api_key(caplog: pytest.LogCaptureFixture, error_type: type[httpx.RequestError]) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("timed out with ragflow-secret", request=request)
+        raise error_type("failed with ragflow-secret", request=request)
 
     client = RAGFlowClient(
         base_url="http://ragflow.test",
@@ -204,15 +272,18 @@ async def test_timeout_is_english_and_does_not_leak_api_key(caplog: pytest.LogCa
     with pytest.raises(RAGFlowConnectionError) as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
 
-    assert str(exc_info.value) == "RAGFlow request timed out after 2 seconds."
+    assert exc_info.value.status_code is None
+    expected = "RAGFlow request timed out after 2 seconds." if error_type is httpx.ReadTimeout else "ConnectError: failed with [REDACTED]"
+    assert str(exc_info.value) == expected
     assert "ragflow-secret" not in str(exc_info.value)
     assert "ragflow-secret" not in caplog.text
 
 
 @pytest.mark.anyio
-async def test_http_error_body_cannot_echo_api_key() -> None:
+@pytest.mark.parametrize("status", [401, 503])
+async def test_http_error_body_cannot_echo_api_key(status: int) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, text="unauthorized: ragflow-secret")
+        return httpx.Response(status, text="unauthorized: ragflow-secret")
 
     client = RAGFlowClient(
         base_url="http://ragflow.test",
@@ -223,7 +294,8 @@ async def test_http_error_body_cannot_echo_api_key() -> None:
     with pytest.raises(RAGFlowProtocolError) as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
 
-    assert str(exc_info.value) == "RAGFlow request failed (HTTP 401)."
+    assert exc_info.value.status_code == status
+    assert str(exc_info.value) == f"RAGFlow request failed (HTTP {status})."
     assert "ragflow-secret" not in str(exc_info.value)
 
 
@@ -238,8 +310,9 @@ async def test_invalid_json_response_is_normalized_in_english() -> None:
         transport=httpx.MockTransport(handler),
     )
 
-    with pytest.raises(RAGFlowProtocolError, match="RAGFlow returned invalid JSON"):
+    with pytest.raises(RAGFlowProtocolError, match="RAGFlow returned invalid JSON") as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
+    assert exc_info.value.status_code is None
 
 
 @pytest.mark.anyio
@@ -253,5 +326,6 @@ async def test_list_datasets_rejects_unexpected_data_shape_in_english() -> None:
         transport=httpx.MockTransport(handler),
     )
 
-    with pytest.raises(RAGFlowProtocolError, match="invalid dataset list"):
+    with pytest.raises(RAGFlowProtocolError, match="invalid dataset list") as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
+    assert exc_info.value.status_code is None

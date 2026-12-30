@@ -2,28 +2,40 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from deerflow.agents.lead_agent import prompt as prompt_module
+from deerflow.config.agent_storage_config import AgentStorageConfig
+from deerflow.config.paths import Paths
+from deerflow.config.subagents_config import SubagentsAppConfig
+from deerflow.persistence.managed_subagents import file as managed_subagents_file
 from deerflow.subagents import registry as registry_module
 
 
-def test_get_available_subagent_names_hides_bash_when_host_bash_disabled(monkeypatch) -> None:
+@pytest.fixture
+def builtin_subagents_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(managed_subagents_file, "get_paths", lambda: Paths(base_dir=tmp_path))
+    return SimpleNamespace(subagents=SubagentsAppConfig(), agent_storage=AgentStorageConfig(backend="file"))
+
+
+def test_get_available_subagent_names_hides_bash_when_host_bash_disabled(monkeypatch, builtin_subagents_config) -> None:
     monkeypatch.setattr(registry_module, "is_host_bash_allowed", lambda: False)
 
-    names = registry_module.get_available_subagent_names()
+    names = registry_module.get_available_subagent_names(app_config=builtin_subagents_config)
 
     assert names == ["general-purpose"]
 
 
-def test_get_available_subagent_names_keeps_bash_when_allowed(monkeypatch) -> None:
+def test_get_available_subagent_names_keeps_bash_when_allowed(monkeypatch, builtin_subagents_config) -> None:
     monkeypatch.setattr(registry_module, "is_host_bash_allowed", lambda: True)
 
-    names = registry_module.get_available_subagent_names()
+    names = registry_module.get_available_subagent_names(app_config=builtin_subagents_config)
 
     assert names == ["general-purpose", "bash"]
 
 
 def test_build_subagent_section_hides_bash_examples_when_unavailable(monkeypatch) -> None:
-    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda: ["general-purpose"])
+    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, app_config=None, allowed_subagents=None: ["general-purpose"])
 
     section = prompt_module._build_subagent_section(3)
 
@@ -36,7 +48,7 @@ def test_build_subagent_section_hides_bash_examples_when_unavailable(monkeypatch
 
 
 def test_build_subagent_section_includes_bash_when_available(monkeypatch) -> None:
-    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda: ["general-purpose", "bash"])
+    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, app_config=None, allowed_subagents=None: ["general-purpose", "bash"])
 
     section = prompt_module._build_subagent_section(3)
 
@@ -46,7 +58,7 @@ def test_build_subagent_section_includes_bash_when_available(monkeypatch) -> Non
 
 
 def test_build_subagent_section_lists_only_caller_allowlisted_subagents(monkeypatch) -> None:
-    def available(*, allowed_subagents):
+    def available(*, app_config=None, allowed_subagents):
         return [name for name in ["planner", "writer"] if name in allowed_subagents]
 
     monkeypatch.setattr(prompt_module, "get_available_subagent_names", available)
@@ -63,7 +75,7 @@ def test_build_subagent_section_lists_only_caller_allowlisted_subagents(monkeypa
 
 
 def test_build_subagent_section_is_empty_for_explicit_hard_deny(monkeypatch) -> None:
-    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, allowed_subagents: allowed_subagents)
+    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, app_config=None, allowed_subagents: allowed_subagents)
 
     assert prompt_module._build_subagent_section(3, allowed_subagents=[]) == ""
 

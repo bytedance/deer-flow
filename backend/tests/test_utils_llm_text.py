@@ -2,11 +2,136 @@
 
 from __future__ import annotations
 
+import json
+import time
+from unittest.mock import Mock
+
+import pytest
+
+from deerflow.utils import llm_text
 from deerflow.utils.llm_text import (
+    decode_json_payload,
     extract_response_text,
+    strip_leading_think_blocks,
     strip_markdown_code_fence,
     strip_think_blocks,
 )
+
+
+@pytest.mark.parametrize("language", ["json", "JSON", ""])
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_decode_json_payload_accepts_a_complete_fence_after_citations(language: str, line_ending: str) -> None:
+    text = line_ending.join(("Source [1].", f"  ```{language}\t", "", '{"satisfied": true}', "  ```\t", "See [2]."))
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_handles_many_unterminated_fences(monkeypatch: pytest.MonkeyPatch) -> None:
+    fence_body_pattern = Mock(wraps=llm_text._JSON_FENCE_BODY_RE)
+    monkeypatch.setattr(llm_text, "_JSON_FENCE_BODY_RE", fence_body_pattern)
+    text = '["Q1"]\n' + "```json\n{\n" * 12_000
+
+    assert decode_json_payload(text) == ["Q1"]
+    assert fence_body_pattern.match.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'The [test output](report.txt) confirms it.\n{"satisfied": true}',
+        '{"satisfied": true}\nSee ["Test output"](report.txt).',
+        'See ["Test output"](report(1).txt).\n{"satisfied": true}',
+        'See [test output](<report final.txt>).\n{"satisfied": true}',
+        '{"satisfied": true}\nSee ["Test output"](report.txt "Final report").',
+    ],
+)
+def test_decode_json_payload_ignores_markdown_links(text: str) -> None:
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '- [x] Tests passed\n{"satisfied": true}',
+        '{"satisfied": true}\n- [ ] File the test report',
+        '```json\n{"satisfied": true}\n```\n1. [ ] File the test report',
+    ],
+)
+def test_decode_json_payload_ignores_markdown_task_markers(text: str) -> None:
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_preserves_standalone_empty_array() -> None:
+    assert decode_json_payload("[ ]") == []
+
+
+@pytest.mark.parametrize("language", ["text", ""])
+def test_decode_json_payload_skips_closed_non_json_fence(language: str) -> None:
+    text = f'```{language}\nTests passed\n```\n[Full report](report.txt)\n```json\n{{"satisfied": true}}\n```'
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_keeps_shorter_fences_inside_code() -> None:
+    log = "````text\n```\n[Full report](report.txt)\n````"
+    text = log + '\n```json\n{"satisfied": true}\n```'
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> None:
+    assert decode_json_payload('["Q1"](the answer is above)') == ["Q1"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"satisfied": true}\nSee ["Test output"](report.txt).\n{"satisfied": false}',
+        '{"satisfied": true}\n["A second answer"](explanation follows here)',
+        '{"satisfied": true} - [ ] File the test report',
+    ],
+)
+def test_decode_json_payload_rejects_an_extra_payload(text: str) -> None:
+
+    with pytest.raises(ValueError, match="More than one JSON payload"):
+        decode_json_payload(text)
+
+
+def test_decode_json_payload_skips_text_that_cannot_start_a_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    decoder = Mock(wraps=json.JSONDecoder())
+    monkeypatch.setattr(llm_text.json, "JSONDecoder", Mock(return_value=decoder))
+    text = '["Q1"]\n' + "{not-json\n" * 256
+
+    assert decode_json_payload(text) == ["Q1"]
+    assert decoder.raw_decode.call_count == 1
+
+
+def test_decode_json_payload_limits_ambiguous_prose_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    decoder = Mock(wraps=json.JSONDecoder())
+    monkeypatch.setattr(llm_text.json, "JSONDecoder", Mock(return_value=decoder))
+    text = '["Q1"]\n' + '{"key": invalid}\n' * 256
+
+    with pytest.raises(ValueError, match="Too many ambiguous JSON payload candidates"):
+        decode_json_payload(text)
+
+    assert decoder.raw_decode.call_count == 1 + llm_text._MAX_EXTRA_JSON_CANDIDATE_CHECKS
+
+
+@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
+@pytest.mark.parametrize("tag", ['<think note=">"/>', "<think note='>'/>", '<THINK note="a > b" />'])
+def test_self_closing_think_attributes_preserve_answer(cleaner, tag):
+    assert cleaner(tag + '{"answer":"yes"}') == '{"answer":"yes"}'
+
+
+@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
+def test_quoted_slash_angle_is_not_a_self_closing_tag(cleaner):
+    assert cleaner('<think note="/>">reasoning</think>answer') == "answer"
+
+
+@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
+def test_many_quoted_delimiters_in_empty_think_tag(cleaner):
+    assert cleaner('<think note="' + ">" * 100000 + '"/>answer') == "answer"
+
 
 # ---------------------------------------------------------------------------
 # strip_think_blocks
@@ -65,13 +190,39 @@ def test_strip_think_blocks_removes_complete_and_keeps_dangling_when_disabled() 
     assert result == "keep<think>trunc"
 
 
+def test_strip_think_blocks_does_not_treat_junk_close_prefix_as_closing_tag() -> None:
+    text = "a<think>x</thinky>b"
+    assert strip_think_blocks(text) == "a"
+    assert strip_think_blocks(text, truncate_unclosed=False) == text
+
+
+def test_strip_think_blocks_accepts_multiline_whitespace_before_close() -> None:
+    assert strip_think_blocks("<THINK>x</THINK\n >ok") == "ok"
+
+
+def test_strip_think_blocks_consumes_multiple_opens_through_first_close() -> None:
+    assert strip_think_blocks("<think>a<think>b</think>c") == "c"
+
+
+@pytest.mark.parametrize("tag", ["<think>", "<think"])
+@pytest.mark.parametrize("truncate_unclosed", [True, False])
+def test_strip_think_blocks_handles_many_unclosed_tags_in_bounded_time(tag: str, truncate_unclosed: bool) -> None:
+    text = "answer" + tag * 12_000
+    expected = "answer" if tag.endswith(">") and truncate_unclosed else text
+    start = time.perf_counter()
+    assert strip_think_blocks(text, truncate_unclosed=truncate_unclosed) == expected
+    assert time.perf_counter() - start < 1.0
+
+
 # ---------------------------------------------------------------------------
 # strip_markdown_code_fence
 # ---------------------------------------------------------------------------
 
 
-def test_strip_markdown_code_fence_unwraps_language_fence() -> None:
-    assert strip_markdown_code_fence('```json\n{"a": 1}\n```') == '{"a": 1}'
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+def test_strip_markdown_code_fence_unwraps_language_fence(line_ending: str) -> None:
+    payload = '{"a": 1, "text": "first\u0085second\u2028third\u2029last"}'
+    assert strip_markdown_code_fence(f"```json{line_ending}{payload}{line_ending}```") == payload
 
 
 def test_strip_markdown_code_fence_unwraps_bare_fence() -> None:
@@ -142,6 +293,17 @@ def test_extract_response_text_mixes_string_and_dict_blocks() -> None:
 def test_extract_response_text_skips_blocks_with_non_string_text() -> None:
     content = [{"type": "text", "text": 123}, {"type": "text", "text": "ok"}]
     assert extract_response_text(content) == "ok"
+
+
+@pytest.mark.parametrize("block_type", [[], {}, ["text"], {"type": "text"}, None, False, 0, "image"])
+def test_extract_response_text_skips_invalid_types_and_preserves_text(block_type: object) -> None:
+    content = [
+        "intro",
+        {"type": block_type, "text": "ignored"},
+        {"type": "text", "text": "body"},
+        {"type": "output_text", "text": "ending"},
+    ]
+    assert extract_response_text(content) == "intro\nbody\nending"
 
 
 def test_extract_response_text_returns_empty_for_empty_list() -> None:

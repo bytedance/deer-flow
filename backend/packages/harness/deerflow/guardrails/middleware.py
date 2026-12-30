@@ -12,10 +12,12 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from deerflow.agents.middlewares.audit_context import GUARDRAIL_RECORDER_CONTEXT_KEY, resolve_audit_recorder
 from deerflow.authz.outcome import AuthorizationOutcome, put_authorization_outcome
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason, GuardrailRequest
 from deerflow.runtime.events.catalog import MIDDLEWARE_GUARDRAIL_TAG
+from deerflow.runtime.user_context import resolve_runtime_owner
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,17 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         return context if isinstance(context, dict) else {}
 
     def _build_request(self, request: ToolCallRequest, context: dict) -> GuardrailRequest:
+        # The concrete bound tool object (or None for an unregistered/dynamic
+        # name): provenance is forwarded as provider context, and the object
+        # identity backs the authorization adapter's infrastructure exemption
+        # so a same-named foreign tool can never inherit it.
+        # Local import: a module-level import of deerflow.tools.tool_provenance
+        # pulls in the deerflow.tools package __init__ (builtins → task_tool →
+        # subagents), which is circular while the subagent executor is itself
+        # being imported. At tool-call time the chain is fully initialized.
+        from deerflow.tools.tool_provenance import tool_provenance_context
+
+        tool = getattr(request, "tool", None)
         return GuardrailRequest(
             tool_name=str(request.tool_call.get("name", "")),
             tool_input=request.tool_call.get("args", {}),
@@ -81,7 +94,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             thread_id=context.get("thread_id"),
             is_subagent=bool(context.get("is_subagent")),
             timestamp=datetime.now(UTC).isoformat(),
-            user_id=context.get("user_id"),
+            user_id=resolve_runtime_owner(getattr(request, "runtime", None)),
             user_role=context.get("user_role"),
             oauth_provider=context.get("oauth_provider"),
             oauth_id=context.get("oauth_id"),
@@ -90,6 +103,8 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             channel_user_id=context.get("channel_user_id"),
             is_internal=context.get("is_internal") is True,
             authz_attributes=normalize_authz_attributes(context.get("authz_attributes")),
+            tool_provenance=tool_provenance_context(tool),
+            tool_identity=tool,
         )
 
     def _build_denied_message(self, request: ToolCallRequest, decision: GuardrailDecision) -> ToolMessage:
@@ -128,11 +143,11 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
 
         This follows the optional-Journal pattern used by existing middleware:
         audit persistence is best-effort and must never change tool execution
-        behavior. Runtimes without ``__run_journal`` (including embedded and
-        subagent execution) skip persistence.
+        behavior. Runtimes that install neither ``__run_journal`` nor the
+        task-tool guardrail recorder skip persistence.
         """
-        journal = context.get("__run_journal")
-        if journal is None:
+        recorder, _, _ = resolve_audit_recorder(context, recorder_key=GUARDRAIL_RECORDER_CONTEXT_KEY)
+        if recorder is None:
             return
 
         reason_codes = [reason.code for reason in decision.reasons if reason.code]
@@ -142,8 +157,8 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             "tool_name": guardrail_request.tool_name,
             "tool_call_id": guardrail_request.tool_call_id,
             "agent_id": guardrail_request.agent_id,
-            # Native subagents do not currently inherit __run_journal; custom
-            # runtimes may still provide one with subagent attribution.
+            # Taken from the request so a custom runtime that provides its
+            # own journal keeps its subagent attribution.
             "is_subagent": guardrail_request.is_subagent,
             "user_role": guardrail_request.user_role,
             "allow": decision.allow,
@@ -155,7 +170,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         }
 
         try:
-            journal.record_middleware(
+            recorder.record_middleware(
                 tag=MIDDLEWARE_GUARDRAIL_TAG,
                 name=type(self).__name__,
                 hook="wrap_tool_call",

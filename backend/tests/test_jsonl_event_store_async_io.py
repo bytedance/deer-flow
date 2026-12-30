@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from deerflow.runtime.events.store.base import RunEventStoreNotCommittedError
 from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
 
 # ---------------------------------------------------------------------------
@@ -208,7 +209,7 @@ async def test_put_batch_failure_rolls_back_no_partial_records(monkeypatch):
         # First attempt — fails after partial output; expect raise. The
         # in-memory seq counter is advanced because reservation happens under
         # the lock, but the partial file contents must be rolled back.
-        with pytest.raises(OSError):
+        with pytest.raises(RunEventStoreNotCommittedError):
             await store.put_batch(events)
 
         # Retry the full batch with the real append, matching worker.py's
@@ -259,7 +260,7 @@ async def test_mixed_run_batch_failure_restores_all_run_files(monkeypatch):
             {"thread_id": "t1", "run_id": "r1", "event_type": "trace", "category": "trace", "content": "new-r1"},
             {"thread_id": "t1", "run_id": "r2", "event_type": "trace", "category": "trace", "content": "new-r2"},
         ]
-        with pytest.raises(OSError, match="second-run"):
+        with pytest.raises(RunEventStoreNotCommittedError, match="second-run"):
             await store.put_batch(events)
 
         assert r1_path.read_bytes() == original_r1
@@ -360,6 +361,20 @@ async def test_delete_by_run_removes_run_events():
         await store.delete_by_run("t1", "r1")
         events = await store.list_events("t1", "r1")
     assert events == []
+
+
+@pytest.mark.anyio
+async def test_delete_methods_accept_the_gateway_owner_scope():
+    """The Gateway calls deletion with an explicit owner on every backend."""
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _make_store(Path(tmp))
+        await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
+        await store.put(thread_id="t1", run_id="r2", event_type="human_message", category="message")
+
+        assert await store.delete_by_run("t1", "r1", user_id="alice") == 1
+        assert await store.count_messages("t1") == 1
+        assert await store.delete_by_thread("t1", user_id="alice") == 1
+        assert await store.count_messages("t1") == 0
 
 
 # ---------------------------------------------------------------------------

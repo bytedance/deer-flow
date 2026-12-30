@@ -33,6 +33,8 @@ backend/scripts/benchmark/*.jsonl
 config.yaml
 mcp_config.json
 extensions_config.json
+.extensions_config.json.lock
+.extensions_config.json.*-cache-reset.json
 
 # IDE
 .idea/
@@ -46,6 +48,8 @@ coverage/
 skills/custom/*
 logs/
 log/
+# nginx temp dirs and the BIND_HOST-rendered nginx config from local runs
+/temp/
 debug.log
 
 # Local git hooks (keep only on this machine, do not push)

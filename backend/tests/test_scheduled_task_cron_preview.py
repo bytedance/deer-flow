@@ -13,6 +13,7 @@ from app.gateway.routers import scheduled_tasks
 from deerflow.scheduler.schedules import next_run_at
 
 URL = "/api/scheduled-tasks/preview-cron"
+TIME_URL = "/api/scheduled-tasks/preview-time"
 PAYLOAD = {"cron": "0 9 * * 1-5", "timezone": "Asia/Shanghai", "count": 3, "start_at": "2026-09-12T00:00:00Z"}
 
 
@@ -60,6 +61,46 @@ async def test_preview_returns_exact_utc_and_local_times_without_persistence(cli
 async def test_preview_enforces_authentication_and_read_permission(client, auth, status):
     response = await client.post(URL, json=PAYLOAD, headers={"x-test-auth": auth})
     assert response.status_code == status
+    response = await client.post(TIME_URL, json={"time": "2027-07-15T09:30", "timezone": "UTC"}, headers={"x-test-auth": auth})
+    assert response.status_code == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zone", "value", "utc", "local"),
+    [
+        ("UTC", "2027-07-15T09:30", "09:30:00Z", "09:30:00Z"),
+        ("Asia/Shanghai", "2027-07-15T09:30:45.123456", "01:30:45.123456Z", "09:30:45.123456+08:00"),
+        ("Asia/Kathmandu", "2027-07-15T09:30", "03:45:00Z", "09:30:00+05:45"),
+        ("America/New_York", "2023-11-05T01:30", "05:30:00Z", "01:30:00-04:00"),
+        ("America/New_York", "2023-11-05T01:30:00-05:00", "06:30:00Z", "01:30:00-05:00"),
+        ("America/New_York", "2023-03-12T07:30Z", "07:30:00Z", "03:30:00-04:00"),
+        ("Europe/Berlin", "2023-10-29T02:30", "00:30:00Z", "02:30:00+02:00"),
+    ],
+)
+async def test_preview_time_preserves_precision_and_explicit_instants(client, zone, value, utc, local):
+    response = await client.post(TIME_URL, json={"time": value, "timezone": zone})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"run_at": value[:11] + utc, "local_time": value[:11] + local}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zone", "value"),
+    [
+        ("America/New_York", "2023-03-12T02:30"),
+        ("America/Santiago", "2023-09-03T00:30"),
+        ("Australia/Lord_Howe", "2023-10-01T02:15"),
+        ("Pacific/Apia", "2011-12-30T12:00"),
+        ("../UTC", "2027-07-15T09:30Z"),
+        ("UTC", "2027-02-30T12:00"),
+        ("Asia/Tokyo", "9999-12-31T23:59Z"),
+    ],
+)
+async def test_preview_time_rejects_gaps_invalid_zones_and_overflow(client, zone, value):
+    response = await client.post(TIME_URL, json={"time": value, "timezone": zone})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] in {"invalid_schedule", "invalid_timezone"}
 
 
 @pytest.mark.asyncio
@@ -168,10 +209,11 @@ async def test_preview_first_occurrence_matches_task_creation_at_same_clock(clie
     response = await client.post(URL, json={"cron": PAYLOAD["cron"], "timezone": PAYLOAD["timezone"], "count": 1})
     assert response.status_code == 200, response.text
     # Only the separate creation below is allowed to acquire persistence dependencies.
-    repo = SimpleNamespace(create=AsyncMock())
+    repo = SimpleNamespace(create=AsyncMock(return_value={"id": "task-preview"}), automatic_runs_used_for=AsyncMock(return_value={}), get_active_run_status=AsyncMock(return_value=None))
     monkeypatch.setattr(scheduled_tasks, "get_scheduled_task_repo", lambda request: repo)
+    monkeypatch.setattr(scheduled_tasks, "is_scheduler_running", lambda request: True)
     monkeypatch.setattr(scheduled_tasks, "get_thread_store", lambda request: None)
-    monkeypatch.setattr(scheduled_tasks, "get_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(scheduled_tasks, "get_config", lambda: SimpleNamespace(scheduler=SimpleNamespace(min_once_delay_seconds=60)))
     request = SimpleNamespace(state=SimpleNamespace(auth=AuthContext(user=SimpleNamespace(id="preview-user"))))
     body = scheduled_tasks.ScheduledTaskCreateRequest(title="Example", prompt="Example", schedule_type="cron", schedule_spec={"cron": PAYLOAD["cron"]}, timezone=PAYLOAD["timezone"])
     await call_unwrapped(scheduled_tasks.create_scheduled_task, request=request, body=body)

@@ -4,6 +4,7 @@ import importlib
 from ipaddress import ip_address
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import urljoin
 
 import pytest
 
@@ -27,11 +28,12 @@ async def test_web_fetch_resolves_relative_links_through_real_extraction(monkeyp
     if provider == "jina_ai":
         monkeypatch.setattr(module.JinaClient, "crawl", AsyncMock(return_value=html))
     elif provider == "infoquest":
-        monkeypatch.setattr(module, "_get_infoquest_client", lambda: SimpleNamespace(fetch=lambda url: html))
+        monkeypatch.setattr(module, "_get_infoquest_client", lambda: SimpleNamespace(fetch=AsyncMock(return_value=html)))
     else:
         client = SimpleNamespace(fetch_html_with_status=AsyncMock(return_value=BrowserlessFetchResult(html, "200", "OK")))
-        monkeypatch.setattr(module, "_get_browserless_client", lambda name: client)
+        monkeypatch.setattr(module, "_get_browserless_client", lambda name, cfg: client)
         monkeypatch.setattr(module, "_resolve_host_addresses", lambda host: [ip_address("93.184.216.34")])
+        monkeypatch.setattr(module, "_validate_backend_base_url", lambda cfg: None)
     result = await module.web_fetch_tool.ainvoke({"url": PAGE_URL})
     assert "[Next](https://example.com/next)" in result
     assert "[Reference](https://example.com/reference)" in result
@@ -64,9 +66,22 @@ def test_extract_article_resolves_images_and_relative_document_base():
     assert "![Chart](https://example.com/assets/images/chart.png)" in markdown
 
 
-def test_extract_article_without_url_preserves_legacy_relative_links():
+def test_extract_article_without_url_preserves_legacy_relative_links(monkeypatch):
+    # Exercise the real Python fallback even on hosts with a working Node bridge.
+    monkeypatch.setattr("deerflow.utils.readability._readability_js_available", lambda: False)
     article = ReadabilityExtractor().extract_article(_article('<a href="../next">Next</a>'))
     assert "[Next](../next)" in article.to_markdown()
+
+
+@pytest.mark.parametrize("url", [None, PAGE_URL])
+@pytest.mark.parametrize("head", ['<script>const example = "<body>Sample body";</script>', "<!-- <body>Sample body -->"])
+def test_python_fallback_uses_document_body_and_ignores_head_examples(monkeypatch, url, head):
+    monkeypatch.setattr("deerflow.utils.readability._readability_js_available", lambda: False)
+    article = ReadabilityExtractor().extract_article(_article('<a href="../next">Next</a>', head=head), url=url)
+    markdown = article.to_markdown()
+    assert "Sample body" not in markdown
+    assert markdown.count("Guide") == 1
+    assert f"[Next]({urljoin(url or '', '../next')})" in markdown
 
 
 @pytest.mark.parametrize(
@@ -98,6 +113,9 @@ def test_python_extraction_fallback_preserves_article_text(monkeypatch):
         return original(html, use_readability=False)
 
     monkeypatch.setattr(readability, "simple_json_from_html_string", extract)
+    monkeypatch.setattr(readability, "_readabilipy_have_node", lambda: True)
+    monkeypatch.setattr(readability, "_readability_js_launch_failed", False)
+    monkeypatch.setattr(readability, "_readability_js_available_cached", None)
     article = ReadabilityExtractor().extract_article(_article('<a href="../next">Next</a>'), url=PAGE_URL)
     # The existing Python fallback strips link markup; preserve its text contract.
     assert "Next" in article.to_markdown()
@@ -209,3 +227,45 @@ def test_base_precheck_false_positives_do_not_override_page_url(head):
 
     html = _article('<a href="../next">Next</a>', head=head)
     assert '<a href="https://example.com/next">Next</a>' in _resolve_html_urls(html, PAGE_URL)
+
+
+@pytest.mark.parametrize("url", [None, PAGE_URL])
+def test_falls_back_when_extraction_returns_unextracted_document(monkeypatch, url):
+    """A raw extraction result uses the source body with or without a URL."""
+    import deerflow.utils.readability as R
+
+    monkeypatch.setattr(
+        R,
+        "simple_json_from_html_string",
+        lambda html, use_readability=True: {"title": "Guide", "content": html},
+    )
+    article = R.ReadabilityExtractor().extract_article(_article('<a href="../next">Next</a> <a href="/reference">Reference</a>'), url=url)
+    md = article.to_markdown()
+    assert md.count("Guide") == 1
+    assert f"[Next]({urljoin(url or '', '../next')})" in md
+    assert f"[Reference]({urljoin(url or '', '/reference')})" in md
+
+
+@pytest.mark.parametrize("url", [None, PAGE_URL])
+@pytest.mark.parametrize("decoration", ["", "<svg><title>Chart</title></svg>", "<!-- <body>Example</body> -->", '<script>const example = "<body>";</script>', "<svg><foreignObject><body>Chart</body></foreignObject></svg>"])
+def test_link_free_article_with_link_bearing_chrome_does_not_fall_back(monkeypatch, url, decoration):
+    """A legitimately link-free article whose page chrome has links must NOT
+    trigger the unextracted-document fallback — Readability correctly strips
+    the chrome, and the article body genuinely has no links."""
+    import deerflow.utils.readability as R
+
+    prose = "Long enough prose for the readability extractor to retain this as content. "
+    html = f'<html><head><title>Guide</title></head><body><nav><a href="/home">Home</a> <a href="/about">About</a></nav><article><p>{prose * 4}</p>{decoration}</article></body></html>'
+
+    extracted_content = f"<div><p>{prose * 4}</p>{decoration}</div>"
+
+    def fake_extract(html, use_readability=True):
+        return {"title": "Guide", "content": extracted_content}
+
+    monkeypatch.setattr(R, "simple_json_from_html_string", fake_extract)
+    article = R.ReadabilityExtractor().extract_article(html, url=url)
+    md = article.to_markdown()
+    assert article.html_content == extracted_content
+    assert "Long enough prose" in md
+    assert "[Home](https://example.com/home)" not in md
+    assert "[About](https://example.com/about)" not in md

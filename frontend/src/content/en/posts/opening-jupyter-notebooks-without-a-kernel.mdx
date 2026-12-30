@@ -1,0 +1,74 @@
+---
+title: "Opening Jupyter notebooks in DeerFlow without a kernel"
+description: "Which checkpoint would you keep? Open a saved loss plot in DeerFlow, then clear the outputs and follow the difference back to one cell."
+date: 2026-12-24
+tags:
+  - Extensions
+  - Jupyter
+authors:
+  - name: Jabrail (Dzhabrail) Khalilov
+    url: https://github.com/jabrailkhalil
+---
+
+## Opening Jupyter notebooks in DeerFlow without a kernel
+
+Which checkpoint would you keep, epoch four or epoch six?
+
+I put six epochs of sample data in a [small notebook](/examples/notebook-preview/loss.ipynb). The blue line keeps falling. If I only looked at training loss, I’d pick the last checkpoint. The orange line gives me a reason to stop earlier. Validation loss hits 0.31 at epoch four and climbs to 0.44 by epoch six.
+
+![The saved output of cell 2 shows the minimum validation loss at epoch four. Training loss keeps falling through epoch six.](/images/blog/notebook-validation-loss.png)
+
+When I review a notebook, the next thing I want to see is the line that picked the checkpoint. A screenshot usually leaves that out. I built [Notebook Preview](https://github.com/deer-flow/deerflow-extension-notebook-preview) so I could read that line and see the plot in the same place, even on a machine without Jupyter.
+
+## Try it with two files
+
+I used Notebook Preview 0.1.0 with [DeerFlow 2.3.0-dev at `8466bb9e`](https://github.com/bytedance/deer-flow/commit/8466bb9ec06b518a254625ec0c9268ad8aea7ceb) and Extension API 0.2.16. If you already have that checkout configured, run these commands from its root and restart the Gateway.
+
+```sh
+make extension-install SOURCE="deerflow-extension-notebook-preview==0.1.0"
+make extension-list
+```
+
+Refresh the browser. Download [loss.ipynb](/examples/notebook-preview/loss.ipynb) and [cleared.ipynb](/examples/notebook-preview/cleared.ipynb), upload them to a DeerFlow thread and open each file in the artifact viewer.
+
+In `loss.ipynb`, look for this line in the second cell.
+
+```python
+best = valid.index(min(valid))
+```
+
+The index is zero-based. The next line looks up `epoch[best]`, so the fourth value is reported as epoch 4. Under the code you should see `Best epoch 4 (validation loss 0.31)` and the plot.
+
+In `cleared.ipynb`, you can still read the very same call to `plt.show()`. Where did the plot go?
+
+![With the outputs cleared, the second cell ends at plt.show() and there is no saved output block.](/images/blog/notebook-cleared.png)
+
+## What changed on disk
+
+I ran the cell once with a Jupyter kernel. For the second file I cleared its outputs and execution count. You can check the difference with just Python, in the directory where you saved the two files.
+
+```python
+import json
+from pathlib import Path
+
+def cell(name):
+    return json.loads(Path(name).read_text(encoding="utf-8"))["cells"][1]
+
+saved = cell("loss.ipynb")
+cleared = cell("cleared.ipynb")
+assert saved["source"] == cleared["source"]
+print([entry["output_type"] for entry in saved["outputs"]])
+print(cleared["outputs"])
+```
+
+The first list is `['stream', 'display_data']`. The stream holds the printed result. The second entry holds the plot under `data["image/png"]`. The cleared list is empty.
+
+DeerFlow hands the file to the extension through `artifactPreviews`. A browser worker parses the notebook and the viewer draws the saved outputs below the cell that owns them. Opening the file never calls `plt.show()`. If someone edits `valid` after the last run, the old plot can sit below the new numbers. When a result matters, I ask for a fresh run in the original environment.
+
+## When even the code is missing
+
+When I tested [DeerFlow 2.2.0](https://github.com/deer-flow/deerflow-extension-notebook-preview/actions/runs/51085525467/job/157741593555), I could download the notebook. The viewer was blank. That frontend lacked `artifactPreviews`, so a successful download told me nothing about whether the notebook would open.
+
+I now [check the viewer in Chromium](https://github.com/deer-flow/deerflow-extension-notebook-preview/actions/runs/51613399013). I upload both files through the Gateway, check that the source is visible in each, and compare the first image with the PNG stored in the notebook. The cleared copy has to show zero images.
+
+You can check the [Registry entry](https://github.com/deer-flow/deer-flow-registry/blob/main/catalog/extensions/notebook-preview.json) for the builds verified there. For your own files, use a UTF-8 notebook in nbformat 4, up to 8 MiB. Version 0.1.0 shows static PNGs and text. If your chart relies on JavaScript, SVG or a live widget, save a PNG alongside it before sharing.

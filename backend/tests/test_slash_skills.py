@@ -4,8 +4,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelRequest
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import Runnable
+from langchain_core.tools import tool as as_tool
+from pydantic import Field, PrivateAttr
 
 from app.channels.commands import KNOWN_CHANNEL_COMMANDS
 from deerflow.agents.middlewares import skill_activation_middleware as middleware_module
@@ -89,14 +94,26 @@ def test_parse_slash_skill_reference_rejects_invalid_names():
 
 
 def test_resolve_slash_skill_ignores_reserved_control_commands(tmp_path):
-    for command in ["agent", "bootstrap", "goal", "help", "memory", "models", "new", "status"]:
+    for command in sorted(RESERVED_SLASH_SKILL_NAMES):
+        if command == "context":
+            continue
         skill = _make_skill(tmp_path, command)
 
         assert resolve_slash_skill(f"/{command} create an agent", [skill]) is None
 
 
-def test_reserved_slash_skill_names_match_channel_commands():
-    assert RESERVED_SLASH_SKILL_NAMES == {command.removeprefix("/") for command in KNOWN_CHANNEL_COMMANDS}
+def test_channel_commands_are_reserved_slash_skill_names():
+    assert {command.removeprefix("/") for command in KNOWN_CHANNEL_COMMANDS} <= RESERVED_SLASH_SKILL_NAMES
+
+
+def test_context_compact_alias_is_reserved_without_becoming_channel_command(tmp_path):
+    assert "context" in RESERVED_SLASH_SKILL_NAMES
+    assert "/context" not in KNOWN_CHANNEL_COMMANDS
+
+    context_skill = _make_skill(tmp_path, "context")
+    assert parse_slash_skill_reference("/context compact") is None
+    assert parse_slash_skill_reference("/context use the skill") is not None
+    assert resolve_slash_skill("/context use the skill", [context_skill]) is not None
 
 
 def test_resolve_slash_skill_respects_available_skill_whitelist(tmp_path):
@@ -143,6 +160,35 @@ def test_skill_activation_middleware_injects_hidden_human_context_for_model_call
     assert "<user_request>\nanalyze uploads/foo.csv\n</user_request>" in activation_msg.content
     assert user_msg.content == original.content
     assert request.state["messages"] == [original]
+
+
+def test_skill_activation_ignores_trailing_transient_progress_hint(monkeypatch, tmp_path):
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\nUse pandas.")
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    middleware = SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)
+    original = HumanMessage(content="/data-analysis analyze uploads/foo.csv", id="msg-1")
+    hint = HumanMessage(content="framework hint", name="progress_hint")
+    request = _make_model_request(
+        [
+            original,
+            AIMessage(content="", id="a-1", tool_calls=[{"name": "bash", "args": {}, "id": "call-1"}]),
+            ToolMessage(content="tool result", tool_call_id="call-1", id="t-1"),
+            hint,
+        ]
+    )
+    captured = {}
+
+    def handler(model_request: ModelRequest):
+        captured["messages"] = model_request.messages
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(request, handler)
+
+    assert isinstance(result, AIMessage)
+    assert is_slash_skill_activation_reminder(captured["messages"][0])
+    assert captured["messages"][1] is original
+    assert captured["messages"][-1] is hint
 
 
 def test_skill_activation_middleware_reads_public_skill_from_real_user_scoped_storage(monkeypatch, tmp_path):
@@ -362,7 +408,8 @@ def test_skill_activation_middleware_activates_once_across_tool_loop(monkeypatch
 
     # --- model call 2: same turn, real state after the tool result comes back.
     # The reminder from call 1 is gone (never persisted), exactly as create_agent
-    # rebuilds it. It must NOT be re-injected. ---
+    # rebuilds it. The skill is current-turn context, so it is replayed from the
+    # run record at the same position, without another activation. ---
     ai_tool_call = first_result
     tool_result = ToolMessage(content="echoed", tool_call_id="call-1", id="tool-1")
     second_capture = {}
@@ -373,13 +420,280 @@ def test_skill_activation_middleware_activates_once_across_tool_loop(monkeypatch
 
     second_result = middleware.wrap_model_call(_make_model_request([user, ai_tool_call, tool_result], runtime=runtime), second_handler)
     assert isinstance(second_result, AIMessage)
-    assert second_capture["messages"] == [user, ai_tool_call, tool_result]
-    assert sum(is_slash_skill_activation_reminder(message) for message in second_capture["messages"]) == 0
+    assert second_capture["messages"][1:] == [user, ai_tool_call, tool_result]
+    assert second_capture["messages"][0].content == first_capture["messages"][0].content
+    assert sum(is_slash_skill_activation_reminder(message) for message in second_capture["messages"]) == 1
+    assert "skill_usage" not in second_result.additional_kwargs
 
     # Skill read from disk once and the activation audit event recorded once for the
     # whole multi-call turn.
     assert disk_reads["n"] == 1
     assert sum(1 for kwargs in recorded if kwargs.get("action") == "activate") == 1
+
+
+class _ProviderUnavailable(Exception):
+    def __init__(self) -> None:
+        super().__init__("503 Service Unavailable")
+        self.status_code = 503
+        self.response = SimpleNamespace(status_code=503, headers={})
+
+
+class _ScriptedChatModel(FakeMessagesListChatModel):
+    """Fake chat model that records every request and raises scripted errors in order."""
+
+    failures: list[Exception] = Field(default_factory=list)
+    _seen_messages: list[list] = PrivateAttr(default_factory=list)
+
+    @property
+    def seen_messages(self) -> list[list]:
+        return self._seen_messages
+
+    def bind_tools(self, tools, *, tool_choice=None, **kwargs) -> Runnable:
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self._seen_messages.append(list(messages))
+        if self.failures:
+            raise self.failures.pop(0)
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def _run_retrying_slash_graph(monkeypatch, tmp_path, *, model, asynchronous=False):
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.config.app_config import AppConfig, LlmCallConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\nUse pandas.")
+    disk_reads = {"n": 0}
+    real_read = SkillActivationMiddleware._read_skill_content
+
+    def counting_read(skill_file, skills_root, *, storage=None):
+        disk_reads["n"] += 1
+        return real_read(skill_file, skills_root, storage=storage)
+
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+    monkeypatch.setattr(SkillActivationMiddleware, "_read_skill_content", staticmethod(counting_read))
+
+    @as_tool
+    def echo(text: str) -> str:
+        """Echo the text back."""
+        return text
+
+    audits = []
+    usages = []
+    journal = SimpleNamespace(record_middleware=lambda *args, **kwargs: audits.append(kwargs), record_skill_usage=usages.append)
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_max_attempts=3, retry_base_delay_ms=0, retry_cap_delay_ms=0),
+    )
+    # Production order: LLMErrorHandling sits outside SkillActivation, so a retry
+    # runs SkillActivation's wrap again on the same request.
+    graph = create_agent(
+        model=model,
+        tools=[echo],
+        middleware=[LLMErrorHandlingMiddleware(app_config=app_config), SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)],
+    )
+    graph_input = {"messages": [HumanMessage(content="/data-analysis analyze uploads/foo.csv", id="msg-1")]}
+    context = {"__run_journal": journal}
+    config = {"recursion_limit": 20}
+    result = asyncio.run(graph.ainvoke(graph_input, context=context, config=config)) if asynchronous else graph.invoke(graph_input, context=context, config=config)
+    carries_skill = [any(is_slash_skill_activation_reminder(message) and "Use pandas." in message.content for message in messages) for messages in model.seen_messages]
+    return SimpleNamespace(result=result, carries_skill=carries_skill, disk_reads=disk_reads["n"], audits=audits, usages=usages)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_skill_activation_survives_a_retried_model_call_in_real_agent_graph(monkeypatch, tmp_path, asynchronous):
+    # The run key is recorded before the model call. When the activation call
+    # raises, LLMErrorHandling retries by running this wrap again on the same
+    # request; the retry must still carry SKILL.md, replayed from the recorded
+    # activation without a second disk read, audit event, or usage record.
+    model = _ScriptedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "echo", "args": {"text": "hi"}, "id": "call-1"}]),
+            AIMessage(content="final answer"),
+        ],
+        failures=[_ProviderUnavailable()],
+    )
+
+    run = _run_retrying_slash_graph(monkeypatch, tmp_path, model=model, asynchronous=asynchronous)
+
+    # Failed activation call, its retry, then the tool loop's follow-up call.
+    assert run.carries_skill == [True, True, True]
+    assert run.result["messages"][-1].content == "final answer"
+    assert "skill_usage" not in run.result["messages"][-1].additional_kwargs
+    assert run.disk_reads == 1
+    assert sum(1 for kwargs in run.audits if kwargs.get("action") == "activate") == 1
+    assert [usage["name"] for usage in run.usages] == ["data-analysis"]
+    # The failed attempt's stamped response was discarded; the retry's response
+    # is the one that reaches state and must carry the usage evidence.
+    assert run.result["messages"][1].additional_kwargs["skill_usage"]["name"] == "data-analysis"
+
+
+class _WindowLimitedChatModel(_ScriptedChatModel):
+    """Rejects a request whose content exceeds its context window, like a provider."""
+
+    window: int = 32_768
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        size = sum(len(str(message.content)) for message in messages)
+        if size > self.window:
+            raise ValueError(f"request of {size} tokens exceeds the {self.window}-token window")
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+@pytest.mark.parametrize("keep_messages", [2, 10], ids=["keep-2", "keep-10-shipped-default"])
+def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, tmp_path, keep_messages):
+    # The replayed reminder lives only in the model request. The summarization
+    # trigger must count it, or a follow-up that fits in state can exceed the
+    # model window once the skill is added: 30,050 in state + the replayed skill
+    # > 32,768 while still under the 32,000 trigger.
+    # With the shipped `keep: {type: messages, value: 10}` the short history has
+    # fewer than ten messages, so the retention policy alone keeps everything.
+    # The cutoff must still reserve room for the replayed skill.
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\n" + "Use pandas. " * 250)
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    @as_tool
+    def echo(text: str) -> str:
+        """Echo the text back."""
+        return "r" * 3000
+
+    summary_model = MagicMock()
+    summary_model.invoke.return_value = SimpleNamespace(text="earlier turn summary")
+    summary_model.with_config.return_value = summary_model
+    summarization = DeerFlowSummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 32_000),
+        keep=("messages", keep_messages),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    model = _WindowLimitedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "echo", "args": {"text": "hi"}, "id": "call-1"}]),
+            AIMessage(content="final answer"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[echo], middleware=[summarization, SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)])
+    history = [HumanMessage(content="earlier question", id="old-user"), AIMessage(content="a" * 27_000, id="old-ai")]
+    graph_input = {"messages": [*history, HumanMessage(content="/data-analysis analyze uploads/foo.csv", id="msg-1")]}
+
+    result = graph.invoke(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20})
+
+    assert result["messages"][-1].content == "final answer"
+    assert summary_model.invoke.called
+    follow_up = model.seen_messages[-1]
+    assert sum(is_slash_skill_activation_reminder(message) for message in follow_up) == 1
+    assert all(message.id != "old-ai" for message in follow_up)
+
+
+def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_agent_graph(monkeypatch, tmp_path):
+    # The usual tool-loop follow-up: the model issues a parallel batch, and the next
+    # model call comes right after the last tool result. With the shipped keep=10 the
+    # batch is the end of the list, so the cutoff must be allowed at the end; the
+    # current-user rescue keeps the request and the skill is replayed.
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\n" + "Use pandas. " * 250)
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    @as_tool
+    def read_sheet(name: str) -> str:
+        """Return a large sheet."""
+        return "r" * 15_000
+
+    summary_model = MagicMock()
+    summary_model.invoke.return_value = SimpleNamespace(text="tool batch summary")
+    summary_model.with_config.return_value = summary_model
+    summarization = DeerFlowSummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    model = _WindowLimitedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_sheet", "args": {"name": "a"}, "id": "call-a"},
+                    {"name": "read_sheet", "args": {"name": "b"}, "id": "call-b"},
+                ],
+            ),
+            AIMessage(content="final answer"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[read_sheet], middleware=[summarization, SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)])
+    graph_input = {"messages": [HumanMessage(content="/data-analysis compare uploads/a.csv and uploads/b.csv", id="msg-1")]}
+
+    from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY
+
+    stamped: set[str] = set()
+    result = None
+    for result in graph.stream(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20}, stream_mode="values"):
+        stamped.update(message.id for message in result["messages"] if isinstance(message, AIMessage) and SKILL_USAGE_KEY in message.additional_kwargs)
+
+    assert result["messages"][-1].content == "final answer"
+    assert summary_model.invoke.called
+    follow_up = model.seen_messages[-1]
+    assert sum(is_slash_skill_activation_reminder(message) for message in follow_up) == 1
+    assert any(getattr(message, "id", None) == "msg-1" for message in follow_up)
+    assert sum(len(str(message.content)) for message in follow_up) <= 32_768
+    # Only the response to the activation call carries the usage stamp, even though
+    # compaction removed it from state before the follow-up call.
+    assert len(stamped) == 1
+    assert SKILL_USAGE_KEY not in result["messages"][-1].additional_kwargs
+
+
+def test_replay_reserve_cuts_after_a_parallel_tool_batch_when_its_start_is_too_large():
+    # The budget search lands inside a parallel tool batch. The safe-cutoff helper
+    # moves back to the AI message that issued the batch, which keeps the whole
+    # batch and still exceeds the budget. The cutoff must move past the batch.
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    summarization = DeerFlowSummarizationMiddleware(
+        model=MagicMock(),
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    messages = [
+        HumanMessage(content="earlier question", id="old-user"),
+        AIMessage(content="", id="batch-ai", tool_calls=[{"name": "echo", "args": {}, "id": "a"}, {"name": "echo", "args": {}, "id": "b"}]),
+        ToolMessage(content="a" * 20_000, tool_call_id="a", id="tool-a"),
+        ToolMessage(content="b" * 9_000, tool_call_id="b", id="tool-b"),
+        HumanMessage(content="q" * 100, id="current-user"),
+    ]
+
+    # Budget 32,000 - 3,000 replayed = 29,000. From the AI message the tail is 29,100.
+    cutoff = summarization._reserve_cutoff_for_replay(messages, 0, 3_000)
+
+    assert cutoff == 4
+    assert summarization._partial_token_counter(messages[cutoff:]) <= 29_000
+
+
+def test_skill_activation_survives_an_empty_response_retry_in_real_agent_graph(monkeypatch, tmp_path):
+    # An empty response is not an exception inside this wrap: the handler returns,
+    # and LLMErrorHandling raises only after it, outside. The retry must still
+    # carry SKILL.md even though nothing failed from this middleware's view.
+    model = _ScriptedChatModel(responses=[AIMessage(content=""), AIMessage(content="final answer")])
+
+    run = _run_retrying_slash_graph(monkeypatch, tmp_path, model=model)
+
+    assert run.carries_skill == [True, True]
+    assert run.result["messages"][-1].content == "final answer"
+    assert run.result["messages"][-1].additional_kwargs["skill_usage"]["name"] == "data-analysis"
+    assert sum(1 for kwargs in run.audits if kwargs.get("action") == "activate") == 1
+    assert len(run.usages) == 1
 
 
 def test_skill_activation_middleware_reactivates_on_new_user_slash_command(monkeypatch, tmp_path):
@@ -425,6 +739,43 @@ def test_skill_activation_middleware_reactivates_on_new_user_slash_command(monke
 
     # Two distinct activations recorded across the run.
     assert sum(1 for kwargs in recorded if kwargs.get("action") == "activate") == 2
+
+
+def test_skill_activation_strips_a_leading_bom_from_skill_content(monkeypatch, tmp_path):
+    """A SKILL.md saved by a Windows editor must reach the model without its BOM.
+
+    The frontmatter path already tolerates one — ``_FRONTMATTER_RE``
+    (``deerflow/skills/frontmatter.py``) consumes an optional leading BOM — so a
+    skill written by Notepad or PowerShell 5.1 parses and installs fine. That
+    tolerance covers the front matter only. Activation then reads the whole file
+    for the model, and reading it as plain ``utf-8`` there would hand the model a
+    body starting with U+FEFF and fingerprint that BOM in the ``sha256`` the
+    reminder publishes. This pins both halves.
+    """
+    body = "# Data Analysis\nUse pandas."
+    skill = _make_skill(tmp_path, "data-analysis", content=body)
+    # Re-write the same content with a UTF-8 BOM, the way those editors save.
+    skill.skill_file.write_text("\ufeff" + body, encoding="utf-8")
+
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    middleware = SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)
+    original = HumanMessage(content="/data-analysis analyze uploads/foo.csv", id="msg-1")
+    captured = {}
+
+    def handler(model_request: ModelRequest):
+        captured["messages"] = model_request.messages
+        return AIMessage(content="ok")
+
+    middleware.wrap_model_call(_make_model_request([original], runtime=SimpleNamespace(context=None)), handler)
+
+    reminders = [message for message in captured["messages"] if is_slash_skill_activation_reminder(message)]
+    assert len(reminders) == 1
+    content = reminders[0].content
+    assert "\ufeff" not in content
+    # The published digest fingerprints the skill, not the editor's byte-order mark:
+    # it equals the digest of the same file written without one.
+    assert f'sha256="{hashlib.sha256(body.encode("utf-8")).hexdigest()}"' in content
 
 
 def test_skill_activation_middleware_activates_per_call_when_run_context_is_none(monkeypatch, tmp_path):
@@ -840,3 +1191,40 @@ def test_skill_activation_middleware_reports_invalid_utf8_skill_file_safely(monk
 
     assert isinstance(result, AIMessage)
     assert "could not be loaded safely" in result.content
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_slash_usage_snapshot_is_persisted_on_first_model_response_only(monkeypatch, tmp_path, asynchronous):
+    from langchain.agents.middleware.types import ModelResponse
+
+    content = "---\nname: data-analysis\ndescription: Analyze data.\n---\n# Original instructions"
+    skill = _make_skill(tmp_path, "data-analysis", content=content)
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+    middleware = SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)
+    recorded = []
+    runtime = SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=recorded.append)})
+    user = HumanMessage(content="/data-analysis analyze", id="user-1")
+
+    def call(messages):
+        request = _make_model_request(messages, runtime=runtime)
+        response = ModelResponse(result=[AIMessage(content="Analyzing")])
+        if asynchronous:
+
+            async def handler(_request):
+                return response
+
+            return asyncio.run(middleware.awrap_model_call(request, handler))
+        return middleware.wrap_model_call(request, lambda _: response)
+
+    first = call([user])
+    snapshot = first.result[0].additional_kwargs["skill_usage"]
+    assert recorded == [snapshot]
+    assert snapshot["activation"] == "slash"
+    assert snapshot["name"] == "data-analysis"
+    assert snapshot["category"] == "custom"
+    assert snapshot["content"] == content
+    assert snapshot["path"] == "/mnt/skills/custom/data-analysis/SKILL.md"
+    skill.skill_file.write_text("Changed later", encoding="utf-8")
+    assert snapshot["content"] == content
+    # The tool loop's next call sees the answered slash message in state.
+    assert "skill_usage" not in call([user, *first.result]).result[0].additional_kwargs

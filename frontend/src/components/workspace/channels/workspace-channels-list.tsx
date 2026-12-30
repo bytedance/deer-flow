@@ -1,8 +1,6 @@
 "use client";
 
 import { CheckIcon, LoaderCircleIcon } from "lucide-react";
-import { useState } from "react";
-import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -10,85 +8,36 @@ import {
   SidebarGroupLabel,
   SidebarMenu,
   SidebarMenuItem,
-  useSidebar,
 } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAuth } from "@/core/auth/AuthProvider";
+import { useChannelProviders } from "@/core/channels/hooks";
 import {
-  useConfigureChannelProvider,
-  useChannelProviders,
-  useConnectChannelProvider,
-} from "@/core/channels/hooks";
-import {
-  closeConnectWindow,
-  openConnectUrl,
-  prepareConnectWindow,
-} from "@/core/channels/open-connect-url";
-import {
+  channelProviderName,
+  channelProviderStatus,
   providerCanConnect,
   providerCanEditRuntimeConfig,
   providerNeedsRuntimeConfig,
+  providerUnavailableReason,
 } from "@/core/channels/provider-state";
-import type { ChannelProvider } from "@/core/channels/types";
 import { useI18n } from "@/core/i18n/hooks";
 import { cn } from "@/lib/utils";
 
-import { ChannelProviderIcon } from "./channel-provider-icon";
-import { ChannelRuntimeConfigDialog } from "./channel-runtime-config-dialog";
+import { openSettingsDialog } from "../settings/settings-dialog-store";
+import { useWorkspaceSidebarExpanded } from "../workspace-sidebar-frame";
 
-function getProviderUnavailableReason(
-  provider: ChannelProvider,
-  t: ReturnType<typeof useI18n>["t"],
-): string | undefined {
-  if (provider.unavailable_reason) {
-    return provider.unavailable_reason;
-  }
-  if (!provider.enabled) {
-    return t.channels.disabled;
-  }
-  if (!provider.configured) {
-    return t.channels.unconfigured;
-  }
-  return provider.unavailable_reason ?? undefined;
-}
+import { ChannelProviderIcon } from "./channel-provider-icon";
+import { ChannelScheduledUpdates } from "./channel-scheduled-updates";
+import { useChannelConnectFlow } from "./use-channel-connect-flow";
 
 export function WorkspaceChannelsList() {
-  const { open: isSidebarOpen } = useSidebar();
+  const isSidebarOpen = useWorkspaceSidebarExpanded();
   const { t } = useI18n();
+  const { user } = useAuth();
+  const isAdmin = user?.system_role === "admin";
   const { enabled, providers, isLoading, error } = useChannelProviders();
-  const connectMutation = useConnectChannelProvider();
-  const configureMutation = useConfigureChannelProvider();
-  const [setupProvider, setSetupProvider] = useState<ChannelProvider | null>(
-    null,
-  );
+  const flow = useChannelConnectFlow(isAdmin);
   const visibleProviders = providers.filter((provider) => provider.enabled);
-
-  const startConnect = (
-    provider: ChannelProvider,
-    preparedWindow?: Window | null,
-  ) => {
-    const connectWindow =
-      preparedWindow !== undefined
-        ? preparedWindow
-        : provider.auth_mode === "deep_link"
-          ? prepareConnectWindow()
-          : null;
-    void connectMutation
-      .mutateAsync(provider.provider)
-      .then((result) => {
-        if (result.url) {
-          openConnectUrl(result.url, connectWindow);
-          return;
-        }
-        closeConnectWindow(connectWindow);
-        toast.success(result.instruction);
-      })
-      .catch((error) => {
-        closeConnectWindow(connectWindow);
-        toast.error(
-          error instanceof Error ? error.message : t.channels.unavailable,
-        );
-      });
-  };
 
   if (!isSidebarOpen) {
     return null;
@@ -116,100 +65,80 @@ export function WorkspaceChannelsList() {
       <SidebarGroupLabel>{t.sidebar.channels}</SidebarGroupLabel>
       <SidebarMenu>
         {visibleProviders.map((provider) => {
-          const canEditRuntimeConfig = providerCanEditRuntimeConfig(provider);
-          const isConnected =
-            !provider.unavailable_reason &&
-            provider.connection_status === "connected";
-          const isPending =
-            (connectMutation.isPending &&
-              connectMutation.variables === provider.provider) ||
-            (configureMutation.isPending &&
-              configureMutation.variables?.provider === provider.provider);
+          const needsSetup = providerNeedsRuntimeConfig(provider, isAdmin);
+          const isConnected = channelProviderStatus(provider) === "connected";
+          const isPending = flow.isPending(provider.provider);
           const canConnect = providerCanConnect(provider);
-          const unavailableReason = getProviderUnavailableReason(provider, t);
+          const unavailableReason = providerUnavailableReason(
+            provider,
+            isAdmin,
+            t,
+          );
 
           return (
             <SidebarMenuItem key={provider.provider}>
-              <div className="hover:bg-sidebar-accent flex h-10 items-center gap-2 rounded-md px-2 transition-colors">
-                <ChannelProviderIcon
-                  provider={provider.provider}
-                  className="size-5 shrink-0"
-                />
-                <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                  {provider.display_name}
-                </span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={isConnected ? "outline" : "secondary"}
-                  className={cn(
-                    "h-8 w-24 px-2 text-xs",
-                    isConnected && "gap-1",
-                  )}
-                  disabled={isPending}
-                  title={unavailableReason}
-                  onClick={() => {
-                    if (
-                      providerNeedsRuntimeConfig(provider) ||
-                      (isConnected && canEditRuntimeConfig)
-                    ) {
-                      setSetupProvider(provider);
-                      return;
-                    }
-
-                    if (!canConnect) {
-                      toast.error(unavailableReason ?? t.channels.unavailable);
-                      return;
-                    }
-
-                    startConnect(provider);
-                  }}
-                >
-                  {isPending ? (
-                    <LoaderCircleIcon className="size-3.5 animate-spin" />
-                  ) : isConnected ? (
-                    <CheckIcon className="size-3.5" />
-                  ) : null}
-                  <span>
-                    {isConnected ? t.channels.connected : t.channels.connect}
+              <div className="hover:bg-sidebar-accent flex flex-col rounded-md px-2 py-1 transition-colors">
+                <div className="flex h-8 items-center gap-2">
+                  <ChannelProviderIcon
+                    provider={provider.provider}
+                    className="size-5 shrink-0"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                    {channelProviderName(provider, t)}
                   </span>
-                </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={isConnected ? "outline" : "secondary"}
+                    className={cn(
+                      "h-8 w-24 px-2 text-xs",
+                      isConnected && "gap-1",
+                    )}
+                    disabled={isPending}
+                    title={unavailableReason}
+                    onClick={() => {
+                      if (
+                        needsSetup ||
+                        (isConnected &&
+                          provider.personal_binding_enabled !== true &&
+                          providerCanEditRuntimeConfig(provider, isAdmin))
+                      ) {
+                        flow.openRuntimeConfig(provider);
+                      } else if (isConnected || !canConnect) {
+                        openSettingsDialog("channels");
+                      } else {
+                        flow.startConnect(provider);
+                      }
+                    }}
+                  >
+                    {isPending ? (
+                      <LoaderCircleIcon className="size-3.5 animate-spin" />
+                    ) : isConnected ? (
+                      <CheckIcon className="size-3.5" />
+                    ) : null}
+                    <span>
+                      {isConnected
+                        ? t.channels.connected
+                        : needsSetup || canConnect
+                          ? t.channels.connect
+                          : t.channels.unavailableShort}
+                    </span>
+                  </Button>
+                </div>
+                {/* Only for a connected app, where the answer applies. Under the
+                    name, full width: the row is too narrow beside the button. */}
+                {isConnected ? (
+                  <ChannelScheduledUpdates
+                    provider={provider}
+                    className="pb-0.5 pl-7 text-[11px] leading-snug [&_svg]:hidden"
+                  />
+                ) : null}
               </div>
             </SidebarMenuItem>
           );
         })}
       </SidebarMenu>
-      <ChannelRuntimeConfigDialog
-        provider={setupProvider}
-        open={setupProvider !== null}
-        submitting={configureMutation.isPending}
-        onOpenChange={(open) => {
-          if (!open) {
-            setSetupProvider(null);
-          }
-        }}
-        onSubmit={(provider, values) => {
-          const connectWindow =
-            provider.auth_mode === "deep_link" ? prepareConnectWindow() : null;
-          void configureMutation
-            .mutateAsync({ provider: provider.provider, values })
-            .then((updated) => {
-              setSetupProvider(null);
-              if (providerCanConnect(updated)) {
-                startConnect(updated, connectWindow);
-                return;
-              }
-              closeConnectWindow(connectWindow);
-              toast.success(t.channels.connected);
-            })
-            .catch((error) => {
-              closeConnectWindow(connectWindow);
-              toast.error(
-                error instanceof Error ? error.message : t.channels.unavailable,
-              );
-            });
-        }}
-      />
+      {flow.dialogs}
     </SidebarGroup>
   );
 }

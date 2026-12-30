@@ -7,7 +7,9 @@ persisting in long-term memory:
   - _strip_upload_mentions_from_memory  (updater)
 """
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.memory.backends.deermem.deermem.core.message_processing import detect_correction, detect_reinforcement, filter_messages_for_memory
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import _strip_upload_mentions_from_memory
@@ -34,6 +36,21 @@ def _ai(text: str, tool_calls=None) -> AIMessage:
     if tool_calls:
         msg.tool_calls = tool_calls
     return msg
+
+
+# Each pair pins what the former ``re.sub`` left of a user turn. A block ends at
+# the first closing tag after its opening, even inside another block, and the
+# newlines after that tag go with it. The last two cases keep an opening that is
+# never closed, which is where the lazy regex took quadratic time.
+_UPLOAD_STRIP_CASES = [
+    ("<current_uploads>\na.pdf\n</current_uploads>\n\nfirst <current_uploads>b</current_uploads>second", "first second"),
+    ("<CURRENT_UPLOADS>a</Current_Uploads>\nquestion", "question"),
+    ("before <current_uploads>a</current_uploads>\n\nafter", "before after"),
+    ("q<current_uploads>open <current_uploads>x</current_uploads>tail", "qtail"),
+    ("<current_uploads><current_uploads>a</current_uploads></current_uploads> after", "</current_uploads> after"),
+    ("<current_uploads>a</current_uploads>\nask <current_uploads>tail", "ask <current_uploads>tail"),
+    ("keep <current_uploads>never closed", "keep <current_uploads>never closed"),
+]
 
 
 # ===========================================================================
@@ -256,6 +273,16 @@ class TestFilterMessagesForMemory:
         assert len(result) == 2
         assert result[0].content == "Visible message"
 
+    @pytest.mark.parametrize(("text", "kept"), _UPLOAD_STRIP_CASES)
+    def test_upload_blocks_are_stripped_like_the_former_regex(self, text, kept):
+        (result,) = filter_messages_for_memory([_human(text)])
+        assert result.content == kept
+
+    @pytest.mark.parametrize("make", [lambda n: "<current_uploads>" * n, lambda n: "question " + "<current_uploads>a" * n])
+    def test_upload_strip_is_linear_in_unclosed_openings(self, make):
+        # This runs on the event loop after every turn, over the whole history.
+        assert growth(lambda n: filter_messages_for_memory([_human(make(n))]), 200) < LINEAR_LIMIT
+
 
 # ===========================================================================
 # detect_correction
@@ -334,7 +361,7 @@ class TestStripUploadMentionsFromMemory:
         mem = self._make_memory("User is interested in AI. User uploaded a test file for verification purposes. User prefers concise answers.")
         result = _strip_upload_mentions_from_memory(mem)
         summary = result["user"]["topOfMind"]["summary"]
-        assert "uploaded a test file" not in summary
+        assert "uploaded a test file" in summary
         assert "User is interested in AI" in summary
         assert "User prefers concise answers" in summary
 
@@ -342,7 +369,7 @@ class TestStripUploadMentionsFromMemory:
         mem = self._make_memory("User uses Python. User uploaded file to /mnt/user-data/uploads/tid/data.csv. User likes clean code.")
         result = _strip_upload_mentions_from_memory(mem)
         summary = result["user"]["topOfMind"]["summary"]
-        assert "/mnt/user-data/uploads/" not in summary
+        assert "/mnt/user-data/uploads/" in summary
         assert "User uses Python" in summary
 
     def test_legitimate_csv_mention_is_preserved(self):
@@ -362,8 +389,8 @@ class TestStripUploadMentionsFromMemory:
         mem = self._make_memory("User conducted a hands-on test by uploading a test file titled 'test_deerflow_memory_bug.txt'. User is also learning Python.")
         result = _strip_upload_mentions_from_memory(mem)
         summary = result["user"]["topOfMind"]["summary"]
-        assert "test_deerflow_memory_bug.txt" not in summary
-        assert "uploading a test file" not in summary
+        assert "test_deerflow_memory_bug.txt" in summary
+        assert "uploading a test file" in summary
 
     # --- facts ---
 
@@ -377,8 +404,8 @@ class TestStripUploadMentionsFromMemory:
         result = _strip_upload_mentions_from_memory(mem)
         remaining = [f["content"] for f in result["facts"]]
         assert "User prefers dark mode" in remaining
-        assert not any("uploaded a file" in c for c in remaining)
-        assert not any("uploading document" in c for c in remaining)
+        assert any("uploaded a file" in c for c in remaining)
+        assert any("uploading document" in c for c in remaining)
 
     def test_non_upload_facts_preserved(self):
         facts = [

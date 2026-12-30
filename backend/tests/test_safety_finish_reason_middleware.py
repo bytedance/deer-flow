@@ -1,5 +1,6 @@
 """Unit tests for SafetyFinishReasonMiddleware."""
 
+import asyncio
 from unittest.mock import MagicMock
 
 import pytest
@@ -100,19 +101,34 @@ class TestTriggerCriteria:
         patched = result["messages"][0]
         assert patched.tool_calls == []
 
-    def test_content_filter_without_tool_calls_passes_through(self):
-        """issue scope: when there are no tool calls the partial text is a
-        legitimate final response and should not be rewritten."""
+    @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("content", ["partial response", [{"type": "text", "text": "partial response"}]])
+    def test_content_filter_without_tool_calls_preserves_text_and_stamps_stop(self, invoke_async, content):
+        """Partial text stays visible, but downstream hooks must see the stop."""
         mw = SafetyFinishReasonMiddleware()
-        state = {
-            "messages": [
-                _ai(
-                    content="partial response",
-                    response_metadata={"finish_reason": "content_filter"},
-                )
-            ]
-        }
-        assert mw._apply(state, _runtime()) is None
+        message = _ai(content=content, response_metadata={"finish_reason": "content_filter"}, additional_kwargs={"reasoning": "original"})
+        message.id = "partial-safety-response"
+        runtime = _runtime()
+        state = {"messages": [message]}
+
+        result = asyncio.run(mw.aafter_model(state, runtime)) if invoke_async else mw.after_model(state, runtime)
+
+        assert result is not None
+        patched = result["messages"][0]
+        assert patched.content == content
+        assert patched.id == message.id
+        assert patched.response_metadata == message.response_metadata
+        assert patched.additional_kwargs["reasoning"] == "original"
+        assert patched.additional_kwargs["safety_termination"]["suppressed_tool_call_count"] == 0
+        assert runtime.context["stop_reason"] == "safety_capped"
+        assert "safety_termination" not in message.additional_kwargs
+        assert message.content == content
+
+        next_runtime = _runtime()
+        second_state = {"messages": [patched]}
+        second = asyncio.run(mw.aafter_model(second_state, next_runtime)) if invoke_async else mw.after_model(second_state, next_runtime)
+        assert second is None
+        assert next_runtime.context["stop_reason"] == "safety_capped"
 
     def test_content_filter_blank_content_no_tool_calls_backfills(self):
         """#4393: an empty content_filter response with no tool calls would be
@@ -248,6 +264,29 @@ class TestTriggerCriteria:
         result = mw._apply(state, _runtime())
         assert result is not None
         assert result["messages"][0].tool_calls == []
+
+    def test_codex_refusal_with_tool_calls_suppresses_calls_and_keeps_explanation(self):
+        mw = SafetyFinishReasonMiddleware()
+        runtime = _runtime()
+        state = {
+            "messages": [
+                _ai(
+                    content="I cannot help with that request.",
+                    tool_calls=[_write_call()],
+                    response_metadata={"finish_reason": "refusal"},
+                    additional_kwargs={"refusal": "I cannot help with that request."},
+                )
+            ]
+        }
+
+        result = mw._apply(state, runtime)
+
+        assert result is not None
+        patched = result["messages"][0]
+        assert patched.tool_calls == []
+        assert patched.content.startswith("I cannot help with that request.")
+        assert patched.additional_kwargs["safety_termination"]["detector"] == "codex_refusal"
+        assert runtime.context["stop_reason"] == "safety_capped"
 
     def test_gemini_safety_with_tool_calls_triggers(self):
         mw = SafetyFinishReasonMiddleware()
@@ -445,7 +484,7 @@ class TestMessageRewrite:
 
     def test_idempotent_on_already_cleared_message(self):
         # Re-running the middleware on a message we already cleared must not
-        # re-trigger (tool_calls is now empty → fast passthrough).
+        # re-trigger or replace the original suppression record.
         mw = SafetyFinishReasonMiddleware()
         state = {
             "messages": [
@@ -525,9 +564,9 @@ class TestDetectorWiring:
 class TestFromConfig:
     def test_default_config_uses_builtin_detectors(self):
         mw = SafetyFinishReasonMiddleware.from_config(SafetyFinishReasonConfig())
-        assert len(mw._detectors) == 3
+        assert len(mw._detectors) == 5
         names = {d.name for d in mw._detectors}
-        assert names == {"openai_compatible_content_filter", "anthropic_refusal", "gemini_safety"}
+        assert names == {"openai_compatible_content_filter", "openai_responses_content_filter", "anthropic_refusal", "codex_refusal", "gemini_safety"}
 
     def test_custom_detectors_loaded_via_reflection(self):
         cfg = SafetyFinishReasonConfig(
@@ -627,6 +666,35 @@ class TestAuditEvent:
         assert changes["suppressed_tool_call_ids"] == ["call_write_1"]
         assert "message_id" in changes
         assert isinstance(changes["extras"], dict)
+
+    def test_codex_refusal_audit_event_keeps_reason_and_omits_refusal_text(self):
+        journal = MagicMock()
+        mw = SafetyFinishReasonMiddleware()
+        refusal = "I cannot help with that request."
+        state = {
+            "messages": [
+                _ai(
+                    content=refusal,
+                    tool_calls=[_write_call(1)],
+                    response_metadata={"finish_reason": "refusal"},
+                    additional_kwargs={"refusal": refusal},
+                )
+            ]
+        }
+        result = mw._apply(state, self._runtime_with_journal(journal))
+        assert result is not None
+        assert result["messages"][0].content.startswith(refusal)
+
+        journal.record_middleware.assert_called_once()
+        call = journal.record_middleware.call_args
+        assert call.kwargs["tag"] == "safety_termination"
+        changes = call.kwargs["changes"]
+        assert changes["detector"] == "codex_refusal"
+        assert changes["reason_field"] == "finish_reason"
+        assert changes["reason_value"] == "refusal"
+        assert changes["suppressed_tool_call_count"] == 1
+        assert changes["extras"] == {}
+        assert refusal not in repr(call)
 
     def test_audit_event_never_carries_tool_arguments(self):
         """PR #3035 review IMPORTANT: tool args are the filtered content itself

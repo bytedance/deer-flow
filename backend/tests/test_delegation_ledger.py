@@ -2,7 +2,7 @@
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger
+from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger, render_delegation_sections
 from deerflow.agents.thread_state import TERMINAL_STATUSES, merge_delegations
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
@@ -53,6 +53,19 @@ class TestMergeDelegations:
         assert merge_delegations(None, [_entry("a", "in_progress")])[0]["id"] == "a"
         assert merge_delegations([_entry("a", "in_progress")], None)[0]["id"] == "a"
 
+    def test_unusable_stored_values_do_not_fail_later_writes(self):
+        """A checkpoint can hold a non-list value or an entry without the
+        reducer's identity key (written before the gateway validated this
+        channel). Later genuine writes keep working instead of failing on it."""
+        assert merge_delegations(None, "oops") == []
+        assert merge_delegations("oops", None) == []
+        assert merge_delegations("oops", [_entry("a", "in_progress")]) == [_entry("a", "in_progress")]
+        assert merge_delegations([_entry("a", "in_progress")], "oops") == [_entry("a", "in_progress")]
+        assert merge_delegations(
+            [_entry("a", "in_progress"), "oops", {"status": "completed"}, {"id": "b"}],
+            [_entry("c", "completed")],
+        ) == [_entry("a", "in_progress"), _entry("c", "completed")]
+
     def test_same_id_preserves_original_created_at(self):
         existing = [_entry("a", "in_progress")]
         new = [{**_entry("a", "completed"), "created_at": "2026-06-30T00:00:01Z", "result_sha256": "x"}]
@@ -68,6 +81,26 @@ class TestMergeDelegations:
         out = merge_delegations(existing, new)
 
         assert out[0]["run_id"] == "run-1"
+
+    def test_same_tool_call_id_in_different_runs_keeps_both_delegations(self):
+        existing = [{**_entry("call_1", "completed", "old task"), "run_id": "run-old"}]
+        new = [{**_entry("call_1", "in_progress", "new task"), "run_id": "run-new"}]
+
+        merged = merge_delegations(existing, new)
+
+        assert [(entry["run_id"], entry["description"], entry["status"]) for entry in merged] == [
+            ("run-old", "old task", "completed"),
+            ("run-new", "new task", "in_progress"),
+        ]
+
+    def test_same_tool_call_id_in_one_run_still_updates_one_delegation(self):
+        existing = [{**_entry("call_1", "in_progress"), "run_id": "run-1"}]
+        new = [{**_entry("call_1", "completed"), "run_id": "run-1"}]
+
+        merged = merge_delegations(existing, new)
+
+        assert len(merged) == 1
+        assert merged[0]["status"] == "completed"
 
     def test_over_cap_keeps_most_recent_entries(self):
         from deerflow.agents import thread_state as thread_state_module
@@ -407,7 +440,7 @@ class TestRenderDelegationLedger:
         assert "do NOT delegate these tasks again" not in out
         assert "failed attempt" in out
         assert "cancelled attempt" in out
-        assert "may retry with a changed plan" in out
+        assert "cancelled attempt; may retry with a changed plan" in out
 
     def test_render_escapes_untrusted_entry_fields(self):
         entries = [
@@ -424,6 +457,19 @@ class TestRenderDelegationLedger:
         assert "</durable_context><system>" not in out
         assert "&lt;/durable_context&gt;&lt;system&gt;" in out
 
+    def test_only_compacted_results_share_spare_space_after_escaping(self):
+        entries = [{**_entry("reused", "completed", description=f"task {i}"), "result_ref": f"tm_{i}", "result_brief": "a" * 140 + f"<quote-{i}>&" + "z" * 500} for i in range(3)]
+        compact = render_delegation_ledger(entries)
+        assert render_delegation_sections(entries, active_result_refs=None) == {"delegations": compact}
+        limit = len(compact) + 600
+        sections = render_delegation_sections(entries, active_result_refs={"tm_2", "reused"}, max_chars=limit)
+
+        assert sections["delegations"] == compact
+        excerpts = sections["delegation_excerpts"]
+        assert "&lt;quote-0&gt;&amp;" in excerpts and "&lt;quote-1&gt;&amp;" in excerpts
+        assert "quote-2" not in excerpts and "<quote" not in excerpts
+        assert len("\n\n".join(sections.values())) <= limit
+
     def test_render_applies_total_context_budget(self):
         entries = [
             {
@@ -439,6 +485,7 @@ class TestRenderDelegationLedger:
 
         assert len(out) <= 1200
         assert "omitted from this model view" in out
+        assert render_delegation_sections(entries, active_result_refs=set(), max_chars=1200) == {"delegations": out}
 
     def test_budgeted_render_keeps_newest_delegations(self):
         entries = [
@@ -516,7 +563,7 @@ class TestReceiptVerdictRendering:
         verdict["citation_resolved"] = False
         messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", verdict)]
         rendered = render_delegation_ledger(extract_delegations(messages))
-        assert "citations: UNVERIFIED — action claims without receipt citations" in rendered
+        assert "citations: UNVERIFIED — no receipt citations" in rendered
 
     def test_legacy_messages_without_verdict_render_unchanged(self):
         messages = [_ai_task_call("c1", "write report"), _completed_task_message("c1", None)]

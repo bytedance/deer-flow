@@ -39,6 +39,7 @@ const mocks = rs.hoisted(() => {
     }),
     deleteMutate: rs.fn(),
     attachMutate: rs.fn(),
+    routerPush: rs.fn(),
     promoteMutate: rs.fn(),
     fetchPreview:
       rs.fn<
@@ -158,7 +159,7 @@ rs.mock("@/env", () => ({
 }));
 
 rs.mock("next/navigation", () => ({
-  useRouter: () => ({ push: rs.fn() }),
+  useRouter: () => ({ push: mocks.routerPush }),
 }));
 
 // The real preview pulls Streamdown/KaTeX into the worker bundle (several GB
@@ -268,10 +269,51 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  rs.restoreAllMocks();
   rs.clearAllMocks();
+  window.sessionStorage.clear();
 });
 
 describe("ProjectDocumentsSection", () => {
+  it.each(["getItem", "setItem"] as const)(
+    "closes the attach picker and navigates after ingestion succeeds even if %s fails",
+    async (method) => {
+      mocks.documents = [makeDocument()];
+      mocks.threadsPages = [
+        [makeAgentThread({ values: { title: "Target chat" } })],
+      ];
+      mocks.attachMutate.mockImplementationOnce((_variables, options) => {
+        options.onSuccess?.({
+          filename: "roadmap.md",
+          size_bytes: 2048,
+          virtual_path: "/mnt/user-data/uploads/roadmap.md",
+          artifact_url:
+            "/api/threads/thread-a/artifacts/mnt/user-data/uploads/roadmap.md",
+        });
+      });
+      render(<ProjectDocumentsSection project={makeProject()} threads={[]} />, {
+        wrapper: Wrapper,
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Attach to chat/ }));
+      const dialog = await screen.findByRole("dialog");
+      rs.spyOn(window.sessionStorage, method).mockImplementation(() => {
+        throw new DOMException(
+          "Storage unavailable",
+          method === "setItem" ? "QuotaExceededError" : "SecurityError",
+        );
+      });
+
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Target chat" }),
+      );
+
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(mocks.routerPush).toHaveBeenCalledWith(
+        "/workspace/chats/thread-a",
+      );
+    },
+  );
+
   it("renders shelf rows with the provenance badge for thread-sourced documents", () => {
     mocks.documents = [
       makeDocument({
@@ -300,7 +342,7 @@ describe("ProjectDocumentsSection", () => {
       wrapper: Wrapper,
     });
     expect(screen.getByText("No documents yet")).toBeDefined();
-    expect(screen.getByText(/Memory stays global for now/)).toBeDefined();
+    expect(screen.queryByText(/Memory stays global for now/)).toBeNull();
     expect(screen.getByRole("button", { name: "Upload" })).toBeDefined();
   });
 
@@ -679,4 +721,39 @@ describe("ProjectDocumentsSection", () => {
     expect(screen.getByText("chart.png")).toBeDefined();
     expect(screen.queryByTestId("thread-files-truncated")).toBeNull();
   });
+
+  it.each([
+    ["null", null],
+    ["missing", undefined],
+    ["blank", "   "],
+  ])(
+    "labels a thread group whose title is %s as Untitled instead of rendering an empty heading",
+    (_label, displayName) => {
+      // ``display_name`` is nullable on the wire: the thread meta row starts
+      // as ``null`` and is only filled once title generation has run.
+      mocks.threadFileGroups = [
+        {
+          thread_id: "thread-9",
+          display_name: displayName,
+          updated_at: "2026-09-09T00:00:00Z",
+          truncated: false,
+          files: [
+            {
+              kind: "output",
+              name: "chart.png",
+              size_bytes: 1024,
+              modified_at: "2026-09-09T00:00:00Z",
+              artifact_url:
+                "/api/threads/thread-9/artifacts/mnt/user-data/outputs/chart.png",
+            },
+          ],
+        },
+      ];
+      render(
+        <ProjectDocumentsSection project={makeProject()} threads={THREADS} />,
+        { wrapper: Wrapper },
+      );
+      expect(screen.getByText("Untitled")).toBeDefined();
+    },
+  );
 });

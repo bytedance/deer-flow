@@ -94,6 +94,82 @@ test.describe("Thread history", () => {
     ).toBeVisible({ timeout: 15_000 });
   });
 
+  test("starts no queued chat read after the chat is left", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const nativeFetch = window.fetch;
+      const calls: Array<{ view: string; request: string }> = [];
+      Object.assign(window, { threadCalls: calls });
+      window.fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!init?.signal?.aborted) {
+          const body = typeof init?.body === "string" ? init.body : "";
+          calls.push({
+            view: window.location.pathname,
+            request: `${url} ${body}`,
+          });
+        }
+        return nativeFetch(input, init);
+      };
+    });
+    mockLangGraphAPI(page, { threads: THREADS });
+
+    const held: Array<() => Promise<void>> = [];
+    let holding = false;
+    for (const pattern of [
+      "**/api/langgraph/threads/*/history",
+      "**/api/langgraph/threads/search",
+      /\/api\/langgraph\/threads\/[^/]+$/,
+    ]) {
+      await page.route(pattern, (route) => {
+        if (!holding) return route.fallback();
+        held.push(() => route.fallback());
+      });
+    }
+
+    await page.goto("/workspace/chats");
+    const sidebar = page.locator("[data-sidebar='sidebar']").first();
+    const chat = (threadId: string) =>
+      sidebar.locator(`a[href='/workspace/chats/${threadId}']`);
+    await expect(chat(MOCK_THREAD_ID)).toBeVisible();
+    await expect(chat(MOCK_THREAD_ID_2)).toBeVisible();
+
+    holding = true;
+    for (const threadId of [MOCK_THREAD_ID, MOCK_THREAD_ID_2, MOCK_THREAD_ID]) {
+      await chat(threadId).click();
+      await page.waitForURL(`**/workspace/chats/${threadId}`);
+    }
+    await expect.poll(() => held.length).toBeGreaterThanOrEqual(4);
+
+    await sidebar.locator("a[href='/workspace/chats']").first().click();
+    await page.waitForURL("**/workspace/chats");
+    holding = false;
+    await Promise.all(held.map((release) => release().catch(() => undefined)));
+
+    await chat(MOCK_THREAD_ID).click();
+    await expect(
+      page.locator("main").getByText("Response in thread First conversation"),
+    ).toBeVisible();
+
+    const lateCalls = await page.evaluate(
+      (threadIds) =>
+        (
+          window as unknown as {
+            threadCalls: Array<{ view: string; request: string }>;
+          }
+        ).threadCalls.filter(
+          ({ view, request }) =>
+            !view.startsWith("/workspace/chats/") &&
+            request.includes("/api/") &&
+            !request.includes("/api/thread-activity") &&
+            threadIds.some((threadId) => request.includes(threadId)),
+        ),
+      [MOCK_THREAD_ID, MOCK_THREAD_ID_2],
+    );
+    expect(lateCalls).toEqual([]);
+  });
+
   test("shows the conversation outline only at the long-chat threshold", async ({
     page,
   }) => {
@@ -361,7 +437,7 @@ test.describe("Thread history", () => {
       element.scrollTop = element.scrollHeight;
       element.dispatchEvent(new Event("scroll"));
     });
-    await expect(page.getByText("Completed in 11m 44s")).toBeVisible();
+    await expect(page.getByText("Took 11m 44s")).toBeVisible();
 
     const latestPageRequestsBeforeSubmit = latestPageRequestCount;
     const textarea = page.locator("textarea[name='message']");
@@ -371,6 +447,17 @@ test.describe("Thread history", () => {
     await expect
       .poll(() => latestPageRequestCount, { timeout: 15_000 })
       .toBeGreaterThan(latestPageRequestsBeforeSubmit);
+    // The refreshed page extends the virtualized list after submission. Keep
+    // positioning its measured tail until the follow-up enters the DOM.
+    await expect
+      .poll(async () => {
+        await scroller.evaluate((element) => {
+          element.scrollTop = element.scrollHeight;
+          element.dispatchEvent(new Event("scroll"));
+        });
+        return page.getByText(followUpPrompt).isVisible();
+      })
+      .toBe(true);
     await expect(page.getByText(followUpPrompt)).toBeVisible();
 
     let preservedDurationFound = false;
@@ -380,7 +467,7 @@ test.describe("Thread history", () => {
           (element.scrollHeight - element.clientHeight) * ratio;
         element.dispatchEvent(new Event("scroll"));
       }, step / 12);
-      if (await page.getByText("Completed in 11m 44s").isVisible()) {
+      if (await page.getByText("Took 11m 44s").isVisible()) {
         preservedDurationFound = true;
         break;
       }
@@ -399,7 +486,7 @@ test.describe("Thread history", () => {
     await expect(page.getByText(followUpPrompt)).toBeVisible();
   });
 
-  test("shows a completed run duration once after multi-step history", async ({
+  test("shows a completed run duration once in the final reasoning header", async ({
     page,
   }) => {
     mockLangGraphAPI(page, {
@@ -440,11 +527,25 @@ test.describe("Thread history", () => {
     });
 
     await expect(page.getByTestId("run-duration")).toHaveCount(1);
-    await expect(page.getByText("Completed in 1m 54s")).toBeVisible();
+    await expect(page.getByText("Took 1m 54s")).toBeVisible();
+    const disclosure = page.getByRole("button", {
+      name: "Took 1m 54s Reasoning",
+      exact: true,
+    });
+    await expect(disclosure).toBeVisible();
+    await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    await disclosure.click();
+    await expect(page.getByText("Final synthesis reasoning")).toBeVisible();
+    await disclosure.press("Enter");
+    await expect(page.getByText("Final synthesis reasoning")).not.toBeVisible();
+    const headerBox = await disclosure.boundingBox();
+    const answerBox = await page
+      .getByText("Final result", { exact: true })
+      .boundingBox();
+    expect(headerBox!.y + headerBox!.height).toBeLessThan(answerBox!.y);
     await expect(
       page.getByRole("button", { name: "Reasoning", exact: true }),
-    ).toBeVisible();
-    await expect(page.getByText("Thought for 114 seconds")).toHaveCount(0);
+    ).toHaveCount(0);
   });
 
   test("input box recalls previous prompts with arrow keys", async ({
@@ -881,7 +982,9 @@ test.describe("Thread history", () => {
       `a[href='/workspace/chats/${MOCK_THREAD_ID}']`,
     );
     await expect(sidebarThread).toBeVisible({ timeout: 15_000 });
-    await expect(sidebarThread.getByLabel("Feishu channel")).toBeVisible();
+    await expect(
+      sidebarThread.getByRole("img", { name: "From Feishu" }),
+    ).toBeVisible();
 
     await page.goto("/workspace/chats");
 
@@ -892,5 +995,8 @@ test.describe("Thread history", () => {
       timeout: 15_000,
     });
     await expect(mainThread.getByText("Feishu", { exact: true })).toBeVisible();
+    await expect(
+      mainThread.getByRole("img", { name: "From Feishu" }),
+    ).toBeVisible();
   });
 });

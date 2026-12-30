@@ -23,10 +23,24 @@ import {
 } from "@/components/ui/select";
 import { useUpdateAgent } from "@/core/agents";
 import type { Agent, ReasoningEffort } from "@/core/agents";
+import { useKnowledgeBaseEnabled } from "@/core/features";
 import { useI18n } from "@/core/i18n/hooks";
+import {
+  buildKnowledgeScopeSnapshot,
+  knowledgeScopeToSelection,
+  type KnowledgeScopeSelection,
+} from "@/core/knowledge";
 import { useModels } from "@/core/models/hooks";
+import {
+  getReasoningEffortOptions,
+  isThinkingRequired,
+  supportsThinking as modelSupportsThinking,
+} from "@/core/models/reasoning";
 import { useSubagents } from "@/core/subagents";
 
+import { KnowledgeScopeSelector } from "../knowledge-scope-selector";
+
+import { AgentCapabilitySelection } from "./agent-capability-selection";
 import {
   allowedSubagentsToSelection,
   DEFAULT_MODEL_VALUE,
@@ -39,6 +53,15 @@ import {
   type SubagentAccessSelection,
   thinkingEnabledToSelection,
 } from "./agent-settings-dialog-helpers";
+
+function sameSelection(left: string[] | null, right: string[] | null) {
+  if (left === null || right === null) return left === right;
+  const selected = new Set(left);
+  return (
+    selected.size === new Set(right).size &&
+    right.every((id) => selected.has(id))
+  );
+}
 
 const REASONING_EFFORTS: ReasoningEffort[] = ["low", "medium", "high"];
 
@@ -60,13 +83,54 @@ export function AgentSettingsDialog({
   onOpenChange,
 }: AgentSettingsDialogProps) {
   const { t } = useI18n();
-  const { models } = useModels();
+  const {
+    models,
+    isFetching: modelsFetching,
+    refetch: refetchModels,
+  } = useModels();
+  const { scopeSelectionEnabled } = useKnowledgeBaseEnabled();
+  const [knowledgeSelection, setKnowledgeSelection] =
+    useState<KnowledgeScopeSelection>(() =>
+      knowledgeScopeToSelection(agent.knowledge_scope),
+    );
+  const [knowledgeChanged, setKnowledgeChanged] = useState(false);
   const { subagents } = useSubagents();
   const subagentDescriptionId = useId();
+  const modelStatusId = useId();
+  const thinkingHintId = useId();
+  const effortHintId = useId();
   const updateAgent = useUpdateAgent();
+  // Keep the opening snapshot even if a background refetch updates agent props.
+  const [initialSelections] = useState(() => ({
+    plugins: agent.mcp_plugins ?? null,
+    skills: agent.skills ?? null,
+    toolGroups: agent.tool_groups ?? null,
+    model: agent.model ?? DEFAULT_MODEL_VALUE,
+    thinking: thinkingEnabledToSelection(agent.thinking_enabled),
+    reasoningEffort: agent.reasoning_effort ?? INHERIT_VALUE,
+  }));
+  const [plugins, setPlugins] = useState<string[] | null>(
+    agent.mcp_plugins ?? null,
+  );
+  const [skills, setSkills] = useState<string[] | null>(agent.skills ?? null);
+  const [toolGroups, setToolGroups] = useState<string[] | null>(
+    agent.tool_groups ?? null,
+  );
+  const toolGroupsChanged = !sameSelection(
+    toolGroups,
+    initialSelections.toolGroups,
+  );
+  const knowledgeAllowed =
+    toolGroups === null || toolGroups.includes("knowledge");
+  const clearKnowledgeDefault = toolGroupsChanged && !knowledgeAllowed;
+  // Catalog reads authorize against saved groups, never the dialog's draft.
+  const knowledgeAccessNeedsSave =
+    knowledgeAllowed &&
+    agent.tool_groups != null &&
+    !agent.tool_groups.includes("knowledge");
   const [displayName, setDisplayName] = useState(agent.display_name ?? "");
 
-  const [model, setModel] = useState(agent.model ?? DEFAULT_MODEL_VALUE);
+  const [model, setModel] = useState(initialSelections.model);
   const [temperature, setTemperature] = useState(
     agent.model_settings?.temperature != null
       ? String(agent.model_settings.temperature)
@@ -77,11 +141,9 @@ export function AgentSettingsDialog({
       ? String(agent.model_settings.max_tokens)
       : "",
   );
-  const [thinking, setThinking] = useState(
-    thinkingEnabledToSelection(agent.thinking_enabled),
-  );
+  const [thinking, setThinking] = useState(initialSelections.thinking);
   const [reasoningEffort, setReasoningEffort] = useState(
-    agent.reasoning_effort ?? INHERIT_VALUE,
+    initialSelections.reasoningEffort,
   );
   const [subagentAccess, setSubagentAccess] = useState<SubagentAccessSelection>(
     allowedSubagentsToSelection(agent.allowed_subagents),
@@ -98,9 +160,39 @@ export function AgentSettingsDialog({
     () => resolveEffectiveModel(models, model),
     [models, model],
   );
-  const supportsThinking = selectedModel?.supports_thinking ?? false;
-  const supportsReasoningEffort =
-    selectedModel?.supports_reasoning_effort ?? false;
+  const modelChanged = model !== initialSelections.model;
+  // Missing catalog data does not prove a model lacks reasoning support.
+  // Normalize dependent settings only after an intentional, known model switch.
+  const modelKnown = selectedModel !== undefined;
+  const modelSwitchUnresolved = modelChanged && !modelKnown;
+  const normalizeReasoning = modelChanged && modelKnown;
+  const supportsThinking = modelSupportsThinking(selectedModel);
+  const thinkingRequired = isThinkingRequired(selectedModel);
+  // Per-agent defaults keep the generic low/medium/high schema; offer only the
+  // values the selected model's reasoning contract also accepts (issue #5073).
+  const reasoningEffortOptions = useMemo(
+    () =>
+      getReasoningEffortOptions(selectedModel).filter(
+        (effort): effort is ReasoningEffort =>
+          (REASONING_EFFORTS as string[]).includes(effort),
+      ),
+    [selectedModel],
+  );
+  const supportsReasoningEffort = reasoningEffortOptions.length > 0;
+  const thinkingUnsupported =
+    modelKnown &&
+    thinking !== INHERIT_VALUE &&
+    (!supportsThinking || (thinkingRequired && thinking === "off"));
+  const effortUnsupported =
+    modelKnown &&
+    reasoningEffort !== INHERIT_VALUE &&
+    !reasoningEffortOptions.includes(reasoningEffort as ReasoningEffort);
+  // Preview normalization only for a deliberate model switch. Otherwise show
+  // the saved value, including an incompatible one, so Inherit is actionable.
+  const effectiveThinking =
+    normalizeReasoning && thinkingUnsupported ? INHERIT_VALUE : thinking;
+  const effectiveEffort =
+    normalizeReasoning && effortUnsupported ? INHERIT_VALUE : reasoningEffort;
   const selectableSubagents = useMemo(
     () =>
       Array.from(
@@ -120,6 +212,7 @@ export function AgentSettingsDialog({
   }, [selectableSubagents, selectedSubagents]);
 
   async function handleSave() {
+    if (modelSwitchUnresolved) return;
     if ([...displayName.trim()].length > 100) {
       toast.error(t.agents.settingsDisplayNameTooLong);
       return;
@@ -142,15 +235,42 @@ export function AgentSettingsDialog({
         name: agent.name,
         request: {
           display_name: displayName.trim() || null,
-          model: model === DEFAULT_MODEL_VALUE ? null : model,
+          ...((knowledgeChanged || clearKnowledgeDefault) && {
+            knowledge_scope:
+              clearKnowledgeDefault || knowledgeSelection.mode === "all"
+                ? null
+                : buildKnowledgeScopeSnapshot(knowledgeSelection),
+          }),
+          ...(!sameSelection(plugins, initialSelections.plugins) && {
+            mcp_plugins: plugins,
+          }),
+          ...(!sameSelection(skills, initialSelections.skills) && { skills }),
+          ...(toolGroupsChanged && {
+            tool_groups: toolGroups,
+          }),
+          ...(modelChanged && {
+            model: model === DEFAULT_MODEL_VALUE ? null : model,
+          }),
           model_settings: parsedSettings.modelSettings,
-          thinking_enabled: supportsThinking
-            ? selectionToThinkingEnabled(thinking)
-            : null,
-          reasoning_effort:
-            supportsReasoningEffort && reasoningEffort !== INHERIT_VALUE
-              ? (reasoningEffort as ReasoningEffort)
-              : null,
+          ...((thinking !== initialSelections.thinking ||
+            normalizeReasoning) && {
+            thinking_enabled:
+              modelKnown && !supportsThinking
+                ? null
+                : selectionToThinkingEnabled(effectiveThinking),
+          }),
+          ...((reasoningEffort !== initialSelections.reasoningEffort ||
+            normalizeReasoning) && {
+            reasoning_effort:
+              reasoningEffort === INHERIT_VALUE ||
+              (modelKnown &&
+                (!supportsReasoningEffort ||
+                  !reasoningEffortOptions.includes(
+                    reasoningEffort as ReasoningEffort,
+                  )))
+                ? null
+                : (reasoningEffort as ReasoningEffort),
+          }),
           allowed_subagents: selectionToAllowedSubagents(
             subagentAccess,
             selectedSubagents,
@@ -173,6 +293,70 @@ export function AgentSettingsDialog({
         </DialogHeader>
 
         <div className="min-h-0 min-w-0 space-y-4 overflow-y-auto overscroll-contain px-1 py-1">
+          <AgentCapabilitySelection
+            plugins={plugins}
+            skills={skills}
+            toolGroups={toolGroups}
+            onPluginsChange={setPlugins}
+            onSkillsChange={setSkills}
+            onToolGroupsChange={setToolGroups}
+          />
+          {(scopeSelectionEnabled || agent.knowledge_scope) && (
+            <div className="space-y-1.5 rounded-md border p-3">
+              <p className="text-sm font-medium">
+                {t.agents.settingsKnowledge}
+              </p>
+              <p className="text-muted-foreground text-xs">
+                {t.agents.settingsKnowledgeHint}
+              </p>
+              <KnowledgeScopeSelector
+                agentName={agent.name}
+                selection={knowledgeSelection}
+                description={t.agents.settingsKnowledgeHint}
+                showLabel
+                disabled={updateAgent.isPending}
+                unavailableReason={
+                  !scopeSelectionEnabled
+                    ? t.knowledge.scope.loadFailed
+                    : !knowledgeAllowed
+                      ? t.knowledge.scope.agentUnavailable
+                      : knowledgeAccessNeedsSave
+                        ? t.agents.settingsKnowledgeSaveToolAccess
+                        : undefined
+                }
+                onChange={(selection) => {
+                  setKnowledgeSelection(selection);
+                  setKnowledgeChanged(true);
+                }}
+              />
+              {scopeSelectionEnabled && knowledgeAccessNeedsSave && (
+                <p className="text-muted-foreground text-xs">
+                  {t.agents.settingsKnowledgeSaveToolAccess}
+                </p>
+              )}
+              {knowledgeSelection.mode === "selected" && (
+                <p className="text-muted-foreground text-xs [overflow-wrap:anywhere]">
+                  {knowledgeSelection.datasets
+                    .map((dataset) => dataset.name)
+                    .join(", ")}
+                </p>
+              )}
+              {knowledgeSelection.mode !== "all" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={updateAgent.isPending}
+                  onClick={() => {
+                    setKnowledgeSelection({ mode: "all" });
+                    setKnowledgeChanged(true);
+                  }}
+                >
+                  {t.agents.settingsKnowledgeReset}
+                </Button>
+              )}
+            </div>
+          )}
           <div className="space-y-1.5">
             <label htmlFor="agent-display-name" className="text-sm font-medium">
               {t.agents.settingsDisplayName}
@@ -198,13 +382,25 @@ export function AgentSettingsDialog({
               {t.agents.settingsModel}
             </span>
             <Select value={model} onValueChange={setModel}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger
+                className="w-full"
+                aria-label={t.agents.settingsModel}
+                aria-describedby={
+                  modelSwitchUnresolved ? modelStatusId : undefined
+                }
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={DEFAULT_MODEL_VALUE}>
                   {t.agents.settingsModelDefault}
                 </SelectItem>
+                {initialSelections.model !== DEFAULT_MODEL_VALUE &&
+                  !models.some((m) => m.name === initialSelections.model) && (
+                    <SelectItem value={initialSelections.model}>
+                      {initialSelections.model}
+                    </SelectItem>
+                  )}
                 {models.map((m) => (
                   <SelectItem key={m.name} value={m.name}>
                     {m.display_name || m.name}
@@ -212,6 +408,28 @@ export function AgentSettingsDialog({
                 ))}
               </SelectContent>
             </Select>
+            {modelSwitchUnresolved && (
+              <div className="space-y-1.5">
+                <p
+                  id={modelStatusId}
+                  role="status"
+                  className="text-muted-foreground text-xs"
+                >
+                  {t.agents.settingsModelSwitchNeedsCatalog}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={modelsFetching}
+                  onClick={() => void refetchModels()}
+                >
+                  {modelsFetching
+                    ? t.workspace.modelLoadRetrying
+                    : t.workspace.modelLoadRetry}
+                </Button>
+              </div>
+            )}
           </div>
 
           {/* Temperature */}
@@ -249,58 +467,107 @@ export function AgentSettingsDialog({
             />
           </div>
 
-          {/* Thinking mode (only when the selected model supports it) */}
-          {supportsThinking && (
+          {/* Keep incompatible saved values visible and explicitly clearable. */}
+          {(supportsThinking || thinkingUnsupported) && (
             <div className="space-y-1.5">
               <span className="text-sm font-medium">
                 {t.agents.settingsThinking}
               </span>
               <Select
-                value={thinking}
+                value={effectiveThinking}
                 onValueChange={(value) => setThinking(value as typeof thinking)}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger
+                  className="w-full"
+                  aria-label={t.agents.settingsThinking}
+                  aria-describedby={
+                    thinkingUnsupported && !normalizeReasoning
+                      ? thinkingHintId
+                      : undefined
+                  }
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value={INHERIT_VALUE}>
                     {t.agents.settingsInherit}
                   </SelectItem>
-                  <SelectItem value="on">
-                    {t.agents.settingsThinkingOn}
-                  </SelectItem>
-                  <SelectItem value="off">
-                    {t.agents.settingsThinkingOff}
-                  </SelectItem>
+                  {supportsThinking && (
+                    <SelectItem value="on">
+                      {t.agents.settingsThinkingOn}
+                    </SelectItem>
+                  )}
+                  {supportsThinking && !thinkingRequired && (
+                    <SelectItem value="off">
+                      {t.agents.settingsThinkingOff}
+                    </SelectItem>
+                  )}
+                  {thinkingUnsupported && (
+                    <SelectItem value={thinking} disabled>
+                      {thinking === "off"
+                        ? t.agents.settingsThinkingOff
+                        : t.agents.settingsThinkingOn}{" "}
+                      ({t.agents.settingsReasoningUnsupported})
+                    </SelectItem>
+                  )}
                 </SelectContent>
               </Select>
+              {thinkingUnsupported && !normalizeReasoning && (
+                <p
+                  id={thinkingHintId}
+                  role="alert"
+                  className="text-muted-foreground text-xs"
+                >
+                  {thinkingRequired
+                    ? t.agents.settingsThinkingRequiredHint
+                    : t.agents.settingsReasoningUnsupportedHint}
+                </p>
+              )}
             </div>
           )}
 
-          {/* Reasoning effort (only when supported) */}
-          {supportsReasoningEffort && (
+          {(supportsReasoningEffort || effortUnsupported) && (
             <div className="space-y-1.5">
               <span className="text-sm font-medium">
                 {t.agents.settingsReasoningEffort}
               </span>
               <Select
-                value={reasoningEffort}
+                value={effectiveEffort}
                 onValueChange={setReasoningEffort}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger
+                  className="w-full"
+                  aria-label={t.agents.settingsReasoningEffort}
+                  aria-describedby={
+                    effortUnsupported && !normalizeReasoning
+                      ? effortHintId
+                      : undefined
+                  }
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value={INHERIT_VALUE}>
                     {t.agents.settingsInherit}
                   </SelectItem>
-                  {REASONING_EFFORTS.map((effort) => (
+                  {effortUnsupported && (
+                    <SelectItem value={reasoningEffort} disabled>
+                      {reasoningEffort} ({t.agents.settingsReasoningUnsupported}
+                      )
+                    </SelectItem>
+                  )}
+                  {reasoningEffortOptions.map((effort) => (
                     <SelectItem key={effort} value={effort}>
                       {effort}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {effortUnsupported && !normalizeReasoning && (
+                <p id={effortHintId} className="text-muted-foreground text-xs">
+                  {t.agents.settingsReasoningUnsupportedHint}
+                </p>
+              )}
             </div>
           )}
 
@@ -425,7 +692,10 @@ export function AgentSettingsDialog({
           >
             {t.common.cancel}
           </Button>
-          <Button onClick={handleSave} disabled={updateAgent.isPending}>
+          <Button
+            onClick={handleSave}
+            disabled={updateAgent.isPending || modelSwitchUnresolved}
+          >
             {updateAgent.isPending ? t.common.loading : t.common.save}
           </Button>
         </DialogFooter>

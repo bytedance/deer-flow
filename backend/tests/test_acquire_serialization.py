@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from deerflow.sandbox.acquire_serialization import AcquireSerializer
+from deerflow.sandbox.acquire_serialization import AcquireSerializer, AcquireSerializerClosed
 from deerflow.trace_context import get_current_trace_id, request_trace_context
 
 
@@ -60,6 +60,21 @@ class TestSyncMutualExclusion:
                 pass
         assert len(serializer._table) == 0
 
+    def test_try_hold_reports_a_busy_key_without_waiting(self):
+        serializer = AcquireSerializer()
+        with serializer.hold("k"):
+            started = time.monotonic()
+            with serializer.try_hold("k") as held:
+                assert held is False
+            assert time.monotonic() - started < 1.0
+
+        with serializer.try_hold("k") as held:
+            assert held is True
+        # The probe released the key, so a blocking hold still gets through.
+        with serializer.hold("k"):
+            pass
+        assert len(serializer._table) == 0
+
 
 class TestAsyncContract:
     @pytest.mark.asyncio
@@ -90,7 +105,7 @@ class TestAsyncContract:
 
         holder = threading.Thread(target=hold_in_thread)
         holder.start()
-        assert holder_ready.wait(2)
+        assert holder_ready.wait(10)
         waiter = asyncio.create_task(_hold_once(serializer, "k"))
         await asyncio.sleep(0.05)
         waiter.cancel()
@@ -204,14 +219,76 @@ async def _wait_for_table_empty(serializer, timeout=2.0):
     raise AssertionError("serializer lock table did not drain")
 
 
+class TestWorkerFreeWait:
+    @pytest.mark.asyncio
+    async def test_sync_unlock_wakes_worker_free_waiter(self):
+        serializer = AcquireSerializer()
+        holder_ready = threading.Event()
+        release_holder = threading.Event()
+        waiting = asyncio.Event()
+
+        def hold_from_thread():
+            with serializer.hold("k"):
+                holder_ready.set()
+                assert release_holder.wait(5)
+
+        async def wait_for_lock():
+            waiting.set()
+            async with serializer.hold_async_without_worker("k"):
+                assert release_holder.is_set()
+
+        holder = asyncio.create_task(asyncio.to_thread(hold_from_thread))
+        waiter = None
+        try:
+            assert await asyncio.to_thread(holder_ready.wait, 5)
+            waiter = asyncio.create_task(wait_for_lock())
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert not waiter.done()
+            release_holder.set()
+            await asyncio.wait_for(waiter, 5)
+            await holder
+            assert not serializer.has_pending("k")
+        finally:
+            release_holder.set()
+            serializer.close()
+            await asyncio.gather(holder, *([waiter] if waiter is not None else []), return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closing", [False, True], ids=["cancelled", "closed"])
+    async def test_waiter_leaves_a_held_lock_on_cancel_or_close(self, closing):
+        serializer = AcquireSerializer()
+        waiting = asyncio.Event()
+
+        async def wait_for_lock():
+            waiting.set()
+            async with serializer.hold_async_without_worker("k"):
+                pytest.fail("waiter acquired a lock that is still held")
+
+        try:
+            with serializer.hold("k"):
+                waiter = asyncio.create_task(wait_for_lock())
+                await asyncio.wait_for(waiting.wait(), 5)
+                if closing:
+                    serializer.close()
+                else:
+                    waiter.cancel()
+                error = AcquireSerializerClosed if closing else asyncio.CancelledError
+                with pytest.raises(error):
+                    await asyncio.wait_for(waiter, 5)
+            assert not serializer.has_pending("k")
+        finally:
+            serializer.close()
+
+
 class TestClose:
     def test_close_rejects_new_holders_and_is_idempotent(self):
         serializer = AcquireSerializer()
         serializer.close()
         serializer.close()
-        with pytest.raises(RuntimeError, match="closed"):
+        with pytest.raises(RuntimeError, match="closed") as error:
             with serializer.hold("k"):
                 pass
+        assert isinstance(error.value, AcquireSerializerClosed)
 
     @pytest.mark.asyncio
     async def test_close_does_not_invalidate_active_critical_section(self):
@@ -219,17 +296,19 @@ class TestClose:
         async with serializer.hold_async("k"):
             serializer.close()  # must not raise, must not break exit
         # New holders rejected afterwards:
-        with pytest.raises(RuntimeError, match="closed"):
+        with pytest.raises(RuntimeError, match="closed") as error:
             async with serializer.hold_async("k"):
                 pass
+        assert isinstance(error.value, AcquireSerializerClosed)
 
     @pytest.mark.asyncio
     async def test_executor_shutdown_between_checkout_and_schedule_reclaims_entry(self):
         serializer = AcquireSerializer()
         serializer._executor.shutdown(wait=False, cancel_futures=True)  # simulates close() landing mid-window
-        with pytest.raises(RuntimeError, match="closed"):
+        with pytest.raises(RuntimeError, match="closed") as error:
             async with serializer.hold_async("k"):
                 pass
+        assert isinstance(error.value, AcquireSerializerClosed)
         assert len(serializer._table) == 0
 
     @pytest.mark.asyncio
@@ -245,8 +324,9 @@ class TestClose:
             waiter = asyncio.create_task(_hold_once(serializer, "k"))
             await asyncio.sleep(0.1)  # let the waiter check out and queue its acquire
             serializer.close()
-            with pytest.raises(RuntimeError, match="closed"):
+            with pytest.raises(RuntimeError, match="closed") as error:
                 await waiter
+            assert isinstance(error.value, AcquireSerializerClosed)
             blocker.set()
             await occupied
         assert len(serializer._table) == 0

@@ -7,6 +7,8 @@ future opt-in extras) are not wiped on every restart — see Issue #2754.
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,7 +29,9 @@ def isolated_cwd(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("UV_EXTRAS", raising=False)
     monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("DEER_FLOW_PROJECT_ROOT", raising=False)
     monkeypatch.delenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", raising=False)
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", raising=False)
     return tmp_path
 
 
@@ -78,6 +82,7 @@ def test_format_flags_emits_one_flag_per_extra():
 def test_strip_comment_preserves_quoted_hash():
     assert detect._strip_comment("backend: postgres  # trailing") == "backend: postgres"
     assert detect._strip_comment('name: "value#with-hash"') == 'name: "value#with-hash"'
+    assert detect._strip_comment("postgres_url: postgres://u:p#ss@host/db # trailing") == "postgres_url: postgres://u:p#ss@host/db"
     assert detect._strip_comment("# whole line comment") == ""
 
 
@@ -123,6 +128,25 @@ def test_section_value_does_not_descend_into_grandchildren():
     ]
     # Only the immediate child level counts — keeps the parser predictable.
     assert detect.section_value(yaml_lines, "database", "backend") == "sqlite"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+@pytest.mark.parametrize(
+    ("config_text", "expected"),
+    [
+        ("database:\n  backend: postgres\n", ["postgres"]),
+        ("tools:\n  - name: browser_navigate\n", ["browser"]),
+        ("models:\n  - use: langchain_ollama:ChatOllama\n", ["ollama"]),
+        ("database:\n  backend: sqlite\n", []),
+        ("# database:\n#   backend: postgres\n", []),
+    ],
+    ids=["postgres", "browser", "ollama", "sqlite", "commented"],
+)
+def test_detect_from_config_utf8_with_optional_bom(tmp_path, encoding, config_text, expected):
+    """A UTF-8 BOM must not hide the first section or enable inactive extras."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(config_text, encoding=encoding)
+    assert detect.detect_from_config(cfg) == expected
 
 
 def test_detect_from_config_postgres_via_database(tmp_path):
@@ -264,6 +288,105 @@ def test_detect_from_config_ignores_commented_buzz_block(tmp_path):
         "# channels:\n#   buzz:\n#     enabled: true\n#     relay_url: wss://buzz.example.com\ndatabase:\n  backend: sqlite\n",
     )
     assert detect.detect_from_config(cfg) == []
+
+
+def test_detect_from_config_discord_via_channels_enabled(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "channels:\n  discord:\n    enabled: true\n    bot_token: $DISCORD_BOT_TOKEN\n",
+    )
+    assert detect.detect_from_config(cfg) == ["discord"]
+
+
+def test_detect_from_config_discord_disabled_returns_no_extras(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("channels:\n  discord:\n    enabled: false\n")
+    assert detect.detect_from_config(cfg) == []
+
+
+def test_detect_from_config_ignores_commented_discord_block(tmp_path):
+    """Mirrors the commented example block shipped in config.example.yaml."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "# channels:\n#   discord:\n#     enabled: false\n#     bot_token: $DISCORD_BOT_TOKEN\ndatabase:\n  backend: sqlite\n",
+    )
+    assert detect.detect_from_config(cfg) == []
+
+
+def test_detect_from_config_combines_discord_with_postgres(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("database:\n  backend: postgres\nchannels:\n  discord:\n    enabled: true\n")
+    assert detect.detect_from_config(cfg) == ["discord", "postgres"]
+
+
+@pytest.mark.parametrize("provider", ["discord", "buzz"])
+@pytest.mark.parametrize(
+    ("global_enabled", "provider_enabled", "expected"),
+    [("true", "true", True), ("false", "true", False), (None, "true", False), ("true", "false", False), ("true", None, False)],
+)
+def test_detect_from_config_channel_connections_requires_both_flags(tmp_path, provider, global_enabled, provider_enabled, expected):
+    cfg = tmp_path / "config.yaml"
+    content = "channel_connections:\n"
+    if global_enabled is not None:
+        content += f"  enabled: {global_enabled}\n"
+    content += f"  {provider}:\n    enabled: {provider_enabled}\n" if provider_enabled is not None else f"  {provider}: {{}}\n"
+    cfg.write_text(content, encoding="utf-8")
+
+    assert detect.detect_from_config(cfg) == ([provider] if expected else [])
+
+
+@pytest.mark.parametrize("provider", ["discord", "buzz"])
+@pytest.mark.parametrize("connections_enabled", ["true", "false"])
+def test_detect_from_config_preserves_and_deduplicates_legacy_channels(tmp_path, provider, connections_enabled):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        f"channels:\n  {provider}:\n    enabled: true\nchannel_connections:\n  enabled: {connections_enabled}\n  {provider}:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    assert detect.detect_from_config(cfg) == [provider]
+
+
+def test_detect_from_config_combines_channel_connections_with_other_extras(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "database:\n  backend: postgres\nchannels:\n  discord:\n    enabled: false\n  buzz:\n    enabled: false\nchannel_connections:\n  enabled: true\n  discord:\n    enabled: true\n  buzz:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    assert detect.detect_from_config(cfg) == ["buzz", "discord", "postgres"]
+
+
+@pytest.mark.parametrize("provider", ["discord", "buzz"])
+def test_detect_from_config_ignores_commented_channel_connections(tmp_path, provider):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        f"channel_connections:\n  enabled: true\n  # {provider}:\n  #   enabled: true\n",
+        encoding="utf-8",
+    )
+
+    assert detect.detect_from_config(cfg) == []
+
+
+def test_detect_discord_in_setup_wizard_output_without_site_packages(isolated_cwd):
+    from wizard.writer import build_minimal_config
+
+    cfg = isolated_cwd / "config.yaml"
+    cfg.write_text(
+        build_minimal_config(
+            provider_use="langchain_openai:ChatOpenAI",
+            model_name="test-model",
+            display_name="Test model",
+            api_key_field="api_key",
+            env_var=None,
+            channel_connection_providers=["discord"],
+        ),
+        encoding="utf-8",
+    )
+
+    assert detect.detect_from_config(cfg) == ["discord"]
+    result = subprocess.run([sys.executable, "-S", str(DETECT_SCRIPT_PATH)], capture_output=True, text=True, check=True)
+    assert result.stdout == "--extra discord"
 
 
 def test_detect_from_config_memory_stream_bridge_returns_no_extras(tmp_path):
@@ -450,3 +573,117 @@ def test_resolve_extras_root_config_takes_precedence(isolated_cwd):
     (sub / "config.yaml").write_text("database:\n  backend: postgres\n")
     # Root config.yaml is checked first, matching the precedence in serve.sh.
     assert detect.resolve_extras() == []
+
+
+@pytest.mark.parametrize("checkout_config", ["config.yaml", "backend/config.yaml", None])
+def test_resolve_extras_prefers_project_root_config(isolated_cwd, monkeypatch, checkout_config):
+    if checkout_config is not None:
+        local = isolated_cwd / checkout_config
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text("database:\n  backend: sqlite\n", encoding="utf-8")
+    project = isolated_cwd / "external project"
+    project.mkdir()
+    config = project / "config.yaml"
+    config.write_text("database:\n  backend: postgres\nmodels:\n  - use: langchain_ollama:ChatOllama\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(project))
+
+    assert detect.find_config_file() == config
+    assert detect.resolve_extras() == ["ollama", "postgres"]
+    # The detector runs before dependency sync, so its CLI must work without site packages.
+    result = subprocess.run([sys.executable, "-S", str(DETECT_SCRIPT_PATH)], capture_output=True, text=True, check=True)
+    assert result.stdout == "--extra ollama --extra postgres"
+
+
+def test_resolve_extras_explicit_config_overrides_project_root(isolated_cwd, monkeypatch):
+    project = isolated_cwd / "external project"
+    project.mkdir()
+    (project / "config.yaml").write_text("database:\n  backend: postgres\n", encoding="utf-8")
+    explicit = isolated_cwd / "explicit.yaml"
+    explicit.write_text("stream_bridge:\n  type: redis\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(explicit))
+
+    assert detect.find_config_file() == explicit
+    assert detect.resolve_extras() == ["redis"]
+
+
+def test_resolve_extras_project_without_config_keeps_legacy_fallback(isolated_cwd, monkeypatch):
+    project = isolated_cwd / "external project"
+    project.mkdir()
+    (isolated_cwd / "config.yaml").write_text("database:\n  backend: postgres\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(project))
+
+    assert detect.resolve_extras() == ["postgres"]
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "expected"),
+    [
+        ("database: {backend: postgres}\n", ["postgres"]),
+        ("checkpointer: {type: postgres}\n", ["postgres"]),
+        ("stream_bridge: {type: redis}\n", ["redis"]),
+        ('database: {"dsn": "postgres://u:p,x@host/db", "backend": "postgres"}\n', ["postgres"]),
+        ("database: {backend: 'postgres',}\n", ["postgres"]),
+        ("database: {backend: postgres}  # inline comment\n", ["postgres"]),
+        ("database: {dsn: 'a}b', backend: postgres}\n", ["postgres"]),
+        ('database: {dsn: "a\\"b,c:d", backend: postgres}\n', ["postgres"]),
+        ("database: {postgres_url: postgresql://user:'demo@host/db, backend: postgres} # local\n", ["postgres"]),
+        ("database: {postgres_url: postgres://u:p#ss@host/db, backend: postgres} # trailing\n", ["postgres"]),
+        ('database: {3" drive: local, backend: postgres}\n', ["postgres"]),
+        ("sandbox: {ownership: {label: team's cache, type: redis}} # shared\n", ["redis"]),
+        ("database: {note: 'team''s #1', backend: postgres} # local\n", ["postgres"]),
+        ('database: {"backend":"postgres", "note":"a, #b"}\n', ["postgres"]),
+        ("sandbox: {ownership: {type: redis}}\n", ["redis"]),
+        ("sandbox:\n  ownership: {type: redis}\n", ["redis"]),
+        ("channels:\n  discord: {enabled: true}\n", ["discord"]),
+        ("channel_connections: {enabled: true, discord: {enabled: true}}\n", ["discord"]),
+        ("channel_connections: {enabled: false, discord: {enabled: true}}\n", []),
+        ("database: {nested: {backend: postgres}}\n", []),
+        ("other:\n  database: {backend: postgres}\n", []),
+        ("database: {backend: {nested: postgres}}\n", []),
+        ("database: {}\n", []),
+        ("database: {backend: postgres\n", []),
+        ("database: {a: 1} {backend: postgres}\n", []),
+        ("database: {\n  backend: postgres\n}\n", []),
+    ],
+    ids=[
+        "database-flow",
+        "checkpointer-flow",
+        "stream-bridge-flow",
+        "quoted-comma-colon",
+        "single-quoted-trailing-comma",
+        "trailing-comment",
+        "single-quoted-brace",
+        "double-quoted-escaped-quote",
+        "apostrophe-after-url-colon",
+        "hash-in-plain-url",
+        "double-quote-in-plain-key",
+        "apostrophe-in-nested-value-before-comment",
+        "doubled-quote-before-hash",
+        "compact-quoted-json-keys",
+        "nested-flow-sandbox",
+        "block-parent-flow-child-sandbox",
+        "block-parent-flow-child-discord",
+        "nested-flow-channel-connections-enabled",
+        "nested-flow-channel-connections-disabled",
+        "ignores-deeper-nested-key",
+        "ignores-indented-top-level-flow-section",
+        "ignores-container-scalar-value",
+        "empty-mapping",
+        "unbalanced-brace",
+        "trailing-garbage-after-close-brace",
+        "multiline-flow-ignored",
+    ],
+)
+def test_detect_from_config_single_line_flow_mappings(tmp_path, yaml_text, expected):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml_text, encoding="utf-8")
+    assert detect.detect_from_config(cfg) == expected
+
+
+def test_resolve_extras_same_version_flow_yaml_cli_stdlib_only(isolated_cwd, monkeypatch):
+    cfg = isolated_cwd / "config.yaml"
+    cfg.write_text("config_version: 99\ndatabase: {backend: postgres, postgres_url: postgresql://user:p'ass@host/db}\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(cfg))
+    result = subprocess.run([sys.executable, "-S", str(DETECT_SCRIPT_PATH)], capture_output=True, text=True, check=True)
+    assert result.stdout == "--extra postgres"

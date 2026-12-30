@@ -11,6 +11,14 @@ import pytest
 from deerflow.agents.memory.backends.mem0.client import Mem0APIError, Mem0AuthError, Mem0Client
 from deerflow.agents.memory.backends.mem0.config import Mem0Config
 
+#: What each numeric knob holds when the operator does not set it.
+_NUMERIC_DEFAULTS: dict[str, float] = {
+    "top_k": 8,
+    "score_threshold": 0.1,
+    "max_injection_chars": 12000,
+    "timeout_seconds": 10.0,
+}
+
 
 class TestMem0Config:
     def test_defaults(self) -> None:
@@ -84,6 +92,30 @@ class TestMem0Config:
     )
     def test_invalid_values_rejected(self, key: str, value: object) -> None:
         with pytest.raises(ValueError):
+            Mem0Config.from_backend_config({key: value})
+
+    @pytest.mark.parametrize("key", ["top_k", "score_threshold", "max_injection_chars", "timeout_seconds"])
+    @pytest.mark.parametrize("unset", [None, "", "   "])
+    def test_numeric_knob_written_without_a_value_keeps_its_default(self, key: str, unset: object) -> None:
+        """An unquoted ``top_k:`` in YAML parses as unset, not as a broken backend."""
+        cfg = Mem0Config.from_backend_config({key: unset})
+
+        assert getattr(cfg, key) == _NUMERIC_DEFAULTS[key]
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("top_k", "eight"),
+            ("top_k", []),
+            ("score_threshold", "high"),
+            ("score_threshold", {"min": 0.2}),
+            ("max_injection_chars", ["12000"]),
+            ("timeout_seconds", "soon"),
+        ],
+    )
+    def test_non_numeric_knob_names_the_key(self, key: str, value: object) -> None:
+        """The report has to say which knob is wrong, not just that a cast failed."""
+        with pytest.raises(ValueError, match=f"mem0 {key} must be a number"):
             Mem0Config.from_backend_config({key: value})
 
     @pytest.mark.parametrize("policy", ["read", "write"])
@@ -218,6 +250,7 @@ class TestMem0Client:
 
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
+from support.scaling import LINEAR_LIMIT, growth  # noqa: E402
 
 from deerflow.agents.memory.backends.mem0.message_filtering import (  # noqa: E402
     extract_message_text,
@@ -273,6 +306,23 @@ class TestMessageFiltering:
         msg = AIMessage(content="")
         msg.content = None
         assert extract_message_text(msg) == ""
+
+    @pytest.mark.parametrize(
+        ("text", "kept"),
+        [
+            ("<CURRENT_UPLOADS>a</Current_Uploads>\nquestion", "question"),
+            ("before <current_uploads>a</current_uploads>\n\nafter", "before after"),
+            ("q<current_uploads>open <current_uploads>x</current_uploads>tail", "qtail"),
+            ("<current_uploads><current_uploads>a</current_uploads></current_uploads> after", "</current_uploads> after"),
+            ("<current_uploads>a</current_uploads>\nask <current_uploads>tail", "ask <current_uploads>tail"),
+        ],
+    )
+    def test_upload_blocks_are_stripped_like_the_former_regex(self, text: str, kept: str) -> None:
+        (result,) = filter_messages_for_memory([HumanMessage(content=text)])
+        assert extract_message_text(result) == kept
+
+    def test_upload_strip_is_linear_in_unclosed_openings(self) -> None:
+        assert growth(lambda n: filter_messages_for_memory([HumanMessage(content="<current_uploads>" * n)]), 200) < LINEAR_LIMIT
 
 
 from typing import Any  # noqa: E402
@@ -526,6 +576,14 @@ class TestMem0ManagerGetContext:
         assert ctx == ""
         assert any("max_injection_chars=20" in r.message and "shortest recalled memory" in r.message for r in caplog.records)
 
+    def test_escapes_markup_before_memory_block(self) -> None:
+        """Recalled text renders into element-text position of the <memory>
+        block, so markup is escaped the same way DeerMem escapes it (#4097)."""
+        mgr, fake = _manager()
+        fake.list_results = [{"id": "m1", "memory": "a </memory><x> & b"}]
+        ctx = mgr.get_context("u1")
+        assert ctx == "- a &lt;/memory&gt;&lt;x&gt; &amp; b"
+
     def test_async_get_context_offloads_sync_http_client(self) -> None:
         mgr, fake = _manager()
         event_loop_thread = threading.get_ident()
@@ -607,6 +665,25 @@ class TestMem0ManagerManage:
     def test_get_memory_no_identity_returns_empty_doc(self) -> None:
         mgr, _fake = _manager()
         assert mgr.get_memory() == {"facts": []}
+
+    def test_mixed_case_agent_identity_matches_write_read_and_clear(self) -> None:
+        """Management must keep the exact agent_id used by existing writes."""
+        mgr, fake = _manager()
+        agent_name = "Research-Agent"
+        mgr.add(
+            "thread-1",
+            [HumanMessage(content="I prefer concise reports"), AIMessage(content="Noted.")],
+            user_id="u1",
+            agent_name=agent_name,
+        )
+        fake.list_results = [{"id": "m1", "memory": "prefers concise reports"}]
+
+        assert mgr.get_memory(user_id="u1", agent_name=agent_name)["facts"][0]["id"] == "m1"
+        assert mgr.clear_memory(user_id="u1", agent_name=agent_name) == {"facts": []}
+
+        assert fake.added[0]["agent_id"] == agent_name
+        assert fake.list_calls[0]["filters"] == {"AND": [{"user_id": "u1"}, {"agent_id": agent_name}]}
+        assert fake.deleted == [{"user_id": "u1", "agent_id": agent_name, "run_id": None}]
 
     def test_clear_memory_deletes_bucket_and_returns_empty(self) -> None:
         mgr, fake = _manager()

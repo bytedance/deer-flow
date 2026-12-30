@@ -2,9 +2,11 @@
 
 import {
   Archive,
+  Clock3,
   Download,
   FileJson,
   FileText,
+  MessageCircleQuestionMark,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -45,21 +47,28 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
+import { ConversationExtensionActions } from "@/components/workspace/conversation-extension-actions";
 import { getAPIClient } from "@/core/api";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
-import { writeTextToClipboard } from "@/core/clipboard";
 import { useI18n } from "@/core/i18n/hooks";
+import type { Translations } from "@/core/i18n/locales/types";
 import { useProjects } from "@/core/projects";
+import {
+  isSidebarResult,
+  type SidebarStatus,
+} from "@/core/scheduled-tasks/sidebar-status";
 import { useLocalSettings } from "@/core/settings";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { exportThread, type ThreadExportFormat } from "@/core/threads/export";
 import {
+  fetchThreadExportMessages,
   useInfiniteThreads,
   useMoveThreadToProject,
   usePinThread,
   useRenameThread,
 } from "@/core/threads/hooks";
+import { threadOriginOf } from "@/core/threads/origin";
 import {
   flattenThreadBranches,
   type ThreadBranchEntry,
@@ -75,11 +84,21 @@ import {
 } from "@/core/threads/utils";
 import { env } from "@/env";
 import { isIMEComposing } from "@/lib/ime";
+import { cn } from "@/lib/utils";
 
 import { MoveToProjectMenu, NewProjectDialog } from "./move-to-project-menu";
-import { ThreadChannelIcon } from "./thread-channel-source";
+import {
+  useSidebarSchedules,
+  useSidebarThreadStatus,
+} from "./sidebar-schedule-status";
+import {
+  ThreadOriginIcon,
+  ThreadUnreadDot,
+  unreadLabelOfThread,
+} from "./thread-channel-source";
 import { useThreadDeleteDialog } from "./thread-delete-dialog";
 import { VirtualThreadList } from "./thread-list-virtualizer";
+import { ThreadShareDialog } from "./thread-share-dialog";
 import { useThreadArchiveAction } from "./use-thread-archive-action";
 
 /**
@@ -131,6 +150,8 @@ export function ThreadSidebarItem({
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
 
   const handleRenameSubmit = useCallback(() => {
     if (renameValue.trim()) {
@@ -169,65 +190,77 @@ export function ThreadSidebarItem({
     );
   }, [t.chats.pinChatFailed, thread, updatePinnedThread]);
 
-  const handleShare = useCallback(async () => {
-    // Always use Vercel URL for sharing so others can access
-    const VERCEL_URL = "https://deer-flow-v2.vercel.app";
-    const isLocalhost =
-      window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1";
-    // On localhost: use Vercel URL; On production: use current origin
-    const baseUrl = isLocalhost ? VERCEL_URL : window.location.origin;
-    const shareUrl = `${baseUrl}${pathOfThread(thread)}`;
-    try {
-      const didCopy = await writeTextToClipboard(shareUrl);
-      if (!didCopy) {
-        toast.error(t.clipboard.failedToCopyToClipboard);
-        return;
-      }
-
-      toast.success(t.clipboard.linkCopied);
-    } catch {
-      toast.error(t.clipboard.failedToCopyToClipboard);
-    }
-  }, [t, thread]);
-
   const handleExport = useCallback(
     async (format: ThreadExportFormat) => {
+      setExporting(true);
       try {
-        const apiClient = getAPIClient();
-        const state = await apiClient.threads.getState<AgentThreadState>(
-          thread.thread_id,
-        );
-        const messages = state.values?.messages ?? [];
+        const messages = isStaticWebsiteOnly()
+          ? ((
+              await getAPIClient().threads.getState<AgentThreadState>(
+                thread.thread_id,
+              )
+            ).values?.messages ?? [])
+          : await fetchThreadExportMessages(thread.thread_id);
         if (messages.length === 0) {
           toast.error(t.conversation.noMessages);
           return;
         }
         exportThread(thread, messages, format);
         toast.success(t.common.exportSuccess);
-      } catch {
+      } catch (error) {
+        console.error(error);
         toast.error(t.common.exportFailed);
+      } finally {
+        setExporting(false);
       }
     },
     [t, thread],
   );
 
-  const channelSource = channelSourceOfThread(thread);
+  const channelSource = channelSourceOfThread(thread, t);
+  const origin = threadOriginOf(thread);
   const pinned = isThreadPinned(thread);
   const parentTitle = branchEntry?.parentThread
-    ? titleOfThread(branchEntry.parentThread)
+    ? titleOfThread(branchEntry.parentThread, t.pages.untitled)
     : null;
-  const title = titleOfThread(thread);
+  const title = titleOfThread(thread, t.pages.untitled);
   const branchLabel = parentTitle
     ? t.chats.branchLabel(title, parentTitle)
     : undefined;
+  const {
+    state: current,
+    viewed,
+    hasNextRunHere,
+  } = useSidebarThreadStatus(thread, user?.id);
+  const unread = thread.unread === true && !isActive;
+  const restoreClock = viewed && hasNextRunHere && !unread;
+  const status = restoreClock
+    ? "scheduled"
+    : current === "stopped" || current === "paused" || viewed
+      ? null
+      : current;
+  const statusLabel = sidebarStatusLabel(status, t);
+  const baseLabel = unread
+    ? unreadLabelOfThread(branchLabel ?? title, t, origin)
+    : branchLabel;
+  const rowLabel =
+    baseLabel && statusLabel ? `${baseLabel} · ${statusLabel}` : baseLabel;
+  const indicator =
+    status &&
+    statusLabel &&
+    (restoreClock || status !== "scheduled" || origin?.kind !== "schedule") ? (
+      <ThreadRunStatusIndicator status={status} label={statusLabel} />
+    ) : unread ? (
+      <ThreadUnreadDot />
+    ) : null;
 
   return (
     <SidebarMenuItem className="group/side-menu-item">
       <SidebarMenuButton isActive={isActive} asChild>
         <Link
-          aria-label={branchLabel}
-          className="text-muted-foreground min-w-0 whitespace-nowrap group-hover/side-menu-item:overflow-hidden"
+          aria-label={rowLabel}
+          className="text-muted-foreground min-w-0 whitespace-nowrap md:pr-2! md:group-focus-within/side-menu-item:pr-8! md:group-hover/side-menu-item:pr-8! md:group-has-[[data-state=open]]/side-menu-item:pr-8!"
+          data-unread={unread ? "true" : undefined}
           data-branch-depth={
             branchEntry && branchEntry.depth > 0 ? branchEntry.depth : undefined
           }
@@ -247,7 +280,7 @@ export function ThreadSidebarItem({
               {branchEntry.isLastSibling ? "└─" : "├─"}
             </span>
           )}
-          <ThreadChannelIcon source={channelSource} />
+          <ThreadOriginIcon origin={origin} />
           {pinned && (
             <Pin
               aria-hidden="true"
@@ -255,12 +288,17 @@ export function ThreadSidebarItem({
             />
           )}
           <span className="min-w-0 truncate">{title}</span>
-          {channelSource && (
-            <span
-              className="bg-muted text-muted-foreground ml-auto inline-flex h-5 max-w-14 shrink-0 items-center rounded-md px-1.5 text-[10px] font-medium"
-              title={`${channelSource.label} channel`}
-            >
-              <span className="truncate">{channelSource.label}</span>
+          {(channelSource !== null || indicator) && (
+            <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
+              {channelSource && (
+                <span
+                  className="bg-muted text-muted-foreground inline-flex h-5 max-w-14 shrink-0 items-center rounded-md px-1.5 text-[10px] font-medium"
+                  title={t.threads.origin.fromProvider(channelSource.label)}
+                >
+                  <span className="truncate">{channelSource.label}</span>
+                </span>
+              )}
+              {indicator}
             </span>
           )}
         </Link>
@@ -281,6 +319,10 @@ export function ThreadSidebarItem({
             side={"right"}
             align={"start"}
           >
+            <ConversationExtensionActions
+              context={{ thread }}
+              placement="menu"
+            />
             <DropdownMenuItem onSelect={handleTogglePin}>
               {pinned ? (
                 <PinOff className="text-muted-foreground" />
@@ -291,19 +333,26 @@ export function ThreadSidebarItem({
             </DropdownMenuItem>
             <DropdownMenuItem
               onSelect={() => {
-                setRenameValue(titleOfThread(thread));
+                setRenameValue(titleOfThread(thread, t.pages.untitled));
                 setRenameDialogOpen(true);
               }}
             >
               <Pencil className="text-muted-foreground" />
               <span>{t.common.rename}</span>
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => void handleShare()}>
+            <DropdownMenuItem
+              disabled={
+                isStaticWebsiteOnly() ||
+                !hasPermission(user, PERMISSIONS.THREADS_WRITE) ||
+                !hasPermission(user, PERMISSIONS.RUNS_READ)
+              }
+              onSelect={() => setShareOpen(true)}
+            >
               <Share2 className="text-muted-foreground" />
               <span>{t.common.share}</span>
             </DropdownMenuItem>
             <DropdownMenuSub>
-              <DropdownMenuSubTrigger>
+              <DropdownMenuSubTrigger disabled={exporting}>
                 <Download className="text-muted-foreground" />
                 <span>{t.common.export}</span>
               </DropdownMenuSubTrigger>
@@ -347,6 +396,11 @@ export function ThreadSidebarItem({
         </DropdownMenu>
       )}
 
+      <ThreadShareDialog
+        threadId={thread.thread_id}
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+      />
       {/* Rename Dialog */}
       <Dialog open={renameDialogOpen} onOpenChange={setRenameDialogOpen}>
         <DialogContent className="sm:max-w-[425px]">
@@ -388,7 +442,88 @@ export function ThreadSidebarItem({
   );
 }
 
+const runSpinner = (
+  <svg
+    aria-hidden="true"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    className="text-muted-foreground size-3 motion-safe:animate-spin"
+  >
+    <circle cx="8" cy="8" r="6.5" strokeOpacity=".28" />
+    <path d="M8 1.5a6.5 6.5 0 0 1 6.5 6.5" strokeLinecap="round" />
+  </svg>
+);
+
+const scheduleClock = (
+  <Clock3
+    aria-hidden="true"
+    strokeWidth={1.75}
+    className="text-muted-foreground size-[13px]"
+  />
+);
+
+const runStatusIcons = {
+  queued: runSpinner,
+  running: runSpinner,
+  scheduled: scheduleClock,
+  waiting: (
+    <MessageCircleQuestionMark
+      aria-hidden="true"
+      className="text-run-attention size-3.5"
+    />
+  ),
+};
+
+type VisibleSidebarStatus = Exclude<SidebarStatus, "stopped" | "paused">;
+
+function sidebarStatusLabel(
+  status: VisibleSidebarStatus | null | undefined,
+  t: Translations,
+) {
+  if (status === "unmet") return t.scheduledTasks.runStatus.unmet;
+  if (status === "unchecked") return t.scheduledTasks.goal.unchecked;
+  return status && Object.hasOwn(t.chats.runStatus, status)
+    ? t.chats.runStatus[status]
+    : undefined;
+}
+
+const runResultColors = {
+  completed: "bg-run-completed",
+  failed: "bg-destructive",
+  unmet: "bg-run-attention",
+  unchecked: "bg-run-attention",
+} as const;
+
+function ThreadRunStatusIndicator({
+  status,
+  label,
+}: {
+  status: VisibleSidebarStatus;
+  label: string;
+}) {
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className="inline-grid size-4 shrink-0 place-items-center"
+    >
+      {isSidebarResult(status) ? (
+        <span
+          aria-hidden="true"
+          className={cn("size-2 rounded-full", runResultColors[status])}
+        />
+      ) : (
+        runStatusIcons[status]
+      )}
+    </span>
+  );
+}
+
 export function RecentChatList() {
+  const { enabled: watchExecution } = useSidebarSchedules();
   const { t } = useI18n();
   const pathname = usePathname();
   const { thread_id: threadIdFromPath } = useParams<{
@@ -406,10 +541,10 @@ export function RecentChatList() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-  } = useInfiniteThreads({
-    archived:
-      env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ? undefined : false,
-  });
+  } = useInfiniteThreads(
+    { archived: isStaticWebsiteOnly() ? undefined : false },
+    { watchExecution },
+  );
   // Project discovery doubles as the exclusion oracle for grouped mode: an
   // assigned thread may leave this flat list ONLY when its project group can
   // actually render in `ProjectsSection`. Any query error (or not-yet-loaded

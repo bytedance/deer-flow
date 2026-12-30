@@ -8,6 +8,7 @@ observation point.
 
 from pathlib import Path
 
+import pytest
 from deerflow_extension_api import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
 
 
@@ -239,7 +240,9 @@ class TestLeadAgentAssembly:
             assembly = assemble_lead_agent({"configurable": {"thread_id": "t-1"}})
         assert isinstance(assembly, LeadAgentAssembly)
         assert assembly.graph is not None
+        assert assembly.graph["context_schema"] is dict
         assert assembly.descriptor.effective_model
+        assert assembly.effective_model == assembly.descriptor.effective_model
         assert assembly.descriptor.fingerprint
 
     def test_descriptor_hashes_the_same_scoped_prompt_passed_to_the_graph(self, monkeypatch):
@@ -247,12 +250,12 @@ class TestLeadAgentAssembly:
 
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
-        from deerflow.config.agents_config import AgentConfig
+        from deerflow.config.agents_config import AgentConfig, AgentDefinition
         from deerflow.extensions import bind_agent_build_extensions
 
         self._isolate_from_the_ambient_config(monkeypatch)
         agent_config = AgentConfig(name="custom", allowed_subagents=["general-purpose"])
-        monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+        monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
 
         prompt_calls = []
 
@@ -277,17 +280,191 @@ class TestLeadAgentAssembly:
         assert assembly.graph["system_prompt"] == "allowed_subagents=['general-purpose']"
         assert assembly.descriptor.base_prompt_hash == canonical_hash(assembly.graph["system_prompt"])
 
+    def test_assembly_resolves_the_turn_budget_from_the_assembled_chain(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget"}})
+        assembled_middlewares = assembly.graph["middleware"]
+
+        expected = resolve_recursion_limit(app_config.lead_agent.max_turns, assembled_middlewares)
+        assert assembly.recursion_limit == expected
+        assert expected > app_config.lead_agent.max_turns, "the chain must cost more super-steps than turns"
+        assert any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembled_middlewares)
+        assert assembly.max_turns == app_config.lead_agent.max_turns
+
+    def test_assembly_counts_a_custom_middleware_in_the_turn_budget(self, monkeypatch):
+        from langchain.agents.middleware import AgentMiddleware
+
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        original_build = lead_agent_module.build_middlewares
+
+        class CustomHookMiddleware(AgentMiddleware):
+            def before_model(self, state, runtime):
+                return None
+
+        custom = CustomHookMiddleware()
+
+        def build_with_custom(*args, **kwargs):
+            return [*original_build(*args, **kwargs), custom]
+
+        baseline = assemble_lead_agent({"configurable": {"thread_id": "t-budget-base"}}).recursion_limit
+        monkeypatch.setattr(lead_agent_module, "build_middlewares", build_with_custom)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-custom"}})
+
+        assert custom in assembly.graph["middleware"]
+        assert assembly.recursion_limit == baseline + app_config.lead_agent.max_turns
+
+    def test_assembly_disables_the_turn_budget_when_max_turns_is_null(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.lead_agent_config import LeadAgentConfig
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.lead_agent = LeadAgentConfig(max_turns=None)
+
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-null"}})
+
+        assert assembly.recursion_limit is None
+        assert assembly.max_turns is None
+        assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
+
+    def test_assembly_warns_but_honors_a_budget_above_the_raw_ceiling(self, monkeypatch, caplog):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.max_recursion_limit = 10
+        monkeypatch.setattr("deerflow.agents.lead_agent.agent._WARNED_LEAD_BUDGETS", set())
+
+        with caplog.at_level("WARNING", logger="deerflow.agents.lead_agent.agent"):
+            assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-ceiling"}})
+            repeated = assemble_lead_agent({"configurable": {"thread_id": "t-budget-repeat"}})
+            app_config.max_recursion_limit = 11
+            changed = assemble_lead_agent({"configurable": {"thread_id": "t-budget-changed"}})
+
+        assert assembly.recursion_limit is not None and assembly.recursion_limit > app_config.max_recursion_limit
+        assert repeated.recursion_limit == changed.recursion_limit == assembly.recursion_limit
+        assert caplog.text.count("above max_recursion_limit=10") == 1
+        assert caplog.text.count("above max_recursion_limit=11") == 1
+
+    def test_assembly_records_resolved_budget_in_descriptor_for_each_max_turns(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.lead_agent_config import LeadAgentConfig
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        fingerprints = []
+        for max_turns in (1, 2, 50):
+            app_config.lead_agent = LeadAgentConfig(max_turns=max_turns)
+            with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+                assembly = assemble_lead_agent({"configurable": {"thread_id": f"t-budget-desc-{max_turns}"}})
+
+            expected = resolve_recursion_limit(max_turns, assembly.graph["middleware"])
+            assert assembly.recursion_limit == expected
+            assert assembly.descriptor is not None
+            assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+            fingerprints.append(assembly.descriptor.fingerprint)
+
+        assert len(set(fingerprints)) == 3
+
+    def test_assembly_keeps_and_records_an_explicit_request_budget(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+        from deerflow.extensions import bind_agent_build_extensions
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent(
+                {
+                    "configurable": {"thread_id": "t-budget-explicit"},
+                    "recursion_limit": 23,
+                    RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: True,
+                }
+            )
+
+        assert assembly.recursion_limit == 23
+        assert assembly.max_turns is None
+        assert assembly.descriptor is not None
+        assert assembly.descriptor.effective_policies["recursion_limit"] == 23
+        assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
+
+    def test_assembly_treats_a_direct_config_limit_as_explicit_override(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-direct"}, "recursion_limit": 31})
+
+        assert assembly.recursion_limit == 31
+        assert assembly.max_turns is None
+        assert not any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
+
+    @pytest.mark.parametrize("limit", [None, 0, -1, True, "100"])
+    def test_assembly_ignores_invalid_direct_recursion_limit(self, monkeypatch, limit):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-invalid"}, "recursion_limit": limit})
+
+        assert assembly.max_turns == app_config.lead_agent.max_turns
+        assert any(type(middleware).__name__ == "LeadAgentTurnLimitMiddleware" for middleware in assembly.graph["middleware"])
+        assert assembly.recursion_limit == resolve_recursion_limit(assembly.max_turns, assembly.graph["middleware"])
+
+    def test_assembly_uses_turn_budget_over_gateway_default_and_falls_back_when_disabled(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.lead_agent_config import LeadAgentConfig
+        from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.lead_agent = LeadAgentConfig(max_turns=2)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent(
+                {
+                    "configurable": {"thread_id": "t-budget-gateway-default"},
+                    "recursion_limit": 100,
+                    RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: False,
+                }
+            )
+
+        expected = resolve_recursion_limit(2, assembly.graph["middleware"])
+        assert assembly.recursion_limit == expected
+        assert expected != 100
+        assert assembly.max_turns == 2
+        assert assembly.descriptor is not None
+        assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+
+        app_config.lead_agent = LeadAgentConfig(max_turns=None)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            fallback = assemble_lead_agent(
+                {
+                    "configurable": {"thread_id": "t-budget-gateway-fallback"},
+                    "recursion_limit": 30,
+                    RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: False,
+                }
+            )
+
+        assert fallback.recursion_limit == 30
+        assert fallback.max_turns is None
+        assert fallback.descriptor is not None
+        assert fallback.descriptor.effective_policies["recursion_limit"] == 30
+
     def test_descriptor_subagent_policy_respects_custom_agent_allowed_subagents(self, monkeypatch):
         """Fixes #5205: custom agent assembly descriptor must restrict its
         subagents policy allowlist and runtime limits to allowed_subagents."""
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
-        from deerflow.config.agents_config import AgentConfig
+        from deerflow.config.agents_config import AgentConfig, AgentDefinition
         from deerflow.extensions import bind_agent_build_extensions
 
         self._isolate_from_the_ambient_config(monkeypatch)
         agent_config = AgentConfig(name="custom", allowed_subagents=["general-purpose"])
-        monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+        monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
 
         with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
             assembly = assemble_lead_agent(
@@ -337,6 +514,28 @@ class TestLeadAgentAssembly:
         self._isolate_from_the_ambient_config(monkeypatch)
         assembly = assemble_lead_agent({"configurable": {"thread_id": "t-3"}})
         assert assembly.descriptor is None
+        assert assembly.effective_model
+
+    def test_harness_guard_config_changes_assembled_lead_descriptor(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.harness_guard_config import HarnessGuardConfig
+        from deerflow.extensions import bind_agent_build_extensions
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        observer_extensions = self._extensions_with_an_agent_assembly_observer()
+
+        with bind_agent_build_extensions(observer_extensions):
+            baseline = assemble_lead_agent({"configurable": {"thread_id": "t-guard-base"}})
+
+        app_config.harness_guard = HarnessGuardConfig(write_verify_syntax=True, max_repeated_error_signatures=4)
+        with bind_agent_build_extensions(observer_extensions):
+            updated = assemble_lead_agent({"configurable": {"thread_id": "t-guard-updated"}})
+
+        guard_descriptor = next(mw for mw in updated.descriptor.middlewares if mw.name == "HarnessGuardMiddleware")
+        assert "probed" not in guard_descriptor.policy_parameters
+        assert guard_descriptor.policy_parameters["config"] == app_config.harness_guard.model_dump(mode="python")
+        assert guard_descriptor.policy_parameters["single_str_replace_syntax_check"]["source"] == "locked_snapshot"
+        assert baseline.descriptor.fingerprint != updated.descriptor.fingerprint
 
 
 class TestFactoryConsumersUnwrapTheGraph:
@@ -603,6 +802,29 @@ class TestModelParametersProjectEffectiveSettings:
         with_noop_override = self._build(model_config, model_overrides={"temperature": None})
         assert profile_only.fingerprint == with_noop_override.fingerprint
 
+    def test_native_reasoning_setting_is_projected_and_moves_the_fingerprint(self):
+        """``reasoning`` is a real provider kwarg for ChatOllama (bool or level string), so
+        flipping it changes requests and must change the fingerprint (PR #5780 review)."""
+        on = self._build(self._model_config(reasoning=True))
+        off = self._build(self._model_config(reasoning=False))
+        high = self._build(self._model_config(reasoning="high"))
+        assert on.fingerprint != off.fingerprint
+        assert on.fingerprint != high.fingerprint
+        assert on.model_parameters["reasoning"] is True
+        assert high.model_parameters["reasoning"] == "high"
+
+    def test_declared_reasoning_contract_is_projected_and_moves_the_fingerprint(self):
+        """A contract's dialect/history change the request payload, so they belong in the fingerprint."""
+
+        def contract(history):
+            return {"thinking": "optional", "dialect": "openai_extra_body", "history": history}
+
+        clear = self._build(self._model_config(reasoning=contract("clear")))
+        preserve = self._build(self._model_config(reasoning=contract("preserve")))
+        assert clear.fingerprint != preserve.fingerprint
+        assert clear.model_parameters["reasoning"]["history"] == "clear"
+        assert clear.model_parameters["reasoning"]["dialect"] == "openai_extra_body"
+
     def test_api_key_is_never_projected_and_never_moves_the_fingerprint(self):
         quiet = self._build(self._model_config(api_key="sk-aaaaaaaaaaaa"))
         loud = self._build(self._model_config(api_key="sk-bbbbbbbbbbbb"))
@@ -629,14 +851,14 @@ class TestCustomAgentModelSettingsReachTheDescriptor:
     def test_temperature_override_on_a_custom_agent_changes_the_fingerprint(self, monkeypatch):
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent
-        from deerflow.config.agents_config import AgentConfig, AgentModelSettings
+        from deerflow.config.agents_config import AgentConfig, AgentDefinition, AgentModelSettings
         from deerflow.extensions import bind_agent_build_extensions
 
         TestLeadAgentAssembly._isolate_from_the_ambient_config(monkeypatch)
 
         def assemble(temperature):
             agent_config = AgentConfig(name="custom", model_settings=AgentModelSettings(temperature=temperature))
-            monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, user_id=None: agent_config)
+            monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, user_id=None: AgentDefinition(agent_config))
             with bind_agent_build_extensions(TestLeadAgentAssembly._extensions_with_an_agent_assembly_observer()):
                 return assemble_lead_agent({"configurable": {"thread_id": "t-model-settings", "agent_name": "custom"}})
 
@@ -653,6 +875,7 @@ class TestCustomAgentModelSettingsReachTheDescriptor:
         TestLeadAgentAssembly._isolate_from_the_ambient_config(monkeypatch)
         with bind_agent_build_extensions(TestLeadAgentAssembly._extensions_with_an_agent_assembly_observer()):
             assembly = assemble_lead_agent({"configurable": {"thread_id": "t-bootstrap", "is_bootstrap": True}})
+        assert assembly.graph["context_schema"] is dict
         assert "temperature" not in assembly.descriptor.model_parameters
 
 
@@ -662,7 +885,7 @@ class TestSkillCatalogHashesContent:
     allowed-tools are untouched."""
 
     @staticmethod
-    def _skill(skill_dir: Path, *, required_secrets=(), secrets_autonomous=True):
+    def _skill(skill_dir: Path, *, allowed_tools=None, required_secrets=(), secrets_autonomous=True):
         from deerflow.skills.types import Skill, SkillCategory
 
         skill_file = skill_dir / "SKILL.md"
@@ -674,6 +897,7 @@ class TestSkillCatalogHashesContent:
             skill_file=skill_file,
             relative_path=Path(skill_dir.name),
             category=SkillCategory.CUSTOM,
+            allowed_tools=allowed_tools,
             required_secrets=required_secrets,
             secrets_autonomous=secrets_autonomous,
         )
@@ -712,12 +936,45 @@ class TestSkillCatalogHashesContent:
         assert before.fingerprint != after.fingerprint
         assert before.enabled_skills == after.enabled_skills  # the catalog's visible identity is unchanged
 
+    def test_a_bom_does_not_change_the_fingerprint(self, tmp_path):
+        """A BOM is the editor's, not the skill's.
+
+        ``_skill_content_hash`` digests the body ``SkillActivationMiddleware``
+        injects — its docstring says so and points at ``_read_skill_content`` —
+        and the middleware reads that file ``utf-8-sig``. The two must therefore
+        agree for a SKILL.md a Windows editor saved with a BOM, or the descriptor
+        would fingerprint content the agent never receives.
+        """
+        skill_dir = tmp_path / "my-skill"
+        skill_dir.mkdir()
+        skill = self._skill(skill_dir)
+        body = "---\nname: my-skill\n---\nSame instructions.\n"
+
+        (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
+        without_bom = self._build([skill])
+
+        (skill_dir / "SKILL.md").write_text("\ufeff" + body, encoding="utf-8")
+        with_bom = self._build([skill])
+
+        assert with_bom.fingerprint == without_bom.fingerprint
+
     def test_required_secrets_flag_changes_the_fingerprint(self):
         from deerflow.skills.types import SecretRequirement
 
         no_secrets = self._skill(Path("/nonexistent/skill-a"))
         with_secret = self._skill(Path("/nonexistent/skill-b"), required_secrets=(SecretRequirement(name="API_KEY"),))
         assert self._build([no_secrets]).fingerprint != self._build([with_secret]).fingerprint
+
+    def test_allowed_tools_declaration_states_have_distinct_fingerprints(self, tmp_path):
+        descriptors = [self._build([self._skill(tmp_path, allowed_tools=allowed_tools)]) for allowed_tools in (None, (), ("bash",))]
+
+        assert len({descriptor.fingerprint for descriptor in descriptors}) == 3
+
+    def test_allowed_tools_order_does_not_change_the_fingerprint(self, tmp_path):
+        before = self._build([self._skill(tmp_path, allowed_tools=("bash", "read_file"))])
+        reordered = self._build([self._skill(tmp_path, allowed_tools=("read_file", "bash"))])
+
+        assert before.fingerprint == reordered.fingerprint
 
     def test_a_missing_skill_file_is_undescribable_not_fatal(self, tmp_path):
         skill = self._skill(tmp_path / "missing-skill")
@@ -804,3 +1061,219 @@ class TestProjectDocumentToolRegistration:
         )
         tool_names = {getattr(tool, "name", None) for tool in assembly.graph["tools"]}
         assert {"list_project_documents", "read_project_document"} <= tool_names
+
+
+@pytest.mark.parametrize("section", ["metadata", "configurable"])
+def test_coordination_turns_limit_nested_dispatch_tools(monkeypatch, section):
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow import coordination_runtime
+    from deerflow.agents.lead_agent.agent import assemble_lead_agent
+    from deerflow.subagents import batch_runtime
+
+    app_config = TestLeadAgentAssembly._isolate_from_the_ambient_config(monkeypatch)
+    monkeypatch.setattr(coordination_runtime, "_runtime", object())
+    monkeypatch.setattr(batch_runtime, "_submitter", object())
+
+    def assemble(thread_id, origin=None, *, worker=False):
+        config = {
+            "configurable": {"thread_id": thread_id, "subagent_enabled": True, coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY: True},
+            "context": {AGENT_RUNS_CONTEXT_KEY: object()},
+        }
+        if worker:
+            config["context"][coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY] = True
+        if origin is not None:
+            config.setdefault(section, {})["deerflow_origin"] = {"kind": origin}
+        graph = assemble_lead_agent(config, app_config=app_config).graph
+        return {tool.name for tool in graph["tools"]}, graph["system_prompt"]
+
+    ordinary, _ = assemble("coord-worker-meeting")
+    batch_tools = {"batch_task", "batch_status", "cancel_batch", "read_batch_result"}
+    worker_tools = {"start_background_task", "send_task_followup", "get_background_task", "cancel_background_task"}
+    assert {"task", *batch_tools, *worker_tools} <= ordinary
+
+    worker, prompt = assemble("coord-worker-example", worker=True)
+    assert "task" in worker
+    assert not worker & (worker_tools | batch_tools)
+    assert "batch_task" not in prompt
+
+    wakeup, prompt = assemble("parent", "coordination_wakeup")
+    assert not wakeup & {"task", *batch_tools, *worker_tools}
+    assert "batch_task" not in prompt
+
+
+class TestLeadAgentTurnLimitMiddleware:
+    @staticmethod
+    def _chain(max_turns: int):
+        from langchain.agents.middleware import AgentMiddleware
+
+        from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
+
+        class ExitHook(AgentMiddleware):
+            def __init__(self):
+                super().__init__()
+                self.exits = 0
+
+            def after_agent(self, state, runtime):
+                self.exits += 1
+                return None
+
+        hook = ExitHook()
+        return [LeadAgentTurnLimitMiddleware(max_turns), hook], hook
+
+    @staticmethod
+    def _agent(chain, model, tools):
+        from langchain.agents import create_agent
+
+        from deerflow.agents.thread_state import get_thread_state_schema
+
+        return create_agent(
+            model=model,
+            tools=tools,
+            middleware=chain,
+            state_schema=get_thread_state_schema("full"),
+            context_schema=dict,
+            checkpointer=False,
+        )
+
+    def test_looping_model_stops_before_a_model_call_beyond_max_turns(self):
+        import pytest
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_core.tools import tool
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        class LoopingModel(BaseChatModel):
+            calls: int = 0
+
+            @property
+            def _llm_type(self) -> str:
+                return "looping"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.calls += 1
+                message = AIMessage(content="", tool_calls=[{"name": "ping", "args": {}, "id": f"call-{self.calls}"}])
+                return ChatResult(generations=[ChatGeneration(message=message)])
+
+        tool_calls = []
+
+        @tool
+        def ping() -> str:
+            """Return pong."""
+            tool_calls.append(True)
+            return "pong"
+
+        chain, _ = self._chain(1)
+        model = LoopingModel()
+        agent = self._agent(chain, model, [ping])
+
+        with pytest.raises(GraphRecursionError, match="turn budget"):
+            agent.invoke({"messages": [("user", "go")]}, {"recursion_limit": resolve_recursion_limit(1, chain)})
+
+        assert model.calls == 1
+        assert len(tool_calls) == 1
+
+    def test_final_response_still_runs_exit_hooks_at_the_turn_limit(self):
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_core.tools import tool
+
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        class FinalModel(BaseChatModel):
+            calls: int = 0
+
+            @property
+            def _llm_type(self) -> str:
+                return "final"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.calls += 1
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+        @tool
+        def ping() -> str:
+            """Return pong."""
+            return "pong"
+
+        chain, hook = self._chain(1)
+        model = FinalModel()
+        agent = self._agent(chain, model, [ping])
+
+        result = agent.invoke({"messages": [("user", "go")]}, {"recursion_limit": resolve_recursion_limit(1, chain)})
+
+        assert model.calls == 1
+        assert hook.exits == 1
+        assert result["messages"][-1].content == "done"
+
+    def test_run_scoped_record_carries_the_budget_across_invocations(self):
+        import pytest
+        from langchain.agents import create_agent
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.errors import GraphRecursionError
+
+        from deerflow.agents.thread_state import get_thread_state_schema
+        from deerflow.runtime.context_keys import LEAD_TURN_BUDGET_CONTEXT_KEY
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        class FinalModel(BaseChatModel):
+            calls: int = 0
+
+            @property
+            def _llm_type(self) -> str:
+                return "final"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.calls += 1
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+        chain, _ = self._chain(1)
+        model = FinalModel()
+        agent = create_agent(model=model, tools=[], middleware=chain, state_schema=get_thread_state_schema("full"), context_schema=dict, checkpointer=InMemorySaver())
+
+        # The worker installs one record per run; every graph invocation of that run shares it.
+        config = {"configurable": {"thread_id": "t-shared-budget"}, "recursion_limit": resolve_recursion_limit(1, chain)}
+        run_context = {LEAD_TURN_BUDGET_CONTEXT_KEY: {"used": 0}}
+        agent.invoke({"messages": [("user", "go")]}, config, context=run_context)
+        assert model.calls == 1
+
+        # A Goal continuation of the same run is refused before its model call.
+        with pytest.raises(GraphRecursionError, match="turn budget"):
+            agent.invoke({"messages": [("user", "Continue")]}, config, context=run_context)
+        assert model.calls == 1
+
+        # A new run brings its own record and with it a fresh budget.
+        agent.invoke({"messages": [("user", "go again")]}, config, context={LEAD_TURN_BUDGET_CONTEXT_KEY: {"used": 0}})
+        assert model.calls == 2
+
+    def test_inheritable_recursion_limit_forwards_only_a_caller_supplied_limit(self):
+        from types import SimpleNamespace
+
+        from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
+        from deerflow.runtime.context_keys import LEAD_TURN_BUDGET_CONTEXT_KEY
+
+        def runtime(config, context):
+            return SimpleNamespace(config=config, context=context)
+
+        # An explicit request limit and the raw fallback are inherited as before.
+        assert inheritable_recursion_limit(runtime({"recursion_limit": 1000}, {})) == {"recursion_limit": 1000}
+        assert inheritable_recursion_limit(runtime({"recursion_limit": 100}, {"thread_id": "t"})) == {"recursion_limit": 100}
+        assert inheritable_recursion_limit(runtime({}, {})) == {}
+        # A budget derived from lead_agent.max_turns belongs to this run's own chain.
+        assert inheritable_recursion_limit(runtime({"recursion_limit": 810}, {LEAD_TURN_BUDGET_CONTEXT_KEY: {"used": 3}})) == {}

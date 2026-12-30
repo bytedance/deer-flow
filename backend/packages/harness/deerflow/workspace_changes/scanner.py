@@ -3,11 +3,13 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
+import tempfile
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, getincrementaldecoder
 from pathlib import Path
 
 from deerflow.constants import BROWSER_FRAMES_DIRNAME, MCP_INTERNAL_DIRNAME, TOOL_RESULTS_DIRNAME
 
+from .diff import _diff_unavailable_reason, _same_file
 from .types import (
     DiffUnavailableReason,
     FileSnapshot,
@@ -113,6 +115,7 @@ def scan_workspace_roots(
     limits: WorkspaceChangeLimits | None = None,
     include_text: bool = True,
     text_paths: set[str] | None = None,
+    changed_since: WorkspaceSnapshot | None = None,
     text_cache_dir: Path | None = None,
     extra_excluded_dir_names: frozenset[str] | None = None,
 ) -> WorkspaceSnapshot:
@@ -136,7 +139,7 @@ def scan_workspace_roots(
             continue
 
         for dirpath, dirnames, filenames in os.walk(root.host_path, followlinks=False):
-            dirnames[:] = [dirname for dirname in dirnames if dirname not in excluded_dir_names and not (Path(dirpath) / dirname).is_symlink()]
+            dirnames[:] = [dirname for dirname in sorted(dirnames) if dirname not in excluded_dir_names and not (Path(dirpath) / dirname).is_symlink()]
             for filename in sorted(filenames):
                 if scanned >= resolved_limits.max_scanned_files:
                     truncated = True
@@ -167,6 +170,7 @@ def scan_workspace_roots(
                     limits=resolved_limits,
                     include_text=include_text,
                     text_paths=text_paths,
+                    changed_since=changed_since,
                     text_cache_dir=cache_dir,
                 )
                 if snapshot is not None:
@@ -187,6 +191,7 @@ def _snapshot_file(
     limits: WorkspaceChangeLimits,
     include_text: bool,
     text_paths: set[str] | None,
+    changed_since: WorkspaceSnapshot | None,
     text_cache_dir: Path | None,
 ) -> FileSnapshot | None:
     try:
@@ -218,20 +223,30 @@ def _snapshot_file(
         return None
 
     binary = host_file.suffix.lower() in BINARY_EXTENSIONS or _looks_binary(sample)
-    sha256 = _sha256_file(host_file) if size <= limits.max_file_bytes_for_diff else None
-    text: str | None = None
-    text_path: str | None = None
+    try:
+        sha256 = _sha256_file(host_file) if size <= limits.max_file_bytes_for_diff else None
+    except FileNotFoundError:
+        return None
     reason: DiffUnavailableReason | None = None
-
-    should_include_text = include_text and (text_paths is None or virtual_path in text_paths)
-
     if binary:
         reason = "binary"
     elif size > limits.max_file_bytes_for_diff:
         reason = "large"
-    elif not should_include_text:
-        text = None
-    else:
+    metadata = FileSnapshot(
+        path=virtual_path,
+        root=root.name,
+        size=size,
+        mtime_ns=mtime_ns,
+        sha256=sha256,
+        binary=binary,
+        sensitive=sensitive,
+        content_unavailable_reason=reason,
+    )
+    text: str | None = None
+    text_path: str | None = None
+    should_include_text = include_text and reason is None and (text_paths is None or virtual_path in text_paths or (changed_since is not None and _changed_since_needs_text(changed_since, metadata)))
+
+    if should_include_text:
         try:
             raw = host_file.read_bytes()
         except OSError:
@@ -257,6 +272,19 @@ def _snapshot_file(
         text_path=text_path,
         content_unavailable_reason=reason,
     )
+
+
+def _changed_since_needs_text(before: WorkspaceSnapshot, after_file: FileSnapshot) -> bool:
+    # Match get_changed_paths and diff eligibility: paths absent from a
+    # truncated baseline are not proven changed, and a diff-unavailable reason
+    # on either side means the diff will not read this file's text.
+    before_file = before.files.get(after_file.path)
+    if before_file is None:
+        if before.truncated:
+            return False
+    elif _same_file(before_file, after_file):
+        return False
+    return _diff_unavailable_reason(before_file, after_file) is None
 
 
 def _normalize_symlink_target(target: str) -> str:
@@ -323,10 +351,35 @@ def _snapshot_symlink(root: WorkspaceRoot, host_file: Path) -> FileSnapshot | No
     )
 
 
+def _publish_text_atomically(path: Path, content: str) -> None:
+    """Publish text through a temporary file so a partial write cannot survive.
+
+    ``newline="\\n"`` keeps the publication byte-exact on every host: the
+    default text-mode translation would rewrite a decoded CRLF snapshot's
+    ``\\n`` characters into ``os.linesep`` on Windows, turning ``\\r\\n``
+    content into ``\\r\\r\\n`` bytes that every later reader serves verbatim
+    as the file's text.
+    """
+    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _cache_text_file(text: str, virtual_path: str, cache_dir: Path) -> Path:
+    """Cache decoded text atomically; the caller serves this path as file content."""
     cache_name = hashlib.sha256(virtual_path.encode("utf-8")).hexdigest()
     target = cache_dir / cache_name
-    target.write_text(text, encoding="utf-8")
+    _publish_text_atomically(target, text)
     return target
 
 

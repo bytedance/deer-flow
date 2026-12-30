@@ -16,9 +16,14 @@ import asyncio
 from types import SimpleNamespace
 from uuid import UUID
 
+import anyio
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.store.memory import InMemoryStore
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.gateway.auth.models import User
@@ -26,9 +31,16 @@ from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION
 from app.gateway.authz import AuthContext, Permissions
 from app.gateway.internal_auth import INTERNAL_OWNER_USER_ID_HEADER_NAME, get_internal_user
 from app.gateway.routers import thread_runs
+from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+from deerflow.persistence.run.sql import RunRepository
+from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.store.memory import MemoryRunStore
+from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.workspace_changes.types import WORKSPACE_CHANGES_EVENT_TYPE
 
 THREAD_ID = "thread-scope"
 BROWSER_USER_ID = UUID("00000000-0000-0000-0000-00000000000a")
@@ -47,7 +59,11 @@ _STUB_PERMISSIONS: list[str] = [
 
 
 class _ScopeAuthMiddleware(BaseHTTPMiddleware):
-    """Stamp the same state trio production ``AuthMiddleware`` stamps."""
+    """Stamp the state trio and user ContextVar production ``AuthMiddleware`` sets.
+
+    The ContextVar is what ``user_id=AUTO`` repository reads resolve against,
+    so SQL-backed stores see the same identity they would in the Gateway.
+    """
 
     def __init__(self, app, *, user, auth_source: str) -> None:
         super().__init__(app)
@@ -58,14 +74,25 @@ class _ScopeAuthMiddleware(BaseHTTPMiddleware):
         request.state.user = self._user
         request.state.auth_source = self._auth_source
         request.state.auth = AuthContext(user=self._user, permissions=list(_STUB_PERMISSIONS))
-        return await call_next(request)
+        token = set_current_user(self._user)
+        try:
+            return await call_next(request)
+        finally:
+            reset_current_user(token)
 
 
 class _PermissiveThreadStore:
-    """Stands in for the thread store behind ``owner_check=True``."""
+    """Stands in for the thread store behind ``owner_check=True``.
+
+    The existing scope tests exercise the established-ownership path, so
+    ``get`` reports an existing, owner-established meta row.
+    """
 
     async def check_access(self, _thread_id: str, _user_id: str, *, require_existing: bool = False) -> bool:
         return True
+
+    async def get(self, _thread_id: str, *, user_id: str | None | object = None) -> dict | None:
+        return {"thread_id": THREAD_ID, "user_id": "established-owner"}
 
 
 class _RecordingRunStore(MemoryRunStore):
@@ -81,6 +108,8 @@ class _RecordingRunStore(MemoryRunStore):
         super().__init__()
         self.list_by_thread_user_ids: list[str | None] = []
         self.get_user_ids: list[str | None] = []
+        self.successful_regenerate_user_ids: list[str | None] = []
+        self.edit_visibility_user_ids: list[str | None] = []
 
     async def list_by_thread(self, thread_id, *, user_id=None, **kwargs):
         self.list_by_thread_user_ids.append(user_id)
@@ -89,6 +118,14 @@ class _RecordingRunStore(MemoryRunStore):
     async def get(self, run_id, *, user_id=None, **kwargs):
         self.get_user_ids.append(user_id)
         return await super().get(run_id, user_id=user_id, **kwargs)
+
+    async def list_successful_regenerate_sources(self, thread_id, *, user_id=None):
+        self.successful_regenerate_user_ids.append(user_id)
+        return await super().list_successful_regenerate_sources(thread_id, user_id=user_id)
+
+    async def list_edit_regenerate_runs(self, thread_id, *, user_id=None):
+        self.edit_visibility_user_ids.append(user_id)
+        return await super().list_edit_regenerate_runs(thread_id, user_id=user_id)
 
 
 class _RecordingFeedbackRepo:
@@ -141,10 +178,12 @@ def _make_app(
     run_store: MemoryRunStore,
     event_store: MemoryRunEventStore | None = None,
     feedback_repo: _RecordingFeedbackRepo | None = None,
+    thread_store=None,
 ) -> TestClient:
     app = FastAPI()
     app.add_middleware(_ScopeAuthMiddleware, user=user, auth_source=auth_source)
-    app.state.thread_store = _PermissiveThreadStore()
+    app.state.thread_store = thread_store if thread_store is not None else _PermissiveThreadStore()
+    app.state.run_store = run_store
     app.state.run_manager = RunManager(store=run_store)
     if event_store is not None:
         app.state.run_event_store = event_store
@@ -319,16 +358,295 @@ def test_browser_session_messages_keep_per_user_filter(mixed_owner_store: Memory
 
 
 # ---------------------------------------------------------------------------
+# owner isolation on threads without established metadata (#5448 review P1)
+# ---------------------------------------------------------------------------
+
+
+def test_missing_thread_meta_keeps_owner_isolation_for_internal_callers() -> None:
+    """owner_check also authorizes missing-meta (legacy shared) threads.
+
+    There, unfiltered reads would expose other users' persisted runs to the
+    acting owner's internal caller, so the raw trusted owner stays the filter
+    — the exact value ``start_run`` stamps on run rows (#5448 review P1).
+    """
+    thread_store = MemoryThreadMetaStore(InMemoryStore())  # no metadata row at all
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-other-user", user_id=str(BROWSER_USER_ID), status="success")
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        listed = client.get(
+            f"/api/threads/{THREAD_ID}/runs",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+        page = client.get(
+            f"/api/threads/{THREAD_ID}/runs/page",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+        single = client.get(
+            f"/api/threads/{THREAD_ID}/runs/run-other-user",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+
+    assert listed.status_code == 200
+    assert listed.json() == []
+    assert page.status_code == 200
+    assert page.json()["data"] == []
+    assert single.status_code == 404
+    # The acting owner's own raw-stamped runs remain visible: seed one and
+    # confirm it comes back through the same endpoints.
+    owned_store = _RecordingRunStore()
+    _seed_run(owned_store, "run-own-owner-stamp", user_id=OWNER_RAW, status="success")
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=owned_store,
+        thread_store=thread_store,
+    )
+    with client:
+        own = client.get(
+            f"/api/threads/{THREAD_ID}/runs/run-own-owner-stamp",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+    assert own.status_code == 200
+    assert own.json()["run_id"] == "run-own-owner-stamp"
+
+
+def test_null_owner_thread_meta_keeps_owner_isolation_for_internal_callers() -> None:
+    """NULL-owner meta rows (shared/pre-auth data) isolate by raw owner too."""
+    thread_store = MemoryThreadMetaStore(InMemoryStore())
+    asyncio.run(
+        thread_store.create(
+            THREAD_ID,
+            assistant_id=None,
+            user_id=None,  # shared / pre-auth: meta row exists with NULL owner
+        )
+    )
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-other-user", user_id=str(BROWSER_USER_ID), status="success")
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        listed = client.get(
+            f"/api/threads/{THREAD_ID}/runs",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+        single = client.get(
+            f"/api/threads/{THREAD_ID}/runs/run-other-user",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+
+    assert listed.status_code == 200
+    assert listed.json() == []
+    assert single.status_code == 404
+
+
+def test_established_ownership_still_reads_thread_runs_unfiltered(mixed_owner_store: MemoryRunStore) -> None:
+    """Established meta ownership keeps the #5437 unfiltered-read behavior."""
+    thread_store = MemoryThreadMetaStore(InMemoryStore())
+    asyncio.run(thread_store.create(THREAD_ID, assistant_id=None, user_id=OWNER_RAW))
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, RUN_OWNER, user_id=OWNER_RAW, status="success")
+    _seed_run(run_store, "run-legacy-default", user_id="default", status="success")
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        response = client.get(
+            f"/api/threads/{THREAD_ID}/runs",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+
+    assert response.status_code == 200
+    assert {row["run_id"] for row in response.json()} == {RUN_OWNER, "run-legacy-default"}
+
+
+def test_ownerless_internal_caller_default_filter_on_missing_meta() -> None:
+    """Without an owner header the synthetic "default" identity is the filter.
+
+    Pins the owner-less fallback branch of ``_run_scope_user_id``: a run
+    stamped with another owner's raw id stays hidden on missing-meta threads.
+    """
+    thread_store = MemoryThreadMetaStore(InMemoryStore())  # no meta row
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+
+    client = _make_app(
+        user=_internal_user(None),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        response = client.get(f"/api/threads/{THREAD_ID}/runs")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_subresource_reads_stay_owner_isolated_without_meta() -> None:
+    """Run-scoped sub-resources must respect the acting owner's stamp.
+
+    These reads query by ``(thread_id, run_id)`` with no per-user filter of
+    their own; on missing-meta threads an internal caller acting for owner A
+    could otherwise read owner B's run content by id (#5448 review P1
+    follow-up).
+    """
+    thread_store = MemoryThreadMetaStore(InMemoryStore())  # no meta row
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+    event_store = MemoryRunEventStore()
+    _seed_message(event_store, "run-owner-777", "msg-owner-run")
+
+    stranger_headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: "feishu:owner-999"}
+    owner_headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW}
+    base = f"/api/threads/{THREAD_ID}/runs/run-owner-777"
+
+    stranger = _make_app(
+        user=_internal_user("feishu:owner-999"),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        event_store=event_store,
+        thread_store=thread_store,
+    )
+    owner_client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        event_store=event_store,
+        thread_store=thread_store,
+    )
+
+    with stranger:
+        assert stranger.get(base + "/messages", headers=stranger_headers).status_code == 404
+        assert stranger.get(base + "/events", headers=stranger_headers).status_code == 404
+        assert stranger.get(base + "/events", headers=stranger_headers, params={"dispatch_message_id": "msg-owner-run"}).status_code == 404
+        assert stranger.get(base + "/workspace-changes", headers=stranger_headers).status_code == 404
+        assert stranger.get(base + "/join", headers=stranger_headers).status_code == 404
+
+    with owner_client:
+        messages = owner_client.get(base + "/messages", headers=owner_headers)
+        events = owner_client.get(base + "/events", headers=owner_headers)
+
+    assert messages.status_code == 200
+    assert [row["content"]["id"] for row in messages.json()["data"]] == ["msg-owner-run"]
+    assert events.status_code == 200
+    assert any(event.get("run_id") == "run-owner-777" for event in events.json())
+
+
+def test_null_owner_thread_gates_cancel_and_archive_for_internal_callers() -> None:
+    """NULL-owner meta rows gate POST /cancel and the archive pair too.
+
+    The round-2 findings: cancel resolved runs unscoped (an interrupt-vs-join
+    inconsistency) and the archive manifest leaked the other owner's
+    delivered-file count plus a 200-vs-409 delivery oracle on shared threads.
+    """
+    thread_store = MemoryThreadMetaStore(InMemoryStore())
+    asyncio.run(thread_store.create(THREAD_ID, assistant_id=None, user_id=None))
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+    event_store = MemoryRunEventStore()
+
+    stranger_headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: "feishu:owner-999"}
+    stranger = _make_app(
+        user=_internal_user("feishu:owner-999"),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        event_store=event_store,
+        thread_store=thread_store,
+    )
+
+    with stranger:
+        cancel = stranger.post(
+            f"/api/threads/{THREAD_ID}/runs/run-owner-777/cancel?action=interrupt",
+            headers=stranger_headers,
+        )
+        manifest = stranger.get(
+            f"/api/threads/{THREAD_ID}/runs/run-owner-777/artifacts/archive",
+            headers=stranger_headers,
+        )
+        archive = stranger.post(
+            f"/api/threads/{THREAD_ID}/runs/run-owner-777/artifacts/archive",
+            headers=stranger_headers,
+        )
+
+    assert cancel.status_code == 404
+    assert manifest.status_code == 404
+    assert archive.status_code == 404
+
+
+def test_null_owner_thread_matching_owner_cancels_and_reads_manifest() -> None:
+    """The acting owner keeps cancel and archive access on shared threads."""
+    thread_store = MemoryThreadMetaStore(InMemoryStore())
+    asyncio.run(thread_store.create(THREAD_ID, assistant_id=None, user_id=None))
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+    event_store = MemoryRunEventStore()
+    asyncio.run(
+        event_store.put(
+            thread_id=THREAD_ID,
+            run_id="run-owner-777",
+            event_type="run.delivery",
+            category="outputs",
+            content={"presented": 2, "by_tool": {"present_files": ["/mnt/user-data/outputs/a.txt", "/mnt/user-data/outputs/b.txt"]}},
+        )
+    )
+
+    owner_client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        event_store=event_store,
+        thread_store=thread_store,
+    )
+
+    with owner_client:
+        manifest = owner_client.get(
+            f"/api/threads/{THREAD_ID}/runs/run-owner-777/artifacts/archive",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+        cancel = owner_client.post(
+            f"/api/threads/{THREAD_ID}/runs/run-owner-777/cancel?action=interrupt",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+
+    assert manifest.status_code == 200
+    assert manifest.json() == {"file_count": 2}
+    # A terminal run cannot be cancelled again: the acting owner reaches the
+    # real conflict path instead of a 404 anti-enumeration answer.
+    assert cancel.status_code == 409
+
+
 # edit/regenerate helper fallback paths (#5482)
 # ---------------------------------------------------------------------------
 
 
-def _helper_request(*, user, auth_source: str, run_store, event_store):
-    """Minimal Request stand-in: the helpers only touch state and app.state."""
+def _helper_request(*, user, auth_source: str, run_store, event_store, owner_header: str | None = None):
+    """Minimal Request stand-in: the helpers touch state, app.state and headers."""
     app_state = SimpleNamespace(run_manager=RunManager(store=run_store), run_event_store=event_store)
+    headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: owner_header} if owner_header else {}
     return SimpleNamespace(
         state=SimpleNamespace(user=user, auth_source=auth_source),
         app=SimpleNamespace(state=app_state),
+        headers=headers,
     )
 
 
@@ -342,23 +660,22 @@ def test_helper_fallback_paths_resolve_internal_caller_runs() -> None:
         auth_source=AUTH_SOURCE_INTERNAL,
         run_store=store,
         event_store=MemoryRunEventStore(),
+        owner_header=OWNER_RAW,
     )
 
     # The owner-stamped interrupted run resolves through the raw owner stamp.
     interrupted = asyncio.run(thread_runs._find_interrupted_target_run_id(THREAD_ID, {"additional_kwargs": {"run_id": RUN_OWNER}}, request))
     assert interrupted == RUN_OWNER
-    assert store.get_user_ids[-1] is None
+    assert store.get_user_ids[-1] == OWNER_RAW
 
-    # An interrupted run is not an editable source run, but the lookup itself
-    # must have reached it (409 for status, not for a missing record).
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(thread_runs._require_successful_source_run(THREAD_ID, RUN_OWNER, request))
-    assert exc.value.status_code == 409
-    assert "successful" in exc.value.detail
-    assert store.get_user_ids[-1] is None
+    # Terminal runs (including interrupted ones) resolve through the raw owner stamp.
+    record = asyncio.run(thread_runs._require_terminal_source_run(THREAD_ID, RUN_OWNER, request))
+    assert record.run_id == RUN_OWNER
+    assert store.get_user_ids[-1] == OWNER_RAW
 
     # Fallback scan without any event-store or kwargs anchors still scans the
-    # authorized thread unfiltered (and 409s on the miss).
+    # authorized thread through the acting owner's raw-stamp scope (and 409s
+    # on the miss).
     with pytest.raises(HTTPException) as exc2:
         asyncio.run(
             thread_runs._find_target_run_id(
@@ -370,7 +687,7 @@ def test_helper_fallback_paths_resolve_internal_caller_runs() -> None:
             )
         )
     assert exc2.value.status_code == 409
-    assert store.list_by_thread_user_ids and store.list_by_thread_user_ids[-1] is None
+    assert store.list_by_thread_user_ids and store.list_by_thread_user_ids[-1] == OWNER_RAW
 
 
 def test_helper_fallback_paths_keep_per_user_filter_for_browser_sessions() -> None:
@@ -389,10 +706,365 @@ def test_helper_fallback_paths_keep_per_user_filter_for_browser_sessions() -> No
     assert asyncio.run(thread_runs._find_interrupted_target_run_id(THREAD_ID, {"additional_kwargs": {"run_id": RUN_OWNER}}, request)) is None
     assert store.get_user_ids[-1] == str(BROWSER_USER_ID)
 
-    # Their own successful run still resolves, and a cross-user one 409s.
-    record = asyncio.run(thread_runs._require_successful_source_run(THREAD_ID, RUN_BROWSER, request))
+    # Their own terminal run still resolves, and a cross-user one 409s.
+    record = asyncio.run(thread_runs._require_terminal_source_run(THREAD_ID, RUN_BROWSER, request))
     assert record.run_id == RUN_BROWSER
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(thread_runs._require_successful_source_run(THREAD_ID, RUN_OWNER, request))
+        asyncio.run(thread_runs._require_terminal_source_run(THREAD_ID, RUN_OWNER, request))
     assert exc.value.status_code == 409
     assert store.get_user_ids[-1] == str(BROWSER_USER_ID)
+
+
+def test_token_usage_isolated_without_meta_for_internal_callers() -> None:
+    """Token-usage aggregate honors the acting owner's raw stamp (#5484 r4)."""
+    thread_store = MemoryThreadMetaStore(InMemoryStore())  # no meta row
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+    _seed_run(run_store, "run-other-user", user_id=str(BROWSER_USER_ID), status="success")
+    run_store._runs["run-owner-777"]["token_usage_by_model"] = {"gpt-x": {"total_tokens": 111}}
+    run_store._runs["run-owner-777"]["total_tokens"] = 111
+    run_store._runs["run-other-user"]["token_usage_by_model"] = {"gpt-x": {"total_tokens": 999}}
+    run_store._runs["run-other-user"]["total_tokens"] = 999
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        response = client.get(
+            f"/api/threads/{THREAD_ID}/token-usage",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_tokens"] == 111
+    assert body["total_runs"] == 1
+
+
+def test_token_usage_narrowed_for_browser_sessions_without_meta() -> None:
+    """Browser sessions on shared threads see only their own spend too."""
+    thread_store = MemoryThreadMetaStore(InMemoryStore())  # no meta row
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+    _seed_run(run_store, "run-browser", user_id=str(BROWSER_USER_ID), status="success")
+    run_store._runs["run-owner-777"]["token_usage_by_model"] = {"gpt-x": {"total_tokens": 111}}
+    run_store._runs["run-owner-777"]["total_tokens"] = 111
+    run_store._runs["run-browser"]["token_usage_by_model"] = {"gpt-x": {"total_tokens": 222}}
+    run_store._runs["run-browser"]["total_tokens"] = 222
+
+    client = _make_app(
+        user=_browser_user(),
+        auth_source=AUTH_SOURCE_SESSION,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        response = client.get(f"/api/threads/{THREAD_ID}/token-usage")
+
+    assert response.status_code == 200
+    assert response.json()["total_tokens"] == 222
+
+
+def test_token_usage_unfiltered_on_established_ownership_for_internal_callers() -> None:
+    """Established meta ownership keeps the unfiltered aggregate.
+
+    Pins the other half of the scoping contract: on an established thread the
+    internal caller's aggregate folds runs stamped by different identities
+    (the store must receive ``user_id=None``), mirroring
+    ``test_established_ownership_still_reads_thread_runs_unfiltered``.
+    """
+    thread_store = MemoryThreadMetaStore(InMemoryStore())
+    asyncio.run(thread_store.create(THREAD_ID, assistant_id=None, user_id=OWNER_RAW))
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, "run-owner-777", user_id=OWNER_RAW, status="success")
+    _seed_run(run_store, "run-legacy-default", user_id="default", status="success")
+    run_store._runs["run-owner-777"]["token_usage_by_model"] = {"gpt-x": {"total_tokens": 111}}
+    run_store._runs["run-owner-777"]["total_tokens"] = 111
+    run_store._runs["run-legacy-default"]["token_usage_by_model"] = {"gpt-x": {"total_tokens": 55}}
+    run_store._runs["run-legacy-default"]["total_tokens"] = 55
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        thread_store=thread_store,
+    )
+
+    with client:
+        response = client.get(
+            f"/api/threads/{THREAD_ID}/token-usage",
+            headers={INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_tokens"] == 166  # both stamps fold when ownership is established
+
+
+# ---------------------------------------------------------------------------
+# SQL-backed run-event reads
+# ---------------------------------------------------------------------------
+#
+# ``MemoryRunEventStore`` ignores ``user_id``, so the identity mismatch only
+# surfaces on the SQL store: ``start_run`` stamps run-event rows with the raw
+# trusted owner, while an ``AUTO`` read filters by the internal user's
+# ``make_safe_user_id``-normalized id and matches nothing.
+
+
+@pytest.fixture()
+def db_event_store(tmp_path):
+    async def _init() -> DbRunEventStore:
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'run_events.db'}", sqlite_dir=str(tmp_path))
+        return DbRunEventStore(get_session_factory())
+
+    yield anyio.run(_init)
+    anyio.run(close_engine)
+
+
+def _as_owner(owner: str, write) -> None:
+    """Run ``write`` under ``owner``'s user context, as ``start_run`` does."""
+
+    async def _run() -> None:
+        token = set_current_user(SimpleNamespace(id=owner))
+        try:
+            await write()
+        finally:
+            reset_current_user(token)
+
+    anyio.run(_run)
+
+
+def _seed_owner_stamped_message(event_store: DbRunEventStore, run_id: str, message_id: str, *, owner: str) -> None:
+    _as_owner(
+        owner,
+        lambda: event_store.put(
+            thread_id=THREAD_ID,
+            run_id=run_id,
+            event_type="llm.ai.response",
+            category="message",
+            content={"type": "ai", "id": message_id, "content": message_id, "additional_kwargs": {}},
+            metadata={},
+        ),
+    )
+
+
+@pytest.mark.parametrize("ownership", ["established", "missing_meta"])
+def test_internal_caller_reads_raw_owner_stamped_run_events(db_event_store: DbRunEventStore, ownership: str) -> None:
+    """Run messages/events resolve the same data identity as thread messages."""
+    thread_store = _PermissiveThreadStore() if ownership == "established" else MemoryThreadMetaStore(InMemoryStore())
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, RUN_OWNER, user_id=OWNER_RAW)
+    _seed_owner_stamped_message(db_event_store, RUN_OWNER, "msg-owner", owner=OWNER_RAW)
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        event_store=db_event_store,
+        thread_store=thread_store,
+    )
+    headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW}
+    base = f"/api/threads/{THREAD_ID}/runs/{RUN_OWNER}"
+
+    with client:
+        messages = client.get(base + "/messages", headers=headers)
+        events = client.get(base + "/events", headers=headers)
+
+    assert messages.status_code == 200
+    assert [row["content"]["id"] for row in messages.json()["data"]] == ["msg-owner"]
+    assert events.status_code == 200
+    assert [event["content"]["id"] for event in events.json()] == ["msg-owner"]
+
+
+def test_browser_session_run_events_keep_per_user_filter(db_event_store: DbRunEventStore) -> None:
+    """Browser sessions still read only rows stamped with their own id."""
+    run_store = _RecordingRunStore()
+    _seed_run(run_store, RUN_OWNER, user_id=OWNER_RAW)
+    _seed_owner_stamped_message(db_event_store, RUN_OWNER, "msg-owner", owner=OWNER_RAW)
+    _as_owner(
+        OWNER_RAW,
+        lambda: db_event_store.put(
+            thread_id=THREAD_ID,
+            run_id=RUN_OWNER,
+            event_type="subagent.step",
+            category="subagent",
+            metadata={"task_id": "call_0", "dispatch_message_id": "msg-owner"},
+        ),
+    )
+
+    client = _make_app(
+        user=_browser_user(),
+        auth_source=AUTH_SOURCE_SESSION,
+        run_store=run_store,
+        event_store=db_event_store,
+    )
+    base = f"/api/threads/{THREAD_ID}/runs/{RUN_OWNER}"
+
+    with client:
+        messages = client.get(base + "/messages")
+        events = client.get(base + "/events")
+        steps = client.get(base + "/events", params={"task_id": "call_0", "dispatch_message_id": "msg-owner"})
+
+    assert messages.status_code == 200
+    assert messages.json()["data"] == []
+    assert events.status_code == 200
+    assert events.json() == []
+    assert steps.status_code == 200
+    assert steps.json() == []
+
+
+def test_regenerate_target_lookup_reads_raw_owner_stamped_events(db_event_store: DbRunEventStore) -> None:
+    """The regenerate source-run scan finds the AI message by its raw stamp.
+
+    The run store is empty, so only the event-store scan can resolve the run.
+    """
+    _seed_owner_stamped_message(db_event_store, RUN_OWNER, "msg-owner", owner=OWNER_RAW)
+    user = _internal_user(OWNER_RAW)
+    request = _helper_request(
+        user=user,
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=_RecordingRunStore(),
+        event_store=db_event_store,
+        owner_header=OWNER_RAW,
+    )
+    request.app.state.thread_store = _PermissiveThreadStore()
+
+    async def _lookup() -> str:
+        token = set_current_user(user)
+        try:
+            return await thread_runs._find_target_run_id(
+                THREAD_ID,
+                "msg-owner",
+                {"content": "msg-owner"},
+                {"additional_kwargs": {}},
+                request,
+            )
+        finally:
+            reset_current_user(token)
+
+    assert anyio.run(_lookup) == RUN_OWNER
+
+
+@pytest.mark.parametrize("caller", ["internal", "established_internal", "browser", "internal_steered"])
+def test_stopped_edit_prepare_keeps_run_visibility_and_journal_in_scope(db_event_store, monkeypatch, caller):
+    store = _RecordingRunStore()
+    internal = caller != "browser"
+    user = _internal_user(OWNER_RAW) if internal else _browser_user()
+    run_owner = OWNER_RAW if internal else str(BROWSER_USER_ID)
+    _seed_run(store, RUN_OWNER, user_id=run_owner, status="interrupted")
+    _seed_owner_stamped_message(db_event_store, RUN_OWNER, "ai-partial", owner=OWNER_RAW)
+    if internal:
+        _seed_owner_stamped_message(db_event_store, RUN_OWNER, "ai-browser-only", owner=str(BROWSER_USER_ID))
+    if caller == "internal_steered":
+        anyio.run(lambda: store.mutate_run_inputs(RUN_OWNER, lambda state, _: state["items"].append({"mode": "steer", "status": "delivered"})))
+    request = _helper_request(
+        user=user,
+        auth_source=AUTH_SOURCE_INTERNAL if internal else AUTH_SOURCE_SESSION,
+        run_store=store,
+        event_store=db_event_store,
+        owner_header=OWNER_RAW if internal else None,
+    )
+    if caller == "established_internal":
+        request.app.state.thread_store = _PermissiveThreadStore()
+
+    async def prepare():
+        checkpointer = InMemorySaver()
+        builder = StateGraph(MessagesState)
+        builder.add_node("save", lambda state: {})
+        builder.set_entry_point("save")
+        builder.set_finish_point("save")
+        graph = builder.compile(checkpointer=checkpointer)
+        config = {"configurable": {"thread_id": THREAD_ID}}
+        base = await graph.aupdate_state(config, {"messages": []}, as_node="save")
+        human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": RUN_OWNER})
+        await graph.aupdate_state(base, {"messages": [human]}, as_node="save")
+        accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode="full")
+
+        async def build_accessor(request, *, thread_id):
+            return accessor, config
+
+        monkeypatch.setattr(thread_runs, "build_thread_checkpoint_state_accessor", build_accessor)
+        response = await thread_runs._prepare_edit_regenerate_payload(THREAD_ID, "human-1", "edited question", request)
+        assert response.checkpoint["checkpoint_id"] == base["configurable"]["checkpoint_id"]
+        return response
+
+    if caller in {"internal", "established_internal"}:
+        response = anyio.run(prepare)
+        expected_message_id = "ai-partial" if caller == "internal" else "ai-browser-only"
+        assert response.target_run_id == RUN_OWNER
+        assert response.metadata["regenerate_from_message_id"] == expected_message_id
+        assert response.source_message_ids == ["human-1", expected_message_id]
+    else:
+        with pytest.raises(HTTPException) as exc:
+            anyio.run(prepare)
+        assert exc.value.status_code == 409
+        if caller == "internal_steered":
+            assert exc.value.detail == "This Run was adjusted while working; send a new message instead of replaying part of it"
+        else:
+            assert exc.value.detail == "Only completed assistant text turns can be edited"
+
+    expected_scope = None if caller == "established_internal" else run_owner
+    # Successful journal resolution reaches both terminal validation and the
+    # run-input check in addition to the interrupted source lookup.
+    assert store.get_user_ids == [expected_scope] * (3 if internal else 1)
+    assert store.successful_regenerate_user_ids == [expected_scope]
+    assert store.edit_visibility_user_ids == [expected_scope]
+
+
+@pytest.mark.parametrize("ownership", ["established", "null_owner"])
+def test_internal_caller_reads_raw_owner_stamped_run_outputs(db_event_store: DbRunEventStore, ownership: str) -> None:
+    """Workspace changes and the archive manifest resolve the raw owner stamp.
+
+    Both read SQL rows stamped by ``start_run``: the archive manifest also
+    looks the run row up itself, so it needs the SQL run store here.
+    """
+    if ownership == "established":
+        thread_store = _PermissiveThreadStore()
+    else:
+        thread_store = MemoryThreadMetaStore(InMemoryStore())
+        asyncio.run(thread_store.create(THREAD_ID, assistant_id=None, user_id=None))
+    run_store = RunRepository(get_session_factory())
+
+    async def _seed() -> None:
+        await run_store.put(RUN_OWNER, thread_id=THREAD_ID, status="success")
+        await db_event_store.put(
+            thread_id=THREAD_ID,
+            run_id=RUN_OWNER,
+            event_type="run.delivery",
+            category="outputs",
+            content={"presented": 1, "by_tool": {"present_files": ["/mnt/user-data/outputs/a.txt"]}},
+        )
+        await db_event_store.put(
+            thread_id=THREAD_ID,
+            run_id=RUN_OWNER,
+            event_type=WORKSPACE_CHANGES_EVENT_TYPE,
+            category="outputs",
+            content={"summary": {"created": 1}, "files": []},
+        )
+
+    _as_owner(OWNER_RAW, _seed)
+
+    client = _make_app(
+        user=_internal_user(OWNER_RAW),
+        auth_source=AUTH_SOURCE_INTERNAL,
+        run_store=run_store,
+        event_store=db_event_store,
+        thread_store=thread_store,
+    )
+    headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: OWNER_RAW}
+    base = f"/api/threads/{THREAD_ID}/runs/{RUN_OWNER}"
+
+    with client:
+        changes = client.get(base + "/workspace-changes", headers=headers)
+        manifest = client.get(base + "/artifacts/archive", headers=headers)
+
+    assert changes.status_code == 200
+    assert changes.json()["available"] is True
+    assert changes.json()["summary"]["created"] == 1
+    assert manifest.status_code == 200, manifest.text
+    assert manifest.json()["file_count"] == 1

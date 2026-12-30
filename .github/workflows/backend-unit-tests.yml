@@ -1,24 +1,47 @@
 name: Unit Tests
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ 'main', '2.0.x-dev' ]
+    branches: [ 'main', '*-dev' ]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: unit-tests-${{ github.event.pull_request.number || github.ref }}
+  group: unit-tests-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    # Path scoping lives in scripts/ci_changed_scopes.py so every workflow reads
+    # one rule set. It fails open: pushes and CI config changes run every scope.
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.scopes.outputs.backend }}
+      frontend: ${{ steps.scopes.outputs.frontend }}
+      docs_only: ${{ steps.scopes.outputs.docs_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # The PR merge commit and its first parent, the base branch tip.
+          fetch-depth: 2
+
+      - name: Detect changed scopes
+        id: scopes
+        run: python3 scripts/ci_changed_scopes.py --event "${{ github.event_name }}" >> "$GITHUB_OUTPUT"
+
   default-install-collection:
     # The main job installs --extra postgres; this job proves the documented
     # contributor path (uv sync --group dev, no extras) still collects the
     # whole suite, so optional-dependency imports must stay lazy.
-    if: github.event.pull_request.draft == false
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -42,17 +65,34 @@ jobs:
         run: uv sync --group dev
 
       - name: Collect backend tests
+        if: needs.changes.outputs.docs_only != 'true'
         working-directory: backend
         run: uv run pytest --collect-only -q
 
+      # Keep the existing job/check name and validate document contracts,
+      # including AGENTS.md shape and the live-test guidance, without all shards.
+      - name: Validate documentation contracts
+        if: needs.changes.outputs.docs_only == 'true'
+        working-directory: backend
+        run: >-
+          uv run --no-sync pytest -q --noconftest
+          tests/test_agent_guidance_check.py
+          tests/test_client_live_policy.py::test_documentation_matches_live_test_commands
+
   backend-unit-tests:
-    if: github.event.pull_request.draft == false
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # scripts/ci_test_workers.py stops hung workers after 15 minutes and prints
+    # their logs. Leave room for service and dependency setup around it.
+    timeout-minutes: 20
     strategy:
-      # Duration-aware split: `make test-shard` balances the shards by real
-      # wall-clock cost from backend/.test_durations (read-only for shards, so
-      # concurrent jobs never race writes on it). Every test runs exactly once.
+      # Each runner starts one pytest worker per core, and each worker imports
+      # only its own files. The organization shares a small pool of concurrent
+      # jobs, so using the cores of a runner beats adding runners: more shards
+      # repeat setup and collection and queue other pull requests.
+      # `make test-shard` balances whole files by backend/.test_durations.
+      # Every test runs exactly once.
       # Fail-fast is off so a failing shard reports its tests without cancelling
       # its peers.
       fail-fast: false
@@ -105,12 +145,15 @@ jobs:
         working-directory: backend
         run: uv sync --group dev --extra postgres
 
-      - name: Run unit tests of backend (shard ${{ matrix.shard }} of 4)
+      - name: Run unit tests of backend (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
         working-directory: backend
         env:
           # Expose the job's Postgres service to the cross-pod dedupe integration
           # tests (issue #4120), which read DEDUPE_TEST_POSTGRES_URL. Without this
           # mapping those tests silently skip and the headline capability is never
           # exercised in CI.
+          DEERFLOW_TEST_WORKFLOW_POSTGRES: ${{ env.TEST_POSTGRES_URI }}
           DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
-        run: make test-shard SPLITS=4 GROUP=${{ matrix.shard }}
+          # Exercise the bundled chart with its own PostgreSQL image and disposable volumes.
+          DEERFLOW_TEST_HELM_POSTGRES: "1"
+        run: uv run --no-sync python scripts/ci_test_workers.py ${{ matrix.shard }} ${{ strategy.job-total }}

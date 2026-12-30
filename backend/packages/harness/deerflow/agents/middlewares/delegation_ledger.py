@@ -7,19 +7,26 @@ from datetime import UTC, datetime
 from html import escape
 from typing import Any
 
-from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
+from langchain_core.messages import AnyMessage
 
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.receipt_verification import render_citation_verdict, validate_receipt_verdict
+from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 from deerflow.agents.thread_state import DelegationEntry
+from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, render_acceptance_segment, validate_acceptance_verdict
 from deerflow.subagents.status_contract import (
     read_subagent_result_metadata,
 )
 
+DELEGATION_LEDGER_HEADING = "## Work already delegated"
+DELEGATION_EXCERPTS_HEADING = "## Additional task excerpts (numbered from newest in Work already delegated)"
+
 _RESULT_BRIEF_CAP = 2000
 _DESCRIPTION_CAP = 200
 _LEDGER_RENDER_CHAR_BUDGET = 6000
 _LEDGER_ENTRY_RESULT_RENDER_CAP = 120
+_COMPACTED_EXCERPT_CAP = 400
 _STATUS_ONLY_RESULT_BRIEFS = {
     "failed": "Task failed.",
     "cancelled": "Task cancelled by user.",
@@ -97,53 +104,39 @@ def _tool_call_name(tool_call: dict[str, Any]) -> str:
     return ""
 
 
-def _tool_call_id(tool_call: dict[str, Any]) -> str | None:
-    tool_call_id = tool_call.get("id")
-    return str(tool_call_id) if tool_call_id else None
-
-
-def _tool_call_args(tool_call: dict[str, Any]) -> dict[str, Any]:
-    args = tool_call.get("args")
-    return args if isinstance(args, dict) else {}
-
-
 def extract_delegations(messages: list[AnyMessage]) -> list[DelegationEntry]:
-    """Enumerate `task` delegations from AI tool calls and paired results."""
-    entries_by_id: dict[str, DelegationEntry] = {}
-    order: list[str] = []
-    now = _utc_now_iso()
-    for message in messages:
-        if not isinstance(message, AIMessage):
-            continue
-        for tool_call in message.tool_calls or []:
-            if _tool_call_name(tool_call) != "task":
-                continue
-            tool_call_id = _tool_call_id(tool_call)
-            if tool_call_id is None:
-                continue
-            args = _tool_call_args(tool_call)
-            description = str(args.get("description") or args.get("prompt") or "")[:_DESCRIPTION_CAP]
-            if tool_call_id not in entries_by_id:
-                order.append(tool_call_id)
-            entries_by_id[tool_call_id] = {
-                "id": tool_call_id,
-                "description": description,
-                "subagent_type": str(args.get("subagent_type") or ""),
-                "status": "in_progress",
-                "created_at": now,
-            }
+    """Enumerate `task` delegations from AI tool calls and paired results.
 
-    for message in messages:
-        if not isinstance(message, ToolMessage):
+    Tool-call ids are unique per response, not per conversation, so each call
+    is its own delegation, identified with the AIMessage that issued it, and
+    takes only the result of its own response (``pair_tool_call_results``).
+    """
+    entries: list[DelegationEntry] = []
+    now = _utc_now_iso()
+    for occurrence in pair_tool_call_results(messages):
+        if _tool_call_name(occurrence.tool_call) != "task":
             continue
-        tool_call_id = str(message.tool_call_id) if message.tool_call_id else ""
-        entry = entries_by_id.get(tool_call_id)
-        if entry is None:
+        tool_call_id = occurrence.call_id
+        args = occurrence.args
+        entry: DelegationEntry = {
+            "id": tool_call_id,
+            "description": str(args.get("description") or args.get("prompt") or "")[:_DESCRIPTION_CAP],
+            "subagent_type": str(args.get("subagent_type") or ""),
+            "status": "in_progress",
+            "created_at": now,
+        }
+        if isinstance(occurrence.message.id, str) and occurrence.message.id:
+            entry["dispatch_message_id"] = occurrence.message.id
+        entries.append(entry)
+        message = occurrence.result
+        if message is None:
             continue
         structured = read_subagent_result_metadata(message.additional_kwargs)
         if structured is None:
             continue
         entry["status"] = structured["status"]
+        if structured.get("approval_denied"):
+            entry["approval_denied"] = True
         stop_reason = structured.get("stop_reason")
         if stop_reason:
             entry["stop_reason"] = stop_reason
@@ -163,7 +156,7 @@ def extract_delegations(messages: list[AnyMessage]) -> list[DelegationEntry]:
                     "result_ref": str(message.id or tool_call_id),
                 }
             )
-    return [entries_by_id[tool_call_id] for tool_call_id in order]
+    return entries
 
 
 def _fits_budget(lines: list[str], candidate: str, max_chars: int) -> bool:
@@ -196,7 +189,10 @@ def _render_entry_line(entry: DelegationEntry) -> str:
     description = _escape_context_text(entry["description"])
     subagent_type = _escape_context_text(entry["subagent_type"])
     acceptance_verdict = validate_acceptance_verdict(entry.get("acceptance_verdict"))
-    guidance = _status_guidance(entry["status"], entry.get("stop_reason"), acceptance_verdict)
+    if entry["status"] == "cancelled" and entry.get("approval_denied") is True:
+        guidance = "approval denied"
+    else:
+        guidance = _status_guidance(entry["status"], entry.get("stop_reason"), acceptance_verdict)
     line = f"- [{status}] {description} (via {subagent_type}; {guidance})"
     result_brief = entry.get("result_brief")
     if result_brief:
@@ -217,12 +213,17 @@ def _render_entry_line(entry: DelegationEntry) -> str:
 
 
 def render_delegation_ledger(entries: list[DelegationEntry], *, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> str:
-    """Render the delegation ledger as model-visible durable context data."""
+    """Render the compact delegation ledger without supplemental excerpts."""
+    return _compact_ledger(entries, max_chars)[0]
+
+
+def _compact_ledger(entries: list[DelegationEntry], max_chars: int) -> tuple[str, int]:
+    """Return the original ledger and the number of visible entries, newest first."""
     if not entries:
-        return ""
+        return "", 0
 
     lines = [
-        "## Work already delegated",
+        DELEGATION_LEDGER_HEADING,
         "Newest entries first. In-progress work is already delegated. Completed means execution ended, not task acceptance. Retain useful work and address remaining gaps within the current budget.",
     ]
     omitted = 0
@@ -245,5 +246,46 @@ def render_delegation_ledger(entries: list[DelegationEntry], *, max_chars: int =
 
     rendered = "\n".join(lines)
     if len(rendered) <= max_chars:
-        return rendered
-    return rendered[: max(0, max_chars - 4)] + "\n..."
+        return rendered, max(0, len(entries) - omitted)
+    return rendered[: max(0, max_chars - 4)] + "\n...", 0
+
+
+def render_delegation_sections(entries: list[DelegationEntry], *, active_result_refs: set[str] | None, pii_redaction_config: PiiRedactionConfig | None = None, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> dict[str, str]:
+    """Spend only the space left after all visible statuses, verdicts and gaps.
+
+    Keep excerpts in a separate section so compaction alone does not cause the
+    append-only context to repeat the entire unchanged ledger.
+    """
+    ledger, visible = _compact_ledger(entries, max_chars)
+    sections = {"delegations": ledger} if ledger else {}
+    if not visible or active_result_refs is None:
+        return sections
+
+    candidates = [
+        (number, entry)
+        for number, entry in enumerate(reversed(entries[-visible:]), 1)
+        if entry["status"] == "completed" and isinstance(entry.get("result_ref"), str) and entry["result_ref"] and entry["result_ref"] not in active_result_refs and len(entry.get("result_brief") or "") > _LEDGER_ENTRY_RESULT_RENDER_CAP
+    ]
+    header = DELEGATION_EXCERPTS_HEADING
+    remaining = max_chars - len(ledger) - len("\n\n") - len(header)
+    lines = [header]
+    for index, (number, entry) in enumerate(candidates):
+        prefix = f"- #{number} {_escape_context_text(entry['description'])} -> "
+        share = remaining // (len(candidates) - index)
+        budget = share - len(prefix) - 1  # newline
+        if budget <= _LEDGER_ENTRY_RESULT_RENDER_CAP:
+            continue
+        # Either cut can split a sensitive value before the model-request redactor sees it.
+        brief = redact_text(entry["result_brief"], pii_redaction_config) or ""
+        cap = min(_COMPACTED_EXCERPT_CAP, budget)
+        while cap > _LEDGER_ENTRY_RESULT_RENDER_CAP:
+            excerpt = _escape_context_text(brief[:cap]) + ("..." if len(brief) > cap else "")
+            if len(excerpt) <= budget:
+                lines.append(prefix + excerpt)
+                remaining -= len(lines[-1]) + 1
+                break
+            # Account for escaping and the truncation marker before spending this share.
+            cap -= len(excerpt) - budget
+    if len(lines) > 1:
+        sections["delegation_excerpts"] = "\n".join(lines)
+    return sections

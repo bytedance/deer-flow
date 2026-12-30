@@ -1,6 +1,5 @@
 "use client";
 
-import { MessageSquarePlus } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
@@ -8,17 +7,25 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar";
 import { useI18n } from "@/core/i18n/hooks";
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
+import { NAV_ITEMS } from "./nav-registry";
+import { useWorkspaceSidebarExpanded } from "./workspace-sidebar-frame";
+import { WorkspaceSidebarTrigger } from "./workspace-sidebar-trigger";
+
 export function WorkspaceHeader({ className }: { className?: string }) {
   const { t } = useI18n();
-  const { state } = useSidebar();
+  const { isMobile } = useSidebar();
+  const isSidebarOpen = useWorkspaceSidebarExpanded();
   const pathname = usePathname();
+  const newChat = NAV_ITEMS.find((item) => item.key === "new-chat");
+  const newChatTarget =
+    newChat?.target.kind === "link" ? newChat.target : undefined;
+  const NewChatIcon = newChat?.icon;
   return (
     <>
       <div
@@ -27,12 +34,22 @@ export function WorkspaceHeader({ className }: { className?: string }) {
           className,
         )}
       >
-        {state === "collapsed" ? (
+        {!isSidebarOpen ? (
           <div className="group-has-data-[collapsible=icon]/sidebar-wrapper:-translate-y flex w-full cursor-pointer items-center justify-center">
-            <div className="text-primary block pt-1 font-serif group-hover/workspace-header:hidden">
+            <div
+              className={cn(
+                "text-primary block pt-1 font-serif group-hover/workspace-header:hidden",
+                isMobile && "hidden",
+              )}
+            >
               DF
             </div>
-            <SidebarTrigger className="hidden pl-2 group-hover/workspace-header:block" />
+            <WorkspaceSidebarTrigger
+              className={cn(
+                "pl-2",
+                !isMobile && "hidden group-hover/workspace-header:block",
+              )}
+            />
           </div>
         ) : (
           <div className="flex items-center justify-between gap-2">
@@ -45,21 +62,23 @@ export function WorkspaceHeader({ className }: { className?: string }) {
                 DeerFlow
               </div>
             )}
-            <SidebarTrigger />
+            <WorkspaceSidebarTrigger />
           </div>
         )}
       </div>
       <SidebarMenu>
         <SidebarMenuItem>
-          <SidebarMenuButton
-            isActive={pathname === "/workspace/chats/new"}
-            asChild
-          >
-            <Link className="text-muted-foreground" href="/workspace/chats/new">
-              <MessageSquarePlus size={16} />
-              <span>{t.sidebar.newChat}</span>
-            </Link>
-          </SidebarMenuButton>
+          {newChat && newChatTarget && NewChatIcon && (
+            <SidebarMenuButton
+              isActive={newChatTarget.matches(pathname)}
+              asChild
+            >
+              <Link className="text-muted-foreground" href={newChatTarget.href}>
+                <NewChatIcon size={16} />
+                <span>{newChat.label(t)}</span>
+              </Link>
+            </SidebarMenuButton>
+          )}
         </SidebarMenuItem>
       </SidebarMenu>
     </>

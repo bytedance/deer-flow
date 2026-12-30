@@ -10,8 +10,12 @@ rs.mock("@/core/config", () => ({
 
 import { fetch as fetcher } from "@/core/api/fetcher";
 import {
+  cancelWechatQRLogin,
+  pollWechatQRLogin,
+  startWechatQRLogin,
   configureChannelProvider,
   connectChannelProvider,
+  getChannelConnectStatus,
   disconnectChannelConnection,
   disconnectChannelProvider,
   listChannelConnections,
@@ -33,6 +37,21 @@ beforeEach(() => {
 });
 
 describe("channels api", () => {
+  test("sends an owner-chosen group name with the binding-code request", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse(200, { provider: "qq", code: "code", expires_in: 600 }),
+    );
+    await connectChannelProvider("qq", { groupName: "Release team" });
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "/backend/api/channels/qq/connect",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group_name: "Release team" }),
+      },
+    );
+  });
+
   test("loads provider catalog", async () => {
     mockedFetch.mockResolvedValueOnce(
       jsonResponse(200, {
@@ -101,6 +120,7 @@ describe("channels api", () => {
         mode: "deep_link",
         url: "https://t.me/deerflow_bot?start=state",
         code: "state",
+        attempt_id: "receipt",
         instruction: "Send /start state to the DeerFlow Telegram bot.",
         expires_in: 600,
       }),
@@ -108,12 +128,27 @@ describe("channels api", () => {
 
     await expect(connectChannelProvider("telegram")).resolves.toMatchObject({
       provider: "telegram",
+      attempt_id: "receipt",
       url: "https://t.me/deerflow_bot?start=state",
       instruction: "Send /start state to the DeerFlow Telegram bot.",
     });
     expect(mockedFetch).toHaveBeenCalledWith(
       "/backend/api/channels/telegram/connect",
       { method: "POST" },
+    );
+  });
+
+  test("reads the status of one receipt without sending the binding code", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse(200, { connection_id: "account-b" }),
+    );
+    const signal = new AbortController().signal;
+    await expect(
+      getChannelConnectStatus("my/provider", "attempt/b", signal),
+    ).resolves.toEqual({ connection_id: "account-b" });
+    expect(mockedFetch).toHaveBeenCalledWith(
+      "/backend/api/channels/my%2Fprovider/connect/attempt%2Fb",
+      { signal, cache: "no-store" },
     );
   });
 
@@ -217,4 +252,47 @@ describe("channels api", () => {
       "Channel provider is not configured",
     );
   });
+});
+
+test("WeChat QR requests use authenticated mutations and support cancellation", async () => {
+  const session = {
+    id: "qr/id",
+    status: "pending",
+    qrcode_content: "scan",
+    expires_in: 180,
+    provider: null,
+  };
+  mockedFetch.mockResolvedValueOnce(jsonResponse(200, session));
+  await expect(startWechatQRLogin()).resolves.toEqual(session);
+  expect(mockedFetch).toHaveBeenLastCalledWith(
+    "/backend/api/channels/wechat/qr-login",
+    { method: "POST" },
+  );
+  const controller = new AbortController();
+  mockedFetch.mockResolvedValueOnce(jsonResponse(200, session));
+  await pollWechatQRLogin(session.id, controller.signal);
+  expect(mockedFetch).toHaveBeenLastCalledWith(
+    "/backend/api/channels/wechat/qr-login/qr%2Fid/poll",
+    { method: "POST", signal: controller.signal },
+  );
+  mockedFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await cancelWechatQRLogin(session.id);
+  expect(mockedFetch).toHaveBeenLastCalledWith(
+    "/backend/api/channels/wechat/qr-login/qr%2Fid",
+    { method: "DELETE" },
+  );
+});
+
+test("submits a pairing code in the request body, never the URL", async () => {
+  mockedFetch.mockResolvedValueOnce(jsonResponse(200, { status: "scanned" }));
+  await pollWechatQRLogin("session", undefined, "123456");
+  expect(mockedFetch).toHaveBeenCalledWith(
+    "/backend/api/channels/wechat/qr-login/session/poll",
+    {
+      method: "POST",
+      signal: undefined,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ verify_code: "123456" }),
+    },
+  );
 });
