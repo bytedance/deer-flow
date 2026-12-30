@@ -926,30 +926,30 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
     """
 
     def __init__(self, *, extensions=None, weak_extensions: bool = False) -> None:
-        if extensions is None:
-            from deerflow.extensions import get_loaded_extensions
-
-            extensions = get_loaded_extensions()
-        if weak_extensions:
+        if weak_extensions and extensions is not None:
             # Break the cache -> manager -> callbacks -> snapshot strong cycle
             # so releasing an isolated LoadedExtensions snapshot allows both
             # the snapshot and its cached manager to be collected and closed.
-            self._extensions_strong = None
+            self._explicit_extensions = None
             self._extensions_ref: weakref.ReferenceType[Any] | None = weakref.ref(extensions)
         else:
-            self._extensions_strong = extensions
+            self._explicit_extensions = extensions
             self._extensions_ref = None
 
     @property
     def _extensions(self) -> Any:
-        if self._extensions_ref is None:
-            return self._extensions_strong
-        extensions = self._extensions_ref()
-        if extensions is not None:
-            return extensions
-        from deerflow.extensions import EMPTY_EXTENSIONS
+        if self._extensions_ref is not None:
+            extensions = self._extensions_ref()
+            if extensions is not None:
+                return extensions
+            from deerflow.extensions import EMPTY_EXTENSIONS
 
-        return EMPTY_EXTENSIONS
+            return EMPTY_EXTENSIONS
+        if self._explicit_extensions is not None:
+            return self._explicit_extensions
+        from deerflow.extensions import get_loaded_extensions
+
+        return get_loaded_extensions()
 
     def on_memory_llm_call(
         self,
@@ -982,7 +982,7 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
         duration_ms: float,
         model_name: str | None,
     ) -> None:
-        """Forward a DeerMem provider result using the captured snapshot."""
+        """Forward a DeerMem provider result using the explicit snapshot or currently loaded extensions."""
         extensions = self._extensions
         if not extensions.has_system_model_observers:
             return
@@ -1176,7 +1176,7 @@ def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_exte
     return {
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
-        "callbacks": LangfuseMemoryCallbacks(extensions=extensions, weak_extensions=weak_extensions),
+        "callbacks": LangfuseMemoryCallbacks(extensions=extensions, weak_extensions=True) if weak_extensions and extensions is not None else LangfuseMemoryCallbacks(extensions=extensions),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
         "host_llm_factory": _host_default_llm,
@@ -1397,10 +1397,13 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
                     # An explicit value in backend_config still wins (from_config's merge
                     # skips keys already present).
                     # Only isolated snapshots use weak callback references (breaking the
-                    # cache -> manager -> callbacks -> snapshot cycle); the active singleton
-                    # is disposed explicitly so resetting global extensions cannot silently
-                    # clear its captured observer snapshot while still in use.
-                    host_hooks = _collect_host_hooks(extensions=target_extensions, weak_extensions=is_isolated_snapshot)
+                    # cache -> manager -> callbacks -> snapshot cycle). Active extension
+                    # singletons keep a strong reference to their defining snapshot so
+                    # resetting global extensions cannot clear their observers while in use;
+                    # built-in process singletons leave extensions=None so callbacks observe
+                    # deferred Gateway extension publication dynamically once startup commits.
+                    callback_extensions = target_extensions if (is_isolated_snapshot or ext_source is not None) else None
+                    host_hooks = _collect_host_hooks(extensions=callback_extensions, weak_extensions=is_isolated_snapshot)
                     # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
                     # (mode=="tool" requires search) can fire on the factory path too.
                     if ext_source is not None:

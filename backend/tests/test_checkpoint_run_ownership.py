@@ -179,7 +179,9 @@ async def _exercise_takeover(saver, *, detect_local_loss: bool) -> None:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 5)
+            # A new interpreter imports the run manager here, which takes several
+            # seconds when other workers keep the machine busy.
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
             assert process.returncode == 0, (stdout + stderr).decode()
         else:
             await new_manager.reconcile_orphaned_inflight_runs(

@@ -1795,9 +1795,13 @@ async def cancel_run(
     ):
         if wait and record.task is not None:
             try:
-                await record.task
+                # The manager has already requested cancellation. A cancelled
+                # HTTP waiter must not cancel the worker again during finalization.
+                await asyncio.shield(record.task)
             except asyncio.CancelledError:
-                pass
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
             return Response(status_code=204)
         if wait and outcome == CancelOutcome.requested:
             bridge = get_stream_bridge(request)
@@ -1903,8 +1907,12 @@ async def _stream_existing_run(
             return Response(status_code=202)
         if wait and record.task is not None:
             try:
-                await record.task
-            except (asyncio.CancelledError, Exception):
+                await asyncio.shield(record.task)
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+            except Exception:
                 pass
             return Response(status_code=204)
         if wait and outcome == CancelOutcome.requested:

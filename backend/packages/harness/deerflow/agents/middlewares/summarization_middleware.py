@@ -33,10 +33,11 @@ from deerflow.agents.middlewares.model_length_termination_detectors import Ollam
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
-from deerflow.config.summarization_config import DEFAULT_KEEP
+from deerflow.config.summarization_config import DEFAULT_KEEP, MIN_USABLE_INPUT_BUDGET, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
+from deerflow.models.factory import configured_output_cap
 from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 from deerflow.models.patched_mimo import PatchedChatMiMo
 from deerflow.models.patched_minimax import PatchedChatMiniMax
@@ -1375,57 +1376,64 @@ def _anchor_profile_max_input_tokens(model: Any) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
-def _drop_unusable_fraction_clauses(
+def _resolve_fraction_clauses(
     profile_model: Any,
     trigger: Any,
     keep: tuple[str, int | float],
-) -> tuple[Any, tuple[str, int | float], bool]:
-    """Drop fraction clauses the run-profile model cannot resolve.
+    max_trigger_tokens: int | None,
+    input_budget: int | None,
+) -> tuple[Any, tuple[str, int | float]]:
+    """Fit fraction clauses to the run model's context window, or replace them when it is unknown.
+
+    With a known window, ``max_trigger_tokens`` joins the fraction triggers as one more
+    clause; clauses are alternatives, so whichever is reached first fires. The fraction of
+    ``input_budget`` lowers that clause, because ``ContextBudgetMiddleware`` drops history
+    from a request above the budget. The guard also counts the system prompt and the tools,
+    which the trigger may not see, so a trigger at the budget itself would come too late.
+    Without ``max_trigger_tokens`` the fraction of the whole window alone decides.
 
     LangChain's parent constructor raises ``ValueError`` for a fraction clause when
     ``profile["max_input_tokens"]`` is unavailable, which on a third-party
     OpenAI-compatible model without a declared ``context_window`` would otherwise
-    fail the whole agent build (#3103). Fraction trigger clauses are dropped
-    (absolute clauses survive), and a fraction ``keep`` falls back to the messages
-    default.
-
-    Returns ``(trigger, keep, has_usable_trigger)``; ``has_usable_trigger`` is
-    ``False`` only when trigger clauses were configured and every one of them was
-    a dropped fraction clause. A ``trigger`` that was ``None`` to begin with passes
-    through unchanged with ``has_usable_trigger=True``, preserving the long-standing
-    "enabled but never auto-triggers" configuration.
+    fail the whole agent build (#3103). Fraction trigger clauses are then dropped. The
+    absolute clauses beside them survive; without any, a token count that suits small
+    windows takes their place, so compaction still protects the run. A fraction
+    ``keep`` falls back to the messages default. A ``trigger`` of ``None`` stays
+    ``None``: "enabled but never auto-triggers".
     """
     clauses = list(trigger) if isinstance(trigger, list) else ([] if trigger is None else [trigger])
-    has_fraction_trigger = any(isinstance(clause, tuple) and clause[0] == "fraction" for clause in clauses)
-    keep_is_fraction = isinstance(keep, tuple) and keep[0] == "fraction"
-    if not (has_fraction_trigger or keep_is_fraction):
-        return trigger, keep, True
+    fractions = [clause for clause in clauses if clause[0] == "fraction"]
+    if not fractions and keep[0] != "fraction":
+        return trigger, keep
     if _anchor_profile_max_input_tokens(profile_model) is not None:
-        return trigger, keep, True
+        if not fractions or max_trigger_tokens is None:
+            return trigger, keep
+        limit = max_trigger_tokens
+        if input_budget is not None:
+            share = min(value for _, value in fractions)
+            usable = input_budget >= MIN_USABLE_INPUT_BUDGET
+            limit = min(limit, max(1, int(input_budget * share)) if usable else SMALL_WINDOW_TRIGGER_TOKENS)
+        return [*clauses, ("tokens", limit)], keep
 
-    kept = [clause for clause in clauses if not (isinstance(clause, tuple) and clause[0] == "fraction")]
-    dropped = [clause for clause in clauses if isinstance(clause, tuple) and clause[0] == "fraction"]
-    if dropped:
+    if fractions:
+        clauses = [clause for clause in clauses if clause[0] != "fraction"]
+        if not clauses:
+            clauses = [("tokens", min(SMALL_WINDOW_TRIGGER_TOKENS, max_trigger_tokens or SMALL_WINDOW_TRIGGER_TOKENS))]
         logger.warning(
-            "Dropped summarization fraction trigger clause(s) %s: the run model exposes no context window to resolve them against. Declare `context_window` on the run model in config.yaml, or use absolute token/message thresholds.",
-            dropped,
+            "Summarization fraction trigger(s) %s are unusable without the run model's context window; using %s. Declare `context_window` on the run model in config.yaml to use them.",
+            fractions,
+            clauses,
         )
-    new_keep = keep
-    if keep_is_fraction:
+    if keep[0] == "fraction":
         # The shared constant keeps this fallback identical to SummarizationConfig's
         # documented default keep.
-        new_keep = DEFAULT_KEEP
         logger.warning(
             "Summarization keep %s is unusable without the run model's context window; falling back to %s. Declare `context_window` on the run model in config.yaml to use fraction retention.",
             keep,
-            new_keep,
+            DEFAULT_KEEP,
         )
-    if not kept:
-        # No trigger clause survived, but only treat that as "nothing usable" when
-        # clauses were configured at all: a trigger of None keeps constructing the
-        # never-firing middleware, exactly as it does outside this degradation path.
-        return None, new_keep, not clauses
-    return (kept if isinstance(trigger, list) else kept[0]), new_keep, True
+        keep = DEFAULT_KEEP
+    return (clauses or None), keep
 
 
 def create_summarization_middleware(
@@ -1435,6 +1443,7 @@ def create_summarization_middleware(
     skip_memory_flush: bool = False,
     archive_task_history: bool = True,
     run_model_name: str | None = None,
+    output_cap: int | None = None,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
     """Create the configured summarization middleware.
@@ -1449,6 +1458,10 @@ def create_summarization_middleware(
     the explicit-summary-model fallback. The middleware does not re-derive it from
     ``runtime.context`` / ``get_config()``, which do not carry a custom agent's or a
     subagent's resolved model.
+
+    ``output_cap`` is the ``configured_output_cap`` of the chat model that the run uses.
+    The trigger leaves room for it. Without one, the cap of the model built here counts,
+    which has neither a custom agent's overrides nor the run's thinking mode.
 
     ``archive_task_history=False`` keeps subagent-internal messages out of the
     parent thread archive, independently of the long-term memory opt-out.
@@ -1506,23 +1519,19 @@ def create_summarization_middleware(
     # (``profile["max_input_tokens"]``) — the default for any third-party
     # OpenAI-compatible model whose ``context_window`` was not declared in
     # config.yaml (#3103: `trigger: fraction` used to fail the whole agent build).
-    # Degrade instead: drop the unusable fraction clauses (absolute ones survive)
-    # and fall the keep policy back to its messages default. When every configured
-    # trigger clause is dropped, construction continues with ``trigger=None`` —
-    # the never-firing shape — so manual compaction (``/compact``, which runs with
-    # ``force=True`` and never consults trigger clauses) keeps working for a
-    # profile-less model instead of reporting "compaction is disabled". The factory
-    # attaches a profile from a declared ``context_window``, so this path is
-    # reached only when the model's capacity is genuinely unknown.
-    trigger, keep_tuple, has_usable_trigger = _drop_unusable_fraction_clauses(anchor_model, trigger, keep or config.keep.to_tuple())
-    if not has_usable_trigger:
-        logger.warning(
-            "Every configured summarization trigger is fraction-based but run model %r "
-            "exposes no context window (no `context_window` on the model in config.yaml, no provider profile); "
-            "auto-compaction will not fire for this build. Declare `context_window` on the run model to enable "
-            "fraction triggers. Manual compaction (/compact) remains available.",
-            anchor_name,
-        )
+    # Resolve those clauses first. The factory attaches a profile from a declared
+    # ``context_window``, so the fallbacks are reached only when the model's capacity
+    # is genuinely unknown.
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    anchor_config = resolved_app_config.get_model_config(anchor_name) if anchor_name is not None else None
+    trigger, keep_tuple = _resolve_fraction_clauses(
+        anchor_model,
+        trigger,
+        keep or config.keep.to_tuple(),
+        config.max_trigger_tokens,
+        ContextBudgetMiddleware.from_model_config(anchor_config, output_cap=output_cap or configured_output_cap(anchor_model, anchor_config)).input_budget(anchor_model),
+    )
     kwargs: dict[str, Any] = {
         "model": anchor_model,
         "trigger": trigger,
