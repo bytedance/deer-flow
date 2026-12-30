@@ -1444,6 +1444,9 @@ class E2BSandboxProvider(SandboxProvider):
                 self._remote_ops_in_progress.discard(sandbox_id)
                 self._commit_capacity()
                 self._sandboxes[sandbox_id] = sandbox
+                # Keep the acquire guard through bootstrap and restore. Once
+                # registered, the VM must be eligible for normal lease cleanup.
+                self._acquire_inflight.discard(sandbox_id)
                 if mount_result is not None:
                     self._mount_results[sandbox_id] = mount_result
                 if thread_id:

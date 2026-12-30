@@ -2762,28 +2762,36 @@ def test_peer_owned_live_vm_keeps_shared_capacity_until_remote_disappearance(mon
     assert attempts == ["rejected"], "a live VM plus another reservation exceeds the deployment limit of 1"
 
 
-def test_reconcile_sweeps_expired_warm_pool_entry(monkeypatch):
-    # Drop old local bookkeeping, but let the remote inventory (including its
-    # missing-entry grace period) decide when shared capacity can be freed.
+@pytest.mark.parametrize("thread_id", ["t1", None])
+def test_reconcile_sweeps_expired_warm_pool_entry(monkeypatch, tmp_path, thread_id):
+    # Start with a cold acquire. Seeding the warm pool directly skips the
+    # acquisition intent that shields the VM while it is being initialized.
+    _setup_paths(monkeypatch, tmp_path)
     p = _make_provider(idle_timeout=600)
-    fake_cls = _install_fake_sdk(monkeypatch, p)
+    vm = _ReconciliationClock(600)
+    _bind_clock(monkeypatch, vm)
+    sdk = _install_fake_sdk(monkeypatch, p)
     store = _install_shared_deployment_capacity(p)
-    fake_cls.list_return = []
-    p._warm_pool["sb-old"] = (p._stable_seed("t1", "u1"), time.monotonic() - 601)
-    p._owned_sandbox_ids.add("sb-old")
-    p._mount_results["sb-old"] = MagicMock()
-    p._ownership.take("sb-old")
+    monkeypatch.setattr(p, "_skill_projection_mounts", lambda *_: [])
 
-    stats = p._reconcile_remote_sandboxes(now=100.0)
+    sid = p.acquire(thread_id, user_id="u1")
+    p.release(sid)
+    assert sid in p._warm_pool and sid in p._mount_results
+    assert p._ownership.owner(sid) == p._owner_id
 
-    assert "sb-old" not in p._warm_pool
-    assert "sb-old" not in p._owned_sandbox_ids
-    assert p._ownership.owner("sb-old") is None
-    assert "sb-old" not in p._mount_results
+    vm.now = 601
+    stats = p._reconcile_remote_sandboxes()
+    p._refresh_owned_leases()
+
+    assert sid not in p._warm_pool
+    assert sid not in p._owned_sandbox_ids
+    assert p._ownership.owner(sid) is None
+    assert sid not in p._mount_results
+    # Only the revision-checked remote inventory can free shared capacity.
     store.release.assert_not_called()
     assert store.reconcile.call_args.kwargs["complete"] is True
     assert store.reconcile.call_args.kwargs["remote_sandboxes"] == {}
-    assert fake_cls.connect_calls == []
+    assert sdk.connect_calls == []
     assert stats.adopted == 0
 
 
