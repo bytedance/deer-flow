@@ -1179,6 +1179,8 @@ def test_missing_edit_result_logs_no_values(caplog):
         (False, False, {"path": ["value"], "value": b"raw"}),
         (False, False, {"path": ["value"], "value": "界" * 400}),
         (False, False, {"path": "value", "value": "invalid"}),
+        (False, False, "bad"),
+        (False, True, ""),
     ],
 )
 def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii, stored):
@@ -1199,9 +1201,13 @@ def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii, stor
         paused = graph.invoke({"messages": [("user", "send")]}, config)
         graph.invoke(Command(resume=response(paused, "edit", args={"value": address})), config)
         assert calls == [address]
-        if stored:
+        if stored is not None:
             message = next(m for m in graph.get_state(config).values["messages"] if isinstance(m, ToolMessage))
-            message.additional_kwargs[APPROVED_ARGS_KEY]["changes"].append(stored)
+            edit = message.additional_kwargs[APPROVED_ARGS_KEY]
+            if isinstance(stored, str):
+                edit["changes"] = stored
+            else:
+                edit["changes"].append(stored)
             graph.update_state(config, {"messages": [message]}, as_node="tools")
     with SqliteSaver.from_conn_string(db) as saver:
         graph, config, _ = graph_fixture(tool_name="send_email", pii=read_pii, saver=saver)
@@ -1209,14 +1215,17 @@ def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii, stor
     result = next(m for m in history if isinstance(m, ToolMessage))
     assert result.content == "written"
     changes = result.additional_kwargs[APPROVED_ARGS_KEY]["changes"]
-    if stored:
-        assert changes[-1] == stored
-    assert ({"path": ["value"], "value": address} in changes) == (not write_pii)
+    if isinstance(stored, str):
+        assert changes == stored
+    else:
+        if stored is not None:
+            assert changes[-1] == stored
+        assert ({"path": ["value"], "value": address} in changes) == (not write_pii)
     notice = json.loads(tool_result_for_model(result, redact=read_pii).content)["reviewer_edit"]
     for text in (notice, format_visible_conversation(history, redact=read_pii)):
         assert "original proposal" in text
-        assert (address in text) == (not write_pii and not read_pii and not stored)
-        if stored:
+        assert (address in text) == (not write_pii and not read_pii and stored is None)
+        if stored is not None:
             assert "omitted" in text and "Approved changes" not in text
 
     # A later response may already include the edit in its provider-side context.
@@ -1226,14 +1235,14 @@ def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii, stor
     assert isinstance(history[-1], AIMessage)
     initial = ToolErrorHandlingMiddleware()._model_request(ModelRequest(model=model, messages=history[:-1]))
     initial_payload = model._get_request_payload(initial.messages)
-    assert (address in json.dumps(initial_payload)) == (not write_pii and not stored)
+    assert (address in json.dumps(initial_payload)) == (not write_pii and stored is None)
     last = history[-1].model_copy(update={"response_metadata": {"id": "resp_after_edit"}})
     messages = [*history[:-1], last, HumanMessage(content="What happened?")]
     request = ModelRequest(model=model, messages=messages)
     projected = middleware._model_request(request)
     payload = model._get_request_payload(projected.messages)
     assert model._get_request_payload(messages)["previous_response_id"] == "resp_after_edit"
-    if stored or (read_pii and not write_pii):
+    if stored is not None or (read_pii and not write_pii):
         assert "previous_response_id" not in payload
         (output,) = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"]
         assert "omitted" in json.loads(output)["reviewer_edit"]

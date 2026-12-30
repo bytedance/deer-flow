@@ -81,14 +81,17 @@ def _render_approval(kwargs: dict, *, redact: bool) -> tuple[str | None, bool]:
     if not isinstance(edit, dict):
         return None, False
     changes = edit.get("changes")
-    if not isinstance(changes, list) or not isinstance(edit.get("omitted"), bool):
+    if "changes" not in edit or not isinstance(edit.get("omitted"), bool):
         return None, redact and bool(changes)
     notice = "The recorded call is the agent's original proposal. A reviewer changed the arguments before submission."
+    omitted = " Some or all approved values are omitted."
+    if not isinstance(changes, list):
+        return notice + omitted, True
     details = _approval_details(changes) if changes and not redact else None
     if details:
         notice += f" Approved changes: {details}"
     if not details or edit["omitted"]:
-        notice += " Some or all approved values are omitted."
+        notice += omitted
     return notice, bool(changes) and details is None
 
 
