@@ -209,6 +209,9 @@ _BUILTIN_SANDBOX_DESCRIPTORS: tuple[SandboxProviderDescriptor, ...] = (
                 "precache_images",
                 "precache_on_startup",
                 "command",
+                "lifecycle",
+                "sync_workspace_on_release",
+                "quarantine_state_path",
             }
         ),
         accepted_option_keys=frozenset(),

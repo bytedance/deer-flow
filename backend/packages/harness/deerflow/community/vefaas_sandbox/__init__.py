@@ -10,7 +10,7 @@ from .client import (
     VeFaaSSnapshotRecord,
     sign_v4_headers,
 )
-from .provider import VeFaaSSandboxProvider
+from .provider import VeFaaSSandboxProvider, VeFaaSWriterFencedError
 
 __all__ = [
     "VeFaaSApiError",
@@ -21,5 +21,6 @@ __all__ = [
     "VeFaaSSnapshotNotFoundError",
     "VeFaaSSnapshotRecord",
     "VeFaaSSandboxProvider",
+    "VeFaaSWriterFencedError",
     "sign_v4_headers",
 ]
