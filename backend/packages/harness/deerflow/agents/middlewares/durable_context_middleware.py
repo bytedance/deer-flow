@@ -62,7 +62,7 @@ from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, r
 from deerflow.agents.task_continuity.state import normalize_task_history, normalize_task_notes
 from deerflow.agents.thread_state import _DELEGATION_LEDGER_MAX_ENTRIES, TERMINAL_STATUSES, delegation_key, find_delegation_key
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
-from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES
+from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.tools import artifact_registry
@@ -100,7 +100,14 @@ _DATA_BLOCK_CLOSE = "</durable_context_data>"
 _UPDATE_BLOCK_OPEN = "<durable_context_update>"
 _UPDATE_BLOCK_CLOSE = "</durable_context_update>"
 _SECTION_BOUNDARY = re.compile(r"(?=\n\n)")
-_SUMMARY_RENDER_CHAR_BUDGET = 6000
+# Reserve at most a quarter of the active model's context window for the
+# rendered summary (at a conservative 3 chars/token so realistic summaries fit
+# completely untruncated while pathological ones cannot exhaust the pinned
+# durable-context slot). When neither the middleware nor the model profile
+# declares a window, derive the default from SMALL_WINDOW_TRIGGER_TOKENS.
+_SUMMARY_CONTEXT_WINDOW_SHARE = 0.25
+_SUMMARY_CHARS_PER_TOKEN = 3
+_DEFAULT_SUMMARY_RENDER_CHAR_BUDGET = int(SMALL_WINDOW_TRIGGER_TOKENS * _SUMMARY_CONTEXT_WINDOW_SHARE * _SUMMARY_CHARS_PER_TOKEN)
 # Same cap as ``runtime.goal.MAX_GOAL_OBJECTIVE_CHARS``. The goal routes enforce
 # it, but ``POST /threads/{id}/state`` can write the channel without them.
 _GOAL_RENDER_CHAR_BUDGET = 4000
@@ -173,6 +180,36 @@ def _bound_text(text: str, cap: int) -> str:
     return f"{text[:head]}{omitted_marker}{text[-tail:]}"
 
 
+def _positive_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _summary_omission_notice(omitted_chars: int, *, task_continuity_enabled: bool) -> str:
+    recovery = "use history_search or history_read to recover missing details." if task_continuity_enabled else "check available retrieval tools or re-verify if a detail is missing."
+    return f"\n\n[... {omitted_chars} chars omitted from the middle due to context budget. Do not assume omitted details are absent; {recovery}]\n\n"
+
+
+def _bound_summary_text(text: str, cap: int, *, task_continuity_enabled: bool = False) -> str:
+    """Keep the full summary within *cap*; otherwise elide the middle with an explicit notice."""
+    if len(text) <= cap:
+        return text
+    if cap <= 0:
+        return ""
+    # Reserve space using the widest possible omitted-count width so the
+    # bounded output never exceeds *cap*.
+    worst_notice = _summary_omission_notice(len(text), task_continuity_enabled=task_continuity_enabled)
+    available = cap - len(worst_notice)
+    if available < 2:
+        return _bound_text(text, cap)
+    head = available * 2 // 3
+    tail = available - head
+    if tail <= 0:
+        return _bound_text(text, cap)
+    omitted_chars = len(text) - head - tail
+    notice = _summary_omission_notice(omitted_chars, task_continuity_enabled=task_continuity_enabled)
+    return f"{text[:head]}{notice}{text[-tail:]}"
+
+
 def _active_goal_objective(goal: object) -> str | None:
     """Return the objective of the thread's active ``/goal``, if there is one."""
     if not isinstance(goal, dict) or goal.get("status") != "active":
@@ -194,6 +231,8 @@ def _render_durable_sections(
     goal_objective: str | None = None,
     active_result_refs: set[str] | None = None,
     pii_redaction_config: PiiRedactionConfig | None = None,
+    summary_char_budget: int | None = None,
+    task_continuity_enabled: bool = False,
 ) -> dict[str, str]:
     """Render each durable field as its own section, in display order.
 
@@ -209,7 +248,11 @@ def _render_durable_sections(
         sections["goal"] = f"{_ACTIVE_GOAL_OPEN}\n{escape(bounded_goal, quote=False)}\n{_ACTIVE_GOAL_CLOSE}"
 
     if summary_text:
-        bounded_summary = _bound_text(str(summary_text), _SUMMARY_RENDER_CHAR_BUDGET)
+        # Render the full redacted summary when it fits within the model-aware
+        # budget (#10104); bound only oversized summaries with an explicit
+        # omission notice before HTML-escaping the emitted text.
+        effective_budget = _DEFAULT_SUMMARY_RENDER_CHAR_BUDGET if summary_char_budget is None else summary_char_budget
+        bounded_summary = _bound_summary_text(str(summary_text), effective_budget, task_continuity_enabled=task_continuity_enabled)
         sections["summary"] = f"{_SUMMARY_HEADING}\n{escape(bounded_summary, quote=False)}"
 
     sections.update(delegation_ledger.render_delegation_sections(ledger or [], active_result_refs=active_result_refs, pii_redaction_config=pii_redaction_config))
@@ -901,6 +944,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         pii_redaction_config: PiiRedactionConfig | None = None,
         skill_authorization=None,
         entry_decisions_owner_token: str | None = None,
+        context_window: int | None = None,
     ) -> None:
         super().__init__()
         self._task_continuity_enabled = task_continuity_enabled
@@ -910,6 +954,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         self._inject_tool_artifacts = inject_tool_artifacts
         self._skill_authorization = skill_authorization
         self._entry_decisions_owner_token = entry_decisions_owner_token
+        self._context_window = _positive_int(context_window)
 
     def release_policy_parameters(self) -> dict[str, object]:
         """Describe the normalized inputs that govern capture and injection."""
@@ -920,7 +965,18 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             "inject_tool_artifacts": self._inject_tool_artifacts,
             "pii_redaction_enabled": bool(self._pii_redaction_config and self._pii_redaction_config.enabled),
             "skill_entry_render_filter": bool(self._skill_authorization),
+            "context_window": self._context_window,
         }
+
+    def _resolve_summary_render_char_budget(self, model: object = None) -> int:
+        window = self._context_window
+        if window is None and model is not None:
+            profile = getattr(model, "profile", None)
+            if isinstance(profile, Mapping):
+                window = _positive_int(profile.get("max_input_tokens"))
+        if window is None:
+            return _DEFAULT_SUMMARY_RENDER_CHAR_BUDGET
+        return max(1, int(window * _SUMMARY_CONTEXT_WINDOW_SHARE * _SUMMARY_CHARS_PER_TOKEN))
 
     def _skill_entry_decisions(self, runtime: Runtime | None) -> dict[str, bool] | None:
         if self._skill_authorization is None or not self._entry_decisions_owner_token:
@@ -995,7 +1051,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             updates["skill_context"] = skills
         return updates or None
 
-    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage]) -> dict[str, str]:
+    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage], *, model: object = None) -> dict[str, str]:
         active_result_refs = None
         if state.get("summary_text") and state.get("delegations"):
             # result_ref uses the tool message id, falling back to the provider call id.
@@ -1014,9 +1070,11 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             goal_objective=redact_text(_active_goal_objective(state.get("goal")), self._pii_redaction_config),
             active_result_refs=active_result_refs,
             pii_redaction_config=self._pii_redaction_config,
+            summary_char_budget=self._resolve_summary_render_char_budget(model),
+            task_continuity_enabled=self._task_continuity_enabled,
         )
 
-    def _plan_emission(self, state: AgentState, messages: list[AnyMessage], runtime: Runtime | None) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
+    def _plan_emission(self, state: AgentState, messages: list[AnyMessage], runtime: Runtime | None, *, model: object = None) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
         """Return (frozen block for the request, snapshot write, appended updates).
 
         The frozen block is rendered once per session, then projected under the
@@ -1028,7 +1086,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         appended after the whole latest turn, so the request stream keeps
         growing instead of diverging.
         """
-        sections = self._durable_sections(state, runtime, messages)
+        sections = self._durable_sections(state, runtime, messages, model=model)
         digests = {name: _section_digest(text) for name, text in sections.items()}
         snapshot = state.get("durable_context_snapshot")
         anchor_write: dict | None = None
@@ -1123,7 +1181,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         """
         state = request.state or {}
         history = list(request.messages)
-        anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime)
+        anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime, model=getattr(request, "model", None))
         if anchor_write is not None:
             # Only a snapshot created while the delta contract actually rides
             # this request may use handle-level deltas: a chained continuation
