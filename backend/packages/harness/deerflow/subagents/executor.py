@@ -355,8 +355,19 @@ def _call_id_key(call_id: str | None) -> str:
     return "" if call_id in (None, "None", "missing_tool_call_id") else call_id
 
 
+def _replaced_an_earlier_message(earlier: list[Any], keys: list[str]) -> bool:
+    """Whether a result of the calls *keys* took the place of an earlier message.
+
+    Call IDs can repeat between turns, so only a result that no earlier call
+    accounts for is one of theirs.
+    """
+    unclaimed = Counter(_call_id_key(item.tool_call_id) for item in earlier if isinstance(item, ToolMessage))
+    unclaimed.subtract(_call_id_key(call["id"]) for item in earlier if isinstance(item, AIMessage) for call in item.tool_calls)
+    return any(unclaimed[key] > 0 for key in keys)
+
+
 def _terminal_direct_results(final_state: Any, return_direct_tools: set[str], registered_tools: set[str] | None = None) -> list[ToolMessage] | None:
-    """Match a complete terminal direct-tool batch in call order.
+    """Match the results of a terminal direct-tool batch in call order.
 
     LangChain ends the graph when every call to a registered tool is direct, so
     a call to an unknown tool belongs to the batch, together with its error.
@@ -364,7 +375,12 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str], re
 
     Every call needs a result of its own. Calls that share an ID are matched by
     position, because the graph appends results in call order, so that one
-    result never stands in for another.
+    result never stands in for another. A batch that ran but left some call
+    without its result ends with an error, so that it counts as a failure. The
+    graph replaces a message when a tool returns another one with the same ID.
+
+    Returns None when the last turn was not such a batch, or ended with text
+    before its tools ran.
     """
     if not final_state or not return_direct_tools:
         return None
@@ -378,13 +394,17 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str], re
         if registered_tools is not None:
             names &= registered_tools
         if names and names <= return_direct_tools:
-            results: dict[str, list[ToolMessage]] = {}
-            for item in messages[index + 1 :]:
-                if isinstance(item, ToolMessage):
-                    results.setdefault(_call_id_key(item.tool_call_id), []).append(item)
             keys = [_call_id_key(call["id"]) for call in calls]
+            found = [item for item in messages[index + 1 :] if isinstance(item, ToolMessage) and _call_id_key(item.tool_call_id) in keys]
+            results: dict[str, list[ToolMessage]] = {}
+            for item in found:
+                results.setdefault(_call_id_key(item.tool_call_id), []).append(item)
             if all(len(results.get(key, [])) == count for key, count in Counter(keys).items()):
                 return [results[key].pop(0) for key in keys]
+            if found or not message_content_to_text(message.content).strip() or _replaced_an_earlier_message(messages[:index], keys):
+                called = ", ".join(call["name"] for call in calls)
+                missing = f"Incomplete tool results: {len(calls)} call(s) ({called}) left {len(found)} result(s)."
+                return [*found, ToolMessage(content=missing, tool_call_id="", status="error")]
         return None
     return None
 
@@ -1435,9 +1455,20 @@ class SubagentExecutor:
         middlewares = apply_declared_tool_policy(middlewares, allowed=self.config.tools, disallowed=self.config.disallowed_tools, name_resolver=policy_names)
 
         # The step budget is exact unless a run can end with a direct-return tool.
-        available_tools = [*bound_tools, *(tool for m in middlewares for tool in getattr(m, "tools", None) or ())]
-        if any(getattr(tool, "return_direct", False) is True for tool in available_tools):
-            middlewares = [TurnLimitMiddleware(self.config.max_turns), *middlewares]
+        # Build the registry as create_agent does, so that a definition which
+        # another one overrides does not count.
+        from langgraph.prebuilt import ToolNode
+
+        available_tools = [*(tool for m in middlewares for tool in getattr(m, "tools", None) or ()), *bound_tools]
+        effective_tools = ToolNode([tool for tool in available_tools if not isinstance(tool, dict)]).tools_by_name
+        if any(tool.return_direct for tool in effective_tools.values()):
+            from deerflow.subagents.final_turn import FinalTurnMiddleware
+
+            turn_limit = TurnLimitMiddleware(self.config.max_turns)
+            for middleware in middlewares:
+                if isinstance(middleware, FinalTurnMiddleware):
+                    middleware.use_turn_counter(turn_limit.counter)
+            middlewares = [turn_limit, *middlewares]
 
         from deerflow.subagents.checkpoints import checkpoint_runtime
 
@@ -1486,8 +1517,6 @@ class SubagentExecutor:
         )
         # Use the compiled registry: it includes middleware tools, normalized
         # callables, and LangChain's last-definition-wins name precedence.
-        from langgraph.prebuilt import ToolNode
-
         tool_graph_node = agent.get_graph().nodes.get("tools")
         tool_node = tool_graph_node.data if tool_graph_node is not None else None
         registered = tool_node.tools_by_name if isinstance(tool_node, ToolNode) else {}

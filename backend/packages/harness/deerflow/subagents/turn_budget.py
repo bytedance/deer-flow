@@ -44,10 +44,11 @@ chain does.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, override
 
 from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langgraph.errors import GraphRecursionError
 from langgraph.runtime import Runtime
 
@@ -144,12 +145,19 @@ def resolve_counted_recursion_limit(max_turns: int, middlewares: Sequence[Any]) 
     """A ``recursion_limit`` that never cuts a run short of *max_turns* turns.
 
     For a chain that starts with :class:`TurnLimitMiddleware`, which enforces the
-    turns itself. Every turn may run the ``after_agent`` hooks and jump back to
-    the model. One turn more than allowed leaves room for the step on which the
+    turns itself. Every turn may repeat the ``before_model`` hooks once before the
+    model runs, run the ``after_agent`` hooks and jump back to the model. One turn more than allowed leaves room for the step on which the
     graph ends and for a jump out of ``before_agent``.
     """
-    after_agent = _count_nodes(middlewares, _INVOCATION_HOOK_PAIRS[1:])
-    return (max(1, max_turns) + 1) * (count_turn_steps(middlewares) + after_agent) + count_invocation_steps(middlewares)
+    repeated = _count_nodes(middlewares, (_LOOP_HOOK_PAIRS[0], _INVOCATION_HOOK_PAIRS[1]))
+    return (max(1, max_turns) + 1) * (count_turn_steps(middlewares) + repeated) + count_invocation_steps(middlewares)
+
+
+class TurnCounter:
+    """The model turns started in one run, shared by copies of a middleware."""
+
+    def __init__(self) -> None:
+        self.started = 0
 
 
 class TurnLimitMiddleware(AgentMiddleware[AgentState]):
@@ -162,21 +170,34 @@ class TurnLimitMiddleware(AgentMiddleware[AgentState]):
     another one begin. The error is the one LangGraph raises at its own limit, so
     the executor handles both alike.
 
-    Must be the first middleware, so that it decides before other hooks run.
+    A turn starts when the model node runs. A ``before_model`` hook may send the
+    graph back to the first hook before that, which starts no turn.
+
+    Must be the first middleware, so that it decides before other hooks run and
+    sees one model call per turn, however often the ones inside it retry.
     Construct a fresh instance per execution: its state covers one run.
     """
 
     def __init__(self, max_turns: int) -> None:
         super().__init__()
         self._max_turns = max(1, max_turns)
-        self._turn = 0
+        self.counter = TurnCounter()
 
     @override
     def before_model(self, state: AgentState, runtime: Runtime) -> None:
-        self._turn += 1
-        if self._turn > self._max_turns:
+        if self.counter.started >= self._max_turns:
             raise GraphRecursionError(f"Reached max_turns={self._max_turns}")
 
     @override
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> None:
         self.before_model(state, runtime)
+
+    @override
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
+        self.counter.started += 1
+        return handler(request)
+
+    @override
+    async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
+        self.counter.started += 1
+        return await handler(request)

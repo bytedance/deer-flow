@@ -337,3 +337,16 @@ class TestTurnLimitMiddleware:
 
         assert self._run(["answer"], max_turns, chain(max_turns - 1)) == (max_turns, True)
         assert self._run(["answer"], max_turns, chain(max_turns)) == (max_turns, False)
+
+    @pytest.mark.parametrize("max_turns", [1, 2, 6])
+    def test_a_redirect_before_every_model_call_takes_no_turn(self, max_turns):
+        def redirect(self, state, runtime):
+            self.redirected = not self.redirected
+            return {"jump_to": "model"} if self.redirected else None
+
+        def chain():
+            redirects = type("Redirects", (AgentMiddleware,), {"redirected": False, "before_model": hook_config(can_jump_to=["model"])(redirect)})()
+            return [_middleware("Before", "before_model"), redirects]
+
+        assert self._run(["ping"] * (max_turns - 1) + ["answer"], max_turns, chain()) == (max_turns, True)
+        assert self._run(["ping"], max_turns, chain()) == (max_turns, False)

@@ -12,6 +12,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Annotated
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware, hook_config
@@ -19,7 +20,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import tool
+from langchain_core.tools import InjectedToolCallId, tool
 
 from deerflow.agents.middlewares import tool_error_handling_middleware as middleware_module
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
@@ -697,6 +698,112 @@ async def test_a_direct_tool_next_to_an_unknown_tool_reports_the_failure(executo
     assert result.status == executor_module.SubagentStatus.FAILED
     for name in names:
         assert outputs[name] in result.error
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.parametrize("names", [("fail", "succeed"), ("succeed", "fail")])
+@pytest.mark.parametrize("narration", ["", "Publishing the answer now."])
+@pytest.mark.asyncio
+async def test_direct_results_that_replace_each_other_are_a_failure(executor_module, monkeypatch, tmp_path, names, narration, max_turns):
+    # LangGraph keeps one of two messages that share an ID.
+    def direct_tool(name, status):
+        @tool(name, return_direct=True)
+        def run(tool_call_id: Annotated[str, InjectedToolCallId]) -> ToolMessage:
+            """Return the finished answer."""
+            return ToolMessage(id="shared", content=f"output of {name}", tool_call_id=tool_call_id, status=status)
+
+        return run
+
+    class CallBoth(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            calls = [{"name": name, "args": {}, "id": name} for name in names]
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=narration, tool_calls=calls))])
+
+    tools = [direct_tool("fail", "error"), direct_tool("succeed", "success")]
+
+    result = await _run(executor_module, monkeypatch, CallBoth(items=1, requests=[]), max_turns=max_turns, tools=tools)
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert f"output of {names[1]}" in result.error
+    assert "2 call(s)" in result.error and "left 1 result(s)" in result.error
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("call_ids", [("first", "second"), ("same", "same")])
+@pytest.mark.asyncio
+async def test_a_direct_result_that_replaces_an_earlier_one_is_a_failure(executor_module, monkeypatch, tmp_path, call_ids):
+    @tool("lookup")
+    def lookup_with_fixed_id(tool_call_id: Annotated[str, InjectedToolCallId]) -> ToolMessage:
+        """Look up the facts."""
+        return ToolMessage(id="shared", content="facts", tool_call_id=tool_call_id)
+
+    class LookupThenPublish(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.requests.append(messages)
+            name = ("lookup", "publish")[len(self.requests) - 1]
+            call = {"name": name, "args": {}, "id": call_ids[len(self.requests) - 1]}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    direct = lookup_with_fixed_id.model_copy(update={"name": "publish", "return_direct": True})
+
+    result = await _run(executor_module, monkeypatch, LookupThenPublish(items=1, requests=[]), max_turns=3, tools=[lookup_with_fixed_id, direct])
+
+    assert result.status == executor_module.SubagentStatus.FAILED
+    assert "left 0 result(s)" in result.error
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 2, 4])
+@pytest.mark.parametrize("fail_on_request", [None, 1])
+@pytest.mark.parametrize("history", ["full", "delta"])
+@pytest.mark.asyncio
+async def test_a_redirect_before_the_model_takes_no_turn(executor_module, monkeypatch, max_turns, fail_on_request, history):
+    if history == "delta":
+        # Delta history runs the graph with copies of the middlewares.
+        monkeypatch.setattr("deerflow.subagents.checkpoints.checkpoint_runtime", lambda: SimpleNamespace(mode="delta"))
+
+    class ReviseInputOnce(AgentMiddleware):
+        revised = False
+
+        @hook_config(can_jump_to=["model"])
+        async def abefore_model(self, state, runtime):
+            if not self.revised:
+                self.revised = True
+                return {"jump_to": "model"}
+
+    build = middleware_module.build_subagent_runtime_middlewares
+    monkeypatch.setattr(middleware_module, "build_subagent_runtime_middlewares", lambda *args, **kwargs: [*build(*args, **kwargs), ReviseInputOnce()])
+    model = _ResearchModel(items=10, fail_on_request=fail_on_request, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=max_turns, tools=[lookup, publish])
+
+    retries = 0 if fail_on_request is None else 1
+    assert len(model.requests) == max_turns + retries
+    # Only the last turn is asked for the report.
+    assert model.was_told() == [False] * (max_turns - 1 + retries) + [max_turns > 1]
+    assert result.stop_reason == "turn_capped"
+
+
+@pytest.mark.parametrize("overridden_is_direct", [False, True])
+@pytest.mark.asyncio
+async def test_an_overridden_direct_tool_does_not_change_the_turn_budget(executor_module, monkeypatch, tmp_path, overridden_is_direct):
+    class RestartExitHooks(AgentMiddleware):
+        tools = [lookup.model_copy(update={"return_direct": overridden_is_direct})]
+        restarted = False
+
+        @hook_config(can_jump_to=["end"])
+        async def aafter_agent(self, state, runtime):
+            if not self.restarted:
+                self.restarted = True
+                return {"jump_to": "end"}
+
+    build = middleware_module.build_subagent_runtime_middlewares
+    monkeypatch.setattr(middleware_module, "build_subagent_runtime_middlewares", lambda *args, **kwargs: [*build(*args, **kwargs), RestartExitHooks()])
+
+    result = await _run(executor_module, monkeypatch, _ResearchModel(items=0, requests=[]), max_turns=1, tools=[lookup])
+
+    assert result.stop_reason == "turn_capped"
     assert await _claim_dependent(tmp_path, result) == []
 
 
