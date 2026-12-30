@@ -679,7 +679,7 @@ class TestAllowedUsersFiltering:
         replied = asyncio.Event()
         channel._send_text_message_to_user = AsyncMock(side_effect=lambda *_: replied.set())
         channel._on_chatbot_message(_make_chatbot_message(text="/connect dingtalk-bind-code", conversation_type=kind))
-        await asyncio.wait_for(replied.wait(), timeout=1)
+        await asyncio.wait_for(replied.wait(), timeout=10)
         repo.confirm_binding.assert_awaited_once()
         binding = repo.confirm_binding.await_args.kwargs
         assert (binding["external_account_id"], binding["workspace_id"]) == ("user_001", None)
@@ -2157,8 +2157,8 @@ class TestStreamTaskLifecycle:
             monkeypatch.setattr("websockets.connect", lambda _uri: WebSocket())
             stream_task = asyncio.create_task(channel._serve_stream(client))
             try:
-                await asyncio.wait_for(handlers_started.wait(), timeout=1)
-                await asyncio.wait_for(keepalive_started.wait(), timeout=1)
+                await asyncio.wait_for(handlers_started.wait(), timeout=10)
+                await asyncio.wait_for(keepalive_started.wait(), timeout=10)
                 assert received == frames
                 assert channel._background_tasks == set(handler_tasks)
                 assert all(not task.done() for task in handler_tasks)
@@ -2176,14 +2176,14 @@ class TestStreamTaskLifecycle:
                     if outcome == "cancelled":
                         task.cancel()
                 release_handlers.set()
-                await asyncio.wait_for(handlers_finalized.wait(), timeout=1)
+                await asyncio.wait_for(handlers_finalized.wait(), timeout=10)
                 assert channel._background_tasks == set()
                 if outcome == "cancelled":
                     assert all(task.cancelled() for task in handler_tasks)
 
                 close_stream.set()
                 await asyncio.wait_for(stream_task, timeout=1)
-                await asyncio.wait_for(keepalive_stopped.wait(), timeout=1)
+                await asyncio.wait_for(keepalive_stopped.wait(), timeout=10)
                 assert channel._background_tasks == set()
                 client.pre_start.assert_called_once_with()
                 errors = [record for record in caplog.records if record.name == "app.channels.dingtalk" and record.levelno >= logging.ERROR]

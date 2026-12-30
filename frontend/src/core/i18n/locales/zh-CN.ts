@@ -2169,6 +2169,8 @@ export const zhCN: Translations = {
       reject: "拒绝",
       approveAll: "全部批准",
       rejectAll: "全部拒绝并结束",
+      legacyRecovery:
+        "这条旧版审批的工具调用 ID 缺失或重复。全部拒绝后即可继续对话，以下操作均不会执行。",
       submitDecisions: "提交所选决定",
       reasonLabel: "拒绝理由（可选）",
       reasonPlaceholder: "告诉智能体不应执行这些工具的原因……",

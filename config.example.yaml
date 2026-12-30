@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 72
+config_version: 73
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -166,7 +166,8 @@ lead_agent:
 #   summarization triggers (`summarization.trigger: [{type: fraction, ...}]`)
 #   resolve their thresholds from. Third-party OpenAI-compatible models carry no
 #   built-in profile, so without `context_window` a fraction trigger degrades
-#   (dropped with a warning) instead of crashing the agent build.
+#   (to 32000 tokens or the triggers beside it, with a warning) instead of crashing
+#   the agent build.
 # Leave `context_window` unset if the provider limit is unknown; the percentage
 # will not render. Verify configured values against the provider's model docs.
 #
@@ -2609,23 +2610,30 @@ summarization:
   # Trigger conditions - at least one required
   # Summarization runs when ANY threshold is met (OR logic)
   # You can specify a single trigger or a list of triggers
+  #
+  # When the provider reports token usage, the system prompt and the tool schemas count
+  # toward the trigger, like the summary and the messages in `keep`. A trigger close to
+  # their sum summarizes before nearly every model call.
   trigger:
-    # Trigger when token count reaches 32000
-    - type: tokens
-      value: 32000
+    # Trigger at 80% of the context window of the model that runs the turn. Declare
+    # `context_window` on that model's entry; third-party OpenAI-compatible models
+    # carry no built-in profile. When the window is unknown, 32000 tokens take the
+    # place of the fraction, unless another trigger stands beside it.
+    - type: fraction
+      value: 0.8
+    # Uncomment to also trigger when token count reaches 32000
+    # - type: tokens
+    #   value: 32000
     # Uncomment to also trigger when message count reaches 50
     # - type: messages
     #   value: 50
-    # Uncomment to trigger when 80% of model's max input tokens is reached.
-    # The percentage resolves from the SUMMARY model's declared `context_window`
-    # (summarization.model_name when set, else the run's own model): declare it
-    # on that models entry — third-party OpenAI-compatible models carry no
-    # built-in profile. Without it the fraction clause is dropped with a warning
-    # and any remaining absolute clauses keep working. If a separate summary
-    # model with a larger window is configured, prefer absolute `tokens`
-    # thresholds sized for the run model instead.
-    # - type: fraction
-    #   value: 0.8
+
+  # Upper limit in tokens for the fraction trigger. Every model call sends the whole
+  # history again, so a very large window need not be filled. With a limit, the fraction
+  # also leaves out the tokens reserved for the answer (the model's `max_tokens`, or 10%
+  # of the window), because the request guard drops history beyond that.
+  # null = no limit, and only the whole window counts.
+  max_trigger_tokens: 160000
 
   # Context retention policy after summarization
   # Specifies how much recent history to preserve
@@ -3421,7 +3429,9 @@ run_ownership:
 #   type: redis                  # recommended for Docker / multi-worker gateway
 #   redis_url: redis://redis:6379/0
 #   queue_maxsize: 256           # data events retained per run (Redis MAXLEN, min: 1).
-#                                # Older valid cursors receive SSE `gap`.
+#                                # Older valid cursors receive SSE `gap`. Also bounds
+#                                # the per-run queue of message frames awaiting a
+#                                # batched Redis write (backpressure when full).
 #   heartbeat_interval_seconds: 15  # idle interval (max: 86400) between
 #                                   # heartbeats sent to SSE, wait, and internal
 #                                   # stream consumers.

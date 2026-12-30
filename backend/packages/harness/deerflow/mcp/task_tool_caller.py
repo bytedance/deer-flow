@@ -12,9 +12,9 @@ from datetime import timedelta
 from functools import partial
 from typing import Any, Literal
 
-from deerflow.config.extensions_config import ExtensionsConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.config.paths import get_paths
-from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_authority, validate_task_agent_reference
+from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_authority, http_destination_digest, validate_task_agent_reference
 from deerflow.mcp.client import build_server_params
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.headers import apply_header_overrides
@@ -97,6 +97,23 @@ class McpTaskToolCaller:
         else:
             self._interceptors = [interceptor for interceptor in self._submit_interceptors if interceptor is not context_headers_interceptor]
 
+    def _configured_server(self, server_name: str) -> McpServerConfig:
+        server_config = self._extensions_config.get_enabled_mcp_servers().get(server_name)
+        if server_config is None:
+            raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} is missing or disabled in the startup configuration")
+        return server_config
+
+    def deployment_destination_digest(self, server_name: str) -> str:
+        """Identify the configured target before adding workspace or runtime credentials."""
+        server = self._configured_server(server_name)
+        if server.type in ("http", "sse"):
+            return http_destination_digest(server)
+        try:
+            connection = build_server_params(server_name, server)
+        except ValueError:
+            raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} has invalid launch settings") from None
+        return normalized_connection_fingerprint(connection)
+
     async def call_tool(
         self,
         *,
@@ -132,6 +149,10 @@ class McpTaskToolCaller:
             if user_id is None and agent_auth is not None:
                 raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use agent credentials")
             authority = await validate_task_agent_reference(user_id, server_name, agent_auth) if user_id is not None else None
+            # The live grant and the caller's startup snapshot can differ. Only
+            # an agent-authenticated HTTP connection checks the grant's destination.
+            if authority is not None and not self._configured_server(server_name).agent_auth:
+                raise McpTaskConnectionUnavailableError("MCP task server no longer uses agent credentials")
             # A worker can inherit the driving host's context, but a stored
             # owner is never proof of an authenticated foreground request.
             proof = get_authenticated_user_id() if request_scoped_headers else None
@@ -192,9 +213,7 @@ class McpTaskToolCaller:
     ) -> Any:
         is_background_call = not request_scoped_headers
         interceptors = self._interceptors if is_background_call else self._submit_interceptors
-        server_config = self._extensions_config.get_enabled_mcp_servers().get(server_name)
-        if server_config is None:
-            raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} is missing or disabled in the startup configuration")
+        server_config = self._configured_server(server_name)
         # A restart can replace a static connection with a user-mapped one.
         user_auth = get_http_user_auth(server_config)
         if user_id is None and (user_auth is not None or server_config.agent_auth or server_config.uses_user_scoped_stdio_auth):

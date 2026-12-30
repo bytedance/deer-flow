@@ -277,7 +277,7 @@ async def test_compaction_follows_each_durable_renderer(monkeypatch, field, rena
             "delegations": (delegation_ledger, "DELEGATION_LEDGER_HEADING"),
             "delegation_excerpts": (delegation_ledger, "DELEGATION_EXCERPTS_HEADING"),
             "skills": (skill_context, "SKILL_CONTEXT_HEADING"),
-            "artifacts": (artifact_registry, "ARTIFACT_REGISTRY_HEADING"),
+            "artifacts": (artifact_registry, "ARTIFACT_RENDER_HEADING"),
             "task_notes": (durable_context_middleware, "_TASK_NOTES_HEADING"),
         }[field]
         # Change the renderer's presentation contract, without touching the
