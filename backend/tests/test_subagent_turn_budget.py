@@ -7,8 +7,7 @@ Covers:
 - A pin test that compiles real ``create_agent`` graphs and binary-searches the
   smallest ``recursion_limit`` that completes N turns, so the formula is checked
   against the installed LangChain rather than against its documentation
-- ``TurnLimitMiddleware`` letting a finished last turn close without buying a
-  model call
+- ``TurnLimitMiddleware`` letting the last turn finish and no other one begin
 - Jump detection across every hook LangChain wires a jump edge for, and the
   shortfall each kind of jump causes against a compiled graph
 """
@@ -22,7 +21,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from langgraph.errors import GraphRecursionError
 
-from deerflow.subagents.turn_budget import TurnLimitMiddleware, count_invocation_steps, count_turn_steps, find_jumping_hooks, resolve_recursion_limit
+from deerflow.subagents.turn_budget import TurnLimitMiddleware, count_invocation_steps, count_turn_steps, find_jumping_hooks, resolve_counted_recursion_limit, resolve_recursion_limit
 
 
 def _middleware(name: str, *hooks: str) -> AgentMiddleware:
@@ -301,12 +300,10 @@ class TestTurnLimitMiddleware:
                 message = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": f"call-{len(model_calls)}"}])
                 return ChatResult(generations=[ChatGeneration(message=message)])
 
-        turn_limit = TurnLimitMiddleware()
-        chain = [turn_limit, *chain]
-        turn_limit.measure(chain)
+        chain = [TurnLimitMiddleware(max_turns), *chain]
         agent = create_agent(model=ToolModel(turns=0), tools=[ping, answer], middleware=chain, checkpointer=False)
         try:
-            agent.invoke({"messages": [("user", "go")]}, {"recursion_limit": resolve_recursion_limit(max_turns, chain) + turn_limit.closing_steps})
+            agent.invoke({"messages": [("user", "go")]}, {"recursion_limit": resolve_counted_recursion_limit(max_turns, chain)})
         except GraphRecursionError:
             return len(model_calls), False
         return len(model_calls), True
@@ -316,26 +313,27 @@ class TestTurnLimitMiddleware:
         [
             (),
             ("before_model",),
-            ("before_agent", "before_model", "after_agent"),
             ("before_agent", "before_model", "after_model", "after_agent"),
         ],
     )
+    @pytest.mark.parametrize("idle_after_agent_hooks", [0, 5])
     @pytest.mark.parametrize("max_turns", [1, 3])
-    def test_only_a_finished_last_turn_reaches_the_end(self, hooks, max_turns):
-        chain = [_middleware("Hooks", *hooks)]
+    def test_only_a_finished_last_turn_reaches_the_end(self, hooks, idle_after_agent_hooks, max_turns):
+        chain = [_middleware("Hooks", *hooks), *(_middleware(f"Idle{i}", "after_agent") for i in range(idle_after_agent_hooks))]
 
         assert self._run(["ping"] * (max_turns - 1) + ["answer"], max_turns, chain) == (max_turns, True)
         assert self._run(["ping"], max_turns, chain) == (max_turns, False)
 
-    @pytest.mark.parametrize(("jumps", "outcome"), [(1, (2, True)), (2, (2, False))])
-    def test_a_jump_counts_only_while_it_is_pending(self, jumps, outcome):
-        class AskForAnotherPass(AgentMiddleware):
-            left = jumps
+    @pytest.mark.parametrize("hook", ["after_model", "after_agent"])
+    @pytest.mark.parametrize("max_turns", [1, 2, 6])
+    def test_every_jump_to_the_model_takes_one_turn(self, hook, max_turns):
+        def jump(self, state, runtime):
+            if self.left:
+                self.left -= 1
+                return {"jump_to": "model"}
 
-            @hook_config(can_jump_to=["model"])
-            def after_agent(self, state, runtime):
-                if self.left:
-                    self.left -= 1
-                    return {"jump_to": "model"}
+        def chain(jumps):
+            return [type("Jumps", (AgentMiddleware,), {"left": jumps, hook: hook_config(can_jump_to=["model"])(jump)})()]
 
-        assert self._run(["answer"], 2, [AskForAnotherPass()]) == outcome
+        assert self._run(["answer"], max_turns, chain(max_turns - 1)) == (max_turns, True)
+        assert self._run(["answer"], max_turns, chain(max_turns)) == (max_turns, False)

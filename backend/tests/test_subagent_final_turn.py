@@ -473,8 +473,7 @@ async def test_a_follow_up_during_the_direct_tool_is_not_lost_silently(executor_
 
 @pytest.mark.asyncio
 async def test_a_follow_up_still_queued_at_the_turn_limit_is_not_lost_silently(executor_module, monkeypatch, tmp_path):
-    # Every follow-up spends one step outside the turn budget, so the last one
-    # reaches the limit before the model reads it.
+    # The last one arrives on the last turn, so the model never reads it.
     gate = ChildInputGate()
     sent = []
 
@@ -584,7 +583,6 @@ async def test_a_direct_failure_is_reported_for_every_spelling_of_a_missing_call
 @pytest.mark.parametrize("max_turns", [2, 3])
 @pytest.mark.asyncio
 async def test_a_handled_follow_up_does_not_cap_the_direct_result_after_it(executor_module, monkeypatch, tmp_path, max_turns):
-    # The follow-up on turn 1 spends a step that the turn budget does not count.
     gate = ChildInputGate()
 
     @tool("lookup", return_direct=True)
@@ -638,6 +636,68 @@ async def test_a_direct_result_is_capped_when_a_middleware_wanted_another_pass(e
         assert result.result == "fact-1"
         assert result.stop_reason == "turn_capped"
         assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("extra", ["after_model_jump", "idle_after_agent_hooks"])
+@pytest.mark.asyncio
+async def test_no_direct_tool_runs_beyond_the_turn_limit(executor_module, monkeypatch, tmp_path, extra):
+    # Neither a jump that skips the tools nor steps reserved for idle hooks may
+    # pay for a second turn.
+    published = []
+
+    @tool("publish", return_direct=True)
+    def recorded_publish(facts: str) -> str:
+        """Return the finished answer."""
+        published.append(facts)
+        return f"published: {facts}"
+
+    class ReviseDraft(AgentMiddleware):
+        @hook_config(can_jump_to=["model"])
+        async def aafter_model(self, state, runtime):
+            return {"jump_to": "model"} if state["messages"][-1].content == "draft" else None
+
+    if extra == "after_model_jump":
+        hooks = [ReviseDraft()]
+        first = AIMessage(content="draft")
+    else:
+        hooks = [type(f"Idle{i}", (AgentMiddleware,), {"after_agent": lambda self, state, runtime: None})() for i in range(3)]
+        first = AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"item": 1}, "id": "lookup"}])
+    build = middleware_module.build_subagent_runtime_middlewares
+    monkeypatch.setattr(middleware_module, "build_subagent_runtime_middlewares", lambda *args, **kwargs: [*build(*args, **kwargs), *hooks])
+
+    class PublishSecond(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.requests.append(messages)
+            message = first if len(self.requests) == 1 else AIMessage(content="", tool_calls=[{"name": "publish", "args": {"facts": "all"}, "id": "publish"}])
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    model = PublishSecond(items=1, requests=[])
+
+    result = await _run(executor_module, monkeypatch, model, max_turns=1, tools=[lookup, recorded_publish])
+
+    assert len(model.requests) == 1
+    assert published == []
+    assert result.stop_reason == "turn_capped"
+    assert await _claim_dependent(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+@pytest.mark.parametrize("names", [("broken_publish", "absent_tool"), ("absent_tool", "broken_publish"), ("publish", "absent_tool")])
+@pytest.mark.asyncio
+async def test_a_direct_tool_next_to_an_unknown_tool_reports_the_failure(executor_module, monkeypatch, tmp_path, names, max_turns):
+    # LangChain ends the graph here, because it only looks at registered tools.
+    class CallUnknownTool(_ResearchModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            calls = [{"name": name, "args": {"facts": "all"}, "id": name} for name in names]
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
+
+    result = await _run(executor_module, monkeypatch, CallUnknownTool(items=1, requests=[]), max_turns=max_turns, tools=[lookup, publish, broken_publish])
+
+    outputs = {"broken_publish": "publishing is offline", "publish": "published: all", "absent_tool": "absent_tool is not a valid tool"}
+    assert result.status == executor_module.SubagentStatus.FAILED
+    for name in names:
+        assert outputs[name] in result.error
+    assert await _claim_dependent(tmp_path, result) == []
 
 
 @pytest.mark.asyncio
