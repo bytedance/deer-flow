@@ -123,7 +123,7 @@ While a reply is streaming and the header total is enabled, the visible chat che
 
 When streaming ends or you stop the reply, the header and its menu return to settled usage. A follow-up read checks for a late update. After Stop, this check still runs if you start another reply right away. If a refresh fails, an earlier successful read can still supply the total.
 
-A pending reply can be missing from the live count. Before replacing usage from visible messages with zero, the header checks that the refresh covers the runs seen while streaming. If the live total stayed at zero, the completed count must also exceed the highest count already seen before the turn, or the first live count when there was no history.
+A pending reply can be missing from the live count. Before replacing usage from visible messages with zero, the header checks that the refresh covers the runs seen while streaming. When you restart quickly, the count must also cover earlier tracked replies that were still pending. A reply already counted is included only once. With no history and a zero live total, the count must advance past the first live reading. These checks use counts, so they cannot identify individual runs.
 
 Leaving a thread discards unfinished checks. A confirmed zero survives navigation while the thread stays cached, until a new stream starts or the settled run count increases. Without confirmation, a cached zero falls back to usage from visible messages.
 

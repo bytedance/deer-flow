@@ -2098,16 +2098,22 @@ type UsageReads = {
   pending: Set<AbortController>;
   pages: number;
   observedRuns?: number;
-  stream?: { history?: number; polled: boolean; stopped?: boolean };
+  stream?: {
+    history?: number;
+    firstSettled?: number;
+    polled: boolean;
+    stopped?: boolean;
+    ended?: boolean;
+  };
   coverage?: {
     baseline: number;
-    runs: number;
+    minimumRuns: number;
     reported: boolean;
     settledRuns?: number;
   };
   zeros?: WeakSet<object>;
   eofTimer?: ReturnType<typeof setTimeout>;
-  stopTimer?: ReturnType<typeof setTimeout>;
+  stopTimers: Set<ReturnType<typeof setTimeout>>;
   nextRead: number;
   contextRead: number;
 };
@@ -2117,7 +2123,13 @@ const usageReads = new WeakMap<Query, UsageReads>();
 function readsFor(query: Query): UsageReads {
   let reads = usageReads.get(query);
   if (!reads) {
-    reads = { pending: new Set(), pages: 0, nextRead: 0, contextRead: 0 };
+    reads = {
+      pending: new Set(),
+      stopTimers: new Set(),
+      pages: 0,
+      nextRead: 0,
+      contextRead: 0,
+    };
     usageReads.set(query, reads);
   }
   return reads;
@@ -2143,8 +2155,10 @@ async function readSettledUsage(
   // Even a partial settlement can advance the next turn's baseline.
   // Keep the current turn's starting count fixed across manual refreshes.
   const runs = usage.total_runs;
-  if (Number.isSafeInteger(runs) && runs >= 0)
+  if (Number.isSafeInteger(runs) && runs >= 0) {
     reads.observedRuns = Math.max(reads.observedRuns ?? 0, runs);
+    if (reads.stream && !reads.zeros) reads.stream.firstSettled ??= runs;
+  }
   const previous = query?.state.data as
     | ThreadTokenUsageResponse
     | null
@@ -2160,8 +2174,8 @@ async function readSettledUsage(
     // can be just history. Require progress past that history, as well as
     // coverage of every run count observed during the turn.
     const minimum = coverage.reported
-      ? coverage.runs
-      : Math.max(coverage.runs, coverage.baseline + 1);
+      ? coverage.minimumRuns
+      : Math.max(coverage.minimumRuns, coverage.baseline + 1);
     // A later idle read may include another reply the header never saw.
     // Bind evidence to the first covering settlement, even if nonzero.
     if (Number.isSafeInteger(runs) && runs >= minimum) {
@@ -2277,27 +2291,22 @@ async function refreshSettledUsage(
   }
 }
 
-// Stop owns the deadline for a cancelled turn. A subsequent stream can
-// retire an EOF-only refresh, but still needs the stopped run's total.
+// Each Stop still needs its own read after a restart. Only an EOF-only
+// deadline can be retired when the next stream takes over.
 function scheduleFinalRefresh(
   client: QueryClient,
   threadId: string,
+  query: Query,
   source: "stop" | "eof",
 ) {
-  const query = usageQuery(client, threadId);
-  if (!query) return;
-  startSettlement(query);
   const reads = readsFor(query);
-  if (source === "stop" && reads.stream) reads.stream.stopped = true;
-  if (source === "eof" && reads.stream?.stopped) return;
-  const timer = source === "stop" ? "stopTimer" : "eofTimer";
-  clearTimeout(reads.eofTimer);
-  if (source === "stop") clearTimeout(reads.stopTimer);
-  reads[timer] = setTimeout(() => {
-    reads[timer] = undefined;
+  const timer = setTimeout(() => {
+    reads.stopTimers.delete(timer);
     if (query.isActive() && usageQuery(client, threadId) === query)
       void refreshSettledUsage(client, threadId, "final");
   }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
+  if (source === "stop") reads.stopTimers.add(timer);
+  else reads.eofTimer = timer;
 }
 
 export async function stopThreadAndInvalidateCaches(
@@ -2306,12 +2315,33 @@ export async function stopThreadAndInvalidateCaches(
   threadId: string | null | undefined,
   isMock = false,
 ) {
+  // Cancelling a known run can outlive its stream (or start without one).
+  // A successor may already have queued its own EOF refresh when we return.
+  const query =
+    !isMock && threadId ? usageQuery(queryClient, threadId) : undefined;
+  const reads = query && readsFor(query);
+  const target = reads?.stream;
+  const page = reads?.stopTimers;
   try {
     await stop();
   } finally {
-    invalidateStoppedThreadCaches(queryClient, threadId, isMock);
+    invalidateStoppedThreadViews(queryClient, threadId, isMock);
     if (!isMock) {
-      if (threadId) scheduleFinalRefresh(queryClient, threadId, "stop");
+      if (
+        threadId &&
+        query &&
+        reads &&
+        reads.stopTimers === page &&
+        usageQuery(queryClient, threadId) === query
+      ) {
+        if (reads.stream === target) {
+          if (target) target.stopped = true;
+          clearTimeout(reads.eofTimer);
+          startSettlement(query);
+        }
+        void refreshSettledUsage(queryClient, threadId, "refresh");
+        scheduleFinalRefresh(queryClient, threadId, query, "stop");
+      }
       globalThis.setTimeout(() => {
         invalidateStoppedThreadViews(queryClient, threadId, false);
       }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
@@ -5130,7 +5160,9 @@ export function useThreadTokenUsage(
     return () => {
       if (--reads.pages) return;
       clearTimeout(reads.eofTimer);
-      clearTimeout(reads.stopTimer);
+      for (const timer of reads.stopTimers) clearTimeout(timer);
+      // Retire in-flight cancellations along with their scheduled reads.
+      reads.stopTimers = new Set();
       reads.stream = undefined;
       const data = query.state.data;
       if (!data || typeof data !== "object" || !reads.zeros?.has(data)) {
@@ -5194,21 +5226,40 @@ export function useActiveThreadTokenUsage(
     if (!query) return;
     const reads = readsFor(query);
     if (!streaming) {
-      if (reads.stream?.polled)
-        scheduleFinalRefresh(queryClient, threadId, "eof");
-      reads.stream = undefined;
+      const stream = reads.stream;
+      if (!stream || stream.ended) return;
+      stream.ended = true;
+      const coverage = reads.coverage;
+      if (coverage && stream.history === undefined && !coverage.reported) {
+        // On a cold mount, the first poll may already include this run.
+        // A smaller settled count proves that slot was already reserved.
+        const prior = Math.min(
+          coverage.baseline,
+          stream.firstSettled ?? coverage.baseline,
+        );
+        coverage.minimumRuns = Math.max(coverage.minimumRuns, prior + 1);
+      }
+      if (stream.polled && !stream.stopped) {
+        startSettlement(query);
+        scheduleFinalRefresh(queryClient, threadId, query, "eof");
+      }
       return;
     }
     // Remounting the indicator during the same stream is not a new turn.
-    if (!reads.stream) {
+    if (!reads.stream || reads.stream.ended) {
       // A manual refresh may already include this turn by the time the
       // first poll resolves. Freeze the count before accepting live data.
       const cached = query.state.data as
         | ThreadTokenUsageResponse
         | null
         | undefined;
+      // A pending run can be absent even from the last live poll. Carry
+      // the previous lower bound, without charging an already counted run twice.
+      const observed = reads.observedRuns ?? cached?.total_runs;
       reads.stream = {
-        history: reads.observedRuns ?? cached?.total_runs,
+        history: reads.coverage
+          ? Math.max(observed ?? 0, reads.coverage.minimumRuns)
+          : observed,
         polled: false,
       };
       clearTimeout(reads.eofTimer);
@@ -5224,16 +5275,16 @@ export function useActiveThreadTokenUsage(
     }
     const { runs, tokens } = active.data;
     if (!Number.isSafeInteger(runs) || runs < 0) return;
-    // A stopped run can enter the settled count after the next turn
-    // starts. It was already visible here, so it belongs to history then.
     reads.observedRuns = Math.max(reads.observedRuns ?? 0, runs);
     const coverage = (reads.coverage ??= {
       // On a cold start the first poll itself is our only baseline.
       baseline: reads.stream.history ?? runs,
-      runs,
+      // Reserve one slot per tracked turn with a known starting count.
+      // A cold poll may already include this run.
+      minimumRuns: (reads.stream.history ?? 0) + 1,
       reported: false,
     });
-    coverage.runs = Math.max(coverage.runs, runs);
+    coverage.minimumRuns = Math.max(coverage.minimumRuns, runs);
     coverage.reported ||= runs > 0 && tokens.totalTokens > 0;
   }, [activeId, active.data, current, queryClient, streaming, threadId]);
 

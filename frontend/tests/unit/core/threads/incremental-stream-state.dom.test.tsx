@@ -1346,3 +1346,170 @@ test("updates rendered thread state without receiving a values frame", async () 
   });
   expect(result.current.thread.messages).toEqual([existingMessage]);
 });
+
+test.each(["pending", "paid", "twice", "poll first", "EOF"])(
+  "a restarted reply needs its own settled run (%s)",
+  async (mode) => {
+    const view = mountUsage(false);
+    view.update(false);
+    view.first.reply(0);
+    await view.tick();
+    const paid = mode === "paid";
+    const previous = mode === "twice" ? 2 : 1;
+    for (let i = 0; i < previous; i++) {
+      view.update(true);
+      view.active().reply(0, 200, true, "A", paid ? 2 : 1);
+      await view.tick();
+      await view.stop();
+      view.update(false);
+      view.latest().reply(0, 200, undefined, "A", paid ? 2 : 1);
+      await view.tick(500);
+    }
+
+    view.update(true);
+    const history = 1 + previous;
+    view.active().reply(0, 200, true, "A", mode === "poll first" ? 1 : history);
+    await view.tick(view.delay - 500);
+    view.latest().reply(0, 200, undefined, "A", history);
+    await view.tick();
+    if (mode === "EOF") view.notify();
+    else await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", history + Number(paid));
+    await view.tick();
+    view.check(paid ? 0 : 68);
+    await view.checkMenu(paid ? 0 : 68);
+    view.remount();
+    await view.tick(view.delay);
+    view.latest().reply(0, paid ? 503 : 200, undefined, "A", history + 1);
+    await view.tick();
+    view.check(0);
+    await view.checkMenu(0);
+  },
+);
+
+test.each(["live", "queued", "rejected", "local", "early"])(
+  "a deferred Stop keeps both turns' refreshes (%s)",
+  async (mode) => {
+    const view = mountUsage(false);
+    view.update(false);
+    view.first.reply(100);
+    await view.tick();
+    if (mode === "local") view.update(true);
+    let release!: () => void;
+    const stop = stopThreadAndInvalidateCaches(
+      view.client,
+      () =>
+        new Promise<void>((resolve, reject) => {
+          release = () =>
+            mode === "rejected" ? reject(new Error("cancel")) : resolve();
+        }),
+      "A",
+    );
+    view.update(false);
+    if (mode !== "early") view.update(true);
+    const queued = mode === "queued";
+    if (queued) view.update(false);
+    await view.tick(100);
+    expect(view.reads()).toHaveLength(1);
+    release();
+    if (mode === "rejected") await expect(stop).rejects.toThrow("cancel");
+    else await stop;
+    view.latest().reply(100);
+    if (mode === "early") view.update(true);
+    await view.tick(view.delay - 100);
+    expect(view.reads()).toHaveLength(queued ? 3 : 2);
+    if (queued) view.latest().reply(160);
+    await view.tick(100);
+    expect(view.reads()).toHaveLength(queued ? 4 : 3);
+    view.latest().reply(queued ? 160 : 125);
+    await view.tick();
+    if (!queued) {
+      view.update(false);
+      view.check(125);
+      await view.tick(view.delay);
+      expect(view.reads()).toHaveLength(4);
+      view.latest().reply(160);
+      await view.tick();
+    }
+    view.check(160);
+    await view.checkMenu(160);
+  },
+);
+
+test.each(["equal", "smaller", "retired", "live first"])(
+  "a cold restart accounts for a pending run once (%s)",
+  async (mode) => {
+    const view = mountUsage();
+    if (mode === "live first") {
+      view.active().reply(0, 200, true);
+      await view.tick();
+    }
+    view.first.reply(0, 200, undefined, "A", mode === "smaller" ? 0 : 1);
+    if (mode !== "live first") view.active().reply(0, 200, true);
+    await view.tick();
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0);
+    await view.tick(500);
+    if (mode === "retired") {
+      view.switchTo("B");
+      view.switchTo("A");
+      view.latest().reply(0);
+      await view.tick();
+    }
+    view.update(true);
+    view.active().reply(0, 200, true, "A", 2);
+    await view.tick(1000);
+    if (mode !== "retired") view.latest().reply(0, 200, undefined, "A", 2);
+    await view.tick();
+    await view.stop();
+    view.update(false);
+    view.latest().reply(0, 200, undefined, "A", 2);
+    await view.tick();
+    const pending = mode === "equal" || mode === "live first";
+    view.check(pending ? 68 : 0);
+    await view.tick(view.delay);
+    view.latest().reply(0, pending ? 200 : 503, undefined, "A", 3);
+    await view.tick();
+    view.check(0);
+    await view.checkMenu(0);
+  },
+);
+
+test.each(["remount", "away", "return", "removed"])(
+  "a pending Stop belongs to its page (%s)",
+  async (mode) => {
+    const view = mountUsage();
+    view.first.reply(100);
+    await view.tick();
+    let release!: () => void;
+    const job = stopThreadAndInvalidateCaches(
+      view.client,
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      "A",
+    );
+    if (mode === "remount") view.remount(true);
+    else {
+      view.switchTo("B");
+      if (mode === "removed")
+        view.client.removeQueries({ queryKey: view.queryKey });
+      if (mode !== "away") view.switchTo("A");
+    }
+    release();
+    await job;
+    if (mode === "away") view.switchTo("A");
+    view.update(false);
+    view.latest().reply(121);
+    await view.tick();
+    const before = view.reads().length;
+    await view.tick(view.delay);
+    expect(view.reads()).toHaveLength(before + Number(mode === "remount"));
+    if (mode === "remount") view.latest().reply(144);
+    await view.tick();
+    view.check(mode === "remount" ? 144 : 121);
+  },
+);
