@@ -33,8 +33,9 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage, messages_from_dict
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage, convert_to_messages, messages_from_dict
 from langgraph.errors import GraphRecursionError
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import Command, StateSnapshot
 
 from deerflow.agents.human_input import read_human_input_response
@@ -907,20 +908,47 @@ class RunJournal(BaseCallbackHandler):
                 # writes in dict-state graphs. Preserve repeated writes rather
                 # than collapsing them into a dict. A list-form Command update
                 # is reserved for message-list graphs, not DeerFlow's state.
+                ordered = isinstance(update, tuple) and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update)
                 if isinstance(update, Mapping):
+                    # ToolNode validates mapping updates as message lists.
+                    if "messages" in update and not isinstance(update["messages"], list):
+                        return
                     updates = update.items()
-                elif isinstance(update, tuple) and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update):
+                elif ordered:
                     updates = update
                 else:
                     updates = ()
-                messages = []
+                messages: list[BaseMessage] = []
                 artifacts = []
                 for key, value in updates:
                     if key == "messages":
-                        if isinstance(value, ToolMessage):
-                            messages.append(value)
-                        elif isinstance(value, list):
-                            messages.extend(value)
+                        if ordered and not isinstance(value, list):
+                            value = [value]
+                        if not isinstance(value, list):
+                            continue
+                        # Reduce each write separately, just as the state does.
+                        # Removals of pre-existing history are outside the
+                        # callback's view, but removals of earlier local writes
+                        # must suppress those results before anything is saved.
+                        known_ids = {message.id for message in messages}
+                        write = []
+                        for raw_message in value:
+                            try:
+                                message = raw_message if isinstance(raw_message, BaseMessage) else convert_to_messages([raw_message])[0]
+                            except (TypeError, ValueError, NotImplementedError):
+                                logger.warning(f"on_tool_end {run_id}: invalid command update message: {type(raw_message)}")
+                                return
+                            if isinstance(message, RemoveMessage):
+                                if message.id != REMOVE_ALL_MESSAGES and message.id not in known_ids:
+                                    continue
+                            else:
+                                if isinstance(message, ToolMessage) and not message.id:
+                                    message.id = str(uuid4())
+                                    if isinstance(raw_message, dict):
+                                        raw_message["id"] = message.id
+                                known_ids.add(message.id)
+                            write.append(message)
+                        messages = add_messages(messages, write)
                     # A non-empty artifacts update is the artifact-production
                     # signal (#4272 slice 1); preserve every channel write.
                     elif key == "artifacts" and isinstance(value, list):
@@ -935,8 +963,6 @@ class RunJournal(BaseCallbackHandler):
                                 tool_name = self._current_run_tool_call_names.get(tool_call_id)
                                 if tool_name:
                                     artifact_tool_names.add(tool_name)
-                    elif not isinstance(message, BaseMessage):
-                        logger.warning(f"on_tool_end {run_id}: command update message is not BaseMessage: {type(message)}")
                 if artifacts:
                     artifact_tool_name = active_tool_name
                     if artifact_tool_name is None and len(artifact_tool_names) == 1:
