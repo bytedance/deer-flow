@@ -27,6 +27,10 @@ import { useThreadStream } from "@/core/threads/hooks";
 // pointer, a pointer that survives a failed join, and an onFinish callback
 // that runs inside the stream's try.
 
+const NOT_ON_THIS_WORKER = {
+  detail: "Run run-1 is not active on this worker and cannot be streamed",
+};
+
 const clientMockState = rs.hoisted(() => ({
   cancel: rs.fn(async () => undefined),
   getHistory: rs.fn(
@@ -46,7 +50,10 @@ const clientMockState = rs.hoisted(() => ({
 const toastMockState = rs.hoisted(() => ({ error: rs.fn() }));
 
 rs.mock("sonner", () => ({
-  toast: Object.assign(rs.fn(), { error: toastMockState.error }),
+  toast: Object.assign(rs.fn(), {
+    error: toastMockState.error,
+    warning: rs.fn(),
+  }),
 }));
 
 rs.mock("@/core/api", () => {
@@ -555,6 +562,7 @@ function mockGateway() {
     down: false,
     stateFailures: 0,
     stateStatus: 503,
+    listFailures: 0,
     readRun: () => Promise.resolve(Response.json(run())),
     fail: (): Response => {
       throw new TypeError("Failed to fetch");
@@ -614,6 +622,10 @@ function mockGateway() {
   clientMockState.joinStream.mockImplementation(runs.joinStream.bind(runs));
   clientMockState.listRuns.mockImplementation(async () => {
     if (gateway.down) gateway.fail();
+    if (gateway.listFailures > 0) {
+      gateway.listFailures -= 1;
+      throw new Error("HTTP 503");
+    }
     return turn > 0 ? [run() as unknown as Run] : [];
   });
   clientMockState.getHistory.mockImplementation(async () => {
@@ -626,6 +638,9 @@ function mockGateway() {
     const { pathname } = new URL(url, window.location.origin);
     if (gateway.down) return gateway.fail();
     if (pathname.endsWith(`/runs/run-${turn}`)) return gateway.readRun();
+    if (pathname.endsWith("/runs") && init.method === "GET") {
+      return Response.json(await clientMockState.listRuns("thread-1"));
+    }
     if (pathname.endsWith("/state")) {
       if (gateway.stateFailures > 0) {
         gateway.stateFailures -= 1;
@@ -886,14 +901,7 @@ describe.each(["sent", "reopened"])("a %s question", (opened) => {
       expect(first).toBe(1);
       gateway.failures = Infinity;
       if (stream === "409") {
-        gateway.fail = () =>
-          Response.json(
-            {
-              detail:
-                "Run run-1 is not active on this worker and cannot be streamed",
-            },
-            { status: 409 },
-          );
+        gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
       }
       gateway.stateFailures = stateFailures;
       if (status !== "running") gateway.saveReply();
@@ -918,4 +926,63 @@ describe.each(["sent", "reopened"])("a %s question", (opened) => {
       unmount();
     },
   );
+
+  // One kind of request fails while the rest of the Gateway works.
+  test.each([
+    "one runs list",
+    "the runs list for a minute",
+    "the run lookup",
+    "the run lookup and the runs list",
+    "the state after a gap",
+  ])("shows the saved reply when %s fails", async (failing) => {
+    const gateway = mockGateway();
+    if (opened === "reopened") {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") await send(result, "Count");
+    gateway.failures = Infinity;
+    gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    if (failing.includes("runs list")) {
+      gateway.listFailures = failing === "one runs list" ? 1 : 30;
+    }
+    if (failing.includes("run lookup")) {
+      gateway.readRun = async () => new Response("", { status: 503 });
+    }
+    if (failing === "the state after a gap") {
+      gateway.failures = 1;
+      gateway.stateFailures = 20;
+      gateway.fail = () => {
+        const gap = {
+          code: "stream_replay_gap",
+          run_id: "run-1",
+          requested_event_id: "1-0",
+          earliest_available_event_id: null,
+          latest_available_event_id: null,
+          recovery: "reload_durable_state",
+        };
+        gateway.failures = Infinity;
+        gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+        return new Response(`event: gap\ndata: ${JSON.stringify(gap)}\n\n`, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      };
+    }
+    const savedLater = failing.endsWith("list") || failing.includes("minute");
+    if (!savedLater) gateway.saveReply();
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(7);
+    if (savedLater) gateway.saveReply();
+    await waitSeconds(240);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+
+    // Nothing keeps asking once the reply is complete.
+    const reads = clientMockState.listRuns.mock.calls.length;
+    await waitSeconds(30);
+    expect(clientMockState.listRuns).toHaveBeenCalledTimes(reads);
+    unmount();
+  });
 });

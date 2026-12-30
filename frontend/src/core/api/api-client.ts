@@ -433,13 +433,13 @@ async function loadSavedReply(
   submittedInput?: unknown,
 ) {
   try {
-    const run = await client.runs
-      .get(threadId, runId, { signal })
-      .catch((error: unknown) => {
-        if (isDisconnectError(error)) throw error;
-        // The Gateway can be back without this run.
-        return undefined;
-      });
+    // The Gateway can be back without this run, or fail only this read.
+    const run =
+      (await getReconnectRun(client, threadId, runId, signal)) ??
+      (await client.runs
+        .list(threadId, { signal })
+        .then((runs) => runs.find((item) => item.run_id === runId))
+        .catch(() => undefined));
     const { values } = await client.threads.getState(threadId, undefined, {
       signal,
     });
@@ -583,14 +583,24 @@ async function* recoverStreamReplayGaps({
       data: { type: "stream_replay_gap", ...gap },
     };
 
-    const durableState = await client.threads
-      .getState(threadId, undefined, { signal })
-      .catch((error: unknown) => {
+    let durableState: Awaited<ReturnType<typeof client.threads.getState>>;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        durableState = await client.threads.getState(threadId, undefined, {
+          signal,
+        });
+        break;
+      } catch (error) {
         if (error instanceof Error && error.name === "AbortError") {
           throw error;
         }
-        throw new StreamReplayGapError(gap, recoveryAttempts, error);
-      });
+        // Only the saved state can replace what is missing, so wait for it.
+        if (typeof window === "undefined" || !isDisconnectError(error)) {
+          throw new StreamReplayGapError(gap, recoveryAttempts, error);
+        }
+        await waitForStreamRetry(attempt, signal);
+      }
+    }
     if (durableState.values != null) {
       // A gap can arrive after the initial hydration frame but before the
       // input reaches the checkpoint. Rebuild the snapshot from submitted or
