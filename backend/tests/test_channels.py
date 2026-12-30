@@ -471,6 +471,20 @@ class TestExtractResponseText:
         result = {"messages": [{"type": "ai", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": " world"}]}]}
         assert _extract_response_text(result) == "hello world"
 
+    @pytest.mark.parametrize(
+        "content, expected",
+        [
+            ("<think>private plan</think>\n\nThe answer is 4.", "The answer is 4."),
+            ([{"type": "text", "text": "<think>private plan</think>The answer is 4."}], "The answer is 4."),
+            ("Models wrap it in `<think>` tags.\n", "Models wrap it in `<think>` tags.\n"),
+        ],
+        ids=["string", "blocks", "literal-tag"],
+    )
+    def test_omits_leading_inline_reasoning(self, content, expected):
+        from app.channels.manager import _extract_response_text
+
+        assert _extract_response_text({"messages": [{"type": "ai", "content": content}]}) == expected
+
     def test_picks_last_ai_message(self):
         from app.channels.manager import _extract_response_text
 
@@ -2597,6 +2611,18 @@ class TestChannelManager:
         outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish=finish)
         assert [text for text, final in outbound if final] == [expected]
         assert all("private" not in text for text, _ in outbound)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", [("<think>",), ("<", "think", ">")], ids=["whole-tag", "split-tag"])
+    async def test_streaming_chat_omits_leading_inline_reasoning(self, tmp_path, monkeypatch, opening):
+        from app.gateway.services import format_sse
+
+        parts = (*opening, "private plan", "</think>", "\n\n", "The answer", " is 4.")
+        frames = [format_sse("messages", [{"type": "AIMessageChunk", "id": "answer", "content": part}, {}]) for part in parts]
+        frames.append(format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": "".join(parts)}]}))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames)
+        assert outbound == [("The answer ▉", False), ("The answer is 4. ▉", False), ("The answer is 4.", True)]
 
     def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)

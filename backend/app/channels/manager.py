@@ -72,6 +72,7 @@ from deerflow.trace_context import ensure_trace_context
 from deerflow.uploads.manager import apply_upload_sandbox_permits
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.http_policy import control_plane_trust_env
+from deerflow.utils.llm_text import strip_leading_think_blocks
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
 
 logger = logging.getLogger(__name__)
@@ -884,6 +885,15 @@ def _apply_explicit_model_choice(
         carrier["model_name"] = model_name
 
 
+def _strip_leading_reasoning(text: str) -> str:
+    """Drop the ``<think>`` section that some providers put before the answer.
+
+    The Web UI folds it into the reasoning panel; a chat platform would show it
+    as part of the reply. Any other text is returned unchanged.
+    """
+    return strip_leading_think_blocks(text) if text.lstrip()[:6].lower() == "<think" else text
+
+
 def _extract_response_text(result: dict | list, *, thread_id: str | None = None) -> str:
     """Extract the last AI message text from a LangGraph runs.wait result.
 
@@ -924,8 +934,8 @@ def _extract_response_text(result: dict | list, *, thread_id: str | None = None)
         # Regular AI message with text content
         if msg_type == "ai":
             content = msg.get("content", "")
-            if isinstance(content, str) and content:
-                return content
+            if isinstance(content, str) and (text := _strip_leading_reasoning(content)):
+                return text
             # content can be a list of content blocks
             if isinstance(content, list):
                 parts = []
@@ -934,7 +944,7 @@ def _extract_response_text(result: dict | list, *, thread_id: str | None = None)
                         parts.append(block.get("text", ""))
                     elif isinstance(block, str):
                         parts.append(block)
-                text = "".join(parts)
+                text = _strip_leading_reasoning("".join(parts))
                 if text:
                     return text
     return ""
@@ -1212,7 +1222,11 @@ def _accumulate_stream_text(
     # an earlier buffer after a values frame corrected that same message.
     if text.isspace():
         return None, message_id
-    return buffers[message_id], message_id
+    visible = _strip_leading_reasoning(buffers[message_id])
+    # Wait while the reasoning is open or its opening tag is split across chunks.
+    if "<think".startswith(visible.strip().lower()):
+        return None, message_id
+    return visible, message_id
 
 
 def _presentation_id(value: Any) -> str:
