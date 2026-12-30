@@ -57,6 +57,7 @@ async def test_lifespan_bounds_hung_scheduled_task_shutdown(monkeypatch: pytest.
     channel_service.get_status.return_value = {}
     patches = [
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _runtime_with_hung_scheduler),
         patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),

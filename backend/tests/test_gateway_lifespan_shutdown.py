@@ -90,6 +90,7 @@ def test_enabled_scheduler_start_failure_aborts_gateway_lifespan():
 
         with (
             patch("app.gateway.app.get_app_config", return_value=startup_config),
+            patch("app.gateway.app.get_auth_config"),
             patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
             patch("app.gateway.app.langgraph_runtime", _langgraph_runtime_with_scheduler_repositories),
             patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
@@ -139,6 +140,7 @@ async def _run_lifespan_with_hanging_stop(hook_timeout: float) -> float:
     with (
         patch("app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS", hook_timeout),
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("deerflow.skills.projection.ensure_public_skill_projection"),
@@ -188,6 +190,7 @@ async def _run_lifespan_with_upload_staging_cleanup():
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("deerflow.skills.projection.ensure_public_skill_projection"),
@@ -302,6 +305,7 @@ async def _run_lifespan_with_mcp_task_config_snapshot() -> None:
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
@@ -375,6 +379,7 @@ async def _run_lifespan_with_memory_flush(
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("deerflow.skills.projection.ensure_public_skill_projection"),
@@ -474,6 +479,7 @@ async def _run_lifespan_with_warm_return(warm_return: bool | None) -> MagicMock:
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("app.gateway.app.auth.close_oidc_service", close_oidc_service),
@@ -532,6 +538,7 @@ async def _run_lifespan_with_slow_retrieval_warm() -> float:
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
@@ -587,6 +594,7 @@ async def _run_shutdown_with_blocked_retrieval_warm() -> tuple[float, MagicMock]
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("app.gateway.app._RETRIEVAL_WARM_SHUTDOWN_TIMEOUT_SECONDS", 0.01),
@@ -646,6 +654,7 @@ async def test_lifespan_pins_batch_service_to_app_extensions(monkeypatch):
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", runtime),
         patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
@@ -666,6 +675,7 @@ def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None
     channel_service.get_status.return_value = {}
     patches = [
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
         patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
@@ -1405,6 +1415,7 @@ async def _run_lifespan_with_notification_worker(*, channel_service_available: b
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", _langgraph_with_scheduled_repos),
         patch("app.gateway.app._ensure_admin_user", AsyncMock()),
@@ -1480,6 +1491,7 @@ def test_lifespan_detaches_the_outbox_when_the_delivery_worker_cannot_start() ->
     async def run() -> None:
         with (
             patch("app.gateway.app.get_app_config", return_value=_notification_startup_config()),
+            patch("app.gateway.app.get_auth_config"),
             patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
             patch("app.gateway.app.langgraph_runtime", _langgraph_with_scheduled_repos),
             patch("app.gateway.app._ensure_admin_user", AsyncMock()),

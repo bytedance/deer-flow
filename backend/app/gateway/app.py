@@ -14,7 +14,8 @@ from deerflow_extension_api import (
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, warn_if_auth_disabled_enabled
+from app.gateway.auth.config import get_auth_config
+from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, is_auth_disabled, warn_if_auth_disabled_enabled
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.browser_capability import ensure_browser_runtime_available
 from app.gateway.computer_capability import warn_if_computer_use_unavailable, warn_raw_cua_driver_mcp
@@ -941,6 +942,10 @@ async def _gateway_lifespan(
         ensure_browser_runtime_available(startup_config)
         logger.info("Configuration loaded successfully")
         warn_if_auth_disabled_enabled()
+        if not is_auth_disabled():
+            # First-use loading runs dotenv discovery and may read or create
+            # .jwt_secret; keep that filesystem I/O off the shared event loop.
+            await asyncio.to_thread(get_auth_config)
         hitl_approval = getattr(startup_config, "hitl_approval", None)
         if getattr(hitl_approval, "enabled", False) is not True:
             logger.warning("hitl_approval is not enabled. Tool calls can execute without runtime human review. Set hitl_approval.enabled to true in config.yaml to enable tool approvals. See docs/guide/skills-and-tools.md.")

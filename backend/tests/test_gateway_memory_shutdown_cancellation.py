@@ -77,6 +77,7 @@ def test_lifespan_cancellation_drains_memory_flush_and_close(config_outcome: str
 
         with (
             patch("app.gateway.app.get_app_config", return_value=startup_config) as get_config,
+            patch("app.gateway.app.get_auth_config"),
             patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
             patch("app.gateway.app.langgraph_runtime", _noop_langgraph_runtime),
             patch("deerflow.skills.projection.ensure_public_skill_projection"),
@@ -195,6 +196,7 @@ def test_lifespan_cancellation_shields_run_drain_before_memory_flush_and_close()
 
         with (
             patch("app.gateway.app.get_app_config", return_value=startup_config),
+            patch("app.gateway.app.get_auth_config"),
             patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
             patch("app.gateway.app.langgraph_runtime", runtime),
             patch("deerflow.skills.projection.ensure_public_skill_projection"),
