@@ -242,8 +242,9 @@ test("keeps retries for reads and explicit stream joins", async () => {
     sessionStorage: makeSessionStorage(),
   });
   rs.stubGlobal("fetch", fetchFn);
-  rs.stubGlobal("setTimeout", (callback: () => void) => {
-    callback();
+  rs.stubGlobal("setTimeout", (callback: () => void, delay: number) => {
+    // Skip the waits between attempts, not the time limit of a request.
+    if (delay < 120_000) callback();
     return 0;
   });
 
@@ -655,16 +656,16 @@ test("proceeds to join when the run is still active", async () => {
   // rejoined. Proves the guard does not over-eagerly skip active runs.
   const sessionStorage = makeSessionStorage();
   sessionStorage.setItem("lg:stream:thread-1", "run-1");
+  const values = { messages: [{ type: "ai", content: "saved" }] };
+  let status = "running";
   const fetchFn = rs.fn(async (url: string | URL) => {
     const path = url.toString();
     // Preflight GET reports an active run.
-    if (path.endsWith("/runs/run-1")) {
-      return new Response(JSON.stringify({ status: "running" }), {
-        status: 200,
-      });
-    }
-    // The real join is attempted (here it surfaces the inactive-stream 409,
-    // which the wrapper catches and clears the key — same path as production).
+    if (path.endsWith("/runs/run-1")) return Response.json({ status });
+    if (path.endsWith("/state")) return Response.json({ values });
+    // The real join is attempted. Here the run is on another worker, which
+    // finishes it, so the wrapper reads the saved reply and clears the key.
+    status = "success";
     return new Response(
       JSON.stringify({
         detail: "Run run-1 is not active on this worker and cannot be streamed",
@@ -678,12 +679,14 @@ test("proceeds to join when the run is still active", async () => {
   });
   rs.stubGlobal("fetch", fetchFn);
 
-  await expect(
-    getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  const stream = getAPIClient(true).runs.joinStream("thread-1", "run-1");
+  await expect(stream.next()).resolves.toMatchObject({
+    value: { event: "values", data: values },
+  });
+  await expect(stream.next()).resolves.toMatchObject({ done: true });
 
-  // Two requests: preflight GET + the real join. A short-circuit would be one.
-  expect(fetchFn).toHaveBeenCalledTimes(2);
+  // Preflight, the real join, and the status and state after it.
+  expect(fetchFn).toHaveBeenCalledTimes(4);
   expect(sessionStorage.removeItem).toHaveBeenCalledWith("lg:stream:thread-1");
 });
 
@@ -745,6 +748,37 @@ test("requests incremental modes for initial and rejoined chat streams", async (
   expect(joinedStreamModes).toEqual(incrementalModes);
 });
 
+test("limits how long a joined stream may take to start, not other reads", async () => {
+  rs.useFakeTimers();
+  try {
+    const signals = new Map<string, AbortSignal | null | undefined>();
+    rs.stubGlobal(
+      "fetch",
+      (url: string | URL, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          signals.set(url.toString().split("/").at(-1)!, init?.signal);
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("aborted", "AbortError")),
+          );
+        }),
+    );
+    const { signal } = new AbortController();
+    const { runs, threads } = getAPIClient();
+    void threads.getHistory("thread-slow", { signal }).catch(() => undefined);
+    void runs
+      .joinStream("thread-slow", "run-slow", { signal })
+      .next()
+      .catch(() => undefined);
+    // The run is looked up first, with the same limit.
+    await rs.advanceTimersByTimeAsync(1_000_000);
+    expect(signals.get("history")?.aborted).toBe(false);
+    expect(signals.get("run-slow")?.aborted).toBe(true);
+    expect([...signals.keys()].join()).toContain("stream");
+  } finally {
+    rs.useRealTimers();
+  }
+});
+
 test("passes AbortSignals through initial and directly-signalled join streams", async () => {
   const sessionStorage = makeSessionStorage();
   const initialController = new AbortController();
@@ -794,7 +828,9 @@ test("passes AbortSignals through initial and directly-signalled join streams", 
   }
 
   expect(initialSignal).toBe(initialController.signal);
-  expect(joinSignal).toBe(joinController.signal);
+  expect(joinSignal?.aborted).toBe(false);
+  joinController.abort();
+  expect(joinSignal?.aborted).toBe(true);
 });
 
 test("recovers a join stream gap from durable state and resumes after the retained tail", async () => {
@@ -1524,8 +1560,9 @@ test.each(["initial", "join"] as const)(
         });
       }
       if (path.endsWith("/threads/thread-abort/state")) {
-        expect(init?.signal).toBe(controller.signal);
+        expect(init?.signal?.aborted).toBe(false);
         controller.abort();
+        expect(init?.signal?.aborted).toBe(true);
         throw abortError;
       }
       throw new Error(`Unexpected request: ${path}`);

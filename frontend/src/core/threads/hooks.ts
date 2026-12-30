@@ -2484,12 +2484,6 @@ export function useThreadStream({
   // onCreated fires only for runs this hook submitted. A failed submit stays
   // with the submit flow; only SDK reconnects are handed to recovery.
   const submittedRunIdRef = useRef<string | null>(null);
-  // A run this page stopped streaming but that may still be going.
-  const [disconnectedRun, setDisconnectedRun] = useState<{
-    threadId: string;
-    runId: string;
-    since: number;
-  } | null>(null);
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
@@ -2869,19 +2863,7 @@ export function useThreadStream({
           : { threadId: current.threadId, requestIds };
       });
       if (run && error instanceof StreamDisconnectedError) {
-        if (error.runEnded) {
-          completedRunIdsRef.current.add(run.run_id);
-        } else {
-          setDisconnectedRun({
-            threadId: run.thread_id,
-            runId: run.run_id,
-            since: Date.now(),
-          });
-        }
-        // Without a stream, the runs list has to show when the run is over.
-        void queryClient.invalidateQueries({
-          queryKey: ["thread", run.thread_id],
-        });
+        completedRunIdsRef.current.add(run.run_id);
       } else {
         scheduleActiveRunRejoinRetry(run);
       }
@@ -3083,17 +3065,10 @@ export function useThreadStream({
   );
 
   const inputActiveRunId = inputQuery.data?.active_run_id;
-  // Treat it as still going until a newer runs list arrives.
-  const disconnectedRunId =
-    disconnectedRun &&
-    disconnectedRun.threadId === onStreamThreadId &&
-    disconnectedRun.since >= runsQuery.dataUpdatedAt
-      ? disconnectedRun.runId
-      : undefined;
   const knownActiveRunId =
     inputActiveRunId && !completedRunIdsRef.current.has(inputActiveRunId)
       ? inputActiveRunId
-      : (activeRunId ?? disconnectedRunId);
+      : activeRunId;
   // A run observed mid-flight (remount, chat switch, rejoin) started before
   // this view did. Its record carries the same start that turn_duration uses.
   const knownActiveRun = knownActiveRunId
@@ -3132,7 +3107,6 @@ export function useThreadStream({
       !resolvedThreadId ||
       !resolvedRunId ||
       completedRunIdsRef.current.has(resolvedRunId) ||
-      disconnectedRun?.runId === resolvedRunId ||
       rejoin.inFlight ||
       rejoin.retryTimer !== null ||
       rejoin.settled ||
@@ -3157,7 +3131,6 @@ export function useThreadStream({
     activeRunId,
     knownActiveRunId,
     activeRunRejoinRetry,
-    disconnectedRun,
     isThreadLoading,
     joinStream,
     onStreamThreadId,
@@ -3165,7 +3138,6 @@ export function useThreadStream({
 
   useEffect(
     () => () => {
-      setDisconnectedRun(null);
       const rejoin = activeRunRejoinRef.current;
       if (rejoin.threadId !== (onStreamThreadId ?? null)) {
         return;
