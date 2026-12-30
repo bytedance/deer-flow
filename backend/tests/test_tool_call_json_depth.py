@@ -8,13 +8,13 @@ abort the graph with ``RecursionError``; the parsers fall back to the same
 """
 
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
-from deerflow.agents.middlewares.dangling_tool_call_middleware import (
-    _normalize_tool_arguments,
-    _parse_json_object,
-)
 from deerflow.agents.middlewares.loop_detection_middleware import (
     _hash_tool_calls,
     _normalize_tool_call_args,
+)
+from deerflow.agents.middlewares.tool_call_pairing import (
+    _normalize_tool_arguments,
+    _parse_json_object,
 )
 
 # Above the JSON C parser's recursion limit on CPython 3.12 for the platforms this
