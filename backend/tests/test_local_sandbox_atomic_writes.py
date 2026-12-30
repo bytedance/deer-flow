@@ -608,11 +608,8 @@ from deerflow.sandbox import tools
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 
 root = Path(sys.argv[1])
-entry = sys.argv[2]
-limited = sys.argv[3] == "limited"
 target = root / "outputs" / "report.md"
 target.parent.mkdir()
-target.write_bytes(b"previous report\n")
 sandbox = LocalSandbox("local:atomic-write", [PathMapping("/mnt/user-data", str(root))])
 runtime = SimpleNamespace(state={
     "sandbox": {"sandbox_id": sandbox.id},
@@ -621,36 +618,40 @@ runtime = SimpleNamespace(state={
 path = "/mnt/user-data/outputs/report.md"
 content = "new report\n" * 1000
 with patch.object(tools, "ensure_sandbox_initialized", return_value=sandbox), patch.object(tools, "_get_custom_mounts", return_value=[]):
-    assert tools.read_file_tool.func(runtime=runtime, path=path) == "previous report\n"
-    if limited:
-        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
-    if entry == "write_file":
-        result = tools.write_file_tool.func(runtime=runtime, path=path, content=content)
-    else:
-        result = tools.str_replace_tool.func(runtime=runtime, path=path, old_str="previous report\n", new_str=content)
-print(json.dumps({"result": result, "content": target.read_text(encoding="utf-8"), "files": sorted(p.name for p in target.parent.iterdir())}))
+    # The limit cannot be raised again, so both controls run before it.
+    for limited in (False, True):
+        if limited:
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+        for entry in ("write_file", "str_replace"):
+            target.write_bytes(b"previous report\n")
+            assert tools.read_file_tool.func(runtime=runtime, path=path) == "previous report\n"
+            if entry == "write_file":
+                result = tools.write_file_tool.func(runtime=runtime, path=path, content=content)
+            else:
+                result = tools.str_replace_tool.func(runtime=runtime, path=path, old_str="previous report\n", new_str=content)
+            print(json.dumps({"entry": entry, "limited": limited, "result": result, "content": target.read_text(encoding="utf-8"), "files": sorted(p.name for p in target.parent.iterdir())}))
 """
 
 
 @requires_atomic_revision
-@pytest.mark.parametrize("entry", ["write_file", "str_replace"])
-@pytest.mark.parametrize("limited", [False, True], ids=["control", "kernel-write-failure"])
-def test_real_tool_entry_preserves_previous_file_on_kernel_failure(tmp_path, entry, limited):
+def test_real_tool_entry_preserves_previous_file_on_kernel_failure(tmp_path):
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     result = subprocess.run(
-        [sys.executable, "-c", _KERNEL_PROBE, str(tmp_path), entry, "limited" if limited else "unlimited"],
+        [sys.executable, "-c", _KERNEL_PROBE, str(tmp_path)],
         env=env,
         capture_output=True,
         text=True,
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    outcome = json.loads(result.stdout.strip().splitlines()[-1])
-    if limited:
-        assert "File too large" in outcome["result"]
-        assert outcome["content"] == "previous report\n"
-    else:
-        assert outcome["result"] == "OK"
-        assert outcome["content"] == "new report\n" * 1000
-    assert outcome["files"] == ["report.md"]
+    outcomes = [json.loads(line) for line in result.stdout.strip().splitlines()[-4:]]
+    assert [(outcome["entry"], outcome["limited"]) for outcome in outcomes] == [("write_file", False), ("str_replace", False), ("write_file", True), ("str_replace", True)]
+    for outcome in outcomes:
+        if outcome["limited"]:
+            assert "File too large" in outcome["result"], outcome
+            assert outcome["content"] == "previous report\n", outcome["entry"]
+        else:
+            assert outcome["result"] == "OK", outcome
+            assert outcome["content"] == "new report\n" * 1000, outcome["entry"]
+        assert outcome["files"] == ["report.md"]

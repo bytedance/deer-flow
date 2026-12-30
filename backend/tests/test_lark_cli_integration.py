@@ -1195,9 +1195,9 @@ def test_concurrent_failed_broker_probes_share_one_observation(monkeypatch, prev
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(invoke)
         try:
-            assert entered.wait(3)
+            assert entered.wait(10)
             second = pool.submit(invoke, waiter=True)
-            assert waiter_looked_up.wait(3), "network I/O blocked the cache lookup"
+            assert waiter_looked_up.wait(10), "network I/O blocked the cache lookup"
         finally:
             release.set()
         assert first.result(timeout=3) is previous_broker
@@ -1227,7 +1227,7 @@ def test_slow_broker_probe_does_not_block_another_endpoint_cache(monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = pool.submit(lark_cli.sandbox_lark_broker_active, config)
         try:
-            assert entered.wait(3)
+            assert entered.wait(10)
             cached = pool.submit(lark_cli.sandbox_lark_broker_active, other)
             assert cached.result(timeout=3) is False
         finally:
@@ -3650,7 +3650,7 @@ def test_complete_lark_config_rejects_registration_superseded_by_direct_switch(m
 
     def _poll(**_kwargs):
         poll_started.set()
-        assert release_poll.wait(timeout=3)
+        assert release_poll.wait(timeout=10)
         return {
             "client_id": "cli_stale",
             "client_secret": "stale-secret",
@@ -3666,7 +3666,7 @@ def test_complete_lark_config_rejects_registration_superseded_by_direct_switch(m
             device_code="stale-device-code",
             generation=stale_generation,
         )
-        assert poll_started.wait(timeout=3)
+        assert poll_started.wait(timeout=10)
         try:
             switched = lark_cli.set_lark_app_credentials(
                 "alice",

@@ -21,7 +21,7 @@ GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
 PROVIDER_BACKOFF_REVISIONS = ("0067_batch_item_provider_backoff", UPSTREAM_HEAD)
-RETRY_GENERATION_REVISIONS = ("0065_batch_item_retry_generation", "0066_coord_task_list_index", *PROVIDER_BACKOFF_REVISIONS)
+RETRY_GENERATION_REVISIONS = ("0065_batch_item_retry_generation", *PROVIDER_BACKOFF_REVISIONS)
 PROVIDER_DATA = sa.text("SELECT not_before, provider_retries FROM subagent_batch_items WHERE id='i'")
 COORDINATION_DATA = sa.text("SELECT parent_thread_id, parent_run_id, title, wakeup_state FROM coord_tasks WHERE id='coord'")
 
@@ -97,9 +97,9 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-@pytest.mark.parametrize(
-    "previous", ["0052_batch_continuation", "0055_thread_shares", "0058_mcp_browser_oauth", "0060_coordination_run_settings", "0064_coordination_channel_origin", *RETRY_GENERATION_REVISIONS, GROUP_SHARED_AGENTS_REVISION]
-)
+# One start per distinct set of stored columns. Upgrading from 0052 already runs
+# every later revision, and the skipped starts hold the same batch data.
+@pytest.mark.parametrize("previous", ["0052_batch_continuation", *RETRY_GENERATION_REVISIONS, GROUP_SHARED_AGENTS_REVISION])
 async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade(tmp_path, backend, previous):
     schema = None
     if backend == "postgres":

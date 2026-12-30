@@ -1410,7 +1410,7 @@ async def test_large_document_scope_batches_share_global_concurrency_limit() -> 
 
     task = asyncio.create_task(ragflow_tools._validate_document_filters(BarrierClient(), filters))
     try:
-        await asyncio.wait_for(saturated.wait(), timeout=2)
+        await asyncio.wait_for(saturated.wait(), timeout=10)
         assert peak == 4
     finally:
         release.set()

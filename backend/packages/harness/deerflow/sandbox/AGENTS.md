@@ -41,7 +41,9 @@ run; portable string assertions do not replace it.
 - **Leases.** Cross-instance ownership decides who can reap. Release after the
   last local user leaves. Async cleanup waits for the scope lock without a worker
   and runs blocking cleanup on its own executor, so writes and acquisitions
-  can keep using their pools independently.
+  can keep using their pools independently. When a provider is replaced, reject
+  new acquisitions on its old manager and keep its cleanup executor alive
+  until the last admitted acquisition has finished any rollback.
 - **`get()` and `get_scoped()` never block.** They run on the event loop and read
   process memory only. Store and network calls belong in the acquire path.
 - **Shutdown can be retried.** A provider whose shutdown failed stays registered so

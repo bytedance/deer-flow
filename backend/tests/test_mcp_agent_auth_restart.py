@@ -162,8 +162,12 @@ def _write_config(path, data):
     replacement.replace(path)
 
 
-@pytest.mark.parametrize("operation", ["poll", "cancel"])
-@pytest.mark.parametrize("policy_change", ["definition", "revocation", "destination"])
+# Each case starts two Gateways. Both operations recover an allowed task, and
+# each denial runs through one of them: they share one check in _current_binding.
+@pytest.mark.parametrize(
+    ("policy_change", "operation"),
+    [("definition", "poll"), ("definition", "cancel"), ("revocation", "poll"), ("destination", "cancel")],
+)
 def test_gateway_process_restart_keeps_task_identity_and_enforces_revocation(agent_auth_env, tmp_path, operation, policy_change):
     revoked = policy_change == "revocation"
     denied = policy_change != "definition"

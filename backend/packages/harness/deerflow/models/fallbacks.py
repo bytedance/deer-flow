@@ -36,7 +36,7 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.config.app_config import AppConfig
-from deerflow.models.factory import _MODEL_METADATA_FIELDS, create_chat_model
+from deerflow.models.factory import _MODEL_METADATA_FIELDS, configured_output_cap, create_chat_model
 
 logger = logging.getLogger(__name__)
 
@@ -210,14 +210,13 @@ def resolve_model_fallbacks(
             )
             continue
         window = getattr(config, "context_window", None)
-        output_cap = getattr(config, "max_tokens", None)
         vision = getattr(config, "supports_vision", None)
         fallbacks.append(
             ModelFallback(
                 name=name,
                 model=model,
                 context_window=window if isinstance(window, int) and window > 0 else None,
-                output_cap=output_cap if isinstance(output_cap, int) and output_cap > 0 else None,
+                output_cap=configured_output_cap(model, config),
                 supports_vision=vision if isinstance(vision, bool) else None,
                 policy=_fallback_policy(config),
             )
