@@ -6,6 +6,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -347,6 +348,7 @@ _default_sandbox_factory_path: str | None = None
 _default_sandbox_provider_binding: EffectiveSandboxBindingSpec | None = None
 _active_sandbox_binding: EffectiveSandboxBindingSpec | None = None
 _active_binding_token: _BindingToken | None = None
+_cold_start_validated_binding: ContextVar[tuple[EffectiveSandboxBindingSpec, object | None] | None] = ContextVar("_cold_start_validated_binding", default=None)
 _lifecycle_generation: int = 0
 _state_generation: int = 0
 # Guards every read and write of
@@ -454,6 +456,28 @@ def get_active_sandbox_binding() -> EffectiveSandboxBindingSpec | None:
     """
     with _provider_lock:
         return _active_sandbox_binding
+
+
+def _sandbox_config_already_validated_for(provider_id: str, sandbox_config: object) -> bool:
+    """Return whether unified validation already audited *provider_id*'s config.
+
+    Providers warn on unknown top-level keys themselves so standalone
+    construction and unit tests still report them. When an active binding or an
+    in-flight cold start has already validated the same provider, the provider's
+    own warning would duplicate ``resolve_and_validate_sandbox_config()``.
+
+    The pending cold-start path only suppresses the warning for the exact
+    ``sandbox`` config instance that was validated, so a hot reload during
+    provider construction still warns about newly introduced unknown keys.
+    """
+    binding = get_active_sandbox_binding()
+    if binding is not None:
+        return binding.provider_id == provider_id
+    pending = _cold_start_validated_binding.get()
+    if pending is None:
+        return False
+    pending_spec, validated_sandbox_config = pending
+    return pending_spec.provider_id == provider_id and validated_sandbox_config is not None and validated_sandbox_config is sandbox_config
 
 
 _AIO_SHELL_SESSION_HEADROOM = 1
@@ -1121,12 +1145,14 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
     # candidate and retry once from the winning binding's snapshot.
     for _attempt in range(2):
         unbound_token: _BindingToken | None = None
+        validated_sandbox_config: object | None = None
         if bound is not None:
             target_spec = bound
             construction_app_config = _build_bound_construction_app_config(bound_token)
         else:
             config = get_app_config()
-            target_spec = resolve_and_validate_sandbox_config(config.sandbox)
+            validated_sandbox_config = config.sandbox
+            target_spec = resolve_and_validate_sandbox_config(validated_sandbox_config)
             unbound_app_snapshot, unbound_sandbox_snapshot = _snapshot_bound_configs(config.sandbox, config)
             unbound_token = _make_binding_token(
                 target_spec,
@@ -1134,18 +1160,27 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
                 sandbox_config_snapshot=unbound_sandbox_snapshot,
             )
             construction_app_config = _build_bound_construction_app_config(unbound_token)
+            # Provider constructors read the pushed construction snapshot, so
+            # the pending marker must track that snapshot's sandbox instance.
+            construction_sandbox = getattr(construction_app_config, "sandbox", None) if construction_app_config is not None else None
+            if construction_sandbox is not None:
+                validated_sandbox_config = construction_sandbox
         factory_path = target_spec.factory_path
-        cls = resolve_class(factory_path, SandboxProvider)
-        if construction_app_config is not None:
-            from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+        validation_token = _cold_start_validated_binding.set((target_spec, validated_sandbox_config))
+        try:
+            cls = resolve_class(factory_path, SandboxProvider)
+            if construction_app_config is not None:
+                from deerflow.config.app_config import pop_current_app_config, push_current_app_config
 
-            push_current_app_config(construction_app_config)
-            try:
+                push_current_app_config(construction_app_config)
+                try:
+                    provider = cls(**kwargs)
+                finally:
+                    pop_current_app_config()
+            else:
                 provider = cls(**kwargs)
-            finally:
-                pop_current_app_config()
-        else:
-            provider = cls(**kwargs)
+        finally:
+            _cold_start_validated_binding.reset(validation_token)
 
         orphan: SandboxProvider | None = None
         conflicting_active: EffectiveSandboxBindingSpec | None = None

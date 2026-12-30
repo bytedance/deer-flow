@@ -40,7 +40,7 @@ make docker-start   # Start services (auto-detects sandbox mode from config.yaml
 make docker-logs    # View logs
 ```
 
-`make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: deerflow.community.aio_sandbox:AioSandboxProvider` with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
+`make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: aio`, `deerflow.community.aio_sandbox:AioSandboxProvider`, or the legacy `deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider` alias, with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
 
 When using the provisioner bundled with Compose or Helm, set
 `sandbox.provisioner_url` to its internal address, `http://provisioner:8002`.

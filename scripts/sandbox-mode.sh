@@ -61,6 +61,9 @@ printf '%s\n' "$config_text" | awk '
     function is_document_marker(line) {
         return line ~ /^(---|\.\.\.)([[:space:]]|$)/ || line ~ /^%/
     }
+    function matches_use(candidate) {
+        return sandbox_use == candidate || sandbox_use == "\"" candidate "\"" || sandbox_use == "\047" candidate "\047"
+    }
     {
         if ($0 ~ /^[[:space:]]*(#|$)/ || is_document_marker($0)) {
             next
@@ -110,8 +113,10 @@ printf '%s\n' "$config_text" | awk '
         }
     }
     END {
+        aio_id = "aio"
         aio_provider = "deerflow.community.aio_sandbox:AioSandboxProvider"
-        if (sandbox_use == aio_provider || sandbox_use == "\"" aio_provider "\"" || sandbox_use == "\047" aio_provider "\047") {
+        aio_provider_module = "deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider"
+        if (matches_use(aio_id) || matches_use(aio_provider) || matches_use(aio_provider_module)) {
             print url_nonempty ? "provisioner" : "aio"
         } else {
             print "local"
