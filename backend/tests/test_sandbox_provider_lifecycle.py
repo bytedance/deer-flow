@@ -12,6 +12,8 @@ exit, so tests never leak a provider into one another.
 
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -400,3 +402,501 @@ def test_get_sandbox_provider_rejects_unknown_short_id(monkeypatch):
             sandbox_provider.get_sandbox_provider()
     finally:
         sandbox_provider.reset_sandbox_provider()
+
+
+def test_bind_sandbox_config_reuses_equivalent_specs_and_rejects_conflicts_without_secrets():
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox import (
+        SandboxCapabilities,
+        SandboxConfigBindingError,
+        SandboxProviderDescriptor,
+        bind_sandbox_config,
+        check_sandbox_config_compatible,
+        get_active_sandbox_binding,
+    )
+
+    sandbox_provider.reset_sandbox_provider()
+    secret_key = "prov-secret-value-xyz"
+    secret_env = "env-secret-value-abc"
+    candidate_secret = "candidate-secret-999"
+
+    # check_sandbox_config_compatible is pure and does not commit when unbound.
+    preview = check_sandbox_config_compatible(SandboxConfig(use="aio"))
+    assert preview.provider_id == "aio"
+    assert get_active_sandbox_binding() is None
+
+    bound = bind_sandbox_config(
+        SandboxConfig(
+            use="aio",
+            provisioner_api_key=secret_key,
+            environment={"TOKEN": secret_env},
+        )
+    )
+    assert get_active_sandbox_binding() == bound
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+    # Canonical class path and legacy alias reuse the active binding lazily.
+    for equivalent_use in (
+        "deerflow.community.aio_sandbox:AioSandboxProvider",
+        "deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider",
+    ):
+        reused = bind_sandbox_config(
+            SandboxConfig(
+                use=equivalent_use,
+                provisioner_api_key=secret_key,
+                environment={"TOKEN": secret_env},
+            )
+        )
+        assert reused is bound
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+    # Incompatible provider or differing effective config fails without secrets or mutation.
+    for incompatible in (
+        SandboxConfig(use="local"),
+        SandboxConfig(
+            use="aio",
+            provisioner_api_key=candidate_secret,
+            environment={"TOKEN": candidate_secret},
+        ),
+    ):
+        for fn in (bind_sandbox_config, check_sandbox_config_compatible):
+            with pytest.raises(SandboxConfigBindingError) as exc_info:
+                fn(incompatible)
+            msg = str(exc_info.value)
+            assert "aio" in msg
+            assert "reset_sandbox_provider()" in msg
+            assert secret_key not in msg and secret_env not in msg and candidate_secret not in msg
+            assert get_active_sandbox_binding() is bound
+
+    # Custom descriptor with legacy_option_mappings reuses equivalent legacy vs options spellings.
+    sandbox_provider.reset_sandbox_provider()
+    custom_desc = SandboxProviderDescriptor(
+        id="acme-custom",
+        display_name="Acme Custom",
+        factory="acme.sandbox:CustomProvider",
+        resolve_capabilities=lambda _cfg: SandboxCapabilities(True, False, "none"),
+        legacy_option_mappings={"region_name": "region"},
+        accepted_option_keys=frozenset({"region"}),
+    )
+    bound_custom = bind_sandbox_config({"use": "acme-custom", "region_name": "us-east-1"}, descriptor=custom_desc)
+    reused_custom = bind_sandbox_config({"use": "acme.sandbox:CustomProvider", "options": {"region": "us-east-1"}}, descriptor=custom_desc)
+    assert reused_custom is bound_custom
+
+
+def test_get_sandbox_provider_uses_bound_spec_across_hot_reload_and_config_resets(monkeypatch):
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    bound = sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"))
+
+    # reset_app_config() and set_app_config() must never clear the active sandbox binding.
+    reset_app_config()
+    assert sandbox_provider.get_active_sandbox_binding() is bound
+    set_app_config(AppConfig(sandbox=SandboxConfig(use="local")))
+    assert sandbox_provider.get_active_sandbox_binding() is bound
+
+    # Even when get_app_config() now reflects an edited/different config, cold start uses bound A.
+    resolved_paths: list[str] = []
+
+    def fake_resolve(path, base_cls):
+        resolved_paths.append(path)
+        return SlowSandboxProvider
+
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: AppConfig(sandbox=SandboxConfig(use="local")))
+    monkeypatch.setattr(sandbox_provider, "resolve_class", fake_resolve)
+    try:
+        provider = sandbox_provider.get_sandbox_provider()
+        assert isinstance(provider, SlowSandboxProvider)
+        assert resolved_paths == ["tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"]
+        assert sandbox_provider.get_active_sandbox_binding() is bound
+    finally:
+        reset_app_config()
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_set_sandbox_provider_clears_binding_and_fast_path_wins_until_reset():
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="local"))
+    assert sandbox_provider.get_active_sandbox_binding() is not None
+
+    injected = SlowSandboxProvider()
+    sandbox_provider.set_sandbox_provider(injected, factory_path="acme.mod:InjectedProvider")
+    assert sandbox_provider.get_active_sandbox_binding() is None
+
+    # A subsequent host bind records the spec, while get_sandbox_provider() keeps returning injected.
+    bound_b = sandbox_provider.bind_sandbox_config(SandboxConfig(use="aio"))
+    assert sandbox_provider.get_active_sandbox_binding() is bound_b
+    assert sandbox_provider.get_sandbox_provider() is injected
+
+    sandbox_provider.reset_sandbox_provider()
+    assert sandbox_provider.get_active_sandbox_binding() is None
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+
+@contextmanager
+def _paused_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shutdown_error: Exception | None = None,
+    reset_only: bool = False,
+    subsequent_factory: Callable[[], SandboxProvider] | None = None,
+) -> Iterator[Callable[[], dict[str, object]]]:
+    """Pause one ``get_sandbox_provider()`` worker inside its provider constructor."""
+    entered = threading.Event()
+    release = threading.Event()
+    created: list[SandboxProvider] = []
+    cleanup = Mock(side_effect=shutdown_error)
+
+    class _ParkedProvider(SlowSandboxProvider):
+        def __init__(self) -> None:
+            created.append(self)
+            if reset_only:
+                from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+                get_sandbox_lease_manager(self)
+            entered.set()
+            assert release.wait(5.0)
+
+    # Give the double exactly one cleanup method so reset-only genuinely lacks ``shutdown``.
+    setattr(_ParkedProvider, "reset" if reset_only else "shutdown", lambda _self: cleanup())
+
+    if subsequent_factory is not None:
+        calls = 0
+
+        def _resolve_sequence(*_args):
+            nonlocal calls
+            calls += 1
+            return _ParkedProvider if calls == 1 else subsequent_factory
+
+        monkeypatch.setattr(sandbox_provider, "resolve_class", _resolve_sequence)
+    else:
+        monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _ParkedProvider)
+
+    outcome: dict[str, object] = {}
+
+    def _cold_starter() -> None:
+        try:
+            outcome["provider"] = sandbox_provider.get_sandbox_provider()
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    def _finish() -> dict[str, object]:
+        release.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert len(created) == 1
+        assert cleanup.call_count == 1
+        return outcome
+
+    worker = threading.Thread(target=_cold_starter)
+    worker.start()
+    try:
+        assert entered.wait(5.0)
+        yield _finish
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+        sandbox_provider.reset_sandbox_provider()
+
+
+@pytest.mark.parametrize("race_mode", ["reset_only", "reset_and_rebind", "reset_and_rebind_orphan_shutdown_fails"])
+def test_cold_start_racing_reset_and_incompatible_rebind(monkeypatch, caplog, race_mode):
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+    shutdown_error = RuntimeError("orphan cleanup boom") if race_mode == "reset_and_rebind_orphan_shutdown_fails" else None
+
+    with _paused_cold_start(monkeypatch, shutdown_error=shutdown_error) as finish:
+        sandbox_provider.reset_sandbox_provider()
+        spec_b = sandbox_provider.bind_sandbox_config(SandboxConfig(use="local")) if race_mode != "reset_only" else None
+        outcome = finish()
+
+        assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
+        assert sandbox_provider.get_initialized_sandbox_provider() is None
+        if race_mode == "reset_only":
+            assert sandbox_provider.get_active_sandbox_binding() is None
+        else:
+            assert sandbox_provider.get_active_sandbox_binding() is spec_b
+            if race_mode == "reset_and_rebind_orphan_shutdown_fails":
+                assert "Failed to shut down losing sandbox provider candidate" in caplog.text
+            # Conflict diagnostic must point at active 'local' vs candidate, not a generic rolled-back message.
+            assert "local" in str(outcome["error"])
+
+
+def test_shutdown_sandbox_provider_binding_only_and_failed_shutdown_cas_guard(monkeypatch):
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="aio"))
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: pytest.fail("must not allocate provider"))
+    sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_active_sandbox_binding() is None
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+    # Failed shutdown restores both provider AND binding for retry.
+    provider = ShutdownSandboxProvider()
+    provider.shutdown = Mock(side_effect=[RuntimeError("cleanup failed"), None])
+    sandbox_provider.set_sandbox_provider(provider, factory_path="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider")
+    spec_a = sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_initialized_sandbox_provider() is provider
+    assert sandbox_provider.get_active_sandbox_binding() is spec_a
+
+    # Retry succeeds and clears both.
+    sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+    assert sandbox_provider.get_active_sandbox_binding() is None
+
+    # Concurrent rebind (even without building a provider) blocks restoring the failed provider/binding.
+    old = ShutdownSandboxProvider()
+    spec_b_holder: list[object] = []
+
+    def stop_and_rebind() -> None:
+        spec_b_holder.append(sandbox_provider.bind_sandbox_config(SandboxConfig(use="local")))
+        raise RuntimeError("old cleanup failed")
+
+    old.shutdown = Mock(side_effect=stop_and_rebind)
+    sandbox_provider.set_sandbox_provider(old, factory_path="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider")
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+    with pytest.raises(RuntimeError, match="old cleanup failed"):
+        sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+    assert sandbox_provider.get_active_sandbox_binding() is spec_b_holder[0]
+
+
+def test_extract_bindable_sandbox_config_ignores_spec_mocks_and_accepts_real_configs():
+    from unittest.mock import MagicMock
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    spec_app_mock = MagicMock(spec=AppConfig)
+    spec_app_mock.sandbox = MagicMock(spec=SandboxConfig)
+    assert sandbox_provider.extract_bindable_sandbox_config(spec_app_mock) is None
+
+    # A MagicMock AppConfig carrying a real SandboxConfig still extracts the real SandboxConfig.
+    real_sb = SandboxConfig(use="aio")
+    spec_app_mock.sandbox = real_sb
+    assert sandbox_provider.extract_bindable_sandbox_config(spec_app_mock) is real_sb
+
+    real_app = AppConfig(sandbox=real_sb)
+    assert sandbox_provider.extract_bindable_sandbox_config(real_app) is real_app.sandbox
+
+
+def test_shutdown_prevents_inflight_cold_start_from_resurrecting_binding_and_resets_token_on_failure(monkeypatch):
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+
+    with _paused_cold_start(monkeypatch) as finish:
+        # Binding-only shutdown while cold start is in flight must prevent resurrecting the binding.
+        sandbox_provider.shutdown_sandbox_provider()
+        assert sandbox_provider.get_active_sandbox_binding() is None
+        outcome = finish()
+
+        assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
+        assert sandbox_provider.get_active_sandbox_binding() is None
+        assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+    # Failed shutdown restores the binding token with rolled_back=False so retry and subsequent lookups stay healthy.
+    provider = ShutdownSandboxProvider()
+    provider.shutdown = Mock(side_effect=[RuntimeError("close boom"), None])
+    sandbox_provider.set_sandbox_provider(provider, factory_path="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider")
+    spec = sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+    with pytest.raises(RuntimeError, match="close boom"):
+        sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_active_sandbox_binding() is spec
+    assert sandbox_provider._active_binding_token is not None
+    assert sandbox_provider._active_binding_token.rolled_back is False
+    sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_active_sandbox_binding() is None
+
+
+def test_losing_cold_start_racer_falls_back_to_reset_when_provider_has_no_shutdown(monkeypatch):
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"))
+
+    with _paused_cold_start(monkeypatch, reset_only=True) as finish:
+        sandbox_provider.reset_sandbox_provider()
+        sandbox_provider.bind_sandbox_config(SandboxConfig(use="local"))
+        outcome = finish()
+        assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
+
+
+@pytest.mark.parametrize("barrier_action", ["shutdown", "rollback", "reset"])
+def test_unbound_inflight_cold_start_cannot_resurrect_after_shutdown_or_rollback(monkeypatch, barrier_action):
+    """Even when ``get_sandbox_provider()`` started unbound (``bound=None``), a concurrent shutdown, rollback, or reset blocks resurrection."""
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    assert sandbox_provider.get_active_sandbox_binding() is None
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: _AppConfig())
+
+    with _paused_cold_start(monkeypatch) as finish:
+        if barrier_action == "shutdown":
+            sandbox_provider.shutdown_sandbox_provider()
+        elif barrier_action == "reset":
+            sandbox_provider.reset_sandbox_provider()
+        else:
+            spec = sandbox_provider.bind_sandbox_config(SandboxConfig(use="local"))
+            assert sandbox_provider._rollback_sandbox_binding(spec) is True
+        assert sandbox_provider.get_active_sandbox_binding() is None
+
+        outcome = finish()
+        assert isinstance(outcome.get("error"), sandbox_provider.SandboxConfigBindingError)
+        assert sandbox_provider.get_active_sandbox_binding() is None
+        assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+
+def test_failed_shutdown_does_not_restore_provider_after_concurrent_reset():
+    """A concurrent ``reset_sandbox_provider()`` during a failing ``shutdown()`` must not be undone by CAS restore."""
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    old = ShutdownSandboxProvider()
+
+    def stop_with_concurrent_reset() -> None:
+        sandbox_provider.reset_sandbox_provider()
+        raise RuntimeError("old shutdown failed")
+
+    old.shutdown = Mock(side_effect=stop_with_concurrent_reset)
+    sandbox_provider.set_sandbox_provider(old, factory_path="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider")
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+
+    with pytest.raises(RuntimeError, match="old shutdown failed"):
+        sandbox_provider.shutdown_sandbox_provider()
+
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+    assert sandbox_provider.get_active_sandbox_binding() is None
+
+
+def test_shutdown_sandbox_provider_discards_lease_manager_for_provider_without_shutdown():
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    sandbox_provider.reset_sandbox_provider()
+    provider = SlowSandboxProvider()
+    assert not hasattr(provider, "shutdown")
+    sandbox_provider.set_sandbox_provider(provider)
+    manager_before = get_sandbox_lease_manager(provider)
+
+    sandbox_provider.shutdown_sandbox_provider()
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+    assert get_sandbox_lease_manager(provider) is not manager_before
+
+
+def test_cold_start_racing_reset_and_same_config_rebind_returns_winning_provider(monkeypatch):
+    """If another thread resets, rebinds the same config, and installs a winner provider while A is in flight, A returns the winner cleanly."""
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    sandbox_provider.reset_sandbox_provider()
+    sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+    winner = ShutdownSandboxProvider()
+
+    with _paused_cold_start(monkeypatch, subsequent_factory=lambda: winner) as finish:
+        sandbox_provider.reset_sandbox_provider()
+        sandbox_provider.bind_sandbox_config(SandboxConfig(use="tests.test_sandbox_provider_lifecycle:ShutdownSandboxProvider"))
+        assert sandbox_provider.get_sandbox_provider() is winner
+        outcome = finish()
+
+        assert "error" not in outcome
+        assert outcome["provider"] is winner
+
+
+def test_shutdown_unadopted_binding_restores_state_when_reset_only_provider_raises(monkeypatch):
+    """A reset-only provider whose ``reset()`` raises must restore binding/provider state for retry."""
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    class FailingResetProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return "id"
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+        def reset(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("reset boom")
+
+    sandbox_provider.reset_sandbox_provider()
+    provider = FailingResetProvider()
+    factory_path = "tests.test_sandbox_provider_lifecycle:FailingResetProvider"
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *args: lambda: provider)
+    try:
+        spec = sandbox_provider.bind_sandbox_config(SandboxConfig(use=factory_path))
+        assert sandbox_provider._get_sandbox_provider_internal(mark_borrowed=False) is provider
+
+        with pytest.raises(RuntimeError, match="reset boom"):
+            sandbox_provider._shutdown_unadopted_sandbox_binding(spec)
+
+        assert sandbox_provider.get_active_sandbox_binding() is spec
+        assert sandbox_provider.get_initialized_sandbox_provider() is provider
+        assert sandbox_provider._active_binding_token is not None
+        assert sandbox_provider._active_binding_token.rolled_back is False
+
+        assert sandbox_provider._shutdown_unadopted_sandbox_binding(spec) is True
+        assert provider.attempts == 2
+        assert sandbox_provider.get_active_sandbox_binding() is None
+        assert sandbox_provider.get_initialized_sandbox_provider() is None
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+@pytest.mark.parametrize(
+    ("url_a", "url_b", "same"),
+    [
+        ("redis://User:Pass@REDIS.Example:06379/0/?b=2&a=1", "redis://User:Pass@redis.example/0?a=1&b=2", True),
+        ("redis://[0:0:0:0:0:0:0:1]:6379/1/", "redis://[::1]/1", True),
+        ("REDIS://redis.example:6379/0", "redis://redis.example:6379/0", False),
+        ("redis://user:Pass@redis.example:6380/0", "redis://user:pass@redis.example:6380/0", False),
+        ("redis://redis.example:6380/0", "redis://redis.example:6379/0", False),
+        ("redis://redis.example:6379/0?db=1&db=2", "redis://redis.example:6379/0?db=2&db=1", False),
+    ],
+)
+def test_ownership_normalization_handles_equivalent_redis_urls_and_cluster_nodes(url_a, url_b, same):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import validate_cluster_redis_url
+
+    norm_a = sandbox_provider._normalize_redis_url_for_comparison(url_a)
+    norm_b = sandbox_provider._normalize_redis_url_for_comparison(url_b)
+    assert (norm_a == norm_b) is same
+    with pytest.raises(ValueError, match="redis:// or rediss://"):
+        validate_cluster_redis_url("REDIS://seed.example:6379/0")
+
+    cfg_a = AppConfig(
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "redis://seed.example:6379/0",
+                "redis_cluster_nodes": ["NodeB.Example:6379", "[0:0:0:0:0:0:0:1]:6380"],
+            },
+        }
+    )
+    cfg_b = AppConfig(
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "redis://SEED.EXAMPLE:06379",
+                "redis_cluster_nodes": ["[::1]:6380", "nodeb.example:6379"],
+            },
+        }
+    )
+    assert sandbox_provider._extract_effective_ownership_key(cfg_a.sandbox, cfg_a) == sandbox_provider._extract_effective_ownership_key(cfg_b.sandbox, cfg_b)
