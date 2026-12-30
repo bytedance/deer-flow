@@ -698,8 +698,8 @@ def test_reports_failure_ignores_errors_inferred_from_text(fields, failed, norma
         message = normalize_tool_message(message)
 
     assert reports_failure(message) is failed
-    
-    
+
+
 @pytest.mark.parametrize("kind", ["error", "blocks", "structured", "analysis"])
 def test_approval_notice_is_request_local_and_visible_to_goal(kind):
     from langchain_core.messages import AIMessage, HumanMessage
