@@ -629,6 +629,8 @@ fullwidth punctuation or currency, are excluded when any block after the section
 number is a numeric or punctuation-only column, so they do not consume the
 outline's heading budget; a punctuation-only connector span (such as `&`, `・`,
 or `/`) sitting between two text-bearing spans keeps the title.
+The outline treats `≠` and `=` followed by a combining slash as the same math
+symbol and preserves the original Unicode spelling of headings.
 UTF-8 Markdown files with or without a byte-order mark (BOM) produce the same
 outlines and fallback previews, with original line numbers preserved.
 Outline titles are limited to 200 characters and fallback previews to 2,000

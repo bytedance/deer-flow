@@ -392,6 +392,9 @@ def test_existing_fenced_code_and_heading_styles_are_preserved(tmp_path):
         "＋1，234．56",
         "１２３",
         "±0.5",
+        "<\u03380",
+        "\u2adc",
+        "\u2add\u0338",
         "₩10,000",
         "₹500",
         "12.5‰",
@@ -449,6 +452,7 @@ def test_ascii_roman_numerals_and_text_with_letter_numbers_remain_headings(tmp_p
         "2023 Results",
         "概述",
         "Évaluation",
+        "Cafe\u0301",
         "(概述)",
         "（概述）",
         "$ Revenue",
@@ -541,6 +545,10 @@ def test_split_bold_connector_between_text_blocks_preserves_heading(tmp_path: Pa
         "**1** **Metric** **−12.3%** **（1.0）**",
         "**1** **Metric** **−12.3%** **Growth**",
         "**1** **Metric** **$** **Growth**",
+        "**1** **≠**",
+        "**1** **=\u0338**",
+        "**1** **Metric** **≠** **Growth**",
+        "**1** **Metric** **=\u0338** **Growth**",
         "**1** **Metric** ** ** **Growth**",
     ],
 )
@@ -585,6 +593,17 @@ def test_numeric_table_rows_do_not_exhaust_outline_budget(tmp_path: Path, row: s
     document.write_text(rows + "**1** **Actual findings**\n", encoding="utf-8")
 
     assert extract_outline(document) == [{"title": "1 Actual findings", "line": MAX_OUTLINE_ENTRIES + 2}]
+
+
+def test_decomposed_math_symbol_does_not_displace_last_heading(tmp_path: Path) -> None:
+    document = tmp_path / "report.md"
+    document.write_text("# A\n" * (MAX_OUTLINE_ENTRIES - 1) + "**8** **=\u03380**\n# Conclusion\n", encoding="utf-8", newline="\n")
+
+    outline, preview = extract_outline_for_file(document)
+
+    assert len(outline) == MAX_OUTLINE_ENTRIES
+    assert outline[-1] == {"title": "Conclusion", "line": MAX_OUTLINE_ENTRIES + 1}
+    assert preview == []
 
 
 @pytest.mark.parametrize("value", ["−12.5%", "￥100", "（123）"])

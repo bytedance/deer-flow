@@ -108,7 +108,10 @@ def _is_numeric_or_punctuation_block(block: str) -> bool:
     equivalents while preserving non-ASCII text headings such as ``概述`` or
     ``Évaluation``.
     """
-    for ch in block:
+    # Compose negated operators like ≠ only for classification. NFC leaves
+    # U+2ADC (FORKING) decomposed, so restore that math symbol explicitly.
+    normalized = unicodedata.normalize("NFC", block).replace("\u2add\u0338", "\u2adc")
+    for ch in normalized:
         if ch.isspace():
             continue
         category = unicodedata.category(ch)
