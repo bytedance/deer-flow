@@ -1233,6 +1233,11 @@ uv run --no-sync --project backend python backend/scripts/migrate_agents_to_db.p
 
 The importer is idempotent (already-present agents are skipped) and leaves the source files untouched, so reverting `agent_storage.backend` to `file` is a clean rollback. Agent *memory* (`memory.json`) is unaffected by this switch.
 
+The importer also preserves existing Windows reserved device names (such as
+`nul`) from older POSIX installations. New definitions still reject these
+names. With the file backend, setup can edit an existing per-user reserved
+definition but cannot create one by shadowing a shared definition.
+
 With `backend: db`, retained legacy files do not block HTTP or `update_agent`
 updates to the imported SQL definitions. With `backend: file`, shared legacy
 agents still require the user-isolation migration before they can be updated.
@@ -1943,7 +1948,7 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
-> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
+> **Startup sandbox binding & `sandbox.options`**: DeerFlow validates and binds one active sandbox configuration per process (`EffectiveSandboxBindingSpec`, inspectable via `get_active_sandbox_binding()`) at Gateway startup, `DeerFlowClient` initialization, and unbound cold `get_sandbox_provider()` while keeping provider construction lazy. Initializing a second host or client with an incompatible sandbox configuration fails fast with `SandboxConfigBindingError` (or `SystemExit` at Gateway startup), while equivalent normalized configurations reuse the active binding; bare `AppConfig.from_file()` does not invoke the validator automatically. After hot-reloading `config.yaml`, `get_app_config().sandbox` reflects disk state while the active startup binding, lazy provider construction snapshot (used when the provider singleton is constructed), and provider singleton remain pinned until process restart. `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and migrated sandbox providers; built-in providers keep their existing top-level `sandbox.*` fields, and changing `sandbox` or `sandbox.options` requires restarting the process.
 
 **Local Workspace** (provides workspace file tools):
 ```yaml
@@ -3156,7 +3161,14 @@ hitl_approval:
 Clients select `context.tool_approval_mode` per run from the operator's `allowed_modes`.
 The default ceiling permits Ask and Auto. Full requires explicitly adding `full`
 to that operator-owned list; the client selection is not persisted server-side
-and cannot extend the ceiling.
+and cannot extend the ceiling. While the gate is enabled, a mode outside
+`allowed_modes` is rejected with 422 `invalid_approval_mode`; while it is disabled,
+such a mode is ignored. All paused calls can still be rejected while the gate is
+disabled. The run that processes the rejection uses Ask for later calls, whatever
+the selected or default mode, and denies the ones that need approval. The web
+composer remembers the last selection per browser. If the policy no longer allows
+it, the composer shows and sends `default_mode`, or the strictest allowed mode when
+`default_mode` is more permissive than the selection.
 This setting is separate from Flash/Thinking/Pro/Ultra. `deny_tools` blocks in
 every mode. `always_ask_tools` requires a human in every mode and cannot receive
 a chat grant. Uninspectable tool implementations cannot receive chat grants.

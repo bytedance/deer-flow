@@ -33,8 +33,9 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage, messages_from_dict
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage, convert_to_messages, messages_from_dict
 from langgraph.errors import GraphRecursionError
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import Command, StateSnapshot
 
 from deerflow.agents.human_input import read_human_input_response
@@ -902,25 +903,66 @@ class RunJournal(BaseCallbackHandler):
                 msg = cast(ToolMessage, output)
                 self._persist_tool_result_message(msg)
             elif isinstance(output, Command):
-                cmd = cast(Command, output)
-                messages = cmd.update.get("messages", [])
-                # A non-empty ``artifacts`` update is only produced on the
-                # success path (e.g. present_files returns an error ToolMessage
-                # without touching state when validation fails), so its
-                # presence is the artifact-production signal (#4272 slice 1).
-                artifacts = cmd.update.get("artifacts")
+                update = output.update
+                # ToolNode accepts goto-only commands and tuple-form channel
+                # writes in dict-state graphs. Preserve repeated writes rather
+                # than collapsing them into a dict. A list-form Command update
+                # is reserved for message-list graphs, not DeerFlow's state.
+                ordered = isinstance(update, tuple) and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update)
+                if isinstance(update, Mapping):
+                    # ToolNode validates mapping updates as message lists.
+                    if "messages" in update and not isinstance(update["messages"], list):
+                        return
+                    updates = update.items()
+                elif ordered:
+                    updates = update
+                else:
+                    updates = ()
+                messages: list[BaseMessage] = []
+                artifacts = []
+                for key, value in updates:
+                    if key == "messages":
+                        if ordered and not isinstance(value, list):
+                            value = [value]
+                        if not isinstance(value, list):
+                            continue
+                        # Reduce each write separately, just as the state does.
+                        # Removals of pre-existing history are outside the
+                        # callback's view, but removals of earlier local writes
+                        # must suppress those results before anything is saved.
+                        known_ids = {message.id for message in messages}
+                        write = []
+                        for raw_message in value:
+                            try:
+                                message = raw_message if isinstance(raw_message, BaseMessage) else convert_to_messages([raw_message])[0]
+                            except (TypeError, ValueError, NotImplementedError):
+                                logger.warning(f"on_tool_end {run_id}: invalid command update message: {type(raw_message)}")
+                                return
+                            if isinstance(message, RemoveMessage):
+                                if message.id != REMOVE_ALL_MESSAGES and message.id not in known_ids:
+                                    continue
+                            else:
+                                if isinstance(message, ToolMessage) and not message.id:
+                                    message.id = str(uuid4())
+                                    if isinstance(raw_message, dict):
+                                        raw_message["id"] = message.id
+                                known_ids.add(message.id)
+                            write.append(message)
+                        messages = add_messages(messages, write)
+                    # A non-empty artifacts update is the artifact-production
+                    # signal (#4272 slice 1); preserve every channel write.
+                    elif key == "artifacts" and isinstance(value, list):
+                        artifacts.extend(value)
                 artifact_tool_names: set[str] = set()
                 for message in messages:
-                    if isinstance(message, BaseMessage):
+                    if isinstance(message, ToolMessage):
                         self._persist_tool_result_message(message)
-                        if artifacts and isinstance(message, ToolMessage):
+                        if artifacts:
                             tool_call_id = getattr(message, "tool_call_id", None)
                             if isinstance(tool_call_id, str):
                                 tool_name = self._current_run_tool_call_names.get(tool_call_id)
                                 if tool_name:
                                     artifact_tool_names.add(tool_name)
-                    else:
-                        logger.warning(f"on_tool_end {run_id}: command update message is not BaseMessage: {type(message)}")
                 if artifacts:
                     artifact_tool_name = active_tool_name
                     if artifact_tool_name is None and len(artifact_tool_names) == 1:
@@ -1052,13 +1094,16 @@ class RunJournal(BaseCallbackHandler):
             self._put(event_type=LLM_AI_RESPONSE_EVENT.event_type, category=LLM_AI_RESPONSE_EVENT.category, content=message.model_dump(), metadata={"caller": "lead_agent", "adjusted_by_input": True})
             self._record_message_summary(message, caller="lead_agent")
 
-    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage]) -> int:
+    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage], *, failed: bool = False) -> int:
         """Persist visible streamed text that never reached ``on_llm_end``.
 
         The worker calls this only after its agent stream has closed and the run
-        has resolved to ``interrupted``. Completed callback responses win the
-        cancellation race by message identity, and repeated finalization is a
-        no-op. These feed events intentionally do not enter checkpoint state.
+        has resolved to ``interrupted``, or to ``error`` after an unexpected
+        cancellation (``failed=True``: the text was already shown to the user,
+        so it stays in the journal, tagged as a failed partial instead of an
+        interrupted one). Completed callback responses win the cancellation
+        race by message identity, and repeated finalization is a no-op. These
+        feed events intentionally do not enter checkpoint state.
         """
         recorded = 0
         for message in messages:
@@ -1075,7 +1120,8 @@ class RunJournal(BaseCallbackHandler):
                 content=message.model_dump(),
                 metadata={
                     "caller": "lead_agent",
-                    "interrupted": True,
+                    "interrupted": not failed,
+                    **({"failed": True} if failed else {}),
                     "latency_ms": None,
                     "llm_call_index": max(1, self._llm_call_index),
                     "partial": True,

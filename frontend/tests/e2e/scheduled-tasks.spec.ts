@@ -765,6 +765,16 @@ test("editing only the title keeps the one-time instant and the agent untouched"
   await detail(page).getByRole("button", { name: "Edit" }).click();
   const timezone = form(page).getByTestId("schedule-timezone");
   await expect(timezone).toHaveText("US/Eastern");
+  await page.route("**/api/scheduled-tasks/preview-time", (route) => {
+    const input = route.request().postDataJSON() as { timezone: string };
+    if (input.timezone !== "Europe/Berlin") return route.fallback();
+    return route.fulfill({
+      status: 422,
+      json: {
+        detail: { code: "invalid_schedule", message: "Nonexistent time" },
+      },
+    });
+  });
   async function selectZone(name: string) {
     await timezone.press("ArrowDown");
     await page.getByRole("option", { name, exact: true }).click();
@@ -772,6 +782,9 @@ test("editing only the title keeps the one-time instant and the agent untouched"
   }
   // Berlin skips 02:30 that day. Returning to the saved alias must keep the full timestamp.
   await selectZone("Europe/Berlin");
+  await expect(form(page).getByRole("alert")).toContainText(
+    "This local time does not exist",
+  );
   await expect(
     form(page).getByRole("button", { name: "Save changes" }),
   ).toBeDisabled();

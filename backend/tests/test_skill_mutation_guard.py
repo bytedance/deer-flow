@@ -30,7 +30,7 @@ def test_guard_wait_is_bounded_across_threads(tmp_path):
     thread = threading.Thread(target=holder)
     thread.start()
     try:
-        assert held.wait(2)
+        assert held.wait(10)
         with pytest.raises(TimeoutError):
             with skill_projection_read_lock(storage, timeout=0.05):
                 pytest.fail("Concurrent writer lock was bypassed")

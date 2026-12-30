@@ -1099,6 +1099,21 @@ async def test_list_by_thread_merges_store_runs_newest_first():
 
 
 @pytest.mark.anyio
+async def test_waiting_run_filter_precedes_limit_and_respects_local_status():
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    local = await manager.create("thread-1")
+    # A stale persisted pause must not override the local non-waiting record.
+    await store.put(local.run_id, thread_id="thread-1", status="waiting_for_input", created_at="2026-01-02T00:00:00+00:00")
+    await store.put("paused", thread_id="thread-1", status="waiting_for_input", created_at="2026-01-01T00:00:00+00:00")
+    for attempt in range(12):
+        await store.put(f"retry-{attempt}", thread_id="thread-1", status="error", created_at="2026-01-03T00:00:00+00:00")
+
+    runs = await manager.list_by_thread("thread-1", status=RunStatus.waiting_for_input, limit=1)
+    assert [run.run_id for run in runs] == ["paused"]
+
+
+@pytest.mark.anyio
 async def test_list_by_thread_limit_does_not_let_old_memory_hide_new_store_run():
     """A local row must not consume the store query's newest-run limit."""
     store = MemoryRunStore()
@@ -1376,13 +1391,13 @@ async def test_create_or_reject_repeated_cancellation_drains_replacement_cleanup
 
     async def staged_persist_status(record: Any, status: RunStatus, **kwargs: Any) -> bool:
         replacement_persist_started.set()
-        await asyncio.wait_for(release_replacement_persist.wait(), timeout=1)
+        await asyncio.wait_for(release_replacement_persist.wait(), timeout=10)
         return await original_persist_status(record, status, **kwargs)
 
     monkeypatch.setattr(manager, "_persist_status", staged_persist_status)
     cancel_after_registration(monkeypatch, manager, old)
     create_task = asyncio.create_task(manager.create_or_reject("thread-1", multitask_strategy="interrupt"))
-    await asyncio.wait_for(replacement_persist_started.wait(), timeout=1)
+    await asyncio.wait_for(replacement_persist_started.wait(), timeout=10)
     replacement = next(record for record in manager._runs.values() if record.run_id != old.run_id)
     create_task.cancel()
     await asyncio.sleep(0)

@@ -57,8 +57,10 @@ from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, 
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.approvals.protocol import ApprovalIdentity, LegacyRejection
 from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -214,6 +216,7 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             COMPUTER_OBSERVATION_MARKER_KEY,
             COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
+            APPROVED_ARGS_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
             TOOL_OUTPUT_BLOB_KEY,
@@ -1317,6 +1320,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "__run_guardrail_recorder",
             "__run_input_control",
             "__tool_approval_runtime",
+            "_legacy_approval_rejection",
             "langgraph_auth_user",
             "langgraph_auth_user_id",
             THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -2796,7 +2800,7 @@ async def start_run_reporting_reuse(
     admission_run_id: str | None = None
     producer_lease_started = False
     producer_lease_handed_off = False
-    validated_approval_request_ids: dict[str, str] | None = None
+    validated_approval_request_ids: ApprovalIdentity | None = None
 
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
 
@@ -2902,7 +2906,10 @@ async def start_run_reporting_reuse(
                     read_config=read_config,
                     enabled=app_config.hitl_approval.enabled,
                     body=body,
+                    worker=bool(getattr(request.state, "coordination_execution_id", None)),
                 )
+                if isinstance(validated_approval_request_ids, LegacyRejection):
+                    run_ctx = replace(run_ctx, legacy_approval_rejection=True)
                 resume_map = getattr(validated_approval_request_ids, "resume_map", None)
                 if isinstance(resume_map, dict):
                     graph_input = Command(resume=resume_map)
@@ -2955,6 +2962,14 @@ async def start_run_reporting_reuse(
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
         await apply_checkpoint_to_run_config(config, body=body, thread_id=thread_id, request=request)
+        if resume_checkpoint_id := getattr(validated_approval_request_ids, "resume_checkpoint_id", None):
+            from app.gateway.hitl_approval import recovered_worker_approval_actions
+
+            config["configurable"]["checkpoint_id"] = resume_checkpoint_id
+            run_ctx = replace(run_ctx, resolve_worker_approval=recovered_worker_approval_actions)
+            # Reapply only the verified updates above the original interrupt.
+            if title := getattr(validated_approval_request_ids, "resume_title", None):
+                graph_input = Command(resume=graph_input.resume, update={"title": title})
 
         # Merge DeerFlow-specific context overrides into both ``configurable`` and ``context``.
         # The ``context`` field is a custom extension for the langgraph-compat layer
@@ -2963,10 +2978,14 @@ async def start_run_reporting_reuse(
         merge_run_context_overrides(config, getattr(body, "context", None), internal=is_internal_caller)
         from deerflow.approvals.policy import resolve_mode
 
-        try:
-            resolve_mode(app_config.hitl_approval, config.get("context") or {})
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
+        # The mode only steers an enabled gate, and clients hide the selector
+        # while it is off, so a mode saved under an earlier policy must not
+        # reject the run. The all-reject escape ignores the mode as well.
+        if app_config.hitl_approval.enabled:
+            try:
+                resolve_mode(app_config.hitl_approval, config.get("context") or {})
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
         if not is_internal_caller:
             # ``body.config`` is free-form and copied verbatim by
             # ``build_run_config``; scrub internal-only keys smuggled there.
@@ -3578,7 +3597,7 @@ async def start_run_reporting_reuse(
                 answered_approval = None
                 try:
                     if command and command.get("resume") is not None:
-                        from app.gateway.hitl_approval import _all_reject, _responses_of, current_approval_request_ids, mark_approval_answered
+                        from app.gateway.hitl_approval import _all_reject, _responses_of, current_approval_request_ids, has_waiting_for_input_run, mark_approval_answered
 
                         responses = _responses_of(command)
                         answered_approval = await mark_approval_answered(
@@ -3587,7 +3606,8 @@ async def start_run_reporting_reuse(
                             expected_request_ids=(validated_approval_request_ids if responses is not None else None),
                         )
                         if answered_approval is None and responses is not None:
-                            if not _all_reject(responses):
+                            # A different waiting row is a lost compare-and-swap, even if the old checkpoint is still visible.
+                            if not _all_reject(responses) or (isinstance(validated_approval_request_ids, LegacyRejection) and await has_waiting_for_input_run(request, thread_id)):
                                 # Competing or stale approvals fail closed.
                                 raise HTTPException(status_code=409, detail={"code": "no_pending_approval", "message": "No resumable pause exists for this thread"})
                             # A crashed attempt may have consumed the run row while

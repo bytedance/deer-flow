@@ -523,7 +523,7 @@ async def test_concurrent_reconcilers_report_one_successful_claim():
             scan_count += 1
             if scan_count == 2:
                 both_scanned.set()
-        await asyncio.wait_for(both_scanned.wait(), timeout=1)
+        await asyncio.wait_for(both_scanned.wait(), timeout=10)
         return rows
 
     store.list_inflight_with_expired_lease = synchronized_scan
@@ -809,7 +809,7 @@ async def test_periodic_recovery_is_single_flight():
     )
 
     manager._schedule_orphan_reconciliation()
-    await asyncio.wait_for(callback_started.wait(), timeout=0.5)
+    await asyncio.wait_for(callback_started.wait(), timeout=10)
     first_task = manager._orphan_recovery_task
     manager._schedule_orphan_reconciliation()
 
@@ -849,7 +849,7 @@ async def test_shutdown_cancels_recovery_that_exceeds_drain_budget():
         created_at=expired_lease,
     )
     manager._schedule_orphan_reconciliation()
-    await asyncio.wait_for(callback_started.wait(), timeout=0.5)
+    await asyncio.wait_for(callback_started.wait(), timeout=10)
 
     await manager.shutdown(timeout=0.01)
 

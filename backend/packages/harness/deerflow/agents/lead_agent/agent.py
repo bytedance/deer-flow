@@ -72,6 +72,7 @@ from deerflow.config.subagents_config import (
 from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
 from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, AgentMcpAuthority
 from deerflow.models import create_chat_model
+from deerflow.models.factory import configured_output_cap
 from deerflow.models.fallbacks import resolve_model_fallbacks
 from deerflow.models.reasoning import resolve_reasoning_contract, resolve_reasoning_request
 from deerflow.runtime.checkpoint_mode import (
@@ -354,6 +355,7 @@ def _create_summarization_middleware(
     *,
     app_config: AppConfig | None = None,
     run_model_name: str | None = None,
+    output_cap: int | None = None,
     skip_memory_flush: bool = False,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
@@ -361,11 +363,13 @@ def _create_summarization_middleware(
 
     ``run_model_name`` is the resolved run model; it is the source of truth for
     ``model_name: null`` summarization and the explicit-summary-model fallback, so a
-    custom agent's model is used instead of ``config.models[0]``.
+    custom agent's model is used instead of ``config.models[0]``. ``output_cap`` is the
+    cap that this model runs with.
     """
     return create_summarization_middleware(
         app_config=app_config,
         run_model_name=run_model_name,
+        output_cap=output_cap,
         skip_memory_flush=skip_memory_flush,
         extensions=extensions,
     )
@@ -516,6 +520,7 @@ def build_middlewares(
     subagent_execution_capacity: int | None = None,
     computer_takeover_registered: bool = False,
     model_fallbacks: Sequence[object] = (),
+    output_cap: int | None = None,
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -556,6 +561,8 @@ def build_middlewares(
             keep advertised and enforced task concurrency aligned after reloads.
         extensions: Loaded extensions whose middleware contributions are merged
             into the final stack. Defaults to the process-wide set.
+        output_cap: ``configured_output_cap`` of the run's chat model. The context
+            budget and the summarization trigger leave room for it.
 
     Returns:
         List of middleware instances.
@@ -657,6 +664,7 @@ def build_middlewares(
     summarization_middleware = _create_summarization_middleware(
         app_config=resolved_app_config,
         run_model_name=model_name,
+        output_cap=output_cap,
         skip_memory_flush=not memory_enabled,
         extensions=resolved_extensions,
     )
@@ -833,6 +841,7 @@ def build_middlewares(
     middlewares.append(
         ContextBudgetMiddleware.from_model_config(
             model_config,
+            output_cap=output_cap,
             fallback_models=model_fallbacks,
         )
     )
@@ -1488,6 +1497,7 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
             subagent_execution_capacity=subagent_execution_capacity,
             model_fallbacks=model_fallbacks,
+            output_cap=configured_output_cap(chat_model, model_config),
         )
         middlewares, declared_authorized = narrow_declared_tools(
             middlewares,
@@ -1673,6 +1683,7 @@ def _assemble_lead_agent(
         subagent_execution_capacity=subagent_execution_capacity,
         computer_takeover_registered=has_computer_takeover_tool,
         model_fallbacks=model_fallbacks,
+        output_cap=configured_output_cap(chat_model, model_config, agent_model_overrides),
     )
     middlewares, declared_authorized = narrow_declared_tools(
         middlewares,
@@ -1682,6 +1693,10 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
     )
     _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False), model_name=model_name)
+    if (config.get("context") or {}).get("_legacy_approval_rejection"):
+        from deerflow.approvals.middleware import HitlApprovalMiddleware
+
+        middlewares.append(HitlApprovalMiddleware())
     system_prompt = apply_prompt_template(
         subagent_enabled=subagent_enabled,
         max_concurrent_subagents=max_concurrent_subagents,

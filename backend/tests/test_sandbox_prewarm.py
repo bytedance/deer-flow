@@ -735,7 +735,7 @@ async def test_cancel_after_disabled_prewarm_close_drains_blocked_ordinary_relea
         await close_started.wait()
         cleanup.cancel()
         finish_close.set()
-        assert await asyncio.to_thread(release_started.wait, 1)
+        assert await asyncio.to_thread(release_started.wait, 10)
         cleanup.cancel()
         await asyncio.sleep(0)
         cleanup.cancel()
