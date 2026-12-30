@@ -14,9 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from starlette.datastructures import UploadFile
 
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_agent_runs, get_config, get_current_user, get_run_manager
+from app.gateway.deps import get_agent_runs, get_checkpointer, get_config, get_current_user, get_run_manager
 from deerflow.config.app_config import AppConfig
-from deerflow.runtime.runs.inputs import InputCancelled, InputConflict, RunInputs
+from deerflow.runtime.runs.inputs import InputCancelled, InputConflict, RunInputs, orphaned_run
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.utils.file_io import await_drained
 
@@ -148,7 +148,11 @@ async def submit_run_input(
         if isinstance(body.context.get("locale"), str):
             context["locale"] = body.context["locale"]
         source = "extension" if admit_origin(getattr(request.state, "run_origin", None)) is not None else "user"
-        item = await RunInputs(store, run_id, user_id).submit(body.request_id, body.text, body.mode, context=context, source=source, attachment_stage=stage)
+        inputs = RunInputs(store, run_id, user_id)
+        item = await inputs.submit(body.request_id, body.text, body.mode, context=context, source=source, attachment_stage=stage)
+        if item["status"] == "applying" and orphaned_run(row):
+            state = await _reconcile_steers(inputs, row, request)
+            item = next(entry for entry in state["items"] if entry["id"] == body.request_id)
     except InputConflict as exc:
         if stage is not None:
             await discard_input_files(thread_id, user_id, stage["id"])
@@ -204,6 +208,15 @@ def _worker_input_receipt(item, run_id, request_id, consuming_run=None, unconsum
     }
 
 
+async def _reconcile_steers(inputs: RunInputs, row: dict, request: Request) -> dict:
+    state = row.get("run_inputs") or {}
+    if orphaned_run(row) and any(item["status"] == "applying" for item in state.get("items", [])):
+        from deerflow.runtime.runs.input_control import recover_steer_receipts
+
+        return await recover_steer_receipts(inputs, row, get_checkpointer(request))
+    return state
+
+
 async def list_thread_inputs(thread_id: str, request: Request):
     user_id = await get_current_user(request)
     if user_id is None:
@@ -233,10 +246,12 @@ async def list_thread_inputs(thread_id: str, request: Request):
     items = []
     for row in reversed(rows):
         inputs = RunInputs(store, row["run_id"], user_id)
-        for entry in (row.get("run_inputs") or {}).get("items", []):
+        state = await _reconcile_steers(inputs, row, request)
+        for entry in state.get("items", []):
             entry = await _recover_unpublished_input(inputs, thread_id, entry)
             status = entry["status"]
-            if status in ("pending", "applying") and (row["status"] not in ("pending", "running", "success") or row.get("stop_reason")):
+            unconsumed = status == "pending" or (status == "applying" and not orphaned_run(row))
+            if unconsumed and (row["status"] not in ("pending", "running", "success") or row.get("stop_reason")):
                 status = "not_applied"
             receipt = _input_receipt({**entry, "status": status}, row["run_id"])
             receipt.pop("context", None)
@@ -342,7 +357,8 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
         raise HTTPException(404, "Run not found")
     inputs = RunInputs(store, run_id, user_id)
     if retry:
-        original = next((entry for entry in (source.get("run_inputs") or {}).get("items", []) if entry["id"] == input_id), None)
+        state = await _reconcile_steers(inputs, source, request)
+        original = next((entry for entry in state.get("items", []) if entry["id"] == input_id), None)
         if original is not None:
             await _recover_unpublished_input(inputs, thread_id, original)
     entry = await inputs.claim(input_id, retry=retry)

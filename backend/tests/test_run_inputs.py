@@ -186,6 +186,81 @@ async def test_startup_sweep_keeps_replacement_at_a_discovered_stage_path(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy"])
+async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(input_backend, monkeypatch, scenario):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import StateGraph
+
+    from app.gateway import run_inputs
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.manager import ORPHAN_RECOVERY_STOP_REASON, RunManager
+
+    saver = InMemorySaver()
+    manager = RunManager(store=input_backend)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(run_manager=manager, checkpointer=saver)), state=SimpleNamespace())
+    monkeypatch.setattr(run_inputs, "get_current_user", AsyncMock(return_value=USER_ID))
+    monkeypatch.setattr(run_inputs, "get_agent_runs", lambda _: object())
+    create = AsyncMock()
+    monkeypatch.setattr(thread_runs, "create_run", create)
+
+    async def deliver(run_id, input_id):
+        await input_backend.put(run_id, thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker")
+        inputs = RunInputs(input_backend, run_id, USER_ID, "worker")
+        await inputs.submit(input_id, "Add a summary", "steer")
+        control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=saver)
+        invocation = f"graph-{run_id}"
+        if scenario != "legacy":
+            control.invocation_id = invocation
+        graph = StateGraph(ThreadState).add_node("deliver", control.deliver).set_entry_point("deliver").compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": "thread"}, "metadata": {"deerflow_graph_invocation_id": invocation}}
+        await graph.ainvoke({"messages": []}, config, durability="sync")
+        return control
+
+    control = await deliver("run", "written")
+    # The second delivery was claimed, but its update never reached the saver.
+    await control.inputs.submit("lost", "Add references", "steer")
+    await control.deliver({})
+    assert len(await manager.reconcile_orphaned_inflight_runs(error="restart", stop_reason=ORPHAN_RECOVERY_STOP_REASON)) == 1
+    if scenario != "legacy":
+        later = await deliver("later", "lost")
+        await later.confirm_checkpoint()
+
+    async def statuses():
+        result = await run_inputs.list_thread_inputs("thread", request)
+        return {x["id"]: x["status"] for x in result["items"] if x["target_run_id"] == "run"}
+
+    async def retry(input_id):
+        with pytest.raises(run_inputs.HTTPException) as error:
+            await run_inputs.change_run_input("thread", "run", input_id, request, retry=True)
+        assert error.value.status_code == 409
+        create.assert_not_awaited()
+
+    if scenario == "unavailable":
+        with monkeypatch.context() as patch:
+            failure = Mock(side_effect=OSError("offline"))
+            patch.setattr(saver, "alist", failure)
+            assert await statuses() == {"written": "applying", "lost": "applying"}
+            await retry("written")
+            assert failure.called
+    if scenario == "replay":
+        body = run_inputs.RunInputRequest(request_id="written", text="Add a summary", mode="steer")
+        receipt = await run_inputs.submit_run_input("thread", "run", body, request)
+        assert receipt["status"] == "applied" and "steer_invocations" not in receipt
+    if scenario == "direct":
+        await retry("written")
+    expected = {"written": "applied", "lost": "applying" if scenario == "legacy" else "not_applied"}
+    assert await statuses() == expected
+    await retry("written")
+    assert {x["id"]: x["status"] for x in (await control.inputs.read())["items"]} == expected
+    if scenario == "legacy":
+        await retry("lost")
+    else:
+        assert (await control.inputs.claim("lost", retry=True))["status"] == "dispatching"
+
+
+@pytest.mark.asyncio
 async def test_inputs_preserve_mode_and_retries_without_overwriting_history(input_store):
     inputs = RunInputs(input_store, "run", USER_ID, "worker")
     queued = await inputs.submit("q", "Make a presentation", "queue")

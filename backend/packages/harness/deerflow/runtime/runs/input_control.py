@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from deerflow.runtime.checkpoint_mode import frozen_checkpoint_channel_mode, raise_if_checkpoint_tuple_incompatible
 from deerflow.utils.messages import SUBAGENT_RESULT_MESSAGE_NAME, find_tool_dispatch_message_id
 
-from .inputs import RunInputs
+from .inputs import GRAPH_INVOCATION_KEY, RunInputs
 from .schemas import GOAL_RUN_HARD_STOP_REASONS
+
+logger = logging.getLogger(__name__)
 
 ChildKey = str | tuple[str, str]
 
@@ -80,9 +84,57 @@ class ChildInputGate:
                     return None
 
 
+async def recover_steer_receipts(inputs: RunInputs, row: dict, checkpointer) -> dict:
+    """Use committed root channels only. A pending write is not a checkpoint receipt."""
+    state = row["run_inputs"]
+    groups = {}
+    for item in state["items"]:
+        if item["mode"] == "steer" and item["status"] == "applying":
+            invocation = state.get("steer_invocations", {}).get(item["id"])
+            groups.setdefault(invocation, []).append(item["id"])
+
+    config = {"configurable": {"thread_id": row["thread_id"], "checkpoint_ns": ""}}
+    outcomes = {}
+    for invocation, keys in groups.items():
+        try:
+            if invocation:
+                # Exhaust the limited iterator to release the saver lock before touching RunStore.
+                matches = [c async for c in checkpointer.alist(config, filter={GRAPH_INVOCATION_KEY: invocation}, limit=1)]
+                if not matches or matches[0].metadata.get(GRAPH_INVOCATION_KEY) != invocation:
+                    continue
+                saved = matches[0]
+            else:
+                # Legacy claims have no selector. The head can prove application, never absence.
+                saved = await checkpointer.aget_tuple(config)
+                if saved is None:
+                    continue
+            raise_if_checkpoint_tuple_incompatible(saved, frozen_checkpoint_channel_mode() or "full")
+            values = saved.checkpoint["channel_values"]
+            ids = []
+            if "applied_run_inputs" in values:
+                progress = values["applied_run_inputs"]
+                if not isinstance(progress.get("run_id"), str) or not isinstance(progress.get("ids"), list) or not all(isinstance(key, str) for key in progress["ids"]):
+                    continue
+                # Before the first delivery the channel can still belong to a previous Run.
+                if progress["run_id"] == inputs.run_id:
+                    ids = progress["ids"]
+            elif "applied_run_inputs" in saved.checkpoint["channel_versions"]:
+                # A version without its value can mean a missing checkpoint blob.
+                continue
+            for key in keys:
+                if key in ids:
+                    outcomes[key] = "applied"
+                elif invocation:
+                    outcomes[key] = "not_applied"
+        except Exception:
+            logger.warning("Could not verify Steer inputs for Run %s", inputs.run_id, exc_info=True)
+    return await inputs.recover_steers(row, outcomes) if outcomes else state
+
+
 class RunInputControl:
     def __init__(self, inputs: RunInputs, *, agent_runs, thread_id: str, checkpointer, on_result=None, on_replan=None):
         self.inputs, self.agent_runs, self.thread_id, self.checkpointer = inputs, agent_runs, thread_id, checkpointer
+        self.invocation_id: str | None = None
         self.delivered: set[str] = set()
         self.acknowledged: set[str] = set()
         self.delegations: list[dict] = []
@@ -145,7 +197,7 @@ class RunInputControl:
 
         entries = await self.pending()
         if entries:
-            entries = await self.inputs.claim_steer([x["id"] for x in entries])
+            entries = await self.inputs.claim_steer([x["id"] for x in entries], invocation_id=self.invocation_id)
         messages = [*attribute_deferred_subagent_usage(state.get("messages", []), self.deferred_usage), *self.receipts]
         self.receipts.clear()
         self.deferred_usage.clear()

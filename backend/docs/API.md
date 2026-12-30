@@ -315,6 +315,13 @@ and one `files` part per file. Set `mode` to `queue`. The text may be empty
 when the message includes files. Upload limits and thread write permission
 apply.
 
+After a Gateway crash, listing inputs or retrying a Steer update checks the
+original graph execution's checkpoint. A saved update becomes `applied` and
+retry returns HTTP 409. A confirmed undelivered update becomes `not_applied`
+and can be retried. If the checkpoint is unavailable or an older Run lacks
+enough evidence, the update stays `applying` and retry returns HTTP 409
+until the Gateway can verify delivery.
+
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry
 or remove those inputs. Their text and staged attachments are retained.
