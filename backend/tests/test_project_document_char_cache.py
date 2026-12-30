@@ -25,7 +25,8 @@ async def test_hit_promotion_cannot_race_with_eviction(tmp_path, monkeypatch):
     hit_ready = threading.Event()
     writer_progress = threading.Event()
     release_hit = threading.Event()
-    hot_key = ("hot", "sha-hot")
+    hot_path = tmp_path / "hot.txt"
+    hot_key = ("hot", "sha-hot", hot_path)
 
     class PausingCache(OrderedDict):
         def get(self, key, default=None):
@@ -53,7 +54,6 @@ async def test_hit_promotion_cannot_race_with_eviction(tmp_path, monkeypatch):
     monkeypatch.setattr(documents, "_CHAR_COUNT_CACHE", cache)
     monkeypatch.setattr(documents, "_CHAR_COUNT_CACHE_MAX", 1)
     monkeypatch.setattr(documents, "_CHAR_COUNT_CACHE_LOCK", ObservedLock(), raising=False)
-    hot_path = tmp_path / "hot.txt"
     hot_path.write_text("abcdefgh", encoding="utf-8")
     other_path = tmp_path / "other.txt"
     other_path.write_text("other", encoding="utf-8")
@@ -72,14 +72,15 @@ async def test_hit_promotion_cannot_race_with_eviction(tmp_path, monkeypatch):
         assert await asyncio.to_thread(writer_progress.wait, 5), "competing cache operation did not start"
         release_hit.set()
         assert await asyncio.gather(*tasks) == [8, 5]
-        assert list(cache.items()) == [(("other", "sha-other"), 5)]
+        assert list(cache.items()) == [(("other", "sha-other", other_path), 5)]
     finally:
         release_hit.set()
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def test_full_scan_does_not_hold_cache_lock(tmp_path, monkeypatch, cache):
-    cache[("hot", "sha-hot")] = 8
+    hot_path = tmp_path / "unused.txt"
+    cache[("hot", "sha-hot", hot_path)] = 8
     scan_started = threading.Event()
     release_scan = threading.Event()
     slow_path = tmp_path / "slow.txt"
@@ -95,7 +96,7 @@ async def test_full_scan_does_not_hold_cache_lock(tmp_path, monkeypatch, cache):
     tasks = [asyncio.create_task(documents.document_char_count(document_id="slow", sha256="sha-slow", path=slow_path))]
     try:
         assert await asyncio.to_thread(scan_started.wait, 5), "file scan did not start"
-        tasks.append(asyncio.create_task(documents.document_char_count(document_id="hot", sha256="sha-hot", path=tmp_path / "unused.txt")))
+        tasks.append(asyncio.create_task(documents.document_char_count(document_id="hot", sha256="sha-hot", path=hot_path)))
         assert await asyncio.wait_for(asyncio.shield(tasks[-1]), 5) == 8
         release_scan.set()
         assert await tasks[0] == 9
@@ -122,7 +123,7 @@ async def test_zero_counts_content_identity_and_lru_bound(tmp_path, monkeypatch,
     assert await documents.document_char_count(document_id="a", sha256="empty", path=empty) == 0
     assert calls == [empty, text]
     assert await documents.document_char_count(document_id="c", sha256="text", path=text) == 2
-    assert list(cache) == [("a", "empty"), ("c", "text")]
+    assert list(cache) == [("a", "empty", empty), ("c", "text", text)]
     assert await documents.document_char_count(document_id="a", sha256="changed", path=text) == 2
-    assert list(cache) == [("c", "text"), ("a", "changed")]
+    assert list(cache) == [("c", "text", text), ("a", "changed", text)]
     assert len(cache) == 2
