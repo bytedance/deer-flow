@@ -6,14 +6,19 @@ import asyncio
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Collection
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from weakref import WeakValueDictionary
+
+from deerflow_extension_api import canonical_hash
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpOAuthConfig
 from deerflow.mcp import oauth_store
+from deerflow.mcp.config_normalization import normalize_mcp_server_config
 from deerflow.mcp.headers import apply_header_overrides, header_spellings, illegal_header_value_reason
 from deerflow.mcp.oauth_store import (
     McpOAuthTokenKey,
@@ -99,6 +104,34 @@ class _OAuthState:
     # adopted or refreshed with.
     unsaved_base_version: int | None = None
     unsaved_retry_at: float = 0.0
+
+
+class DiscoveryOAuthStates:
+    """Keep recent rotations across discovery retries for one session pool."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._live: WeakValueDictionary[tuple[McpOAuthTokenKey, str], _OAuthState] = WeakValueDictionary()
+        self._recent: OrderedDict[tuple[McpOAuthTokenKey, str], _OAuthState] = OrderedDict()
+
+    def bind(self, manager: OAuthTokenManager, config: ExtensionsConfig, names: Collection[str]) -> None:
+        if manager._token_store is not None or get_mcp_oauth_token_store() is not None:
+            return
+        for name in names:
+            state = manager._states.get(name)
+            if state is None or state.store_key is None:
+                continue
+            server = config.mcp_servers[name]
+            if state.store_key.scope == "deployment" and server.task_toolsets:
+                continue  # The frozen task runtime already owns this state.
+            key = state.store_key, canonical_hash(normalize_mcp_server_config(server, task_runtime=True))
+            with self._lock:
+                # Eviction must not split the refresh lock of a still-live tool or discovery.
+                shared = self._live.setdefault(key, state)
+                manager._states[name] = self._recent[key] = shared
+                self._recent.move_to_end(key)
+                if len(self._recent) > 128:
+                    self._recent.popitem(last=False)
 
 
 class OAuthTokenManager:

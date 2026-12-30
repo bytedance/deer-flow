@@ -1558,6 +1558,7 @@ async def _discover_and_wrap_prepared(
     client_cls, load_mcp_tools_fn = adapter_symbols
     extensions_config = prepared.config
     oauth_token_manager = OAuthTokenManager.from_extensions_config(extensions_config, owner_user_id=prepared.personal_user_id) if prepared.connection_scope == "personal" else get_mcp_task_oauth_token_manager(extensions_config)
+    prepared.pool.discovery_oauth.bind(oauth_token_manager, extensions_config, prepared.server_names)
 
     async def discover(server_name: str) -> tuple[_PreparedServerClient, _RawServerDiscovery | None]:
         # Only selected, valid connections reach this point. Each server can

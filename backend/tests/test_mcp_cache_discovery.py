@@ -27,6 +27,7 @@ import builtins
 import json
 import logging
 import threading
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -42,7 +43,7 @@ from deerflow.mcp.cache import (
 )
 from deerflow.mcp.client import build_servers_config
 from deerflow.mcp.session_pool import MCPSessionPool, normalized_connection_fingerprint
-from deerflow.mcp.tools import ServerDiscoveryResult, get_mcp_tools_by_server
+from deerflow.mcp.tools import ServerDiscoveryResult, _discover_server_tools, get_mcp_tools_by_server
 
 
 def _config(servers: dict[str, dict]) -> ExtensionsConfig:
@@ -837,28 +838,66 @@ async def test_personal_binding_is_never_reused_as_deployment(discovery_cache, m
 
 
 @pytest.mark.asyncio
-async def test_cancelled_discovery_does_not_start_a_queued_rotation(monkeypatch, agent_mcp_transport):
+@pytest.mark.parametrize("phase", ["queued", "response", "listed"])
+async def test_cancelled_discovery_retries_with_one_refresh(discovery_cache, monkeypatch, agent_mcp_transport, phase):
     servers = {name: _http(name) for name in ("slow", "reports")}
     servers["slow"]["oauth"] = {"token_url": "https://slow.test/token", "client_id": "slow", "client_secret": "fixture"}
     servers["reports"]["oauth"] = {"token_url": "https://reports.test/token", "client_id": "reports", "grant_type": "refresh_token", "refresh_token": "seed"}
     config = _config(servers)
     handle = httpx.MockTransport.handle_async_request
+    cancelled = asyncio.Event()
 
-    async def block_first(self, request):
-        if request.url.host == "slow.test":
-            # Queue cancellation ahead of the second server's shielded exchange.
-            asyncio.get_running_loop().call_soon(discovery.cancel)
-            await asyncio.Future()
-        return await handle(self, request)
+    async def respond(self, request):
+        if request.url.host == "slow.test" and not cancelled.is_set():
+            if phase == "queued":
+                asyncio.get_running_loop().call_soon(discovery.cancel)
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        response = await handle(self, request)
+        if request.url.host == "reports.test":
+            if request.url.path == "/token":
+                if sum(form.get("refresh_token") == ["seed"] for form in agent_mcp_transport.token_forms) > 1:
+                    return httpx.Response(400, json={"error": "invalid_grant"})
+                if phase == "response":
+                    discovery.cancel()  # The provider consumed the seed before delivering its response.
+                    await cancelled.wait()
+                return httpx.Response(200, json={**response.json(), "refresh_token": "next"})
+            if request.headers.get("Authorization") != "Bearer reports-token":
+                return httpx.Response(401)
+        return response
 
-    with monkeypatch.context() as patch:
-        patch.setattr(httpx.MockTransport, "handle_async_request", block_first)
-        discovery = asyncio.create_task(get_mcp_tools_by_server(config))
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(discovery, 5)
-    assert not agent_mcp_transport.token_forms
+    async def after_discovery(*args, **kwargs):
+        name, raw = await _discover_server_tools(*args, **kwargs)
+        if name == "reports" and raw is not None and not cancelled.is_set():
+            discovery.cancel()
+        return name, raw
+
+    if phase == "listed":
+        monkeypatch.setattr("deerflow.mcp.tools._discover_server_tools", after_discovery)
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", respond)
+    discovery = asyncio.create_task(get_mcp_tools_by_server(config))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(discovery, 5)
+    assert agent_mcp_transport.token_clients == ([] if phase == "queued" else ["reports"])
     assert set(await get_mcp_tools_by_server(config)) == {"slow", "reports"}
     assert [form["refresh_token"] for form in agent_mcp_transport.token_forms if "refresh_token" in form] == [["seed"]]
+
+
+@pytest.mark.asyncio
+async def test_memory_refresh_is_scoped_to_owner_and_connection(discovery_cache, monkeypatch, agent_mcp_transport):
+    server = _http("reports")
+    server["oauth"] = {"token_url": "https://reports.test/token", "client_id": "reports", "grant_type": "refresh_token", "refresh_token": "seed"}
+    config = _config({"reports": server})
+    monkeypatch.setattr("deerflow.mcp.user_config.load_user_mcp_config", lambda owner: config.model_copy(deep=True))
+    monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", AsyncMock(return_value=True))
+    for owner, count in (("alice", 1), ("bob", 2), (None, 3), ("alice", 3)):
+        assert await get_mcp_tools_by_server(config, personal_user_id=owner)
+        assert len(agent_mcp_transport.token_forms) == count
+    config.mcp_servers["reports"].url += "/new"
+    assert await get_mcp_tools_by_server(config, personal_user_id="alice")
+    assert len(agent_mcp_transport.token_forms) == 4
 
 
 @pytest.mark.asyncio
