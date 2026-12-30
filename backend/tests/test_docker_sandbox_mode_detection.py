@@ -463,6 +463,15 @@ def test_dev_compose_keeps_provisioner_behind_opt_in_profile():
     assert compose["services"]["provisioner"]["profiles"] == ["provisioner"]
 
 
+def test_tool_output_owner_mapping_is_scoped_to_dood_overlay():
+    env_name = "DEER_FLOW_TOOL_OUTPUT_OWNER_UID"
+    for filename in ("docker-compose.yaml", "docker-compose-dev.yaml", "docker-compose.dood.yaml"):
+        compose = yaml.safe_load((REPO_ROOT / "docker" / filename).read_text(encoding="utf-8"))
+        gateway_env = compose["services"]["gateway"].get("environment", [])
+        values = [entry for entry in gateway_env if entry.startswith(f"{env_name}=")]
+        assert values == ([f"{env_name}=${{{env_name}-1000}}"] if filename == "docker-compose.dood.yaml" else [])
+
+
 def _seed_compose_file(tmp_root: Path) -> None:
     """Give require_compose_file the file it validates."""
     (tmp_root / "docker-compose-dev.yaml").write_text("services: {}\n", encoding="utf-8")

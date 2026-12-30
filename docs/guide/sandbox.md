@@ -451,14 +451,26 @@ keep their current permissions. Windows uses the filesystem ACL.
 
 On Linux shared storage that enforces POSIX permissions, the AIO file API
 needs to see files owned by its effective UID. The recommended AIO 1.11.0
-image runs that API as UID 1000. If your deployment previously relied on group
-access, configure the Gateway that publishes the output and every Gateway
-that can restore it to write under the same UID as the reader on the mount.
-Prepare existing thread storage for that identity, including directory
-traversal and write access. For Docker-outside-of-Docker deployments, preserve
-the Gateway's access to its runtime configuration and the Docker socket when
-changing its service UID. Verify the mapping by reading a newly externalized
-output with the sandbox's `read_file` tool, then repeat after a blob restore.
+image runs that API as UID 1000. The Docker-outside-of-Docker overlay
+sets `DEER_FLOW_TOOL_OUTPUT_OWNER_UID=1000` by default. The Gateway
+transfers ownership of each freshly staged host tool result (including
+blob restores) to this UID before publishing it, without adding group or
+world permissions. A matching blob-restored file owned by a different UID
+is republished from its verified bytes rather than changing an existing
+inode's ownership.
+
+Set the variable to the reader's UID **as seen by the Gateway on the
+shared mount** for a custom AIO image or UID mapping. Set it explicitly
+empty to disable ownership transfer. Outside the DooD overlay it is unset
+by default. Configure every Gateway that publishes or restores tool results
+consistently. The Gateway needs permission to change the staging file's
+owner; a failed transfer uses the existing inline fallback for new outputs.
+Existing outputs without blob references are not migrated automatically,
+and the shared directories still need traversal permission for the reader.
+Alternatively, align the Gateway and reader UID, preserving access to the
+runtime configuration and Docker socket. Verify the mapping by reading a
+newly externalized output with the sandbox's `read_file` tool, then repeat
+after a blob restore.
 
 Host and sandbox outputs use deterministic filenames hashed from the raw tool
 call ID and output content. Missing, colliding, or oversized IDs cannot overwrite

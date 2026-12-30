@@ -316,6 +316,31 @@ def _refuse_link(path: str) -> None:
         raise OSError(errno.ELOOP, "Refusing to use tool output storage through a link", path)
 
 
+def _output_owner_uid() -> int | None:
+    """An operator-supplied UID in the Gateway's mount namespace (DooD only by default)."""
+    raw = os.environ.get("DEER_FLOW_TOOL_OUTPUT_OWNER_UID", "")
+    if not raw:
+        return None
+    # -1 is the chown "leave unchanged" sentinel, not a valid owner mapping.
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 10 or int(raw) >= 2**32 - 1:
+        raise OSError(errno.EINVAL, "Invalid DEER_FLOW_TOOL_OUTPUT_OWNER_UID")
+    return int(raw)
+
+
+def _map_output_owner(fd: int) -> None:
+    """Transfer only our completed private staging inode, never a named existing file."""
+    uid = _output_owner_uid()
+    if uid is None or os.fstat(fd).st_uid == uid:
+        return
+    if not hasattr(os, "fchown"):
+        raise OSError(errno.ENOTSUP, "Tool output owner mapping requires POSIX file ownership")
+    try:
+        os.fchown(fd, uid, -1)
+    except OSError:
+        logger.warning("Cannot map private tool output to sandbox UID %d", uid, exc_info=True)
+        raise
+
+
 class _StorageDir:
     """``<outputs>/<storage_subdir>``, opened without following a link at either level.
 
@@ -441,6 +466,8 @@ def _externalize(
         with open(storage.entry(candidate_name), "x", encoding="utf-8", newline="", opener=storage.open_private) as f:
             tmp_name = candidate_name
             f.write(content)
+            f.flush()
+            _map_output_owner(f.fileno())
         os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
     except (OSError, UnicodeEncodeError):
         if tmp_name is not None:
@@ -1184,6 +1211,7 @@ def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir |
             tmp_name = candidate_name
             handle.write(data)
             handle.flush()
+            _map_output_owner(handle.fileno())
             os.fsync(handle.fileno())
         os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
         tmp_name = None
@@ -1264,9 +1292,17 @@ def _restore_tool_output_blobs(messages: list[Any], *, outputs_path: str) -> Non
             if storage is not None:
                 try:
                     with storage.open_read(filename) as handle:
-                        if os.fstat(handle.fileno()).st_size != ref.size or not ref.matches(handle.read()):
+                        info = os.fstat(handle.fileno())
+                        data = handle.read() if info.st_size == ref.size else None
+                        if data is None or not ref.matches(data):
                             local_mismatch = True
                         else:
+                            uid = _output_owner_uid()
+                            if uid is not None and info.st_uid != uid:
+                                # The old Gateway may have published this file
+                                # under its own UID. Republish verified bytes,
+                                # not ownership changes to an existing inode.
+                                _write_restored_output(filepath, data, storage=storage)
                             continue
                 except FileNotFoundError:
                     pass
