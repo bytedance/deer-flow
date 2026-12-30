@@ -44,7 +44,7 @@ jobs:
 
   sandbox-image-smoke:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.guidance_only != 'true')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

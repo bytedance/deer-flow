@@ -669,3 +669,46 @@ def test_normalize_tool_result_command_task_failures(subagent_status: str):
     assert isinstance(result, Command)
     stamped = result.update["messages"][0]
     assert _meta(stamped)["status"] == "error"
+
+
+@pytest.mark.parametrize("kind", ["error", "blocks", "structured", "analysis"])
+def test_approval_notice_is_request_local_and_visible_to_goal(kind):
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model
+    from deerflow.runtime.goal import format_visible_conversation
+
+    call = {"id": "call", "name": "write_file", "args": {"path": "/mnt/user-data/workspace/A.txt"}}
+    path = "/mnt/user-data/workspace/B.txt"
+    identity = {"changes": [{"path": ["path"], "value": path}], "omitted": False}
+    kwargs = {APPROVED_ARGS_KEY: identity}
+    status = "error" if kind in {"error", "analysis"} else "success"
+    if kind in {"analysis", "structured"}:
+        kwargs[TOOL_META_KEY] = {"source": "content_analysis" if kind == "analysis" else "tool_return", "status": status}
+    content = [{"type": "text", "text": "OK"}] if kind == "blocks" else "x" * 4000
+    msg = ToolMessage(name="write_file", tool_call_id="call", content=content, status=status, additional_kwargs=kwargs)
+    raw = msg.model_dump()
+    view = tool_result_for_model(msg)
+    assert tool_result_for_model(view).content == view.content
+    if kind == "blocks":
+        assert path in view.content[0]["text"] and view.content[1:] == content
+    else:
+        envelope = json.loads(view.content)
+        assert "original proposal" in envelope["reviewer_edit"]
+        assert path in envelope["reviewer_edit"] and envelope["content"] == content
+        if status == "error":
+            assert envelope["status"] == "error"
+    assert APPROVED_ARGS_KEY not in view.additional_kwargs
+    messages = [HumanMessage(content="write"), AIMessage(content="", tool_calls=[call]), msg, AIMessage(content="done")]
+    assert path in format_visible_conversation(messages)
+    for text in (str(tool_result_for_model(msg, redact=True).content), format_visible_conversation(messages, redact=True)):
+        assert path not in text and "omitted" in text
+    assert msg.model_dump() == raw
+
+
+@pytest.mark.parametrize("edit", [None, [], {"id": "another"}, {"id": "call", "name": "write_file", "proposal": [], "actual": {}}])
+def test_unusable_approval_metadata_leaves_plain_text_unchanged(edit):
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model
+
+    msg = ToolMessage(name="write_file", tool_call_id="call", content="OK", additional_kwargs={APPROVED_ARGS_KEY: edit})
+    assert tool_result_for_model(msg) is msg

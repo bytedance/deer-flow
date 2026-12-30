@@ -55,7 +55,7 @@ jobs:
 
   e2e-tests:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.guidance_only != 'true')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     # Keep the image version aligned with frontend/pnpm-lock.yaml. Browsers and
     # OS libraries are installed together, without per-shard CDN downloads.

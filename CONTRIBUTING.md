@@ -19,7 +19,27 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    `extension:provision-approved`. The `extension` label is only for
    classification and is not provisioning approval. The separate approval
    label triggers a draft provisioning PR; its review and merge remain a
-   maintainer decision. Do not add the approval label during routine triage.
+   maintainer decision. The automatic draft uses the GitHub Issue author as
+   the proposed repository maintainer (Maintain access), not the free-text
+   maintainer field. Review and correct the proposed logins, roles and
+   attribution before merging. Do not add the approval label during routine triage.
+5. For organization hosting, after the provisioning PR is merged, Terraform
+   creates the repository and
+   the seed workflow opens an initialization/import PR. Accept the repository
+   invitation and review the imported source, attribution and CI before merge.
+   Coordinate the one-time PyPI Trusted Publisher setup with the maintainers
+   after initialization is merged and main CI passes.
+6. Develop and test the actual extension, review its version change and push
+   the matching release tag. Do not publish an empty starter. For
+   organization-hosted extensions, DevOps detects matching GitHub Releases and
+   published PyPI wheels and opens a draft Registry PR. Self-hosted extensions
+   can submit their own Registry PR. Registry compatibility checks verify the
+   published wheel, and maintainers review and merge the admission PR before
+   the verified release appears in the Marketplace.
+
+For the full workflow and responsibilities, see
+[Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)
+([Chinese](https://deerflow.tech/zh/docs/harness/extensions/contributing)).
 
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.
@@ -379,7 +399,7 @@ before review.
 python -m pip install -r tests/skills/requirements.txt
 python -m pytest tests/skills -q
 
-# Default backend tests (eight parallel shards matching CI; excludes live, blocking-I/O, bundled-extension and benchmark tests)
+# Default backend tests (eight parallel shards; excludes live, blocking-I/O, bundled-extension and benchmark tests)
 cd backend
 make test
 
@@ -501,8 +521,8 @@ the backend suite, including paths built from module-level Python constants.
 A PR that changes only explicitly classified documentation (ordinary root
 README/changelog/contributor prose, guide and planning Markdown, scoped
 repository `AGENTS.md` files, or blog posts and their raster images) can
-avoid the eight backend test shards. The existing agent-guidance lint job
-runs the focused guidance and contributor-document contracts, without
+avoid the backend test shards. The existing agent-guidance lint job
+runs the focused guidance and contributor-document contracts without
 installing backend dependencies.
 A PR changing only eligible scoped `AGENTS.md` files also skips heavy
 functional and code lint jobs; the agent-guidance check still runs. Other
@@ -526,16 +546,25 @@ setup also verifies SSL and SQLite imports before launching fixture gateways.
 
 ### Test and diagnostics notes
 
-Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
+Backend `make test` runs eight duration-balanced shards concurrently and reports
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
 
 To try assigning whole files before collection, run `make test TEST_SPLIT=files`
-from `backend/` or enable **Assign whole files before pytest collection** in a manual
-**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
-baseline and estimates new files at the median measured file duration. Compare
-the slowest shard and the full set of outcomes on the same commit. Push and PR
-runs continue to balance individual cases.
+from `backend/`. Each worker uses the same read-only `.test_durations`
+baseline and estimates new files at the median measured file duration.
+
+CI assigns whole files too. Each of its four runners starts one worker per core
+through `backend/scripts/ci_test_workers.py`, and gives every worker its own
+PostgreSQL database and Redis database. A test that queries server-wide state,
+such as `pg_stat_activity`, must filter on `current_database()`. To repeat one
+CI worker, run `make test-shard TEST_SPLIT=files SPLITS=16 GROUP=<n>`, where
+`n` is `4 * (shard - 1) + worker`.
+
+If up to five tests fail on a runner, CI runs them once more, alone, after the
+workers are done. Tests that pass then are reported as "Flaky test" warnings on
+the run page and do not fail the job. Treat such a warning as a bug in the test
+or in the code: it usually depends on timing.
 
 The [Maintain backend test durations](.github/workflows/backend-test-durations.yml)
 workflow checks `main` every Monday at 03:17 UTC. It measures the suite when

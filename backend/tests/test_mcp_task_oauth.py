@@ -187,13 +187,13 @@ async def test_discovery_submit_poll_and_rediscovery_share_rotating_oauth(task_c
     initial_file = path.read_bytes()
     initial_config = startup.model_dump()
     driver = OrdinaryMcpTaskDriver(McpTaskToolCaller(startup))
-    captured_requests = []
+    submissions = []
 
     # The Agent-visible wrapper reaches the real driver/caller. Persistence is
     # outside this test's scope; the submitter only records the request/handle.
     async def submit(*, driver_name, request):
-        captured_requests.append(request)
         submission = await driver.submit(request)
+        submissions.append(submission)
         assert submission.remote_task_id == "remote-1"
         return {"id": "local-1", "status": submission.snapshot.status.value}
 
@@ -209,14 +209,14 @@ async def test_discovery_submit_poll_and_rediscovery_share_rotating_oauth(task_c
         context={"user_id": "user-1", "thread_id": "thread-1", "thread_incarnation": "incarnation-1"},
     )
     assert json.loads(result["messages"][-1].content)["task_id"] == "local-1"
-    assert len(captured_requests) == 1
+    assert len(submissions) == 1
     reference = TaskReference(
         local_task_id="local-1",
         user_id="user-1",
         thread_id="thread-1",
         server_name="reports",
         remote_task_id="remote-1",
-        driver_data=captured_requests[0].driver_data,
+        driver_data=submissions[0].driver_data,
     )
 
     _Clock.current += timedelta(seconds=121)

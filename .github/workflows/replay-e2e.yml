@@ -66,7 +66,7 @@ jobs:
   backend-replay-golden:
     needs: changes
     name: Layer 1 — backend golden (no API key)
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.guidance_only != 'true')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -90,7 +90,7 @@ jobs:
   fullstack-replay-render:
     needs: changes
     name: Layer 2 — full-stack render (no API key)
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.guidance_only != 'true')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     # Match the locked Playwright runtime so the image supplies its browsers.
     container:

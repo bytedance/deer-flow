@@ -55,7 +55,17 @@ _REMOTE_URL_PATTERN = re.compile(
     r"|(?<![\w:/\\])//(?=[^/?#])"
     r")[^\s\"'`<>]+"
 )
-_REMOTE_FILE_EXTENSION_PATTERN = re.compile(r"\.(?:png|jpg|jpeg|gif|html|pdf|csv|json|txt|log|md|xlsx?|pptx?|docx?|zip)\Z", re.IGNORECASE)
+_REMOTE_FILE_EXTENSION_PATTERN = re.compile(
+    r"\.(?:"
+    r"png|jpg|jpeg|gif|webp|svg|bmp|tiff?|avif|heic"
+    r"|html|pdf|csv|json|txt|log|md|zip"
+    r"|xlsx?|pptx?|docx?|pptm|docm|xlsm"
+    r"|odt|ods|odp|rtf|epub"
+    r"|mp3|wav|m4a|ogg|flac|aac|opus"
+    r"|mp4|m4v|mov|webm|mkv|avi"
+    r")\Z",
+    re.IGNORECASE,
+)
 
 # Structured-content keys whose string values are treated as concrete
 # references (paths, URLs, remote task ids) rather than opaque payload.
@@ -78,6 +88,16 @@ _REF_CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{", "）": "（", "】": "�
 # out the render budget; other schemes are equally unresolvable downstream.
 
 _ARTIFACT_RENDER_CHAR_BUDGET = 3000
+ARTIFACT_RENDER_HEADING = "## Available artifact handles"
+ARTIFACT_RENDER_UPDATE_HEADING = "## Artifact handle changes"
+_ARTIFACT_RENDER_PREAMBLE = (
+    "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
+    "Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.",
+)
+_ARTIFACT_RENDER_OMISSION_FRAGMENT = "more artifact handles not shown"
+_ARTIFACT_RENDER_ROW = re.compile(r"^- `(?P<handle>[^`]+)` -> ")
+# Same shape the resolution middleware recognizes: ``art_`` + 8 lowercase hex.
+_ARTIFACT_HANDLE_RE = re.compile(r"art_[0-9a-f]{8}\Z")
 _STRUCTURED_DATA_MAX_BYTES = 4096
 _STRUCTURED_MAX_NODES = 1024
 _STRUCTURED_MAX_DEPTH = 32
@@ -505,7 +525,10 @@ def extract_artifacts_from_result(
     result gets its own handle via a sequential ordinal; the same ``real_ref``
     surfaced by several sources (e.g. a ``resource_links`` entry and the
     placeholder text the conversion layer wrote for the same link) is kept
-    only from the first source, so one resource never gets two handles.
+    only from the first source, so one resource never gets two handles. A
+    typed ``file``/``image`` block that repeats a URL the free-text scan
+    already found enriches that earlier entry with its type and MIME metadata
+    in place, keeping its handle and position.
     """
     if result.status == "error":
         return []
@@ -515,17 +538,29 @@ def extract_artifacts_from_result(
     tool_call_id = result.tool_call_id or ""
     sink = _EntrySink(thread_id=thread_id, tool_call_id=tool_call_id, call_index=call_index, created_at=now, tool_name=tool_name, occurrence_id=result.id)
     entries: list[ArtifactEntry] = []
-    seen_refs: set[str] = set()
+    entries_by_ref: dict[str, ArtifactEntry] = {}
 
-    def _add_unique(**fields: Any) -> None:
+    def _add_unique(*, from_text: bool = False, **fields: Any) -> None:
         # Several sources can surface the same ref for one result — e.g. the
         # conversion layer's ``resource_links`` channel plus the placeholder
         # text it wrote into a content block. Keep the first entry per ref so
         # one resource never gets two handles; earlier (typed) sources win.
-        if fields["real_ref"] in seen_refs:
+        ref = fields["real_ref"]
+        existing = entries_by_ref.get(ref)
+        if existing is not None:
+            # A typed block can follow the free-text scan for the same URL: the
+            # text matched its suffix before the block supplied its MIME type.
+            # Enrich the earlier entry in place so its handle and position stay.
+            if not from_text:
+                if existing["artifact_type"] == "file" and fields["artifact_type"] == "image":
+                    existing["artifact_type"] = "image"
+                mime = fields.get("mime_type")
+                if mime and not existing.get("mime_type"):
+                    existing["mime_type"] = mime
             return
-        seen_refs.add(fields["real_ref"])
-        entries.append(sink.add(**fields))
+        entry = sink.add(**fields)
+        entries.append(entry)
+        entries_by_ref[ref] = entry
 
     artifact = result.artifact
     if artifact is not None and isinstance(artifact, dict):
@@ -564,7 +599,7 @@ def extract_artifacts_from_result(
     if isinstance(content, str):
         if detect_refs_in_text and content:
             for ref in _detect_refs_in_text(content):
-                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"])
+                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
         return entries
     if not isinstance(content, list):
         return entries
@@ -598,7 +633,7 @@ def extract_artifacts_from_result(
             if not isinstance(text, str):
                 continue
             for ref in _detect_refs_in_text(text):
-                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"])
+                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
     return entries
 
 
@@ -617,11 +652,7 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
 
     from html import escape
 
-    lines = [
-        "## Available artifact handles",
-        "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
-    ]
-    lines.append("Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.")
+    lines = [ARTIFACT_RENDER_HEADING, *_ARTIFACT_RENDER_PREAMBLE]
     omitted_marker = f"... {len(entries)} more artifact handles not shown"
     if len("\n".join([*lines, omitted_marker])) > max_chars:
         return omitted_marker[: max(0, max_chars)]
@@ -646,3 +677,60 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     if shown < len(entries):
         lines.append(f"... {len(entries) - shown} more artifact handles not shown")
     return "\n".join(lines)
+
+
+def parse_rendered_artifact_rows(section: str) -> dict[str, str] | None:
+    """Return ``handle -> row line`` for a complete, untruncated full render.
+
+    ``None`` means the text is not a verified full render of the registry: an
+    omission marker (the display budget hid rows), an unexpected line, or a
+    duplicate handle. Callers then fall back to a full list instead of emitting
+    a partial update that could not be reconciled with the earlier value.
+    """
+    lines = section.split("\n")
+    prefix = [ARTIFACT_RENDER_HEADING, *_ARTIFACT_RENDER_PREAMBLE]
+    if lines[: len(prefix)] != prefix:
+        return None
+    rows: dict[str, str] = {}
+    for line in lines[len(prefix) :]:
+        if _ARTIFACT_RENDER_OMISSION_FRAGMENT in line:
+            return None
+        match = _ARTIFACT_RENDER_ROW.match(line)
+        if match is None:
+            return None
+        handle = match.group("handle")
+        if not handle or handle in rows or _ARTIFACT_HANDLE_RE.fullmatch(handle) is None:
+            return None
+        rows[handle] = line
+    return rows
+
+
+def render_artifact_registry_update(previous: str, current: str, *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str | None:
+    """Render only the added or changed rows of *current* relative to *previous*.
+
+    The replacement semantics are stated once in the authority contract, so the
+    update itself carries only its heading and the changed rows.
+
+    Returns ``None`` unless both sections are verified full renders, the change
+    only adds or edits rows in place (no deletion, no reordering, no shift of
+    the truncated display window), and the update body is strictly smaller than
+    the full section. The caller then sends *current* unchanged.
+    """
+    previous_rows = parse_rendered_artifact_rows(previous)
+    current_rows = parse_rendered_artifact_rows(current)
+    if previous_rows is None or current_rows is None or not previous_rows or not current_rows:
+        return None
+    if any(handle not in current_rows for handle in previous_rows):
+        return None
+    # Every surviving previous handle is present in *current*, so the order of
+    # the surviving rows changed when *current* does not otherwise start with
+    # previous's rows in the same order.
+    if [handle for handle in current_rows if handle in previous_rows] != list(previous_rows):
+        return None
+    changed = [row for handle, row in current_rows.items() if previous_rows.get(handle) != row]
+    if not changed:
+        return None
+    text = "\n".join([ARTIFACT_RENDER_UPDATE_HEADING, *changed])
+    if len(text) >= len(current) or len(text) > max_chars:
+        return None
+    return text

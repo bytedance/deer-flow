@@ -206,13 +206,40 @@ the Gateway logs one warning per such revision.
 
 ### Recursion Limits
 
-Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
-budget when the request does not include an explicit value. It defaults to
-`100`; raise it for deployments whose normal tasks need longer agent loops.
-Valid request values take precedence, while invalid values fall back to the
-configured default. `max_recursion_limit` (default `1000`) caps both sources to
-limit runaway LLM cost. Both settings are read per run, so changes apply to the
-next request without a Gateway restart.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles every middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs use `lead_agent.max_turns` (default `50`; one turn is one model
+call plus the tools it runs). The runtime converts it into super-steps from the
+middleware chain the run actually assembled, so built-in, config-declared and
+extension middlewares are counted. It also enforces the turn budget at the model
+boundary: a looping model stops before starting a model call beyond
+`max_turns`, while a final response still runs its exit hooks. The budget
+belongs to the run: a Goal continuation is a separate graph invocation on the
+same run and spends the same budget, and a new run starts from a fresh one. Set
+`lead_agent.max_turns: null` to disable the turn budget.
+
+Precedence:
+
+1. A valid positive `recursion_limit` in the run request is a raw super-step
+   override and takes precedence. The Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`. It is operator-owned configuration and is not clamped
+   by `max_recursion_limit`; a resolved value above the ceiling logs a warning
+   and is honored.
+3. When `lead_agent.max_turns` is `null` (or the graph is not a Lead Agent
+   graph), the top-level `recursion_limit` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+All fields are read per run, so changes apply to the next request without a
+Gateway restart. Unmigrated configs that customize `recursion_limit` or
+`max_recursion_limit` and omit `lead_agent.max_turns` load with the turn budget
+disabled (`max_turns: null`), matching the v72 upgrade migration, so their raw
+limits keep governing until the operator sets `lead_agent.max_turns` explicitly.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it
@@ -223,7 +250,19 @@ These settings also apply to IM channel runs. A `recursion_limit` in an IM
 channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
-Embedded `DeerFlowClient` runs retain their own defaults and per-call options.
+Scheduled-task launches use `scheduler.recursion_limit` (default `1000`) as a
+raw super-step override. Embedded `DeerFlowClient` runs retain their own
+defaults and per-call options.
+
+**Upgrade note (behavior change):** every run that sends no explicit
+`recursion_limit` now gets the `lead_agent.max_turns` budget (default 50 turns).
+The Web UI used to send a hard-coded `1000` super-steps (about 55–60 turns). IM
+channels without a channel default and API callers that omitted the field used to get
+the top-level `recursion_limit` (default `100`, about 6 turns); they now also run up
+to 50 turns. To keep a raw budget for them, set `lead_agent.max_turns: null`.
+Runs launched from inside a run (`start_background_task`, batch continuations) resolve
+their own budget the same way, and inherit `recursion_limit` only when the parent run
+carried an explicit request value.
 
 ### Models
 
@@ -288,6 +327,8 @@ models:
     use_responses_api: true
     output_version: responses/v1
 ```
+
+DeerFlow sends function tools with `strict: false` on this endpoint unless a tool sets `strict` itself, which is what `/v1/chat/completions` assumes. The Responses API would otherwise apply strict mode, in which a model can write a tool call's arguments without end.
 
 For OpenAI-compatible gateways (for example Novita or OpenRouter), keep using `langchain_openai:ChatOpenAI` and set `base_url`:
 
@@ -939,7 +980,7 @@ Notes:
 - A manual trigger remains explicit even while the recurring schedule is paused: it may wait in the durable queue and run later, while the task itself stays paused. Transitioning an enabled task to paused still cancels its waiting occurrence atomically.
 - Queue admission, PATCH/resume, pause, and delete serialize on the parent task row. Per-thread FIFO spans all active states, so an older `launching` or `running` occurrence blocks a newer queued occurrence on the same reused thread as well as an older `queued` occurrence.
 - Multi-instance reconciliation uses the run ownership lease: a live peer run is preserved, an expired lease is atomically taken over before its scheduled row is interrupted, and a stale Pod cannot overwrite a newer Pod's parent-task bookkeeping.
-- `recursion_limit` is the LangGraph super-step cap for scheduler-launched runs (default 1000, matching the web UI's interactive budget). Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
+- `recursion_limit` is the raw LangGraph super-step cap for scheduler-launched runs (default 1000). It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
 - Poller fields (`enabled`, `multi_instance`, `poll_interval_seconds`, `lease_seconds`, `max_concurrent_runs`, `max_concurrent_runs_per_user`, `queue_timeout_seconds`, `min_once_delay_seconds`) are restart-required; edits need a Gateway restart.
 - **Upgrade note (behavior change):** one owner now runs at most 2 scheduled runs at a time by default (before, up to `max_concurrent_runs`). Set `scheduler.max_concurrent_runs_per_user: 0` to restore the old behavior; the drain stays fair to owners either way.
 - **Upgrade note:** before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either run the scheduler on exactly one Gateway worker or enable `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The startup gate now rejects the unsafe combination instead of allowing it to start silently.
@@ -1191,6 +1232,11 @@ uv run --no-sync --project backend python backend/scripts/migrate_agents_to_db.p
 ```
 
 The importer is idempotent (already-present agents are skipped) and leaves the source files untouched, so reverting `agent_storage.backend` to `file` is a clean rollback. Agent *memory* (`memory.json`) is unaffected by this switch.
+
+The importer also preserves existing Windows reserved device names (such as
+`nul`) from older POSIX installations. New definitions still reject these
+names. With the file backend, setup can edit an existing per-user reserved
+definition but cannot create one by shadowing a shared definition.
 
 With `backend: db`, retained legacy files do not block HTTP or `update_agent`
 updates to the imported SQL definitions. With `backend: file`, shared legacy
@@ -1902,7 +1948,7 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
-> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
+> **Startup sandbox binding & `sandbox.options`**: DeerFlow validates and binds one active sandbox configuration per process (`EffectiveSandboxBindingSpec`, inspectable via `get_active_sandbox_binding()`) at Gateway startup, `DeerFlowClient` initialization, and unbound cold `get_sandbox_provider()` while keeping provider construction lazy. Initializing a second host or client with an incompatible sandbox configuration fails fast with `SandboxConfigBindingError` (or `SystemExit` at Gateway startup), while equivalent normalized configurations reuse the active binding; bare `AppConfig.from_file()` does not invoke the validator automatically. After hot-reloading `config.yaml`, `get_app_config().sandbox` reflects disk state while the active startup binding, lazy provider construction snapshot (used when the provider singleton is constructed), and provider singleton remain pinned until process restart. `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and migrated sandbox providers; built-in providers keep their existing top-level `sandbox.*` fields, and changing `sandbox` or `sandbox.options` requires restarting the process.
 
 **Local Workspace** (provides workspace file tools):
 ```yaml
@@ -3115,7 +3161,14 @@ hitl_approval:
 Clients select `context.tool_approval_mode` per run from the operator's `allowed_modes`.
 The default ceiling permits Ask and Auto. Full requires explicitly adding `full`
 to that operator-owned list; the client selection is not persisted server-side
-and cannot extend the ceiling.
+and cannot extend the ceiling. While the gate is enabled, a mode outside
+`allowed_modes` is rejected with 422 `invalid_approval_mode`; while it is disabled,
+such a mode is ignored. All paused calls can still be rejected while the gate is
+disabled. The run that processes the rejection uses Ask for later calls, whatever
+the selected or default mode, and denies the ones that need approval. The web
+composer remembers the last selection per browser. If the policy no longer allows
+it, the composer shows and sends `default_mode`, or the strictest allowed mode when
+`default_mode` is more permissive than the selection.
 This setting is separate from Flash/Thinking/Pro/Ultra. `deny_tools` blocks in
 every mode. `always_ask_tools` requires a human in every mode and cannot receive
 a chat grant. Uninspectable tool implementations cannot receive chat grants.

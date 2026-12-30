@@ -295,7 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     changed = changed_files() if args.event == "pull_request" else None
     scopes = scopes_for(changed or [])
     docs_only = docs_only_for(changed or []) and regular_document_changes(changed or [])
-    guidance_only = docs_only and all(path.rsplit("/", 1)[-1] == "AGENTS.md" for path in changed or [])
+    guidance_only = docs_only and all(
+        path.rsplit("/", 1)[-1] == "AGENTS.md" for path in changed or []
+    )
     for scope in SCOPES:
         print(f"{scope}={'true' if scopes[scope] else 'false'}")
     print(f"docs_only={'true' if docs_only else 'false'}")

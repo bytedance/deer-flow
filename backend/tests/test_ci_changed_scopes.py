@@ -134,7 +134,11 @@ def _frontend_path_chain(value: ast.expr, constants: dict[str, tuple[str, ...]])
 def _frontend_paths_named_in_python(source: Path) -> set[str]:
     """Find frontend path literals and pathlib chains, including module-level aliases."""
     named: set[str] = set()
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+    text = source.read_text(encoding="utf-8")
+    # Every path this finds starts with the literal "frontend"; most files never spell it.
+    if "frontend" not in text:
+        return named
+    tree = ast.parse(text)
     constants: dict[str, tuple[str, ...]] = {}
     for statement in tree.body:
         if isinstance(statement, ast.Assign):
@@ -452,7 +456,8 @@ def test_guidance_only_skips_functional_jobs_without_removing_checks(name: str) 
         assert "needs.changes.outputs.guidance_only != 'true'" in jobs[job_name]["if"]
         if new_scope_job:
             assert "!cancelled()" in jobs[job_name]["if"]
-            assert "github.event_name != 'pull_request' || (needs.changes.result == 'success'" in jobs[job_name]["if"]
+            # Failure or missing scope is not evidence that the PR is guidance-only.
+            assert "github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true'" in jobs[job_name]["if"]
 
 
 def test_document_contracts_belong_to_the_existing_guidance_job() -> None:

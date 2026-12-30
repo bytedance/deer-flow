@@ -9,7 +9,6 @@ import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
@@ -31,7 +30,7 @@ from deerflow.runtime import ConflictError, RunRecord
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_INTERRUPTED, RUN_ERROR_LEASE_LOST, RUN_ERROR_PAUSED_WHILE_QUEUED, RUN_ERROR_QUEUE_TIMEOUT, RUN_ERROR_RESTARTED
 from deerflow.scheduler.runtime import ScheduledLaunchClaim
-from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at, validate_timezone
+from deerflow.scheduler.schedules import pauses_unschedulable, resolve_timezone, should_advance_schedule_cursor, stored_next_run_at
 from deerflow.scheduler.stop_rule import launch_prompt
 from deerflow.trace_context import ensure_trace_context
 from deerflow.utils.file_io import await_drained
@@ -619,7 +618,7 @@ class ScheduledTaskService:
         return "enabled"
 
     @staticmethod
-    def _next_run_at_after_launch(
+    async def _next_run_at_after_launch(
         task: dict[str, Any],
         *,
         trigger: str,
@@ -636,11 +635,14 @@ class ScheduledTaskService:
         """
         if not should_advance_schedule_cursor(task["schedule_type"], trigger=trigger):
             return task.get("next_run_at"), None
-        return stored_next_run_at(
+        return await asyncio.to_thread(
+            stored_next_run_at,
             task["schedule_type"],
             task["schedule_spec"],
             task["timezone"],
             now=now,
+            previous=task.get("next_run_at"),
+            previous_local=task.get("cron_cursor_local"),
         )
 
     @staticmethod
@@ -681,7 +683,7 @@ class ScheduledTaskService:
             # surface as HTTP 500 on manual trigger and, in the poller, abort
             # the rest of the claimed batch every cycle while the task itself
             # is never marked with last_error.
-            next_at, schedule_error = self._next_run_at_after_launch(task, trigger=trigger, now=now)
+            next_at, schedule_error = await self._next_run_at_after_launch(task, trigger=trigger, now=now)
             task_status, last_error = self._unschedulable_outcome(
                 task,
                 status=self._task_status_for_failure(task, trigger=trigger),
@@ -882,7 +884,7 @@ class ScheduledTaskService:
             launch_succeeded = True
             launched_run_id = result["run_id"]
             launched_thread_id = result["thread_id"]
-            next_at, schedule_error = self._next_run_at_after_launch(task, trigger=trigger, now=now)
+            next_at, schedule_error = await self._next_run_at_after_launch(task, trigger=trigger, now=now)
             task_status, last_error = self._unschedulable_outcome(
                 task,
                 status=self._task_status_for_launch(task, trigger=trigger, next_at=next_at),
@@ -948,7 +950,7 @@ class ScheduledTaskService:
                 # if the DB is still down the row stays "queued" -- still
                 # active, still holding the slot -- so we log and still report
                 # the run as launched so callers know a run is in flight.
-                next_at, schedule_error = self._next_run_at_after_launch(task, trigger=trigger, now=now)
+                next_at, schedule_error = await self._next_run_at_after_launch(task, trigger=trigger, now=now)
                 task_status, last_error = self._unschedulable_outcome(
                     task,
                     status=self._task_status_for_launch(task, trigger=trigger, next_at=next_at),
@@ -1068,7 +1070,7 @@ class ScheduledTaskService:
         if task.get("context_mode") == "fresh_thread_per_run":
             title = origin["task_title"][:80]
             if not _zone_is_placeholder(task):
-                zone = ZoneInfo(validate_timezone(task["timezone"]))
+                zone = await asyncio.to_thread(resolve_timezone, task["timezone"])
                 title = f"{title} · {scheduled_for.astimezone(zone):%m-%d %H:%M}"
             elif run_number is not None:
                 # No zone the reader would recognise: name the run, not a UTC time.

@@ -78,6 +78,48 @@ def test_setup_agent_rejects_absolute_agent_name_before_writing(tmp_path, monkey
     assert not (Path(absolute_agent) / "SOUL.md").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Reserved device names cannot be stored as directories on Windows")
+@pytest.mark.parametrize("memory_only", [False, True], ids=["no-user-dir", "memory-only-user-dir"])
+def test_setup_agent_rejects_reserved_name_with_only_shared_definition(tmp_path, memory_only):
+    shared = tmp_path / "agents" / "nul"
+    shared.mkdir(parents=True)
+    original_config = "name: nul\ndescription: shared\n"
+    (shared / "config.yaml").write_text(original_config, encoding="utf-8")
+    (shared / "SOUL.md").write_text("shared soul", encoding="utf-8")
+    destination = tmp_path / "users" / "test-user-autouse" / "agents" / "nul"
+    if memory_only:
+        destination.mkdir(parents=True)
+        (destination / "memory.json").write_text("{}", encoding="utf-8")
+
+    result = _call_setup_agent(tmp_path, soul="new soul", description="new description", agent_name="nul")
+
+    assert "reserved Windows device name" in result.update["messages"][0].content
+    assert "created_agent_name" not in result.update
+    assert not (destination / "config.yaml").exists()
+    assert not (destination / "SOUL.md").exists()
+    if memory_only:
+        assert (destination / "memory.json").read_text(encoding="utf-8") == "{}"
+    else:
+        assert not destination.exists()
+    assert (shared / "config.yaml").read_text(encoding="utf-8") == original_config
+    assert (shared / "SOUL.md").read_text(encoding="utf-8") == "shared soul"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Reserved device names cannot be stored as directories on Windows")
+def test_setup_agent_keeps_existing_user_reserved_definition_editable(tmp_path):
+    destination = tmp_path / "users" / "test-user-autouse" / "agents" / "nul"
+    destination.mkdir(parents=True)
+    (destination / "config.yaml").write_text("name: nul\ndescription: original\n", encoding="utf-8")
+    (destination / "SOUL.md").write_text("original soul", encoding="utf-8")
+
+    result = _call_setup_agent(tmp_path, soul="edited soul", description="edited description", agent_name="nul")
+
+    assert result.update["created_agent_name"] == "nul"
+    assert "created successfully" in result.update["messages"][0].content
+    assert (destination / "SOUL.md").read_text(encoding="utf-8") == "edited soul"
+    assert "edited description" in (destination / "config.yaml").read_text(encoding="utf-8")
+
+
 # --- Data loss prevention tests ---
 
 
