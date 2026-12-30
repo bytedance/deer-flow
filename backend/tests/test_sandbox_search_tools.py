@@ -164,7 +164,7 @@ def test_grep_regex_hint_and_truncated_retry(long_line_search):
     search, runtime = long_line_search
     assert "fixed terms" in search("retry|failed")
     assert "Checked" not in search("retry|failed", literal=True)
-    limited = search(max_results=2)
+    limited = search(max_results=1)
     assert "Results truncated" in limited and "1 long line" in limited
     assert not runtime.state["messages"]
     search()
