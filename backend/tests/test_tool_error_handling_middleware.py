@@ -12,6 +12,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException
 from langgraph.errors import GraphInterrupt
 
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import (
     ToolErrorHandlingMiddleware,
     build_lead_runtime_middlewares,
@@ -1073,8 +1074,10 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
         skip_memory_flush=False,
         archive_task_history=True,
         run_model_name=None,
+        output_cap=None,
         extensions=None,
     ):
+        captured["output_cap"] = output_cap
         captured["app_config"] = app_config
         captured["keep"] = keep
         captured["skip_memory_flush"] = skip_memory_flush
@@ -1091,7 +1094,7 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     monkeypatch.setattr(sm, "create_summarization_middleware", fake_create_summarization_middleware)
     _stub_runtime_middleware_imports(monkeypatch)
 
-    middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="test-model")
+    middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="test-model", output_cap=65_536)
 
     # The shared factory received the same app_config the builder did (no lead
     # wrapper, no config drift between the two chains).
@@ -1104,6 +1107,9 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     # so a distinct-model subagent summarizes with its model, not the parent's — the
     # subagent context/configurable never carries the child model.
     assert captured["run_model_name"] == "test-model"
+    # The trigger and the request guard leave room for the same output cap.
+    guard = next(middleware for middleware in middlewares if isinstance(middleware, ContextBudgetMiddleware))
+    assert captured["output_cap"] == guard.release_policy_parameters()["output_reserve_tokens"] == 65_536
     assert captured["extensions"] is not None
     durable = [middleware for middleware in middlewares if isinstance(middleware, DurableContextMiddleware)]
     assert len(durable) == 1
