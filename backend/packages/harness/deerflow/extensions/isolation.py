@@ -51,6 +51,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from types import TracebackType
 from typing import Any
+from uuid import uuid4
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents.middleware import AgentMiddleware
@@ -165,7 +166,7 @@ def _extract_can_jump_to(inner_type: type[AgentMiddleware], hook: str) -> tuple[
     if isinstance(raw, str):
         return (raw,)
     if isinstance(raw, (set, frozenset)):
-        return tuple(sorted(raw))
+        return tuple(sorted(raw, key=repr))
     if isinstance(raw, Iterable):
         return tuple(raw)
     return None
@@ -210,19 +211,29 @@ def _is_final_assistant_message(message: object) -> bool:
     return isinstance(message, AIMessage) and not getattr(message, "tool_calls", None) and not getattr(message, "invalid_tool_calls", None) and bool(message_content_to_text(message.content).strip())
 
 
-def _produces_new_final_assistant_reply(
+def _resolve_new_final_assistant_replies(
     incoming: list[Any],
     converted_update: list[Any],
     *,
     is_overwrite: bool,
-) -> bool:
-    """Whether applying *converted_update* to *incoming* ends with a new final AIMessage.
+) -> tuple[list[Any], list[AIMessage]]:
+    """Normalize new explicit replies and determine whether a new final AIMessage survives.
+
+    Returns ``(normalized_update, explicit_replies)`` where:
+    - ``normalized_update`` mirrors ``converted_update`` with stable UUIDs
+      assigned on shallow copies of newly added final ``AIMessage`` objects
+      that lacked an ``id`` (never mutating caller-owned message objects), so
+      checkpoint state (in both ``full`` and ``delta`` modes), streamed frames,
+      and ``RunJournal`` rows share identical message identities.
+    - ``explicit_replies`` is the ordered list of surviving newly added final
+      ``AIMessage`` objects when the post-merge tail is a new final assistant
+      reply, or ``[]`` when the host must append its explicit fallback
+      ``AIMessage("No response generated")``.
 
     Replaying prior history (e.g. ``list(state["messages"])`` or
     ``Overwrite(list(state["messages"]))``), editing an earlier message in
-    place, or deleting the latest user turn to expose an older reply must not
-    suppress the fallback answer. Simulation runs on shallow copies with
-    synthetic IDs for id-less messages so caller state is never mutated.
+    place, or deleting the latest user turn to expose an older reply never
+    suppresses the fallback.
     """
     incoming_obj_to_sim_id: dict[int, str] = {}
     incoming_ai_contents: dict[str, Any] = {}
@@ -246,24 +257,38 @@ def _produces_new_final_assistant_reply(
             incoming_copies.append(msg)
 
     new_final_ids: set[str] = set()
+    normalized_update: list[Any] = []
     update_copies: list[Any] = []
     for idx, msg in enumerate(converted_update):
         if isinstance(msg, BaseMessage):
             replayed_sim_id = incoming_obj_to_sim_id.get(id(msg))
             if replayed_sim_id is not None:
+                normalized_update.append(msg)
                 update_copies.append(msg.model_copy(update={"id": replayed_sim_id}))
                 continue
-            sim_id = msg.id if msg.id is not None else f"__isolated_new_{idx}__"
-            copied = msg.model_copy(update={"id": sim_id})
-            update_copies.append(copied)
-            is_replayed_ai = sim_id in incoming_ai_contents and incoming_ai_contents[sim_id] == copied.content
-            if _is_final_assistant_message(copied) and not is_replayed_ai:
-                new_final_ids.add(sim_id)
+            is_final_ai = _is_final_assistant_message(msg)
+            existing_id = msg.id
+            is_replayed_ai = existing_id is not None and existing_id in incoming_ai_contents and incoming_ai_contents[existing_id] == msg.content
+            if is_final_ai and not is_replayed_ai:
+                if existing_id is None:
+                    assigned = msg.model_copy(update={"id": str(uuid4())})
+                    normalized_update.append(assigned)
+                    update_copies.append(assigned.model_copy())
+                    new_final_ids.add(assigned.id)
+                else:
+                    normalized_update.append(msg)
+                    update_copies.append(msg.model_copy())
+                    new_final_ids.add(existing_id)
+                continue
+            normalized_update.append(msg)
+            sim_id = existing_id if existing_id is not None else f"__isolated_new_{idx}__"
+            update_copies.append(msg.model_copy(update={"id": sim_id}))
         else:
+            normalized_update.append(msg)
             update_copies.append(msg)
 
     if not new_final_ids:
-        return False
+        return normalized_update, []
 
     if is_overwrite:
         merged = update_copies
@@ -274,9 +299,20 @@ def _produces_new_final_assistant_reply(
             merged = [*incoming_copies, *update_copies]
 
     if not merged:
-        return False
+        return normalized_update, []
     last = merged[-1]
-    return _is_final_assistant_message(last) and last.id in new_final_ids
+    is_replayed_last = isinstance(last, BaseMessage) and last.id in incoming_ai_contents and incoming_ai_contents[last.id] == last.content
+    if not (_is_final_assistant_message(last) and last.id in new_final_ids and not is_replayed_last):
+        return normalized_update, []
+
+    explicit_by_id: dict[str, AIMessage] = {}
+    for msg in merged:
+        if _is_final_assistant_message(msg) and msg.id in new_final_ids and not (msg.id in incoming_ai_contents and incoming_ai_contents[msg.id] == msg.content):
+            # Overwrite bypasses add_messages deduplication; keep the last
+            # surviving entry per ID in order so journaling mirrors final state.
+            explicit_by_id.pop(msg.id, None)
+            explicit_by_id[msg.id] = msg
+    return normalized_update, list(explicit_by_id.values())
 
 
 def _hook_can_jump_to(inner: AgentMiddleware, hooks: frozenset[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
@@ -564,7 +600,24 @@ class IsolatedMiddleware(AgentMiddleware):
         except Exception:  # pragma: no cover - reporting must never raise
             logger.exception("Extension %s: diagnostic reporting failed", self._source)
 
-    def _normalize_lifecycle_result(self, hook: str, result: Any, state: Any) -> Any:
+    def _record_pre_model_early_end(
+        self,
+        runtime: Any,
+        incoming: list[Any],
+        explicit_replies: list[AIMessage],
+    ) -> None:
+        """Persist the user prompt and any explicit reply to the Lead RunJournal."""
+        context = getattr(runtime, "context", None)
+        journal = context.get("__run_journal") if isinstance(context, Mapping) else None
+        recorder = getattr(journal, "record_pre_model_early_end", None)
+        if not callable(recorder):
+            return
+        try:
+            recorder(incoming, explicit_replies, extension_source=self._source)
+        except Exception:
+            logger.warning("Extension %s: failed to journal pre-model early termination", self._source, exc_info=True)
+
+    def _normalize_lifecycle_result(self, hook: str, result: Any, state: Any, runtime: Any = None) -> Any:
         """Host-managed routing gate for extension lifecycle return values.
 
         Lifecycle hooks must return a state-update mapping or ``None``; other
@@ -597,38 +650,30 @@ class IsolatedMiddleware(AgentMiddleware):
             stripped = {key: value for key, value in result.items() if key != "jump_to"}
             return stripped or None
 
-        incoming = list(state.get("messages") or []) if isinstance(state, Mapping) else []
+        incoming = _coerce_message_items(state.get("messages")) if isinstance(state, Mapping) else []
         result_messages = result.get("messages")
         is_overwrite = isinstance(result_messages, Overwrite)
         raw_items = _coerce_message_items(result_messages.value if is_overwrite else result_messages, is_overwrite=is_overwrite)
         converted_items = _convert_message_items(raw_items)
-        has_new_reply = _produces_new_final_assistant_reply(
+        normalized_items, explicit_replies = _resolve_new_final_assistant_replies(
             incoming,
             converted_items,
             is_overwrite=is_overwrite,
         )
+        self._record_pre_model_early_end(runtime, incoming, explicit_replies)
 
-        if is_overwrite:
-            updated = dict(result)
-            if has_new_reply:
-                updated["messages"] = Overwrite(converted_items)
-            else:
-                fallback = AIMessage(
-                    content=_EARLY_TERMINATION_FALLBACK_CONTENT,
-                    additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
-                )
-                updated["messages"] = Overwrite([*converted_items, fallback])
+        updated = dict(result)
+        if explicit_replies:
+            updated["messages"] = Overwrite(normalized_items) if is_overwrite else normalized_items
             return updated
 
-        if has_new_reply:
-            return result
-
         fallback = AIMessage(
+            id=str(uuid4()),
             content=_EARLY_TERMINATION_FALLBACK_CONTENT,
             additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "extension_early_end"),
         )
-        updated = dict(result)
-        updated["messages"] = [*raw_items, fallback]
+        final_items = [*normalized_items, fallback]
+        updated["messages"] = Overwrite(final_items) if is_overwrite else final_items
         return updated
 
     def _invoke_lifecycle_sync(self, hook: str, state: Any, runtime: Any) -> Any:
@@ -641,7 +686,7 @@ class IsolatedMiddleware(AgentMiddleware):
         except Exception as exc:
             self._report(hook, exc)
             return None
-        return self._normalize_lifecycle_result(hook, result, state)
+        return self._normalize_lifecycle_result(hook, result, state, runtime)
 
     async def _invoke_lifecycle_async(self, hook: str, state: Any, runtime: Any) -> Any:
         try:
@@ -651,4 +696,4 @@ class IsolatedMiddleware(AgentMiddleware):
         except Exception as exc:
             self._report(hook, exc)
             return None
-        return self._normalize_lifecycle_result(hook, result, state)
+        return self._normalize_lifecycle_result(hook, result, state, runtime)

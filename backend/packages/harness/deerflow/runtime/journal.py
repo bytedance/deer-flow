@@ -454,6 +454,7 @@ class RunJournal(BaseCallbackHandler):
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
         self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
+        self._admitted_prompt_messages: tuple[BaseMessage, ...] = tuple(message for message in (admitted_messages or ()) if isinstance(message, BaseMessage) and _is_prompt_candidate(message))
         self._first_human_message_captured = False
         self._captured_run_inputs: set[str] = set()
         self._terminal_task_results: set[str] = set()
@@ -607,7 +608,7 @@ class RunJournal(BaseCallbackHandler):
         """A Gateway prompt can pause before the first lead model callback."""
         return bool(self._admitted_human_ids) and not self._first_human_message_captured
 
-    def record_initial_prompt(self, messages: Sequence[BaseMessage]) -> None:
+    def record_initial_prompt(self, messages: Sequence[BaseMessage], *, _admitted: bool = False) -> None:
         """Capture the most recent eligible input once, including a pre-model pause."""
         if self._first_human_message_captured:
             return
@@ -615,9 +616,131 @@ class RunJournal(BaseCallbackHandler):
             if self._is_initial_input(message):
                 persisted = restore_original_human_message(message)
                 self.set_first_human_message(self._message_text(persisted))
-                self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": "lead_agent"})
+                self._put(
+                    event_type=LLM_HUMAN_INPUT_EVENT.event_type,
+                    category=LLM_HUMAN_INPUT_EVENT.category,
+                    content=persisted.model_dump(),
+                    metadata={"caller": "lead_agent"},
+                    _admitted=_admitted,
+                )
                 self._record_message_summary(persisted, caller="lead_agent")
                 return
+
+    def record_pre_model_early_end(
+        self,
+        incoming_messages: Sequence[Any],
+        explicit_replies: Sequence[AIMessage] = (),
+        *,
+        extension_source: str | None = None,
+    ) -> None:
+        """Persist the user prompt and any explicit assistant reply for an early stop.
+
+        When an opted-in extension ``before_model`` / ``abefore_model`` hook
+        terminates before a lead model call, ``on_chat_model_start`` and
+        ``on_llm_end`` never fire for that turn. Recording the admitted prompt
+        and any newly added explicit assistant reply here keeps the event-sourced
+        message feed (``GET /messages/page``) and run summary counters aligned
+        with checkpoint state across both ``full`` and ``delta`` modes.
+
+        Cross-thread calls (e.g. a sync-only ``before_model`` running via
+        ``asyncio.to_thread``) marshal onto the journal's owner loop through
+        the same admitted-producer path as :meth:`record_middleware`.
+        """
+        incoming_snapshot = tuple(incoming_messages)
+        replies_snapshot = tuple(explicit_replies)
+        owner_loop = self._owner_loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if owner_loop is not None and running_loop is not owner_loop:
+            if owner_loop.is_closed() or not owner_loop.is_running():
+                logger.warning("Dropping cross-thread pre-model early-end event after run loop shutdown")
+                return
+            with self._producer_lock:
+                if not self._accepting_evidence:
+                    return
+                self._pending_producer_callbacks += 1
+                try:
+                    owner_loop.call_soon_threadsafe(
+                        partial(
+                            self._record_admitted_pre_model_early_end,
+                            incoming_snapshot,
+                            replies_snapshot,
+                            extension_source=extension_source,
+                        )
+                    )
+                except RuntimeError:
+                    self._pending_producer_callbacks -= 1
+                    logger.warning("Dropping cross-thread pre-model early-end event after run loop shutdown")
+            return
+
+        self._record_pre_model_early_end_inline(
+            incoming_snapshot,
+            replies_snapshot,
+            extension_source=extension_source,
+            admitted=False,
+        )
+
+    def _record_admitted_pre_model_early_end(
+        self,
+        incoming_messages: Sequence[Any],
+        explicit_replies: Sequence[AIMessage],
+        *,
+        extension_source: str | None = None,
+    ) -> None:
+        try:
+            self._record_pre_model_early_end_inline(
+                incoming_messages,
+                explicit_replies,
+                extension_source=extension_source,
+                admitted=True,
+            )
+        finally:
+            with self._producer_lock:
+                self._pending_producer_callbacks -= 1
+
+    def _record_pre_model_early_end_inline(
+        self,
+        incoming_messages: Sequence[Any],
+        explicit_replies: Sequence[AIMessage],
+        *,
+        extension_source: str | None = None,
+        admitted: bool = False,
+    ) -> None:
+        if self._closed or (not self._accepting_evidence and not admitted):
+            return
+        self.record_initial_prompt(
+            [message for message in incoming_messages if isinstance(message, BaseMessage)],
+            _admitted=admitted,
+        )
+        if not self._first_human_message_captured and self._admitted_prompt_messages:
+            self.record_initial_prompt(self._admitted_prompt_messages, _admitted=admitted)
+        for message in explicit_replies:
+            if not isinstance(message, AIMessage) or message.additional_kwargs.get("hide_from_ui") is True:
+                continue
+            identity = self._message_identity(message)
+            if identity is not None and identity in self._persisted_ai_message_identities:
+                continue
+            metadata: dict[str, Any] = {
+                "caller": "lead_agent",
+                "usage": {},
+                "latency_ms": None,
+                "llm_call_index": self._llm_call_index,
+                "extension_early_end": True,
+            }
+            if extension_source:
+                metadata["extension_source"] = extension_source
+            self._put(
+                event_type=LLM_AI_RESPONSE_EVENT.event_type,
+                category=LLM_AI_RESPONSE_EVENT.category,
+                content=message.model_dump(),
+                metadata=metadata,
+                _admitted=admitted,
+            )
+            if identity is not None:
+                self._persisted_ai_message_identities.add(identity)
+            self._record_message_summary(message, caller="lead_agent")
 
     def on_chat_model_start(
         self,
@@ -2003,6 +2126,7 @@ class RunJournal(BaseCallbackHandler):
         self._last_ai_msg = None
         self._latest_root_outputs = None
         self._first_human_msg = None
+        self._admitted_prompt_messages = ()
         self._llm_error_fallback_message = None
 
     async def close(self, *, flush: bool = True) -> None:

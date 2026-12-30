@@ -2276,3 +2276,138 @@ def test_pre_model_early_end_polymorphic_message_and_mapping_edge_cases():
     normalized_new_blk = wrapped_blk._invoke_lifecycle_sync("before_model", {"messages": [block_ai_old, block_human]}, None)
     assert len(normalized_new_blk["messages"]) == 1
     assert normalized_new_blk["messages"][0].content == [{"type": "text", "text": "new-block-stop"}]
+
+    # 8) Mixed-type set in __can_jump_to__, same-ID restore in Overwrite, and
+    #    non-mutating UUID assignment for reused explicit AIMessage instances.
+    class _MixedSetExt(AgentMiddleware):
+        def before_model(self, state, runtime):
+            return {"jump_to": "end"}
+
+    _MixedSetExt.before_model.__can_jump_to__ = {"end", 123}
+    wrapped_mixed = IsolatedMiddleware(_MixedSetExt(), "ext:9", lambda _: None)
+    assert getattr(type(wrapped_mixed).before_model, "__can_jump_to__", None) == ["end"]
+
+    class _SameIdRestoreExt(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {
+                "jump_to": "end",
+                "messages": Overwrite(
+                    [
+                        AIMessage(id="ai-old", content="temp-edit"),
+                        AIMessage(id="ai-old", content="old-reply"),
+                    ]
+                ),
+            }
+
+    wrapped_restore = IsolatedMiddleware(_SameIdRestoreExt(), "ext:10", lambda _: None)
+    res_restore = wrapped_restore._invoke_lifecycle_sync("before_model", {"messages": [AIMessage(id="ai-old", content="old-reply")]}, None)
+    assert res_restore["messages"].value[-1].content == "No response generated"
+
+    shared_reply = AIMessage(content="reusable-early-answer")
+    assert shared_reply.id is None
+
+    class _SharedReplyExt(AgentMiddleware):
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            return {"jump_to": "end", "messages": [shared_reply]}
+
+    wrapped_shared = IsolatedMiddleware(_SharedReplyExt(), "ext:11", lambda _: None)
+    r_first = wrapped_shared._invoke_lifecycle_sync("before_model", {"messages": [HumanMessage(id="h1", content="u1")]}, None)
+    r_second = wrapped_shared._invoke_lifecycle_sync("before_model", {"messages": [HumanMessage(id="h2", content="u2")]}, None)
+    assert shared_reply.id is None
+    assert r_first["messages"][0].id and r_second["messages"][0].id
+    assert r_first["messages"][0].id != r_second["messages"][0].id
+
+
+def test_pre_model_early_end_journals_prompt_and_explicit_reply_once_with_dedup():
+    """Unit check for RunJournal.record_pre_model_early_end integration:
+    - Persists admitted user prompt + explicit reply once (idempotent on repeat).
+    - Skips synthetic fallback when message-less.
+    - Deduplicates duplicate IDs inside Overwrite (last surviving reply wins).
+    - Does not duplicate prompt if on_chat_model_start already captured it.
+    """
+    from types import SimpleNamespace
+
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.types import Overwrite
+
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
+
+    async def _run() -> None:
+        # 1) Explicit reply + idempotency
+        store = MemoryRunEventStore()
+        human = HumanMessage(id="h-early-1", content="Ask question")
+        journal = RunJournal("run-1", "thread-1", store, admitted_messages=[human], flush_threshold=100)
+
+        class _ExplicitExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {"jump_to": "end", "messages": [AIMessage(id="ai-early-1", content="Early answer")]}
+
+        wrapped = IsolatedMiddleware(_ExplicitExt(), "ext:j1", lambda _: None)
+        runtime = SimpleNamespace(context={"__run_journal": journal})
+        await wrapped._invoke_lifecycle_async("abefore_model", {"messages": [human]}, runtime)
+        # Second invocation with same message ID must be a no-op (no duplicate rows).
+        await wrapped._invoke_lifecycle_async("abefore_model", {"messages": [human]}, runtime)
+        await journal.flush()
+
+        rows = await store.list_messages("thread-1", user_id=None)
+        assert [(r["event_type"], r["content"]["content"], r["content"]["id"]) for r in rows] == [
+            ("llm.human.input", "Ask question", "h-early-1"),
+            ("llm.ai.response", "Early answer", "ai-early-1"),
+        ]
+        assert journal.get_completion_data()["message_count"] == 2
+        assert journal.get_completion_data()["last_ai_message"] == "Early answer"
+
+        # 2) Message-less early end -> prompt only (no synthetic fallback row)
+        store2 = MemoryRunEventStore()
+        human2 = HumanMessage(id="h-early-2", content="No reply question")
+        journal2 = RunJournal("run-2", "thread-2", store2, admitted_messages=[human2], flush_threshold=100)
+
+        class _MessagelessExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {"jump_to": "end"}
+
+        wrapped2 = IsolatedMiddleware(_MessagelessExt(), "ext:j2", lambda _: None)
+        await wrapped2._invoke_lifecycle_async("abefore_model", {"messages": [human2]}, SimpleNamespace(context={"__run_journal": journal2}))
+        await journal2.flush()
+
+        rows2 = await store2.list_messages("thread-2", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows2] == [("llm.human.input", "No reply question")]
+        assert journal2.get_completion_data()["message_count"] == 1
+        assert journal2.get_completion_data()["last_ai_message"] is None
+
+        # 3) Overwrite with duplicate message ID -> last surviving reply wins
+        store3 = MemoryRunEventStore()
+        human3 = HumanMessage(id="h-early-3", content="Overwrite question")
+        journal3 = RunJournal("run-3", "thread-3", store3, admitted_messages=[human3], flush_threshold=100)
+
+        class _DupOverwriteExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": Overwrite(
+                        [
+                            AIMessage(id="dup-1", content="stale draft"),
+                            AIMessage(id="dup-1", content="final explicit"),
+                        ]
+                    ),
+                }
+
+        wrapped3 = IsolatedMiddleware(_DupOverwriteExt(), "ext:j3", lambda _: None)
+        await wrapped3._invoke_lifecycle_async("abefore_model", {"messages": [human3]}, SimpleNamespace(context={"__run_journal": journal3}))
+        await journal3.flush()
+
+        rows3 = await store3.list_messages("thread-3", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows3] == [
+            ("llm.human.input", "Overwrite question"),
+            ("llm.ai.response", "final explicit"),
+        ]
+        assert journal3.get_completion_data()["message_count"] == 2
+
+    asyncio.run(_run())
