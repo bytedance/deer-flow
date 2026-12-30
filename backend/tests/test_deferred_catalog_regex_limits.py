@@ -42,14 +42,14 @@ for mode in sys.argv[1:]:
     assert result.stdout.split() == modes
 
 
-@pytest.mark.parametrize("query", ["a" * (MAX_REGEX_PATTERN_CHARS + 1), "+aaa " + "a" * (MAX_REGEX_PATTERN_CHARS + 1)])
+@pytest.mark.parametrize("query", ["a" * (MAX_REGEX_PATTERN_CHARS + 1), "+aaa " + "." * (MAX_REGEX_PATTERN_CHARS + 1)])
 def test_oversized_pattern_rejected_without_truncation(query):
     with pytest.raises(ToolSearchLimitError, match="character budget"):
         DeferredToolCatalog((make_tool(),)).search(query)
 
 
 @pytest.mark.parametrize("field", ["name", "description"])
-@pytest.mark.parametrize("query", ["a", "+aaa a"])
+@pytest.mark.parametrize("query", ["a", "+aaa (a)"])
 def test_oversized_field_rejected_but_exact_selection_still_works(field, query, caplog):
     tool = make_tool(**{field: "a" * (MAX_REGEX_FIELD_CHARS + 1)})
     catalog = DeferredToolCatalog((tool,))
@@ -65,17 +65,18 @@ def test_oversized_field_rejected_but_exact_selection_still_works(field, query, 
     assert catalog.search("select:" + tool.name) == [tool]
 
 
-def test_keyword_search_bypasses_regex_limits(monkeypatch):
+@pytest.mark.parametrize("query", ["keywords:aaa", "+aaa ordinary words"])
+def test_keyword_search_bypasses_regex_limits(monkeypatch, query):
     def reject_regex_path(*args):
         pytest.fail("Literal keyword search must not enter the regex budget path.")
 
     monkeypatch.setattr(search_module, "_compile_catalog_regex", reject_regex_path)
     monkeypatch.setattr(search_module, "monotonic", reject_regex_path)
     tool = make_tool(description="a" * (MAX_REGEX_FIELD_CHARS + 1))
-    assert DeferredToolCatalog((tool,)).search("keywords:aaa") == [tool]
+    assert DeferredToolCatalog((tool,)).search(query) == [tool]
 
 
-@pytest.mark.parametrize("query", ["a", "+aaa a", "+aaa (?=a)"])
+@pytest.mark.parametrize("query", ["a", "+aaa (a)", "+aaa (?=a)"])
 def test_query_uses_one_budget_across_candidates(monkeypatch, query):
     # Deterministic elapsed time: the second candidate crosses the deadline.
     ticks = iter([0, 0.01, 0.02, 0.03, 0.2] + [0.2] * 20)

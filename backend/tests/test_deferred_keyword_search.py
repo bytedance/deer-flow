@@ -73,6 +73,23 @@ def test_keywords_do_not_change_legacy_required_name_or_regex():
     assert catalog.search("+jupyter notebook") == [tool]
 
 
+def test_required_plain_words_rank_as_keywords():
+    others = tuple(make_tool(f"github_other_{i}") for i in range(6))
+    target = make_tool("github_create_issue")
+    catalog = DeferredToolCatalog((make_tool("jira_create_issue"), *others, target))
+    # Unmatched candidates stay after the match, in catalog order, up to the cap.
+    assert catalog.search("+github create issue") == [target, *others[:4]]
+    assert catalog.search("+github unmatched words") == list(others[:5])
+
+
+def test_required_regex_metacharacters_keep_regex_ranking():
+    literal = make_tool("github_literal", "Matches a.b only")
+    target = make_tool("github_create_issue", "axb axb")
+    catalog = DeferredToolCatalog((literal, target))
+    assert catalog.search("+github create.*issue") == [target, literal]
+    assert catalog.search("+github a.b") == [target, literal]
+
+
 def test_keywords_promote_full_schema_through_tool_call():
     notebook = make_tool("jupyter_notebook", "Create and edit notebooks in Jupyter")
     catalog = DeferredToolCatalog((notebook,))
