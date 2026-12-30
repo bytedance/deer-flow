@@ -178,7 +178,7 @@ the scopes and permissions below.
 | `GET /api/v1/auth/me` | any | — |
 | `GET /api/agents`, `GET /api/agents/check`, `GET /api/agents/{name}` | `agents:read` | — |
 | `POST /api/agents`, `PUT`/`DELETE /api/agents/{name}` | `agents:write` | — |
-| `GET /api/scheduled-tasks`, `GET /api/scheduled-tasks/{task_id}`, `GET .../{task_id}/runs`, `POST /api/scheduled-tasks/preview-cron` | `schedules:read` | `threads:read` |
+| `GET /api/scheduled-tasks`, `GET /api/scheduled-tasks/{task_id}`, `GET .../{task_id}/runs`, `POST /api/scheduled-tasks/preview-cron`, `POST /api/scheduled-tasks/preview-time` | `schedules:read` | `threads:read` |
 | `POST /api/scheduled-tasks`, `PATCH /api/scheduled-tasks/{task_id}`, `POST .../{task_id}/resume`, `POST .../{task_id}/trigger` | `schedules:write` | `threads:write`, `runs:create` |
 | `DELETE /api/scheduled-tasks/{task_id}`, `POST .../{task_id}/pause` | `schedules:write` | `threads:write` |
 | `GET /api/subagents` | `subagents:read` | — (prompts stay hidden, as for non-admins) |
@@ -489,30 +489,42 @@ facts (`presented`, `paths`, and `by_tool`) and add `produced_paths`,
 `stage` (`presented`, `mismatched`, or `not_started`), and `satisfied`. Receipts
 for runs without changed outputs keep their existing shape.
 
-**Recursion Limit:**
+##### Recursion Limit
 
-`config.recursion_limit` caps the number of graph steps LangGraph will execute
-in a single run. The unified Gateway path uses the top-level `recursion_limit`
-from `config.yaml` (default `100`) when a request does not provide one. Clients
-can still set `recursion_limit` explicitly in the request body, and a valid
-request value takes precedence. Scheduled-task launches do not take a client body: they
-use `scheduler.recursion_limit` from `config.yaml` (default `1000`, matching
-the web UI). For safety, the Gateway clamps any supplied
-or configured value to a server ceiling (`max_recursion_limit` in `config.yaml`,
-default `1000`) so a single run cannot execute unbounded graph steps (runaway
-LLM cost / DoS); invalid or non-positive request values fall back to the
-configured default. Both top-level fields are read per run, so edits apply to
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles each middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs default to `lead_agent.max_turns` (default `50`; one turn is one
+model call plus the tools it runs). The runtime converts it into super-steps
+from the middleware chain the run actually assembled. Precedence:
+
+1. A valid positive `recursion_limit` in the request body is a raw super-step
+   override and takes precedence; the Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`; it is operator-owned and is not clamped by
+   `max_recursion_limit` (a resolved value above the ceiling logs a warning and
+   is honored).
+3. When `lead_agent.max_turns` is `null` (or the run uses a bare graph), the
+   top-level `recursion_limit` from `config.yaml` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+Scheduled-task launches do not take a client body; they use
+`scheduler.recursion_limit` from `config.yaml` (default `1000`, a raw
+super-step override). All top-level fields are read per run, so edits apply to
 the next request without restarting the Gateway. IM channel runs get the same
-default unless a channel `session.config` sets `recursion_limit` (GitHub channel
-runs have their own floor; see
+defaults unless a channel `session.config` sets `recursion_limit` (GitHub
+channel runs have their own floor; see
 [CONFIGURATION.md](CONFIGURATION.md#recursion-limits)); embedded
-`DeerFlowClient` runs retain their own defaults and override paths. When the current graph
-invocation has a terminal checkpoint at the limit, the Gateway finalizes the run
-normally. A run with work remaining at the limit ends with status `error` and
-`stop_reason: "recursion_capped"`. Its stream `error` event and the `/wait`
-error envelope use the name
-`GraphRecursionError`, and the message lists up to five outputs the run created
-but did not present.
+`DeerFlowClient` runs retain their own defaults and override paths. When the
+current graph invocation has a terminal checkpoint at the limit, the Gateway
+finalizes the run normally. A run with work remaining at the limit ends with
+status `error` and `stop_reason: "recursion_capped"`. Its stream `error` event
+and the `/wait` error envelope use the name `GraphRecursionError`, and the
+message lists up to five outputs the run created but did not present.
 
 Clients polling `GET /api/threads/{thread_id}/runs/{run_id}`, the run list or
 its paginated form receive an `error` string when `status` is `error`. For
@@ -1983,7 +1995,29 @@ GET    /api/scheduled-tasks/{task_id}/runs?status=&limit=&offset=
 GET    /api/threads/{thread_id}/scheduled-tasks
 GET    /api/threads/{thread_id}/scheduled-task-events?limit=50
 POST   /api/scheduled-tasks/preview-cron
+POST   /api/scheduled-tasks/preview-time
 ```
+
+Both preview routes are read-only. For the next cron occurrence, send
+`cron`, `timezone` and `count: 1` to `preview-cron` and read `occurrences[0]`.
+For a one-time input or a cutoff, send
+`{"time":"2027-07-15T09:30","timezone":"Asia/Shanghai"}` to `preview-time`.
+It returns `{"run_at":"2027-07-15T01:30:00Z","local_time":"2027-07-15T09:30:00+08:00"}`.
+An explicit offset fixes the instant. An offset-free input uses the task
+zone, choosing the earlier occurrence in a repeated hour and rejecting a
+gap with `422 invalid_schedule`. Saving still checks minimum delays and limits.
+
+Personal task responses include `local_times` with offset-bearing projections
+of the saved `next_run_at` and `end_at` when available. For a one-time task
+without a next run, `local_times.run_at` is available if its definition
+contains an explicit instant. These projections use the current zone rules
+without rescheduling the task.
+
+Create and PATCH optionally accept `expected_next_run_at` to check the
+resulting occurrence. PATCH and Resume optionally accept `expected_updated_at`
+to check the task version seen by the editor. Both take timestamps with a
+UTC offset. A mismatch returns `409 task_changed` without writing the task.
+Refresh the preview or reload the task before retrying.
 
 A signed-in system administrator can pass a single `owner_user_id` query parameter to the
 list, detail and pause endpoints. Use the local account UUID from `GET /api/v1/admin/users`.
@@ -2525,7 +2559,6 @@ curl -s -D - -N -X POST http://localhost:2026/api/langgraph/runs/stream \
   -d '{
     "input": {"messages": [{"role": "user", "content": "Hello"}]},
     "config": {
-      "recursion_limit": 100,
       "configurable": {"model_name": "gpt-4"}
     },
     "stream_mode": ["values", "messages-tuple", "custom"]
@@ -2544,7 +2577,7 @@ curl -s -N -X POST http://localhost:2026/api/langgraph/runs/stream \
     "stream_mode": ["values", "messages-tuple", "custom"]
   }'
 
-# Thread-scoped flow — create thread first, then stream
+# Thread-scoped flow — create a thread, then override the budget with 100 raw super-steps
 curl -X POST http://localhost:2026/api/langgraph/threads \
   -H "Content-Type: application/json" \
   -d '{}'
@@ -2562,11 +2595,9 @@ curl -X POST http://localhost:2026/api/langgraph/threads/abc123/runs/stream \
   }'
 ```
 
-> The unified Gateway path defaults `config.recursion_limit` to 100 for
-> plan-mode and subagent-heavy runs. Clients may still set
-> `config.recursion_limit` explicitly — see the [Create Run](#create-run)
-> section for details. Scheduled-task launches use
-> `scheduler.recursion_limit` from `config.yaml` instead of a client body.
+> Omit `config.recursion_limit` to use the Lead Agent's default budget of
+> 50 turns. The last example overrides that budget for one run. See
+> [Recursion Limit](#recursion-limit) for precedence and scheduled-task defaults.
 
 ## Workspace search
 

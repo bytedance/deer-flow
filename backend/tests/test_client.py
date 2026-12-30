@@ -2594,7 +2594,7 @@ class TestEnsureAgent:
                         "http_client": transport,
                         "use_responses_api": False,
                         "temperature": 0.2,
-                        "max_tokens": 64,
+                        "max_tokens": None if name == "agent-model" else 64,
                         "supports_thinking": True,
                         "when_thinking_disabled": when_thinking_disabled,
                     }
@@ -2615,7 +2615,7 @@ class TestEnsureAgent:
             # Keep saved configuration, the real graph, model factory and SDK;
             # isolate prompt/middleware work unrelated to model selection.
             with (
-                patch("deerflow.client.build_middlewares", return_value=[]),
+                patch("deerflow.client.build_middlewares", return_value=[]) as build_middlewares,
                 patch("deerflow.client.apply_prompt_template", return_value="Answer briefly."),
                 patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
                 patch.object(ExtensionsConfig, "from_file", return_value=ExtensionsConfig()),
@@ -2633,6 +2633,7 @@ class TestEnsureAgent:
         expected_max_tokens = 64 if selection == "global" else 32
         if when_thinking_disabled is not None:
             expected_max_tokens = when_thinking_disabled["max_tokens"]
+        assert build_middlewares.call_args.kwargs["output_cap"] == expected_max_tokens
         assert len(requests) == 2
         for request in requests:
             assert request["model"] == expected_model
