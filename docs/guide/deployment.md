@@ -533,9 +533,11 @@ may be unavailable.
 
 The runner hosts the site for about 30 minutes. Cancel the run to stop it
 early. The workflow checks the pull request every 30 seconds and stops when
-it closes, merges or changes head. Run the workflow again for a new commit
-or to extend the review. A new run replaces the previous run for that pull
-request. When the preview ends, its status points back to the workflow log.
+it closes, merges or changes head. It also checks the public URL and retires
+the link when the public site stays unavailable while the container is
+healthy. Run the workflow again for a new commit or to extend the review. A
+new run replaces the previous run for that pull request. When the preview
+ends, its status points back to the workflow log.
 
 The workflow uses a separate container for each build and a read-only
 container for serving. Neither receives the runner token. The trusted

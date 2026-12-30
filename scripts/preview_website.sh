@@ -12,6 +12,17 @@ current_head() {
   gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq 'select(.state == "open") | .head.sha'
 }
 
+# The advertised URL can fail while the tunnel process and origin stay healthy.
+check_public_url() {
+  local attempt code
+  for attempt in 1 2 3 4 5 6; do
+    code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$url/") || code=000
+    if [[ "$code" == 200 ]]; then return 0; fi
+    if ((attempt < 6)); then sleep 5; fi
+  done
+  return 1
+}
+
 # Bind the checkout root, never a subdirectory that PR code could replace
 # with a symlink. Only the runner can connect to this isolated network.
 docker network create --internal website-preview
@@ -62,4 +73,8 @@ while ((SECONDS < deadline)); do
   [[ "$head_sha" == "$SHA" ]] || break
   kill -0 "$tunnel_pid"
   curl -fsS --max-time 10 "$origin/" -o /dev/null
+  if ! check_public_url; then
+    echo "Preview URL stopped returning HTTP 200; retiring link" >&2
+    exit 1
+  fi
 done

@@ -433,3 +433,62 @@ fi
         assert all(f"trycloudflare.com{path}" in requests for path in ("/en/docs", "/zh/docs", "/blog"))
     else:
         assert not (tmp_path / "statuses").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The preview runs on a Linux GitHub runner")
+@pytest.mark.parametrize(
+    ("mode", "succeeds"),
+    [("persistent", False), ("transient", True)],
+)
+def test_preview_retries_the_public_url_and_retires_it_when_it_stays_down(tmp_path: Path, mode: str, succeeds: bool) -> None:
+    bash = require_script_bash()
+    script = shutil.copy(SCRIPT.with_name("preview_website.sh"), tmp_path)
+    commands = {
+        "gh": """
+if [[ $2 == */statuses/* ]]; then echo "$*" >> statuses; exit 0; fi
+echo probe >> probes
+if (( $(wc -l < probes) > 3 )); then echo new-sha; else echo "$SHA"; fi
+""",
+        "docker": 'echo "$*" >> docker.log; if [[ $1 == inspect ]]; then echo 192.0.2.1; fi',
+        "cloudflared": "[[ -z ${GH_TOKEN:-} ]] || exit 1; echo https://test-site.trycloudflare.com; exec /bin/sleep 120",
+        "curl": """
+echo "$*" >> requests
+target=
+for arg in "$@"; do
+    case "$arg" in http://*|https://*) target=$arg ;; esac
+done
+if [[ "$target" != https://test-site.trycloudflare.com* ]]; then exit 0; fi
+if [[ "$target" != https://test-site.trycloudflare.com/ ]]; then echo 200; exit 0; fi
+count=0
+if [[ -f root_requests ]]; then count=$(cat root_requests); fi
+count=$((count + 1))
+echo "$count" > root_requests
+if [[ "$MODE" == persistent ]]; then
+    if (( count == 1 )); then echo 200; else echo 503; fi
+elif (( count >= 2 && count <= 3 )); then
+    echo 503
+else
+    echo 200
+fi
+""",
+        "sleep": "if [[ $1 == 1 ]]; then /bin/sleep 0.01; fi",
+    }
+    for name, body in commands.items():
+        path = tmp_path / name
+        path.write_text(f"#!{bash}\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp_path), MODE=mode, GITHUB_REPOSITORY="owner/repo", GH_TOKEN="test-token", SHA="b" * 40, PR="42", IMAGE="node")
+    result = subprocess.run([bash, script], cwd=tmp_path, env=env, timeout=10)
+    assert (result.returncode == 0) == succeeds
+    docker = (tmp_path / "docker.log").read_text().splitlines()
+    assert docker[-2:] == ["rm -f website-preview", "network rm website-preview"]
+    status = (tmp_path / "statuses").read_text()
+    assert f"statuses/{env['SHA']}" in status and "target_url=https://test-site.trycloudflare.com" in status
+    requests = (tmp_path / "requests").read_text()
+    assert requests.count("http://192.0.2.1:3000/") >= 2, "the live loop still probes the healthy origin"
+    public_attempts = int((tmp_path / "root_requests").read_text()) - 1
+    if succeeds:
+        assert public_attempts == 3, "the transient failure recovers on the next bounded retry"
+        assert len((tmp_path / "probes").read_text().splitlines()) == 4
+    else:
+        assert public_attempts == 6, "the public URL check has a bounded number of attempts"
