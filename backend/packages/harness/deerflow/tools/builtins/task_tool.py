@@ -9,7 +9,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import FunctionType
@@ -642,10 +642,17 @@ def _log_cleanup_failure(cleanup_task: asyncio.Task[None] | concurrent.futures.F
 _deferred_cleanup_tasks: set[asyncio.Task[None] | concurrent.futures.Future] = set()
 
 
+@dataclass(frozen=True)
+class _TaskBinding:
+    coroutine: FunctionType
+    app_config: AppConfig | None
+    explicit_runtime: bool
+
+
 # A schema-only copy (e.g. a selected child model) retains the same callables.
 # Keep the pair only while its sync adapter is alive. The coroutine does not
 # reference the adapter, so a retired graph releases its configuration.
-_bound_tasks: WeakKeyDictionary = WeakKeyDictionary()
+_bound_tasks: WeakKeyDictionary[FunctionType, _TaskBinding] = WeakKeyDictionary()
 
 
 def is_host_task_tool(tool: Any) -> bool:
@@ -656,8 +663,21 @@ def is_host_task_tool(tool: Any) -> bool:
         return False
     if coroutine is task_tool.coroutine:
         return func is None or func is task_tool.func
+    return _task_binding(tool) is not None
+
+
+def _task_binding(tool: Any) -> _TaskBinding | None:
+    func = getattr(tool, "func", None)
     binding = _bound_tasks.get(func) if isinstance(func, FunctionType) else None
-    return binding is not None and binding[0] is coroutine
+    if binding is None or type(tool) is not type(task_tool) or binding.coroutine is not tool.coroutine:
+        return None
+    return binding
+
+
+def assembled_task_config(tool: Any) -> AppConfig | None:
+    """Only ordinary tool assembly pins a snapshot without binding an SDK runtime."""
+    binding = _task_binding(tool)
+    return binding.app_config if binding is not None and not binding.explicit_runtime else None
 
 
 def bind_task_tool(
@@ -683,7 +703,7 @@ def bind_task_tool(
 
     # Both invocations of the copy must use its bound coroutine.
     sync = make_sync_tool_wrapper(bound_coroutine, task_tool.name)
-    _bound_tasks[sync] = (bound_coroutine, app_config)
+    _bound_tasks[sync] = _TaskBinding(bound_coroutine, app_config, explicit_runtime=execution_capacity is not None)
     return task_tool.model_copy(update={"coroutine": bound_coroutine, "func": sync})
 
 
@@ -862,10 +882,9 @@ def task_context(runtime: Any) -> dict[str, Any]:
 
 async def resolve_task_app_config(context: dict[str, Any], *, tool: Any = None) -> AppConfig | None:
     """Resolve the same host snapshot before approval and at native dispatch."""
-    if tool is not None and isinstance(getattr(tool, "func", None), FunctionType):
-        binding = _bound_tasks.get(tool.func)
-        if binding is not None and binding[1] is not None:
-            return binding[1]
+    binding = _task_binding(tool)
+    if binding is not None and binding.app_config is not None:
+        return binding.app_config
     runtime_app_config = context.get("app_config")
     if runtime_app_config is None and not context.get("is_subagent"):
         # Direct SDK graphs can inject the unbound tool. Resolve once for

@@ -99,14 +99,17 @@ def action_fingerprint(descriptor: dict, arguments: dict, policy_digest: str) ->
     return digest({"tool": descriptor, "arguments": arguments, "policy": policy_digest})
 
 
-def is_routine_tool(descriptor: dict, tool: Any) -> bool:
+def is_routine_tool(descriptor: dict, tool: Any, *, policy: HitlApprovalConfig | None = None) -> bool:
     """Only concrete host implementations qualify; remote read-only hints do not."""
     if descriptor["source"].get("mcp_server") or descriptor["source"].get("namespace"):
         return False
     if descriptor["name"] == "task":
-        from deerflow.tools.builtins.task_tool import is_host_task_tool
+        from deerflow.tools.builtins.task_tool import assembled_task_config
 
-        return is_host_task_tool(tool)
+        # A direct SDK host can supply its own approval middleware independently
+        # of the worker. Only normal lead assembly shares the worker's policy.
+        config = assembled_task_config(tool)
+        return config is not None and config.hitl_approval.enabled and config.hitl_approval == policy
     implementation = descriptor["implementation"]
     trusted = {
         "deerflow.sandbox.tools:ls_tool",

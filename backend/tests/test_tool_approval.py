@@ -225,18 +225,24 @@ def test_grant_identity_includes_exact_arguments_tool_schema_and_source():
 def test_task_approval_recognizes_the_host_callable_pair_across_schema_copies():
     from deerflow.approvals.policy import is_routine_tool
     from deerflow.models.selection import bind_selected_task_model
+    from deerflow.subagents import SubagentRuntime
     from deerflow.tools.builtins.task_tool import bind_task_tool, task_tool
 
-    bound = bind_task_tool(app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}))
+    app = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval={"enabled": True})
+    bound = bind_task_tool(app_config=app)
     selected = bind_selected_task_model([bound], "child")[0]
     assert selected.args_schema is not bound.args_schema
     assert selected.args_schema.model_fields["model_name"].default == "child"
-    for host in (task_tool, bound, selected):
-        assert is_routine_tool(tool_descriptor(host), host)
+    for host in (bound, selected):
+        assert is_routine_tool(tool_descriptor(host), host, policy=app.hitl_approval)
+        assert not is_routine_tool(tool_descriptor(host), host, policy=HitlApprovalConfig(enabled=True, deny_tools=["work_search"]))
+    sdk = bind_task_tool(SubagentRuntime().execution_capacity, app_config=app)
+    for host in (task_tool, sdk, bind_selected_task_model([sdk], "child")[0]):
+        assert not is_routine_tool(tool_descriptor(host), host, policy=app.hitl_approval)
     other = bind_task_tool()
     for entry in ("func", "coroutine"):
         mixed = bound.model_copy(update={entry: getattr(other, entry)})
-        assert not is_routine_tool(tool_descriptor(mixed), mixed)
+        assert not is_routine_tool(tool_descriptor(mixed), mixed, policy=app.hitl_approval)
 
 
 def test_remote_read_hint_and_forged_function_name_do_not_exempt_tools():

@@ -690,6 +690,9 @@ def test_sync_sdk_task_resolves_configured_worker_before_preflight(standalone_mc
     ids=["False-True", "True-True", "True-False", "anonymous", "omitted"],
 )
 async def test_sdk_task_keeps_caller(standalone_mcp_config, direct_mcp_task, owner_catalog, agent_mcp_transport, mapping, approval, caller):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
     from deerflow.agents.factory import create_deerflow_agent
     from deerflow.agents.features import RuntimeFeatures
     from deerflow.approvals.middleware import ToolApprovalMiddleware
@@ -705,10 +708,19 @@ async def test_sdk_task_keeps_caller(standalone_mcp_config, direct_mcp_task, own
     app = standalone_mcp_config
     app.subagents = SubagentsAppConfig(independent_mcp_enabled=True, agents={"general-purpose": {"mcp_plugins": ["desk"]}})
     middleware = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=app)] if approval else []
-    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), extra_middleware=middleware)
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), extra_middleware=middleware, checkpointer=InMemorySaver())
     config = {"configurable": {"thread_id": "sdk"}, "metadata": {"model_name": "safe-model", "mcp_plugins": []}}
     context = {"thread_id": "sdk", **caller}
-    await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context=UserDict(context) if mapping else context)
+    if mapping:
+        context = UserDict(context)
+    result = await graph.ainvoke({"messages": [HumanMessage(content="lookup")]}, config, context=context)
+    if approval:
+        assert not outcomes and not agent_mcp_transport.calls
+        (action,) = result["__interrupt__"][0].value["actions"]
+        assert action["tool_name"] == "task"
+        response = {"responses": [{"tool_call_id": action["tool_call_id"], "request_id": action["request_id"], "option_id": "approve"}]}
+        result = await graph.ainvoke(Command(resume=response), config, context=context)
+    assert not result.get("__interrupt__")
     assert outcomes == [("work_search", "success")]
     assert agent_mcp_transport.calls == [("search", personal if caller.get("user_id") else static)]
 
@@ -737,6 +749,121 @@ async def test_sdk_task_preflight_uses_explicit_config(tmp_path, monkeypatch, di
     assert message.status == ("error" if missing else "success")
     assert ("FileNotFoundError" in message.content) is missing
     assert not catalogs and not outcomes and not agent_mcp_transport.calls
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize("source", ["bound", "capacity", "process", "mapping"])
+def test_sync_sdk_parent_approves_before_worker_dispatch(standalone_mcp_config, direct_mcp_task, agent_mcp_transport, source):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.subagents import SubagentRuntime
+
+    lead, catalogs, outcomes = direct_mcp_task
+    app = standalone_mcp_config
+    runtime = SubagentRuntime(app_config=app if source == "bound" else None) if source in {"bound", "capacity"} else None
+    policy = ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=app)
+    graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime, extra_middleware=[policy], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "sync"}, "metadata": {"model_name": "safe-model", "mcp_plugins": ["desk"]}}
+    context = {"thread_id": "sync", "user_id": "alice"}
+    if source == "mapping":
+        context = UserDict({**context, "app_config": app})
+    paused = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config, context=context)
+    assert not catalogs and not outcomes and not agent_mcp_transport.calls
+    (action,) = paused["__interrupt__"][0].value["actions"]
+    assert action["tool_name"] == "task"
+    response = {"responses": [{"tool_call_id": action["tool_call_id"], "request_id": action["request_id"], "option_id": "approve"}]}
+    result = graph.invoke(Command(resume=response), config, context=context)
+    assert not result.get("__interrupt__")
+    assert outcomes == [("work_search", "success")]
+    assert agent_mcp_transport.calls == [("search", "Bearer discovery-secret")]
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("independent", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("parent,worker", [(True, False), (False, True), (True, True), (False, False)], ids=["outer", "inner", "both", "neither"])
+async def test_sdk_task_approval_boundaries(standalone_mcp_config, direct_mcp_task, agent_mcp_transport, independent, parent, worker):
+    """An SDK host's approval of delegation and the child's approval of search are independent."""
+    import threading
+
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.approvals.runtime import ApprovalRuntime
+    from deerflow.approvals.store import ApprovalStore
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.subagents import SubagentRuntime
+
+    app = standalone_mcp_config
+    app.subagents = SubagentsAppConfig(independent_mcp_enabled=independent, agents={"general-purpose": {"mcp_plugins": ["desk"]}})
+    app.hitl_approval = HitlApprovalConfig(enabled=worker, allowed_modes=["ask", "full"])
+    runtime = SubagentRuntime.from_app_config(app)
+    _, catalogs, outcomes = direct_mcp_task
+    calls = agent_mcp_transport.calls
+    scope = ("alice", "approval", "incarnation")
+    store = ApprovalStore()
+    record = SimpleNamespace(ownership_lost=False, abort_event=threading.Event())
+
+    def answer(action, reject):
+        return {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "reject" if reject else "approve"}]}
+
+    async def dispatch(attempt, reject=None, *, free=False):
+        start = len(calls)
+        assembled = len(catalogs)
+        lead = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"}, tool_call_id=f"task-{attempt}")
+        middleware = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=app)] if parent and not free else []
+        graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime, extra_middleware=middleware, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "approval"}, "metadata": {"model_name": "safe-model", "mcp_plugins": ["desk"]}}
+        bridge = ApprovalRuntime(store, scope=scope, run_id=str(attempt), mode="full" if free else "ask", timeout=10, record=record)
+        context = {"thread_id": "approval", "user_id": "alice", "__tool_approval_runtime": bridge}
+        request = {"messages": [HumanMessage(content="lookup")]}
+        running = None
+        try:
+            if parent and not free:
+                paused = await graph.ainvoke(request, config, context=context)
+                assert len(calls) == start and len(catalogs) == assembled
+                (action,) = paused["__interrupt__"][0].value["actions"]
+                assert action["tool_name"] == "task" and action["tool_call_id"] == f"task-{attempt}"
+                request = Command(resume=answer(action, reject == "task"))
+            running = asyncio.create_task(graph.ainvoke(request, config, context=context))
+            if worker and not free and reject != "task":
+                async with asyncio.timeout(10):
+                    while not (rows := await store.list(scope=scope, status="pending")):
+                        assert not running.done(), "The worker finished without a decision"
+                        await asyncio.sleep(0.01)
+                (row,) = rows
+                (action,) = row["payload"]["actions"]
+                assert action["tool_name"] == "work_search" and len(calls) == start
+                await store.decide(row["request_id"], answer(action, reject == "work_search"), scope=scope, fingerprint=row["fingerprint"])
+            result = await running
+            assert not result.get("__interrupt__")
+            assert calls[start:] == ([] if reject else [("search", "Bearer discovery-secret")])
+            if reject == "task":
+                assert len(catalogs) == assembled
+            else:
+                assert outcomes[-1] == ("work_search", "error" if reject else "success")
+        finally:
+            await bridge.close()
+            if running is not None and not running.done():
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+
+    if parent:
+        await dispatch(1, "task")
+    if worker:
+        await dispatch(2, "work_search")
+    await dispatch(3)
+    await dispatch(4, free=True)
+    assert runtime.execution_capacity.snapshot().running == 0
 
 
 @pytest.mark.parametrize(
@@ -945,7 +1072,9 @@ async def test_worker_tool_invokes_separate_sdk_graph(monkeypatch, standalone_mc
     set_app_config(inner if source == "process" else outer)
     lead, catalogs, outcomes = direct_mcp_task
     runtime = SubagentRuntime(app_config=inner if source == "bound" else None) if source in ("capacity", "bound") else None
-    policy = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=outer)] if approval else []
+    # This nested SDK call has no human decision channel. Authorize delegation
+    # explicitly so the test reaches the worker and checks its actual destination.
+    policy = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True, allow_tools=["task"]), app_config=outer)] if approval else []
     sdk = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime, extra_middleware=policy)
     statuses = []
 

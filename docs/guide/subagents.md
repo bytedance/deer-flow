@@ -632,6 +632,12 @@ identity, host authorization, approvals and per-agent credential checks still
 apply. If you set `tools`, include the exact MCP tool names there too.
 `disallowed_tools` takes precedence.
 
+In a direct SDK graph built with `create_deerflow_agent`, an injected Ask
+policy reviews delegation before the worker starts, even if the worker has
+approvals disabled. Approving delegation does not approve the worker’s own
+tool calls. In a normally assembled lead, the native task keeps its routine
+status under the shared policy unless the operator requires review of `task`.
+
 This setting applies to direct `task` calls for built-in and YAML-defined
 subagents. Managed definitions, nested calls and `batch_task` keep their
 existing behavior. Set `independent_mcp_enabled: false` to restore inheritance

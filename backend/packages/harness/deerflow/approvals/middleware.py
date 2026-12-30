@@ -268,7 +268,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
                 return {**plan, "outcome": "allow", "reason": "The operator explicitly allows unattended operations."}
         if mode == "full" or name in self.policy.allow_tools:
             return {**plan, "outcome": "allow", "reason": "Allowed by the selected permission mode or operator rule."}
-        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool):
+        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool, policy=self.policy):
             return {**plan, "outcome": "allow", "reason": "Trusted host read or navigation tool."}
         if not self.policy.review_unknown_tools and name not in self.policy.tools:
             return {**plan, "outcome": "allow", "reason": "The operator limits review to explicitly selected tools."}
