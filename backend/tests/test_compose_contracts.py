@@ -200,6 +200,78 @@ def test_make_docker_start_keeps_a_dotenv_override(tmp_path, env_file: str, shel
     assert _render_trusted_proxies_through_docker_start(tmp_path, env_file, shell_value)["AUTH_TRUSTED_PROXIES"] == expected
 
 
+# --- DooD tool-output ownership interpolation ---
+
+TOOL_OUTPUT_OWNER_UID = "DEER_FLOW_TOOL_OUTPUT_OWNER_UID"
+
+
+@requires_docker_compose
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="bash is required to run scripts/docker.sh")
+@pytest.mark.parametrize(
+    ("env_file", "shell_value", "expected"),
+    [
+        ("", None, "1000"),
+        (f"# {TOOL_OUTPUT_OWNER_UID}=1234\n", None, "1000"),
+        (f"{TOOL_OUTPUT_OWNER_UID}\n", None, "1000"),
+        (f"{TOOL_OUTPUT_OWNER_UID}=1234\n", None, "1234"),
+        (f"{TOOL_OUTPUT_OWNER_UID}=\n", None, ""),
+        (f"export {TOOL_OUTPUT_OWNER_UID} = '1234'\r\n", None, "1234"),
+        (f'{TOOL_OUTPUT_OWNER_UID}=""\n', None, ""),
+        (f"{TOOL_OUTPUT_OWNER_UID}=0\n", None, "0"),
+        (f"{TOOL_OUTPUT_OWNER_UID}=1234\n", "4321", "4321"),
+        (f"{TOOL_OUTPUT_OWNER_UID}=1234\n", "", ""),
+        (f"{TOOL_OUTPUT_OWNER_UID}=\n", "4321", "4321"),
+    ],
+    ids=["default", "commented-out", "unset-entry", "dotenv-uid", "dotenv-opt-out", "quoted-crlf", "quoted-empty", "uid-zero", "shell-uid", "shell-opt-out", "shell-over-empty"],
+)
+def test_dev_dotenv_loader_honors_dood_tool_output_owner_uid(tmp_path, env_file: str, shell_value: str | None, expected: str):
+    """Render the DooD overlay with the same preflight, dotenv loader and cwd as docker-start."""
+    docker_dir = tmp_path / "docker"
+    shutil.copytree(REPO_ROOT / "docker", docker_dir)
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / ".env").write_text("", encoding="utf-8")
+    (tmp_path / ".env").write_bytes(env_file.encode("utf-8"))
+    rendered = tmp_path / "rendered.json"
+    # Use the real Compose parser and startup helpers, stopping before the
+    # Docker socket/container boundary: config needs no running daemon.
+    script = f"""
+source '{REPO_ROOT / "scripts" / "docker.sh"}'
+PROJECT_ROOT='{tmp_path}'
+DOCKER_DIR='{docker_dir}'
+compose_preflight
+ensure_env_files
+load_proxy_env_from_dotenv
+cd "$DOCKER_DIR"
+$COMPOSE_CMD -f docker-compose.dood.yaml config --format json > '{rendered}'
+"""
+    subprocess.run(
+        [BASH_EXECUTABLE, "-c", script],
+        env=_launcher_env(TOOL_OUTPUT_OWNER_UID, shell_value),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    services = json.loads(rendered.read_text(encoding="utf-8"))["services"]
+    assert services["gateway"]["environment"][TOOL_OUTPUT_OWNER_UID] == expected
+
+
+@requires_docker_compose
+@pytest.mark.parametrize("variant", sorted(COMPOSE_PATHS))
+@pytest.mark.parametrize(
+    ("env_file", "expected"),
+    [
+        ("", "1000"),
+        (f"{TOOL_OUTPUT_OWNER_UID}=1234\n", "1234"),
+        (f"{TOOL_OUTPUT_OWNER_UID}=\n", ""),
+    ],
+    ids=["default", "dotenv-uid", "dotenv-opt-out"],
+)
+def test_direct_compose_honors_dood_tool_output_owner_uid(tmp_path, variant: str, env_file: str, expected: str):
+    services = _render(tmp_path, variant, env_file, overlay="docker-compose.dood.yaml")
+    assert services["gateway"]["environment"][TOOL_OUTPUT_OWNER_UID] == expected
+
+
 def _gateway_locations(content: str) -> list[tuple[str, str]]:
     """``(selector, block)`` for every location whose ``proxy_pass`` targets the Gateway."""
     locations = []

@@ -461,10 +461,13 @@ inode's ownership.
 
 Set the variable to the reader's UID **as seen by the Gateway on the
 shared mount** for a custom AIO image or UID mapping. Set it explicitly
-empty to disable ownership transfer. Outside the DooD overlay it is unset
-by default. Configure every Gateway that publishes or restores tool results
-consistently. The Gateway needs permission to change the staging file's
-owner; a failed transfer uses the existing inline fallback for new outputs.
+empty to disable ownership transfer. Both `make docker-start` and
+`make up` honor the deployment dotenv value (the checkout's `.env` by
+default); a shell-exported value, including an empty one, takes precedence.
+Outside the DooD overlay it is unset by default. Configure every Gateway
+that publishes or restores tool results consistently. The Gateway needs
+permission to change the staging file's owner; a failed transfer uses the
+existing inline fallback for new outputs.
 Existing outputs without blob references are not migrated automatically,
 and the shared directories still need traversal permission for the reader.
 Alternatively, align the Gateway and reader UID, preserving access to the
