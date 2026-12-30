@@ -18,7 +18,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -158,7 +158,7 @@ def _positive_quantity(value: str) -> bool:
 
 
 def _import_manager() -> tuple[type[SandboxManagerSync], type[SandboxFilter]]:
-    """Import the SDK's lifecycle manager only for workspace handoff or deletion retries."""
+    """Import the SDK's lifecycle manager only for workspace handoff or deletion checks."""
     from opensandbox.models.sandboxes import SandboxFilter
     from opensandbox.sync import SandboxManagerSync
 
@@ -425,10 +425,14 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
     def _destroy_warm_entry(self, sandbox_id: str, entry: OpenSandboxSandbox, *, reason: str) -> None:
         self._retire(sandbox_id, entry, reason=reason)
 
-    def _retire(self, retiring_key: str, sandbox: OpenSandboxSandbox, *, reason: str) -> bool:
+    def _retire(self, retiring_key: str, sandbox: OpenSandboxSandbox, *, reason: str, require_confirmation: bool = False) -> bool:
         """Destroy a remote that left the warm pool; it stays counted until deletion is confirmed."""
         try:
             sandbox.destroy()
+            if require_confirmation:
+                # destroy() closes its client even when the remote is still Stopping.
+                with closing(self._new_deletion_manager()) as manager:
+                    self._confirm_deletion(manager, sandbox.remote_id)
         except Exception as exc:
             lifetime = self._config["sandbox_timeout"]
             with self._lock:
@@ -477,21 +481,27 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             time.sleep(min(_HANDOFF_POLL_SECONDS, remaining))
         return True
 
+    def _new_deletion_manager(self) -> SandboxManagerSync:
+        manager_cls, _ = _import_manager()
+        _, connection_config_cls, _ = self._get_sdk()
+        return manager_cls.create(self._new_connection_config(connection_config_cls))
+
+    def _confirm_deletion(self, manager: SandboxManagerSync, remote_id: str) -> None:
+        # DELETE may only have moved the remote to Stopping.
+        if not self._wait_for_termination(partial(_remote_terminated, manager, remote_id)):
+            raise SandboxCapacityExceededError("OpenSandbox deletion is still pending", transitioning=1, retry_after_seconds=self.CAPACITY_RETRY_AFTER_SECONDS)
+
     def _retry_deletions(self, retries: list[_DeletionRetry]) -> Exception | None:
         if not retries:
             return None
         manager = None
         first_error = None
         try:
-            manager_cls, _ = _import_manager()
-            _, connection_config_cls, _ = self._get_sdk()
-            manager = manager_cls.create(self._new_connection_config(connection_config_cls))
+            manager = self._new_deletion_manager()
             for retry in retries:
                 try:
                     manager.kill_sandbox(retry.remote_id)
-                    # DELETE may only have moved the remote to Stopping.
-                    if not self._wait_for_termination(partial(_remote_terminated, manager, retry.remote_id)):
-                        raise SandboxCapacityExceededError("OpenSandbox deletion is still pending", transitioning=1, retry_after_seconds=self.CAPACITY_RETRY_AFTER_SECONDS)
+                    self._confirm_deletion(manager, retry.remote_id)
                 except Exception as exc:
                     if not _is_not_found(exc):
                         if first_error is None:
@@ -727,7 +737,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                     warm_id = min(self._warm_pool, key=lambda key: self._warm_pool[key][1])
                     evicted = self._pop_warm_for_retirement_locked(warm_id)
                 self._reserved_creates.add(sandbox_id)
-            if evicted is not None and not self._retire(evicted[0], evicted[1], reason="replica_enforcement"):
+            if evicted is not None and not self._retire(*evicted, reason="replica_enforcement", require_confirmation=self._config["thread_workspace"] is None):
                 # The evicted remote may still hold its slot: never create a replacement beside it.
                 with self._lock:
                     raise self._capacity_error_locked(replicas, self._retiring_count_locked())

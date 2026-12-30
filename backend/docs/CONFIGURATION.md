@@ -2321,6 +2321,9 @@ and keeps the local thread data. Retry thread deletion after the eviction
 finishes. When retrying a failed deletion, the provider waits up to
 `ready_timeout` for termination or a 404. An unconfirmed retry keeps the
 slot occupied until deletion is confirmed or the original lifetime expires.
+With `overflow_policy: reject` and no thread workspace, evicting a warm
+sandbox to make room for a new one requires the same confirmation before
+the provider starts the replacement.
 
 **boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
 

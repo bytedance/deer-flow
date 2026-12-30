@@ -368,6 +368,7 @@ def test_wait_policy_keeps_a_failed_eviction_when_the_same_thread_is_evicted_aga
 
 
 def test_reject_policy_enforces_capacity_and_transfers_warm_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed = _record_manager_kills(monkeypatch)
     provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject"})
     try:
         first_id = provider.acquire("thread-1")
@@ -383,6 +384,7 @@ def test_reject_policy_enforces_capacity_and_transfers_warm_slots(monkeypatch: p
         provider.release(first_id)
         second_id = provider.acquire("thread-2")
         assert sdk.remotes[0].destroy_calls == 1
+        assert killed == []
         assert len(sdk.create_calls) == 2
         with pytest.raises(SandboxCapacityExceededError):
             provider.acquire("thread-3")
@@ -1237,6 +1239,93 @@ def test_shutdown_during_remote_deletion(opensandbox_server, monkeypatch: pytest
     assert provider._replica_count()[1] == 0
     provider.shutdown()
     assert events == expected
+
+
+def test_reject_policy_waits_for_direct_eviction_before_create(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.stopping_polls = 2
+    server.requests.clear()
+    path = f"/v1/sandboxes/{old}"
+    stopping, resume = threading.Event(), threading.Event()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response = server._handle(request)
+        if request.method == "GET" and request.url.path == path and response.status_code == 200:
+            stopping.set()
+            assert resume.wait(timeout=10)
+        return response
+
+    monkeypatch.setattr(server.transport, "handler", handle)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        replacement = pool.submit(provider.acquire, "b", user_id="u")
+        try:
+            assert stopping.wait(timeout=5), server.requests
+            assert not replacement.done() and len(server.create_bodies) == 1
+            assert server.sandboxes[old]["state"] == "Stopping"
+            assert list(provider._pending_deletions[a].values()) == [old]
+            with pytest.raises(SandboxCapacityExceededError) as busy:
+                provider.acquire("c", user_id="u")
+            assert busy.value.transitioning == busy.value.reserved == 1
+        finally:
+            resume.set()
+        b = replacement.result(timeout=5)
+
+    assert server.requests[:5] == [("DELETE", path), ("GET", path), ("GET", path), ("GET", path), ("POST", "/v1/sandboxes")]
+    assert set(server.sandboxes) == {provider._sandboxes[b].remote_id}
+    assert not provider._reserved_creates and not provider._retiring and not provider._pending_deletions
+    assert provider._replica_count() == (1, 1)
+
+
+@pytest.mark.parametrize("outcome", ["stopping", "timeout", "503"])
+def test_reject_policy_retains_unconfirmed_direct_eviction(opensandbox_server, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "ready_timeout": 1})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.stopping_polls = None
+    server.sandboxes[old].update(status_error=outcome == "503", status_timeout=outcome == "timeout")
+    now = 100.0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        assert now == 100.0
+        now += seconds
+
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._HANDOFF_POLL_SECONDS", 1.0)
+    server.requests.clear()
+    for thread_id in ("b", "c"):
+        with pytest.raises(SandboxCapacityExceededError) as busy:
+            provider.acquire(thread_id, user_id="u")
+        assert busy.value.transitioning == 1 and not provider._reserved_creates
+    path = f"/v1/sandboxes/{old}"
+    assert server.requests == [("DELETE", path)] + [("GET", path)] * (2 if outcome == "stopping" else 1)
+    assert server.sandboxes[old]["state"] == "Stopping"
+    assert list(provider._pending_deletions[a].values()) == [old]
+    assert provider._replica_count() == (1, 1)
+    server.stopping_polls = 0
+    provider.delete_thread_storage("a", user_id="u")
+    assert provider._replica_count() == (1, 0) and not provider._pending_deletions
+
+
+@pytest.mark.parametrize("operation", ["wait", "thread-deletion"])
+def test_direct_delete_does_not_poll_outside_hard_cap_eviction(opensandbox_server, operation: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "wait" if operation == "wait" else "reject", "sandbox_timeout": 0})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.requests.clear()
+    if operation == "wait":
+        provider.acquire("b", user_id="u")
+    else:
+        provider.delete_thread_storage("a", user_id="u")
+    assert [(method, path) for method, path in server.requests if path == f"/v1/sandboxes/{old}"] == [("DELETE", f"/v1/sandboxes/{old}")]
 
 
 @pytest.mark.parametrize("outcome", ["stopping", "timeout", "503", "terminated", "404"])
