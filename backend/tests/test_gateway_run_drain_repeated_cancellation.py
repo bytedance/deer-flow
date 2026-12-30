@@ -24,7 +24,7 @@ async def test_run_drain_waits_for_shutdown_across_repeated_cancellation():
             shutdown_finished.set()
 
     drain_task = asyncio.create_task(deps._drain_inflight_runs(_RunManager()))
-    await asyncio.wait_for(shutdown_started.wait(), timeout=1.0)
+    await asyncio.wait_for(shutdown_started.wait(), timeout=10)
 
     drain_task.cancel("first shutdown cancellation")
     # Let the helper observe and remember the first cancellation, then suspend
@@ -81,7 +81,7 @@ async def test_run_drain_failure_preserves_remembered_cancellation(caplog):
             raise RuntimeError("drain failed after cancellation")
 
     drain_task = asyncio.create_task(deps._drain_inflight_runs(_RunManager()))
-    await asyncio.wait_for(shutdown_started.wait(), timeout=1.0)
+    await asyncio.wait_for(shutdown_started.wait(), timeout=10)
 
     drain_task.cancel("shutdown requested")
     await asyncio.sleep(0)

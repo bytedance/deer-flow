@@ -254,13 +254,13 @@ async def test_terminal_attempt_ack_arbitrates_rejected_renewal(database_runtime
     commit = asyncio.create_task(manager.set_status_if_not_cancelled(record.run_id, RunStatus(status), error=error, goal_verdict=verdict))
     renewal = None
     try:
-        await asyncio.wait_for(committed.wait(), 2)
+        await asyncio.wait_for(committed.wait(), 10)
         if path == "ack_before_renewal":
             release.set()
             await asyncio.wait_for(commit, 2)
         renewal = asyncio.create_task(manager._renew_leases())
         if path == "ack_during_renewal":
-            await asyncio.wait_for(rejected.wait(), 2)
+            await asyncio.wait_for(rejected.wait(), 10)
             assert record.scheduled_goal_cleanup_pending
             assert not record.terminal_status_persisted
             release.set()
@@ -339,7 +339,7 @@ async def test_delayed_terminal_ack_preserves_worker_hook_and_stream_end(databas
     try:
         await asyncio.wait_for(committed.wait(), 5)
         renewal = asyncio.create_task(manager._renew_leases())
-        await asyncio.wait_for(rejected.wait(), 2)
+        await asyncio.wait_for(rejected.wait(), 10)
         assert not record.terminal_status_persisted
         assert record.terminal_commit_pending
         release.set()

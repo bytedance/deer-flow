@@ -558,6 +558,11 @@ such as `pg_stat_activity`, must filter on `current_database()`. To repeat one
 CI worker, run `make test-shard TEST_SPLIT=files SPLITS=16 GROUP=<n>`, where
 `n` is `4 * (shard - 1) + worker`.
 
+If up to five tests fail on a runner, CI runs them once more, alone, after the
+workers are done. Tests that pass then are reported as "Flaky test" warnings on
+the run page and do not fail the job. Treat such a warning as a bug in the test
+or in the code: it usually depends on timing.
+
 The [Maintain backend test durations](.github/workflows/backend-test-durations.yml)
 workflow checks `main` every Monday at 03:17 UTC. It measures the suite when
 more than 5% of collected cases lack a timing, when no commit has rewritten at

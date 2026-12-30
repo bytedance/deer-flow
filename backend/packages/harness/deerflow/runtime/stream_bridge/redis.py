@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -16,7 +17,7 @@ from uuid import uuid4
 
 try:
     from redis.asyncio import Redis
-    from redis.exceptions import RedisError, ResponseError
+    from redis.exceptions import NoPermissionError, NoScriptError, RedisError, ResponseError
 except ImportError:  # pragma: no cover - only hit when the optional extra is missing
     # ``redis`` is an optional extra (mirrors the ``postgres``/asyncpg path in
     # persistence/engine.py). This module is imported lazily from
@@ -88,7 +89,7 @@ redis.call("expire", KEYS[1], ARGV[2])
 if tonumber(ARGV[3]) > 0 then redis.call("expire", KEYS[2], ARGV[3]) end
 return 1
 """
-_END_MARKER_CHECK_LUA = """
+_ENTRY_IS_END_LUA = """
 local function entry_is_end(fields)
   for index = 1, #fields, 2 do
     if fields[index] == "kind" and fields[index + 1] == "end" then
@@ -97,6 +98,34 @@ local function entry_is_end(fields)
   end
   return false
 end
+"""
+_READ_RETAINED_BOUNDS_SCRIPT = (
+    _ENTRY_IS_END_LUA
+    + """
+local cursor = ARGV[1]
+local size = redis.pcall("xlen", KEYS[1])
+if size == 0 then return {} end
+if type(size) == "number" and size <= tonumber(ARGV[2]) then
+  -- A full-window XREAD distinguishes a trimmed cursor by returning all
+  -- retained entries. Restrict the tail lookup to rule out a future cursor.
+  local tail = redis.call("xrevrange", KEYS[1], "+", cursor, "COUNT", 1)
+  if #tail > 0 then return {size, entry_is_end(tail[1][2]) and 1 or 0} end
+else
+  -- A retained cursor proves membership even if XREAD hits its count limit.
+  local at_cursor = redis.call("xrange", KEYS[1], cursor, cursor, "COUNT", 1)
+  if #at_cursor > 0 then return {0, entry_is_end(at_cursor[1][2]) and 1 or 0} end
+end
+-- Missing or future cursor: report exact bounds, including holes between IDs.
+local first = redis.call("xrange", KEYS[1], "-", "+", "COUNT", 1)
+if #first == 0 then return {} end
+local last = redis.call("xrevrange", KEYS[1], "+", "-", "COUNT", 1)
+return {first[1][1], last[1][1], entry_is_end(last[1][2]) and 1 or 0}
+"""
+)
+_READ_RETAINED_BOUNDS_SHA = hashlib.sha1(_READ_RETAINED_BOUNDS_SCRIPT.encode(), usedforsecurity=False).hexdigest()
+_END_MARKER_CHECK_LUA = (
+    _ENTRY_IS_END_LUA
+    + """
 
 local function tail_is_end(stream_key)
   local entries = redis.call("xrevrange", stream_key, "+", "-", "COUNT", 1)
@@ -116,6 +145,7 @@ local function has_end_marker(stream_key, legacy_scan_enabled)
   return false
 end
 """
+)
 _COMPARE_XADD_SCRIPT = (
     _END_MARKER_CHECK_LUA
     + """
@@ -257,6 +287,8 @@ class RedisStreamBridge(StreamBridge):
         # caps that pool; ``None`` keeps redis-py's effectively-unbounded default.
         self._redis = client if client is not None else Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
         self._owns_client = client is None
+        self._bounds_script_allowed = True
+        self._bounds_script_loaded = False
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
         self._producer_lease_locks = AsyncKeyedLockTable[str]()
@@ -1060,10 +1092,6 @@ class RedisStreamBridge(StreamBridge):
             data=self._decode_data(payload.get("data")),
         )
 
-    @classmethod
-    def _is_end_entry(cls, fields: Mapping[Any, Any]) -> bool:
-        return cls._normalise_fields(fields).get("kind") == _KIND_END
-
     @staticmethod
     def _parse_stream_id(event_id: str) -> tuple[int, int] | None:
         if _REDIS_STREAM_ID_RE.fullmatch(event_id) is None:
@@ -1161,21 +1189,72 @@ class RedisStreamBridge(StreamBridge):
         self,
         key: str,
         stream_id: str,
-    ) -> tuple[list[Any], list[Any], list[Any]]:
-        """Atomically read retained bounds and entries after ``stream_id``.
+    ) -> tuple[str | None, str | None, bool, list[Any]]:
+        """Atomically validate ``stream_id`` and read the next batch.
 
         A blocking ``XREAD`` cannot participate in a Redis transaction. Live
         subscribers therefore use this non-blocking atomic snapshot for
         correctness, and a separate blocking read only as a wake-up signal.
-        This deliberately adds a three-command pipeline per poll (and a second
-        round trip while idle) so retained-bound checks cannot race with reads.
+        Return exact bounds for gaps. A proven in-range cursor needs only a
+        singleton interval containing that ID. END matters only on empty reads.
         """
+        if self._bounds_script_allowed:
+            try:
+                return await self._read_projected_snapshot(key, stream_id)
+            except NoPermissionError:
+                # A subscriber can have stream read access without scripting.
+                # Retry using the original transaction under the same ACL.
+                pass
+            except ResponseError as exc:
+                # Match the server error, not the command arguments in redis-py's
+                # pipeline prefix. Redis 6 uses backticks and redis-py may escape
+                # the single quotes used by newer servers.
+                reason = str(exc).split(" of pipeline caused error: ", 1)[-1].lstrip("('\"")
+                if not re.match(r"unknown command (\\?'|`)eval(?:sha)?\1", reason, re.IGNORECASE):
+                    raise
+
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.xrange(key, count=1)
             pipe.xrevrange(key, count=1)
             pipe.xread({key: stream_id}, count=_XREAD_COUNT)
-            earliest, latest, response = await pipe.execute()
-        return earliest, latest, response
+            first, last, response = await pipe.execute()
+        # A denied key or XREAD must propagate without disabling other streams.
+        self._bounds_script_allowed = False
+        if not first:
+            return None, None, False, response
+        ended = self._normalise_fields(last[0][1]).get("kind") == _KIND_END
+        return self._decode(first[0][0]), self._decode(last[0][0]), ended, response
+
+    async def _read_projected_snapshot(self, key: str, stream_id: str) -> tuple[str | None, str | None, bool, list[Any]]:
+        async def read_batch(*, cached: bool) -> list[Any]:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                if cached:
+                    pipe.evalsha(_READ_RETAINED_BOUNDS_SHA, 1, key, stream_id, _XREAD_COUNT)
+                else:
+                    pipe.eval(_READ_RETAINED_BOUNDS_SCRIPT, 1, key, stream_id, _XREAD_COUNT)
+                pipe.xread({key: stream_id}, count=_XREAD_COUNT)
+                return await pipe.execute()
+
+        # Prime with EVAL on first use, without a SCRIPT EXISTS round trip per poll.
+        try:
+            bounds, response = await read_batch(cached=self._bounds_script_loaded)
+        except NoScriptError:
+            # After eviction or failover, discard the first XREAD and retry both
+            # commands together. The stream may have been trimmed in between.
+            bounds, response = await read_batch(cached=False)
+        self._bounds_script_loaded = True
+        if not bounds:
+            return None, None, False, response
+        if len(bounds) == 2:
+            size, ended = bounds
+            if size and response and len(response[0][1]) == size:
+                # XREAD is exclusive. Seeing the entire window proves that
+                # the cursor precedes it, and the batch supplies both gap IDs.
+                entries = response[0][1]
+                return self._decode(entries[0][0]), self._decode(entries[-1][0]), bool(ended), response
+            return stream_id, stream_id, bool(ended), response
+        earliest, latest, ended = bounds
+        return self._decode(earliest), self._decode(latest), bool(ended), response
 
     async def subscribe(
         self,
@@ -1215,7 +1294,7 @@ class RedisStreamBridge(StreamBridge):
                     snapshot_stream_id = pending_initial_tail_id
 
             try:
-                earliest_entries, latest_entries, response = await self._read_retained_snapshot(key, snapshot_stream_id)
+                earliest_id, latest_id, tail_is_end, response = await self._read_retained_snapshot(key, snapshot_stream_id)
             except ResponseError:
                 # Last-Event-ID is client-controlled and validated before XREAD.
                 # If Redis still rejects the id, fail instead of resetting to
@@ -1249,7 +1328,7 @@ class RedisStreamBridge(StreamBridge):
                 if response:
                     consecutive_errors = 0
 
-            if earliest_entries:
+            if earliest_id is not None:
                 stream_observed = True
             elif stream_observed or pending_initial_response is not None:
                 # Cleanup/expiry can remove unread events and END while a slow
@@ -1262,10 +1341,8 @@ class RedisStreamBridge(StreamBridge):
                 )
                 return
 
-            if earliest_entries and (gap_detection_enabled or pending_initial_tail_id is not None):
-                earliest_id = self._decode(earliest_entries[0][0])
+            if earliest_id is not None and (gap_detection_enabled or pending_initial_tail_id is not None):
                 if self._stream_id_lt(snapshot_stream_id, earliest_id):
-                    latest_id = self._decode(latest_entries[0][0])
                     logger.warning(
                         "subscriber for Redis stream %s fell behind retained history at %s",
                         key,
@@ -1281,10 +1358,8 @@ class RedisStreamBridge(StreamBridge):
             # A syntactically valid but future Last-Event-ID cannot replay from
             # this retained stream. In particular, an already-ended run would
             # otherwise heartbeat forever because XREAD never sees its end marker.
-            if latest_entries and gap_detection_enabled:
-                latest_id = self._decode(latest_entries[0][0])
+            if latest_id is not None and gap_detection_enabled:
                 if self._stream_id_lt(latest_id, stream_id):
-                    earliest_id = self._decode(earliest_entries[0][0])
                     logger.warning(
                         "subscriber for Redis stream %s requested future cursor %s (latest %s)",
                         key,
@@ -1306,7 +1381,7 @@ class RedisStreamBridge(StreamBridge):
                 responses_to_process.append(response)
 
             if not responses_to_process:
-                if latest_entries and self._decode(latest_entries[0][0]) == stream_id and self._is_end_entry(latest_entries[0][1]):
+                if latest_id == stream_id and tail_is_end:
                     yield END_SENTINEL
                     return
 
@@ -1342,7 +1417,7 @@ class RedisStreamBridge(StreamBridge):
 
                 if not wake_response:
                     yield HEARTBEAT_SENTINEL
-                elif last_event_id is None and not gap_detection_enabled and not earliest_entries:
+                elif last_event_id is None and not gap_detection_enabled and earliest_id is None:
                     # Do not discard the first wake-up from a proven-empty
                     # stream. Holding it until the next atomic bounds check
                     # gives no-cursor subscribers the same fell-behind signal

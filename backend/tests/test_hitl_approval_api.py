@@ -250,6 +250,8 @@ def _wait_run_terminal(client, tid, rid, timeout=20.0):
     while time.monotonic() < deadline:
         run = client.get(f"/api/threads/{tid}/runs/{rid}").json()
         if run.get("status") not in ("running", "pending", "queued"):
+            # The status is persisted before cleanup; a new run in between is a 409.
+            client.get(f"/api/threads/{tid}/runs/{rid}/join")
             return run
         time.sleep(0.2)
     raise AssertionError(f"run did not finish: {run}")

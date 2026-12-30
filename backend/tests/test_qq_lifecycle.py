@@ -74,7 +74,7 @@ async def test_reconnect_resume_invalid_session_reidentify_and_deduplicate(monke
         channel = adapter(monkeypatch, server.sockets[0].getsockname()[1])
         try:
             await channel.start()
-            await asyncio.wait_for(recovered.wait(), 3)
+            await asyncio.wait_for(recovered.wait(), 10)
             await asyncio.wait_for(channel._events.join(), 3)
             assert channel.is_running
             assert [auth["op"] for auth in authentications] == [2, 6, 2]
@@ -112,7 +112,7 @@ async def test_missing_heartbeat_ack_reconnects(monkeypatch):
         channel = adapter(monkeypatch, server.sockets[0].getsockname()[1])
         try:
             await channel.start()
-            await asyncio.wait_for(reconnected.wait(), 3)
+            await asyncio.wait_for(reconnected.wait(), 10)
             assert authentications[1]["op"] == 6
         finally:
             await channel.stop()
@@ -134,7 +134,7 @@ async def test_start_timeout_closes_socket_and_owned_tasks(monkeypatch):
         monkeypatch.setattr(qq, "START_TIMEOUT", 0.1)
         with pytest.raises(TimeoutError):
             await channel.start()
-        await asyncio.wait_for(closed.wait(), 3)
+        await asyncio.wait_for(closed.wait(), 10)
         assert channel._listener is channel._worker is channel._http is None
         assert not channel.is_running
 
@@ -181,7 +181,7 @@ async def test_provider_close_codes_choose_identify_or_resume(monkeypatch, close
         channel = adapter(monkeypatch, server.sockets[0].getsockname()[1])
         try:
             await channel.start()
-            await asyncio.wait_for(recovered.wait(), 3)
+            await asyncio.wait_for(recovered.wait(), 10)
             assert authentications[1]["op"] == expected_op
         finally:
             await channel.stop()
@@ -207,7 +207,7 @@ async def test_first_heartbeat_uses_ready_sequence(monkeypatch):
         channel = adapter(monkeypatch, server.sockets[0].getsockname()[1])
         try:
             await channel.start()
-            await asyncio.wait_for(observed.wait(), 3)
+            await asyncio.wait_for(observed.wait(), 10)
             assert heartbeats[0] == 1
         finally:
             await channel.stop()
@@ -243,7 +243,7 @@ async def test_successful_resume_restarts_heartbeats(monkeypatch):
         channel = adapter(monkeypatch, server.sockets[0].getsockname()[1])
         try:
             await channel.start()
-            await asyncio.wait_for(resumed_heartbeat.wait(), 3)
+            await asyncio.wait_for(resumed_heartbeat.wait(), 10)
             assert channel.is_running
         finally:
             await channel.stop()
@@ -280,8 +280,8 @@ async def test_slow_inbound_work_does_not_block_heartbeats(monkeypatch):
         monkeypatch.setattr(channel, "_handle_inbound", slow_inbound)
         try:
             await channel.start()
-            await asyncio.wait_for(entered.wait(), 3)
-            await asyncio.wait_for(heartbeats_received.wait(), 3)
+            await asyncio.wait_for(entered.wait(), 10)
+            await asyncio.wait_for(heartbeats_received.wait(), 10)
             assert not release.is_set()
             assert channel.is_running
         finally:

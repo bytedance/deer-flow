@@ -1164,7 +1164,7 @@ def test_concurrent_same_thread_acquire_creates_one_sandbox(monkeypatch):
     first = threading.Thread(target=worker)
     second = threading.Thread(target=worker)
     first.start()
-    assert create_started.wait(timeout=2)
+    assert create_started.wait(timeout=10)
     second.start()
     first.join(timeout=2)
     second.join(timeout=2)

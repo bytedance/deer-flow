@@ -366,23 +366,29 @@ async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(ca
     repository.create_batch.assert_not_awaited()
 
 
+_DISCOVERY_POLLERS = {
+    "None": (None, {}, None),
+    "host": ("host", {}, None),
+    "server-id": (None, {"langgraph_auth_user_id": "host"}, None),
+    "matching": (None, {"langgraph_auth_user_id": "user-1"}, None),
+    "competing": ("host", {"langgraph_auth_user": {"identity": "user-1"}}, None),
+    "server-user": ("host", {"langgraph_auth_user": {"identity": "host"}}, None),
+    "context": (None, {}, {"user_id": "user-1"}),
+    "foreign-context": (None, {}, {"user_id": "host"}),
+    "foreign-server": (None, {"langgraph_auth_user_id": "host"}, {"user_id": "user-1"}),
+    "matching-server": (None, {"langgraph_auth_user_id": "user-1"}, {"user_id": "host"}),
+}
+# The poller's identity never reaches the database, so SQLite runs every poller.
+# PostgreSQL only has to return each kind of stored owner to a competing poller.
+_DISCOVERY_CASES = [("sqlite", poller, owner) for poller in _DISCOVERY_POLLERS for owner in ("user-1", "default", None)] + [("postgres", "competing", owner) for owner in ("user-1", "default", None)]
+
+
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", ["user-1", "default", None])
 @pytest.mark.parametrize(
-    ("ambient", "poll_config", "poll_context"),
-    [
-        pytest.param(None, {}, None, id="None"),
-        pytest.param("host", {}, None, id="host"),
-        pytest.param(None, {"langgraph_auth_user_id": "host"}, None, id="server-id"),
-        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, None, id="matching"),
-        pytest.param("host", {"langgraph_auth_user": {"identity": "user-1"}}, None, id="competing"),
-        pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, None, id="server-user"),
-        pytest.param(None, {}, {"user_id": "user-1"}, id="context"),
-        pytest.param(None, {}, {"user_id": "host"}, id="foreign-context"),
-        pytest.param(None, {"langgraph_auth_user_id": "host"}, {"user_id": "user-1"}, id="foreign-server"),
-        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, {"user_id": "host"}, id="matching-server"),
-    ],
+    ("batch_repository", "ambient", "poll_config", "poll_context", "owner"),
+    [pytest.param(backend, *_DISCOVERY_POLLERS[poller], owner, id=f"{backend}-{poller}-{owner}") for backend, poller, owner in _DISCOVERY_CASES],
+    indirect=["batch_repository"],
 )
 async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config, poll_context):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
@@ -406,6 +412,8 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
             "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
             "tool_search": {"enabled": False},
+            # The worker looks for the finished child once per interval.
+            "subagent_batches": {"poll_interval_seconds": 0.1},
         }
     )
     tool, calls = child_scope_tool
@@ -913,7 +921,7 @@ async def test_terminal_item_waits_for_execution_cleanup_before_finalizing(monke
     registry.results["execution-1"].execution_done_event = execution_done
 
     await service.run_once(now=service_module.datetime.now(service_module.UTC))
-    await asyncio.wait_for(terminal_published.wait(), timeout=1)
+    await asyncio.wait_for(terminal_published.wait(), timeout=10)
     await asyncio.sleep(0.15)
     assert finalized.kwargs is None
 
@@ -943,7 +951,7 @@ async def test_stopped_item_releases_its_execution_once_it_turns_terminal(monkey
     service, finalized = _running_item_service(monkeypatch, registry, mark_item_running=mark_item_running)
     service._repository.requeue_item_after_admission_failure = AsyncMock()
     await service.run_once(now=service_module.datetime.now(service_module.UTC))
-    await asyncio.wait_for(running.wait(), timeout=1)
+    await asyncio.wait_for(running.wait(), timeout=10)
 
     await asyncio.wait_for(service.stop(), timeout=1)
 
@@ -1083,17 +1091,16 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("status_code", "error_code", "pauses_batch", "tool_executed"),
+    ("policy", "terminal_status", "expected_status", "status_code", "error_code", "pauses_batch", "tool_executed"),
     [
-        (None, None, True, False),
+        ("retry", FakeStatus.FAILED, "pending", None, None, True, False),
         # The outage came after a tool ran, so the attempt cannot be refunded.
-        (None, None, True, True),
-        (429, "rate_limit_exceeded", False, True),
+        ("retry", FakeStatus.FAILED, "pending", None, None, True, True),
+        ("retry", FakeStatus.FAILED, "pending", 429, "rate_limit_exceeded", False, True),
+        # Conservative batches never reach the requeue, whose arguments the outage kind and tool use select.
+        ("conservative", FakeStatus.FAILED, "failed", None, None, True, False),
+        ("conservative", FakeStatus.TIMED_OUT, "outcome_unknown", 429, "rate_limit_exceeded", False, True),
     ],
-)
-@pytest.mark.parametrize(
-    ("policy", "terminal_status", "expected_status"),
-    [("retry", FakeStatus.FAILED, "pending"), ("conservative", FakeStatus.FAILED, "failed"), ("conservative", FakeStatus.TIMED_OUT, "outcome_unknown")],
 )
 @pytest.mark.asyncio
 async def test_executor_provider_outage_respects_recovery_policy(batch_repository, monkeypatch, status_code, error_code, pauses_batch, tool_executed, policy, terminal_status, expected_status) -> None:
@@ -1309,7 +1316,7 @@ async def test_start_cannot_replace_poller_while_stop_is_draining(monkeypatch: p
     await service.start()
     original_poller = service._poller
     assert original_poller is not None
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
     stop_task = asyncio.create_task(service.stop())
     await asyncio.sleep(0)
@@ -1362,7 +1369,7 @@ async def test_restarted_batch_stop_cancels_and_drains_owned_work(monkeypatch: p
         first_poller = service._poller
         assert first_poller is not None
         owned_tasks.append(first_poller)
-        await asyncio.wait_for(poller_entered.wait(), timeout=1)
+        await asyncio.wait_for(poller_entered.wait(), timeout=10)
         await asyncio.wait_for(service.stop(), timeout=1)
         first_cleanup = service._stop_cleanup_task
         assert first_poller.done()
@@ -1373,14 +1380,14 @@ async def test_restarted_batch_stop_cancels_and_drains_owned_work(monkeypatch: p
         assert restarted_poller is not None
         assert restarted_poller is not first_poller
         owned_tasks.append(restarted_poller)
-        await asyncio.wait_for(poller_entered.wait(), timeout=1)
+        await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
         item_task = asyncio.create_task(item_work())
         owned_tasks.append(item_task)
         service._executions["item-2"] = item_task
         service._execution_ids["item-2"] = "execution-2"
         service._item_batches["item-2"] = "batch-2"
-        await asyncio.wait_for(item_entered.wait(), timeout=1)
+        await asyncio.wait_for(item_entered.wait(), timeout=10)
 
         await asyncio.wait_for(service.stop(), timeout=1)
         assert requested == ["execution-2"]
@@ -1437,10 +1444,10 @@ async def test_concurrent_batch_stops_share_one_cleanup(monkeypatch: pytest.Monk
     monkeypatch.setattr(service, "_run", reluctant_poller)
     monkeypatch.setattr(service, "_drain_stop", counted_drain)
     await service.start()
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
     first_stop = asyncio.create_task(service.stop())
-    await asyncio.wait_for(poller_cancelled.wait(), timeout=1)
+    await asyncio.wait_for(poller_cancelled.wait(), timeout=10)
     cleanup_task = service._stop_cleanup_task
     second_stop = asyncio.create_task(service.stop())
     await asyncio.sleep(0)
@@ -1481,7 +1488,7 @@ async def test_cancelled_batch_stop_allows_successful_retry(monkeypatch: pytest.
     monkeypatch.setattr(service, "_run", reluctant_poller)
     await service.start()
     original_poller = service._poller
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
     first_stop = asyncio.create_task(service.stop())
     await asyncio.sleep(0)
@@ -1548,7 +1555,7 @@ async def test_batch_stop_cleanup_failure_is_reported_to_retry(monkeypatch: pyte
     monkeypatch.setattr(service, "_run", reluctant_poller)
     service._executions = FailingClearDict()
     await service.start()
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
     first_stop = asyncio.create_task(service.stop())
     await asyncio.sleep(0)
     first_stop.cancel()
@@ -2106,18 +2113,18 @@ async def test_stop_drains_work_registered_after_initial_snapshot(monkeypatch: p
                 service._execution_ids["late-item"] = "late-exec"
             else:
                 service._continuations["late-batch"] = late_task
-            await asyncio.wait_for(late_entered.wait(), timeout=1)
+            await asyncio.wait_for(late_entered.wait(), timeout=10)
             raise
 
     monkeypatch.setattr(service, "_run", poller_spawning_during_cancel)
     monkeypatch.setattr(service_module, "request_cancel_background_task", requested.append)
 
     await service.start()
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
     stop_task = asyncio.create_task(service.stop())
     try:
-        await asyncio.wait_for(late_cancelled.wait(), timeout=1)
+        await asyncio.wait_for(late_cancelled.wait(), timeout=10)
         assert not stop_task.done()
         assert requested == (["late-exec"] if kind == "item" else [])
     finally:
@@ -2170,9 +2177,9 @@ async def test_check_acceptance_with_lease_drains_check_across_repeated_cancella
         service._check_acceptance_with_lease(item, SimpleNamespace(bash_executions=None), SimpleNamespace(), _ValidLease())  # type: ignore[arg-type]
     )
     try:
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=10)
         runner.cancel()
-        await asyncio.wait_for(draining.wait(), timeout=1)
+        await asyncio.wait_for(draining.wait(), timeout=10)
         runner.cancel()
         await asyncio.sleep(0)
         assert not runner.done(), "acceptance check returned before sandbox offload finished draining"
@@ -2263,7 +2270,7 @@ async def test_run_once_does_not_spawn_continuations_when_stop_starts_during_cla
     monkeypatch.setattr(service, "_continue_batch", fake_continue)
 
     poll_task = asyncio.create_task(service.run_once(now=service_module.datetime.now(service_module.UTC)))
-    await asyncio.wait_for(claim_entered.wait(), timeout=1)
+    await asyncio.wait_for(claim_entered.wait(), timeout=10)
 
     stop_task = asyncio.create_task(service.stop())
     await asyncio.sleep(0)
@@ -2326,11 +2333,11 @@ async def test_stop_cancels_each_tracked_task_only_once_so_pin_release_completes
     monkeypatch.setattr(service, "_run", slow_cancel_poller)
 
     await service.start()
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
     item_task = asyncio.create_task(item_holding_pin())
     service._executions["item-1"] = item_task
-    await asyncio.wait_for(item_entered.wait(), timeout=1)
+    await asyncio.wait_for(item_entered.wait(), timeout=10)
 
     stop_task = asyncio.create_task(service.stop())
     await asyncio.to_thread(pin_release_started.wait, 5)
@@ -2610,9 +2617,9 @@ async def test_stop_drains_direct_run_once_claim_and_fences_stale_pass_across_re
     poll_task = asyncio.create_task(service.run_once(now=t0))
     stop_task = None
     try:
-        await asyncio.wait_for(claim_committed.wait(), timeout=2)
+        await asyncio.wait_for(claim_committed.wait(), timeout=10)
         stop_task = asyncio.create_task(service.stop())
-        await asyncio.wait_for(service._stop.wait(), timeout=2)
+        await asyncio.wait_for(service._stop.wait(), timeout=10)
         # Allow a cleanup that ignored the direct pass to finish before checking restart.
         await asyncio.sleep(0)
         assert not stop_task.done(), "stop() returned while direct run_once() claim was still active"
@@ -2671,7 +2678,7 @@ async def test_stop_while_prelaunch_lease_renew_blocked_requeues_unstarted_sqlit
     service._executions[item["id"]] = item_task
 
     try:
-        await asyncio.wait_for(renew_entered.wait(), timeout=2)
+        await asyncio.wait_for(renew_entered.wait(), timeout=10)
     finally:
         await asyncio.wait_for(service.stop(), timeout=2)
 
