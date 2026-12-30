@@ -69,17 +69,23 @@ It does not start an unused sandbox provider solely for cleanup.
 
 Backend processes automatically pick up `config.yaml` changes on the next config access, so model metadata updates do not require a manual restart during development.
 
-Gateway runs use the top-level `recursion_limit` in `config.yaml` when an API
-request does not provide one. The default is `100`; valid per-request values
-take precedence, and `max_recursion_limit` (default `1000`) caps both. Changes
-apply to the next run without restarting the Gateway. This top-level setting
-applies to Gateway API and IM channel runs. A `recursion_limit` in an IM
-channel's `session.config` takes precedence, and GitHub channel runs keep
-their own floor. Embedded `DeerFlowClient` runs retain their own defaults and
-per-call override paths. A run that reaches its limit stops with a plain message
-that names up to five files it created in `/mnt/user-data/outputs` without
-presenting them; send a message to continue. IM channels reply with the same
-message.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns. Lead Agent runs default to `lead_agent.max_turns` in
+`config.yaml` (default `50`); the runtime converts it to super-steps from the
+assembled middleware chain. A valid per-request `recursion_limit` takes
+precedence as a raw super-step override and is capped by `max_recursion_limit`
+(default `1000`); when `lead_agent.max_turns` is `null`, the top-level
+`recursion_limit` (default `100`) is the raw super-step fallback. The resolved
+turn budget is not clamped by `max_recursion_limit` (a value above it logs a
+warning and is honored). Changes apply to the next run without restarting the
+Gateway. This applies to Gateway API and IM channel runs. A `recursion_limit`
+in an IM channel's `session.config` takes precedence, and GitHub channel runs
+keep their own floor. Scheduled runs use `scheduler.recursion_limit` as a raw
+super-step override. Embedded `DeerFlowClient` runs retain their own defaults
+and per-call override paths. A run that reaches its limit stops with a plain
+message that names up to five files it created in `/mnt/user-data/outputs`
+without presenting them; send a message to continue. IM channels reply with the
+same message.
 
 A custom frontend can add an optional `context.client` to a Gateway run request:
 a client name, capabilities such as `artifacts` or `charts`, and display
@@ -515,11 +521,14 @@ demo. `.github/workflows/website-deploy.yml` builds it whenever a change to a fi
 the frontend build reads reaches `main`, and releases the build to the BytePlus
 veFaaS staging function, then to production.
 
-- The release job runs in the `website-production` GitHub environment and waits
-  for its required reviewer. Approve the run from its page in GitHub Actions.
-  A run that waits for approval holds the deployment queue, and newer runs wait
-  behind it. To deploy the latest `main`, cancel the older waiting run, then
-  approve the latest one.
+- The release job runs in the `website-production` GitHub environment and needs
+  no manual approval. A merged change that matches the workflow's push filter
+  goes to staging and then to production. A newer run waits for the current one.
+  Only the newest waiting run is kept; GitHub cancels an older one.
+- To put a manual approval back, add required reviewers to the
+  `website-production` environment in the repository settings. Each run then
+  waits for approval before it releases to staging. A run that waits for approval
+  holds the queue, so cancel a stale one to release the latest `main`.
 - Each release is smoke-checked against its public URL, including the new build's
   own manifest. A failed check publishes the previous revision again, and a failed
   rollout leaves the previous revision serving. Production is released only after
@@ -530,7 +539,7 @@ veFaaS staging function, then to production.
   secrets and the `VEFAAS_REGION`, `VEFAAS_STAGING_FUNCTION_ID`,
   `VEFAAS_PRODUCTION_FUNCTION_ID`, `WEBSITE_STAGING_URL` and
   `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
-  administrators cannot bypass the review.
+  administrators cannot bypass its rules.
 - Any workflow merged into `main` can request this environment, so
   `.github/CODEOWNERS` assigns `.github/workflows/`, `scripts/deploy_website.py`
   and every CODEOWNERS location to the website maintainers. GitHub reads only
@@ -547,9 +556,10 @@ veFaaS staging function, then to production.
   stay on the veFaaS function.
 - Code owners protect the BytePlus key only. The build still packages
   `frontend/**` and the other paths in the workflow's push filter, which any
-  writer can approve, and that code runs on staging and on deerflow.tech next to
-  the runtime settings. The environment review is the last check on that code,
-  so keep it unless those runtime settings are scoped to what the demo needs.
+  writer can approve. Once merged, that code reaches staging and deerflow.tech
+  without a further review, and it runs next to runtime settings such as
+  `GITHUB_OAUTH_TOKEN`. Reviewing the pull request is the last check on that
+  code, so scope those runtime settings to what the demo needs.
 
 To release a build by hand, package it with
 `python scripts/deploy_website.py package` after `make build-static`, then run

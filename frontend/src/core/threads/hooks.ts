@@ -1,9 +1,4 @@
-import type {
-  AIMessage,
-  Message,
-  Run,
-  ThreadState,
-} from "@langchain/langgraph-sdk";
+import type { Message, Run, ThreadState } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
@@ -19,6 +14,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,6 +48,7 @@ import {
 import { getMessageRunId, parseRunStartTime } from "../messages/run-duration";
 import { isErrorToolMessage } from "../messages/tool-error";
 import { indexToolResults } from "../messages/tool-result";
+import { normalizeTokenUsage } from "../messages/usage";
 import {
   extractContentFromMessage,
   hasToolCalls,
@@ -65,7 +62,6 @@ import { getThreadEffortOverride } from "../settings/store";
 import { isSidecarThread, SIDECAR_METADATA_KEY } from "../sidecar/thread";
 import { useSubtaskContext, useUpdateSubtask } from "../tasks/context";
 import { taskEventToSubtaskUpdate } from "../tasks/lifecycle";
-import { messageToStep } from "../tasks/steps";
 import { promptInputFilePartToFile, uploadFiles } from "../uploads";
 import {
   AttachmentUploadError,
@@ -120,7 +116,9 @@ import {
   combineNativeApprovals,
   fetchToolApprovals,
   submitLiveApproval,
+  TOOL_APPROVAL_FEATURE_KEY,
   useToolApprovalFeature,
+  withEffectiveApprovalMode,
 } from "./tool-approvals";
 import type {
   AgentThread,
@@ -194,7 +192,6 @@ export type SendMessageOptions = {
   onSent?: () => void;
 };
 
-export const THREAD_RUN_RECURSION_LIMIT = 1000;
 export const HITL_APPROVAL_ACCEPTANCE_TIMEOUT_MS = 10_000;
 
 type PausedRunContext = {
@@ -229,10 +226,7 @@ export function deriveHitlApprovalState({
   next: readonly string[];
   answeredRequestIds: ReadonlySet<string>;
 }) {
-  const requests = extractHitlApprovalRequests([
-    ...extractHitlApprovalRequests(liveInterrupt),
-    ...extractHitlApprovalRequests(restInterrupts),
-  ]);
+  const requests = extractHitlApprovalRequests([liveInterrupt, restInterrupts]);
   const pendingRequests = requests.filter(
     (request) => !answeredRequestIds.has(request.request_id),
   );
@@ -263,7 +257,6 @@ export function buildHitlApprovalSubmitOptions({
     command: { resume: { responses } },
     streamMode: ["values" as const],
     streamResumable: true,
-    config: { recursion_limit: THREAD_RUN_RECURSION_LIMIT },
     context: buildRunContext({
       settings,
       threadId,
@@ -2174,6 +2167,13 @@ function getHttpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+function isApprovalModeRejected(error: unknown): boolean {
+  return (
+    getHttpStatus(error) === 422 &&
+    getStreamErrorMessage(error).includes("invalid_approval_mode")
+  );
+}
+
 export function getStreamErrorToastMessage(
   error: unknown,
   t: Translations,
@@ -2193,6 +2193,10 @@ export function getStreamErrorToastMessage(
   if (status !== undefined && status >= 500 && status < 600) {
     console.warn("Chat stream request failed:", getStreamErrorMessage(error));
     return t.conversation.streamServerError(status);
+  }
+
+  if (isApprovalModeRejected(error)) {
+    return t.humanInput.approval.modeNotAllowed;
   }
 
   const message = getStreamErrorMessage(error);
@@ -2278,6 +2282,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
 ): T {
+  let readFinishesRun = false;
+  async function* endWithUnmount<Part>(
+    stream: AsyncIterable<Part>,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<Part> {
+    yield* stream;
+    // An aborted stream can end without an error. The SDK would take that as a
+    // finished run and drop the reconnect pointer.
+    signal?.throwIfAborted();
+    // The SDK reads the history next, and calls onFinish with the result.
+    readFinishesRun = true;
+  }
   const runs = baseClient?.runs;
   const threads = baseClient?.threads;
   const wrapRuns =
@@ -2297,17 +2313,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         runId: Parameters<typeof runs.joinStream>[1],
         options?: Parameters<typeof runs.joinStream>[2],
       ) => {
+        const unmountSignal = getUnmountSignal();
         const nextOptions =
           options instanceof AbortSignal
-            ? { signal: combineAbortSignals(options, getUnmountSignal()) }
+            ? { signal: combineAbortSignals(options, unmountSignal) }
             : {
                 ...options,
-                signal: combineAbortSignals(
-                  options?.signal,
-                  getUnmountSignal(),
-                ),
+                signal: combineAbortSignals(options?.signal, unmountSignal),
               };
-        return runs.joinStream(threadId, runId, nextOptions);
+        return endWithUnmount(
+          runs.joinStream(threadId, runId, nextOptions),
+          unmountSignal,
+        );
       }) as typeof runs.joinStream;
     }
     if (typeof runs.stream === "function") {
@@ -2315,11 +2332,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         threadId: Parameters<typeof runs.stream>[0],
         assistantId: Parameters<typeof runs.stream>[1],
         payload?: Parameters<typeof runs.stream>[2],
-      ) =>
-        runs.stream(threadId, assistantId, {
-          ...payload,
-          signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
-        })) as typeof runs.stream;
+      ) => {
+        // A message submitted after the chat was left is still sent.
+        const current = getUnmountSignal();
+        const unmountSignal = current?.aborted ? undefined : current;
+        return endWithUnmount(
+          runs.stream(threadId, assistantId, {
+            ...payload,
+            signal: combineAbortSignals(payload?.signal, unmountSignal),
+          }),
+          unmountSignal,
+        );
+      }) as typeof runs.stream;
     }
     wrappedClient.runs = wrappedRuns;
   }
@@ -2330,7 +2354,20 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       options?: Parameters<typeof threads.getHistory>[1],
     ) => {
       const started = nextThreadInterruptSeq();
-      const result = await threads.getHistory(historyThreadId, options);
+      const finishesRun = readFinishesRun;
+      readFinishesRun = false;
+      // Strict Mode remounts before this resolves, so the signal is the live one.
+      await Promise.resolve();
+      const signal = finishesRun ? undefined : getUnmountSignal();
+      const result = await threads
+        .getHistory(historyThreadId, {
+          ...options,
+          signal: combineAbortSignals(options?.signal, signal),
+        })
+        .catch((error: unknown) => {
+          if (signal?.aborted) return [];
+          throw error;
+        });
       if (result[0]) {
         interruptReads.set(result[0], {
           threadId: historyThreadId,
@@ -2606,19 +2643,16 @@ export function useThreadStream({
     [],
   );
 
-  // Abort in-flight SSE connections on unmount without cancelling the server run
-  // (the SDK's useStream leaves joinStream sockets open on unmount, which exhausts
-  // the browser's 6-connection HTTP/1.1 pool when side panels open and close).
+  // Abort history reads and in-flight SSE connections on unmount without
+  // cancelling the server run (the SDK's useStream leaves joinStream sockets open
+  // on unmount, which exhausts the browser's 6-connection HTTP/1.1 pool when side
+  // panels open and close). A layout effect runs in the commit that removes the
+  // chat; a passive cleanup leaves time for a queued read to start.
   const unmountAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController();
     unmountAbortRef.current = controller;
-    return () => {
-      controller.abort();
-      if (unmountAbortRef.current === controller) {
-        unmountAbortRef.current = null;
-      }
-    };
+    return () => controller.abort();
   }, []);
   const liveInterruptSnapshotSeqRef = useRef<{
     threadId: string | null;
@@ -2775,9 +2809,6 @@ export function useThreadStream({
       }
     },
     onCustomEvent(event: unknown) {
-      // Narrow `event.type` once; taskEventToSubtaskUpdate already validated the
-      // task_* events, so the per-branch re-narrowing below reads this single
-      // source of truth instead of re-checking the object shape each time.
       const eventType =
         typeof event === "object" && event !== null && "type" in event
           ? (event as { type: unknown }).type
@@ -2806,23 +2837,6 @@ export function useThreadStream({
       const taskUpdate = taskEventToSubtaskUpdate(event);
       if (taskUpdate) {
         updateSubtask(taskUpdate);
-      }
-
-      if (eventType === "task_running") {
-        const e = event as {
-          type: "task_running";
-          task_id: string;
-          message: AIMessage;
-          message_index?: number;
-        };
-        // Accumulate the full step history instead of overwriting (#3779): keep
-        // latestMessage for the collapsed-header tool-call hint, and append the
-        // normalized step (assistant turn or tool output) to the timeline.
-        updateSubtask({
-          id: e.task_id,
-          latestMessage: e.message,
-          steps: [messageToStep(e.message, e.message_index ?? 0)],
-        });
         return;
       }
 
@@ -2843,8 +2857,8 @@ export function useThreadStream({
       // still advertised as pending; completed historical answers stay hidden.
       const stillPendingRequestIds = new Set(
         extractHitlApprovalRequests([
-          ...extractHitlApprovalRequests(liveInterruptRef.current),
-          ...extractHitlApprovalRequests(restInterruptsRef.current),
+          liveInterruptRef.current,
+          restInterruptsRef.current,
         ]).map((request) => request.request_id),
       );
       setAnsweredApprovalState((current) => {
@@ -2868,6 +2882,13 @@ export function useThreadStream({
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
       toast.error(getStreamErrorToastMessage(error, t, true));
+      if (isApprovalModeRejected(error)) {
+        // The policy changed after it was cached. Reload it so that the
+        // composer shows, and the next send uses, a mode that is allowed.
+        void queryClient.invalidateQueries({
+          queryKey: TOOL_APPROVAL_FEATURE_KEY,
+        });
+      }
       pendingUsageBaselineMessageIdsRef.current = new Set(
         messagesRef.current
           .map(messageIdentity)
@@ -2917,6 +2938,10 @@ export function useThreadStream({
   const { isLoading: isThreadLoading, joinStream } = thread;
   const runInputAccount = useContext(AuthQueryScopeContext);
   const approvalFeature = useToolApprovalFeature(!!runInputAccount && !isMock);
+  const runSettings = useMemo(
+    () => withEffectiveApprovalMode(context, approvalFeature.data),
+    [context, approvalFeature.data],
+  );
   const liveApprovals = useQuery({
     queryKey: approvalsKey(onStreamThreadId ?? "", runInputAccount),
     queryFn: ({ signal }) => fetchToolApprovals(onStreamThreadId!, signal),
@@ -2988,7 +3013,7 @@ export function useThreadStream({
               context:
                 mode === "queue"
                   ? buildRunContext({
-                      settings: context,
+                      settings: runSettings,
                       threadId: targetThread,
                       locale,
                     })
@@ -3049,7 +3074,7 @@ export function useThreadStream({
       }
     },
     [
-      context,
+      runSettings,
       inputQuery.data?.active_run_id,
       locale,
       onStreamThreadId,
@@ -3616,11 +3641,8 @@ export function useThreadStream({
             // custom events, while subgraph frames would leak a delegated
             // subagent's values/messages into the thread view (#4399).
             streamResumable: true,
-            config: {
-              recursion_limit: THREAD_RUN_RECURSION_LIMIT,
-            },
             context: buildRunContext({
-              settings: { ...context, ...options?.resolvedSelection },
+              settings: { ...runSettings, ...options?.resolvedSelection },
               threadId,
               locale,
               extraContext,
@@ -3648,7 +3670,7 @@ export function useThreadStream({
       t.uploads.uploadingFiles,
       t.uploads.notReady,
       locale,
-      context,
+      runSettings,
       queryClient,
       humanMessageCount,
       persistedMessages,
@@ -3693,13 +3715,18 @@ export function useThreadStream({
       const responseIds = new Set<string>();
       const valid =
         responses.length === request.actions.length &&
-        responses.every((response) => {
-          const action = request.actions.find(
-            (candidate) => candidate.tool_call_id === response.tool_call_id,
-          );
+        responses.every((response, index) => {
+          const action = request.legacyToolCallIds
+            ? request.actions[index]
+            : request.actions.find(
+                (candidate) => candidate.tool_call_id === response.tool_call_id,
+              );
           if (
             !action ||
-            responseIds.has(response.tool_call_id) ||
+            responseIds.has(action.tool_call_id) ||
+            (request.legacyToolCallIds &&
+              (response.option_id !== "reject" ||
+                response.tool_call_id !== request.legacyToolCallIds[index])) ||
             response.request_id !== action.request_id ||
             response.source !== "hitl_approval" ||
             response.response_kind !== "option" ||
@@ -3709,7 +3736,7 @@ export function useThreadStream({
           ) {
             return false;
           }
-          responseIds.add(response.tool_call_id);
+          responseIds.add(action.tool_call_id);
           return true;
         });
       if (!valid || responseIds.size !== expected.size) return false;
@@ -3761,7 +3788,7 @@ export function useThreadStream({
           null,
           buildHitlApprovalSubmitOptions({
             threadId,
-            settings: context,
+            settings: runSettings,
             responses,
             extraContext: pausedContext?.extraContext,
             conversationReferences: pausedContext?.conversationReferences,
@@ -3802,7 +3829,7 @@ export function useThreadStream({
       }
     },
     [
-      context,
+      runSettings,
       queryClient,
       settlePendingApproval,
       stopThread,
@@ -3917,13 +3944,14 @@ export function useThreadStream({
           metadata: prepared.metadata,
           // No streamSubgraphs — same contract as the main submit path (#4399).
           streamResumable: true,
-          config: {
-            recursion_limit: THREAD_RUN_RECURSION_LIMIT,
-          },
           // Replaying a turn never carries conversation references: the grant
           // is per send, so a regenerate or edit runs without them unless the
           // user attaches them again.
-          context: buildRunContext({ settings: context, threadId, locale }),
+          context: buildRunContext({
+            settings: runSettings,
+            threadId,
+            locale,
+          }),
         });
         void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
         void queryClient.invalidateQueries({ queryKey: ["threads", "search"] });
@@ -3959,7 +3987,7 @@ export function useThreadStream({
       }
     },
     [
-      context,
+      runSettings,
       locale,
       humanMessageCount,
       persistedMessages,
@@ -4518,7 +4546,12 @@ export function useThreadHistory(
   return {
     messages,
     loading: historyQuery.isLoading || historyQuery.isFetchingNextPage,
-    hasMore: Boolean(historyQuery.hasNextPage),
+    // A cached cursor still permits a retry after a failed page fetch.
+    // A failed read without one cannot establish that a legacy call ID is unique.
+    hasMore:
+      historyQuery.hasNextPage || historyQuery.isSuccess || !threadId
+        ? historyQuery.hasNextPage
+        : undefined,
     loadMore: historyQuery.fetchNextPage,
   };
 }
@@ -4816,11 +4849,11 @@ export function useThreadRuns(
   const apiClient = getAPIClient();
   return useQuery<AppRun[]>({
     queryKey: ["thread", threadId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return [];
       }
-      const response = await apiClient.runs.list(threadId);
+      const response = await apiClient.runs.list(threadId, { signal });
       return response as AppRun[];
     },
     enabled: enabled && Boolean(threadId),
@@ -4878,11 +4911,11 @@ export function useThreadTokenUsage(
 ) {
   return useQuery<ThreadTokenUsageResponse | null>({
     queryKey: threadTokenUsageQueryKey(threadId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return null;
       }
-      return fetchThreadTokenUsage(threadId);
+      return fetchThreadTokenUsage(threadId, { signal });
     },
     enabled: enabled && Boolean(threadId),
     retry: false,
@@ -4892,6 +4925,63 @@ export function useThreadTokenUsage(
     placeholderData: (previous) =>
       retainThreadTokenUsagePlaceholder(previous, threadId),
   });
+}
+
+export function useActiveThreadTokenUsage(
+  threadId: string | undefined,
+  streaming: boolean,
+) {
+  const queryClient = useQueryClient();
+  const activeId = streaming ? threadId : undefined;
+  const active = useQuery({
+    // Settled invalidations (including batch progress) must not restart a slow poll.
+    queryKey: ["active-thread-token-usage", activeId],
+    enabled: Boolean(activeId),
+    queryFn: async ({ signal }) => {
+      if (!activeId) return null;
+      const usage = await fetchThreadTokenUsage(activeId, {
+        includeActive: true,
+        signal,
+      });
+      // With run tracking off, even a nonzero total can be entirely historical.
+      if (usage?.thread_id !== activeId || usage.active_usage_tracked === false)
+        return null;
+      return (
+        normalizeTokenUsage({
+          input_tokens: usage.total_input_tokens,
+          output_tokens: usage.total_output_tokens,
+          total_tokens: usage.total_tokens,
+        }) ?? null
+      );
+    },
+    retry: false,
+    refetchInterval: 5000,
+    gcTime: 0,
+  });
+
+  // The first invalidation at EOF can precede the Gateway's final write.
+  const previousActiveId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const previous = previousActiveId.current;
+    previousActiveId.current = activeId;
+    if (!threadId || activeId || previous !== threadId) return;
+    const timer = setTimeout(() => {
+      // Even a first read with no cached data may still be in flight.
+      const queryKey = threadTokenUsageQueryKey(threadId);
+      void queryClient.cancelQueries({ queryKey, exact: true });
+      void queryClient.refetchQueries({
+        queryKey,
+        exact: true,
+        type: "active",
+      });
+    }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [activeId, queryClient, threadId]);
+
+  // A cached result (including data retained on error) can belong to an earlier run.
+  return activeId && active.isFetchedAfterMount && active.isSuccess
+    ? active.data
+    : null;
 }
 
 export function useBranchThread() {

@@ -96,10 +96,9 @@ make test-blocking-io
 - Durable context (delegations, loaded skill names) is captured before compaction
   and re-enters through the durable-context channel. Recalled memory enters
   through the dynamic-context channel. Summaries do not carry either.
-- A durable-context update is persisted as a hidden message right before the
-  reply that follows a tool batch. It is not a turn boundary, so code that walks
-  back from a new AIMessage to its tool results steps over it with
-  `is_durable_context_data`.
+- Durable-context updates and todo reminders persist as hidden messages before
+  the reply after a tool batch; they are not turn boundaries. Back-walks to tool
+  results step over them (`is_durable_context_data`, `is_todo_reminder_message`).
 - Fraction-based triggers follow the model that runs the turn. A separate summary
   model only generates the summary.
 - Superseded-write elision is opt-in, because it rewrites earlier request prefixes.

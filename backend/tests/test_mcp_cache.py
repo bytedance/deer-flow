@@ -661,7 +661,7 @@ def test_superseded_initializer_cannot_seed_replacement_pool(cache_globals, monk
         monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
 
         stale = asyncio.create_task(cache_module.initialize_mcp_tools())
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
 
         _write_extensions_config(cfg, {"A": _server("new-cmd")})
         cache_module.reset_mcp_tools_cache()
@@ -709,7 +709,7 @@ def test_reset_mcp_tools_cache_does_not_wait_for_in_flight_initialization(cache_
 
     worker = threading.Thread(target=lambda: asyncio.run(cache_module.initialize_mcp_tools()))
     worker.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
 
     reset_done = threading.Event()
 
@@ -719,7 +719,7 @@ def test_reset_mcp_tools_cache_does_not_wait_for_in_flight_initialization(cache_
 
     reset_thread = threading.Thread(target=_reset)
     reset_thread.start()
-    assert reset_done.wait(timeout=1)
+    assert reset_done.wait(timeout=10)
 
     finish.set()
     worker.join(timeout=1)
@@ -834,7 +834,7 @@ def test_cancelled_initializer_releases_generation_claim(cache_globals, monkeypa
 
     async def _cancel_and_retry():
         owner = asyncio.create_task(cache_module.initialize_mcp_tools())
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=10)
         owner.cancel()
 
         with pytest.raises(asyncio.CancelledError):

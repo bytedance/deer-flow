@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
@@ -14,15 +15,18 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp
 from langgraph.func import task
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, EDIT_DETAIL_BYTES
 from deerflow.approvals.policy import action_fingerprint, canonical_json, digest, effective_outcome, is_routine_tool, permits_thread_grant, resolve_mode, tool_descriptor
 from deerflow.approvals.reviewer import REVIEW_POLICY_VERSION, review_operation
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.utils.messages import get_original_user_content_text
 
+logger = logging.getLogger(__name__)
 APPROVAL_RUNTIME_KEY = "__tool_approval_runtime"
 
 
@@ -39,22 +43,113 @@ def user_instructions(messages) -> list[str]:
     ]
 
 
-def denial(request, reason: str) -> ToolMessage:
+def denial(request, reason: str, *, execution_uncertain: bool = False, feedback: str = "") -> ToolMessage:
     additional_kwargs: dict[str, Any] = {}
     if request.tool_call["name"] == "task":
-        # A denied delegation never ran. Stamp the subagent status contract so
+        # Stamp the current denial with the subagent status contract so
         # the delegation ledger settles it as cancelled instead of leaving it
         # in_progress; the ledger never infers status from result text.
         from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
-        additional_kwargs = make_subagent_additional_kwargs("cancelled", error=reason)
+        # Keep both instructions in the ledger's visible prefix, even for long feedback.
+        summary = "Earlier execution unknown. Check side effects." if execution_uncertain else "Not executed on this attempt."
+        error = f"{summary} Retry requires fresh approval. {reason}"
+        if feedback:
+            error += f" User feedback: {feedback}"
+        additional_kwargs = make_subagent_additional_kwargs("cancelled", error=error, approval_denied=True)
+    outcome = "The outcome of any earlier execution is unknown. Check for side effects before retrying." if execution_uncertain else "The tool was not executed on this attempt."
+    detail = f" User feedback: {feedback}" if feedback else ""
     return ToolMessage(
-        content=f"The tool was not executed. {reason} Do not retry without new user authorization.",
+        content=f"{reason} {outcome}{detail} Do not retry without new user authorization.",
         name=request.tool_call["name"],
         tool_call_id=request.tool_call["id"],
         status="error",
         additional_kwargs=additional_kwargs,
     )
+
+
+def _changed_fields(before, after, path=()):
+    for key in sorted(before.keys() | after.keys()):
+        field = (*path, key)
+        if key not in after:
+            yield {"path": list(field), "removed": True}
+        elif isinstance(before.get(key), dict) and isinstance(after[key], dict):
+            yield from _changed_fields(before[key], after[key], field)
+        elif key not in before or canonical_json(before[key]) != canonical_json(after[key]):
+            yield {"path": list(field), "value": after[key]}
+
+
+def _approval_edit(before, after, *, redact):
+    """Keep complete values when possible, otherwise identify only the changed field."""
+    if canonical_json(before) == canonical_json(after):
+        return None
+    changes = []
+    edit = {"changes": changes, "omitted": redact}
+    if not redact:
+        remaining = EDIT_DETAIL_BYTES - 2  # Array brackets.
+        for item in _changed_fields(before, after):
+            for candidate in (item, {"path": item["path"], "omitted": True}):
+                size = len(canonical_json(candidate).encode("utf-8", "surrogatepass")) + bool(changes)
+                if size <= remaining:
+                    changes.append(candidate)
+                    remaining -= size
+                    break
+            else:
+                edit["omitted"] = True
+    return edit
+
+
+def _record_edit(result, call_id, edit):
+    messages = result.update.get("messages", []) if isinstance(result, Command) and isinstance(result.update, dict) else result
+    matched = False
+    for message in messages if isinstance(messages, (list, tuple)) else (messages,):
+        if isinstance(message, ToolMessage) and message.tool_call_id == call_id:
+            metadata = message.additional_kwargs
+        elif isinstance(message, dict) and message.get("role", message.get("type")) == "tool" and message.get("tool_call_id") == call_id:
+            message.pop(APPROVED_ARGS_KEY, None)
+            if not edit and APPROVED_ARGS_KEY not in (message.get("additional_kwargs") or {}):
+                continue
+            metadata = message["additional_kwargs"] = dict(message.get("additional_kwargs") or {})
+        else:
+            continue
+        matched = True
+        if edit:
+            metadata[APPROVED_ARGS_KEY] = edit
+        else:
+            metadata.pop(APPROVED_ARGS_KEY, None)
+    if edit and not matched:
+        logger.warning("No matching tool result for approval edit (%s)", type(result).__name__)
+    return result
+
+
+def _discard_tool_calls(last: AIMessage, note: str):
+    content = [*last.content, {"type": "text", "text": note}] if isinstance(last.content, list) else f"{last.content}\n\n{note}" if last.content else note
+    cleaned = clone_ai_message_with_tool_calls(last, [], content=content)
+    # Replay the rejection instead of chaining to the provider's unanswered calls.
+    return {"messages": [without_response_chain_id(cleaned)]}
+
+
+class HitlApprovalMiddleware(AgentMiddleware):
+    """Resume the retired v1 after_model node once, before any tools can run."""
+
+    def __init__(self):
+        self._pending = True
+
+    def after_model(self, state, runtime):
+        if not self._pending:
+            return None
+        last = state["messages"][-1]
+        if not isinstance(last, AIMessage):
+            raise ValueError("Expected the paused assistant message")
+        # A shared or missing ID makes even a denial ToolMessage ambiguous.
+        note = "The user rejected this legacy approval. No tools were executed. Do not retry without new authorization."
+        clean = last.model_copy(update={"invalid_tool_calls": []})
+        result = _discard_tool_calls(clean, note)
+        self._pending = False
+        return result
+
+    async def aafter_model(self, state, runtime):
+        return self.after_model(state, runtime)
 
 
 class ToolApprovalMiddleware(AgentMiddleware):
@@ -96,8 +191,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         # Drop the whole group, including ordinary calls sharing an approval id,
         # and synchronize every provider surface before any tool can execute.
         note = "Approval could not be requested because this tool call has no usable id (missing, empty, or duplicated). The tool was not executed. Do not retry unless the user explicitly asks."
-        content = [*last.content, {"type": "text", "text": note}] if isinstance(last.content, list) else f"{last.content}\n\n{note}" if last.content else note
-        return {"messages": [clone_ai_message_with_tool_calls(last, [], content=content)]}
+        return _discard_tool_calls(last, note)
 
     async def aafter_model(self, state, runtime):
         return self.after_model(state, runtime)
@@ -222,7 +316,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         if plan["outcome"] == "allow":
             if bridge is not None:
                 await bridge.record_decision(plan, "allow")
-            return request
+            return request, None
         payload = self._payload(plan, context)
         if len(canonical_json(payload).encode()) > self.policy.max_payload_bytes:
             return denial(request, "The complete approval card exceeds the size limit.")
@@ -241,14 +335,16 @@ class ToolApprovalMiddleware(AgentMiddleware):
             decision, args = self._validate_response(plan, response)
         except Exception:
             return denial(request, "Invalid, stale, or schema-incompatible approval response.")
+        prior_authorization = False
         if bridge is not None:
-            await bridge.record_decision(plan, decision, arguments=args)
+            prior_authorization = await bridge.record_decision(plan, decision, arguments=args)
         if decision == "reject":
             reason = next((item.get("value", "") for item in response["responses"] if item.get("request_id") == plan["request_id"]), "")
-            return denial(request, f"The user rejected the operation. {str(reason)[:2000]}")
+            return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(reason)[:2000])
         # The handler includes mandatory authorization and guardrail middleware;
         # it evaluates the edited arguments as well as the original ones.
-        return request.override(tool_call={**request.tool_call, "args": args})
+        edit = _approval_edit(plan["args"], args, redact=self.app_config.pii_redaction.enabled) if decision == "edit" else None
+        return request.override(tool_call={**request.tool_call, "args": args}), edit
 
     async def awrap_tool_call(self, request, handler):
         @task(name="prepare_tool_approval")
@@ -261,8 +357,11 @@ class ToolApprovalMiddleware(AgentMiddleware):
         except GraphBubbleUp:
             raise
         except Exception:
-            return denial(request, "The approval service is unavailable. The operation requires a fresh review.")
-        return decision if isinstance(decision, ToolMessage) else await handler(decision)
+            return denial(request, "The approval could not be processed.", execution_uncertain=True)
+        if isinstance(decision, ToolMessage):
+            return decision
+        approved, edit = decision
+        return _record_edit(await handler(approved), plan["tool_call_id"], edit)
 
     def wrap_tool_call(self, request, handler):
         @task(name="prepare_tool_approval")
@@ -275,5 +374,8 @@ class ToolApprovalMiddleware(AgentMiddleware):
         except GraphBubbleUp:
             raise
         except Exception:
-            return denial(request, "The approval service is unavailable. The operation requires a fresh review.")
-        return decision if isinstance(decision, ToolMessage) else handler(decision)
+            return denial(request, "The approval could not be processed.", execution_uncertain=True)
+        if isinstance(decision, ToolMessage):
+            return decision
+        approved, edit = decision
+        return _record_edit(handler(approved), plan["tool_call_id"], edit)

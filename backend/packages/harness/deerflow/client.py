@@ -43,8 +43,8 @@ from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, nar
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
-from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_agent_config
-from deerflow.config.app_config import get_app_config, reload_app_config
+from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentDefinition, load_agent_definition
+from deerflow.config.app_config import get_app_config, reload_app_config, validate_app_config_before_commit
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
     atomic_write_extensions_config,
@@ -59,18 +59,29 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
+from deerflow.models.factory import configured_output_cap
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
 from deerflow.runtime import CheckpointStateAccessor
 from deerflow.runtime.checkpoint_mode import (
+    check_checkpoint_config_compatible,
     ensure_checkpoint_mode_compatible,
     freeze_checkpoint_channel_mode,
     freeze_checkpoint_snapshot_frequency,
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
+from deerflow.sandbox.config_validation import EffectiveSandboxBindingSpec
+from deerflow.sandbox.sandbox_provider import (
+    _bind_sandbox_config_with_ownership,
+    _confirm_sandbox_binding_adoption,
+    _release_sandbox_binding_adoption,
+    _rollback_sandbox_binding,
+    extract_bindable_sandbox_config,
+)
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
@@ -204,6 +215,34 @@ class _CachedAgent:
     key: tuple
     graph: CompiledStateGraph
     model_name: str | None
+    # A host can supply tools without reading the personal catalog. An empty
+    # tuple means discovery ran and must still detect the first addition.
+    personal_servers: tuple[str, ...] | None = None
+    deployment_revision: str | None = None
+
+    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
+        if self.personal_servers is None:
+            return True
+        if plugins == []:
+            return not self.personal_servers
+        try:
+            # Runtime names include the owner and a digest of the literal
+            # connection definition, even across equal-size, same-mtime edits.
+            from deerflow.mcp.personal_access import authorized_personal_config, requires_admin
+            from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
+            from deerflow.mcp.user_tools import resolve_mcp_selection
+            from deerflow.tools.sync import make_sync_tool_wrapper
+
+            selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
+            if deployment_catalog_revision(selection.deployment, owner, selection.deployment_names) != self.deployment_revision:
+                return False
+            config = selection.selected_personal
+            if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
+                config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
+            return self.personal_servers == tuple(config.get_enabled_mcp_servers())
+        except Exception:
+            # Let normal discovery handle an unreadable or invalid file.
+            return False
 
 
 class DeerFlowClient:
@@ -295,39 +334,103 @@ class DeerFlowClient:
                 delegated subagents (``build_subagent_runtime_middlewares``)
                 keep the default fallback behavior.
         """
-        if config_path is not None:
-            reload_app_config(config_path)
-        self._app_config = get_app_config()
-        runtime_config = getattr(self._app_config, "subagent_runtime", None)
-        if not isinstance(runtime_config, SubagentRuntimeConfig):
-            # Preserve compatibility with lightweight embedded/test configs
-            # created before the startup-only section existed.
-            runtime_config = SubagentRuntimeConfig()
-        configure_subagent_execution_capacity(runtime_config)
-        self._subagent_execution_capacity = runtime_config.max_running
-        self._checkpoint_channel_mode = freeze_checkpoint_channel_mode(self._app_config.database.checkpoint_channel_mode)
-        self._checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(self._app_config.database.checkpoint_delta.snapshot_frequency)
-
         if agent_name is not None and not AGENT_NAME_PATTERN.fullmatch(agent_name):
             raise ValueError(f"Invalid agent name '{agent_name}'. Must match pattern: {AGENT_NAME_PATTERN.pattern}")
+        normalized_available_skills = set(available_skills) if available_skills is not None else None
+        normalized_middlewares = list(middlewares) if middlewares else []
+        normalized_interaction_mode: RunInteractionMode | None = _normalize_interaction_mode(interaction_mode) if interaction_mode is not None else None
 
-        self._checkpointer = checkpointer
-        self._model_name = model_name
-        self._thinking_enabled = thinking_enabled
-        self._subagent_enabled = subagent_enabled
-        self._plan_mode = plan_mode
-        self._agent_name = agent_name
-        self._available_skills = set(available_skills) if available_skills is not None else None
-        self._middlewares = list(middlewares) if middlewares else []
-        self._environment = environment
-        self._system_prompt = system_prompt
-        self._interaction_mode: RunInteractionMode | None = _normalize_interaction_mode(interaction_mode) if interaction_mode is not None else None
-        self._raise_on_llm_error = bool(raise_on_llm_error)
-        self._thread_incarnations: dict[str, str] = {}
+        bound_in_commit = False
+        owned_binding: EffectiveSandboxBindingSpec | None = None
+        pending_adoption: EffectiveSandboxBindingSpec | None = None
 
-        # Lazy agent — created on first call, recreated when config changes.
-        self._agent_cache: _CachedAgent | None = None
-        self._loaded_agent_config: tuple[tuple[str, str], AgentConfig | None] | None = None
+        def _bind_if_present(cfg: Any) -> None:
+            nonlocal bound_in_commit, owned_binding, pending_adoption
+            # Fail fast on restart-required checkpoint mode mismatches before installing
+            # a process-wide sandbox binding or committing AppConfig singletons.
+            check_checkpoint_config_compatible(cfg)
+            bindable = extract_bindable_sandbox_config(cfg)
+            if bindable is not None:
+                binding, installed_here = _bind_sandbox_config_with_ownership(
+                    bindable,
+                    app_config=cfg,
+                    provisional_reuse=True,
+                )
+                if installed_here:
+                    if owned_binding is None:
+                        owned_binding = binding
+                else:
+                    if pending_adoption is not None:
+                        _release_sandbox_binding_adoption(pending_adoption)
+                    pending_adoption = binding
+            bound_in_commit = True
+
+        def _rollback_uncommitted(_cfg: Any) -> None:
+            # Pure in-memory rollback invoked only if ``_apply_singleton_configs``
+            # fails before ``_app_config`` is published.
+            nonlocal owned_binding, pending_adoption
+            if owned_binding is not None:
+                _rollback_sandbox_binding(owned_binding)
+                owned_binding = None
+            if pending_adoption is not None:
+                _release_sandbox_binding_adoption(pending_adoption)
+                pending_adoption = None
+
+        fallback_binding: EffectiveSandboxBindingSpec | None = None
+        try:
+            with validate_app_config_before_commit(_bind_if_present, on_commit_error=_rollback_uncommitted):
+                if config_path is not None:
+                    self._app_config = reload_app_config(config_path)
+                else:
+                    self._app_config = get_app_config()
+
+            if not bound_in_commit:
+                _bind_if_present(self._app_config)
+                fallback_binding = owned_binding
+
+            runtime_config = getattr(self._app_config, "subagent_runtime", None)
+            if not isinstance(runtime_config, SubagentRuntimeConfig):
+                # Preserve compatibility with lightweight embedded/test configs
+                # created before the startup-only section existed.
+                runtime_config = SubagentRuntimeConfig()
+            configure_subagent_execution_capacity(runtime_config)
+            self._subagent_execution_capacity = runtime_config.max_running
+            self._checkpoint_channel_mode = freeze_checkpoint_channel_mode(self._app_config.database.checkpoint_channel_mode)
+            self._checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(self._app_config.database.checkpoint_delta.snapshot_frequency)
+
+            self._checkpointer = checkpointer
+            self._model_name = model_name
+            self._thinking_enabled = thinking_enabled
+            self._subagent_enabled = subagent_enabled
+            self._plan_mode = plan_mode
+            self._agent_name = agent_name
+            self._available_skills = normalized_available_skills
+            self._middlewares = normalized_middlewares
+            self._environment = environment
+            self._system_prompt = system_prompt
+            self._interaction_mode: RunInteractionMode | None = normalized_interaction_mode
+            self._raise_on_llm_error = bool(raise_on_llm_error)
+            self._thread_incarnations: dict[str, str] = {}
+
+            # Lazy agent — created on first call, recreated when config changes.
+            self._agent_cache: _CachedAgent | None = None
+            self._loaded_agent: tuple[tuple[str, str], AgentDefinition | None] | None = None
+            if pending_adoption is not None:
+                _confirm_sandbox_binding_adoption(pending_adoption)
+                pending_adoption = None
+        except BaseException:
+            # Only roll back a cache-hit fallback binding; a binding installed during
+            # a committed ``_load_and_cache_app_config`` stays paired with the
+            # published ``_app_config`` (and any uncommitted failure was already
+            # rolled back by ``on_commit_error``). Always release any provisional
+            # reuse so failed adopters never pin an abandoned binding.
+            if fallback_binding is not None:
+                _rollback_sandbox_binding(fallback_binding)
+                fallback_binding = None
+            if pending_adoption is not None:
+                _release_sandbox_binding_adoption(pending_adoption)
+                pending_adoption = None
+            raise
 
     @property
     def _agent(self) -> CompiledStateGraph | None:
@@ -343,7 +446,7 @@ class DeerFlowClient:
         or tool set.
         """
         self._agent_cache = None
-        self._loaded_agent_config = None
+        self._loaded_agent = None
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -417,35 +520,33 @@ class DeerFlowClient:
         if context is not None:
             cfg.update(context)
 
-        # Prompt and middleware assembly bind user-scoped SOUL, skills, and
-        # storage even when authorization enforcement is disabled. Keep that
-        # storage identity in the graph cache key independently of the
-        # authorization principal so one trusted embedded client can safely
-        # serve more than one caller.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
-        agent_config = None
+        # Anonymous and named "default" share storage, but must never share a tool catalog.
+        owner = resolve_context_owner(context)
+        effective_user_id = owner or DEFAULT_USER_ID
+        agent_definition = None
         if self._agent_name is not None:
-            loaded_config_key = (self._agent_name, effective_user_id)
-            loaded_config = getattr(self, "_loaded_agent_config", None)
-            if loaded_config is not None and loaded_config[0] == loaded_config_key:
-                agent_config = loaded_config[1]
+            loaded_key = (self._agent_name, effective_user_id)
+            loaded = getattr(self, "_loaded_agent", None)
+            if loaded is not None and loaded[0] == loaded_key:
+                agent_definition = loaded[1]
             else:
                 try:
-                    agent_config = load_agent_config(self._agent_name, user_id=effective_user_id)
+                    agent_definition = load_agent_definition(self._agent_name, user_id=effective_user_id)
                 except (FileNotFoundError, ValueError):
                     logger.warning(
                         "Unable to load config for named agent %s; using the memory-enabled compatibility default",
                         self._agent_name,
                         exc_info=True,
                     )
-                self._loaded_agent_config = (loaded_config_key, agent_config)
+                self._loaded_agent = (loaded_key, agent_definition)
+        agent_config = agent_definition.config if agent_definition is not None else None
         memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
         tool_groups = getattr(agent_config, "tool_groups", None)
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
         from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
 
-        mcp_catalog_revision = user_scoped_stdio_catalog_revision(effective_user_id, mcp_plugins)
+        mcp_catalog_revision = user_scoped_stdio_catalog_revision(owner, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
         config.setdefault("metadata", {})["mcp_plugins"] = mcp_plugins
         config["metadata"]["tool_groups"] = tool_groups
@@ -483,7 +584,7 @@ class DeerFlowClient:
             frozenset(self._available_skills) if self._available_skills is not None else None,
             self._checkpoint_channel_mode,
             self._checkpoint_snapshot_frequency,
-            effective_user_id,
+            owner,
             mcp_catalog_revision,
             authorization_identity,
             is_host_bash_allowed(self._app_config),
@@ -495,7 +596,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key:
+        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -524,14 +625,6 @@ class DeerFlowClient:
         # is left untouched (it feeds the cache key at line 282); the filtered
         # result is a local used for assembly only.
         from deerflow.authz.skill_filter import filter_available_skills_by_authorization, resolve_skill_authorization
-
-        # One effective identity for the whole skill surface: the filter's
-        # candidate universe, the candidate pre-load's cache bucket, and the
-        # middleware's user-scoped storage must all resolve the same user, or
-        # per-user custom skills visible to the middleware would be missing
-        # from the filtered set (and vice versa). Resolved before anything
-        # consumes a user id below.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
 
         skill_authorization = resolve_skill_authorization(cfg, self._app_config)
         # Resolve the filter's candidate names through the cached catalog
@@ -590,14 +683,14 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
-        mcp_discovery_status = {"complete": True}
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
             mcp_plugins=mcp_plugins,
             groups=tool_groups,
             chat_model=chat_model,
-            mcp_user_id=effective_user_id,
+            mcp_user_id=owner,
             mcp_discovery_status=mcp_discovery_status,
         )
         if interaction_policy.disabled_tool_names:
@@ -660,6 +753,7 @@ class DeerFlowClient:
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
                 model_fallbacks=model_fallbacks,
+                output_cap=configured_output_cap(chat_model, self._app_config.get_model_config(model_name), agent_model_overrides),
                 **({"raise_on_llm_error": True} if raise_on_llm_error else {}),
             ),
             outcome=layer_one,
@@ -682,6 +776,7 @@ class DeerFlowClient:
                 max_concurrent_subagents=max_concurrent_subagents,
                 max_total_subagents=max_total_subagents,
                 agent_name=self._agent_name,
+                agent_soul=(agent_definition.soul or "") if agent_definition is not None else None,
                 available_skills=available_skills,
                 app_config=self._app_config,
                 deferred_names=deferred_setup.deferred_names,
@@ -711,11 +806,11 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name)
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"), mcp_discovery_status.get("deployment_revision"))
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the
-            # next one in case a selected stdio server has recovered.
+            # next one in case a selected server has recovered.
             self._agent_cache = None
             logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
@@ -730,7 +825,7 @@ class DeerFlowClient:
         mcp_plugins: list[str] | None = None,
         groups: list[str] | None = None,
         mcp_user_id: str | None = None,
-        mcp_discovery_status: dict[str, bool] | None = None,
+        mcp_discovery_status: McpDiscoveryStatus | None = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
@@ -1084,20 +1179,22 @@ class DeerFlowClient:
         # Per-step set/reset keeps LangGraph node execution and its log
         # records inside the binding while returning control to the caller
         # with the ContextVar restored.
+        # Pin even an absent caller. A host can resume this generator under
+        # another user between the model response and a delegated tool call.
+        caller = get_current_user()
+        owner = resolve_context_owner(overrides)
+        authenticated_user_id = get_authenticated_user_id()
         inner = self._stream_turn(message, emit_values, thread_id=thread_id, **overrides)
-        _EXHAUSTED = object()
         try:
             while True:
                 token = bind_trace_id(trace_id)
                 try:
-                    try:
+                    with bind_embedded_user(caller, owner, authenticated_user_id):
                         event = next(inner)
-                    except StopIteration:
-                        event = _EXHAUSTED
+                except StopIteration:
+                    break
                 finally:
                     reset_trace_id(token)
-                if event is _EXHAUSTED:
-                    break
                 yield event
         finally:
             # close() drives the inner generator's finally path (GeneratorExit
@@ -1108,7 +1205,8 @@ class DeerFlowClient:
             # when GC closes the generator from another Context.
             token = bind_trace_id(trace_id)
             try:
-                inner.close()
+                with bind_embedded_user(caller, owner, authenticated_user_id):
+                    inner.close()
             finally:
                 reset_trace_id(token)
 
@@ -1252,12 +1350,10 @@ class DeerFlowClient:
                 context[key] = kwargs[key]
 
         deerflow_trace_id = ensure_trace_id()
-        effective_user_id = context.get("user_id") or get_effective_user_id()
-        # Materialize the storage owner in runtime context in every auth mode.
-        # ContextVars normally propagate, but this explicit channel also
-        # survives worker/isolated-loop boundaries and matches the identity
-        # used by prompt assembly and the agent cache.
-        context["user_id"] = effective_user_id
+        # Carry the caller across worker boundaries. Anonymous storage shares a
+        # bucket with the user named "default", but their MCP catalogs differ.
+        context["user_id"] = resolve_context_owner(context)
+        effective_user_id = context["user_id"] or DEFAULT_USER_ID
         if (interaction_mode := (config.get("configurable") or {}).get("interaction_mode")) is not None:
             context["interaction_mode"] = interaction_mode
         agent, effective_model_name = self._ensure_agent(config, context=context)

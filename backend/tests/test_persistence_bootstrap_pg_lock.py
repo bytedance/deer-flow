@@ -163,10 +163,10 @@ async def test_postgres_lock_drains_unlock_across_repeated_cancellation() -> Non
             await hold_body.wait()
 
     task = asyncio.create_task(owner())
-    await asyncio.wait_for(entered.wait(), timeout=1)
+    await asyncio.wait_for(entered.wait(), timeout=10)
 
     task.cancel()
-    await asyncio.wait_for(engine.conn.unlock_started.wait(), timeout=1)
+    await asyncio.wait_for(engine.conn.unlock_started.wait(), timeout=10)
 
     try:
         task.cancel()

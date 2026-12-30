@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import json
 import os
 import sys
@@ -312,6 +313,17 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
+def _is_closed_pipe(exc: OSError) -> bool:
+    """Whether a stdout write failed because the reader has gone.
+
+    Windows can report this as ``EINVAL`` instead of raising BrokenPipeError.
+    """
+    return isinstance(exc, BrokenPipeError) or (_IS_WINDOWS and exc.errno == errno.EINVAL)
+
+
 def _silence_closed_stdout() -> None:
     """Prevent the interpreter's shutdown flush from raising on a closed pipe.
 
@@ -329,31 +341,52 @@ def _silence_closed_stdout() -> None:
 
 
 class _RunOutcome:
-    """Track the final AI message of a headless run and whether it failed.
+    """Track the final output of a headless run and whether it failed.
 
     Provider failures do not raise out of the stream: the LLM error middleware
     turns them into an AI message flagged ``deerflow_error_fallback``. That text
     is still the run's output, but a script calling ``deerflow --print`` needs a
     non-zero exit status to tell it apart from a real answer.
+
+    A turn that ends with ``ask_clarification`` ends with one or more ``tool``
+    messages carrying the formatted questions instead of AI text; those
+    questions are the run's output, joined in order and deduplicated by message
+    id.
     """
 
     def __init__(self) -> None:
+        from deerflow.agents.interaction_policy import ASK_CLARIFICATION_TOOL_NAME
         from deerflow.client import _AIMessageAccumulator
 
         self._messages = _AIMessageAccumulator()
         self._errors: dict[str, dict] = {}
+        self._clarifications: list[str] = []
+        self._clarification_ids: set[str] = set()
+        self._clarification_tool_name = ASK_CLARIFICATION_TOOL_NAME
 
     def observe(self, event: StreamEvent) -> None:
         self._messages.observe(event)
-        if event.type != "messages-tuple" or event.data.get("type") != "ai":
+        if event.type != "messages-tuple":
             return
-        msg_id = event.data.get("id") or ""
-        additional_kwargs = event.data.get("additional_kwargs") or {}
+        data = event.data
+        if data.get("type") == "tool":
+            if data.get("name") == self._clarification_tool_name and isinstance(content := data.get("content"), str):
+                msg_id = data.get("id") or data.get("tool_call_id") or ""
+                if msg_id and msg_id in self._clarification_ids:
+                    return
+                if msg_id:
+                    self._clarification_ids.add(msg_id)
+                self._clarifications.append(content)
+            return
+        if data.get("type") != "ai":
+            return
+        msg_id = data.get("id") or ""
+        additional_kwargs = data.get("additional_kwargs") or {}
         if additional_kwargs.get("deerflow_error_fallback"):
             self._errors[msg_id] = additional_kwargs
 
     def answer(self) -> str:
-        return self._messages.answer()
+        return "\n".join(self._clarifications) or self._messages.answer()
 
     def error_text(self) -> str | None:
         """One-line description when the final AI message is an error fallback."""
@@ -370,18 +403,20 @@ def _report_json_error(error_text: str) -> int:
     try:
         sys.stdout.write(_json_dumps({"type": "error", "data": {"message": error_text}}) + "\n")
         sys.stdout.flush()
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
     return 1
 
 
 def _run_print(plan: LaunchPlan) -> int:
     _replace_unencodable_stdout()
-    message = _resolve_message(plan)
-    if not message:
-        print("No message provided.", file=sys.stderr)
-        return 2
     try:
+        message = _resolve_message(plan)
+        if not message:
+            print("No message provided.", file=sys.stderr)
+            return 2
         session = _make_session()
         thread_id = session.resolve_thread(plan)
         outcome = _RunOutcome()
@@ -392,7 +427,9 @@ def _run_print(plan: LaunchPlan) -> int:
         return 1
     try:
         print(outcome.answer(), flush=True)
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
         return 1
     if (error_text := outcome.error_text()) is not None:
@@ -402,11 +439,11 @@ def _run_print(plan: LaunchPlan) -> int:
 
 
 def _run_json(plan: LaunchPlan) -> int:
-    message = _resolve_message(plan)
-    if not message:
-        print("No message provided.", file=sys.stderr)
-        return 2
     try:
+        message = _resolve_message(plan)
+        if not message:
+            print("No message provided.", file=sys.stderr)
+            return 2
         session = _make_session()
         thread_id = session.resolve_thread(plan)
         outcome = _RunOutcome()
@@ -463,13 +500,18 @@ def _threads_main(argv: Sequence[str]) -> int:
         payload = json.dumps({"thread_list": threads}, ensure_ascii=False, default=str)
         try:
             print(payload, flush=True)
-        except BrokenPipeError:
+        except OSError as exc:
+            if not _is_closed_pipe(exc):
+                raise
             _silence_closed_stdout()
             return 1
         return 0
     try:
+        _replace_unencodable_stdout()
         print(_format_thread_list(threads), flush=True)
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
         return 1
     return 0

@@ -17,7 +17,7 @@ from app.gateway.deps import (
 from deerflow.utils.thread_id import ThreadId
 
 router = APIRouter(prefix="/api/threads/{thread_id}/subagent-batches", tags=["subagent-batches"])
-_ITEM_STATUSES = {"pending", "queued", "leased", "running", "succeeded", "failed", "cancelled"}
+_ITEM_STATUSES = {"pending", "queued", "leased", "running", "succeeded", "failed", "cancelled", "outcome_unknown"}
 # A full row holds up to max_result_chars of report plus as much evidence JSON:
 # 2M characters at the config ceiling. Export loads one page into memory (and
 # decodes its JSON on the event loop) before streaming it, so keep pages small.
@@ -60,7 +60,7 @@ async def list_batch_items(
     thread_id: ThreadId,
     batch_id: str,
     request: Request,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=500),
     status: str | None = Query(None),
 ) -> list[dict]:
@@ -76,7 +76,7 @@ async def get_batch_item(
     thread_id: ThreadId,
     batch_id: str,
     request: Request,
-    position: int = Path(..., ge=0),
+    position: int = Path(..., ge=0, le=2**63 - 1),
 ) -> dict:
     _repo, user_id, _batch = await _owned_batch(request, thread_id, batch_id)
     item = await get_subagent_batch_service(request).read_browser_batch_item(

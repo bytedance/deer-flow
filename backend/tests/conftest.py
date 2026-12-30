@@ -10,7 +10,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, NonCallableMock
 
 import pytest
 
@@ -38,6 +38,18 @@ _executor_mock.MAX_CONCURRENT_SUBAGENTS = 3
 _executor_mock.get_background_task_result = MagicMock()
 
 sys.modules["deerflow.subagents.executor"] = _executor_mock
+
+
+@pytest.fixture(autouse=True)
+def _defer_terminal_cycle_collection():
+    """Keep the Gateway's periodic full ``gc.collect()`` out of unrelated tests.
+
+    It exists to bound a long-lived Gateway's heap. Here it walks every imported
+    test module after whichever run finishes ten seconds after the last pass.
+    """
+    worker = sys.modules.get("deerflow.runtime.runs.worker")
+    if worker is not None:
+        worker._TERMINAL_CYCLE_COLLECTION_INTERVAL_SECONDS = 86400.0
 
 
 @pytest.fixture
@@ -129,6 +141,54 @@ def provisioner_module():
 
 
 @pytest.fixture
+def provisioner_kubernetes(monkeypatch, provisioner_module):
+    """Exercise the real Kubernetes SDK with an offline HTTP transport."""
+    import json
+    from urllib.parse import urlsplit
+
+    import urllib3
+
+    configuration = provisioner_module.k8s_client.Configuration()
+    configuration.host = "http://kubernetes.test"
+    configuration.proxy = None
+    with provisioner_module.k8s_client.ApiClient(configuration) as api_client:
+        state = SimpleNamespace(module=provisioner_module, api_client=api_client, calls=[], dispatch=None)
+
+        def request(method, url, *, body=None, **kwargs):
+            path = urlsplit(url).path
+            payload = json.loads(body) if body else None
+            state.calls.append((method, path, payload))
+            assert state.dispatch is not None
+            status, response = state.dispatch(method, path, payload)
+            return urllib3.HTTPResponse(
+                status=status,
+                body=json.dumps(api_client.sanitize_for_serialization(response)).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+
+        monkeypatch.setattr(api_client.rest_client.pool_manager, "request", request)
+        monkeypatch.setattr(provisioner_module, "core_v1", provisioner_module.k8s_client.CoreV1Api(api_client))
+        yield state
+
+
+@pytest.fixture
+def isolated_subagent_capacity():
+    """Save, reset, and restore process-wide subagent execution capacity state."""
+    from deerflow.subagents import capacity as capacity_module
+
+    with capacity_module._state_lock:
+        saved = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
+        capacity_module._config = capacity_module.SubagentRuntimeConfig()
+        capacity_module._controller = None
+        capacity_module._controller_loop = None
+    try:
+        yield capacity_module
+    finally:
+        with capacity_module._state_lock:
+            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved
+
+
+@pytest.fixture
 def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Keep each test's extensions file and last-known-good cache together."""
     from deerflow.config.extensions_config import reset_extensions_config
@@ -154,6 +214,46 @@ def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 # contextvar is unset. The fixture sets a default test user on every
 # test; tests that explicitly want to verify behaviour *without* a user
 # context should mark themselves ``@pytest.mark.no_auto_user``.
+
+
+@pytest.fixture(autouse=True)
+def _reset_sandbox_binding_state():
+    """Clear any leaked process-wide sandbox binding or provider singleton after each test.
+
+    Runs after function-scoped ``monkeypatch`` teardown so tests that patch
+    ``_default_sandbox_provider`` restore their patch first, then any leftover
+    binding or real provider singleton is cleared cleanly.
+    """
+    try:
+        from deerflow.sandbox import sandbox_provider
+    except ImportError:
+        yield
+        return
+
+    try:
+        yield
+    finally:
+        with sandbox_provider._provider_lock:
+            provider = sandbox_provider._default_sandbox_provider
+            if sandbox_provider._active_binding_token is not None:
+                sandbox_provider._active_binding_token.rolled_back = True
+            sandbox_provider._default_sandbox_provider = None
+            sandbox_provider._default_sandbox_factory_path = None
+            sandbox_provider._default_sandbox_provider_binding = None
+            sandbox_provider._active_sandbox_binding = None
+            sandbox_provider._active_binding_token = None
+            sandbox_provider._lifecycle_generation += 1
+            sandbox_provider._state_generation += 1
+        if provider is not None:
+            from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+            discard_sandbox_lease_manager(provider)
+            reset_fn = getattr(provider, "reset", None)
+            if callable(reset_fn) and isinstance(provider, sandbox_provider.SandboxProvider) and not isinstance(provider, NonCallableMock) and type(provider).__module__.startswith("deerflow.sandbox.local"):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
 
 
 @pytest.fixture(autouse=True)
@@ -293,6 +393,28 @@ def load_document_converter():
 
     yield load
     reset_loaded_extensions()
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """A POSIX file transport standing in for a remote snapshot sandbox.
+
+    Shared by the snapshot protocol suite and the extension agent-run suite,
+    so it lives here instead of either module importing the other's fixtures
+    (which breaks collection under --import-mode=importlib).
+    """
+    import subprocess
+
+    root = tmp_path / "remote"
+    root.mkdir()
+
+    def command(script, **kwargs):
+        # The transport is replaced, not the script executed in the sandbox.
+        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return SimpleNamespace(artifact_root=str(root), execute_command=command)
 
 
 @pytest.fixture(scope="session")

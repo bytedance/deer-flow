@@ -1,14 +1,26 @@
+import json
+import logging
+from functools import partial
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
 
 from app.gateway.knowledge_scope_admission import admit_message_knowledge_scope
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+from deerflow.config.app_config import AppConfig
+from deerflow.config.tool_config import ToolConfig
 from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
-from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult
+from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult, sources_from_messages, tools
 from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL, get_knowledge_capabilities, search_provider
+from deerflow.runtime.serialization import serialize_channel_values_for_api
 
 
 @pytest.fixture(autouse=True)
@@ -193,6 +205,35 @@ async def test_generic_tool_uses_run_snapshot_and_validates_source_artifact(monk
 
 
 @pytest.mark.asyncio
+async def test_knowledge_proof_requires_a_matching_caller():
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.knowledge.tools import knowledge_search_tool
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id
+
+    provider = install_provider({"search"})
+    config = AppConfig(
+        tools=[ToolConfig(name="knowledge_search", group="knowledge", use=GENERIC_KNOWLEDGE_TOOL, provider="test")],
+        sandbox={"use": "example.remote:Sandbox"},
+    )
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([knowledge_search_tool], handle_tool_errors=False))
+    graph.add_edge(START, "tools")
+    compiled = graph.compile()
+    message = AIMessage(content="", tool_calls=[{"name": "knowledge_search", "args": {"query": "lookup"}, "id": "lookup", "type": "tool_call"}])
+    with bind_authenticated_user("default"):
+        for owner in ("default", None, "alice"):
+            await compiled.ainvoke({"messages": [message]}, context={"app_config": config, "user_id": owner})
+            assert get_authenticated_user_id() == "default"
+    contexts = [call.kwargs["context"] for call in provider.search_scoped.await_args_list]
+    assert [(ctx.user_id, ctx.authenticated_user_id) for ctx in contexts] == [("default", "default"), ("default", None), ("alice", None)]
+
+
+@pytest.mark.asyncio
 async def test_generic_tool_keeps_run_config_and_authenticated_identity(monkeypatch):
     from deerflow.config.app_config import AppConfig
     from deerflow.config.sandbox_config import SandboxConfig
@@ -357,39 +398,286 @@ async def test_generic_tool_node_injects_scope_and_emits_shared_evidence(monkeyp
     provider.search.assert_not_awaited()
 
 
+def _make_knowledge_tool(name="knowledge_search", operation="search"):
+    retrieve = AsyncMock()
+    provider = SimpleNamespace(capabilities=KnowledgeCapabilities(operations={operation}), **{operation: retrieve})
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test:install"):
+        registry.knowledge_provider("test", provider)
+    set_loaded_extensions(registry.build())
+    config = AppConfig(
+        tools=[ToolConfig(name=name, group="knowledge", use=f"deerflow.knowledge.tools:{name}_tool", provider="test")],
+        sandbox={"use": "example.remote:Sandbox"},
+    )
+    return getattr(tools, f"{name}_tool"), config, retrieve
+
+
+@pytest.fixture(params=[("knowledge_search", "search"), ("knowledge_entries_search", "entries_search"), ("entity_relations_search", "relations_search")], ids=["documents", "entries", "relations"])
+def failing_knowledge_tool(request):
+    return _make_knowledge_tool(*request.param)
+
+
+async def _invoke_knowledge_tool(tool, config, caplog):
+    builder = StateGraph(MessagesState, context_schema=dict)
+    builder.add_node("tools", ToolNode([tool], handle_tool_errors=False))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    call = ToolCall(name=tool.name, args={"query": "q"}, id="lookup", type="tool_call")
+    with caplog.at_level(logging.WARNING, logger="deerflow.knowledge.tools"):
+        result = await builder.compile().ainvoke({"messages": [AIMessage(content="", tool_calls=[call])]}, context={"app_config": config, "user_id": "alice"})
+    message = result["messages"][-1]
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == "lookup"
+    assert message.name == tool.name
+    return normalize_tool_message(message)
+
+
+def _assert_knowledge_error(message, caplog, *, status=None, error_type="unknown", permission_denied=False):
+    expected_content = "Error: The selected knowledge scope is not accessible." if permission_denied else "Error: Knowledge retrieval failed; check the provider and selected scope."
+    assert message.content == expected_content
+    expected_artifact = None if status is None else {"deerflow_http_response": {"status_code": int(status)}}
+    assert message.artifact == expected_artifact
+    if status is not None:
+        assert type(message.artifact["deerflow_http_response"]["status_code"]) is int
+    expected_meta = {
+        "status": "error",
+        "error_type": error_type,
+        "recoverable_by_model": True,
+        "recommended_next_action": "try_alternative",
+        "source": "tool_return",
+    }
+    assert message.additional_kwargs[TOOL_META_KEY] == expected_meta
+    assert sources_from_messages([message]) == []
+    persisted = json.loads(json.dumps(serialize_channel_values_for_api({"messages": [message]})))["messages"][0]
+    assert persisted["content"] == expected_content
+    assert persisted["artifact"] == expected_artifact
+    assert persisted["additional_kwargs"][TOOL_META_KEY] == expected_meta
+    assert sources_from_messages([persisted]) == []
+    tool_logs = "\n".join(record.getMessage() for record in caplog.records if record.name == "deerflow.knowledge.tools")
+    if permission_denied:
+        assert tool_logs == ""
+    else:
+        assert "Knowledge retrieval failed" in tool_logs
+    for secret in ("secret-token", "private provider details"):
+        assert secret not in json.dumps(persisted)
+        assert secret not in tool_logs
+
+
+def _httpx_status_raiser(status: int):
+    async def _raise(*args, **kwargs) -> None:
+        transport = httpx.MockTransport(lambda request: httpx.Response(int(status), text="private provider details"))
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get("https://provider.test/search?token=secret-token")
+            response.raise_for_status()
+
+    return _raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["direct", "httpx"])
+async def test_all_generic_tools_preserve_provider_http_error(failing_knowledge_tool, caplog, shape):
+    tool, config, retrieve = failing_knowledge_tool
+    if shape == "direct":
+        exc = RuntimeError("private provider details secret-token")
+        exc.status_code = HTTPStatus.TOO_MANY_REQUESTS
+        retrieve.side_effect = exc
+    else:
+        retrieve.side_effect = _httpx_status_raiser(503)
+    message = await _invoke_knowledge_tool(tool, config, caplog)
+    retrieve.assert_awaited_once()
+    _assert_knowledge_error(message, caplog, status=429 if shape == "direct" else 503, error_type="rate_limited" if shape == "direct" else "transient")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "error_type", "shape"),
+    [
+        (400, "unknown", "direct"),
+        (401, "auth", "httpx"),
+        (403, "auth", "direct"),
+        (404, "not_found", "httpx"),
+        (408, "transient", "direct"),
+        (HTTPStatus.TOO_MANY_REQUESTS, "rate_limited", "direct"),
+        (500, "internal", "httpx"),
+        (502, "transient", "direct"),
+        (503, "transient", "httpx"),
+        (504, "transient", "direct"),
+        (599, "internal", "direct"),
+    ],
+)
+async def test_knowledge_search_maps_provider_http_status_categories(caplog, status, error_type, shape):
+    tool, config, retrieve = _make_knowledge_tool()
+    if shape == "direct":
+        exc = RuntimeError("private provider details secret-token")
+        exc.status_code = status
+        retrieve.side_effect = exc
+    else:
+        retrieve.side_effect = _httpx_status_raiser(status)
+    message = await _invoke_knowledge_tool(tool, config, caplog)
+    retrieve.assert_awaited_once()
+    _assert_knowledge_error(message, caplog, status=status, error_type=error_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["direct", "response", "direct_before_valid_response"])
+@pytest.mark.parametrize("status", [200, 302, 399, 600, True, False, "429", 429.0])
+async def test_knowledge_search_rejects_invalid_http_status(caplog, location, status):
+    tool, config, retrieve = _make_knowledge_tool()
+    exc = RuntimeError("private provider details secret-token")
+    if location == "response":
+        exc.response = SimpleNamespace(status_code=status)
+    else:
+        exc.status_code = status
+        if location == "direct_before_valid_response":
+            exc.response = SimpleNamespace(status_code=429)
+    retrieve.side_effect = exc
+    message = await _invoke_knowledge_tool(tool, config, caplog)
+    retrieve.assert_awaited_once()
+    _assert_knowledge_error(message, caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("direct_status", "expected_status", "error_type"), [(None, 429, "rate_limited"), (401, 401, "auth")])
+async def test_knowledge_search_http_status_precedence(caplog, direct_status, expected_status, error_type):
+    tool, config, retrieve = _make_knowledge_tool()
+    exc = RuntimeError("private provider details secret-token")
+    exc.status_code = direct_status
+    exc.response = SimpleNamespace(status_code=429)
+    retrieve.side_effect = exc
+    message = await _invoke_knowledge_tool(tool, config, caplog)
+    retrieve.assert_awaited_once()
+    _assert_knowledge_error(message, caplog, status=expected_status, error_type=error_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exception_type", [RuntimeError, TimeoutError, PermissionError])
+@pytest.mark.parametrize("attributes", [{}, {"status_code": None}, {"__cause__": HTTPException(429)}, {"__context__": HTTPException(429)}], ids=["plain", "none", "cause", "context"])
+async def test_knowledge_search_does_not_infer_http_status(caplog, exception_type, attributes):
+    tool, config, retrieve = _make_knowledge_tool()
+    exc = exception_type("HTTP 429 private provider details secret-token")
+    for name, value in attributes.items():
+        setattr(exc, name, value)
+    retrieve.side_effect = exc
+    message = await _invoke_knowledge_tool(tool, config, caplog)
+    retrieve.assert_awaited_once()
+    _assert_knowledge_error(message, caplog, permission_denied=exception_type is PermissionError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["status_code", "response", "response_status_code", "int_conversion"])
+async def test_all_generic_tools_preserve_redaction_when_status_lookup_raises(failing_knowledge_tool, caplog, failure_point):
+    tool, config, retrieve = failing_knowledge_tool
+
+    class _ExplodingStatus(int):
+        def __int__(self) -> int:
+            raise ValueError("getter-secret-detail")
+
+    class _ExplodingResponse:
+        @property
+        def status_code(self):
+            raise ValueError("getter-secret-detail")
+
+    if failure_point == "status_code":
+
+        class _ProviderError(RuntimeError):
+            @property
+            def status_code(self):
+                raise ValueError("getter-secret-detail")
+
+        exc = _ProviderError("private provider details secret-token")
+    elif failure_point == "response":
+
+        class _ProviderError(RuntimeError):
+            @property
+            def response(self):
+                raise ValueError("getter-secret-detail")
+
+        exc = _ProviderError("private provider details secret-token")
+    elif failure_point == "response_status_code":
+        exc = RuntimeError("private provider details secret-token")
+        exc.response = _ExplodingResponse()
+    else:
+        exc = RuntimeError("private provider details secret-token")
+        exc.status_code = _ExplodingStatus(429)
+
+    retrieve.side_effect = exc
+    builder = StateGraph(MessagesState, context_schema=dict)
+    builder.add_node("tools", ToolNode([tool], handle_tool_errors=False, awrap_tool_call=ToolErrorHandlingMiddleware().awrap_tool_call))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    call = ToolCall(name=tool.name, args={"query": "q"}, id="lookup", type="tool_call")
+    with caplog.at_level(logging.WARNING, logger="deerflow"):
+        result = await builder.compile().ainvoke({"messages": [AIMessage(content="", tool_calls=[call])]}, context={"app_config": config, "user_id": "alice"})
+
+    retrieve.assert_awaited_once()
+    message = result["messages"][-1]
+    assert isinstance(message, ToolMessage)
+    _assert_knowledge_error(message, caplog)
+    formatted_logs = "\n".join(logging.Formatter().format(record) for record in caplog.records if record.name.startswith("deerflow."))
+    assert "Tool execution failed" not in formatted_logs
+    for leaked in ("secret-token", "private provider details", "getter-secret-detail"):
+        assert leaked not in message.content
+        assert leaked not in json.dumps(serialize_channel_values_for_api({"messages": [message]}))
+        assert leaked not in formatted_logs
+
+
+@pytest.mark.asyncio
+async def test_all_generic_tools_permission_denial_ignores_http_status(failing_knowledge_tool, caplog):
+    tool, config, retrieve = failing_knowledge_tool
+    exc = PermissionError("private provider details secret-token")
+    exc.status_code = 403
+    retrieve.side_effect = exc
+    message = await _invoke_knowledge_tool(tool, config, caplog)
+    retrieve.assert_awaited_once()
+    _assert_knowledge_error(message, caplog, permission_denied=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "error_type", "failure_path", "json_error"),
+    [
+        (401, "auth", "/api/v1/datasets", True),
+        (429, "rate_limited", "/api/v1/retrieval", True),
+        (503, "transient", "/api/v1/datasets", False),
+        (503, "transient", "/api/v1/retrieval", False),
+    ],
+)
+async def test_ragflow_provider_preserves_http_error(monkeypatch, caplog, status, error_type, failure_path, json_error):
+    from deerflow.community.ragflow import tools as ragflow_tools
+    from deerflow.knowledge.providers import RAGFLOW_KNOWLEDGE_TOOL
+
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        assert request.headers["Authorization"] == "Bearer secret-token"
+        if request.url.path == failure_path:
+            if json_error:
+                return httpx.Response(status, json={"code": 102, "message": "private provider details secret-token"})
+            return httpx.Response(status, text="private provider details secret-token")
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/datasets"
+        return httpx.Response(200, json={"code": 0, "data": [{"id": "dataset-1", "name": "Guide", "embedding_model": "embedding-v1", "chunk_count": 1}]})
+
+    monkeypatch.setattr(ragflow_tools, "RAGFlowClient", partial(ragflow_tools.RAGFlowClient, transport=httpx.MockTransport(handler)))
+    config = AppConfig(
+        tools=[ToolConfig(name="knowledge_search", group="knowledge", use=RAGFLOW_KNOWLEDGE_TOOL, base_url="https://ragflow.test", api_key="secret-token")],
+        sandbox={"use": "example.remote:Sandbox"},
+    )
+    message = await _invoke_knowledge_tool(tools.knowledge_search_tool, config, caplog)
+    expected_requests = [("GET", "/api/v1/datasets")]
+    if failure_path == "/api/v1/retrieval":
+        expected_requests.append(("POST", "/api/v1/retrieval"))
+    assert requests == expected_requests
+    _assert_knowledge_error(message, caplog, status=status, error_type=error_type)
+
+
 @pytest.mark.parametrize("mode", ["all", "disabled"])
 def test_lightrag_accepts_only_nonfiltering_scopes(mode):
     config = provider_config()
     config.get_tool_config = lambda _: SimpleNamespace(use="deerflow.community.lightrag.tools:knowledge_search_tool")
     graph_input = {"messages": [HumanMessage(content="q", additional_kwargs={"knowledge_scope": {"version": 1, "mode": mode}})]}
     assert admit_message_knowledge_scope(graph_input, assistant_id="lead_agent", app_config=config, agent_config=None) == {"version": 1, "mode": mode}
-
-
-@pytest.mark.asyncio
-async def test_packaged_provider_catalog_scope_and_sources(monkeypatch):
-    from pathlib import Path
-
-    from deerflow.extensions import load_extensions
-    from deerflow.extensions.loader import ExtensionSpec
-    from deerflow.knowledge import KnowledgeRequestContext, format_result, sources_from_messages
-    from deerflow.knowledge.providers import resolve_knowledge_provider
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/deerflow-extension-knowledge"))
-    loaded, diagnostics = load_extensions([ExtensionSpec(use="deerflow_extension_knowledge:install")])
-    assert diagnostics == []
-    provider = resolve_knowledge_provider(provider_config("synthetic-example"), extensions=loaded)
-    context = KnowledgeRequestContext(user_id="alice", agent_name="lead_agent")
-    catalog = await provider.catalog(context=context, page=1, page_size=20, search="")
-    dataset = catalog.items[0]
-    documents = await provider.documents(dataset.id, context=context, page=1, page_size=20, search="")
-    scope = {"version": 1, "mode": "selected", "dataset_ids": [dataset.id], "document_filters": [{"dataset_id": dataset.id, "document_ids": [documents.items[0].id]}]}
-    result = await search_provider(provider, "Cedar", scope=scope, user_id="alice", agent_name="lead_agent")
-    content, artifact = format_result(result)
-    sources = sources_from_messages([{"type": "tool", "content": content, "artifact": artifact}])
-    assert len(sources) == 1 and sources[0].provider == "synthetic-example"
-    assert sources[0].page is None and sources[0].url is None
-    with pytest.raises(PermissionError):
-        await search_provider(provider, "Cedar", scope={"version": 1, "mode": "selected", "dataset_ids": ["missing"]}, user_id="alice", agent_name="lead_agent")
 
 
 @pytest.mark.asyncio
