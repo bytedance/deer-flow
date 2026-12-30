@@ -21,6 +21,7 @@ from pydantic import Field, ValidationError
 
 from deerflow.agents.assembly_descriptor import describe_middleware
 from deerflow.agents.memory.summarization_hook import memory_flush_hook
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, DynamicContextMiddleware, is_dynamic_context_reminder
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummarizationEvent, SummaryGenerationError, create_summarization_middleware
 from deerflow.agents.thread_state import ThreadState
@@ -1993,7 +1994,7 @@ def test_factory_fraction_trigger_degrades_against_profileless_run_model_not_pro
 
     assert middleware is not None
     assert middleware.model is run_model
-    assert middleware.trigger is None
+    assert middleware.trigger == [("tokens", 32_000)]  # not 80% of the summary model's window
     assert "run model" in caplog.text
 
     # Manual compaction remains available and still uses the explicit summary model.
@@ -2006,25 +2007,88 @@ def test_factory_fraction_trigger_degrades_against_profileless_run_model_not_pro
     assert result.summary_text == "from-summary-model"
 
 
-def test_factory_fraction_only_trigger_degrades_to_manual_compaction_only(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:
-    """#3103 mechanism (b): a fraction trigger whose anchor exposes no usable profile
-    must not raise out of ``create_summarization_middleware`` (which used to fail the
-    whole agent build). With no absolute clause to keep, the middleware still
-    constructs as never-firing so manual compaction (/compact, force=True, never
-    consults trigger clauses) keeps working; the warning names the config fix."""
-    fake_model = _profileless_anchor_stub()
-    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: fake_model)
-    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8)})
+def _user_turn(tokens: int) -> dict:
+    return {"messages": [*_messages(), HumanMessage(content="x" * 4 * tokens)]}
+
+
+def _fraction_trigger_config(*, window: int | None, max_tokens: int | None, max_trigger_tokens: int | None):
+    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8), "max_trigger_tokens": max_trigger_tokens})
+    cfg.models[0].context_window = window
+    cfg.models[0].max_tokens = max_tokens
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "window, max_tokens, max_trigger_tokens, fires_at",
+    [
+        (200_000, None, 160_000, 144_000),  # 80% of the window less 10% for the answer
+        (128_000, 32_768, 160_000, 76_185),  # ... less the output cap, when the model declares one
+        (1_000_000, None, 160_000, 160_000),  # a very large window: the limit comes first
+        (128_000, 32_768, None, 102_400),  # no limit: 80% of the whole window
+        (32_768, 8_192, 160_000, 19_660),  # ... also in a small window
+        (128_000, 112_000, 160_000, 32_000),  # the system prompt and the tools could fill the rest alone
+        (None, None, 160_000, 32_000),  # unknown (#3103): a count that suits small windows
+        (None, None, 20_000, 20_000),  # ... and never above the limit
+    ],
+)
+def test_factory_fraction_trigger_follows_the_window_of_the_run_model(monkeypatch, caplog: pytest.LogCaptureFixture, window, max_tokens, max_trigger_tokens, fires_at) -> None:
+    model = _StaticChatModel(text="summary", profile={"max_input_tokens": window} if window else None)
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    cfg = _fraction_trigger_config(window=window, max_tokens=max_tokens, max_trigger_tokens=max_trigger_tokens)
 
     with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.summarization_middleware"):
         middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0", keep=("messages", 2))
 
-    assert middleware is not None  # degraded, not raised — and not disabled either
-    assert "context_window" in caplog.text  # the warning names the fix
-    assert "Manual compaction" in caplog.text  # and says manual /compact still works
-    result = middleware.compact_state({"messages": _messages()}, _runtime(), force=True)
-    assert result is not None  # forced compaction never consults trigger clauses
-    assert result.summary_text == "summary"
+    assert middleware.before_model(_user_turn(fires_at - 200), _runtime()) is None
+    assert middleware.before_model(_user_turn(fires_at + 200), _runtime())["summary_text"] == "summary"
+    assert ("context_window" in caplog.text) == (window is None)  # the warning names the fix
+
+
+@pytest.mark.parametrize(
+    "window, max_tokens, prompt_tokens",
+    [
+        (128_000, 32_768, 1_000),
+        (128_000, 32_768, 17_000),  # the guard counts the system prompt, the trigger does not
+        (128_000, 65_536, 12_000),
+        (200_000, 64_000, 17_000),
+        (32_768, 8_192, 3_000),
+    ],
+)
+def test_history_is_summarized_before_the_request_guard_drops_it(monkeypatch, window, max_tokens, prompt_tokens) -> None:
+    class _RecordingModel(_StaticChatModel):
+        seen: list = Field(default_factory=list)
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.seen.append(messages)
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    summary_model = _StaticChatModel(text="summary", profile={"max_input_tokens": window})
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: summary_model)
+    cfg = _fraction_trigger_config(window=window, max_tokens=max_tokens, max_trigger_tokens=160_000)
+    middleware = [create_summarization_middleware(app_config=cfg, run_model_name="models0", keep=("messages", 2)), ContextBudgetMiddleware.from_model_config(cfg.models[0])]
+
+    summarized = []
+    for tokens in range(window // 4, window, window // 25):
+        model = _RecordingModel()
+        graph = create_agent(model, middleware=middleware, state_schema=ThreadState, system_prompt="p" * 4 * prompt_tokens)
+        history = [kind(content="x" * 4 * (tokens // 10)) for _ in range(5) for kind in (HumanMessage, AIMessage)]
+        state = graph.invoke({"messages": [*history, HumanMessage(content="next question")]})
+
+        summarized.append(state.get("summary_text") == "summary")
+        if not summarized[-1]:
+            assert len(model.seen[0]) == 1 + len(history) + 1, f"history dropped without a summary at {tokens} tokens"
+    assert not summarized[0] and summarized[-1]
+
+
+def test_factory_max_trigger_tokens_leaves_other_triggers_alone(monkeypatch) -> None:
+    model = _StaticChatModel(profile={"max_input_tokens": 1_000_000})
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": ContextSize(type="tokens", value=5_000), "max_trigger_tokens": 1_000})
+
+    middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0", keep=("messages", 2))
+
+    assert middleware.before_model(_user_turn(4_000), _runtime()) is None
+    assert middleware.before_model(_user_turn(6_000), _runtime()) is not None
 
 
 def test_factory_drops_only_fraction_clauses_and_keeps_absolute_ones(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -2144,7 +2208,7 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
     """Pins the two halves of the fix together without monkeypatching
     ``create_chat_model``: a ``context_window``-declared model gets a profile from
     the real model factory, the fraction clause survives
-    ``_drop_unusable_fraction_clauses``, and the middleware constructs with the
+    ``_resolve_fraction_clauses``, and the middleware constructs with the
     trigger intact. The middleware-side tests stub the factory and the
     factory-side tests stop at captured kwargs — this is the automated pin of the
     shipped contract (the manual E2E in the PR body was the only wiring proof)."""
@@ -2160,11 +2224,12 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
         supports_reasoning_effort=False,
         supports_vision=False,
         context_window=65_536,
+        max_tokens="32768",  # as $VAR and a quoted number arrive
     )
     cfg = AppConfig(
         models=[model],
         sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
-        summarization=SummarizationConfig(enabled=True, trigger=ContextSize(type="fraction", value=0.8)),
+        summarization=SummarizationConfig(enabled=True, trigger=ContextSize(type="fraction", value=0.8), max_trigger_tokens=160_000),
         memory=MemoryConfig(enabled=False),
     )
 
@@ -2172,6 +2237,7 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
 
     assert middleware is not None  # on main this raises: no profile without the factory translation
     assert middleware.model.profile == {"max_input_tokens": 65_536}
+    assert middleware.trigger == [("fraction", 0.8), ("tokens", 26_214)]  # 80% of the half that the answer leaves
 
 
 class _RaisingTextResponse:

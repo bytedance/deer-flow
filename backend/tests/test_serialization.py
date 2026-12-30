@@ -588,3 +588,20 @@ def test_serialize_values_mode_strips_base64_from_hidden_messages():
     assert len(result["messages"]) == 1
     assert "data:image/png;base64" not in json.dumps(result)
     assert result["messages"][0]["content"] == [{"type": "text", "text": "context"}]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_approval_changes_stay_in_checkpoint_only(raw):
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
+    from deerflow.runtime.serialization import serialize, serialize_channel_values_for_api
+
+    edit = {"changes": [{"path": ["recipient"], "value": "b@example.org"}], "omitted": False}
+    msg = ToolMessage(content="OK", tool_call_id="c", additional_kwargs={APPROVED_ARGS_KEY: edit, "keep": 1})
+    item = msg.model_dump() if raw else msg
+    state = {"messages": [item]}
+    for output in (serialize_channel_values_for_api(state)["messages"][0], serialize((item, {}), mode="messages")[0], serialize({"tools": state}, mode="updates")["tools"]["messages"][0]):
+        assert output["additional_kwargs"] == {"keep": 1}
+    assert msg.additional_kwargs[APPROVED_ARGS_KEY] == edit
+    assert serialize_channel_values_for_api(state | {"custom": {APPROVED_ARGS_KEY: 1}})["custom"] == {APPROVED_ARGS_KEY: 1}
