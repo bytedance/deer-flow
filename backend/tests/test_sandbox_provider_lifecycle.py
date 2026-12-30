@@ -859,18 +859,23 @@ def test_shutdown_unadopted_binding_restores_state_when_reset_only_provider_rais
 @pytest.mark.parametrize(
     ("url_a", "url_b", "same"),
     [
-        ("REDIS://User:Pass@REDIS.Example:06379/0/?b=2&a=1", "redis://User:Pass@redis.example/0?a=1&b=2", True),
-        ("redis://[::1]:6379", "redis://[::1]/0", True),
+        ("redis://User:Pass@REDIS.Example:06379/0/?b=2&a=1", "redis://User:Pass@redis.example/0?a=1&b=2", True),
+        ("redis://[0:0:0:0:0:0:0:1]:6379/1/", "redis://[::1]/1", True),
+        ("REDIS://redis.example:6379/0", "redis://redis.example:6379/0", False),
         ("redis://user:Pass@redis.example:6380/0", "redis://user:pass@redis.example:6380/0", False),
         ("redis://redis.example:6380/0", "redis://redis.example:6379/0", False),
+        ("redis://redis.example:6379/0?db=1&db=2", "redis://redis.example:6379/0?db=2&db=1", False),
     ],
 )
 def test_ownership_normalization_handles_equivalent_redis_urls_and_cluster_nodes(url_a, url_b, same):
     from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import validate_cluster_redis_url
 
     norm_a = sandbox_provider._normalize_redis_url_for_comparison(url_a)
     norm_b = sandbox_provider._normalize_redis_url_for_comparison(url_b)
     assert (norm_a == norm_b) is same
+    with pytest.raises(ValueError, match="redis:// or rediss://"):
+        validate_cluster_redis_url("REDIS://seed.example:6379/0")
 
     cfg_a = AppConfig(
         sandbox={
@@ -889,7 +894,7 @@ def test_ownership_normalization_handles_equivalent_redis_urls_and_cluster_nodes
             "ownership": {
                 "type": "redis",
                 "redis_mode": "cluster",
-                "redis_url": "REDIS://SEED.EXAMPLE:06379",
+                "redis_url": "redis://SEED.EXAMPLE:06379",
                 "redis_cluster_nodes": ["[::1]:6380", "nodeb.example:6379"],
             },
         }

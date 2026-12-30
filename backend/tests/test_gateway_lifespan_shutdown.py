@@ -2399,7 +2399,7 @@ async def test_lifespan_rejects_inferred_redis_ownership_mismatch_preserving_cli
     for provider_id in ("e2b", "vefaas"):
         sandbox_provider.reset_sandbox_provider()
         mem_cfg = AppConfig(sandbox={"use": provider_id}, stream_bridge={"type": "memory"})
-        redis_cfg = AppConfig(sandbox={"use": provider_id}, stream_bridge={"type": "redis", "redis_url": "REDIS://REDIS.Example:6379"})
+        redis_cfg = AppConfig(sandbox={"use": provider_id}, stream_bridge={"type": "redis", "redis_url": "redis://REDIS.Example:6379"})
         redis_db0_cfg = AppConfig(sandbox={"use": provider_id}, stream_bridge={"type": "redis", "redis_url": "redis://redis.example/0"})
         sandbox_provider._bind_sandbox_config_with_ownership(mem_cfg.sandbox, app_config=mem_cfg)
         with pytest.raises(SandboxConfigBindingError, match="effective sandbox ownership"):

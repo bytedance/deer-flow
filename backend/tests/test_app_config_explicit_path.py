@@ -1307,3 +1307,193 @@ def test_aio_binding_reuse_rejects_mismatched_skills_container_path(
         DeerFlowClient(config_path=str(local_two))
     assert app_config_module._app_config is not None
     assert app_config_module._app_config.skills.container_path == "/mnt/one"
+
+
+def test_lazy_aio_provider_pins_resolved_ownership_across_env_changes(
+    isolated_project: Path,
+    isolated_subagent_capacity,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing ownership env vars between binding and lazy construction must not change the ownership store the provider constructs."""
+    from unittest.mock import MagicMock
+
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    aio_mod = _stub_aio_backend(monkeypatch)
+    cfg = isolated_project / "aio.yaml"
+    _write_config(cfg, model_name="aio-model", sandbox={"use": "aio", "idle_timeout": 0})
+
+    # 1. Bind with DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL set, then clear the env var before first lookup.
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", "redis://127.0.0.1:6379/2")
+    DeerFlowClient(config_path=str(cfg))
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", raising=False)
+
+    constructed_configs: list[object] = []
+    fake_redis_store = MagicMock(supports_cross_process=True, close=MagicMock())
+
+    def fake_make_store(ownership_cfg, *, owner_id=None):
+        constructed_configs.append(ownership_cfg)
+        return fake_redis_store
+
+    monkeypatch.setattr(aio_mod, "make_sandbox_ownership_store", fake_make_store)
+    try:
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert len(constructed_configs) == 1
+        assert constructed_configs[0].type == "redis"
+        assert constructed_configs[0].redis_url == "redis://127.0.0.1:6379/2"
+        assert provider._ownership is fake_redis_store
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # 2. Reverse: bind with env unset (memory), then set the env var before first lookup.
+    constructed_configs.clear()
+    DeerFlowClient(config_path=str(cfg))
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", "redis://127.0.0.1:6379/2")
+    try:
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert len(constructed_configs) == 1
+        assert constructed_configs[0].type == "memory"
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # 3. Unbound cold start: if env is cleared during resolve_class() before cls(**kwargs),
+    # construction still uses the pinned ownership snapshot from unbound_token.
+    constructed_configs.clear()
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", "redis://127.0.0.1:6379/2")
+    reload_app_config(str(cfg))
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+    real_resolve_class = sandbox_provider_module.resolve_class
+
+    def clear_env_on_resolve(path, base_cls):
+        monkeypatch.delenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", raising=False)
+        return real_resolve_class(path, base_cls)
+
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", clear_env_on_resolve)
+    try:
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert len(constructed_configs) == 1
+        assert constructed_configs[0].type == "redis"
+        assert constructed_configs[0].redis_url == "redis://127.0.0.1:6379/2"
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+    # 4. Stream-bridge-inferred Redis ownership also pins its resolved default/URL across later env edits.
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", real_resolve_class)
+    constructed_configs.clear()
+    bridge_cfg = isolated_project / "aio-bridge.yaml"
+    _write_config(bridge_cfg, model_name="bridge-model", sandbox={"use": "aio", "idle_timeout": 0}, stream_bridge={"type": "redis"})
+    DeerFlowClient(config_path=str(bridge_cfg))
+    monkeypatch.setenv("REDIS_URL", "redis://other-host:6379/9")
+    try:
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, aio_mod.AioSandboxProvider)
+        assert len(constructed_configs) == 1
+        assert constructed_configs[0].type == "redis"
+        assert constructed_configs[0].redis_url == "redis://localhost:6379/0"
+    finally:
+        sandbox_provider_module.shutdown_sandbox_provider()
+
+
+def test_explicit_equivalent_redis_ownership_reuses_binding_and_rejects_different_db(
+    isolated_project: Path,
+    isolated_subagent_capacity,
+) -> None:
+    """Equivalent explicit Redis URLs and reordered cluster seeds must reuse the active binding, while a different DB rejects."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError, check_sandbox_config_compatible
+
+    cfg_full = isolated_project / "aio-redis-full.yaml"
+    cfg_short = isolated_project / "aio-redis-short.yaml"
+    cfg_db1 = isolated_project / "aio-redis-db1.yaml"
+    _write_config(
+        cfg_full,
+        model_name="m-full",
+        sandbox={"use": "aio", "ownership": {"type": "redis", "redis_url": "redis://seed.example:6379/0"}},
+    )
+    _write_config(
+        cfg_short,
+        model_name="m-short",
+        sandbox={"use": "aio", "ownership": {"type": "redis", "redis_url": "redis://seed.example"}},
+    )
+    _write_config(
+        cfg_db1,
+        model_name="m-db1",
+        sandbox={"use": "aio", "ownership": {"type": "redis", "redis_url": "redis://seed.example:6379/1"}},
+    )
+
+    DeerFlowClient(config_path=str(cfg_full))
+    binding = sandbox_provider_module.get_active_sandbox_binding()
+    assert binding is not None
+
+    # Equivalent explicit URL spelling reuses the active binding through both DeerFlowClient and check_sandbox_config_compatible.
+    client_short = DeerFlowClient(config_path=str(cfg_short))
+    assert sandbox_provider_module.get_active_sandbox_binding() is binding
+    check_sandbox_config_compatible(client_short._app_config.sandbox, app_config=client_short._app_config)
+
+    # Different Redis database (/1 vs /0) must be rejected without mutating active binding or cached config.
+    db1_sandbox = {"use": "aio", "ownership": {"type": "redis", "redis_url": "redis://seed.example:6379/1"}}
+    with pytest.raises(SandboxConfigBindingError, match="Sandbox configuration conflict"):
+        check_sandbox_config_compatible(db1_sandbox)
+    with pytest.raises(SandboxConfigBindingError, match="Sandbox configuration conflict"):
+        DeerFlowClient(config_path=str(cfg_db1))
+    assert sandbox_provider_module.get_active_sandbox_binding() is binding
+    assert app_config_module._app_config is not None
+    assert app_config_module._app_config.sandbox.ownership is not None
+    assert app_config_module._app_config.sandbox.ownership.redis_url == "redis://seed.example"
+
+    # Reordered Redis Cluster seeds with equivalent IPv6 / case spellings also reuse cleanly.
+    sandbox_provider_module.reset_sandbox_provider()
+    cfg_cluster_a = isolated_project / "aio-cluster-a.yaml"
+    cfg_cluster_b = isolated_project / "aio-cluster-b.yaml"
+    cfg_cluster_diff = isolated_project / "aio-cluster-diff.yaml"
+    _write_config(
+        cfg_cluster_a,
+        model_name="mc-a",
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "redis://seed.example:6379/0",
+                "redis_cluster_nodes": ["NodeB.Example:6379", "[0:0:0:0:0:0:0:1]:6380"],
+            },
+        },
+    )
+    _write_config(
+        cfg_cluster_b,
+        model_name="mc-b",
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "redis://SEED.EXAMPLE",
+                "redis_cluster_nodes": ["[::1]:6380", "nodeb.example:6379"],
+            },
+        },
+    )
+    _write_config(
+        cfg_cluster_diff,
+        model_name="mc-diff",
+        sandbox={
+            "use": "aio",
+            "ownership": {
+                "type": "redis",
+                "redis_mode": "cluster",
+                "redis_url": "redis://seed.example:6379/0",
+                "redis_cluster_nodes": ["[::1]:6381", "nodeb.example:6379"],
+            },
+        },
+    )
+
+    DeerFlowClient(config_path=str(cfg_cluster_a))
+    cluster_binding = sandbox_provider_module.get_active_sandbox_binding()
+    assert cluster_binding is not None
+    DeerFlowClient(config_path=str(cfg_cluster_b))
+    assert sandbox_provider_module.get_active_sandbox_binding() is cluster_binding
+    with pytest.raises(SandboxConfigBindingError):
+        DeerFlowClient(config_path=str(cfg_cluster_diff))
+    assert sandbox_provider_module.get_active_sandbox_binding() is cluster_binding

@@ -15,9 +15,11 @@ from deerflow.sandbox.catalog import SandboxProviderDescriptor, resolve_sandbox_
 from deerflow.sandbox.config_validation import (
     EffectiveSandboxBindingSpec,
     SandboxConfigValidationError,
+    _canonicalize_cluster_nodes,
     _dump_basemodel_preserving_secrets,
     _extract_object_attrs,
     _is_mock_object,
+    _normalize_redis_url_for_comparison,
     resolve_and_validate_sandbox_config,
 )
 from deerflow.sandbox.exceptions import SandboxRuntimeError
@@ -493,15 +495,22 @@ def _extract_normalized_skills_container_path(app_config: Any | None) -> str | N
     return raw_path.rstrip("/") or None
 
 
-def _extract_effective_ownership_key(
+def _resolve_effective_ownership(
     sandbox_config: Any,
     app_config: Any | None,
     *,
     require_context: bool = False,
-) -> tuple[Any, ...] | None:
-    """Compute a comparable key for effective ownership (including stream_bridge inference)."""
+) -> tuple[Any, tuple[Any, ...]] | None:
+    """Resolve ownership once, returning ``(pinned_ownership_config, comparable_key)``.
+
+    Both the comparison key and the private lazy-construction snapshot use this
+    same resolved ``SandboxOwnershipConfig`` (with concrete ``redis_url`` filled
+    in when resolved; cluster mode with no configured seed URL leaves
+    ``redis_url=None``), so later environment-variable mutations cannot make
+    lazy provider construction diverge from the active binding.
+    """
     from deerflow.config.app_config import AppConfig
-    from deerflow.config.sandbox_config import SandboxOwnershipConfig, parse_cluster_node
+    from deerflow.config.sandbox_config import SandboxOwnershipConfig
     from deerflow.config.stream_bridge_config import StreamBridgeConfig
     from deerflow.sandbox.ownership.factory import resolve_ownership_config
 
@@ -535,55 +544,33 @@ def _extract_effective_ownership_key(
 
     resolved = resolve_ownership_config(ownership_cfg, stream_bridge=stream_bridge_cfg)
     effective_redis_url: str | None = None
+    pinned_ownership = resolved
     if resolved.type == "redis":
         raw_url = resolved.redis_url or os.getenv(_ENV_OWNERSHIP_REDIS_URL) or os.getenv(_ENV_STREAM_BRIDGE_REDIS_URL) or os.getenv("REDIS_URL") or (None if resolved.redis_mode == "cluster" else "redis://localhost:6379/0")
+        pinned_ownership = resolved.model_copy(update={"redis_url": raw_url})
         effective_redis_url = _normalize_redis_url_for_comparison(raw_url)
 
-    normalized_cluster_nodes: list[tuple[str, int] | str] = []
-    for node in resolved.redis_cluster_nodes:
-        try:
-            host, port = parse_cluster_node(node)
-            normalized_cluster_nodes.append((host.lower(), port))
-        except ValueError:
-            normalized_cluster_nodes.append(node.lower())
-
-    return (
+    key = (
         resolved.type,
         effective_redis_url,
         resolved.redis_mode,
-        tuple(sorted(normalized_cluster_nodes, key=str)),
+        tuple(_canonicalize_cluster_nodes(resolved.redis_cluster_nodes)),
         resolved.renewal_interval_seconds,
         resolved.ttl_multiplier,
         resolved.key_prefix,
     )
+    return pinned_ownership, key
 
 
-def _normalize_redis_url_for_comparison(raw_url: str | None) -> str | None:
-    """Canonicalize semantically equivalent Redis URLs (scheme/host case, port, ``/0``, query order)."""
-    if raw_url is None:
-        return None
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-    try:
-        parts = urlsplit(raw_url)
-    except ValueError:
-        return raw_url
-    scheme = parts.scheme.lower()
-    if scheme not in {"redis", "rediss"} or not parts.hostname:
-        return raw_url
-    # Preserve credentials verbatim while normalizing host case and numeric/default port 6379.
-    userinfo, sep, hostport = parts.netloc.rpartition("@")
-    host, colon, raw_port = hostport.rpartition(":") if ":" in hostport and not hostport.endswith("]") else (hostport, "", "")
-    if raw_port.isdigit():
-        port_num = int(raw_port)
-        normalized_port = "" if port_num == 6379 else f":{port_num}"
-    else:
-        normalized_port = f"{colon}{raw_port}"
-    netloc = f"{userinfo}{sep}{host.lower()}{normalized_port}"
-    stripped_path = parts.path.rstrip("/")
-    path = "/0" if stripped_path in {"", "/0"} else parts.path
-    query = urlencode(sorted(parse_qsl(parts.query, keep_blank_values=True))) if parts.query else ""
-    return urlunsplit((scheme, netloc, path, query, parts.fragment))
+def _extract_effective_ownership_key(
+    sandbox_config: Any,
+    app_config: Any | None,
+    *,
+    require_context: bool = False,
+) -> tuple[Any, ...] | None:
+    """Compute a comparable key for effective ownership (including stream_bridge inference)."""
+    resolved_pair = _resolve_effective_ownership(sandbox_config, app_config, require_context=require_context)
+    return resolved_pair[1] if resolved_pair is not None else None
 
 
 def _parse_aio_max_shell_sessions(raw: Any) -> int:
@@ -629,7 +616,14 @@ def _make_binding_token(
         if candidate.provider_id == "aio":
             aio_enforced = _compute_aio_enforced_shell_sessions(effective_sandbox, app_config_snapshot)
         if candidate.provider_id in _OWNERSHIP_PINNING_PROVIDERS:
-            effective_ownership = _extract_effective_ownership_key(effective_sandbox, app_config_snapshot)
+            resolved_pair = _resolve_effective_ownership(effective_sandbox, app_config_snapshot)
+            if resolved_pair is not None:
+                pinned_ownership, effective_ownership = resolved_pair
+                if sandbox_config_snapshot is not None:
+                    sandbox_config_snapshot = sandbox_config_snapshot.model_copy(update={"ownership": pinned_ownership})
+                if app_config_snapshot is not None:
+                    updated_sandbox = sandbox_config_snapshot or app_config_snapshot.sandbox.model_copy(update={"ownership": pinned_ownership})
+                    app_config_snapshot = app_config_snapshot.model_copy(update={"sandbox": updated_sandbox})
         if candidate.provider_id in _SKILLS_PATH_PINNING_PROVIDERS:
             skills_path = _extract_normalized_skills_container_path(app_config_snapshot)
     return _BindingToken(
@@ -1139,7 +1133,7 @@ def _get_sandbox_provider_internal(*, mark_borrowed: bool, **kwargs) -> SandboxP
                 app_config_snapshot=unbound_app_snapshot,
                 sandbox_config_snapshot=unbound_sandbox_snapshot,
             )
-            construction_app_config = unbound_app_snapshot
+            construction_app_config = _build_bound_construction_app_config(unbound_token)
         factory_path = target_spec.factory_path
         cls = resolve_class(factory_path, SandboxProvider)
         if construction_app_config is not None:
