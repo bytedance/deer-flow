@@ -1140,6 +1140,11 @@
       } else {
         html += (metadata.runs_per_configuration || "?") + " runs per configuration";
       }
+      const skipped = Object.entries(metadata.skipped_runs_by_configuration || {});
+      if (skipped.length) {
+        const breakdown = skipped.map(([config, count]) => config + "=" + count).join(", ");
+        html += "<br>" + escapeHtml("Skipped runs: " + breakdown);
+      }
       html += "</p>";
 
       // Summary table

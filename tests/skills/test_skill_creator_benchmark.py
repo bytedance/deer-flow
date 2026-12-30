@@ -617,12 +617,25 @@ def test_cli_omits_delta_when_baseline_runs_have_no_grades(
 
     assert completed.returncode == 0, completed.stderr
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert "Without Skill: —" in completed.stdout
+    assert "Without Skill: 0.0%" not in completed.stdout
     assert str(baseline) in completed.stderr
     assert report["metadata"]["skipped_runs_by_configuration"] == {"without_skill": 1}
     assert len(report["runs"]) == 1
     assert report["run_summary"]["delta"] == {}
     markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
     assert "| Pass Rate | 100% ± 0% | — | — |" in markdown
+
+
+def test_cli_preserves_a_measured_zero(tmp_path, benchmark_script):
+    write_run(tmp_path)
+    baseline = write_run(tmp_path, config="without_skill")
+    (baseline / "grading.json").write_text(
+        '{"summary": {"pass_rate": 0}}', encoding="utf-8"
+    )
+    completed = run_cli(benchmark_script, tmp_path)
+    assert completed.returncode == 0, completed.stderr
+    assert "Without Skill: 0.0% pass rate" in completed.stdout
 
 
 def write_flat_grade(benchmark_dir, eval_id, config, pass_rate):
@@ -733,6 +746,13 @@ console.log(elements["benchmark-content"].innerHTML);
             },
             "Eval 1: with_skill=2, without_skill=1",
         ),
+        (
+            {
+                "runs_per_configuration": 1,
+                "skipped_runs_by_configuration": {"with_skill": 1},
+            },
+            "Skipped runs: with_skill=1",
+        ),
         ({"runs_per_configuration": 3}, "3 runs per configuration"),
         (
             {"runs_per_configuration": 1, "delta_eval_ids": [1, 3]},
@@ -746,6 +766,8 @@ def test_viewer_shows_run_counts(metadata, expected):
     )
     assert expected in html
     assert "? runs per configuration" not in html
+    if "skipped_runs_by_configuration" not in metadata:
+        assert "Skipped runs" not in html
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")

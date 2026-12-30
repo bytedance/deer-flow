@@ -506,9 +506,13 @@ def main():
     delta = run_summary.get("delta", {})
 
     print("\nSummary:")
+    measured = {run["configuration"] for run in benchmark["runs"]}
     for config in configs:
-        pr = run_summary[config]["pass_rate"]["mean"]
         label = config.replace("_", " ").title()
+        if config not in measured:
+            print(f"  {label}: —")
+            continue
+        pr = run_summary[config]["pass_rate"]["mean"]
         print(f"  {label}: {pr*100:.1f}% pass rate")
     print(f"  Delta:         {delta.get('pass_rate', '—')}")
 
