@@ -943,14 +943,16 @@ def fake_task(
         prompt: full task instructions.
         subagent_type: which subagent type to use.
     """
+    # The key finding falls outside both ends of the compact ledger preview.
+    report = "a" * 290 + "AUTH_USES_JWT_SENTINEL" + "z" * 290
     return Command(
         update={
             "messages": [
                 ToolMessage(
-                    content="Task Succeeded. Result: AUTH_USES_JWT_SENTINEL",
+                    content=f"Task Succeeded. Result: {report}",
                     tool_call_id=tool_call_id,
                     name="task",
-                    additional_kwargs=make_subagent_additional_kwargs("completed", result="AUTH_USES_JWT_SENTINEL"),
+                    additional_kwargs=make_subagent_additional_kwargs("completed", result=report),
                 )
             ]
         }
@@ -1129,6 +1131,8 @@ class TestGraphIntegration:
 
         first = agent.invoke({"messages": [HumanMessage(content="research auth then summarize")]}, config)
         assert [entry["id"] for entry in first["delegations"]] == ["call_1"]
+        sources = [message for message in model.received[-1] if "AUTH_USES_JWT_SENTINEL" in str(message.content)]
+        assert len(sources) == 1 and isinstance(sources[0], ToolMessage)
 
         second = agent.invoke({"messages": [HumanMessage(content="continue from existing result")]}, config)
 
@@ -1147,7 +1151,7 @@ class TestGraphIntegration:
         # first turn and the post-compaction refresh are separate messages, and
         # the later one supersedes the fields it restates.
         injected_text = "\n".join(str(message.content) for message in injected)
-        assert "## Work already delegated" in injected_text
+        assert injected_text.count("## Work already delegated") == 1
         assert "research auth" in injected_text
         assert "AUTH_USES_JWT_SENTINEL" in injected_text
         assert "compressed summary" in injected_text

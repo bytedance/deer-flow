@@ -334,8 +334,8 @@ class TestGenericToolKey:
     Keying only the first salient field (``path``/``url``/``query``/...) collapsed
     distinct calls onto one key: paging a URL or a search, or rewriting one
     skill file with new content, hard-stopped on its fifth *distinct* call.
-    Only a sandbox tool's UI narration (``description``) may vary without
-    making a call new.
+    Sandbox UI narration and spelling out an equivalent file-tool default
+    do not make a call new.
     """
 
     @staticmethod
@@ -362,6 +362,9 @@ class TestGenericToolKey:
             ("ls", {"path": "/w"}),
             ("glob", {"path": "/w", "pattern": "*.py"}),
             ("grep", {"path": "/w", "pattern": "foo"}),
+            ("write_file", {"path": "/w/report", "content": "draft"}),
+            ("str_replace", {"path": "/w/report", "old_str": "draft", "new_str": "final"}),
+            ("str_replace", {"path": "/w/report", "edits": [{"old_str": "draft", "new_str": "final"}]}),
         ],
     )
     def test_sandbox_ui_narration_does_not_affect_hash(self, name, args):
@@ -370,6 +373,29 @@ class TestGenericToolKey:
         second = self._call(name, {**args, "description": "run it once more"})
 
         assert _hash_tool_calls([first]) == _hash_tool_calls([second])
+
+    @pytest.mark.parametrize(
+        ("name", "args", "flag"),
+        [
+            ("write_file", {"path": "/w/report", "content": "draft"}, "append"),
+            ("str_replace", {"path": "/w/report", "old_str": "draft", "new_str": "final"}, "replace_all"),
+        ],
+    )
+    def test_file_edit_flags_only_fold_explicit_false(self, name, args, flag):
+        omitted = _hash_tool_calls([self._call(name, args)])
+        explicit = self._call(name, {**args, flag: False, "description": "Save"})
+        original = copy.deepcopy(explicit)
+        assert _hash_tool_calls([explicit]) == omitted
+        assert explicit == original
+        assert _hash_tool_calls([self._call(name, {**args, "description": None})]) != omitted
+        for value in (True, None, 0, "false"):
+            assert _hash_tool_calls([self._call(name, {**args, flag: value})]) != omitted
+
+    def test_batch_cannot_omit_an_illegal_replace_all_flag_from_its_key(self):
+        args = {"path": "/w/report", "edits": [{"old_str": "draft", "new_str": "final"}]}
+        valid = self._call("str_replace", args)
+        invalid = self._call("str_replace", {**args, "replace_all": False})
+        assert _hash_tool_calls([valid]) != _hash_tool_calls([invalid])
 
     @pytest.mark.parametrize(
         ("name", "args"),

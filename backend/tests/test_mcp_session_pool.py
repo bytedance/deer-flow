@@ -339,7 +339,7 @@ async def test_concurrent_distinct_sessions_respect_capacity():
         connection = {"transport": "stdio", "command": "x", "args": []}
         first = asyncio.create_task(pool.get_session("s", "t1", connection))
         second = asyncio.create_task(pool.get_session("s", "t2", connection))
-        await asyncio.wait_for(both_initializing.wait(), timeout=1)
+        await asyncio.wait_for(both_initializing.wait(), timeout=10)
         assert len(pool._entries) == 0
         assert len(pool._inflight) == 2
         initialize_gate.set()
@@ -400,7 +400,7 @@ async def test_promoted_session_closes_while_evicted_owner_is_blocked(close_mode
             await asyncio.wait_for(asyncio.shield(first), 2)
             initialize[1].set()
             replacement = await asyncio.wait_for(asyncio.shield(second), 2)
-            await asyncio.wait_for(exiting[0].wait(), 2)
+            await asyncio.wait_for(exiting[0].wait(), 10)
             assert len(pool._entries) == 1
             if close_mode == "current":
                 close_task = asyncio.create_task(pool.close_session_if_current("s", "b", replacement))
@@ -408,7 +408,7 @@ async def test_promoted_session_closes_while_evicted_owner_is_blocked(close_mode
                 close_task = asyncio.create_task(call_pooled_session_tool(replacement, pool, server_name="s", scope_key="b", tool_name="test", arguments={}, call_kwargs={}))
             else:
                 close_task = asyncio.create_task(pool.close_all())
-            await asyncio.wait_for(exiting[1].wait(), 2)
+            await asyncio.wait_for(exiting[1].wait(), 10)
             if close_mode == "disconnect":
                 with pytest.raises(anyio.EndOfStream):
                     await asyncio.wait_for(asyncio.shield(close_task), 2)
@@ -569,7 +569,7 @@ async def test_close_thread_scope_tears_down_inflight_creation_for_same_thread(c
             await pool.get_session("s", other_scope, connection)
         with patch("langchain_mcp_adapters.sessions.create_session", return_value=BlockedSession()):
             creator = asyncio.create_task(pool.get_session("s", target_scope, connection))
-            await asyncio.wait_for(initializing.wait(), 1)
+            await asyncio.wait_for(initializing.wait(), 10)
             assert target_scope in {key[1] for key in pool._inflight}
             await pool.close_thread_scope(user_id="u1", thread_id="t1")
             with pytest.raises(asyncio.CancelledError):
@@ -1074,7 +1074,7 @@ async def test_late_disconnect_from_old_session_does_not_evict_replacement(tmp_p
         runtime = _legacy_tool_runtime()
         first_call = asyncio.create_task(wrapped.coroutine(deerflow_runtime=runtime, value=1))
         late_call = asyncio.create_task(wrapped.coroutine(deerflow_runtime=runtime, value=2))
-        await asyncio.wait_for(both_started.wait(), timeout=1)
+        await asyncio.wait_for(both_started.wait(), timeout=10)
 
         first_failure.set()
         with pytest.raises(anyio.ClosedResourceError):
@@ -2964,7 +2964,7 @@ def test_cross_loop_caller_does_not_cancel_live_in_flight_owner():
     with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
         ta = threading.Thread(target=run_get, args=("A",))
         ta.start()
-        assert entered.wait(2), "owner A must enter the CM and start initializing"
+        assert entered.wait(10), "owner A must enter the CM and start initializing"
 
         tb = threading.Thread(target=run_get, args=("B",))
         tb.start()
@@ -3267,7 +3267,7 @@ async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
         pooled = await pool.get_session("srv", "scope", connection)
         call = asyncio.create_task(call_pooled_session_tool(pooled, pool, server_name="srv", scope_key="scope", tool_name="act", arguments={}, call_kwargs={}))
         try:
-            await asyncio.wait_for(exit_started.wait(), timeout=0.5)
+            await asyncio.wait_for(exit_started.wait(), timeout=10)
 
             # asyncio.wait() observes the deadline without cancelling the caller.
             # wait_for(call) would wait for cancellation to propagate and could
@@ -3399,11 +3399,11 @@ async def test_cancelled_get_session_unwind_tracks_detached_owner_teardown():
     with patch("langchain_mcp_adapters.sessions.create_session", return_value=_CM()):
         try:
             get_task = asyncio.create_task(pool.get_session("srv", "scope-1", {"url": "http://a"}))
-            await asyncio.wait_for(init_started.wait(), timeout=2.0)
+            await asyncio.wait_for(init_started.wait(), timeout=10)
 
             # First cancel triggers ready-unwind, which cancels the owner and awaits its exit.
             get_task.cancel()
-            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+            await asyncio.wait_for(exiting.wait(), timeout=10)
 
             # Second cancel interrupts get_session while it awaits owner teardown.
             get_task.cancel()
@@ -3487,7 +3487,7 @@ async def test_cross_loop_eviction_tracks_detached_owner_teardown():
 
             # Evict the idle foreign-loop session from the main loop.
             await pool.get_session("srv", "local-scope", {"url": "http://a"})
-            await asyncio.wait_for(victim_exiting.wait(), timeout=2.0)
+            await asyncio.wait_for(victim_exiting.wait(), timeout=10)
 
             # Synchronize with foreign_loop so any call_soon_threadsafe callback has run.
             async def _check_reaper() -> bool:

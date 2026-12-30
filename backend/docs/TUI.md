@@ -43,6 +43,10 @@ messages keep leading indentation and discard trailing whitespace. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
 
+When the turn ends with `ask_clarification`, `--print` writes the formatted
+clarification question to stdout; `--json` carries the same text in the
+`ask_clarification` tool event.
+
 DeerFlow exits with status `2` for empty or whitespace-only piped input.
 If reading or decoding the input fails, DeerFlow exits with status `1` before
 opening a session. `--json` also emits a single error record.

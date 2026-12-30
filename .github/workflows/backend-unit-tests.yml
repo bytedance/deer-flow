@@ -2,11 +2,6 @@ name: Unit Tests
 
 on:
   workflow_dispatch:
-    inputs:
-      file_shards:
-        description: Assign whole files before pytest collection
-        type: boolean
-        default: false
   push:
     branches: [ 'main', '*-dev' ]
   pull_request:
@@ -88,18 +83,21 @@ jobs:
     needs: changes
     if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    # Passing shards can spend over 14 minutes in pytest alone. Leave room for
-    # service/dependency setup, process exit and cleanup within a bounded job.
+    # scripts/ci_test_workers.py stops hung workers after 15 minutes and prints
+    # their logs. Leave room for service and dependency setup around it.
     timeout-minutes: 20
     strategy:
-      # Duration-aware split: `make test-shard` balances the shards by real
-      # wall-clock cost from backend/.test_durations (read-only for shards, so
-      # concurrent jobs never race writes on it). Every test runs exactly once.
+      # Each runner starts one pytest worker per core, and each worker imports
+      # only its own files. The organization shares a small pool of concurrent
+      # jobs, so using the cores of a runner beats adding runners: more shards
+      # repeat setup and collection and queue other pull requests.
+      # `make test-shard` balances whole files by backend/.test_durations.
+      # Every test runs exactly once.
       # Fail-fast is off so a failing shard reports its tests without cancelling
       # its peers.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4]
 
     services:
       postgres:
@@ -158,5 +156,4 @@ jobs:
           DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
           # Exercise the bundled chart with its own PostgreSQL image and disposable volumes.
           DEERFLOW_TEST_HELM_POSTGRES: "1"
-          TEST_SPLIT: ${{ inputs.file_shards && 'files' || 'cases' }}
-        run: make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}
+        run: uv run --no-sync python scripts/ci_test_workers.py ${{ matrix.shard }} ${{ strategy.job-total }}
