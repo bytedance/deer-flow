@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import pytest_asyncio
@@ -623,7 +623,7 @@ async def test_reviewer_model_permission_denial_falls_back_without_calling_model
 # --- test_tool_approval_runtime ---
 
 
-def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=None, tool_name="external_write", pii=False, saver=None):
+def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=None, tool_name="external_write", pii=False, saver=None, tool_args=None):
     calls = []
 
     @tool(tool_name)
@@ -638,7 +638,7 @@ def graph_fixture(*, mode="ask", reviewer=None, policy_overrides=None, inner=Non
         from deerflow.config.pii_redaction_config import PiiRedactionConfig
 
         middleware.app_config.pii_redaction = PiiRedactionConfig(enabled=True, token_secret="approval-test-fixture")
-    model = build_single_tool_call_model(tool_name=tool_name, tool_args={"value": "original"}, tool_call_id="call")
+    model = build_single_tool_call_model(tool_name=tool_name, tool_args={"value": "original"} if tool_args is None else tool_args, tool_call_id="call")
     graph = create_agent(model, tools=[external_write], middleware=[middleware, *([inner] if inner else [])], checkpointer=saver if saver is not None else InMemorySaver())
     return graph, {"configurable": {"thread_id": "approval-thread"}}, calls
 
@@ -1425,12 +1425,13 @@ async def test_an_audit_record_moves_from_pending_to_consumed(store):
 
 
 @pytest.mark.asyncio
-async def test_the_middleware_acts_on_the_decision_that_is_in_effect():
+async def test_the_middleware_does_not_dispatch_an_approval_that_is_already_settled():
     """A write that lost the race does not decide the outcome of the tool call.
 
     The store already holds a settled approve_thread grant, so the reject this
-    call writes is refused. The middleware has to act on the grant that is in
-    effect, so the tool runs instead of being denied.
+    call writes is refused. The grant stays in effect, but the operation it
+    authorizes may already have run, so a replay must not run it a second
+    time. The rejection reports the uncertain earlier outcome instead.
     """
     scope = ("owner", "thread", "incarnation")
     store = ApprovalStore()
@@ -1459,23 +1460,28 @@ async def test_the_middleware_acts_on_the_decision_that_is_in_effect():
                 "expires_at": None,
             }
         )
-        await graph.ainvoke(Command(resume=response(paused, "reject")), config, context=context)
+        result = await graph.ainvoke(Command(resume=response(paused, "reject")), config, context=context)
         row = await store.get(action["request_id"], scope=scope)
+        # The grant in effect is preserved.
         assert row["decision"] == "approve_thread"
-        # The grant is in effect, so the tool ran rather than being denied.
-        assert calls == ["original"]
+        assert await store.has_grant(action["fingerprint"], scope=scope)
+        # The operation may already have run, so it is not dispatched again.
+        assert calls == []
+        message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert message.status == "error"
+        assert "execution is unknown" in message.content
     finally:
         await bridge.close()
 
 
 @pytest.mark.asyncio
 async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
-    """An edit that won the race runs with the arguments it recorded.
+    """An edit that won the race is not run a second time.
 
     The recorded decision is an edit, so the arguments that belong to it are
-    the ones the row recorded. This call carries different arguments, so the
-    tool runs with the recorded ones rather than with arguments nobody
-    approved.
+    the ones the row recorded. This call carries different arguments, and the
+    operation it authorizes may already have run, so the call is not
+    dispatched again.
     """
     scope = ("owner", "thread", "incarnation")
     store = ApprovalStore()
@@ -1505,9 +1511,9 @@ async def test_a_settled_edit_is_not_run_with_another_call_s_arguments():
         await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
         row = await store.get(action["request_id"], scope=scope)
         assert row["decision"] == "edit"
-        # The tool ran with the arguments the edit recorded, not with the ones
-        # this call carried.
-        assert calls == ["recorded"]
+        # The operation may already have run, so it is not dispatched again
+        # with arguments nobody approved.
+        assert calls == []
     finally:
         await bridge.close()
 
@@ -1598,28 +1604,25 @@ class _GatedCommitStore(ApprovalStore):
     deadline's last read and the terminal write that follows it.
 
     The commit is released by the read itself, so the interleaving is fixed by
-    construction rather than by a timing threshold.
+    construction rather than by a timing threshold. The gate records that it
+    was reached, so a test cannot pass without the interleaving it claims to
+    produce.
     """
 
-    def __init__(self, session_factory, answer):
+    def __init__(self, session_factory):
         super().__init__(session_factory)
-        self.answer = answer
-        self.reads = 0
-        self.decided = False
+        self.deadline = asyncio.timeout(None)
         self.first_read = asyncio.Event()
         self.released = asyncio.Event()
+        self.committed = asyncio.Event()
 
     async def get(self, request_id, *, scope):
-        self.reads += 1
         row = await super().get(request_id, scope=scope)
-        if self.reads == 1:
-            # The poll loop's read. The answer is written after it, so the
-            # answer is not committed while the poll loop is running.
+        if row is not None and row["status"] == "pending":
+            if self.deadline.expired():
+                self.released.set()
+                await asyncio.wait_for(self.committed.wait(), timeout=_GATE_TIMEOUT)
             self.first_read.set()
-        elif self.decided and row is not None and row["status"] == "pending":
-            # The read that follows the answer's write cannot see it, because
-            # the answer has not committed yet. The commit is released here.
-            self.released.set()
         return row
 
     async def decide(self, request_id, response, *, scope, fingerprint):
@@ -1638,20 +1641,17 @@ class _GatedCommitStore(ApprovalStore):
             )
             if result.rowcount != 1:
                 raise ApprovalConflict("Approval expired, was cancelled, or already has a different answer")
-            self.decided = True
-            # The row is updated but not committed yet, so a read from another
-            # session cannot see the answer. The commit waits for the read that
-            # follows the deadline.
-            try:
-                await asyncio.wait_for(self.released.wait(), timeout=5.0)
-            except TimeoutError:
-                # The read did not arrive. The answer still commits after the
-                # deadline's last read, which is the window under test.
-                pass
+            # Expire the waiter only after the UPDATE is staged but still invisible.
+            self.deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.wait_for(self.released.wait(), timeout=_GATE_TIMEOUT)
             await session.commit()
+            self.committed.set()
 
 
-def _gated_store(tmp_path, answer):
+_GATE_TIMEOUT = 5.0
+
+
+def _gated_store(tmp_path):
     """A SQLite store whose answer commits after the deadline's last read."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'gated.db'}")
 
@@ -1659,7 +1659,7 @@ def _gated_store(tmp_path, answer):
         async with engine.begin() as connection:
             await connection.run_sync(lambda sync: ToolApprovalRow.__table__.create(sync))
 
-    return engine, create, _GatedCommitStore(async_sessionmaker(engine, expire_on_commit=False), answer)
+    return engine, create, _GatedCommitStore(async_sessionmaker(engine, expire_on_commit=False))
 
 
 async def _answer_after_the_deadline(store, bridge, plan, answer):
@@ -1669,13 +1669,33 @@ async def _answer_after_the_deadline(store, bridge, plan, answer):
     commits in the window between that read and the terminal write that
     follows it. The answer the runtime rejects with is the synthesized one,
     because the answer was not committed yet when it read the store.
+
+    Every wait is bounded, so a worker that exits early fails the test
+    promptly instead of leaving it blocked. Both tasks are drained in a
+    finally block, so neither outlives the test.
     """
-    waiting = asyncio.create_task(bridge.wait_for_decision(plan, {"version": 2}))
-    # The poll loop's read has to happen before the answer is written, so the
-    # answer cannot be seen by the poll loop.
-    await store.first_read.wait()
-    writing = asyncio.create_task(store.decide(plan["request_id"], answer, scope=bridge.scope, fingerprint=plan["fingerprint"]))
-    await asyncio.gather(writing, waiting)
+
+    async def write():
+        await store.first_read.wait()
+        await store.decide(plan["request_id"], answer, scope=bridge.scope, fingerprint=plan["fingerprint"])
+
+    runtime_asyncio = Mock(wraps=asyncio)
+    runtime_asyncio.timeout.return_value = store.deadline
+    with patch("deerflow.approvals.runtime.asyncio", runtime_asyncio):
+        waiting = asyncio.create_task(bridge.wait_for_decision(plan, {"version": 2}))
+        writing = asyncio.create_task(write())
+        tasks = (waiting, writing)
+        try:
+            synthesized, _ = await asyncio.wait_for(asyncio.gather(*tasks), timeout=_GATE_TIMEOUT)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    assert store.released.is_set()
+    assert store.committed.is_set()
+    assert synthesized == {"responses": [{"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "option_id": "reject"}]}
+    return synthesized
 
 
 @pytest.mark.asyncio
@@ -1689,9 +1709,9 @@ async def test_an_answer_that_commits_after_the_deadline_is_consumed_and_keeps_i
     dispatched, and the thread grant it carries stays in effect.
     """
     answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve_thread"}]}
-    engine, create, store = _gated_store(tmp_path, answer)
+    engine, create, store = _gated_store(tmp_path)
     scope = ("owner", "thread", "incarnation")
-    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=0.05, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=30, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
     plan = _runtime_plan()
     try:
         await create()
@@ -1730,9 +1750,9 @@ async def test_a_winning_edit_keeps_its_arguments(tmp_path):
     taken from the call that lost the race.
     """
     answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "edited"}}]}
-    engine, create, store = _gated_store(tmp_path, answer)
+    engine, create, store = _gated_store(tmp_path)
     scope = ("owner", "thread", "incarnation")
-    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=0.05, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=30, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
     plan = _runtime_plan()
     try:
         await create()
@@ -1756,10 +1776,10 @@ async def test_the_journal_records_the_effective_decision(tmp_path):
     to carry the decision that was actually applied.
     """
     answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve_thread"}]}
-    engine, create, store = _gated_store(tmp_path, answer)
+    engine, create, store = _gated_store(tmp_path)
     scope = ("owner", "thread", "incarnation")
     journal = SimpleNamespace(record_middleware=Mock())
-    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=0.05, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()), journal=journal)
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=30, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()), journal=journal)
     plan = _runtime_plan()
     try:
         await create()
@@ -1816,100 +1836,275 @@ async def test_an_edit_without_recoverable_arguments_is_not_run():
         await bridge.close()
 
 
-class _NestedRaceStore(ApprovalStore):
-    """A store where a second writer settles the row between the two writes.
+@pytest.mark.asyncio
+async def test_only_one_settler_can_dispatch_a_recorded_edit(store):
+    plan = _runtime_plan()
+    answer = _answer(plan, "edit", args={"value": "recorded"})
+    bridge = ApprovalRuntime(store, scope=SCOPE, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        await store.create(pending())
+        await store.decide(plan["request_id"], answer, scope=SCOPE, fingerprint=plan["fingerprint"])
+        results = await asyncio.gather(bridge.record_decision(plan, "reject"), bridge.record_decision(plan, "edit", arguments={"value": "other"}))
+        assert sum(result.dispatch for result in results) == 1
+        assert all(result.decision == "edit" and result.arguments == {"value": "recorded"} for result in results)
+        assert all(result.prior_authorization == (not result.dispatch) for result in results)
+    finally:
+        await bridge.close()
 
-    The runtime writes the terminal state twice when it loses a race: once to
-    discover the conflict, and once to consume the answer that won. The
-    second write can lose as well. This store lets that second write be
-    pre-empted by a writer that settles the row with a different edit, so the
-    decision in effect and the arguments recovered from the row before it
-    belong to different answers.
-    """
 
-    def __init__(self, other_response):
-        super().__init__()
-        self.other_response = other_response
-        self.finish_calls = 0
+def _live_row(action, scope, *, status, decision, response, run_id="run"):
+    """A live approval row in the state a replay finds it in."""
+    return {
+        "request_id": action["request_id"],
+        "user_id": scope[0],
+        "thread_id": scope[1],
+        "incarnation": scope[2],
+        "run_id": run_id,
+        "fingerprint": action["fingerprint"],
+        "kind": "live",
+        "status": status,
+        "decision": decision,
+        "payload": {},
+        "response": response,
+        "created_at": time.time(),
+        "expires_at": None,
+    }
 
-    async def finish(self, request_id, *, scope, decision, response=None):
-        self.finish_calls += 1
-        if self.finish_calls == 1:
-            # The first write loses the race against the recorded answer.
-            raise ApprovalConflict("Approval already has a different answer")
-        # The second write loses it as well: another writer settled the row in
-        # the meantime, with its own edit.
-        row = self.rows[request_id]
-        row.update(status="consumed", decision="edit", response={"responses": [self.other_response]})
-        raise ApprovalConflict("Approval already settled with a different decision")
+
+def _answer(action, option, **extra):
+    """The answer a human gives to this call."""
+    return {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": option, **extra}]}
 
 
 @pytest.mark.asyncio
-async def test_a_nested_race_recovers_the_arguments_of_the_decision_in_effect():
-    """A second writer's edit does not run with the previous answer's arguments.
+@pytest.mark.parametrize("option", ["approve", "edit", "approve_thread"])
+async def test_a_replayed_approval_does_not_dispatch_the_tool_again(store, option):
+    """A checkpoint retry does not run the same operation a second time.
 
-    The runtime writes the terminal state twice when it loses a race: once to
-    discover the conflict, and once to consume the answer that won. The second
-    write can lose as well, so the decision in effect and the arguments
-    recovered from the row before it can belong to different answers. The
-    arguments that belong to the decision in effect are recovered from the row
-    that settled it.
+    A checkpoint can replay an approval after the tool ran but before its
+    result was saved. The row is already consumed, so the replay finds an
+    approval it did not settle. The operation may already have taken
+    effect, so it must not run again, and the earlier outcome is reported
+    as uncertain.
     """
-    scope = ("owner", "thread", "incarnation")
-    store = _NestedRaceStore({"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "other"}})
-    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    from langchain.agents.middleware import AgentMiddleware
+
+    class ResultNotCheckpointed(Exception):
+        pass
+
+    class FailOnceAfterExecution(AgentMiddleware):
+        failed = False
+
+        async def awrap_tool_call(self, request, handler):
+            result = await handler(request)
+            if not self.failed:
+                self.failed = True
+                raise ResultNotCheckpointed
+            return result
+
+    scope = ("owner", "approval-thread", "incarnation")
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=30, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge.child(), "is_subagent": True, "user_id": "owner", "thread_id": "approval-thread"}
+    extra = {"args": {"value": "edited"}} if option == "edit" else {}
+    graph, config, calls = graph_fixture(inner=FailOnceAfterExecution())
+    running = asyncio.create_task(graph.ainvoke({"messages": [("user", "write original")]}, config, context=context))
     try:
-        await store.create(pending())
-        await store.decide("request", {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "first"}}]}, scope=scope, fingerprint="fingerprint")
-        recorded = await bridge.record_decision(_runtime_plan(), "reject", arguments={"value": "original"})
-        # The decision in effect is the other writer's edit, and the arguments
-        # that belong to it are the ones that writer recorded.
-        assert recorded.decision == "edit"
-        assert recorded.arguments == {"value": "other"}
+        async with asyncio.timeout(_GATE_TIMEOUT):
+            while not (rows := await store.list(scope=scope, status="pending")):
+                if running.done():
+                    await running
+                    pytest.fail("The child finished before asking for approval")
+                await asyncio.sleep(0.01)
+            action = rows[0]["payload"]["actions"][0]
+            assert not calls
+            await store.decide(action["request_id"], _answer(action, option, **extra), scope=scope, fingerprint=action["fingerprint"])
+            with pytest.raises(ResultNotCheckpointed):
+                await running
+        expected = ["edited" if option == "edit" else "original"]
+        assert calls == expected
+        result = await asyncio.wait_for(graph.ainvoke(None, config, context=context), timeout=_GATE_TIMEOUT)
+        assert calls == expected
+        message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert message.status == "error"
+        assert "execution is unknown" in message.content
+        # The decision and the grant that are in effect are preserved.
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["status"] == "consumed"
+        assert row["decision"] == option
+        assert await store.has_grant(action["fingerprint"], scope=scope) == (option == "approve_thread")
+    finally:
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", ["approve", "approve_thread"])
+async def test_a_live_answer_for_another_call_is_not_dispatched(option):
+    """An answer whose call identity does not match is refused.
+
+    The row records an answer for a different tool call. Recovery has to
+    apply the same identity binding the Gateway applies, so the answer
+    cannot authorize this call and the handler never runs.
+    """
+    scope = ("owner", "approval-thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "approval-thread"}
+    try:
+        graph, config, calls = graph_fixture()
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        # The recorded answer belongs to another tool call.
+        other = {"request_id": action["request_id"], "tool_call_id": "other-call", "option_id": option}
+        await store.create(_live_row(action, scope, status="consumed", decision=option, response={"responses": [other]}))
+        result = await graph.ainvoke(Command(resume=response(paused, option)), config, context=context)
+        # The handler never ran.
+        assert calls == []
+        message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert message.status == "error"
+        row = await store.get(action["request_id"], scope=scope)
+        # The row keeps the answer it holds; nothing was dispatched with it.
+        assert row["status"] == "consumed"
+        assert row["decision"] == option
     finally:
         await bridge.close()
 
 
 @pytest.mark.asyncio
-async def test_a_nested_race_without_recoverable_arguments_is_not_run():
-    """A nested race that recovers no arguments does not run the tool.
+async def test_a_live_edit_for_another_call_is_not_dispatched():
+    """An edit whose call identity does not match is refused.
 
-    The other writer settled the row with an answer for another call, so the
-    arguments that belong to the decision in effect are not known. Running
-    the call with the arguments of the answer this call read would use
-    arguments that belong to a different decision, so the operation is
-    refused.
+    The recorded edit carries arguments for another call, so they do not
+    belong to this one and the operation is not dispatched.
     """
-    scope = ("owner", "thread", "incarnation")
-    store = _NestedRaceStore({"request_id": "other-request", "tool_call_id": "other-call", "option_id": "edit", "args": {"value": "other"}})
+    scope = ("owner", "approval-thread", "incarnation")
+    store = ApprovalStore()
     bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
-    graph, config, calls = graph_fixture()
-    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "thread"}
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "approval-thread"}
     try:
+        graph, config, calls = graph_fixture()
         paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
         action = paused["__interrupt__"][0].value["actions"][0]
-        await store.create(
-            {
-                "request_id": action["request_id"],
-                "user_id": scope[0],
-                "thread_id": scope[1],
-                "incarnation": scope[2],
-                "run_id": "run",
-                "fingerprint": action["fingerprint"],
-                "kind": "live",
-                "status": "decided",
-                "decision": None,
-                "payload": {},
-                "response": {"responses": [{"request_id": action["request_id"], "tool_call_id": action["tool_call_id"], "option_id": "edit", "args": {"value": "first"}}]},
-                "created_at": time.time(),
-                "expires_at": None,
-            }
-        )
+        other = {"request_id": action["request_id"], "tool_call_id": "other-call", "option_id": "edit", "args": {"value": "recorded"}}
+        await store.create(_live_row(action, scope, status="consumed", decision="edit", response={"responses": [other]}))
         await graph.ainvoke(Command(resume=response(paused, "approve")), config, context=context)
-        row = await store.get(action["request_id"], scope=scope)
-        assert row["decision"] == "edit"
-        # The tool did not run, so no arguments were used that belong to
-        # another decision.
         assert calls == []
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_the_recorded_edit_is_used_when_the_option_ids_agree():
+    """The recorded answer is used even when the option agrees.
+
+    A live answer is stored with the arguments the human approved. A write
+    that carries the same option but different arguments must not run the
+    call with its own arguments: the recorded ones are the ones that belong
+    to the answer.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        await store.create(pending())
+        await store.decide("request", {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "edit", "args": {"value": "recorded"}}]}, scope=scope, fingerprint="fingerprint")
+        recorded = await bridge.record_decision(_runtime_plan(), "edit", arguments={"value": "new"})
+        assert recorded.decision == "edit"
+        # The arguments that belong to the recorded answer are the ones
+        # reported, not the ones this call carried.
+        assert recorded.arguments == {"value": "recorded"}
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_the_recorded_rejection_keeps_its_reason():
+    """A recorded rejection keeps the reason the human gave.
+
+    A rejection that is committed after the deadline's last read is
+    recovered whole, so the reason it carries is not lost to the
+    synthesized rejection that lost the race.
+    """
+    scope = ("owner", "thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    try:
+        await store.create(pending())
+        await store.decide("request", {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "reject", "value": "not this one"}]}, scope=scope, fingerprint="fingerprint")
+        recorded = await bridge.record_decision(_runtime_plan(), "reject")
+        assert recorded.decision == "reject"
+        assert recorded.feedback == "not this one"
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_winning_edit_corrects_an_incomplete_proposal(tmp_path):
+    """A winning edit may supply a field the proposal was missing.
+
+    The proposal does not match the tool schema, so its arguments are
+    refused on their own. The answer that is in effect is resolved first,
+    and the arguments that are checked are the ones that will run, so an
+    edit that supplies the missing field is applied.
+    """
+    scope = ("owner", "approval-thread", "incarnation")
+    engine, create, store = _gated_store(tmp_path)
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=30, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "approval-thread"}
+    try:
+        await create()
+        # The proposal omits the required field, so it does not match the
+        # tool schema on its own.
+        graph, config, calls = graph_fixture(tool_args={})
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        # The human answers with an edit that supplies the missing field,
+        # committed across the deadline's last read.
+        answer = _answer(action, "edit", args={"value": "corrected"})
+        synthesized = await _answer_after_the_deadline(store, bridge, action, answer)
+        await graph.ainvoke(Command(resume=synthesized), config, context=context)
+        # The edit that supplies the missing field ran.
+        assert calls == ["corrected"]
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["status"] == "consumed"
+        assert row["decision"] == "edit"
+    finally:
+        await bridge.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", ["approve", "approve_thread", "edit"])
+async def test_a_decided_answer_for_another_call_is_not_dispatched(option):
+    """A decided row whose answer is for another call cannot authorize.
+
+    The row already holds the answer a human gave, and that answer is
+    bound to the tool call it names. An answer for another call cannot
+    authorize this one, so the operation is refused.
+    """
+    scope = ("owner", "approval-thread", "incarnation")
+    store = ApprovalStore()
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=5, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    context = {"__tool_approval_runtime": bridge, "user_id": "owner", "thread_id": "approval-thread"}
+    try:
+        graph, config, calls = graph_fixture()
+        paused = await graph.ainvoke({"messages": [("user", "write original")]}, config, context=context)
+        action = paused["__interrupt__"][0].value["actions"][0]
+        # The recorded answer belongs to another tool call.
+        other = {"request_id": action["request_id"], "tool_call_id": "other-call", "option_id": option}
+        if option == "edit":
+            other["args"] = {"value": "recorded"}
+        await store.create(_live_row(action, scope, status="decided", decision=None, response={"responses": [other]}))
+        extra = {"args": {"value": "edited"}} if option == "edit" else {}
+        result = await graph.ainvoke(Command(resume=response(paused, option, **extra)), config, context=context)
+        # The handler never ran.
+        assert calls == []
+        message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert message.status == "error"
+        # The row keeps the answer it holds.
+        row = await store.get(action["request_id"], scope=scope)
+        assert row["status"] == "decided"
     finally:
         await bridge.close()
