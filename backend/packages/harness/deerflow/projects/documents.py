@@ -503,11 +503,13 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
 #: Bounded decode window: reads stop once the requested character page is full.
 _TEXT_READ_CHUNK = 65536
 
-#: Bounded process-local LRU of decoded character counts, keyed by content
-#: identity ``(document_id, sha256)``. Documents are immutable within a row's
-#: lifetime (§6.2/§10.9) and ids are never reused, so a purge simply orphans
-#: an entry until LRU eviction — no invalidation hook needed.
-_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str], int] = OrderedDict()
+#: Bounded process-local LRU of decoded character counts, keyed by serving-file
+#: identity ``(document_id, sha256, path)``. Both the original file and an
+#: optional ``derived/converted.md`` companion are immutable within a row's
+#: lifetime (§6.2/§10.9) and ids are never reused, so including ``path`` keeps
+#: raw-text fallback reads and converted Markdown reads distinct while a purge
+#: simply orphans entries until LRU eviction — no invalidation hook needed.
+_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str, Path], int] = OrderedDict()
 _CHAR_COUNT_CACHE_MAX = 256
 _CHAR_COUNT_CACHE_LOCK = threading.Lock()
 
@@ -552,17 +554,19 @@ def _count_text_chars(path: Path) -> int:
 
 
 def _cached_char_count(document_id: str, sha256: str, path: Path) -> int:
-    """Worker-thread: character count of an immutable document, cached by content identity."""
-    key = (document_id, sha256)
+    """Worker-thread: character count of an immutable serving file, cached by serving identity."""
+    serving_path = Path(path)
+    key = (document_id, sha256, serving_path)
     with _CHAR_COUNT_CACHE_LOCK:
         cached = _CHAR_COUNT_CACHE.get(key)
         if cached is not None:
             _CHAR_COUNT_CACHE.move_to_end(key)
             return cached
     # Only cache metadata is serialized; scans of unrelated files stay concurrent.
-    total = _count_text_chars(path)
+    total = _count_text_chars(serving_path)
     with _CHAR_COUNT_CACHE_LOCK:
         _CHAR_COUNT_CACHE[key] = total
+        _CHAR_COUNT_CACHE.move_to_end(key)
         while len(_CHAR_COUNT_CACHE) > _CHAR_COUNT_CACHE_MAX:
             _CHAR_COUNT_CACHE.popitem(last=False)
     return total
@@ -574,7 +578,7 @@ async def read_document_text_window(path: Path, *, offset: int, limit: int) -> s
 
 
 async def document_char_count(*, document_id: str, sha256: str, path: Path) -> int:
-    """Total decoded characters of a serving file, off-loop and content-identity cached."""
+    """Total decoded characters of a serving file, off-loop and serving-identity cached."""
     return await run_file_io(_cached_char_count, document_id, sha256, path)
 
 
