@@ -1087,6 +1087,105 @@ def test_direct_bind_sandbox_config_captures_snapshot_for_dict_and_namespace(
     assert sandbox_provider_module.get_active_sandbox_binding() is None
 
 
+@pytest.mark.parametrize("input_kind", ["dict", "namespace"])
+def test_direct_bind_sandbox_config_isolates_nested_mutable_objects(
+    isolated_project: Path,
+    input_kind: str,
+) -> None:
+    """Mutating nested Pydantic models after bind_sandbox_config must not drift lazy provider construction."""
+    from types import SimpleNamespace
+
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    (isolated_project / "note.txt").write_text("pinned-mount", encoding="utf-8")
+    mount = VolumeMountConfig(host_path=str(isolated_project), container_path="/mnt/before")
+    raw_payload = {"use": "local", "mounts": [mount]}
+    payload = raw_payload if input_kind == "dict" else SimpleNamespace(**raw_payload)
+
+    sandbox_provider_module.bind_sandbox_config(payload)
+    try:
+        # Mutate caller-owned mount after binding, before lazy provider construction.
+        mount.container_path = "/mnt/after"
+
+        provider = sandbox_provider_module.get_sandbox_provider()
+        sandbox_id = provider.acquire()
+        sandbox = provider.get(sandbox_id)
+        assert sandbox is not None
+        assert sandbox.read_file("/mnt/before/note.txt") == "pinned-mount"
+        with pytest.raises(FileNotFoundError):
+            sandbox.read_file("/mnt/after/note.txt")
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+
+
+@pytest.mark.parametrize("input_kind", ["dict", "namespace"])
+def test_direct_bind_sandbox_config_handles_non_deepcopyable_options(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    input_kind: str,
+) -> None:
+    """Snapshot isolation must handle MappingProxyType and BaseModels with uncopyable private attrs."""
+    from types import MappingProxyType, SimpleNamespace
+
+    from pydantic import BaseModel, PrivateAttr
+
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.catalog import SandboxCapabilities, SandboxProviderDescriptor
+
+    class LockedOptionModel(BaseModel):
+        label: str
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    captured_options: list[dict[str, object]] = []
+
+    class CapturingProvider(sandbox_provider_module.SandboxProvider):
+        def __init__(self) -> None:
+            captured_options.append(dict(get_app_config().sandbox.options))
+
+        def acquire(self, thread_id: str | None = None) -> str:
+            return "stub"
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            return None
+
+    descriptor = SandboxProviderDescriptor(
+        id="acme-custom",
+        display_name="Acme Custom",
+        factory="acme.sandbox:CapturingProvider",
+        resolve_capabilities=lambda _cfg: SandboxCapabilities(False, False, "none"),
+        accepted_option_keys=frozenset({"readonly", "locked", "deep"}),
+    )
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *_: CapturingProvider)
+
+    # Nest 64 lists inside options["deep"] (exact max container depth under options, matching config_validation._MAX_NESTING_DEPTH).
+    deep_value: object = "leaf"
+    for _ in range(64):
+        deep_value = [deep_value]
+
+    locked = LockedOptionModel(label="before")
+    raw_payload = {
+        "use": "acme-custom",
+        "options": {
+            "readonly": MappingProxyType({"region": "us-east-1"}),
+            "locked": locked,
+            "deep": deep_value,
+        },
+    }
+    payload = raw_payload if input_kind == "dict" else SimpleNamespace(**raw_payload)
+
+    sandbox_provider_module.bind_sandbox_config(payload, descriptor=descriptor)
+    try:
+        locked.label = "after"
+        sandbox_provider_module.get_sandbox_provider()
+        assert captured_options == [{"readonly": {"region": "us-east-1"}, "locked": {"label": "before"}, "deep": deep_value}]
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+
+
 def test_unbound_aio_cold_start_discards_stale_provider_when_higher_capacity_binding_arrives(
     isolated_project: Path,
     isolated_subagent_capacity,

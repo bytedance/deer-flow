@@ -18,8 +18,10 @@ from deerflow.sandbox.config_validation import (
     _canonicalize_cluster_nodes,
     _dump_basemodel_preserving_secrets,
     _extract_object_attrs,
+    _freeze_option_value,
     _is_mock_object,
     _normalize_redis_url_for_comparison,
+    _thaw_frozen_value,
     resolve_and_validate_sandbox_config,
 )
 from deerflow.sandbox.exceptions import SandboxRuntimeError
@@ -704,6 +706,11 @@ def _validate_binding_reuse_compatibility(
         )
 
 
+def _clone_sandbox_snapshot_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Clone top-level sandbox fields without adding an extra nesting depth level."""
+    return {key: _thaw_frozen_value(_freeze_option_value(value, field_path=f"sandbox.{key}")) for key, value in fields.items()}
+
+
 def _snapshot_bound_configs(
     sandbox_config: Any,
     app_config: Any | None = None,
@@ -746,14 +753,14 @@ def _snapshot_bound_configs(
             raise SandboxConfigValidationError("Sandbox configuration model could not be normalized into a construction snapshot.") from exc
     elif isinstance(sandbox_config, Mapping):
         try:
-            sandbox_snapshot = SandboxConfig.model_validate(dict(sandbox_config))
+            sandbox_snapshot = SandboxConfig.model_validate(_clone_sandbox_snapshot_fields(sandbox_config))
         except Exception as exc:
             raise SandboxConfigValidationError("Sandbox configuration mapping could not be normalized into a construction snapshot.") from exc
     elif sandbox_config is not None and not isinstance(sandbox_config, type) and not _is_mock_object(sandbox_config):
         extracted = _extract_object_attrs(sandbox_config, declared_fields=set(SandboxConfig.model_fields))
         if isinstance(extracted.get("use"), str):
             try:
-                sandbox_snapshot = SandboxConfig.model_validate(extracted)
+                sandbox_snapshot = SandboxConfig.model_validate(_clone_sandbox_snapshot_fields(extracted))
             except Exception as exc:
                 raise SandboxConfigValidationError("Sandbox configuration object could not be normalized into a construction snapshot.") from exc
 
