@@ -152,9 +152,14 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         return count_tool_tokens(tools)
 
     @classmethod
-    def from_model_config(cls, model_config: Any, *, fallback_models: Sequence[Any] = ()) -> ContextBudgetMiddleware:
+    def from_model_config(cls, model_config: Any, *, output_cap: int | None = None, fallback_models: Sequence[Any] = ()) -> ContextBudgetMiddleware:
+        """Build the guard for a run of *model_config*.
+
+        ``output_cap`` is the ``configured_output_cap`` of the run's chat model. Without
+        one, the ``max_tokens`` of the model entry is reserved.
+        """
         window = getattr(model_config, "context_window", None)
-        output_cap = getattr(model_config, "max_tokens", None)
+        output_cap = output_cap or getattr(model_config, "max_tokens", None)
         return cls(
             window if isinstance(window, int) else None,
             output_reserve_tokens=output_cap if isinstance(output_cap, int) else None,
@@ -179,8 +184,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             "token_counter": _callable_identity(self._token_counter),
         }
 
-    def _resolve_window_and_reserve(self, request: ModelRequest) -> tuple[int | None, int | None]:
-        model = getattr(request, "model", None)
+    def _resolve_window_and_reserve(self, model: Any) -> tuple[int | None, int | None]:
         if model is not None:
             for fallback_model, fallback_window, fallback_output_cap in self._fallback_budgets:
                 if fallback_model is model:
@@ -197,12 +201,19 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             window = _positive_int(declared)
         return window, self._output_reserve_tokens
 
-    def _resolve_budget_and_reserve(self, request: ModelRequest) -> tuple[int | None, int | None]:
-        window, output_reserve = self._resolve_window_and_reserve(request)
+    def _resolve_budget_and_reserve(self, model: Any) -> tuple[int | None, int | None]:
+        window, output_reserve = self._resolve_window_and_reserve(model)
         if window is None:
             return None, output_reserve
         reserve = output_reserve or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
         return max(1, window - reserve), output_reserve
+
+    def input_budget(self, model: Any) -> int | None:
+        """Return how many input tokens a request to *model* may have before it is trimmed.
+
+        ``None`` means that the window is unknown and nothing is trimmed.
+        """
+        return self._resolve_budget_and_reserve(model)[0]
 
     def _bounded_request(self, request: ModelRequest) -> ModelRequest:
         probe = _ACTIVE_BUDGET_PROBE.get()
@@ -215,7 +226,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 probe.known_fallback_models = self._known_fallback_models
             return request
 
-        normal_budget, output_reserve = self._resolve_budget_and_reserve(request)
+        normal_budget, output_reserve = self._resolve_budget_and_reserve(getattr(request, "model", None))
         override_budget = _positive_int(probe.override_budget) if probe is not None else None
         budget = override_budget if override_budget is not None else normal_budget
 

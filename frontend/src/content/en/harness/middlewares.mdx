@@ -205,12 +205,17 @@ summarization:
 
   # Trigger conditions — summarization runs when ANY threshold is met
   trigger:
-    - type: tokens # trigger when context exceeds N tokens
-      value: 32000
+    - type: fraction # trigger when context exceeds X% of the run model's context_window
+      value: 0.8 # 32000 tokens when the model declares no context_window
+    # - type: tokens  # trigger when context exceeds N tokens
+    #   value: 32000
     # - type: messages  # trigger when there are more than N messages
     #   value: 50
-    # - type: fraction  # trigger when context exceeds X% of model max
-    #   value: 0.8
+
+  # Upper limit in tokens for the fraction trigger. With a limit, the fraction also
+  # leaves out the tokens reserved for the answer
+  # (null = no limit, only the whole window counts)
+  max_trigger_tokens: 160000
 
   # How much recent history to keep after summarization
   keep:
