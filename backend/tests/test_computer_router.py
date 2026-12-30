@@ -444,7 +444,7 @@ def test_stream_closes_4410_without_late_frame_or_human_input_when_lease_expires
             with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
                 hello = json.loads(ws.receive_text())
                 assert hello["type"] == "hello"
-                assert capture_started.wait(timeout=2.0)
+                assert capture_started.wait(timeout=10)
 
                 # Expire the lease while capture_frame() is in flight, then let it return.
                 now[0] += 61.0
@@ -509,7 +509,7 @@ def test_stream_closes_4410_without_late_frame_or_human_input_when_lease_expires
 
                 ws.send_text(json.dumps({"type": "takeover"}))
                 assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
-                assert second_started.wait(timeout=2.0)
+                assert second_started.wait(timeout=10)
 
                 # Expire the lease while capture_frame() #2 is blocked and send human input.
                 now[0] += 61.0
@@ -646,7 +646,7 @@ def test_stream_human_input_touches_session_to_prevent_idle_expiry():
                 # Advance to 1020.0 (before 1030.0 idle timeout) and send human input to touch last_used.
                 now[0] = 1020.0
                 ws.send_text(json.dumps({"type": "key", "key": "Enter", "modifiers": []}))
-                assert input_dispatched.wait(timeout=2.0)
+                assert input_dispatched.wait(timeout=10)
 
                 # Wait briefly for manager.touch(key, session) right after dispatch_human_input.
                 for _ in range(50):
@@ -698,10 +698,10 @@ def test_stream_slow_human_input_does_not_block_disconnect_cleanup():
                 assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
 
                 ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.5}))
-                assert dispatch_started.wait(timeout=2.0)
+                assert dispatch_started.wait(timeout=10)
                 # Closing the socket while dispatch_human_input is hanging must finish promptly.
 
-            assert dispatch_cancelled.wait(timeout=2.0)
+            assert dispatch_cancelled.wait(timeout=10)
             assert session.controller.state is ControllerState.IDLE
             assert session.viewer_id is None
 

@@ -14,6 +14,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -2268,6 +2269,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
 ): T {
+  let readFinishesRun = false;
+  async function* endWithUnmount<Part>(
+    stream: AsyncIterable<Part>,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<Part> {
+    yield* stream;
+    // An aborted stream can end without an error. The SDK would take that as a
+    // finished run and drop the reconnect pointer.
+    signal?.throwIfAborted();
+    // The SDK reads the history next, and calls onFinish with the result.
+    readFinishesRun = true;
+  }
   const runs = baseClient?.runs;
   const threads = baseClient?.threads;
   const wrapRuns =
@@ -2287,17 +2300,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         runId: Parameters<typeof runs.joinStream>[1],
         options?: Parameters<typeof runs.joinStream>[2],
       ) => {
+        const unmountSignal = getUnmountSignal();
         const nextOptions =
           options instanceof AbortSignal
-            ? { signal: combineAbortSignals(options, getUnmountSignal()) }
+            ? { signal: combineAbortSignals(options, unmountSignal) }
             : {
                 ...options,
-                signal: combineAbortSignals(
-                  options?.signal,
-                  getUnmountSignal(),
-                ),
+                signal: combineAbortSignals(options?.signal, unmountSignal),
               };
-        return runs.joinStream(threadId, runId, nextOptions);
+        return endWithUnmount(
+          runs.joinStream(threadId, runId, nextOptions),
+          unmountSignal,
+        );
       }) as typeof runs.joinStream;
     }
     if (typeof runs.stream === "function") {
@@ -2305,11 +2319,18 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         threadId: Parameters<typeof runs.stream>[0],
         assistantId: Parameters<typeof runs.stream>[1],
         payload?: Parameters<typeof runs.stream>[2],
-      ) =>
-        runs.stream(threadId, assistantId, {
-          ...payload,
-          signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
-        })) as typeof runs.stream;
+      ) => {
+        // A message submitted after the chat was left is still sent.
+        const current = getUnmountSignal();
+        const unmountSignal = current?.aborted ? undefined : current;
+        return endWithUnmount(
+          runs.stream(threadId, assistantId, {
+            ...payload,
+            signal: combineAbortSignals(payload?.signal, unmountSignal),
+          }),
+          unmountSignal,
+        );
+      }) as typeof runs.stream;
     }
     wrappedClient.runs = wrappedRuns;
   }
@@ -2320,7 +2341,20 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       options?: Parameters<typeof threads.getHistory>[1],
     ) => {
       const started = nextThreadInterruptSeq();
-      const result = await threads.getHistory(historyThreadId, options);
+      const finishesRun = readFinishesRun;
+      readFinishesRun = false;
+      // Strict Mode remounts before this resolves, so the signal is the live one.
+      await Promise.resolve();
+      const signal = finishesRun ? undefined : getUnmountSignal();
+      const result = await threads
+        .getHistory(historyThreadId, {
+          ...options,
+          signal: combineAbortSignals(options?.signal, signal),
+        })
+        .catch((error: unknown) => {
+          if (signal?.aborted) return [];
+          throw error;
+        });
       if (result[0]) {
         interruptReads.set(result[0], {
           threadId: historyThreadId,
@@ -2596,19 +2630,16 @@ export function useThreadStream({
     [],
   );
 
-  // Abort in-flight SSE connections on unmount without cancelling the server run
-  // (the SDK's useStream leaves joinStream sockets open on unmount, which exhausts
-  // the browser's 6-connection HTTP/1.1 pool when side panels open and close).
+  // Abort history reads and in-flight SSE connections on unmount without
+  // cancelling the server run (the SDK's useStream leaves joinStream sockets open
+  // on unmount, which exhausts the browser's 6-connection HTTP/1.1 pool when side
+  // panels open and close). A layout effect runs in the commit that removes the
+  // chat; a passive cleanup leaves time for a queued read to start.
   const unmountAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController();
     unmountAbortRef.current = controller;
-    return () => {
-      controller.abort();
-      if (unmountAbortRef.current === controller) {
-        unmountAbortRef.current = null;
-      }
-    };
+    return () => controller.abort();
   }, []);
   const liveInterruptSnapshotSeqRef = useRef<{
     threadId: string | null;
@@ -4790,11 +4821,11 @@ export function useThreadRuns(
   const apiClient = getAPIClient();
   return useQuery<AppRun[]>({
     queryKey: ["thread", threadId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return [];
       }
-      const response = await apiClient.runs.list(threadId);
+      const response = await apiClient.runs.list(threadId, { signal });
       return response as AppRun[];
     },
     enabled: enabled && Boolean(threadId),

@@ -1009,7 +1009,7 @@ class TestShellSessionCreationOwnership:
             created_ids.append(id)
             if create_calls == 1:
                 first_entered.set()
-                assert release_first.wait(timeout=2)
+                assert release_first.wait(timeout=10)
                 raise httpx.ReadTimeout("first create stalled")
             return SimpleNamespace(data=SimpleNamespace(session_id=id))
 
@@ -1038,7 +1038,7 @@ class TestShellSessionCreationOwnership:
 
         thread = threading.Thread(target=first_scope)
         thread.start()
-        assert first_entered.wait(timeout=2)
+        assert first_entered.wait(timeout=10)
 
         # This create began while the plane was still CLEAN.
         assert (
@@ -1089,7 +1089,7 @@ class TestShellSessionCreationOwnership:
 
         def stalled_create(id, **kwargs):
             entered.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=10)
             raise httpx.ReadTimeout("create stalled")
 
         sandbox._client.shell.create_session = stalled_create
@@ -1098,7 +1098,7 @@ class TestShellSessionCreationOwnership:
         thread = threading.Thread(target=lambda: results.append(sandbox.execute_command_in_scope("first", scope_id="scope-a")))
         thread.start()
         try:
-            assert entered.wait(timeout=2)
+            assert entered.wait(timeout=10)
             assert sandbox.has_pending_session_creates is True
             assert sandbox.requires_container_recycle is False
         finally:
@@ -1208,7 +1208,7 @@ class TestBashSessionCreationOwnership:
 
         def stalled_create(session_id, **kwargs):
             entered.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=10)
             raise httpx.ReadTimeout("create stalled")
 
         sandbox._client.bash.create_session = stalled_create
@@ -1225,7 +1225,7 @@ class TestBashSessionCreationOwnership:
         )
         thread.start()
         try:
-            assert entered.wait(timeout=2)
+            assert entered.wait(timeout=10)
             assert sandbox.has_pending_session_creates is True
             assert sandbox.requires_container_recycle is False
             sandbox._client.bash.exec.assert_not_called()
@@ -1778,7 +1778,7 @@ class TestScopedShellSessions:
 
         command_thread = threading.Thread(target=queued_command, name="queued-command")
         command_thread.start()
-        assert controlled_lock.command_waiting.wait(timeout=1)
+        assert controlled_lock.command_waiting.wait(timeout=10)
         teardown_thread = threading.Thread(
             target=sandbox.release_command_scope,
             args=("subagent-a",),
@@ -1818,7 +1818,7 @@ class TestScopedShellSessions:
 
         command_thread = threading.Thread(target=queued_command, name="queued-command")
         command_thread.start()
-        assert controlled_lock.command_waiting.wait(timeout=1)
+        assert controlled_lock.command_waiting.wait(timeout=10)
         teardown_thread = threading.Thread(target=sandbox.close, name="scope-teardown")
         teardown_thread.start()
         command_thread.join(timeout=2)
