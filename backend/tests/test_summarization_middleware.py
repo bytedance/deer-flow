@@ -1524,6 +1524,31 @@ def test_compaction_assigns_unnamed_result_without_dropping_named_output() -> No
     assert prompt.index("reading a") < read_positions[0] < prompt.index("reading b") < read_positions[1]
 
 
+def test_compaction_does_not_let_a_unique_name_steal_an_earlier_result() -> None:
+    """A later exact-name match must not drop an earlier unnamed output.
+
+    Both results can be kept: the unnamed one only has the first declaration,
+    while the named one can also answer the later untyped declaration. Locking
+    the named result to the first declaration left the earlier output without
+    an owner.
+    """
+    from deerflow.agents.middlewares.tool_call_pairing import _assign_result_owners
+
+    declarations = [(1, "b"), (4, None)]
+    results = [
+        (3, ToolMessage(content="R0", tool_call_id="call_0", name=None)),
+        (7, ToolMessage(content="R1", tool_call_id="call_0", name="b")),
+    ]
+    assert _assign_result_owners(declarations, results) == [1, 4]
+
+    mixed = [(2, "b"), (4, None), (10, "a")]
+    mixed_results = [
+        (3, ToolMessage(content="R0", tool_call_id="call_0", name=None)),
+        (7, ToolMessage(content="R1", tool_call_id="call_0", name="b")),
+    ]
+    assert _assign_result_owners(mixed, mixed_results) == [2, 4]
+
+
 def test_compaction_keeps_late_outputs_with_distinct_owners() -> None:
     """Two late outputs must not both claim the latest reused turn.
 

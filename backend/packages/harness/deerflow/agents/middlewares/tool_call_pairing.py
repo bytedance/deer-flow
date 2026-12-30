@@ -614,26 +614,62 @@ def _assign_result_owners(
 
     A result can only answer a declaration that already exists in history, so
     eligibility considers only earlier turns. A name that selects exactly one
-    unclaimed declaration is locked first: one unnamed sibling must not turn the
-    whole id into FIFO and displace an unambiguous match. A completed group then
-    closes at a declaration boundary: when every remaining declaration before
-    the next declaration has exactly one remaining result, that prefix is
-    complete and pairs in storage order. An interrupted call leaves its
-    boundary short, so an appended turn cannot reopen or swap an earlier pair.
-    Otherwise the remaining results take a maximum compatible assignment,
-    trying named results first and preferring exact names and the latest
-    declaration, so a reused id cannot fill an interrupted call from an earlier
-    turn. Claims are made per result, so one declaration cannot take two
-    outputs.
+    unclaimed declaration is locked when that lock preserves the maximum number
+    of pairable results: one unnamed sibling must not turn the whole id into FIFO
+    and displace an unambiguous match, but a later name must not steal the only
+    declaration an earlier result can use. A completed group then closes at a
+    declaration boundary when it also preserves that maximum: when every
+    remaining declaration before the next declaration has exactly one remaining
+    result, that prefix is complete and pairs in storage order. An interrupted
+    call leaves its boundary short, so an appended turn cannot reopen or swap an
+    earlier pair. Otherwise the remaining results take a maximum compatible
+    assignment, trying named results first and preferring exact names and the
+    latest declaration. Claims are made per result, so one declaration cannot
+    take two outputs.
     """
     if not declarations:
         return [None] * len(results)
 
     owners: list[int | None] = [None] * len(results)
     claimed: set[int] = set()
+    candidates: dict[int, list[tuple[int, int]]] = {}
+    for position, (result_index, result) in enumerate(results):
+        wanted = result.name.strip() if _valid_tool_name(result.name) else None
+        matches = [
+            (declaration_position, declaration_index, wanted is not None and _valid_tool_name(call_name) and call_name.strip() == wanted)
+            for declaration_position, (declaration_index, call_name) in enumerate(declarations)
+            if declaration_index < result_index and _names_can_pair(call_name, result.name)
+        ]
+        candidates[position] = [(declaration_position, declaration_index) for declaration_position, declaration_index, exact in sorted(matches, key=lambda item: (not item[2], -item[1], item[0]))]
+
+    def maximum_matching_size(pending: list[int], extra_claimed: set[int] | None = None) -> int:
+        blocked = claimed | (extra_claimed or set())
+        matched: dict[int, int] = {}
+
+        def augment(position: int, seen: set[int]) -> bool:
+            for declaration_position, declaration_index in candidates[position]:
+                if declaration_position in blocked or declaration_position in seen:
+                    continue
+                seen.add(declaration_position)
+                previous_position = matched.get(declaration_position)
+                if previous_position is None or augment(previous_position, seen):
+                    matched[declaration_position] = position
+                    return True
+            return False
+
+        for position in pending:
+            augment(position, set())
+        return len(matched)
+
+    def can_claim(pairs: list[tuple[int, int]]) -> bool:
+        target = maximum_matching_size([position for position in range(len(results)) if owners[position] is None])
+        pair_claimed = {declaration_position for declaration_position, _ in pairs}
+        pair_owned = {position for _, position in pairs}
+        remaining = [position for position in range(len(results)) if owners[position] is None and position not in pair_owned]
+        return maximum_matching_size(remaining, pair_claimed) + len(pairs) == target
 
     def lock_unique_names() -> bool:
-        """Lock every result whose name now selects exactly one unclaimed declaration."""
+        """Lock exact-name matches that keep the maximum number of outputs."""
         locked = False
         for position, (result_index, result) in enumerate(results):
             if owners[position] is not None or not _valid_tool_name(result.name):
@@ -644,7 +680,7 @@ def _assign_result_owners(
                 for declaration_position, (declaration_index, call_name) in enumerate(declarations)
                 if declaration_index < result_index and declaration_position not in claimed and _valid_tool_name(call_name) and call_name.strip() == wanted
             ]
-            if len(matches) != 1:
+            if len(matches) != 1 or not can_claim([(matches[0], position)]):
                 continue
             owners[position] = declarations[matches[0]][0]
             claimed.add(matches[0])
@@ -652,7 +688,7 @@ def _assign_result_owners(
         return locked
 
     def close_completed_prefix() -> bool:
-        """Pair the earliest complete prefix of unclaimed declarations in storage order."""
+        """Pair the earliest complete prefix that keeps the maximum number of outputs."""
         remaining = [(declaration_position, declaration_index, call_name) for declaration_position, (declaration_index, call_name) in enumerate(declarations) if declaration_position not in claimed]
         pending_results = [(position, results[position][0], results[position][1]) for position in range(len(results)) if owners[position] is None]
         for length in range(1, len(remaining) + 1):
@@ -663,8 +699,11 @@ def _assign_result_owners(
             pairs = list(zip(remaining[:length], pending_results[:length], strict=True))
             if not all(declaration_index < result_index and _names_can_pair(call_name, result.name) for (_, declaration_index, call_name), (_, result_index, result) in pairs):
                 continue
-            for (declaration_position, declaration_index, _), (position, _, _) in pairs:
-                owners[position] = declaration_index
+            claim = [(declaration_position, position) for (declaration_position, _, _), (position, _, _) in pairs]
+            if not can_claim(claim):
+                continue
+            for declaration_position, position in claim:
+                owners[position] = declarations[declaration_position][0]
                 claimed.add(declaration_position)
             return True
         return False
@@ -687,7 +726,6 @@ def _assign_result_owners(
         (position for position in range(len(results)) if owners[position] is None),
         key=lambda position: (_result_tool_name(results[position][1]) is None, position),
     )
-    candidates: dict[int, list[tuple[int, int]]] = {}
     for position in fallback:
         result_index, result = results[position]
         wanted = result.name.strip() if _valid_tool_name(result.name) else None
@@ -698,25 +736,7 @@ def _assign_result_owners(
         ]
         candidates[position] = [(declaration_position, declaration_index) for declaration_position, declaration_index, exact in sorted(matches, key=lambda item: (not item[2], -item[1], item[0]))]
 
-    def maximum_matching_size(result_positions: list[int], excluded_declarations: set[int]) -> int:
-        matched: dict[int, int] = {}
-
-        def augment(position: int, seen: set[int]) -> bool:
-            for declaration_position, declaration_index in candidates[position]:
-                if declaration_position in excluded_declarations or declaration_position in seen:
-                    continue
-                seen.add(declaration_position)
-                previous_position = matched.get(declaration_position)
-                if previous_position is None or augment(previous_position, seen):
-                    matched[declaration_position] = position
-                    return True
-            return False
-
-        for position in result_positions:
-            augment(position, set())
-        return len(matched)
-
-    target = maximum_matching_size(fallback, set())
+    target = maximum_matching_size(fallback)
     fixed: dict[int, int] = {}
     used: set[int] = set()
     for position in fallback:
@@ -724,8 +744,7 @@ def _assign_result_owners(
         for declaration_position, declaration_index in candidates[position]:
             if declaration_position in used:
                 continue
-            trial_used = used | {declaration_position}
-            if len(fixed) + 1 + maximum_matching_size(remaining, trial_used) != target:
+            if len(fixed) + 1 + maximum_matching_size(remaining, used | {declaration_position}) != target:
                 continue
             fixed[position] = declaration_position
             used.add(declaration_position)
