@@ -159,14 +159,11 @@ _PYTEST_PARAMETER_ID_RE = re.compile(
     r"(\.py::[^\[\r\n]+)\[[^\r\n]*?\](?=[ \t]+(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS)\b|[ \t]+-[ \t]|[ \t]*\r?$)",
     re.MULTILINE,
 )
-# Skip reasons are free text. In verbose progress, SKIPPED must immediately
-# follow the node ID, not appear inside a FAILED line's diagnostic.
-_PYTEST_SKIP_REASON_RE = re.compile(
-    r"^(?:SKIPPED[ \t]+\[\d+\][ \t]+[^\r\n]+?\.py(?::\d+)?:[ \t]+"
-    r"|SKIPPED[ \t]+[^\r\n:]+\.py::[^\r\n]+?[ \t]+-[ \t]+"
-    r"|\S+\.py::\S+[ \t]+SKIPPED[ \t]+\()[^\r\n]*",
-    re.MULTILINE,
+_PYTEST_SKIP_REPORT_RE = re.compile(
+    r"^SKIPPED[ \t]+(?:\[\d+\][ \t]+[^\r\n]+?\.py(?::\d+)?:[ \t]+"
+    r"|[^\r\n:]+\.py::[^\r\n]+?[ \t]+-[ \t]+)"
 )
+_PYTEST_SKIP_PROGRESS_RE = re.compile(r"^(?!FAILED\b|ERROR\b|FAIL\b)[^\r\n:]+\.py::\S+[ \t]+SKIPPED[ \t]+\(")
 _NODE_TEST_SUMMARY_RE = re.compile(
     r"^(?P<prefix>\#|ℹ)[ \t]+tests (?P<total>[0-9]{1,9})\r?\n"
     r"(?P=prefix)[ \t]+suites [0-9]{1,9}\r?\n"
@@ -2195,6 +2192,33 @@ _SIBLING_TEST_SUMMARY_RE = re.compile(
 )
 
 
+def _strip_pytest_skip_reasons(text: str) -> str:
+    """Ignore counts in skip messages without consuming adjacent test reports."""
+    if "SKIPPED" not in text:
+        return text
+
+    lines = text.split("\n")
+    start = None
+    for i, line in enumerate(lines):
+        if _PYTEST_SKIP_REPORT_RE.match(line):
+            lines[i] = ""
+            if start is None:
+                start = i
+        elif _PYTEST_SKIP_PROGRESS_RE.match(line):
+            lines[i] = ""
+            start = None
+        elif start is not None:
+            # pytest prints multiline reasons verbatim. Only discard continuation
+            # lines if a timed pytest summary confirms skips in this run.
+            if _SIBLING_TEST_SUMMARY_RE.fullmatch(line):
+                if " skipped" in line and re.match(r"[ =\t]*\d+ ", line):
+                    lines[start + 1 : i] = [""] * (i - start - 1)
+                start = None
+            elif not line.strip() or re.match(r"(?:FAILED|ERROR|FAIL|PASSED|XFAIL|XPASS)\b|\d+ (?:failed|errors?)\s*$|=+|---|# |ℹ ", line):
+                start = None
+    return "\n".join(lines)
+
+
 def summarize_test_output(output: str) -> Literal["passed", "failed", "unverified"]:
     """Classify the complete recorded tool output before evidence is truncated.
 
@@ -2206,7 +2230,7 @@ def summarize_test_output(output: str) -> Literal["passed", "failed", "unverifie
     # point labels from negative/zero evidence too (`test('1 failed', ...)`).
     text = _NODE_TEST_POINT_RE.sub("", _ANSI_SGR_RE.sub("", output))
     text = _PYTEST_PARAMETER_ID_RE.sub(r"\1[]", text)
-    text = _PYTEST_SKIP_REASON_RE.sub("", text)
+    text = _strip_pytest_skip_reasons(text)
     build_summary = _build_test_summary_holds(text)
     node_summary = _node_test_summary_outcome(text)
     if node_summary is not None:

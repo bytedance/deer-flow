@@ -3028,6 +3028,12 @@ class TestTestsPassedLeaf:
     @pytest.mark.parametrize(
         ("output", "expected"),
         [
+            ("SKIPPED [1] test_demo.py:3: optional\nrequires 1 passed prerequisite\n1 skipped in 0.01s", (False, False)),
+            ("SKIPPED [1] test_demo.py:3: optional\n1 failed prerequisite\n1 passed, 1 skipped in 0.01s", (True, True)),
+            ("SKIPPED [1] test_demo.py:3: optional\nFAILED test_demo.py::test_check\n1 passed, 1 skipped in 0.01s", (True, False)),
+            ("SKIPPED [1] test_demo.py:3: optional\n1 failed in 0.02s\n1 passed, 1 skipped in 0.01s", (True, False)),
+            ("SKIPPED [1] test_demo.py:3: optional\n1 failed\n1 passed, 1 skipped in 0.01s", (True, False)),
+            ("SKIPPED [1] test_a.py:3: optional\n1 passed\nSKIPPED [1] test_b.py:4: optional\n2 skipped in 0.01s", (False, False)),
             ("SKIPPED [1] test_demo.py:3: requires 1 passed prerequisite\n1 skipped in 0.01s", (False, False)),
             ("SKIPPED [1] test_demo.py:3: 1 failed prerequisite\r\n1 passed, 1 skipped in 0.01s", (True, True)),
             ("test_demo.py::test_optional SKIPPED (0 passed) [100%]\n1 passed, 1 skipped in 0.01s", (True, True)),
@@ -3035,6 +3041,10 @@ class TestTestsPassedLeaf:
             ("SKIPPED test_demo.py::test_optional - Skipped: 1 passed\n1 skipped in 0.01s", (False, False)),
             ("1 passed in 0.01s\nFAILED test_demo.py::test_check - AssertionError: SKIPPED (optional)", (True, False)),
             ("SKIPPED [1] optional checks; 1 failed\n1 passed in 0.01s", (True, False)),
+            ("test_my demo.py::test_optional SKIPPED (1 passed) [100%]\n1 skipped in 0.01s", (False, False)),
+            ("SKIPPED [1] test_demo.py:3: optional\n1 passed\n1 skipped in 0.01s", (False, False)),
+            ("SKIPPED test_demo.py::test_optional - Skipped: optional\r\n1 passed\r\n1 skipped in 0.01s", (False, False)),
+            ("SKIPPED [1] test_demo.py:3: optional\n1 passed in 0.02s\n1 skipped in 0.01s", (True, True)),
         ],
     )
     def test_pytest_skip_reasons_are_not_test_counts(self, output, expected):
