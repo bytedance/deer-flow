@@ -1557,6 +1557,9 @@ export interface Translations {
     delete: string;
     deleteConfirm: string;
     deleteSuccess: string;
+    deleteActiveRunsError: string;
+    deleteInProgressError: string;
+    deleteConflictError: string;
     newChat: string;
     createPageTitle: string;
     createPageSubtitle: string;

@@ -930,6 +930,8 @@ def deploy_client(pat_env, tmp_path, monkeypatch):
     from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
     from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
+    from deerflow.runtime.runs import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
@@ -939,6 +941,7 @@ def deploy_client(pat_env, tmp_path, monkeypatch):
     monkeypatch.setattr(subagents, "get_managed_subagent_store", lambda *_: store)
 
     app, _repo, engine = pat_env
+    app.state.run_manager = RunManager(store=MemoryRunStore())
 
     @app.get("/api/scheduled-tasks")
     @require_permission("threads", "read")

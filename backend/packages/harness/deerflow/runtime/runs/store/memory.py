@@ -147,6 +147,8 @@ class MemoryRunStore(RunStore):
         idempotency_key=None,
         evidence_origin="unknown",
         evidence_agent_id=None,
+        agent_name=None,
+        agent_owner_user_id=None,
         idempotency_request=None,
         recovery: RunRecovery | None = None,
     ):
@@ -160,6 +162,8 @@ class MemoryRunStore(RunStore):
             "assistant_id": assistant_id,
             "evidence_origin": evidence_origin,
             "evidence_agent_id": evidence_agent_id,
+            "agent_name": agent_name.lower() if isinstance(agent_name, str) else agent_name,
+            "agent_owner_user_id": agent_owner_user_id,
             "user_id": user_id,
             "model_name": model_name,
             "status": status,
@@ -690,12 +694,21 @@ class MemoryRunStore(RunStore):
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
+        verify_agent_row_exists: bool = False,
+        required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        from deerflow.runtime.runs.manager import ConflictError
+        from deerflow.runtime.runs.manager import (
+            AgentActiveRunsConflictError,
+            AgentDeletionInProgressError,
+            ConflictError,
+        )
 
         now = datetime.now(UTC).isoformat()
         cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
+        normalized_agent_name = agent_name.lower() if isinstance(agent_name, str) else agent_name
 
         if idempotency_key is not None:
             for existing_id in self._runs_by_idempotency_key.get(idempotency_key, ()):
@@ -703,11 +716,73 @@ class MemoryRunStore(RunStore):
                 if existing is not None and existing.get("idempotency_key") == idempotency_key:
                     raise RunIdempotencyConflict(existing)
 
+        def _is_expired_peer_reservation(row: dict[str, Any]) -> bool:
+            if row.get("owner_worker_id") == owner_worker_id:
+                return False
+            existing_lease = row.get("lease_expires_at")
+            if existing_lease is None:
+                return False
+            try:
+                lease_dt = datetime.fromisoformat(existing_lease)
+                if lease_dt.tzinfo is None:
+                    lease_dt = lease_dt.replace(tzinfo=UTC)
+                return lease_dt < cutoff
+            except (ValueError, TypeError):
+                return False
+
+        expired_agent_deletions: list[dict[str, Any]] = []
+        if normalized_agent_name is not None and agent_owner_user_id is not None and operation_kind in ("run", "agent_delete", "agent_run_hold"):
+            for existing in self._runs.values():
+                if existing.get("status") not in ("pending", "running"):
+                    continue
+                if existing.get("agent_name") != normalized_agent_name or existing.get("agent_owner_user_id") != agent_owner_user_id:
+                    continue
+                existing_kind = existing.get("operation_kind", "run")
+                if operation_kind == "agent_delete":
+                    if existing_kind == "run":
+                        raise AgentActiveRunsConflictError(f"Agent '{normalized_agent_name}' has active runs")
+                    if existing_kind == "agent_run_hold":
+                        if _is_expired_peer_reservation(existing):
+                            expired_agent_deletions.append(existing)
+                        else:
+                            raise AgentActiveRunsConflictError(f"Agent '{normalized_agent_name}' has active runs")
+                    if existing_kind == "agent_delete":
+                        if _is_expired_peer_reservation(existing):
+                            expired_agent_deletions.append(existing)
+                        else:
+                            raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is already being deleted")
+                elif existing_kind == "agent_delete":
+                    if _is_expired_peer_reservation(existing):
+                        expired_agent_deletions.append(existing)
+                    else:
+                        raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is being deleted")
+            if operation_kind == "run" and required_agent_hold_run_id is not None:
+                hold = self._runs.get(required_agent_hold_run_id)
+                hold_valid = (
+                    hold is not None
+                    and hold.get("operation_kind") == "agent_run_hold"
+                    and hold.get("status") in ("pending", "running")
+                    and hold.get("owner_worker_id") == owner_worker_id
+                    and hold.get("agent_owner_user_id") == agent_owner_user_id
+                    and hold.get("agent_name") == normalized_agent_name
+                )
+                if hold_valid and hold is not None and hold.get("lease_expires_at") is not None:
+                    try:
+                        hold_lease = datetime.fromisoformat(hold["lease_expires_at"])
+                        if hold_lease.tzinfo is None:
+                            hold_lease = hold_lease.replace(tzinfo=UTC)
+                        if hold_lease <= datetime.now(UTC):
+                            hold_valid = False
+                    except (ValueError, TypeError):
+                        hold_valid = False
+                if not hold_valid:
+                    raise ConflictError(f"Agent '{normalized_agent_name}' admission hold is no longer active")
+
         # For reject: check if any active run exists in this thread.
         if multitask_strategy == "reject":
             for existing_id in self._runs_by_thread.get(thread_id, ()):
                 r = self._runs.get(existing_id)
-                if r is not None and r["status"] in ("pending", "running"):
+                if r is not None and r["status"] in ("pending", "running") and r not in expired_agent_deletions:
                     raise ConflictError(f"Thread {thread_id} already has an active run")
 
         # For interrupt/rollback: claim inflight runs in this thread.
@@ -783,6 +858,8 @@ class MemoryRunStore(RunStore):
             "assistant_id": assistant_id,
             "evidence_origin": evidence_origin,
             "evidence_agent_id": evidence_agent_id,
+            "agent_name": normalized_agent_name,
+            "agent_owner_user_id": agent_owner_user_id,
             "user_id": user_id,
             "model_name": model_name,
             "status": "pending",
@@ -803,6 +880,11 @@ class MemoryRunStore(RunStore):
         }
         if change_seq is None:
             change_seq = self._next_change_seq()
+        for expired in expired_agent_deletions:
+            expired["status"] = "interrupted"
+            expired["error"] = "Expired agent deletion reservation"
+            expired["updated_at"] = now
+            expired["change_seq"] = change_seq
         new_row["change_seq"] = change_seq
         previous = self._runs.get(run_id)
         if previous is not None:

@@ -1843,6 +1843,12 @@ export const enUS: Translations = {
     deleteConfirm:
       "Are you sure you want to delete this agent? This action cannot be undone.",
     deleteSuccess: "Agent deleted",
+    deleteActiveRunsError:
+      "This agent is currently running. Stop the active run or wait for it to finish before deleting.",
+    deleteInProgressError:
+      "This agent is already being deleted. Please wait a moment and try again.",
+    deleteConflictError:
+      "This agent could not be deleted because a conflicting operation is in progress. Please try again.",
     newChat: "New chat",
     createPageTitle: "Design your Agent",
     createPageSubtitle:

@@ -450,6 +450,21 @@ def load_agent_config(name: str | None, *, user_id: str | None = None) -> AgentC
     return shared.config
 
 
+def load_agent_config_with_owner(name: str | None, *, user_id: str | None = None) -> tuple[AgentConfig | None, str | None]:
+    """Load an agent's config together with the owner user ID of that definition.
+
+    Returns ``(None, None)`` when ``name`` is ``None``. For an own agent the
+    owner matches the effective ``user_id``; for a group-shared agent it is the
+    sharing administrator's user ID; for a legacy shared-layout file agent it
+    is ``None``.
+    """
+    if name is None:
+        return None, None
+    from deerflow.persistence.agents import get_agent_store
+
+    return get_agent_store().resolve_with_owner(name, user_id=user_id)
+
+
 def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> str | None:
     """Read the SOUL.md content for an agent, if any.
 

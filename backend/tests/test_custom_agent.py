@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 from pathlib import Path
@@ -616,8 +617,11 @@ def _make_test_app(tmp_path: Path):
     from _router_auth_helpers import make_authed_test_app
 
     from app.gateway.routers.agents import router
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     app = make_authed_test_app()
+    app.state.run_manager = RunManager(store=MemoryRunStore())
     app.include_router(router)
     return app
 
@@ -1538,3 +1542,1744 @@ class TestAgentsApiDisabled:
 
         assert get_response.status_code == 403
         assert put_response.status_code == 403
+
+
+class TestDeleteAgentActiveRunGuard:
+    """Acceptance tests for #10135: prevent deleting custom agents while runs are active."""
+
+    @staticmethod
+    def _make_start_run_request(
+        run_manager,
+        *,
+        user_id: str,
+        app_config=None,
+    ):
+        from types import SimpleNamespace
+
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+        from deerflow.runtime import MemoryStreamBridge
+        from deerflow.runtime.events.store.memory import MemoryRunEventStore
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        class _MemoryThreadStore:
+            def __init__(self) -> None:
+                self._threads: dict[str, dict] = {}
+
+            async def get(self, thread_id: str, *, user_id: str | None = None):
+                return self._threads.get(thread_id)
+
+            async def upsert(self, thread_id: str, **kwargs):
+                rec = {"thread_id": thread_id, "incarnation": "inc-1", **kwargs}
+                self._threads[thread_id] = rec
+                return rec
+
+            async def check_access(self, thread_id: str, user_id: str, *, require_existing: bool = False) -> bool:
+                return True
+
+        cfg = app_config or AppConfig(
+            models=[],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        )
+        state = SimpleNamespace(
+            run_manager=run_manager,
+            stream_bridge=MemoryStreamBridge(),
+            thread_store=_MemoryThreadStore(),
+            run_store=getattr(run_manager, "_store", None) or MemoryRunStore(),
+            checkpointer=InMemorySaver(),
+            store=None,
+            app_config=cfg,
+            config=cfg,
+            run_event_store=MemoryRunEventStore(),
+            extensions=None,
+        )
+        req_state = SimpleNamespace(
+            user=SimpleNamespace(id=user_id, system_role="user", disabled=False),
+            auth_source="session",
+            auth=None,
+        )
+        return SimpleNamespace(
+            app=SimpleNamespace(state=state),
+            state=req_state,
+            headers={},
+            cookies={},
+            _deerflow_test_bypass_auth=True,
+        )
+
+    @staticmethod
+    async def _setup_backend_env(tmp_path: Path, backend: str, monkeypatch):
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        from deerflow.config.agent_storage_config import AgentStorageConfig
+        from deerflow.config.app_config import AppConfig, set_app_config
+        from deerflow.config.database_config import DatabaseConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+        from deerflow.persistence.bootstrap import bootstrap_schema
+        from deerflow.persistence.run.sql import RunRepository
+
+        db_dir = tmp_path / f"db_{backend}"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "deerflow.db"
+        async_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+        engine = create_async_engine(async_url)
+        await bootstrap_schema(engine, backend="sqlite")
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        run_repo = RunRepository(session_factory)
+
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+        monkeypatch.setattr("deerflow.config.paths._paths", None)
+        app_config = AppConfig(
+            models=[],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            database=DatabaseConfig(backend="sqlite", sqlite_dir=str(db_dir)),
+            agent_storage=AgentStorageConfig(backend=backend),
+        )
+        set_app_config(app_config)
+        set_agents_api_config(AgentsApiConfig(enabled=True))
+        return engine, session_factory, run_repo, app_config
+
+    @staticmethod
+    async def _teardown_backend_env(engine, previous_api_config):
+        from deerflow.config.app_config import reset_app_config
+
+        set_agents_api_config(previous_api_config)
+        reset_app_config()
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    @pytest.mark.parametrize("active_status", ["pending", "running"])
+    async def test_delete_rejected_409_while_run_active_or_queued(self, tmp_path: Path, monkeypatch, backend: str, active_status: str):
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.config.paths import get_paths
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("guard-agent", {"description": "active-check"}, "Keep me safe", user_id="alice")
+            # Seed a co-located memory file to prove rejected delete does not touch memory.
+            mem_dir = get_paths().user_agent_dir("alice", "guard-agent")
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            mem_file = mem_dir / "memory.json"
+            mem_file.write_text('{"facts": ["keep"]}', encoding="utf-8")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                if active_status == "running":
+                    await mgr.set_status(record.run_id, RunStatus.running)
+                entered.set()
+                await release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+            ):
+                record = await start_run(
+                    RunCreateRequest(assistant_id="guard-agent", input={"messages": [{"role": "user", "content": "hi"}]}),
+                    f"thread-{backend}-{active_status}",
+                    req,
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5)
+
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("guard-agent", req)
+
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_has_active_runs"
+                # Agent config, SOUL, and memory must remain completely intact.
+                defn = store.get_definition("guard-agent", user_id="alice")
+                assert defn.config.description == "active-check"
+                assert defn.soul == "Keep me safe"
+                assert mem_file.read_text(encoding="utf-8") == '{"facts": ["keep"]}'
+                # Deletion must not silently cancel the active run.
+                persisted = await run_repo.get(record.run_id, user_id="alice")
+                assert persisted is not None
+                assert persisted["status"] == active_status
+                assert not record.abort_event.is_set()
+
+                # Once the run settles, deletion succeeds and completed run history stays intact.
+                release.set()
+                assert record.task is not None
+                await asyncio.wait_for(record.task, timeout=5)
+
+                await agents_router.delete_agent("guard-agent", req)
+                assert not store.exists("guard-agent", user_id="alice")
+                completed = await run_repo.get(record.run_id, user_id="alice")
+                assert completed is not None
+                assert completed["status"] == "success"
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    @pytest.mark.parametrize("terminal_status", ["success", "error", "interrupted", "timeout", "waiting_for_input"])
+    async def test_delete_allowed_when_only_terminal_runs_exist(self, tmp_path: Path, monkeypatch, backend: str, terminal_status: str):
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("done-agent", {"description": "done"}, "soul", user_id="alice")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+            rec = await run_manager.create_or_reject(
+                f"thread-term-{backend}-{terminal_status}",
+                "done-agent",
+                user_id="alice",
+                agent_name="done-agent",
+                agent_owner_user_id="alice",
+            )
+            await run_manager.set_status(rec.run_id, RunStatus(terminal_status))
+
+            await agents_router.delete_agent("done-agent", req)
+            assert not store.exists("done-agent", user_id="alice")
+            # Completed run history must remain intact.
+            row = await run_repo.get(rec.run_id, user_id="alice")
+            assert row is not None
+            assert row["status"] == terminal_status
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_same_name_agents_owned_by_different_users_are_isolated(self, tmp_path: Path, monkeypatch, backend: str):
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        try:
+            store = get_agent_store()
+            store.create("planner", {"description": "alice planner"}, "alice soul", user_id="alice")
+            store.create("planner", {"description": "bob planner"}, "bob soul", user_id="bob")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            bob_run = await run_manager.create_or_reject(
+                f"thread-bob-{backend}",
+                "planner",
+                user_id="bob",
+                agent_name="planner",
+                agent_owner_user_id="bob",
+            )
+
+            # Alice deleting her own "planner" is NOT blocked by Bob's active run.
+            alice_token = set_current_user(SimpleNamespace(id="alice"))
+            try:
+                alice_req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+                await agents_router.delete_agent("planner", alice_req)
+            finally:
+                reset_current_user(alice_token)
+
+            assert not store.exists("planner", user_id="alice")
+            assert store.exists("planner", user_id="bob")
+
+            # Bob deleting his own "planner" IS blocked by his active run.
+            bob_token = set_current_user(SimpleNamespace(id="bob"))
+            try:
+                bob_req = self._make_start_run_request(run_manager, user_id="bob", app_config=app_config)
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("planner", bob_req)
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_has_active_runs"
+            finally:
+                reset_current_user(bob_token)
+
+            assert store.exists("planner", user_id="bob")
+            row = await run_repo.get(bob_run.run_id, user_id="bob")
+            assert row is not None and row["status"] == "pending"
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_shared_agent_active_run_blocks_owner_delete_and_preserves_member_403(self, tmp_path: Path, monkeypatch):
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import AgentShare, get_agent_store
+        from deerflow.persistence.user.model import UserGroupRow, UserRow
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, session_factory, run_repo, app_config = await self._setup_backend_env(tmp_path, "db", monkeypatch)
+        try:
+            async with session_factory() as session:
+                session.add_all(
+                    [
+                        UserRow(id="alice", email="alice@example.com", system_role="admin", disabled=False),
+                        UserRow(id="bob", email="bob@example.com", system_role="user", disabled=False),
+                        UserGroupRow(user_id="bob", provider="keycloak", group_name="/team"),
+                    ]
+                )
+                await session.commit()
+
+            store = get_agent_store()
+            store.create("shared-reviewer", {"description": "admin shared"}, "shared soul", user_id="alice")
+            store.set_shares("shared-reviewer", [AgentShare("keycloak", "/team")], user_id="alice")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                entered.set()
+                await release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            # Bob starts a run on Alice's shared agent.
+            bob_token = set_current_user(SimpleNamespace(id="bob"))
+            try:
+                bob_req = self._make_start_run_request(run_manager, user_id="bob", app_config=app_config)
+                with (
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+                ):
+                    record = await start_run(
+                        RunCreateRequest(assistant_id="shared-reviewer", input={"messages": [{"role": "user", "content": "review"}]}),
+                        "thread-shared-bob",
+                        bob_req,
+                    )
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+
+                # Run row records the resolved owner (alice), not just the caller (bob).
+                row = await run_repo.get(record.run_id, user_id="bob")
+                assert row is not None
+                assert row["agent_name"] == "shared-reviewer"
+                assert row["agent_owner_user_id"] == "alice"
+
+                # Member Bob still gets 403 (authorization check runs before active-run check).
+                with pytest.raises(HTTPException) as member_exc:
+                    await agents_router.delete_agent("shared-reviewer", bob_req)
+                assert member_exc.value.status_code == 403
+            finally:
+                reset_current_user(bob_token)
+
+            # Owner Alice gets 409 while Bob's shared-agent run is active.
+            alice_token = set_current_user(SimpleNamespace(id="alice"))
+            try:
+                alice_req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+                with pytest.raises(HTTPException) as owner_exc:
+                    await agents_router.delete_agent("shared-reviewer", alice_req)
+                assert owner_exc.value.status_code == 409
+                assert owner_exc.value.detail["code"] == "agent_has_active_runs"
+                assert store.exists("shared-reviewer", user_id="alice")
+
+                # Once Bob's run completes, Alice can delete her shared agent.
+                release.set()
+                assert record.task is not None
+                await asyncio.wait_for(record.task, timeout=5)
+
+                await agents_router.delete_agent("shared-reviewer", alice_req)
+                assert not store.exists("shared-reviewer", user_id="alice")
+            finally:
+                reset_current_user(alice_token)
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_concurrent_delete_and_run_admission_across_two_gateways(self, tmp_path: Path, monkeypatch, backend: str):
+        import threading
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            gateway_a = RunManager(store=run_repo, worker_id="gw-a")
+            gateway_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gateway_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gateway_b, user_id="alice", app_config=app_config)
+
+            # Case 1: Gateway A holds the durable agent_delete reservation; Gateway B
+            # cannot admit a new run for that agent in the middle of deletion.
+            store.create("race-a", {"description": "race"}, "soul", user_id="alice")
+            delete_entered = threading.Event()
+            release_delete = threading.Event()
+            store_cls = type(store)
+            real_delete = store_cls.delete
+
+            def paused_delete(self_store, name, *, user_id=None):
+                delete_entered.set()
+                assert release_delete.wait(timeout=5)
+                return real_delete(self_store, name, user_id=user_id)
+
+            monkeypatch.setattr(store_cls, "delete", paused_delete)
+            delete_task = asyncio.create_task(agents_router.delete_agent("race-a", req_a))
+            try:
+                assert await asyncio.to_thread(delete_entered.wait, 5)
+                with (
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not launch during delete")),
+                    pytest.raises(HTTPException) as admit_exc,
+                ):
+                    await start_run(
+                        RunCreateRequest(assistant_id="race-a", input={"messages": [{"role": "user", "content": "hi"}]}),
+                        f"thread-race-a-{backend}",
+                        req_b,
+                    )
+                assert admit_exc.value.status_code == 409
+                assert admit_exc.value.detail["code"] == "agent_deletion_in_progress"
+            finally:
+                release_delete.set()
+                await delete_task
+            monkeypatch.setattr(store_cls, "delete", real_delete)
+            assert not store.exists("race-a", user_id="alice")
+            assert await run_repo.list_by_thread(f"thread-race-a-{backend}", user_id="alice") == []
+
+            # Case 2: Gateway B passes early config load, Gateway A deletes the agent
+            # completely before Gateway B reaches durable admission; Gateway B's
+            # admission recheck cancels/avoids the unborn run and rejects with 409.
+            store.create("race-b", {"description": "race"}, "soul", user_id="alice")
+            from app.gateway import services as gw_services
+
+            real_load = gw_services._load_scope_agent_target
+            load_done = asyncio.Event()
+            resume_b = asyncio.Event()
+
+            async def paused_load(*args, **kwargs):
+                result = await real_load(*args, **kwargs)
+                load_done.set()
+                await resume_b.wait()
+                return result
+
+            worker_called = False
+
+            async def unexpected_worker(*_args, **_kwargs):
+                nonlocal worker_called
+                worker_called = True
+
+            with (
+                patch.object(gw_services, "_load_scope_agent_target", side_effect=paused_load),
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=unexpected_worker),
+            ):
+                run_task = asyncio.create_task(
+                    start_run(
+                        RunCreateRequest(assistant_id="race-b", input={"messages": [{"role": "user", "content": "hi"}]}),
+                        f"thread-race-b-{backend}",
+                        req_b,
+                    )
+                )
+                await asyncio.wait_for(load_done.wait(), timeout=5)
+                await agents_router.delete_agent("race-b", req_a)
+                assert not store.exists("race-b", user_id="alice")
+                resume_b.set()
+
+                with pytest.raises(HTTPException) as late_exc:
+                    await run_task
+                assert late_exc.value.status_code == 409
+                assert late_exc.value.detail["code"] == "agent_deleted"
+            assert not worker_called
+            # No pending/running run may remain after the aborted admission.
+            rows = await run_repo.list_by_thread(f"thread-race-b-{backend}", user_id="alice")
+            assert all(row["status"] not in ("pending", "running") for row in rows)
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_mixed_case_and_context_agent_name_routing_blocks_delete(self, tmp_path: Path, monkeypatch, backend: str):
+        """Runs routed via context['agent_name'] (assistant_id='lead_agent') and mixed case still block DELETE."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("my-planner", {"description": "case"}, "soul", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                entered.set()
+                await release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+            ):
+                rec = await start_run(
+                    RunCreateRequest(
+                        assistant_id="lead_agent",
+                        context={"agent_name": "My-Planner"},
+                        input={"messages": [{"role": "user", "content": "hi"}]},
+                    ),
+                    f"thread-ctx-{backend}",
+                    req,
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5)
+
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("MY-PLANNER", req)
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_has_active_runs"
+
+                release.set()
+                assert rec.task is not None
+                await asyncio.wait_for(rec.task, timeout=5)
+
+            await agents_router.delete_agent("MY-PLANNER", req)
+            assert not store.exists("my-planner", user_id="alice")
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_multiple_threads_keep_delete_blocked_until_all_settle(self, tmp_path: Path, monkeypatch, backend: str):
+        """Completing one thread's run does not allow deletion while another thread still runs the agent."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("multi-agent", {"description": "multi"}, "soul", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            r1 = await run_manager.create_or_reject(
+                f"t1-{backend}",
+                "multi-agent",
+                user_id="alice",
+                agent_name="multi-agent",
+                agent_owner_user_id="alice",
+            )
+            r2 = await run_manager.create_or_reject(
+                f"t2-{backend}",
+                "multi-agent",
+                user_id="alice",
+                agent_name="multi-agent",
+                agent_owner_user_id="alice",
+            )
+            await run_manager.set_status(r1.run_id, RunStatus.success)
+
+            # r2 is still pending -> delete must still fail with 409.
+            with pytest.raises(HTTPException) as exc_info:
+                await agents_router.delete_agent("multi-agent", req)
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail["code"] == "agent_has_active_runs"
+
+            await run_manager.set_status(r2.run_id, RunStatus.error, error="boom")
+            await agents_router.delete_agent("multi-agent", req)
+            assert not store.exists("multi-agent", user_id="alice")
+            # Both historical run records remain intact.
+            assert (await run_repo.get(r1.run_id, user_id="alice"))["status"] == "success"
+            assert (await run_repo.get(r2.run_id, user_id="alice"))["status"] == "error"
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_default_lead_agent_and_bootstrap_runs_do_not_block_custom_agent_delete(self, tmp_path: Path, monkeypatch):
+        """Default lead_agent runs and is_bootstrap runs never falsely block deleting custom agent 'lead-agent'."""
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("lead-agent", {"description": "custom named lead-agent"}, "soul", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            entered_default = asyncio.Event()
+            entered_bootstrap = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                if record.thread_id == "t-default":
+                    entered_default.set()
+                else:
+                    entered_bootstrap.set()
+                await release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+            ):
+                r_default = await start_run(
+                    RunCreateRequest(assistant_id="lead_agent", input={"messages": [{"role": "user", "content": "hi"}]}),
+                    "t-default",
+                    req,
+                )
+                r_boot = await start_run(
+                    RunCreateRequest(
+                        assistant_id="lead_agent",
+                        context={"agent_name": "lead-agent", "is_bootstrap": True},
+                        input={"messages": [{"role": "user", "content": "create"}]},
+                    ),
+                    "t-bootstrap",
+                    req,
+                )
+                await asyncio.wait_for(entered_default.wait(), timeout=5)
+                await asyncio.wait_for(entered_bootstrap.wait(), timeout=5)
+
+                # Neither default lead_agent nor bootstrap run records custom agent ownership.
+                assert (await run_repo.get(r_default.run_id, user_id="alice"))["agent_name"] is None
+                assert (await run_repo.get(r_boot.run_id, user_id="alice"))["agent_name"] is None
+
+                await agents_router.delete_agent("lead-agent", req)
+                assert not store.exists("lead-agent", user_id="alice")
+
+                release.set()
+                await asyncio.gather(r_default.task, r_boot.task)
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_shared_agent_shadowing_revocation_and_multi_member_runs(self, tmp_path: Path, monkeypatch):
+        """Cover private shadowing of a shared agent, share revocation mid-run, and multiple group members."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import AgentShare, get_agent_store
+        from deerflow.persistence.user.model import UserGroupRow, UserRow
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, session_factory, run_repo, app_config = await self._setup_backend_env(tmp_path, "db", monkeypatch)
+        try:
+            async with session_factory() as session:
+                session.add_all(
+                    [
+                        UserRow(id="alice", email="alice@example.com", system_role="admin", disabled=False),
+                        UserRow(id="bob", email="bob@example.com", system_role="user", disabled=False),
+                        UserRow(id="charlie", email="charlie@example.com", system_role="user", disabled=False),
+                        UserGroupRow(user_id="bob", provider="keycloak", group_name="/team"),
+                        UserGroupRow(user_id="charlie", provider="keycloak", group_name="/team"),
+                    ]
+                )
+                await session.commit()
+
+            store = get_agent_store()
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+
+            # 1) Shadowing: Alice shares 'shadowed', Bob creates his own private 'shadowed' and runs it.
+            store.create("shadowed", {"description": "alice shared"}, "alice soul", user_id="alice")
+            store.set_shares("shadowed", [AgentShare("keycloak", "/team")], user_id="alice")
+            store.create("shadowed", {"description": "bob private"}, "bob soul", user_id="bob")
+
+            bob_entered = asyncio.Event()
+            bob_release = asyncio.Event()
+
+            async def bob_worker(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                bob_entered.set()
+                await bob_release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            bob_token = set_current_user(SimpleNamespace(id="bob"))
+            try:
+                bob_req = self._make_start_run_request(run_manager, user_id="bob", app_config=app_config)
+                with (
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", side_effect=bob_worker),
+                ):
+                    bob_rec = await start_run(
+                        RunCreateRequest(assistant_id="shadowed", input={"messages": [{"role": "user", "content": "hi"}]}),
+                        "t-bob-shadow",
+                        bob_req,
+                    )
+                    await asyncio.wait_for(bob_entered.wait(), timeout=5)
+                assert (await run_repo.get(bob_rec.run_id, user_id="bob"))["agent_owner_user_id"] == "bob"
+            finally:
+                reset_current_user(bob_token)
+
+            # Alice CAN delete her shared 'shadowed' because Bob is running his own private copy.
+            alice_token = set_current_user(SimpleNamespace(id="alice"))
+            try:
+                alice_req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+                await agents_router.delete_agent("shadowed", alice_req)
+                assert not store.exists("shadowed", user_id="alice")
+            finally:
+                reset_current_user(alice_token)
+
+            bob_release.set()
+            assert bob_rec.task is not None
+            await asyncio.wait_for(bob_rec.task, timeout=5)
+
+            # 2) Multi-member + share revocation mid-run: Bob and Charlie both run Alice's shared 'team-bot'.
+            store.create("team-bot", {"description": "team"}, "team soul", user_id="alice")
+            store.set_shares("team-bot", [AgentShare("keycloak", "/team")], user_id="alice")
+
+            entered_map = {"t-team-bob": asyncio.Event(), "t-team-charlie": asyncio.Event()}
+            release_map = {"t-team-bob": asyncio.Event(), "t-team-charlie": asyncio.Event()}
+
+            async def team_worker(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                entered_map[record.thread_id].set()
+                await release_map[record.thread_id].wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=team_worker),
+            ):
+                bt = set_current_user(SimpleNamespace(id="bob"))
+                try:
+                    rec_bob = await start_run(
+                        RunCreateRequest(assistant_id="team-bot", input={"messages": [{"role": "user", "content": "b"}]}),
+                        "t-team-bob",
+                        self._make_start_run_request(run_manager, user_id="bob", app_config=app_config),
+                    )
+                finally:
+                    reset_current_user(bt)
+
+                ct = set_current_user(SimpleNamespace(id="charlie"))
+                try:
+                    rec_charlie = await start_run(
+                        RunCreateRequest(assistant_id="team-bot", input={"messages": [{"role": "user", "content": "c"}]}),
+                        "t-team-charlie",
+                        self._make_start_run_request(run_manager, user_id="charlie", app_config=app_config),
+                    )
+                finally:
+                    reset_current_user(ct)
+
+                await asyncio.wait_for(entered_map["t-team-bob"].wait(), timeout=5)
+                await asyncio.wait_for(entered_map["t-team-charlie"].wait(), timeout=5)
+
+            # Even after Alice revokes shares AND Bob finishes, Charlie's in-flight run still blocks deletion.
+            store.set_shares("team-bot", [], user_id="alice")
+            release_map["t-team-bob"].set()
+            assert rec_bob.task is not None
+            await asyncio.wait_for(rec_bob.task, timeout=5)
+
+            alice_token = set_current_user(SimpleNamespace(id="alice"))
+            try:
+                alice_req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("team-bot", alice_req)
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_has_active_runs"
+
+                release_map["t-team-charlie"].set()
+                assert rec_charlie.task is not None
+                await asyncio.wait_for(rec_charlie.task, timeout=5)
+
+                await agents_router.delete_agent("team-bot", alice_req)
+                assert not store.exists("team-bot", user_id="alice")
+            finally:
+                reset_current_user(alice_token)
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_internal_owner_header_run_blocks_owner_delete(self, tmp_path: Path, monkeypatch):
+        """Scheduled/channel runs admitted via internal auth + owner header block that owner's DELETE."""
+        from fastapi import HTTPException
+
+        from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL
+        from app.gateway.internal_auth import INTERNAL_OWNER_USER_ID_HEADER_NAME, INTERNAL_SYSTEM_ROLE
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        try:
+            store = get_agent_store()
+            store.create("cron-agent", {"description": "scheduled"}, "soul", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+
+            internal_req = self._make_start_run_request(run_manager, user_id="internal", app_config=app_config)
+            internal_req.state.user = SimpleNamespace(id="internal", system_role=INTERNAL_SYSTEM_ROLE, disabled=False)
+            internal_req.state.auth_source = AUTH_SOURCE_INTERNAL
+            internal_req.headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: "alice"}
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                entered.set()
+                await release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+                patch("app.gateway.services.resolve_trusted_internal_owner_for_attribution", new=AsyncMock(return_value=SimpleNamespace(id="alice", disabled=False))),
+            ):
+                rec = await start_run(
+                    RunCreateRequest(assistant_id="cron-agent", input={"messages": [{"role": "user", "content": "tick"}]}),
+                    "t-cron-alice",
+                    internal_req,
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5)
+
+            alice_token = set_current_user(SimpleNamespace(id="alice"))
+            try:
+                alice_req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("cron-agent", alice_req)
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_has_active_runs"
+
+                release.set()
+                assert rec.task is not None
+                await asyncio.wait_for(rec.task, timeout=5)
+                await agents_router.delete_agent("cron-agent", alice_req)
+                assert not store.exists("cron-agent", user_id="alice")
+            finally:
+                reset_current_user(alice_token)
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_duplicate_deletes_and_idempotent_retry_during_delete(self, tmp_path: Path, monkeypatch):
+        """Second concurrent DELETE returns 409; idempotent retry of an existing run still replays while delete is active."""
+        import threading
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run_reporting_reuse
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("idem-agent", {"description": "idem"}, "soul", user_id="alice")
+            gw_a = RunManager(store=run_repo, worker_id="gw-a")
+            gw_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gw_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+
+            # Create and complete an idempotent run on Gateway A.
+            body = RunCreateRequest(assistant_id="idem-agent", input={"messages": [{"role": "user", "content": "once"}]})
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", new=AsyncMock()),
+            ):
+                first = await start_run_reporting_reuse(body, "t-idem", req_a, idempotency_key="http:alice:t-idem:k1")
+                await gw_a.set_status(first.record.run_id, RunStatus.success)
+
+            # Hold delete in flight on Gateway A.
+            entered = threading.Event()
+            release = threading.Event()
+            store_cls = type(store)
+            real_delete = store_cls.delete
+
+            def paused_delete(self_store, name, *, user_id=None):
+                entered.set()
+                assert release.wait(timeout=5)
+                return real_delete(self_store, name, user_id=user_id)
+
+            monkeypatch.setattr(store_cls, "delete", paused_delete)
+            delete_task = asyncio.create_task(agents_router.delete_agent("idem-agent", req_a))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+
+                # Concurrent second DELETE gets 409 agent_deletion_in_progress.
+                with pytest.raises(HTTPException) as dup_exc:
+                    await agents_router.delete_agent("idem-agent", req_b)
+                assert dup_exc.value.status_code == 409
+                assert dup_exc.value.detail["code"] == "agent_deletion_in_progress"
+
+                # Idempotent retry of the ALREADY-ADMITTED run replays cleanly instead of 409ing.
+                with (
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", side_effect=AssertionError("retry must not launch worker")),
+                ):
+                    replayed = await start_run_reporting_reuse(body, "t-idem", req_b, idempotency_key="http:alice:t-idem:k1")
+                assert replayed.reused is True
+                assert replayed.record.run_id == first.record.run_id
+
+                # Brand-new idempotency key is rejected with 409 agent_deletion_in_progress.
+                with (
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", side_effect=AssertionError("must not launch")),
+                    pytest.raises(HTTPException) as new_exc,
+                ):
+                    await start_run_reporting_reuse(body, "t-idem", req_b, idempotency_key="http:alice:t-idem:k2")
+                assert new_exc.value.status_code == 409
+                assert new_exc.value.detail["code"] == "agent_deletion_in_progress"
+            finally:
+                release.set()
+                await delete_task
+                monkeypatch.setattr(store_cls, "delete", real_delete)
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store_kind", ["memory", "sqlite", "none"])
+    async def test_interrupt_strategy_rejected_during_agent_delete_without_disrupting_existing_run(self, tmp_path: Path, monkeypatch, store_kind: str):
+        """A run with multitask_strategy='interrupt' targeting a deleting agent fails without interrupting the thread's live run."""
+        from deerflow.runtime import AgentDeletionInProgressError, RunManager, RunStatus
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        engine = None
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        try:
+            if store_kind == "sqlite":
+                engine, _sf, store, _cfg = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+            elif store_kind == "memory":
+                store = MemoryRunStore()
+            else:
+                store = None
+
+            mgr = RunManager(store=store, worker_id="gw-1")
+            live = await mgr.create_or_reject("t-live", "lead_agent", user_id="alice")
+            await mgr.set_status(live.run_id, RunStatus.running)
+
+            async with mgr.reserve_agent_deletion("doomed", owner_user_id="alice"):
+                with pytest.raises(AgentDeletionInProgressError):
+                    await mgr.create_or_reject(
+                        "t-live",
+                        "doomed",
+                        user_id="alice",
+                        multitask_strategy="interrupt",
+                        agent_name="doomed",
+                        agent_owner_user_id="alice",
+                    )
+
+            # The live run on t-live must remain completely untouched.
+            current = await mgr.get(live.run_id, user_id="alice")
+            assert current is not None
+            assert current.status == RunStatus.running
+        finally:
+            if engine is not None:
+                await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_reservation_released_after_failed_or_cancelled_delete_and_recreate_cycle(self, tmp_path: Path, monkeypatch):
+        """Failed delete (500), cancelled delete, and delete->recreate->run cycles never leave wedged reservations."""
+        import threading
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("phoenix", {"description": "v1"}, "soul1", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            # 1) store.delete raises OSError -> 500, reservation MUST be released.
+            store_cls = type(store)
+            real_delete = store_cls.delete
+            with patch.object(store_cls, "delete", side_effect=OSError("disk busy")):
+                with pytest.raises(HTTPException) as err_exc:
+                    await agents_router.delete_agent("phoenix", req)
+                assert err_exc.value.status_code == 500
+
+            # Immediate new run succeeds after the failed delete.
+            rec1 = await run_manager.create_or_reject("t-p1", "phoenix", user_id="alice", agent_name="phoenix", agent_owner_user_id="alice")
+            await run_manager.set_status(rec1.run_id, RunStatus.success)
+
+            # 2) Repeated cancellation mid-delete drains write AND releases reservation.
+            started = threading.Event()
+            release = threading.Event()
+
+            def slow_delete(self_store, name, *, user_id=None):
+                started.set()
+                assert release.wait(timeout=5)
+                return real_delete(self_store, name, user_id=user_id)
+
+            monkeypatch.setattr(store_cls, "delete", slow_delete)
+            task = asyncio.create_task(agents_router.delete_agent("phoenix", req))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                await asyncio.sleep(0.02)
+                task.cancel()
+                await asyncio.sleep(0.02)
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+                monkeypatch.setattr(store_cls, "delete", real_delete)
+
+            assert not store.exists("phoenix", user_id="alice")
+
+            # 3) Recreate with same name, start active run -> blocked with 409 -> complete -> 204.
+            store.create("phoenix", {"description": "v2"}, "soul2", user_id="alice")
+            rec2 = await run_manager.create_or_reject("t-p2", "phoenix", user_id="alice", agent_name="phoenix", agent_owner_user_id="alice")
+            with pytest.raises(HTTPException) as active_exc:
+                await agents_router.delete_agent("phoenix", req)
+            assert active_exc.value.status_code == 409
+            assert active_exc.value.detail["code"] == "agent_has_active_runs"
+
+            await run_manager.set_status(rec2.run_id, RunStatus.success)
+            await agents_router.delete_agent("phoenix", req)
+            assert not store.exists("phoenix", user_id="alice")
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_expired_peer_agent_delete_reservation_reclaimed_while_live_peer_blocks(self, tmp_path: Path, monkeypatch):
+        """A crashed peer's expired agent_delete row does not wedge runs/deletes; a live peer lease still blocks."""
+        from datetime import UTC, datetime, timedelta
+
+        from deerflow.runtime import AgentDeletionInProgressError, RunManager
+        from deerflow.runtime.runs.manager import agent_delete_operation_thread_id
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, _app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        try:
+            live_peer = RunManager(store=run_repo, worker_id="gw-live")
+
+            # 1) Live peer lease in the future -> blocks both run admission and delete on gw-live.
+            future_lease = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+            live_res_tid = agent_delete_operation_thread_id("alice", "live-lock")
+            await run_repo.put(
+                "res-live",
+                thread_id=live_res_tid,
+                user_id="alice",
+                status="pending",
+                operation_kind="agent_delete",
+                owner_worker_id="gw-other",
+                lease_expires_at=future_lease,
+                agent_name="live-lock",
+                agent_owner_user_id="alice",
+            )
+            with pytest.raises(AgentDeletionInProgressError):
+                await live_peer.create_or_reject("t-blocked", "live-lock", user_id="alice", agent_name="live-lock", agent_owner_user_id="alice")
+            with pytest.raises(AgentDeletionInProgressError):
+                async with live_peer.reserve_agent_deletion("live-lock", owner_user_id="alice"):
+                    pass
+
+            # 2) Expired peer lease from crashed worker -> gw-live reclaims and admits cleanly.
+            expired_lease = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+            exp_res_tid = agent_delete_operation_thread_id("alice", "crashed-lock")
+            await run_repo.put(
+                "res-expired",
+                thread_id=exp_res_tid,
+                user_id="alice",
+                status="pending",
+                operation_kind="agent_delete",
+                owner_worker_id="gw-crashed",
+                lease_expires_at=expired_lease,
+                agent_name="crashed-lock",
+                agent_owner_user_id="alice",
+            )
+            async with live_peer.reserve_agent_deletion("crashed-lock", owner_user_id="alice"):
+                pass
+            reclaimed = await run_repo.get("res-expired", user_id="alice")
+            assert reclaimed is not None and reclaimed["status"] == "interrupted"
+
+            # 3) Startup orphan reconciliation cleans up an expired agent_delete row without crashing.
+            exp_res_tid2 = agent_delete_operation_thread_id("alice", "orphan-lock")
+            await run_repo.put(
+                "res-orphan",
+                thread_id=exp_res_tid2,
+                user_id="alice",
+                status="pending",
+                operation_kind="agent_delete",
+                owner_worker_id="gw-crashed",
+                lease_expires_at=expired_lease,
+                agent_name="orphan-lock",
+                agent_owner_user_id="alice",
+            )
+            recovered = await live_peer.reconcile_orphaned_inflight_runs(error="orphan cleanup")
+            # Non-run reservations are cleaned up in the DB without emitting run-recovery notifications.
+            assert all(r.run_id != "res-orphan" for r in recovered)
+            orphan_row = await run_repo.get("res-orphan", user_id="alice")
+            assert orphan_row is not None and orphan_row["status"] == "error"
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    def test_http_delete_wire_contract_and_fail_closed_503_without_run_manager(self, agent_client, tmp_path):
+        """End-to-end HTTP TestClient verifies 409 JSON envelope and 503 fail-closed when run_manager is missing."""
+        from _router_auth_helpers import make_authed_test_app
+
+        from app.gateway.routers.agents import router
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        assert agent_client.post("/api/agents", json={"name": "http-busy", "soul": "busy"}).status_code == 201
+        user_id = get_effective_user_id()
+        run_manager = agent_client.app.state.run_manager
+        asyncio.run(
+            run_manager.create_or_reject(
+                "t-http-busy",
+                "http-busy",
+                user_id=user_id,
+                agent_name="http-busy",
+                agent_owner_user_id=user_id,
+            )
+        )
+
+        resp = agent_client.delete("/api/agents/http-busy")
+        assert resp.status_code == 409
+        body = resp.json()
+        assert body["detail"]["code"] == "agent_has_active_runs"
+        assert "http-busy" in body["detail"]["message"]
+
+        # Fail closed (503) if an app mounts the agents router without run_manager.
+        bare_app = make_authed_test_app()
+        bare_app.include_router(router)
+        with TestClient(bare_app) as bare_client:
+            fail_closed = bare_client.delete("/api/agents/http-busy")
+            assert fail_closed.status_code == 503
+
+    def test_postgres_advisory_lock_key_and_partial_index_compilation(self):
+        """Verify PostgreSQL advisory lock key bounds/uniqueness and partial index DDL compilation."""
+        from sqlalchemy.dialects import postgresql
+        from sqlalchemy.schema import CreateIndex
+
+        from deerflow.persistence.run.model import RunRow
+        from deerflow.persistence.run.sql import _agent_pg_advisory_lock_key
+
+        k_lower = _agent_pg_advisory_lock_key("alice", "planner")
+        k_upper = _agent_pg_advisory_lock_key("alice", "PLANNER")
+        k_other_owner = _agent_pg_advisory_lock_key("bob", "planner")
+        k_concat_a = _agent_pg_advisory_lock_key("a", "bc")
+        k_concat_b = _agent_pg_advisory_lock_key("ab", "c")
+
+        for k in (k_lower, k_upper, k_other_owner, k_concat_a, k_concat_b):
+            assert -(2**63) <= k < 2**63
+        assert k_lower == k_upper
+        assert k_lower != k_other_owner
+        assert k_concat_a != k_concat_b
+
+        idx = next(i for i in RunRow.__table__.indexes if i.name == "ix_runs_agent_active")
+        ddl = str(CreateIndex(idx).compile(dialect=postgresql.dialect()))
+        assert "ix_runs_agent_active" in ddl
+        assert "WHERE status IN ('pending', 'running') AND operation_kind IN ('run', 'agent_delete', 'agent_run_hold') AND agent_name IS NOT NULL" in ddl
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yaml_name", ["helper", "Research Helper"])
+    async def test_file_agent_with_mismatched_or_spaced_yaml_name_is_guarded_by_dir_key(self, tmp_path: Path, monkeypatch, yaml_name: str):
+        """Regression for P1-2: guard keys off the directory name, not config.yaml's `name:` field."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.config.paths import get_paths
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            agent_dir = get_paths().user_agent_dir("alice", "ag")
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            (agent_dir / "config.yaml").write_text(f"name: {yaml_name}\ndescription: test\n", encoding="utf-8")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                entered.set()
+                await release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+            ):
+                rec = await start_run(
+                    RunCreateRequest(assistant_id="ag", input={"messages": [{"role": "user", "content": "hi"}]}),
+                    f"t-yaml-name-{yaml_name.replace(' ', '_')}",
+                    req,
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5)
+
+                row = await run_repo.get(rec.run_id, user_id="alice")
+                assert row is not None
+                assert row["agent_name"] == "ag"
+                assert row["agent_owner_user_id"] == "alice"
+
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("ag", req)
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_has_active_runs"
+
+                release.set()
+                assert rec.task is not None
+                await asyncio.wait_for(rec.task, timeout=5)
+
+            await agents_router.delete_agent("ag", req)
+            assert not agent_dir.exists()
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_agent_delete_after_store_commit_before_local_register_does_not_wedge(self, tmp_path: Path, monkeypatch):
+        """Regression for P1-3: cancelling DELETE between DB commit and local registration cleans up the row."""
+        from deerflow.runtime import RunManager
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, _app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        try:
+            mgr = RunManager(store=run_repo, worker_id="gw-1")
+            real_create = run_repo.create_thread_operation_atomic
+            committed = asyncio.Event()
+            proceed = asyncio.Event()
+
+            async def delayed_after_commit(*args, **kwargs):
+                result = await real_create(*args, **kwargs)
+                committed.set()
+                await proceed.wait()
+                return result
+
+            monkeypatch.setattr(run_repo, "create_thread_operation_atomic", delayed_after_commit)
+
+            async def run_reserve():
+                async with mgr.reserve_agent_deletion("wedge-test", owner_user_id="alice"):
+                    pass
+
+            task = asyncio.create_task(run_reserve())
+            await asyncio.wait_for(committed.wait(), timeout=5)
+            task.cancel()
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            monkeypatch.setattr(run_repo, "create_thread_operation_atomic", real_create)
+            # Neither a subsequent run nor a subsequent delete may be wedged.
+            rec = await mgr.create_or_reject("t-after-cancel", "wedge-test", user_id="alice", agent_name="wedge-test", agent_owner_user_id="alice")
+            assert rec.status.value == "pending"
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_interrupt_strategy_does_not_kill_existing_run_when_target_agent_already_deleted(self, tmp_path: Path, monkeypatch, backend: str):
+        """Regression for P1-4: interrupt/rollback on a just-deleted agent must not kill the thread's live run."""
+        from fastapi import HTTPException
+
+        from app.gateway import services as gw_services
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import AgentDeletedError, RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("doomed-int", {"description": "doomed"}, "soul", user_id="alice")
+
+            gw_a = RunManager(store=run_repo, worker_id="gw-a")
+            gw_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gw_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+
+            # Seed an active lead_agent run on the thread.
+            live = await gw_b.create_or_reject(f"t-int-{backend}", "lead_agent", user_id="alice")
+            await gw_b.set_status(live.run_id, RunStatus.running)
+
+            real_load = gw_services._load_scope_agent_target
+            loaded = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def paused_load(*args, **kwargs):
+                res = await real_load(*args, **kwargs)
+                loaded.set()
+                await resume.wait()
+                return res
+
+            with (
+                patch.object(gw_services, "_load_scope_agent_target", side_effect=paused_load),
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not start")),
+            ):
+                t = asyncio.create_task(
+                    start_run(
+                        RunCreateRequest(
+                            assistant_id="doomed-int",
+                            multitask_strategy="interrupt",
+                            input={"messages": [{"role": "user", "content": "hi"}]},
+                        ),
+                        f"t-int-{backend}",
+                        req_b,
+                    )
+                )
+                await asyncio.wait_for(loaded.wait(), timeout=5)
+                await agents_router.delete_agent("doomed-int", req_a)
+                resume.set()
+                with pytest.raises(HTTPException) as exc_info:
+                    await t
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_deleted"
+
+            # The thread's existing live run must NOT have been interrupted.
+            current = await run_repo.get(live.run_id, user_id="alice")
+            assert current is not None and current["status"] == "running"
+
+            # Also prove DB-level atomic AgentRow check protects against racing past pre-check.
+            if backend == "db":
+                with pytest.raises(AgentDeletedError):
+                    await gw_b.create_or_reject(
+                        f"t-int-{backend}",
+                        "doomed-int",
+                        user_id="alice",
+                        multitask_strategy="interrupt",
+                        agent_name="doomed-int",
+                        agent_owner_user_id="alice",
+                        verify_agent_row_exists=True,
+                    )
+                still_live = await run_repo.get(live.run_id, user_id="alice")
+                assert still_live is not None and still_live["status"] == "running"
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_lease_loss_before_vs_during_delete_reports_accurate_outcome(self, tmp_path: Path, monkeypatch):
+        """Regression for P2-1: lease loss before delete aborts safely (409); lease loss *during* an already-started delete reports 204."""
+        import threading
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            # 1) Lease lost BEFORE delete starts -> 409 and agent is NOT deleted.
+            store.create("lease-before", {"description": "keep"}, "soul", user_id="alice")
+            with patch.object(run_manager, "owns_active_admission", new=AsyncMock(return_value=False)):
+                with pytest.raises(HTTPException) as exc_info:
+                    await agents_router.delete_agent("lease-before", req)
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_delete_conflict"
+            assert store.exists("lease-before", user_id="alice")
+
+            # 2) Lease lost *during* store.delete (setting abort_event AND cancelling the
+            # request task while run_drained_write drains the worker thread) -> reports
+            # the real 204 deletion outcome instead of a misleading 409.
+            store.create("lease-during", {"description": "gone"}, "soul", user_id="alice")
+            delete_entered = threading.Event()
+            release_delete = threading.Event()
+            store_cls = type(store)
+            real_delete = store_cls.delete
+
+            def paused_delete(self_store, name, *, user_id=None):
+                delete_entered.set()
+                assert release_delete.wait(timeout=5)
+                return real_delete(self_store, name, user_id=user_id)
+
+            monkeypatch.setattr(store_cls, "delete", paused_delete)
+            delete_task = asyncio.create_task(agents_router.delete_agent("lease-during", req))
+            try:
+                assert await asyncio.to_thread(delete_entered.wait, 5)
+                # Simulate heartbeat lease loss: set abort_event and cancel the reservation task.
+                reservations = [r for r in run_manager._runs.values() if r.operation_kind.value == "agent_delete" and r.agent_name == "lease-during"]
+                assert len(reservations) == 1
+                reservations[0].abort_event.set()
+                delete_task.cancel()
+                await asyncio.sleep(0.02)
+                release_delete.set()
+                # Must return cleanly (None -> HTTP 204), not raise HTTP 409.
+                assert await delete_task is None
+            finally:
+                release_delete.set()
+                monkeypatch.setattr(store_cls, "delete", real_delete)
+            assert not store.exists("lease-during", user_id="alice")
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_legacy_and_memory_only_delete_rejections_do_not_cancel_buffered_memory(self, tmp_path: Path, monkeypatch, backend: str):
+        """Regression for P2-2 + Nit 2: rejecting legacy or memory-only dirs on file or db stores preserves buffered memory."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.agents.memory.manager import get_memory_manager, reset_memory_manager
+        from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+        from deerflow.config.paths import get_paths
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        orig_mem = get_memory_config()
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        reset_memory_manager()
+        set_memory_config(MemoryConfig(enabled=True, manager_class="deermem", backend_config={"storage_path": str(tmp_path / "mem")}))
+        try:
+            paths = get_paths()
+            mem_only_dir = paths.user_agent_dir("alice", "mem-only")
+            mem_only_dir.mkdir(parents=True, exist_ok=True)
+            (mem_only_dir / "memory.json").write_text('{"facts": []}', encoding="utf-8")
+
+            manager = get_memory_manager()
+            with patch.object(manager._queue, "_schedule_timer"):
+                manager._queue.add(thread_id="t2", messages=["m"], agent_name="mem-only", user_id="alice")
+                if backend == "file":
+                    legacy_dir = paths.agent_dir("legacy-bot")
+                    legacy_dir.mkdir(parents=True, exist_ok=True)
+                    (legacy_dir / "config.yaml").write_text("name: legacy-bot\n", encoding="utf-8")
+                    manager._queue.add(thread_id="t1", messages=["m"], agent_name="legacy-bot", user_id="alice")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            if backend == "file":
+                with pytest.raises(HTTPException) as legacy_exc:
+                    await agents_router.delete_agent("legacy-bot", req)
+                assert legacy_exc.value.status_code == 409
+
+            with pytest.raises(HTTPException) as mem_exc:
+                await agents_router.delete_agent("mem-only", req)
+            assert mem_exc.value.status_code == 409
+
+            assert manager._queue.pending_count == (2 if backend == "file" else 1)
+        finally:
+            set_memory_config(orig_mem)
+            reset_memory_manager()
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_shared_agent_shadowed_mid_admission_reports_agent_target_changed(self, tmp_path: Path, monkeypatch):
+        """Regression for Nit #2: shadowing a shared agent before admission reports agent_target_changed, not agent_deleted."""
+        from fastapi import HTTPException
+
+        from app.gateway import services as gw_services
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import AgentShare, get_agent_store
+        from deerflow.persistence.user.model import UserGroupRow, UserRow
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, session_factory, run_repo, app_config = await self._setup_backend_env(tmp_path, "db", monkeypatch)
+        try:
+            async with session_factory() as session:
+                session.add_all(
+                    [
+                        UserRow(id="alice", email="alice@example.com", system_role="admin", disabled=False),
+                        UserRow(id="bob", email="bob@example.com", system_role="user", disabled=False),
+                        UserGroupRow(user_id="bob", provider="keycloak", group_name="/team"),
+                    ]
+                )
+                await session.commit()
+
+            store = get_agent_store()
+            store.create("shared-change", {"description": "alice"}, "soul", user_id="alice")
+            store.set_shares("shared-change", [AgentShare("keycloak", "/team")], user_id="alice")
+
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            bob_req = self._make_start_run_request(run_manager, user_id="bob", app_config=app_config)
+
+            real_load = gw_services._load_scope_agent_target
+            loaded = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def paused_load(*args, **kwargs):
+                res = await real_load(*args, **kwargs)
+                loaded.set()
+                await resume.wait()
+                return res
+
+            bob_token = set_current_user(SimpleNamespace(id="bob"))
+            try:
+                with (
+                    patch.object(gw_services, "_load_scope_agent_target", side_effect=paused_load),
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", side_effect=AssertionError("must not start")),
+                ):
+                    t = asyncio.create_task(
+                        start_run(
+                            RunCreateRequest(assistant_id="shared-change", input={"messages": [{"role": "user", "content": "hi"}]}),
+                            "t-shadow-change",
+                            bob_req,
+                        )
+                    )
+                    await asyncio.wait_for(loaded.wait(), timeout=5)
+                    # Bob creates a private agent of the same name before admission completes.
+                    store.create("shared-change", {"description": "bob private"}, "bob soul", user_id="bob")
+                    resume.set()
+                    with pytest.raises(HTTPException) as exc_info:
+                        await t
+                    assert exc_info.value.status_code == 409
+                    assert exc_info.value.detail["code"] == "agent_target_changed"
+            finally:
+                reset_current_user(bob_token)
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_file_agent_deleted_just_before_admission_preserves_existing_run_and_idempotency_key(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ):
+        """Two-Gateway SQLite regression: deleting a file-backed agent right before
+        an interrupt run enters admission must neither interrupt the existing run
+        nor consume the caller's fresh Idempotency-Key."""
+        from contextlib import asynccontextmanager
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("ephemeral-file", {"description": "file agent"}, "soul", user_id="alice")
+            gw_a = RunManager(store=run_repo, worker_id="gw-a")
+            gw_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gw_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+
+            lead_entered = asyncio.Event()
+            lead_release = asyncio.Event()
+            second_entered = asyncio.Event()
+            second_release = asyncio.Event()
+
+            async def fake_run_agent(_bridge, mgr, record, **_kwargs):
+                await mgr.set_status(record.run_id, RunStatus.running)
+                if record.assistant_id == "lead_agent":
+                    lead_entered.set()
+                    await lead_release.wait()
+                else:
+                    second_entered.set()
+                    await second_release.wait()
+                await mgr.set_status(record.run_id, RunStatus.success)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+            ):
+                # 1) Start an active lead_agent run on Gateway B.
+                lead_run = await start_run(
+                    RunCreateRequest(assistant_id="lead_agent", input={"messages": [{"role": "user", "content": "keep alive"}]}),
+                    "t-file-race",
+                    req_b,
+                )
+                await asyncio.wait_for(lead_entered.wait(), timeout=5)
+
+                # 2) Pause Gateway B right before acquiring deletion exclusion.
+                before_hold = asyncio.Event()
+                resume_b = asyncio.Event()
+                real_reserve = gw_b.reserve_agent_admission
+                paused_once = False
+
+                @asynccontextmanager
+                async def paused_reserve(*args, **kwargs):
+                    nonlocal paused_once
+                    if not paused_once:
+                        paused_once = True
+                        before_hold.set()
+                        await resume_b.wait()
+                    async with real_reserve(*args, **kwargs) as hold:
+                        yield hold
+
+                monkeypatch.setattr(gw_b, "reserve_agent_admission", paused_reserve)
+
+                idem_key = "idem-file-race-recreate"
+                req_b_idem = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+                req_b_idem.headers = {"Idempotency-Key": idem_key}
+
+                b_task = asyncio.create_task(
+                    start_run(
+                        RunCreateRequest(
+                            assistant_id="ephemeral-file",
+                            multitask_strategy="interrupt",
+                            input={"messages": [{"role": "user", "content": "run custom"}]},
+                        ),
+                        "t-file-race",
+                        req_b_idem,
+                    )
+                )
+                await asyncio.wait_for(before_hold.wait(), timeout=5)
+
+                # 3) Gateway A completes DELETE while Gateway B is paused before admission.
+                await agents_router.delete_agent("ephemeral-file", req_a)
+                assert not store.exists("ephemeral-file", user_id="alice")
+
+                # 4) Resume Gateway B: must return 409 agent_deleted with zero side effects.
+                resume_b.set()
+                with pytest.raises(HTTPException) as exc_info:
+                    await b_task
+                assert exc_info.value.status_code == 409
+                assert exc_info.value.detail["code"] == "agent_deleted"
+
+                # Existing lead_agent run must still be running (NOT interrupted).
+                lead_row = await run_repo.get(lead_run.run_id, user_id="alice")
+                assert lead_row is not None and lead_row["status"] == "running"
+                assert not lead_run.abort_event.is_set()
+
+                # Fresh Idempotency-Key must NOT have been consumed.
+                assert await run_repo.find_idempotent_run(idem_key, user_id="alice") is None
+
+                # 5) Recreate the agent and retry with the same Idempotency-Key: must admit cleanly.
+                store.create("ephemeral-file", {"description": "recreated"}, "soul", user_id="alice")
+                lead_release.set()
+                assert lead_run.task is not None
+                await asyncio.wait_for(lead_run.task, timeout=5)
+
+                retry_start = await start_run(
+                    RunCreateRequest(
+                        assistant_id="ephemeral-file",
+                        multitask_strategy="interrupt",
+                        input={"messages": [{"role": "user", "content": "run custom"}]},
+                    ),
+                    "t-file-race",
+                    req_b_idem,
+                )
+                assert retry_start.idempotency_reused is False
+                await asyncio.wait_for(second_entered.wait(), timeout=5)
+                second_release.set()
+                assert retry_start.task is not None
+                await asyncio.wait_for(retry_start.task, timeout=5)
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_concurrent_delete_returns_same_conflict_code_on_same_and_peer_gateway(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+        backend: str,
+    ):
+        """Regression: same-worker and peer concurrent DELETE must both return agent_deletion_in_progress."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("same-code-bot", {"description": "bot"}, "soul", user_id="alice")
+            gw_a = RunManager(store=run_repo, worker_id="gw-a")
+            gw_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gw_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+
+            async with gw_a.reserve_agent_deletion("same-code-bot", owner_user_id="alice"):
+                with pytest.raises(HTTPException) as same_exc:
+                    await agents_router.delete_agent("same-code-bot", req_a)
+                assert same_exc.value.status_code == 409
+                assert same_exc.value.detail["code"] == "agent_deletion_in_progress"
+
+                with pytest.raises(HTTPException) as peer_exc:
+                    await agents_router.delete_agent("same-code-bot", req_b)
+                assert peer_exc.value.status_code == 409
+                assert peer_exc.value.detail["code"] == "agent_deletion_in_progress"
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)

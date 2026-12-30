@@ -129,6 +129,26 @@ class AgentStore(abc.ABC):
         """Return config and SOUL together; the db backend reads both from one row. Raises like :meth:`get`."""
         return AgentDefinition(self.get(name, user_id=user_id), self.get_soul(name, user_id=user_id))
 
+    def resolve_with_owner(self, name: str, *, user_id: str | None = None) -> tuple[AgentConfig, str | None]:
+        """Return ``(config, owner_user_id)`` for ``name`` visible to ``user_id``.
+
+        Resolves the caller's own agent first, falling back to a group-shared
+        agent when supported. ``owner_user_id`` identifies the owner of the
+        underlying custom agent record (or ``None`` for a legacy unscoped
+        file-layout agent). Raises :class:`FileNotFoundError` when no agent is
+        visible to ``user_id``.
+        """
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        effective_user = user_id or get_effective_user_id()
+        try:
+            return self.get(name, user_id=effective_user), effective_user
+        except FileNotFoundError:
+            shared = self.get_shared(name, user_id=effective_user)
+            if shared is None:
+                raise
+            return shared.config, self.shared_owner(name, user_id=effective_user)
+
     @abc.abstractmethod
     def list(self, *, user_id: str | None = None) -> list[AgentConfig]:
         """Return every custom agent owned by ``user_id``, sorted by name."""

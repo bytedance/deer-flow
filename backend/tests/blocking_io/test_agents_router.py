@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from app.gateway.routers.agents import (
     AgentCreateRequest,
@@ -35,6 +37,8 @@ from app.gateway.routers.agents import (
 )
 from deerflow.config.agents_api_config import load_agents_api_config_from_dict
 from deerflow.config.paths import get_paths
+from deerflow.runtime import RunManager, RunStatus
+from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.user_context import get_effective_user_id
 
 pytestmark = pytest.mark.asyncio
@@ -69,13 +73,34 @@ async def test_delete_agent_does_not_block_event_loop(tmp_path: Path, monkeypatc
     load_agents_api_config_from_dict({"enabled": True})
     try:
         user_id = get_effective_user_id()
-        user_id = get_effective_user_id()
         # test-side seeding (resolution offloaded; not exercised on the loop)
         agent_dir = await asyncio.to_thread(get_paths().user_agent_dir, user_id, "loop-test-agent")
         await asyncio.to_thread(agent_dir.mkdir, parents=True, exist_ok=True)
         await asyncio.to_thread((agent_dir / "config.yaml").write_text, "name: loop-test-agent\n", encoding="utf-8")
 
-        await delete_agent("loop-test-agent")
+        run_manager = RunManager(store=MemoryRunStore())
+        request = SimpleNamespace(
+            state=SimpleNamespace(),
+            cookies={},
+            app=SimpleNamespace(state=SimpleNamespace(run_manager=run_manager)),
+            _deerflow_test_bypass_auth=True,
+        )
+
+        # Active-run 409 branch must also stay non-blocking on the event loop.
+        active = await run_manager.create_or_reject(
+            "thread-loop-active",
+            "loop-test-agent",
+            user_id=user_id,
+            agent_name="loop-test-agent",
+            agent_owner_user_id=user_id,
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await delete_agent("loop-test-agent", request)
+        assert exc_info.value.status_code == 409
+        assert await asyncio.to_thread(agent_dir.exists)
+
+        await run_manager.set_status(active.run_id, RunStatus.success)
+        await delete_agent("loop-test-agent", request)
 
         assert not await asyncio.to_thread(agent_dir.exists)
     finally:
@@ -138,5 +163,30 @@ async def test_user_profile_endpoints_do_not_block_event_loop(tmp_path: Path, mo
         # test-side check (resolution offloaded; not exercised on the loop)
         user_md = await asyncio.to_thread(get_paths().user_md_file, get_effective_user_id())
         assert await asyncio.to_thread(user_md.read_text, encoding="utf-8") == "I prefer terse answers.\n"
+    finally:
+        load_agents_api_config_from_dict({})
+
+
+async def test_start_run_agent_identity_helpers_do_not_block_event_loop(tmp_path: Path, monkeypatch) -> None:
+    """Custom-agent target loading and existence rechecks in start_run stay off the event loop."""
+    from app.gateway.services import _check_agent_run_target_status, _load_scope_agent_target
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    load_agents_api_config_from_dict({"enabled": True})
+    try:
+        user_id = get_effective_user_id()
+        agent_dir = await asyncio.to_thread(get_paths().user_agent_dir, user_id, "loop-run-agent")
+        await asyncio.to_thread(agent_dir.mkdir, parents=True, exist_ok=True)
+        await asyncio.to_thread((agent_dir / "config.yaml").write_text, "name: loop-run-agent\n", encoding="utf-8")
+
+        cfg, canonical_name, owner, is_sql = await _load_scope_agent_target(assistant_id="loop-run-agent", user_id=user_id)
+        assert cfg is not None
+        assert canonical_name == "loop-run-agent"
+        assert owner == user_id
+        assert is_sql is False
+
+        status = await _check_agent_run_target_status(agent_name="loop-run-agent", owner_user_id=user_id, caller_user_id=user_id)
+        assert status == "ok"
     finally:
         load_agents_api_config_from_dict({})

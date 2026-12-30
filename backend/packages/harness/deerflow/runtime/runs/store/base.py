@@ -234,6 +234,8 @@ class RunStore(abc.ABC):
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> None:
         pass
@@ -623,6 +625,10 @@ class RunStore(abc.ABC):
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
+        verify_agent_row_exists: bool = False,
+        required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Atomically create an active thread operation with cross-process uniqueness.

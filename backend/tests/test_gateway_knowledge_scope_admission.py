@@ -224,10 +224,10 @@ async def test_scope_agent_lookup_reports_a_missing_agent(monkeypatch) -> None:
     def _missing(name, *, user_id=None):
         raise FileNotFoundError(name)
 
-    monkeypatch.setattr(services, "load_agent_config", _missing)
+    monkeypatch.setattr(services, "load_agent_config_with_owner", _missing)
 
     with pytest.raises(HTTPException) as excinfo:
-        await services._load_scope_agent_config(assistant_id="Ghost_Agent", user_id="u1")
+        await services._load_scope_agent_target(assistant_id="Ghost_Agent", user_id="u1")
 
     assert excinfo.value.status_code == 422
     assert excinfo.value.detail == "Agent 'ghost-agent' not found"
@@ -240,10 +240,10 @@ async def test_scope_agent_lookup_reports_an_unreadable_agent_config(monkeypatch
     def _corrupt(name, *, user_id=None):
         raise ValueError("bad yaml")
 
-    monkeypatch.setattr(services, "load_agent_config", _corrupt)
+    monkeypatch.setattr(services, "load_agent_config_with_owner", _corrupt)
 
     with pytest.raises(HTTPException) as excinfo:
-        await services._load_scope_agent_config(assistant_id="broken-agent", user_id="u1")
+        await services._load_scope_agent_target(assistant_id="broken-agent", user_id="u1")
 
     assert excinfo.value.status_code == 422
     assert excinfo.value.detail == "Agent 'broken-agent' configuration could not be loaded"
@@ -264,10 +264,10 @@ async def test_scope_agent_lookup_rejects_an_invalid_agent_name_without_loading(
     def _unexpected(name, *, user_id=None):
         raise AssertionError("an invalid agent name must not reach the agent store")
 
-    monkeypatch.setattr(services, "load_agent_config", _unexpected)
+    monkeypatch.setattr(services, "load_agent_config_with_owner", _unexpected)
 
     with pytest.raises(HTTPException) as excinfo:
-        await services._load_scope_agent_config(assistant_id=agent_name, user_id="u1")
+        await services._load_scope_agent_target(assistant_id=agent_name, user_id="u1")
 
     assert excinfo.value.status_code == 422
     assert excinfo.value.detail == detail
@@ -281,11 +281,11 @@ async def test_scope_agent_lookup_bounds_an_oversized_invalid_agent_name(monkeyp
     def _unexpected(name, *, user_id=None):
         raise AssertionError("an invalid agent name must not reach the agent store")
 
-    monkeypatch.setattr(services, "load_agent_config", _unexpected)
+    monkeypatch.setattr(services, "load_agent_config_with_owner", _unexpected)
     oversized = "Bad Name!" + "x" * 100_000
 
     with pytest.raises(HTTPException) as excinfo:
-        await services._load_scope_agent_config(assistant_id=oversized, user_id="u1")
+        await services._load_scope_agent_target(assistant_id=oversized, user_id="u1")
 
     assert excinfo.value.status_code == 422
     assert excinfo.value.detail.startswith("Invalid agent_name 'Bad Name!xxx")
@@ -301,10 +301,10 @@ async def test_scope_agent_lookup_bounds_an_oversized_missing_agent_name(monkeyp
     def _missing(name, *, user_id=None):
         raise FileNotFoundError(name)
 
-    monkeypatch.setattr(services, "load_agent_config", _missing)
+    monkeypatch.setattr(services, "load_agent_config_with_owner", _missing)
 
     with pytest.raises(HTTPException) as excinfo:
-        await services._load_scope_agent_config(assistant_id="a" * 100_000, user_id="u1")
+        await services._load_scope_agent_target(assistant_id="a" * 100_000, user_id="u1")
 
     assert excinfo.value.status_code == 422
     assert excinfo.value.detail.startswith("Agent 'aaa")

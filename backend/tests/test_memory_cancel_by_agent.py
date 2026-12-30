@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
@@ -11,6 +12,17 @@ from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.core.queue import ConversationContext
 from deerflow.agents.memory.manager import MemoryManager, get_memory_manager, reset_memory_manager
 from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+from deerflow.runtime import RunManager
+from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+
+def _delete_request(run_manager: RunManager | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        state=SimpleNamespace(),
+        cookies={},
+        app=SimpleNamespace(state=SimpleNamespace(run_manager=run_manager or RunManager(store=MemoryRunStore()))),
+        _deerflow_test_bypass_auth=True,
+    )
 
 
 def test_deermem_cancel_by_agent_uses_canonical_bucket(tmp_path) -> None:
@@ -134,7 +146,7 @@ def test_delete_agent_cancels_before_and_after_successful_delete(tmp_path) -> No
             patch.object(agents_router, "get_agent_store", return_value=store),
             patch.object(agents_router, "_cancel_pending_memory_for_agent", side_effect=tracked_cancel),
         ):
-            asyncio.run(agents_router.delete_agent("Gone"))
+            asyncio.run(agents_router.delete_agent("Gone", _delete_request()))
 
         assert order == ["cancel", "delete", "cancel"]
         assert manager._queue.pending_count == 1
@@ -176,7 +188,7 @@ def test_delete_agent_still_cancels_when_memory_disabled(tmp_path) -> None:
             patch.object(agents_router, "get_effective_user_id", return_value="user-1"),
             patch.object(agents_router, "get_agent_store", return_value=store),
         ):
-            asyncio.run(agents_router.delete_agent("Gone"))
+            asyncio.run(agents_router.delete_agent("Gone", _delete_request()))
 
         assert manager._queue.pending_count == 0
     finally:
@@ -201,9 +213,61 @@ def test_delete_agent_still_cancels_before_rejected_delete() -> None:
         patch.object(agents_router, "get_memory_manager", return_value=manager),
     ):
         try:
-            asyncio.run(agents_router.delete_agent("ghost"))
+            asyncio.run(agents_router.delete_agent("ghost", _delete_request()))
             raise AssertionError("expected 404")
         except HTTPException as exc:
             assert exc.status_code == 404
 
     manager.cancel_by_agent.assert_called_once_with("ghost", user_id="user-1")
+
+
+def test_delete_agent_active_run_rejection_preserves_pending_memory(tmp_path) -> None:
+    """When deletion is rejected with 409 for active runs, buffered memory is untouched."""
+    from app.gateway.routers import agents as agents_router
+
+    orig = get_memory_config()
+    reset_memory_manager()
+    set_memory_config(
+        MemoryConfig(
+            enabled=True,
+            manager_class="deermem",
+            backend_config={"storage_path": str(tmp_path / "memory")},
+        )
+    )
+    try:
+        manager = get_memory_manager()
+        with patch.object(manager._queue, "_schedule_timer"):
+            manager._queue.add(thread_id="t1", messages=["m"], agent_name="busy", user_id="user-1")
+
+        store = MagicMock()
+        run_manager = RunManager(store=MemoryRunStore())
+
+        async def _attempt_delete() -> None:
+            await run_manager.create_or_reject(
+                "thread-busy",
+                "busy",
+                user_id="user-1",
+                agent_name="busy",
+                agent_owner_user_id="user-1",
+            )
+            await agents_router.delete_agent("Busy", _delete_request(run_manager))
+
+        with (
+            patch.object(agents_router, "_require_agents_api_enabled"),
+            patch.object(agents_router, "_validate_agent_name"),
+            patch.object(agents_router, "_normalize_agent_name", side_effect=lambda n: n.lower()),
+            patch.object(agents_router, "get_effective_user_id", return_value="user-1"),
+            patch.object(agents_router, "get_agent_store", return_value=store),
+        ):
+            try:
+                asyncio.run(_attempt_delete())
+                raise AssertionError("expected 409")
+            except HTTPException as exc:
+                assert exc.status_code == 409
+                assert exc.detail["code"] == "agent_has_active_runs"
+
+        assert manager._queue.pending_count == 1
+        store.delete.assert_not_called()
+    finally:
+        set_memory_config(orig)
+        reset_memory_manager()

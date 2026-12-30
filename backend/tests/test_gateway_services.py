@@ -3670,7 +3670,7 @@ async def test_static_resume_preserves_input_and_recovers_source_scope(_stub_app
         patch("app.gateway.services.resolve_agent_factory", return_value=object()),
         patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
         patch("app.gateway.services._recover_run_knowledge_scope", new=recover_scope),
-        patch("app.gateway.services._load_scope_agent_config", new=AsyncMock(return_value=SimpleNamespace(tool_groups=["knowledge"], knowledge_scope={"version": 1, "mode": "selected", "dataset_ids": ["new-default"]}))),
+        patch("app.gateway.services._load_scope_agent_target", new=AsyncMock(return_value=(SimpleNamespace(tool_groups=["knowledge"], knowledge_scope={"version": 1, "mode": "selected", "dataset_ids": ["new-default"]}), None, None, False))),
     ):
         record = await start_run(RunCreateRequest(**input_fields, config={"configurable": checkpoint_fields}), "thread-static-scope", request)
         await record.task
@@ -3801,8 +3801,8 @@ async def test_clarification_reply_scope_uses_current_selection_or_recovers_when
         patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
         patch("app.gateway.services._recover_run_knowledge_scope", new=recover_scope),
         patch(
-            "app.gateway.services._load_scope_agent_config",
-            new=AsyncMock(return_value=SimpleNamespace(tool_groups=["knowledge"])),
+            "app.gateway.services._load_scope_agent_target",
+            new=AsyncMock(return_value=(SimpleNamespace(tool_groups=["knowledge"]), None, None, False)),
         ),
     ):
         record = await start_run(body, "thread-clarification-scope", request)
@@ -3909,8 +3909,8 @@ async def test_edit_replay_scope_uses_current_selection_or_recovers_when_omitted
         patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
         patch("app.gateway.services._recover_run_knowledge_scope", new=recover_scope),
         patch(
-            "app.gateway.services._load_scope_agent_config",
-            new=AsyncMock(return_value=SimpleNamespace(tool_groups=["knowledge"])),
+            "app.gateway.services._load_scope_agent_target",
+            new=AsyncMock(return_value=(SimpleNamespace(tool_groups=["knowledge"]), None, None, False)),
         ),
     ):
         record = await start_run(body, "thread-edit-scope", request)
@@ -6714,7 +6714,7 @@ async def test_agent_knowledge_default_reaches_run_and_idempotent_retry_keeps_or
     )
     scope = {"version": 1, "mode": "selected", "dataset_ids": ["policies"]}
     agent = AgentConfig(name=effective_agent, knowledge_scope=scope)
-    load = AsyncMock(return_value=agent)
+    load = AsyncMock(return_value=(agent, effective_agent, "default", False))
     request = _make_start_run_request(RunManager(store=MemoryRunStore()))
     body = RunCreateRequest(assistant_id=assistant_id, input={"messages": [{"type": "human", "content": "Policy?"}]}, **run_options)
     captured = {}
@@ -6722,7 +6722,12 @@ async def test_agent_knowledge_default_reaches_run_and_idempotent_retry_keeps_or
     async def fake_run_agent(*_args, **kwargs):
         captured.update(kwargs)
 
-    with patch("app.gateway.services.resolve_agent_factory", return_value=object()), patch("app.gateway.services.run_agent", side_effect=fake_run_agent), patch("app.gateway.services._load_scope_agent_config", new=load):
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+        patch("app.gateway.services._load_scope_agent_target", new=load),
+        patch("app.gateway.services._check_agent_run_target_status", new=AsyncMock(return_value="ok")),
+    ):
         record = await start_run(body, "thread-default-scope", request, idempotency_key="request-1")
         await record.task
         assert captured["knowledge_scope"] == scope
@@ -6731,7 +6736,7 @@ async def test_agent_knowledge_default_reaches_run_and_idempotent_retry_keeps_or
         # Editing/clearing the binding must neither change nor reject the same
         # already-accepted request; different prompts still conflict.
         for edited_scope in (None, {"version": 1, "mode": "selected", "dataset_ids": ["other"]}, {"version": 1, "mode": "disabled"}):
-            load.return_value = AgentConfig(name=effective_agent, knowledge_scope=edited_scope)
+            load.return_value = (AgentConfig(name=effective_agent, knowledge_scope=edited_scope), effective_agent, "default", False)
             reused = await start_run(body, "thread-default-scope", request, idempotency_key="request-1")
             assert reused.run_id == record.run_id
             assert reused.kwargs["input"]["messages"][0]["additional_kwargs"]["knowledge_scope"] == scope
@@ -6768,7 +6773,7 @@ async def test_initially_unbound_agent_retry_preserves_original_run(_stub_app_co
         )
     )
     body = RunCreateRequest(assistant_id="researcher", input={"messages": [{"type": "human", "content": "Policy?"}]})
-    load = AsyncMock(return_value=AgentConfig(name="researcher"))
+    load = AsyncMock(return_value=(AgentConfig(name="researcher"), "researcher", "default", False))
     worker = AsyncMock()
     try:
         if run_store_backend == "sql":
@@ -6778,7 +6783,12 @@ async def test_initially_unbound_agent_retry_preserves_original_run(_stub_app_co
             store = MemoryRunStore()
         owner = RunManager(store=store, worker_id="owner")
         request = _make_start_run_request(owner)
-        with patch("app.gateway.services.resolve_agent_factory", return_value=object()), patch("app.gateway.services.run_agent", new=worker), patch("app.gateway.services._load_scope_agent_config", new=load):
+        with (
+            patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+            patch("app.gateway.services.run_agent", new=worker),
+            patch("app.gateway.services._load_scope_agent_target", new=load),
+            patch("app.gateway.services._check_agent_run_target_status", new=AsyncMock(return_value="ok")),
+        ):
             if record_format == "current":
                 original = await start_run(body, "thread-unbound", request, idempotency_key="request-1")
                 await original.task
@@ -6791,7 +6801,7 @@ async def test_initially_unbound_agent_retry_preserves_original_run(_stub_app_co
             # A new Gateway worker must recover identity from durable storage.
             peer = _make_start_run_request(RunManager(store=store, worker_id="peer"), thread_store=request.app.state.thread_store)
             for edited_scope in (None, {"version": 1, "mode": "selected", "dataset_ids": ["policies"]}, {"version": 1, "mode": "disabled"}, None):
-                load.return_value = AgentConfig(name="researcher", knowledge_scope=edited_scope)
+                load.return_value = (AgentConfig(name="researcher", knowledge_scope=edited_scope), "researcher", "default", False)
                 reused = await start_run(body, "thread-unbound", peer, idempotency_key="request-1")
                 assert reused.run_id == original.run_id
                 assert reused.kwargs["input"] == snapshot
@@ -6835,7 +6845,7 @@ async def test_knowledge_default_lookup_does_not_break_new_agent_bootstrap(_stub
 
     request = _make_start_run_request(RunManager(store=MemoryRunStore()))
     load = AsyncMock(side_effect=FileNotFoundError("not created yet"))
-    with patch("app.gateway.services.resolve_agent_factory", return_value=object()), patch("app.gateway.services.run_agent", new=AsyncMock()), patch("app.gateway.services._load_scope_agent_config", new=load):
+    with patch("app.gateway.services.resolve_agent_factory", return_value=object()), patch("app.gateway.services.run_agent", new=AsyncMock()), patch("app.gateway.services._load_scope_agent_target", new=load):
         record = await start_run(RunCreateRequest(assistant_id="new-researcher", input={"messages": [{"type": "human", "content": "Create this agent"}]}, **bootstrap_kwargs), "thread-bootstrap-default", request)
         await record.task
     load.assert_not_awaited()

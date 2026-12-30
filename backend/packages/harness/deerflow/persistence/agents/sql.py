@@ -160,6 +160,19 @@ class SqlAgentStore(AgentStore):
             raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
         return _definition(row)
 
+    def resolve_with_owner(self, name: str, *, user_id: str | None = None) -> tuple[AgentConfig, str | None]:
+        """Resolve an own or shared agent and its owning user in one DB read."""
+        effective_user = user_id or get_effective_user_id()
+        normalized = name.lower()
+        with self._Session() as session:
+            row = self._row(session, normalized, effective_user)
+            if row is not None:
+                return parse_agent_config(row.config or {}, row.name), row.user_id
+            shared = session.execute(_shared_with(effective_user).where(AgentRow.name == normalized).limit(1)).scalar_one_or_none()
+            if shared is not None:
+                return parse_agent_config(shared.config or {}, shared.name), shared.user_id
+        raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
+
     def exists(self, name: str, *, user_id: str | None = None) -> bool:
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:

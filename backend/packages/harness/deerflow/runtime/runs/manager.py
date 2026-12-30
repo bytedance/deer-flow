@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import inspect
 import logging
 import socket
@@ -70,6 +71,18 @@ _SQLITE_UNIQUE_ERRORCODE = sqlite3.SQLITE_CONSTRAINT_UNIQUE
 def _generate_worker_id() -> str:
     """Generate a unique worker identifier: ``hostname:hex_uuid``."""
     return f"{socket.gethostname()}:{uuid.uuid4().hex}"
+
+
+def agent_delete_operation_thread_id(owner_user_id: str, agent_name: str) -> str:
+    """Deterministic synthetic thread ID (<=64 chars) for an agent-delete reservation."""
+    digest = hashlib.sha256(f"{owner_user_id}\0{agent_name.lower()}".encode()).hexdigest()[:48]
+    return f"agdel:{digest}"
+
+
+def agent_run_hold_operation_thread_id(owner_user_id: str, agent_name: str, hold_id: str) -> str:
+    """Unique synthetic thread ID (<=64 chars) for an agent-admission hold."""
+    digest = hashlib.sha256(f"{owner_user_id}\0{agent_name.lower()}\0{hold_id}".encode()).hexdigest()[:48]
+    return f"agrun:{digest}"
 
 
 def _resolve_record_user_id(user_id: str | None) -> str | None:
@@ -367,6 +380,8 @@ class RunRecord:
     idempotency_reused: bool = False
     evidence_origin: str = "unknown"
     evidence_agent_id: str | None = None
+    agent_name: str | None = None
+    agent_owner_user_id: str | None = None
     # Set by a thread deletion that arrived while this record's worker task was
     # still running its finalize tail. The record stays registered so that tail
     # keeps a target for its manager-mediated writes, but every public read
@@ -550,6 +565,10 @@ class RunManager:
             payload["evidence_origin"] = record.evidence_origin
         if record.evidence_agent_id is not None:
             payload["evidence_agent_id"] = record.evidence_agent_id
+        if record.agent_name is not None:
+            payload["agent_name"] = record.agent_name
+        if record.agent_owner_user_id is not None:
+            payload["agent_owner_user_id"] = record.agent_owner_user_id
         if record.idempotency_request is not None:
             payload["idempotency_request"] = record.idempotency_request
         if record.final_output is not None:
@@ -1033,6 +1052,8 @@ class RunManager:
             evidence_retention_revision=row.get("evidence_retention_revision", 0),
             evidence_origin=row.get("evidence_origin") or "unknown",
             evidence_agent_id=row.get("evidence_agent_id"),
+            agent_name=row.get("agent_name"),
+            agent_owner_user_id=row.get("agent_owner_user_id"),
             lease_expires_at=row.get("lease_expires_at"),
             stop_reason=row.get("stop_reason"),
             goal_verdict=row.get("goal_verdict"),
@@ -1249,6 +1270,8 @@ class RunManager:
         user_id: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
     ) -> RunRecord:
         """Create a new pending run and register it.
 
@@ -1282,6 +1305,8 @@ class RunManager:
             lease_expires_at=lease_expires_at,
             evidence_origin=evidence_origin,
             evidence_agent_id=evidence_agent_id,
+            agent_name=agent_name.lower() if isinstance(agent_name, str) else agent_name,
+            agent_owner_user_id=agent_owner_user_id,
         )
         async with self._admission_scope(thread_id, run_id):
             try:
@@ -2550,6 +2575,10 @@ class RunManager:
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
+        verify_agent_row_exists: bool = False,
+        required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
@@ -2571,6 +2600,10 @@ class RunManager:
                 idempotency_key=idempotency_key,
                 evidence_origin=evidence_origin,
                 evidence_agent_id=evidence_agent_id,
+                agent_name=agent_name,
+                agent_owner_user_id=agent_owner_user_id,
+                verify_agent_row_exists=verify_agent_row_exists,
+                required_agent_hold_run_id=required_agent_hold_run_id,
                 idempotency_request=idempotency_request,
                 run_id=run_id,
                 execution_fence=execution_fence,
@@ -2579,6 +2612,8 @@ class RunManager:
 
         try:
             return await admit()
+        except (AgentDeletionInProgressError, AgentDeletedError):
+            raise
         except ConflictError:
             if idempotency_key is None:
                 raise
@@ -2660,6 +2695,10 @@ class RunManager:
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
+        verify_agent_row_exists: bool = False,
+        required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
@@ -2700,6 +2739,7 @@ class RunManager:
         if execution_fence is not None and (self._store is None or not _store_accepts_idempotency_parameter(self._store, "execution_fence") or multitask_strategy != "reject"):
             raise RunIdempotencyUnsupported("The configured RunStore does not support execution fencing")
 
+        normalized_agent_name = agent_name.lower() if isinstance(agent_name, str) else agent_name
         interrupted_records: list[RunRecord] = []
         record = RunRecord(
             run_id=run_id,
@@ -2719,8 +2759,28 @@ class RunManager:
             idempotency_key=idempotency_key,
             evidence_origin=evidence_origin,
             evidence_agent_id=evidence_agent_id,
+            agent_name=normalized_agent_name,
+            agent_owner_user_id=agent_owner_user_id,
             idempotency_request=idempotency_request,
         )
+
+        def _check_local_agent_conflicts_locked() -> None:
+            if normalized_agent_name is None or agent_owner_user_id is None:
+                return
+            if operation_kind not in (ThreadOperationKind.run, ThreadOperationKind.agent_delete, ThreadOperationKind.agent_run_hold):
+                return
+            for existing in self._runs.values():
+                if existing.evicted or existing.status not in (RunStatus.pending, RunStatus.running):
+                    continue
+                if existing.agent_name != normalized_agent_name or existing.agent_owner_user_id != agent_owner_user_id:
+                    continue
+                if operation_kind == ThreadOperationKind.agent_delete:
+                    if existing.operation_kind in (ThreadOperationKind.run, ThreadOperationKind.agent_run_hold):
+                        raise AgentActiveRunsConflictError(f"Agent '{normalized_agent_name}' has active runs")
+                    if existing.operation_kind == ThreadOperationKind.agent_delete:
+                        raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is already being deleted")
+                elif existing.operation_kind == ThreadOperationKind.agent_delete:
+                    raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is being deleted")
 
         async with self._admission_scope(thread_id, run_id):
             verify_cached_output = False
@@ -2739,6 +2799,12 @@ class RunManager:
 
             if idempotency_key is None:
                 await self._release_completed_thread_operations(thread_id)
+            if self._store is not None and operation_kind in (ThreadOperationKind.run, ThreadOperationKind.agent_run_hold) and normalized_agent_name is not None and agent_owner_user_id is not None:
+                agent_delete_tid = agent_delete_operation_thread_id(agent_owner_user_id, normalized_agent_name)
+                if self._pending_operation_releases.get(agent_delete_tid):
+                    async with self._admission_locks.hold(agent_delete_tid):
+                        await self._release_completed_thread_operations(agent_delete_tid)
+            store_tracks_agent_scope = self._store is not None and _store_accepts_idempotency_parameter(self._store, "agent_name") and _store_accepts_idempotency_parameter(self._store, "agent_owner_user_id")
             async with self._lock:
 
                 def reuse_idempotent_run(row: dict[str, Any]) -> RunRecord:
@@ -2758,6 +2824,11 @@ class RunManager:
                     or r.scheduled_goal_cleanup_pending
                     or (r.finalizing and not (operation_kind == ThreadOperationKind.checkpoint_write and r.terminal_status_persisted and not self._awaits_terminal_commit(r)))
                 ]
+                # When the backing store enforces agent-scope conflicts atomically,
+                # defer the check to create_thread_operation_atomic so idempotent
+                # retries still resolve before agent-deletion conflicts.
+                if not store_tracks_agent_scope:
+                    _check_local_agent_conflicts_locked()
 
             if local_inflight or verify_cached_output:
                 # Replay before rejecting or replacing any local operation, just
@@ -2777,6 +2848,9 @@ class RunManager:
 
                 if any(r.scheduled_goal_cleanup_pending for r in local_inflight):
                     raise ConflictError(f"Thread {thread_id} has a scheduled goal awaiting finalization")
+
+                if operation_kind == ThreadOperationKind.agent_delete and any(r.operation_kind == ThreadOperationKind.agent_delete for r in local_inflight):
+                    raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is already being deleted")
 
                 if multitask_strategy == "reject":
                     raise ConflictError(f"Thread {thread_id} already has an active run")
@@ -2828,6 +2902,14 @@ class RunManager:
                         create_kwargs["evidence_origin"] = evidence_origin
                     if evidence_agent_id is not None:
                         create_kwargs["evidence_agent_id"] = evidence_agent_id
+                    if normalized_agent_name is not None and _store_accepts_idempotency_parameter(self._store, "agent_name"):
+                        create_kwargs["agent_name"] = normalized_agent_name
+                    if agent_owner_user_id is not None and _store_accepts_idempotency_parameter(self._store, "agent_owner_user_id"):
+                        create_kwargs["agent_owner_user_id"] = agent_owner_user_id
+                    if verify_agent_row_exists and _store_accepts_idempotency_parameter(self._store, "verify_agent_row_exists"):
+                        create_kwargs["verify_agent_row_exists"] = True
+                    if required_agent_hold_run_id is not None and _store_accepts_idempotency_parameter(self._store, "required_agent_hold_run_id"):
+                        create_kwargs["required_agent_hold_run_id"] = required_agent_hold_run_id
                     if idempotency_request is not None:
                         create_kwargs["idempotency_request"] = idempotency_request
                     try:
@@ -2866,6 +2948,14 @@ class RunManager:
                         create_kwargs["evidence_origin"] = evidence_origin
                     if evidence_agent_id is not None:
                         create_kwargs["evidence_agent_id"] = evidence_agent_id
+                    if normalized_agent_name is not None and _store_accepts_idempotency_parameter(self._store, "agent_name"):
+                        create_kwargs["agent_name"] = normalized_agent_name
+                    if agent_owner_user_id is not None and _store_accepts_idempotency_parameter(self._store, "agent_owner_user_id"):
+                        create_kwargs["agent_owner_user_id"] = agent_owner_user_id
+                    if verify_agent_row_exists and _store_accepts_idempotency_parameter(self._store, "verify_agent_row_exists"):
+                        create_kwargs["verify_agent_row_exists"] = True
+                    if required_agent_hold_run_id is not None and _store_accepts_idempotency_parameter(self._store, "required_agent_hold_run_id"):
+                        create_kwargs["required_agent_hold_run_id"] = required_agent_hold_run_id
                     if idempotency_request is not None:
                         create_kwargs["idempotency_request"] = idempotency_request
                     # Interrupt / rollback: store-side claim + insert in one
@@ -2886,6 +2976,8 @@ class RunManager:
                             break
                         except RunIdempotencyConflict as exc:
                             return reuse_idempotent_run(exc.existing)
+                        except ConflictError:
+                            raise
                         except Exception as exc:
                             is_unique = _is_unique_violation(exc)
                             if is_unique and attempt + 1 < max_retries:
@@ -2903,6 +2995,11 @@ class RunManager:
 
             async with self._lock:
                 # 3) Only now safe to register locally — store insert succeeded.
+                if self._store is None:
+                    # Without a backing store, re-check under the same lock
+                    # right before registering so run admission and agent
+                    # deletion remain linearizable with zero awaits in between.
+                    _check_local_agent_conflicts_locked()
                 if self._store is not None:
                     self._bind_admitted_producer(record, admitted)
                 self._runs[run_id] = record
@@ -2994,27 +3091,52 @@ class RunManager:
             self._pending_operation_releases.pop(thread_id, None)
 
     @asynccontextmanager
-    async def reserve_thread_operation(
+    async def _reserve_exclusive_operation(
         self,
         thread_id: str,
         *,
         kind: ThreadOperationKind,
         user_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
+        reservation_run_id: str | None = None,
     ) -> AsyncIterator[RunRecord]:
-        """Hold exclusive durable admission for a non-run thread operation.
-
-        The reservation is a short-lived pending row, so the same durable
-        uniqueness constraint used by ``create_or_reject`` closes both sides of
-        the race across Gateway workers.
-        """
         if kind == ThreadOperationKind.run:
             raise ValueError("Normal runs must be admitted with create_or_reject()")
-        record = await self._admit_thread_operation(
-            thread_id,
-            operation_kind=kind,
-            multitask_strategy="reject",
-            user_id=user_id,
-        )
+        reservation_run_id = reservation_run_id or str(uuid.uuid4())
+        resolved_owner = _resolve_record_user_id(user_id)
+        try:
+            record = await self._admit_thread_operation(
+                thread_id,
+                operation_kind=kind,
+                multitask_strategy="reject",
+                user_id=resolved_owner,
+                agent_name=agent_name,
+                agent_owner_user_id=agent_owner_user_id,
+                run_id=reservation_run_id,
+            )
+        except asyncio.CancelledError:
+            # Cancellation can fire after the store commits the reservation row
+            # but before _admit_thread_operation registers it locally (e.g. while
+            # awaiting self._lock). For agent-scoped reservations, drain removal
+            # of that exact run_id so an unowned row can never wedge the agent.
+            if self._store is not None and kind in (ThreadOperationKind.agent_delete, ThreadOperationKind.agent_run_hold):
+                self._pending_operation_releases.setdefault(thread_id, {})[reservation_run_id] = resolved_owner
+                from deerflow.utils.file_io import await_drained
+
+                async def _cleanup_cancelled_agent_reservation() -> None:
+                    async with self._admission_locks.hold(thread_id):
+                        await self._release_completed_thread_operations(thread_id)
+
+                try:
+                    await await_drained(_cleanup_cancelled_agent_reservation())
+                except Exception:
+                    logger.warning(
+                        "Failed to release cancelled agent reservation %s; retained for retry",
+                        reservation_run_id,
+                        exc_info=True,
+                    )
+            raise
         try:
             reservation_task = asyncio.current_task()
             if reservation_task is None:
@@ -3042,8 +3164,17 @@ class RunManager:
             try:
                 if self._store is not None:
                     try:
-                        async with self._admission_locks.hold(thread_id):
-                            await self._release_completed_thread_operations(thread_id)
+                        if kind in (ThreadOperationKind.agent_delete, ThreadOperationKind.agent_run_hold):
+                            from deerflow.utils.file_io import await_drained
+
+                            async def _release_agent_reservation() -> None:
+                                async with self._admission_locks.hold(thread_id):
+                                    await self._release_completed_thread_operations(thread_id)
+
+                            await await_drained(_release_agent_reservation())
+                        else:
+                            async with self._admission_locks.hold(thread_id):
+                                await self._release_completed_thread_operations(thread_id)
                     except Exception:
                         logger.warning(
                             "Failed to release persisted thread operation %s; leaving it for orphan reconciliation or same-thread admission retry",
@@ -3055,6 +3186,74 @@ class RunManager:
                     removed = self._runs.pop(record.run_id, None)
                     if removed is not None:
                         self._unindex_run_locked(record.run_id, removed.thread_id)
+
+    @asynccontextmanager
+    async def reserve_thread_operation(
+        self,
+        thread_id: str,
+        *,
+        kind: ThreadOperationKind,
+        user_id: str | None = None,
+    ) -> AsyncIterator[RunRecord]:
+        """Hold exclusive durable admission for a non-run thread operation.
+
+        The reservation is a short-lived pending row, so the same durable
+        uniqueness constraint used by ``create_or_reject`` closes both sides of
+        the race across Gateway workers.
+        """
+        async with self._reserve_exclusive_operation(thread_id, kind=kind, user_id=user_id) as record:
+            yield record
+
+    @asynccontextmanager
+    async def reserve_agent_deletion(
+        self,
+        agent_name: str,
+        *,
+        owner_user_id: str,
+    ) -> AsyncIterator[RunRecord]:
+        """Hold exclusive durable admission to delete one resolved custom agent.
+
+        Atomically verifies that no nonterminal (pending/running) run is using
+        ``(owner_user_id, agent_name)`` and blocks concurrent run admission for
+        that same resolved agent across Gateway workers until deletion finishes.
+        """
+        normalized_name = agent_name.lower()
+        reservation_thread_id = agent_delete_operation_thread_id(owner_user_id, normalized_name)
+        async with self._reserve_exclusive_operation(
+            reservation_thread_id,
+            kind=ThreadOperationKind.agent_delete,
+            user_id=owner_user_id,
+            agent_name=normalized_name,
+            agent_owner_user_id=owner_user_id,
+        ) as record:
+            yield record
+
+    @asynccontextmanager
+    async def reserve_agent_admission(
+        self,
+        agent_name: str,
+        *,
+        owner_user_id: str,
+        user_id: str | None = None,
+    ) -> AsyncIterator[RunRecord]:
+        """Hold shared deletion-exclusion while revalidating and admitting a run.
+
+        Multiple concurrent runs for the same resolved agent may hold distinct
+        ``agent_run_hold`` rows simultaneously; any ``agent_delete`` for
+        ``(owner_user_id, agent_name)`` is rejected while a hold is active.
+        """
+        normalized_name = agent_name.lower()
+        hold_run_id = str(uuid.uuid4())
+        reservation_thread_id = agent_run_hold_operation_thread_id(owner_user_id, normalized_name, hold_run_id)
+        async with self._reserve_exclusive_operation(
+            reservation_thread_id,
+            kind=ThreadOperationKind.agent_run_hold,
+            user_id=user_id or owner_user_id,
+            agent_name=normalized_name,
+            agent_owner_user_id=owner_user_id,
+            reservation_run_id=hold_run_id,
+        ) as record:
+            yield record
 
     async def reconcile_orphaned_inflight_runs(
         self,
@@ -4071,6 +4270,18 @@ class RollbackRejection(StrEnum):
 
 class ConflictError(Exception):
     """Raised when multitask_strategy=reject and thread has inflight runs."""
+
+
+class AgentActiveRunsConflictError(ConflictError):
+    """Raised when deleting a custom agent that still has nonterminal runs."""
+
+
+class AgentDeletionInProgressError(ConflictError):
+    """Raised when a run or delete collides with an active deletion of the same agent."""
+
+
+class AgentDeletedError(ConflictError):
+    """Raised when the target custom agent no longer exists at atomic admission time."""
 
 
 class UnsupportedStrategyError(Exception):

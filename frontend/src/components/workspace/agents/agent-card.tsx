@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/tooltip";
 import { exportAgentPackage, useDeleteAgent } from "@/core/agents";
 import type { Agent } from "@/core/agents";
+import { GatewayApiError } from "@/core/api/errors";
 import { useI18n } from "@/core/i18n/hooks";
 import { cn } from "@/lib/utils";
 
@@ -129,6 +130,20 @@ export function AgentCard({ agent }: AgentCardProps) {
       toast.success(t.agents.deleteSuccess);
       setDeleteOpen(false);
     } catch (err) {
+      if (err instanceof GatewayApiError && err.status === 409) {
+        if (err.code === "agent_has_active_runs") {
+          toast.error(t.agents.deleteActiveRunsError);
+          return;
+        }
+        if (err.code === "agent_deletion_in_progress") {
+          toast.error(t.agents.deleteInProgressError);
+          return;
+        }
+        if (err.code === "agent_delete_conflict") {
+          toast.error(t.agents.deleteConflictError);
+          return;
+        }
+      }
       toast.error(err instanceof Error ? err.message : String(err));
     }
   }

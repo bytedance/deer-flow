@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from deerflow_extension_api import PROVENANCE_KEYS
 from fastapi import HTTPException, Request
@@ -62,7 +62,7 @@ from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
 from deerflow.approvals.protocol import ApprovalIdentity, LegacyRejection
 from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
-from deerflow.config.agents_config import load_agent_config
+from deerflow.config.agents_config import load_agent_config_with_owner
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
 from deerflow.config.lead_agent_config import positive_recursion_limit
@@ -78,6 +78,8 @@ from deerflow.runtime import (
     END_SENTINEL,
     HEARTBEAT_SENTINEL,
     ORPHAN_RECOVERY_STOP_REASON,
+    AgentDeletedError,
+    AgentDeletionInProgressError,
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
@@ -119,7 +121,7 @@ from deerflow.runtime.secret_context import (
     validate_run_metadata_secrets,
 )
 from deerflow.runtime.stream_modes import normalize_stream_modes
-from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
+from deerflow.runtime.user_context import get_current_user, get_effective_user_id, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_enabled
@@ -2576,13 +2578,21 @@ def _current_human_message(graph_input: object) -> HumanMessage | None:
     )
 
 
-async def _load_scope_agent_config(
+async def _load_scope_agent_target(
     *,
     assistant_id: object,
     user_id: str | None,
-) -> Any | None:
+) -> tuple[Any | None, str | None, str | None, bool]:
+    """Load a custom agent's config and resolved owner in a single store read.
+
+    Returns ``(agent_config, canonical_agent_name, owner_user_id, is_sql_store)``.
+    ``canonical_agent_name`` is always the normalized lookup key (the directory
+    name / SQL ``agents.name`` key), never ``agent_config.name`` from inside
+    ``config.yaml``, so a custom agent whose YAML ``name:`` differs from its
+    directory key is still guarded and cannot trigger validation errors.
+    """
     if not assistant_id or assistant_id == _DEFAULT_ASSISTANT_ID:
-        return None
+        return None, None, None, False
     # The caller's config/context ``agent_name`` arrives here unvalidated, and
     # every run that names a custom agent passes through, with or without a
     # knowledge scope, so each rejection says what is wrong with the agent.
@@ -2595,12 +2605,17 @@ async def _load_scope_agent_config(
         normalized = custom_agent_name(assistant_id, field="agent_name")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    canonical_name = normalized.lower()
+
+    def _load() -> tuple[Any, str | None, bool]:
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.persistence.agents.sql import SqlAgentStore
+
+        config, owner = load_agent_config_with_owner(canonical_name, user_id=user_id)
+        return config, owner, isinstance(get_agent_store(), SqlAgentStore)
+
     try:
-        return await asyncio.to_thread(
-            load_agent_config,
-            normalized,
-            user_id=user_id,
-        )
+        agent_config, owner_user_id, is_sql_store = await asyncio.to_thread(_load)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=422, detail=f"Agent '{normalized:.{_MAX_ECHOED_AGENT_NAME_CHARS}}' not found") from exc
     except ValueError as exc:
@@ -2608,6 +2623,44 @@ async def _load_scope_agent_config(
             status_code=422,
             detail=f"Agent '{normalized:.{_MAX_ECHOED_AGENT_NAME_CHARS}}' configuration could not be loaded",
         ) from exc
+    return agent_config, canonical_name, owner_user_id, is_sql_store
+
+
+async def _check_agent_run_target_status(
+    *,
+    agent_name: str,
+    owner_user_id: str,
+    caller_user_id: str | None,
+) -> Literal["ok", "deleted", "owner_changed"]:
+    """Verify the resolved custom agent still exists with the same owner."""
+    effective_caller = caller_user_id or get_effective_user_id()
+
+    def _check() -> Literal["ok", "deleted", "owner_changed"]:
+        try:
+            _, resolved_owner = load_agent_config_with_owner(agent_name, user_id=effective_caller)
+        except FileNotFoundError:
+            return "deleted"
+        return "ok" if resolved_owner == owner_user_id else "owner_changed"
+
+    return await asyncio.to_thread(_check)
+
+
+def _raise_agent_target_changed_409(agent_name: str, status: Literal["deleted", "owner_changed"]) -> None:
+    if status == "owner_changed":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_target_changed",
+                "message": f"Agent '{agent_name}' changed ownership or sharing before the run could start. Retry to use the updated agent.",
+            },
+        )
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "agent_deleted",
+            "message": f"Agent '{agent_name}' was deleted or is no longer accessible before the run could start",
+        },
+    )
 
 
 async def _validate_scope_thread_binding(
@@ -3052,13 +3105,14 @@ async def start_run_reporting_reuse(
         scope_assistant_id = scope_runtime_config.get("agent_name") or _DEFAULT_ASSISTANT_ID
         # Bootstrap assembly intentionally does not load an agent config: the
         # new agent may not exist yet and setup_agent creates its definition.
-        agent_config = (
-            await _load_scope_agent_config(
+        agent_lookup_user_id = owner_user_id or (str(user.id) if user is not None else None)
+        agent_config, resolved_agent_name, resolved_agent_owner, agent_in_sql_store = (
+            await _load_scope_agent_target(
                 assistant_id=scope_assistant_id,
-                user_id=owner_user_id or (str(user.id) if user is not None else None),
+                user_id=agent_lookup_user_id,
             )
             if not scope_runtime_config.get("is_bootstrap")
-            else None
+            else (None, None, None, False)
         )
         # Keep the pre-default identity even when the agent is initially
         # unbound: adding a default must not reject an already-accepted retry.
@@ -3519,35 +3573,93 @@ async def start_run_reporting_reuse(
                             run_metadata[RUN_GRANT_METADATA] = grant_id
                         if origin and origin["kind"] == "coordination_wakeup":
                             run_metadata[WAKEUP_PARENT_RUN_METADATA] = request.state.coordination_parent_run_id
-                        return await run_mgr.create_or_reject(
-                            thread_id,
-                            body.assistant_id,
-                            on_disconnect=disconnect,
-                            metadata=run_metadata,
-                            # Persist a redacted copy of the config: the run record is
-                            # written to runs.kwargs_json and echoed by the run API, so a
-                            # request-scoped secret (#3861) or client hint must not ride along.
-                            # The live config built above keeps them for the actual run.
-                            kwargs={
-                                "input": run_record_input,
-                                **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
-                                **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
-                                "config": run_record_config,
-                                **({"conversation_references": conversation_references} if conversation_references else {}),
-                            },
-                            idempotency_request=idempotency_request,
-                            multitask_strategy=body.multitask_strategy,
-                            model_name=model_name,
-                            user_id=owner_user_id,
-                            idempotency_key=idempotency_key,
-                            evidence_origin=admitted_origin,
-                            # Canonical agent keys, not routing aliases or display names.
-                            # Bootstrap and unresolved legacy identities stay read-only.
-                            evidence_agent_id=(None if scope_runtime_config.get("is_bootstrap") else (_DEFAULT_ASSISTANT_ID if scope_assistant_id == _DEFAULT_ASSISTANT_ID else getattr(agent_config, "name", None))),
-                            run_id=admission_run_id,
-                            **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
-                            **({"execution_fence": request.state.extension_execution_fence} if getattr(request.state, "extension_execution_fence", None) is not None else {}),
+
+                        async def _create_run(*, required_agent_hold_run_id: str | None = None) -> RunRecord:
+                            return await run_mgr.create_or_reject(
+                                thread_id,
+                                body.assistant_id,
+                                on_disconnect=disconnect,
+                                metadata=run_metadata,
+                                # Persist a redacted copy of the config: the run record is
+                                # written to runs.kwargs_json and echoed by the run API, so a
+                                # request-scoped secret (#3861) or client hint must not ride along.
+                                # The live config built above keeps them for the actual run.
+                                kwargs={
+                                    "input": run_record_input,
+                                    **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
+                                    **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
+                                    "config": run_record_config,
+                                    **({"conversation_references": conversation_references} if conversation_references else {}),
+                                },
+                                idempotency_request=idempotency_request,
+                                multitask_strategy=body.multitask_strategy,
+                                model_name=model_name,
+                                user_id=owner_user_id,
+                                idempotency_key=idempotency_key,
+                                evidence_origin=admitted_origin,
+                                # Canonical agent keys, not routing aliases or display names.
+                                # Bootstrap and unresolved legacy identities stay read-only.
+                                evidence_agent_id=(None if scope_runtime_config.get("is_bootstrap") else (_DEFAULT_ASSISTANT_ID if scope_assistant_id == _DEFAULT_ASSISTANT_ID else getattr(agent_config, "name", None))),
+                                agent_name=resolved_agent_name,
+                                agent_owner_user_id=resolved_agent_owner,
+                                verify_agent_row_exists=agent_in_sql_store,
+                                required_agent_hold_run_id=required_agent_hold_run_id,
+                                run_id=admission_run_id,
+                                **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
+                                **({"execution_fence": request.state.extension_execution_fence} if getattr(request.state, "extension_execution_fence", None) is not None else {}),
+                            )
+
+                        effective_agent_caller = agent_lookup_user_id or run_user_id
+                        needs_off_db_agent_hold = (
+                            resolved_agent_name is not None and resolved_agent_owner is not None and (not agent_in_sql_store or resolved_agent_owner != effective_agent_caller) and callable(getattr(run_mgr, "reserve_agent_admission", None))
                         )
+                        if needs_off_db_agent_hold:
+                            assert resolved_agent_name is not None and resolved_agent_owner is not None
+                            # Preserve idempotent replay before taking a deletion-exclusion
+                            # hold so a keyed retry for an already-admitted run succeeds
+                            # even if the agent is currently being deleted.
+                            if idempotency_key is not None:
+                                existing = await existing_run()
+                                if existing is not None:
+                                    existing.idempotency_reused = True
+                                    return existing
+                            try:
+                                async with run_mgr.reserve_agent_admission(
+                                    resolved_agent_name,
+                                    owner_user_id=resolved_agent_owner,
+                                    user_id=owner_user_id,
+                                ) as agent_hold:
+                                    # Deletion is now durably excluded across Gateways.
+                                    # Revalidate target existence/ownership BEFORE calling
+                                    # create_or_reject so a rejected request never interrupts
+                                    # an existing thread run or consumes a fresh Idempotency-Key.
+                                    target_status = await _check_agent_run_target_status(
+                                        agent_name=resolved_agent_name,
+                                        owner_user_id=resolved_agent_owner,
+                                        caller_user_id=agent_lookup_user_id,
+                                    )
+                                    if target_status != "ok":
+                                        _raise_agent_target_changed_409(resolved_agent_name, target_status)
+                                    return await _create_run(required_agent_hold_run_id=agent_hold.run_id)
+                            except AgentDeletionInProgressError:
+                                if idempotency_key is not None:
+                                    existing = await existing_run()
+                                    if existing is not None:
+                                        existing.idempotency_reused = True
+                                        return existing
+                                raise
+                        return await _create_run()
+                    except AgentDeletionInProgressError:
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "agent_deletion_in_progress",
+                                "message": f"Agent '{resolved_agent_name}' is being deleted",
+                            },
+                        ) from None
+                    except AgentDeletedError:
+                        assert resolved_agent_name is not None
+                        _raise_agent_target_changed_409(resolved_agent_name, "deleted")
                     except RunIdempotencyUnsupported as exc:
                         raise HTTPException(status_code=503, detail=str(exc)) from exc
                     except RunIdempotencyKeyMismatch as exc:

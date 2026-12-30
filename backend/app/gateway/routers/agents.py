@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.gateway.auth.user_provisioning import is_usable_group_name
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_config, require_admin_user
+from app.gateway.deps import get_config, get_run_manager, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
 from deerflow.agents.memory.manager import get_memory_manager
 from deerflow.config.agents_api_config import get_agents_api_config
@@ -37,6 +37,8 @@ from deerflow.persistence.agents import (
     get_agent_store,
 )
 from deerflow.persistence.agents.file import FileAgentStore
+from deerflow.persistence.agents.sql import SqlAgentStore
+from deerflow.runtime import AgentActiveRunsConflictError, AgentDeletionInProgressError, ConflictError
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.utils.host_paths import windows_incompatible_segment
 
@@ -899,8 +901,9 @@ async def delete_agent(name: str, request: Request) -> None:
         name: The agent name.
 
     Raises:
-        HTTPException: 404 if no per-user copy exists; 409 if only a legacy
-            shared copy exists (suggesting the migration script).
+        HTTPException: 404 if no per-user copy exists; 409 if the agent has
+            active runs, is already being deleted, or only exists as a legacy
+            shared copy.
     """
     _require_agents_api_enabled()
     _validate_agent_name(name)
@@ -909,10 +912,60 @@ async def delete_agent(name: str, request: Request) -> None:
 
     await _reject_shared_agent(name, user_id)
 
+    run_manager = get_run_manager(request)
+    outcome: AgentDeleteOutcome | None = None
+    completed_outcome: list[AgentDeleteOutcome] = []
     try:
-        # Off the event loop: resolve store + cancel → delete → cancel-on-success
-        # (get_agent_store / memory manager do blocking config and FS I/O).
-        outcome = await run_drained_write("Delete agent", _delete_agent_with_memory_cancel, (), name, user_id)
+        async with run_manager.reserve_agent_deletion(name, owner_user_id=user_id) as reservation:
+            if not await run_manager.owns_active_admission(reservation):
+                raise ConflictError(f"Agent '{name}' deletion reservation lease was lost")
+            # Off the event loop: resolve store + cancel → delete → cancel-on-success
+            # (get_agent_store / memory manager do blocking config and FS I/O).
+            # Note: if a delete ever outlasts its lease+grace (40s default) without
+            # renewal, a peer Gateway could admit a run concurrently; passing
+            # ``completed_outcome`` ensures that if the drained write still completes
+            # while lease loss cancels this task, we report the real outcome instead
+            # of a misleading 409.
+            outcome = await run_drained_write(
+                "Delete agent",
+                _delete_agent_with_memory_cancel,
+                (ConflictError,),
+                name,
+                user_id,
+                reservation.abort_event,
+                completed_outcome,
+            )
+    except AgentActiveRunsConflictError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_has_active_runs",
+                "message": f"Agent '{name}' is currently running. Stop the active run or wait for it to finish before deleting.",
+            },
+        ) from None
+    except AgentDeletionInProgressError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_deletion_in_progress",
+                "message": f"Agent '{name}' is already being deleted.",
+            },
+        ) from None
+    except ConflictError:
+        # Lease loss cancels the request task; ``run_drained_write`` drains the
+        # in-flight worker to completion before re-raising CancelledError, so
+        # ``outcome`` is never assigned directly. Check ``completed_outcome`` so
+        # an already-completed delete reports its real outcome rather than 409.
+        if completed_outcome:
+            outcome = completed_outcome[-1]
+        if outcome is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "agent_delete_conflict",
+                    "message": f"Agent '{name}' could not be deleted because a conflicting operation is in progress.",
+                },
+            ) from None
     except Exception as e:
         logger.error(f"Failed to delete agent '{name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to delete agent")
@@ -933,19 +986,52 @@ async def delete_agent(name: str, request: Request) -> None:
     logger.info(f"Deleted agent '{name}'")
 
 
-def _delete_agent_with_memory_cancel(name: str, user_id: str | None) -> AgentDeleteOutcome:
+def _delete_agent_with_memory_cancel(
+    name: str,
+    user_id: str | None,
+    abort_event: asyncio.Event | None = None,
+    result_holder: list[AgentDeleteOutcome] | None = None,
+) -> AgentDeleteOutcome:
     """Cancel buffered memory, delete the agent, then cancel again on success.
 
     Runs entirely in a worker thread so blocking store/memory/config I/O stays
-    off the event loop. Pre-delete cancel closes the debounce-timer race during
-    rmtree; post-success cancel covers work enqueued mid-delete. A rejected
-    delete may still drop buffered work; that update is re-fed on the next turn.
+    off the event loop. Non-deletable layouts (legacy shared-layout file agents
+    and memory-only directories without a backing custom-agent definition)
+    return before touching buffered memory so an active legacy run or preserved
+    memory directory never loses queued extraction updates. Pre-delete cancel
+    closes the debounce-timer race during rmtree; post-success cancel covers
+    work enqueued mid-delete.
     """
     store = get_agent_store()
+    effective_user = user_id or get_effective_user_id()
+    if isinstance(store, FileAgentStore):
+        paths = get_paths()
+        agent_dir = paths.user_agent_dir(effective_user, name)
+        if not agent_dir.exists():
+            if paths.agent_dir(name).exists():
+                outcome: AgentDeleteOutcome = "legacy"
+                if result_holder is not None:
+                    result_holder.append(outcome)
+                return outcome
+        elif not (agent_dir / "config.yaml").is_file():
+            outcome = "not-custom-agent"
+            if result_holder is not None:
+                result_holder.append(outcome)
+            return outcome
+    elif isinstance(store, SqlAgentStore):
+        if not store.exists(name, user_id=effective_user) and get_paths().user_agent_dir(effective_user, name).exists():
+            outcome = "not-custom-agent"
+            if result_holder is not None:
+                result_holder.append(outcome)
+            return outcome
+    if abort_event is not None and abort_event.is_set():
+        raise ConflictError(f"Agent '{name}' deletion reservation lease was lost")
     _cancel_pending_memory_for_agent(name, user_id)
     outcome = store.delete(name, user_id=user_id)
     if outcome == "deleted":
         _cancel_pending_memory_for_agent(name, user_id)
+    if result_holder is not None:
+        result_holder.append(outcome)
     return outcome
 
 
