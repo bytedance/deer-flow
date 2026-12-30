@@ -198,7 +198,9 @@ class OAuthTokenManager:
                     except McpOAuthTokenKeyUnavailable:
                         logger.warning("Keeping OAuth tokens for MCP server '%s' in this process only: the credentials key cannot be loaded", server_name)
                 if fresh is None and oauth.grant_type == "refresh_token":
-                    return await await_drained(self._rotate_in_memory(state, server_name))
+                    caller = asyncio.current_task()
+                    initial_cancels = caller.cancelling() if caller is not None else 0
+                    return await await_drained(self._rotate_in_memory(state, server_name, caller, initial_cancels))
                 if fresh is None:
                     fresh = await self._fetch_token(oauth)
                     logger.info(f"Refreshed OAuth access token for MCP server: {server_name}")
@@ -215,9 +217,10 @@ class OAuthTokenManager:
             # recheck the cache and may elect a new owner. Notify outside the lock.
             refresh_done.set_result(None)
 
-    async def _rotate_in_memory(self, state: _OAuthState, server_name: str) -> str:
-        # Without a usable store, the shared state is the only copy of a
-        # rotation. Publish it before a cancelled owner wakes other callers.
+    async def _rotate_in_memory(self, state: _OAuthState, server_name: str, caller: asyncio.Task[Any] | None, initial_cancels: int) -> str:
+        # Skip a rotation cancelled while queued. Once started, publish it before waking waiters.
+        if caller is not None and caller.cancelling() > initial_cancels:
+            raise asyncio.CancelledError
         async with asyncio.timeout(oauth_store.REFRESH_MAX_SECONDS):
             fresh = await self._fetch_token(state.config)
         with state.lock:

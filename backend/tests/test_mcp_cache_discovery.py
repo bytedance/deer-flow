@@ -42,7 +42,7 @@ from deerflow.mcp.cache import (
 )
 from deerflow.mcp.client import build_servers_config
 from deerflow.mcp.session_pool import MCPSessionPool, normalized_connection_fingerprint
-from deerflow.mcp.tools import ServerDiscoveryResult
+from deerflow.mcp.tools import ServerDiscoveryResult, get_mcp_tools_by_server
 
 
 def _config(servers: dict[str, dict]) -> ExtensionsConfig:
@@ -837,6 +837,31 @@ async def test_personal_binding_is_never_reused_as_deployment(discovery_cache, m
 
 
 @pytest.mark.asyncio
+async def test_cancelled_discovery_does_not_start_a_queued_rotation(monkeypatch, agent_mcp_transport):
+    servers = {name: _http(name) for name in ("slow", "reports")}
+    servers["slow"]["oauth"] = {"token_url": "https://slow.test/token", "client_id": "slow", "client_secret": "fixture"}
+    servers["reports"]["oauth"] = {"token_url": "https://reports.test/token", "client_id": "reports", "grant_type": "refresh_token", "refresh_token": "seed"}
+    config = _config(servers)
+    handle = httpx.MockTransport.handle_async_request
+
+    async def block_first(self, request):
+        if request.url.host == "slow.test":
+            # Queue cancellation ahead of the second server's shielded exchange.
+            asyncio.get_running_loop().call_soon(discovery.cancel)
+            await asyncio.Future()
+        return await handle(self, request)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx.MockTransport, "handle_async_request", block_first)
+        discovery = asyncio.create_task(get_mcp_tools_by_server(config))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(discovery, 5)
+    assert not agent_mcp_transport.token_forms
+    assert set(await get_mcp_tools_by_server(config)) == {"slow", "reports"}
+    assert [form["refresh_token"] for form in agent_mcp_transport.token_forms if "refresh_token" in form] == [["seed"]]
+
+
+@pytest.mark.asyncio
 async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypatch, agent_mcp_transport):
     """Cold discovery overlaps independent servers. A partial reload only contacts the changed one."""
     servers = {name: _http(name) for name in ("slow", "fast", "public")}
@@ -870,14 +895,12 @@ async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypa
     assert agent_mcp_transport.sessions == [None, "Bearer fast-token", "Bearer slow-token"]
     assert _names(tools) == ["slow_ping", "fast_ping", "public_ping"]
 
-    agent_mcp_transport.token_clients.clear()
-    agent_mcp_transport.sessions.clear()
     servers["slow"]["url"] += "/updated"
     _write_config(discovery_cache, servers)
     assert cache_module.refresh_mcp_cache_if_active() is True
     refreshed = await cache_module.initialize_mcp_tools()
-    assert agent_mcp_transport.token_clients == ["slow"]
-    assert agent_mcp_transport.sessions == ["Bearer slow-token"]
+    assert sorted(agent_mcp_transport.token_clients) == ["fast", "slow", "slow"]
+    assert agent_mcp_transport.sessions == [None, "Bearer fast-token", "Bearer slow-token", "Bearer slow-token"]
     assert _names(refreshed) == _names(tools)
     assert refreshed[1] is tools[1]
 
