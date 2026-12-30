@@ -532,3 +532,69 @@ def test_read_file_partial_slice_restores_paths_across_unterminated_append(tmp_p
     partial = sandbox.read_file(virtual, start_line=1, end_line=2)
     assert partial == "#!/bin/sh\ncp /mnt/user-data/outputs/in.csv /mnt/user-data/workspace/out.csv"
     assert host not in partial
+
+
+def test_write_file_tracks_only_translated_lines_in_sparse_scripts(tmp_path):
+    """Untranslated and blank lines must not retain per-line range metadata."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/sparse.sh"
+    resolved = sandbox._resolve_path(virtual)
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+
+    sandbox.write_file(virtual, "\n" * 80_000)
+    assert resolved not in sandbox._agent_written_paths
+
+    sandbox.write_file(virtual, "cat /mnt/user-data/outputs/data.csv\n" + "\n" * 79_900)
+    recorded = sandbox._agent_written_paths[resolved]
+    assert len(recorded.ranges) == 1
+    first_line = sandbox.read_file(virtual, start_line=1, end_line=1)
+    assert first_line == "cat /mnt/user-data/outputs/data.csv"
+    assert host not in first_line
+
+    # Appending untranslated lines to the same inode keeps the existing single range.
+    sandbox.write_file(virtual, "echo done\n", append=True)
+    assert len(sandbox._agent_written_paths[resolved].ranges) == 1
+    assert sandbox.read_file(virtual, start_line=1, end_line=1) == "cat /mnt/user-data/outputs/data.csv"
+
+    # Overwriting with untranslated content drops stale tracking state.
+    sandbox.write_file(virtual, "echo plain\n")
+    assert resolved not in sandbox._agent_written_paths
+
+
+@pytest.mark.parametrize(
+    ("appended", "expect_restored_tail"),
+    [
+        ("echo after\n", False),
+        ("cat /mnt/user-data/outputs/appended.csv\n", True),
+    ],
+    ids=["untranslated-append", "translated-append"],
+)
+def test_append_after_atomic_replacement_does_not_inherit_previous_ranges(tmp_path, appended, expect_restored_tail):
+    """Appending after an atomic file replacement must not carry old fingerprints onto the new inode."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\necho ok\n")
+
+    target = tmp_path / "workspace" / "run.sh"
+    original_bytes = target.read_bytes()
+    # Replace only line 1 with the same byte length so line 2 stays at the exact
+    # same byte offset and SHA-256 digest on a fresh inode.
+    replacement = original_bytes.replace(b"#!/bin/sh\n", b"#!/bin/zz\n", 1)
+    assert len(replacement) == len(original_bytes)
+    tmp_replacement = tmp_path / "workspace" / ".run.sh.replacement"
+    tmp_replacement.write_bytes(replacement)
+    os.replace(tmp_replacement, target)
+
+    # Before append, the replacement downloads and reads byte-for-byte.
+    assert sandbox.download_file(virtual) == replacement
+    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
+
+    sandbox.write_file(virtual, appended, append=True)
+
+    expected = replacement.decode("utf-8") + appended
+    assert sandbox.read_file(virtual) == expected
+    assert sandbox.download_file(virtual) == expected.encode("utf-8")
+    assert f"cat {host}/outputs/data.csv" in sandbox.read_file(virtual)
+    if expect_restored_tail:
+        assert "/mnt/user-data/outputs/appended.csv" in sandbox.read_file(virtual)

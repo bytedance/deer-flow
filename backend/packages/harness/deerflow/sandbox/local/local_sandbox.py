@@ -835,34 +835,16 @@ class LocalSandbox(Sandbox):
         except OSError:
             return None
 
-    @staticmethod
-    def _translated_ranges_for_write(encoded_content: bytes, *, base_offset: int) -> tuple[_TranslatedRange, ...]:
-        """Partition *encoded_content* on LF into verifiable per-line byte ranges.
-
-        Recording one range per line lets sliced ``read_file`` calls verify and
-        restore virtual paths within the read prefix without reading the rest
-        of the file.
-        """
-        ranges: list[_TranslatedRange] = []
-        cursor = 0
-        total = len(encoded_content)
-        while cursor < total:
-            newline = encoded_content.find(b"\n", cursor)
-            end = total if newline < 0 else newline + 1
-            chunk = encoded_content[cursor:end]
-            ranges.append(
-                _TranslatedRange(
-                    base_offset + cursor,
-                    base_offset + end,
-                    hashlib.sha256(chunk).digest(),
-                )
-            )
-            cursor = end
-        return tuple(ranges)
-
-    def _remember_agent_written_revision(self, resolved_path: str, ranges: tuple[_TranslatedRange, ...]) -> None:
-        identity = self._agent_written_identity(resolved_path)
+    def _remember_agent_written_revision(
+        self,
+        resolved_path: str,
+        ranges: tuple[_TranslatedRange, ...],
+        *,
+        identity: tuple[int, int] | None = None,
+    ) -> None:
         if identity is None:
+            identity = self._agent_written_identity(resolved_path)
+        if identity is None or not ranges:
             self._agent_written_paths.pop(resolved_path, None)
         else:
             self._agent_written_paths[resolved_path] = _AgentWrittenRevision(identity, ranges)
@@ -968,6 +950,19 @@ class LocalSandbox(Sandbox):
 
         return pattern.sub(replace_match, command)
 
+    def _replace_content_path_match(self, match: re.Match) -> str:
+        matched_path = match.group(0)
+        if _match_ends_before_a_colon(match):
+            # Same truncated-component case as ``_resolve_paths_in_command``:
+            # a ``:`` can sit inside one POSIX filename (``cache:old.txt``),
+            # and canonicalizing the truncated prefix follows an unrelated
+            # symlink, so the stored file would point at a different one.
+            return self._resolve_path_textually(matched_path).replace("\\", "/")
+        resolved = self._resolve_path(matched_path)
+        # Normalize to forward slashes so that Windows backslash paths
+        # don't create invalid escape sequences in source files.
+        return resolved.replace("\\", "/")
+
     def _resolve_paths_in_content(self, content: str) -> str:
         """Resolve container paths to local paths in arbitrary file content.
 
@@ -987,20 +982,86 @@ class LocalSandbox(Sandbox):
         if pattern is None:
             return content
 
-        def replace_match(match: re.Match) -> str:
-            matched_path = match.group(0)
-            if _match_ends_before_a_colon(match):
-                # Same truncated-component case as ``_resolve_paths_in_command``:
-                # a ``:`` can sit inside one POSIX filename (``cache:old.txt``),
-                # and canonicalizing the truncated prefix follows an unrelated
-                # symlink, so the stored file would point at a different one.
-                return self._resolve_path_textually(matched_path).replace("\\", "/")
-            resolved = self._resolve_path(matched_path)
-            # Normalize to forward slashes so that Windows backslash paths
-            # don't create invalid escape sequences in source files.
-            return resolved.replace("\\", "/")
+        return pattern.sub(self._replace_content_path_match, content)
 
-        return pattern.sub(replace_match, content)
+    def _resolve_paths_in_content_with_ranges(self, content: str) -> tuple[str, tuple[_TranslatedRange, ...]]:
+        """Resolve container paths in *content* and record per-line ranges that changed.
+
+        Only LF-delimited lines where path translation actually modified text
+        receive a ``_TranslatedRange``. Untranslated and blank lines retain no
+        tracking metadata, while each translated line aligns with binary
+        ``readline()`` boundaries for sliced ``read_file`` calls.
+        """
+        pattern = self._content_pattern
+        if pattern is None:
+            return content, ()
+
+        matches = pattern.finditer(content)
+        first = next(matches, None)
+        if first is None:
+            return content, ()
+
+        out_parts: list[str] = []
+        ranges: list[_TranslatedRange] = []
+        src_cursor = 0
+        out_byte_offset = 0
+        total = len(content)
+
+        def flush_line(line_start: int, line_end: int, line_matches: list[re.Match[str]]) -> None:
+            nonlocal src_cursor, out_byte_offset
+            if line_start > src_cursor:
+                gap = content[src_cursor:line_start]
+                out_parts.append(gap)
+                out_byte_offset += len(gap.encode("utf-8"))
+            line_parts: list[str] = []
+            pos = line_start
+            changed = False
+            for match in line_matches:
+                if match.start() > pos:
+                    line_parts.append(content[pos : match.start()])
+                replacement = self._replace_content_path_match(match)
+                if replacement != match.group(0):
+                    changed = True
+                line_parts.append(replacement)
+                pos = match.end()
+            if pos < line_end:
+                line_parts.append(content[pos:line_end])
+            resolved_line = "".join(line_parts)
+            out_parts.append(resolved_line)
+            encoded_line = resolved_line.encode("utf-8")
+            if changed:
+                ranges.append(
+                    _TranslatedRange(
+                        out_byte_offset,
+                        out_byte_offset + len(encoded_line),
+                        hashlib.sha256(encoded_line).digest(),
+                    )
+                )
+            out_byte_offset += len(encoded_line)
+            src_cursor = line_end
+
+        cur_line_start = content.rfind("\n", 0, first.start()) + 1
+        nl = content.find("\n", first.end())
+        cur_line_end = total if nl < 0 else nl + 1
+        cur_matches: list[re.Match[str]] = [first]
+
+        for match in matches:
+            if match.start() < cur_line_end:
+                cur_matches.append(match)
+                if match.end() > cur_line_end:
+                    nl = content.find("\n", match.end())
+                    cur_line_end = total if nl < 0 else nl + 1
+            else:
+                flush_line(cur_line_start, cur_line_end, cur_matches)
+                cur_line_start = content.rfind("\n", 0, match.start()) + 1
+                nl = content.find("\n", match.end())
+                cur_line_end = total if nl < 0 else nl + 1
+                cur_matches = [match]
+
+        flush_line(cur_line_start, cur_line_end, cur_matches)
+        if src_cursor < total:
+            out_parts.append(content[src_cursor:])
+        return "".join(out_parts), tuple(ranges)
 
     @staticmethod
     def _get_cmd_output_encoding() -> str:
@@ -1609,9 +1670,13 @@ class LocalSandbox(Sandbox):
             # executable content: a script needs host-resolvable paths when
             # bash runs it, while a document's bytes must survive the write.
             translate_paths = _content_path_translation_applies(path, content, append=append, resolved_path=resolved_path)
-            resolved_content = self._resolve_paths_in_content(content) if translate_paths else content
+            if translate_paths:
+                resolved_content, relative_ranges = self._resolve_paths_in_content_with_ranges(content)
+            else:
+                resolved_content, relative_ranges = content, ()
             encoded_content = resolved_content.encode("utf-8")
             track_write = translate_paths
+            write_identity: tuple[int, int] | None = None
             if append:
                 with open(resolved_path, "a", encoding="utf-8", newline="") as f:
                     # The append lands at the end of the file; the offset turns it
@@ -1619,7 +1684,10 @@ class LocalSandbox(Sandbox):
                     # FIFO and device destinations have no addressable offset and
                     # can never be read back through this sandbox, so they stay
                     # untracked (``tell`` also raises on them).
-                    track_write = track_write and stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+                    st = os.fstat(f.fileno())
+                    is_regular = stat.S_ISREG(st.st_mode)
+                    write_identity = self._stat_identity(st) if is_regular else None
+                    track_write = track_write and is_regular
                     range_offset = f.tell() if track_write else 0
                     f.write(resolved_content)
             elif sys.platform in {"darwin", "linux"}:
@@ -1628,20 +1696,25 @@ class LocalSandbox(Sandbox):
             else:
                 # Keep in-place writes and ACLs, but encode before opening truncates the file.
                 with open(resolved_path, "wb") as f:
-                    track_write = track_write and stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+                    st = os.fstat(f.fileno())
+                    is_regular = stat.S_ISREG(st.st_mode)
+                    write_identity = self._stat_identity(st) if is_regular else None
+                    track_write = track_write and is_regular
                     f.write(encoded_content)
                 range_offset = 0
-            # Record the translated byte range and its fingerprint so reads restore
-            # only the bytes this sandbox rewrote. An append keeps the previously
-            # recorded ranges, so its content verification survives alongside the
-            # new one (review P2). Verbatim writes (documents, data, configs) are
-            # not tracked at all, so their literal bytes are never rewritten on
-            # the way back (review P2).
+            # Record only the translated line ranges and their fingerprints so reads
+            # restore only bytes this sandbox rewrote. An append retains previous
+            # ranges only when the append descriptor matches the recorded file
+            # identity (so a replaced file's bytes are never adopted onto the new
+            # inode). Untranslated and verbatim writes leave no stale tracking state.
             if track_write:
                 previous = self._agent_written_paths.get(resolved_path)
-                ranges = previous.ranges if append and previous is not None else ()
-                ranges = ranges + self._translated_ranges_for_write(encoded_content, base_offset=range_offset)
-                self._remember_agent_written_revision(resolved_path, ranges)
+                if append and previous is not None and write_identity is not None and previous.identity == write_identity:
+                    retained = tuple(rng for rng in previous.ranges if rng.end <= range_offset)
+                else:
+                    retained = ()
+                added = tuple(_TranslatedRange(range_offset + rng.start, range_offset + rng.end, rng.digest) for rng in relative_ranges) if range_offset else relative_ranges
+                self._remember_agent_written_revision(resolved_path, retained + added, identity=write_identity)
             else:
                 self._agent_written_paths.pop(resolved_path, None)
         except OSError as e:
