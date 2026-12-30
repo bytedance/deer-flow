@@ -750,28 +750,27 @@ class SubagentBatchRepository:
                 blocked_items.exists(),
             )
             eligible = or_(expired_items.exists(), SubagentBatchRow.status.in_(("queued", "running")) & advanceable)
-            candidates = select(SubagentBatchRow).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible).order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
-            batches = None
+            # A grant, not a lifecycle timestamp or an attempt counter, moves
+            # an owner to the end of the queue. Include recently completed
+            # batches so submitting another batch cannot erase that owner's turn.
+            owned = aliased(SubagentBatchRow)
+            owner_turn = func.coalesce(select(func.max(owned.last_claim_turn)).where(owned.user_id == SubagentBatchRow.user_id).correlate(SubagentBatchRow).scalar_subquery(), 0).label("owner_turn")
+            batch_turn = func.coalesce(SubagentBatchRow.last_claim_turn, 0)
+            order = (owner_turn, batch_turn, SubagentBatchRow.created_at, SubagentBatchRow.id)
+            candidates = select(SubagentBatchRow, owner_turn).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible).order_by(*order).limit(1).execution_options(populate_existing=True)
             if session.get_bind().dialect.name == "postgresql":
-                candidates = candidates.limit(1).with_for_update(skip_locked=True)
-            else:
-                batches = iter((await session.execute(candidates)).scalars())
+                candidates = candidates.with_for_update(of=SubagentBatchRow, skip_locked=True)
 
             cursor = None
             while len(claimed) < limit:
-                if batches is None:
-                    # Skip locked parents in PostgreSQL. Advance past each
-                    # visited parent, including full or delayed ones, without
-                    # locking unvisited parents.
-                    stmt = candidates
-                    if cursor is not None:
-                        stmt = stmt.where(tuple_(SubagentBatchRow.created_at, SubagentBatchRow.id) > cursor)
-                    batch = await session.scalar(stmt)
-                else:
-                    batch = next(batches, None)
-                if batch is None:
+                # Advance past parents that cannot grant work without locking
+                # unvisited ones. After a grant, start at the new fair order.
+                stmt = candidates if cursor is None else candidates.where(tuple_(*order) > cursor)
+                selected = (await session.execute(stmt)).first()
+                if selected is None:
                     break
-                cursor = (batch.created_at, batch.id)
+                batch, selected_owner_turn = selected
+                cursor = (selected_owner_turn, batch.last_claim_turn or 0, batch.created_at, batch.id)
                 runnable_batch = select(SubagentBatchRow.id).where(SubagentBatchRow.id == batch.id, SubagentBatchRow.status.in_(("queued", "running")))
 
                 expired = list(
@@ -880,6 +879,12 @@ class SubagentBatchRepository:
                 take = min(limit - len(claimed), batch_available)
                 if take <= 0:
                     continue
+                if take > 1:
+                    # A sole active parent retains the original bulk claim.
+                    # With competing parents, grant one item before re-ranking.
+                    other_active = select(SubagentBatchRow.id).where(SubagentBatchRow.id != batch.id, SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES)).exists()
+                    if await session.scalar(select(other_active)):
+                        take = 1
                 runnable = list(
                     (
                         await session.execute(
@@ -946,8 +951,15 @@ class SubagentBatchRepository:
                     batch_claimed = True
                 if batch_claimed:
                     await session.refresh(batch)
+                    # Use an indexed logical turn, not wall time: identical
+                    # poll timestamps and worker restarts still advance order.
+                    # Concurrent PG claims of distinct unlocked parents may
+                    # tie; the next committed poll ranks both as served.
+                    last_turn = await session.scalar(select(func.max(SubagentBatchRow.last_claim_turn)))
+                    batch.last_claim_turn = (last_turn or 0) + 1
                     batch.status = "running"
                     batch.updated_at = now
+                    cursor = None
             await session.commit()
         return claimed
 

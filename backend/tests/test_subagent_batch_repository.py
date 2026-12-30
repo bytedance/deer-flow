@@ -1720,3 +1720,237 @@ def test_ordinary_output_is_not_a_provider_outage() -> None:
     state = {"messages": [AIMessage(content="Here is the summary you asked for.")]}
     assert is_provider_outage(state) is False
     assert is_provider_outage(None) is False
+
+
+async def _create_fairness_batch(repo, *, batch_id, user_id, count, max_running=3):
+    return await repo.create_batch(
+        batch_id=batch_id,
+        user_id=user_id,
+        thread_id=f"thread-{batch_id}",
+        run_id=f"run-{batch_id}",
+        tool_call_id=f"call-{batch_id}",
+        submission_key=f"submission-{batch_id}",
+        title="Fair claim regression",
+        subagent_type="general-purpose",
+        items=[{"key": f"item-{i}", "prompt": f"Process {i}"} for i in range(count)],
+        max_live_items=6,
+        max_running_items=max_running,
+        max_attempts=2,
+        execution_spec={"subagent_config": {"name": "general-purpose", "description": "test"}},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pool_size", "extra_same_owner"), [(3, False), (1, False), (1, True)])
+async def test_fairness_cross_owner_slot_refill(batch_repository, pool_size, extra_same_owner):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="A", user_id="owner-A", count=30)
+    now = datetime.now(UTC)
+    worker = "worker-1"
+    active = await repo.claim_items(now=now, lease_owner=worker, lease_seconds=3600, limit=pool_size)
+    assert len(active) == pool_size and {item["batch"]["id"] for item in active} == {"A"}
+    for item in active:
+        assert await repo.mark_item_running(item["id"], lease_owner=worker, now=now)
+    if extra_same_owner:
+        await _create_fairness_batch(repo, batch_id="A2", user_id="owner-A", count=5)
+    await _create_fairness_batch(repo, batch_id="B", user_id="owner-B", count=3)
+    started = [item["batch"]["id"] for item in active]
+    while active:
+        completed = active.pop(0)
+        assert await finalize_item(repo, completed["id"], owner=worker, succeeded=True, at=now)
+        replacement = await repo.claim_items(now=now, lease_owner=worker, lease_seconds=3600, limit=1)
+        assert len(replacement) <= 1
+        for item in replacement:
+            assert await repo.mark_item_running(item["id"], lease_owner=worker, now=now)
+            started.append(item["batch"]["id"])
+            active.append(item)
+    assert started.count("A") == 30 and started.count("B") == 3
+    if extra_same_owner:
+        assert started.count("A2") == 5
+    assert started.index("B") <= pool_size
+
+
+@pytest.mark.asyncio
+async def test_fairness_single_active_batch_fills_available_slots(batch_repository):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="A", user_id="owner-A", count=30)
+    now = datetime.now(UTC)
+    initial = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=3600, limit=3)
+    assert len(initial) == 3 and {item["batch"]["id"] for item in initial} == {"A"}
+    assert await finalize_item(repo, initial[0]["id"], owner="worker-1", succeeded=True, at=now)
+    replacement = await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=3600, limit=1)
+    assert len(replacement) == 1 and replacement[0]["batch"]["id"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_fairness_interleaves_initial_waiting_owners_and_batches(batch_repository):
+    repo = batch_repository
+    for name, owner in [("A1", "owner-A"), ("A2", "owner-A"), ("B", "owner-B")]:
+        await _create_fairness_batch(repo, batch_id=name, user_id=owner, count=3)
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=3)
+    assert [item["batch_id"] for item in claimed] == ["A1", "B", "A2"]
+    # All clocks stay equal; a new repository instance still shares the turn.
+    peer = SubagentBatchRepository(repo._sf)
+    for item in claimed:
+        assert await finalize_item(repo, item["id"], owner="worker-1", succeeded=True, at=now)
+    claimed = await peer.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=3)
+    assert [item["batch_id"] for item in claimed] == ["B", "A1", "B"]
+
+
+@pytest.mark.asyncio
+async def test_fairness_retains_completed_owner_turn_and_refunded_attempt(batch_repository):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="A1", user_id="owner-A", count=1)
+    await _create_fairness_batch(repo, batch_id="A2", user_id="owner-A", count=4)
+    await _create_fairness_batch(repo, batch_id="B", user_id="owner-B", count=4)
+    now = datetime.now(UTC)
+    [first] = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert first["batch_id"] == "A1"
+    assert await finalize_item(repo, first["id"], owner="worker-1", succeeded=True, at=now)
+    peer = SubagentBatchRepository(repo._sf)
+    [second] = await peer.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1)
+    assert second["batch_id"] == "B"
+    assert await peer.requeue_item_after_admission_failure(second["id"], lease_owner="worker-2", error="admission refused", now=now)
+    state = await item_state(repo._sf, second["id"])
+    assert (state["attempt"], state["started_at"], state["status"]) == (0, None, "queued")
+    [third] = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert third["batch_id"] == "A2"
+    assert await finalize_item(repo, third["id"], owner="worker-1", succeeded=True, at=now)
+    [fourth] = await peer.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1)
+    assert fourth["id"] == second["id"] and fourth["attempt"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fairness_skips_paused_backoff_and_cancelled_batches(batch_repository):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="A", user_id="owner-A", count=1)
+    now = datetime.now(UTC)
+    [first] = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert await repo.requeue_item_after_provider_outage(first["id"], lease_owner="worker-1", error="429", now=now, pauses_batch=False)
+    await _create_fairness_batch(repo, batch_id="paused", user_id="owner-P", count=3)
+    await repo.pause_batch("paused", user_id="owner-P")
+    await _create_fairness_batch(repo, batch_id="cancelled", user_id="owner-C", count=3)
+    await repo.cancel_batch("cancelled", user_id="owner-C")
+    await _create_fairness_batch(repo, batch_id="B", user_id="owner-B", count=3)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=3)
+    assert len(claimed) == 3 and {item["batch_id"] for item in claimed} == {"B"}
+    async with repo._sf() as session:
+        turns = dict((await session.execute(select(SubagentBatchRow.id, SubagentBatchRow.last_claim_turn))).tuples().all())
+    assert turns["paused"] is None and turns["cancelled"] is None
+    assert 0 < turns["A"] < turns["B"]
+
+
+@pytest.mark.asyncio
+async def test_batch_claim_turn_migration_preserves_batches_and_is_idempotent(batch_repository):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="legacy", user_id="owner", count=2)
+    now = datetime.now(UTC)
+    [item] = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert await finalize_item(repo, item["id"], owner="worker-1", succeeded=True, at=now)
+    prior_batch = await repo.get_batch("legacy", user_id="owner")
+    prior_items = await repo.list_items("legacy", user_id="owner")
+    assert "last_claim_turn" not in prior_batch
+    engine = get_engine()
+    async with engine.connect() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()")) if engine.dialect.name == "postgresql" else ""
+    config = bootstrap._get_alembic_config(engine, postgres_schema=schema)
+    prior_revision = "0072_scheduled_cron_cursor"
+    indexes = {"ix_subagent_batches_claim_turn": ["last_claim_turn"], "ix_subagent_batches_owner_claim_turn": ["user_id", "last_claim_turn"]}
+    await asyncio.to_thread(command.downgrade, config, prior_revision)
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("subagent_batches")})
+        assert "last_claim_turn" not in columns
+        existing_indexes = await connection.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("subagent_batches")})
+        assert indexes.keys().isdisjoint(existing_indexes)
+    await asyncio.to_thread(command.upgrade, config, "head")
+    async with engine.connect() as connection:
+        existing_indexes = await connection.run_sync(lambda sync: {index["name"]: index["column_names"] for index in inspect(sync).get_indexes("subagent_batches")})
+        assert {key: existing_indexes[key] for key in indexes} == indexes
+    assert await repo.get_batch("legacy", user_id="owner") == prior_batch
+    assert await repo.list_items("legacy", user_id="owner") == prior_items
+    async with repo._sf() as session:
+        assert (await session.get(SubagentBatchRow, "legacy")).last_claim_turn is None
+    [remaining] = await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1)
+    assert remaining["id"] != item["id"]
+    async with repo._sf() as session:
+        turn = (await session.get(SubagentBatchRow, "legacy")).last_claim_turn
+    assert turn == 1
+    await asyncio.to_thread(command.stamp, config, prior_revision)
+    await asyncio.to_thread(command.upgrade, config, "head")
+    async with repo._sf() as session:
+        assert (await session.get(SubagentBatchRow, "legacy")).last_claim_turn == turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["postgres"], indirect=True)
+async def test_fairness_concurrent_postgres_turn_ties_rotate_after_commit(batch_repository, monkeypatch):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="A", user_id="owner-A", count=3, max_running=1)
+    await _create_fairness_batch(repo, batch_id="B", user_id="owner-B", count=3, max_running=1)
+    now = datetime.now(UTC)
+    peer = SubagentBatchRepository(repo._sf)
+    both_read, release = asyncio.Event(), asyncio.Event()
+    reads = []
+    scalar = AsyncSession.scalar
+
+    async def read_turn(session, statement, *args, **kwargs):
+        result = await scalar(session, statement, *args, **kwargs)
+        if "max(subagent_batches.last_claim_turn)" in str(statement).lower() and len(reads) < 2:
+            reads.append(result)
+            if len(reads) == 2:
+                both_read.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(AsyncSession, "scalar", read_turn)
+    tasks = [asyncio.create_task(worker.claim_items(now=now, lease_owner=owner, lease_seconds=60, limit=1)) for worker, owner in ((repo, "worker-1"), (peer, "worker-2"))]
+    try:
+        await asyncio.wait_for(both_read.wait(), 10)
+    finally:
+        release.set()
+        first, second = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    assert reads == [None, None]
+    assert {first[0]["batch_id"], second[0]["batch_id"]} == {"A", "B"}
+    async with repo._sf() as session:
+        turns = dict((await session.execute(select(SubagentBatchRow.id, SubagentBatchRow.last_claim_turn))).tuples().all())
+    assert turns == {"A": 1, "B": 1}
+    for claims, owner in ((first, "worker-1"), (second, "worker-2")):
+        assert await finalize_item(repo, claims[0]["id"], owner=owner, succeeded=True, at=now)
+    [next_item] = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert await finalize_item(repo, next_item["id"], owner="worker-1", succeeded=True, at=now)
+    [other_item] = await peer.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1)
+    assert next_item["batch_id"] != other_item["batch_id"]
+
+
+@pytest.mark.asyncio
+async def test_fairness_claim_turn_rolls_back_with_item_grant(batch_repository, monkeypatch):
+    repo = batch_repository
+    await _create_fairness_batch(repo, batch_id="A", user_id="owner-A", count=3)
+    now = datetime.now(UTC)
+    before = await repo.get_batch("A", user_id="owner-A")
+    before_items = await repo.list_items("A", user_id="owner-A")
+    scalar = AsyncSession.scalar
+    injected = False
+
+    async def interrupt_after_slot_grant(session, statement, *args, **kwargs):
+        nonlocal injected
+        result = await scalar(session, statement, *args, **kwargs)
+        if "max(subagent_batches.last_claim_turn)" in str(statement).lower() and not injected:
+            # The real item CAS has succeeded inside this uncommitted transaction.
+            injected = True
+            raise RuntimeError("interrupt before publishing claim turn")
+        return result
+
+    monkeypatch.setattr(AsyncSession, "scalar", interrupt_after_slot_grant)
+    with pytest.raises(RuntimeError, match="interrupt before publishing claim turn"):
+        await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert injected
+    assert await repo.get_batch("A", user_id="owner-A") == before
+    assert await repo.list_items("A", user_id="owner-A") == before_items
+    async with repo._sf() as session:
+        assert (await session.get(SubagentBatchRow, "A")).last_claim_turn is None
+    [item] = await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1)
+    assert item["attempt"] == 1
+    async with repo._sf() as session:
+        assert (await session.get(SubagentBatchRow, "A")).last_claim_turn == 1

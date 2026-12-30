@@ -2686,3 +2686,71 @@ async def test_stop_while_prelaunch_lease_renew_blocked_requeues_unstarted_sqlit
     assert recorded_launches == []
 
     await _assert_unstarted_item_requeued(repo, now=t0)
+
+
+@pytest.mark.asyncio
+async def test_run_once_refills_a_slot_from_a_waiting_owner(batch_repository, real_subagents, monkeypatch, tmp_path):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+
+    app = AppConfig.model_validate(
+        {
+            "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "tool_search": {"enabled": False},
+            "subagent_batches": {"poll_interval_seconds": 0.1},
+        }
+    )
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    loop = asyncio.get_running_loop()
+    starts = asyncio.Queue()
+    releases = {f"A-{i}": threading.Event() for i in range(4)}
+
+    class GatedModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            task = next(message.content for message in reversed(messages) if isinstance(message, HumanMessage))
+            key = next(line.removeprefix("Durable batch item key: ") for line in task.splitlines() if line.startswith("Durable batch item key: "))
+            loop.call_soon_threadsafe(starts.put_nowait, key)
+            if key in releases and not releases[key].wait(30):
+                raise RuntimeError("Test did not release the model call")
+            return super()._generate(messages, *args, **kwargs)
+
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **_: GatedModel(responses=[AIMessage(content="done")]))
+    set_app_config(app)
+    capacity = SubagentExecutionCapacity(app.subagent_runtime)
+    service = SubagentBatchService(
+        repository=batch_repository,
+        config=app.subagent_batches,
+        runtime_config=app.subagent_runtime,
+        app_config=app,
+        execution_capacity=capacity,
+    )
+    now = datetime.now(UTC)
+    try:
+        batch_a = await service.submit(_request(user_id="owner-A", items=[{"key": key, "prompt": f"Process {key}"} for key in releases]))
+        await service.run_once(now=now)
+        initial = [await asyncio.wait_for(starts.get(), 20) for _ in range(3)]
+        assert set(initial) == {"A-0", "A-1", "A-2"}
+        assert len(service._executions) == 3
+        batch_b = await service.submit(_request(user_id="owner-B", thread_id="thread-b", run_id="run-b", submission_key="run-b:call-1", items=[{"key": "B-0", "prompt": "Process B-0"}]))
+        completed_id = next(item["id"] for item in await batch_repository.list_items(batch_a["id"], user_id="owner-A") if item["item_key"] == initial[0])
+        completed = service._executions[completed_id]
+        releases[initial[0]].set()
+        await asyncio.wait_for(completed, 20)
+        assert len(service._executions) == 2
+        await service.run_once(now=now)
+        assert await asyncio.wait_for(starts.get(), 20) == "B-0"
+        pending_b = await batch_repository.list_items(batch_b["id"], user_id="owner-B")
+        assert pending_b[0]["attempt"] == 1
+    finally:
+        for release in releases.values():
+            release.set()
+        try:
+            await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), 30)
+            assert capacity.snapshot().running == 0
+        finally:
+            await service.stop()
+            reset_app_config()

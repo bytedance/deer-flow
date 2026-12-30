@@ -33,11 +33,14 @@ class SubagentBatchRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_claim_turn: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("user_id", "submission_key", name="uq_subagent_batches_user_submission"),
         Index("ix_subagent_batches_thread_created", "thread_id", "created_at"),
         Index("ix_subagent_batches_claim_order", "created_at", "id"),
+        Index("ix_subagent_batches_claim_turn", "last_claim_turn"),
+        Index("ix_subagent_batches_owner_claim_turn", "user_id", "last_claim_turn"),
     )
 
 
