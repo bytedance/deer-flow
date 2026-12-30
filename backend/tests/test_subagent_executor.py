@@ -525,8 +525,8 @@ class TestAgentConstruction:
 
         SubagentExecutor = classes["SubagentExecutor"]
 
-        app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")])
-        model = object()
+        app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model"), SimpleNamespace(name="parent-model", max_tokens="65536", fallbacks=[])])
+        model = SimpleNamespace(max_tokens=65_536)
         middlewares = [object()]
         agent = SimpleNamespace(get_graph=lambda: SimpleNamespace(nodes={}))
         captured: dict[str, dict] = {}
@@ -596,6 +596,7 @@ class TestAgentConstruction:
             "user_id": "default",
             "max_turns": base_config.max_turns,
             "authorization_provider": provider,
+            "output_cap": 65_536,
         }
         assert captured["agent"]["model"] is model
         assert captured["agent"]["middleware"] is middlewares

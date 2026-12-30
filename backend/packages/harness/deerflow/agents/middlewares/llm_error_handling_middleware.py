@@ -33,6 +33,7 @@ from deerflow.agents.middlewares.context_window import (
 )
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
+from deerflow.models.factory import output_cap_of
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
 from deerflow.models.response_errors import EmptyModelResponseError
 from deerflow.utils.custom_events import aemit_custom_event, emit_custom_event
@@ -1166,12 +1167,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             if _is_output_cap(fallback_cap):
                 return fallback_cap
         # The model entry's max_tokens from config.yaml is a constructor field of
-        # the chat model (ChatOpenAI/ChatAnthropic ``max_tokens``, Gemini
-        # ``max_output_tokens``, Ollama ``num_predict``), not a request setting.
-        for attr in ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict"):
-            value = getattr(model, attr, None)
-            if _is_output_cap(value):
-                return value
+        # the chat model, not a request setting.
+        value = output_cap_of(model)
+        if value is not None:
+            return value
         profile = getattr(model, "profile", None)
         if isinstance(profile, dict):
             value = profile.get("max_output_tokens")

@@ -17,7 +17,8 @@ import pytest
 from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, PatchMessageRequest, PatchMessageRequestBody, ReplyMessageRequest, ReplyMessageRequestBody
 from lark_oapi.core.json import JSON
 
-from app.channels.feishu import FEISHU_CARD_MAX_BYTES, FEISHU_MAX_CARDS_PER_REPLY, FeishuChannel, _card_text_bytes, _split_card_text
+from app.channels import feishu as feishu_module
+from app.channels.feishu import FEISHU_CARD_MAX_BYTES, FEISHU_MAX_CARDS_PER_REPLY, FeishuChannel, _card_text_budget, _card_text_bytes, _fence_after_line, _split_card_text
 from app.channels.feishu_card_interaction import ClarificationCardRequest, build_button_card
 from app.channels.message_bus import MessageBus, OutboundMessage
 from app.channels.store import JsonChannelStore
@@ -293,3 +294,219 @@ async def test_card_answer_with_an_image_url_still_fits_the_body_limit():
     assert "[chart](https://example.invalid/chart.png)" in rendered
     request = PatchMessageRequest.builder().message_id("card").request_body(PatchMessageRequestBody.builder().content(card).build()).build()
     assert _body_bytes(request) <= FEISHU_CARD_MAX_BYTES
+
+
+def _code_answer(info: str = "python", marker: str = "```", indent: str = "", lines: int = 4000, tail: str = "after text **bold**\n") -> str:
+    code = "\n".join(f"{indent}x{i} = {i}" for i in range(lines))
+    return f"intro\n{indent}{marker}{info}\n{code}\n{indent}{marker}\n{tail}"
+
+
+def _fence_lines(card: str, marker: str = "```") -> list[str]:
+    return [line for line in card.splitlines() if line.strip().startswith(marker[0] * 3)]
+
+
+async def test_split_inside_a_code_block_closes_and_reopens_it():
+    answer = _code_answer()
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) == 3
+    # Every card is balanced, so each one renders its part as code and the text after the block as text.
+    assert [len(_fence_lines(card)) for card in cards] == [2, 2, 2]
+    assert cards[0].startswith("intro\n```python\n")
+    assert all(card.endswith("\n```") for card in cards[:-1])
+    assert all(card.startswith("```python\n") for card in cards[1:])
+    assert cards[-1].endswith("```\nafter text **bold**\n")
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+
+
+@pytest.mark.parametrize(
+    ("marker", "info", "indent"),
+    [("```", "python", ""), ("````", "markdown", ""), ("~~~", "sh", ""), ("```", 'json title="a b"', "  "), ("```", "", "")],
+)
+async def test_every_card_reopens_the_block_with_its_own_fence(marker, info, indent):
+    cards = _split_card_text(_code_answer(info=info, marker=marker, indent=indent))
+
+    assert len(cards) > 1
+    opener = f"{indent}{marker}{info}"
+    assert all(card.startswith(opener + "\n") for card in cards[1:])
+    assert all(card.endswith("\n" + marker) for card in cards[:-1])
+
+
+async def test_the_fence_lines_are_the_only_text_the_split_adds():
+    answer = _code_answer()
+
+    cards = _split_card_text(answer)
+
+    rebuilt = cards[0][: -len("```")] + "".join(card[len("```python\n") : -len("```")] for card in cards[1:-1]) + cards[-1][len("```python\n") :]
+    assert rebuilt == answer
+
+
+async def test_triple_backticks_inside_a_line_do_not_open_a_block():
+    answer = "".join(f"line {index}: use ```code``` here, then `x`\n" for index in range(2000)) * 2
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 1
+    assert "".join(cards) == answer
+
+
+async def test_block_left_unclosed_by_the_text_stays_unclosed_in_the_last_card():
+    answer = "```python\n" + "\n".join(f"x{i} = {i}" for i in range(4000)) + "\n"
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 1
+    assert all(card.endswith("\n```") for card in cards[:-1])
+    assert cards[-1].startswith("```python\n")
+    assert not cards[-1].rstrip().endswith("```")
+
+
+async def test_one_line_longer_than_a_card_inside_a_block_is_split_and_closed():
+    answer = "```text\n" + "y" * 60_000 + "\n```\n"
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 2
+    assert all(card.startswith("```text\n") for card in cards[1:])
+    assert all(card.endswith("\n```") for card in cards[:-1])
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+    assert "".join(card.removeprefix("```text\n").removesuffix("\n```") for card in cards).replace("```text\n", "").count("y") == 60_000
+
+
+@pytest.mark.parametrize("padding", range(0, 50))
+async def test_a_split_never_leaves_an_empty_code_block(padding):
+    # Slide the start of the block across the card boundary so that the cut falls
+    # right after the opener, and right before the closing line, for some padding.
+    filler = "".join("a" * 20 + "\n" for _ in range(padding))
+    head = "p" * 24_500
+    for answer in (
+        head[: -padding * 3 - 100] + "\n" + filler + "```python\nx = 1\n```\ntail\n" * 3,
+        "```python\n" + "z" * 24_300 + "\n" + filler + "x = 1\n```\ntail\n",
+    ):
+        for card in _split_card_text(answer):
+            assert "```python\n```" not in card
+
+
+def _open_after(card: str):
+    """The block a plain Markdown reader still has open at the end of *card* alone."""
+    state = None
+    for line in card.splitlines(keepends=True):
+        state = _fence_after_line(state, line)
+    return state
+
+
+async def test_a_hard_split_inside_a_block_keeps_the_closing_fence_whole():
+    # The code line fits a card, the synthetic closing line does not: the cut must
+    # fall inside the code, not run on into the original closing fence.
+    answer = "```text\r\n" + "x" * 24_391 + "\r\n```\r\nafter **bold**\n"
+
+    cards = _split_card_text(answer)
+
+    assert [_open_after(card) for card in cards] == [None, None]
+    assert cards[1] == "```text\nx\r\n```\r\nafter **bold**\n"
+    assert cards[0].endswith("\n```")
+    assert cards[0].removesuffix("\n```") + cards[1].removeprefix("```text\n") == answer
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+
+
+@pytest.mark.parametrize("offset", range(-3, 4))
+async def test_a_cut_inside_a_line_never_turns_inline_backticks_into_a_fence(offset):
+    # No fenced block here, only a line holding three backticks. Wherever the cut
+    # falls around them, no card may start (or end) a block the source never had.
+    head = "a" * (_card_text_budget() + offset)
+    answer = head + "```python\n" + "regular **prose**\n" * 2_000
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 2
+    assert "".join(cards) == answer
+    assert [_open_after(card) for card in cards] == [None] * len(cards)
+
+
+@pytest.mark.parametrize("offset", range(-6, 3))
+async def test_a_cut_before_trailing_backticks_inside_a_block_does_not_close_it(offset):
+    opener = "```text\n"
+    # The first line of the block ends in three backticks, and the first card is
+    # cut right before them for some offset.
+    line = "y" * (_card_text_budget() - len(opener) - len("\n```") + offset) + "```\n"
+    answer = opener + line + "more code\n```\ntail\n"
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 1
+    assert [_open_after(card) for card in cards] == [None] * len(cards)
+    rebuilt = cards[0].removesuffix("\n```") + "".join(card.removeprefix(opener).removesuffix("\n```") for card in cards[1:-1]) + cards[-1].removeprefix(opener)
+    assert rebuilt == answer
+
+
+@pytest.mark.parametrize("seed", range(40))
+async def test_random_replies_split_into_balanced_cards_within_budget(seed):
+    import random
+
+    rng = random.Random(seed)
+    pieces = ["```python\n", "```\n", "~~~\n", "    ```sh\r\n", "text **bold** ```x```\n", "tail```\n", "\n", "`\n", "漢字" * 40 + "\n", "x" * 5_000, "y" * 40_000 + "\n", "z = 1\r\n"]
+    answer = "".join(rng.choice(pieces) for _ in range(rng.randint(20, 120)))
+
+    cards = _split_card_text(answer)
+
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+    if len(cards) < FEISHU_MAX_CARDS_PER_REPLY:
+        # Every card but the last is balanced; the last one ends as the reply does.
+        assert [_open_after(card) for card in cards[:-1]] == [None] * (len(cards) - 1)
+        assert (_open_after(cards[-1]) is None) == (_open_after(answer) is None)
+
+
+async def test_an_oversized_line_is_not_measured_from_its_start_for_every_card(monkeypatch):
+    measured: list[int] = []
+    real = feishu_module._card_text_bytes
+    monkeypatch.setattr(feishu_module, "_card_text_bytes", lambda text: measured.append(len(text)) or real(text))
+    budget = _card_text_budget()
+    answer = "a" * (budget * 4)
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) == 4
+    # Only the check that the reply needs splitting looks at the whole text; each
+    # card then measures at most one card's worth of the line.
+    assert len([size for size in measured if size > budget]) == 1
+
+
+async def test_an_unchanged_fence_opener_is_measured_once(monkeypatch):
+    info = "p" * 12_000
+    measured: list[str] = []
+    real = feishu_module._card_text_bytes
+    monkeypatch.setattr(feishu_module, "_card_text_bytes", lambda text: measured.append(text) or real(text))
+    answer = f"```{info}\n" + "x\n" * 3_200 + "```\n" + "t" * 25_000
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) > 1
+    # Before, every line of the block measured the opener again (over 3,200 times).
+    opener_measurements = [text for text in measured if info in text]
+    assert len(opener_measurements) <= 4
+
+
+async def test_clipped_last_card_keeps_the_block_open_it_continues():
+    answer = "```python\n" + "\n".join(f"x{i} = {i}" for i in range(60_000)) + "\n```\n"
+
+    cards = _split_card_text(answer)
+
+    assert len(cards) == FEISHU_MAX_CARDS_PER_REPLY
+    assert all(card.startswith("```python\n") for card in cards)
+    assert cards[-1].endswith("... (truncated)")
+    assert all(_card_text_bytes(card) <= _card_text_budget() for card in cards)
+
+
+async def test_long_final_answer_with_a_code_block_reaches_feishu_as_balanced_cards(feishu):
+    channel, api = feishu.channel, feishu.api
+    channel._running_card_ids["source-1"] = "running-card"
+    api.cards["running-card"] = "thinking..."
+
+    await channel.send(_outbound(_code_answer(), final=True))
+
+    assert api.rejected == []
+    continuation_ids = [card_id for source, card_id in api.replies if source == "source-1"]
+    shown = [api.cards["running-card"]] + [api.cards[card_id] for card_id in continuation_ids]
+    assert len(shown) == 3
+    assert [len(_fence_lines(card)) for card in shown] == [2, 2, 2]
