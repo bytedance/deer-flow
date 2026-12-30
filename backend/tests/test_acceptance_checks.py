@@ -3025,6 +3025,23 @@ class TestTestsPassedLeaf:
         leaf = check_acceptance_criteria(["tests_passed:pytest -v"], bash_executions=[record])["leaves"][0]
         assert (leaf["checked"], leaf["holds"]) == expected
 
+    @pytest.mark.parametrize(
+        ("output", "expected"),
+        [
+            ("SKIPPED [1] test_demo.py:3: requires 1 passed prerequisite\n1 skipped in 0.01s", (False, False)),
+            ("SKIPPED [1] test_demo.py:3: 1 failed prerequisite\r\n1 passed, 1 skipped in 0.01s", (True, True)),
+            ("test_demo.py::test_optional SKIPPED (0 passed) [100%]\n1 passed, 1 skipped in 0.01s", (True, True)),
+            ("SKIPPED [1] test_demo.py:3: 1 passed\n1 failed, 1 skipped in 0.01s", (True, False)),
+            ("SKIPPED test_demo.py::test_optional - Skipped: 1 passed\n1 skipped in 0.01s", (False, False)),
+            ("1 passed in 0.01s\nFAILED test_demo.py::test_check - AssertionError: SKIPPED (optional)", (True, False)),
+            ("SKIPPED [1] optional checks; 1 failed\n1 passed in 0.01s", (True, False)),
+        ],
+    )
+    def test_pytest_skip_reasons_are_not_test_counts(self, output, expected):
+        record = _bash_execution("pytest -v -rs", output_tail=output)
+        leaf = check_acceptance_criteria(["tests_passed:pytest -v -rs"], bash_executions=[record])["leaves"][0]
+        assert (leaf["checked"], leaf["holds"]) == expected
+
     def test_failing_summary_shape_does_not_hold(self):
         executions = [_bash_execution("pytest", output_tail="1 failed, 4 passed in 2s")]
         verdict = check_acceptance_criteria(["tests_passed:pytest"], bash_executions=executions)
