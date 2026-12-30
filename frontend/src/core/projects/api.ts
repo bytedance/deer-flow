@@ -247,6 +247,39 @@ export async function listProjectThreads(
   return (await response.json()) as ProjectThread[];
 }
 
+export type ProjectDocumentSearch = {
+  results: {
+    id: string;
+    name: string;
+    matched: "name" | "summary" | "content";
+    excerpt: string;
+  }[];
+  stop_reason: "complete" | "limit" | "budget";
+  content_scanned: boolean;
+  skipped: number;
+  truncated_count: number;
+};
+
+export async function searchProjectDocuments(
+  projectId: string,
+  query: string,
+  signal: AbortSignal,
+): Promise<ProjectDocumentSearch> {
+  const response = await fetchWithAuth(
+    projectUrl(projectId, "/documents/search"),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query, limit: 20 }),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Document search failed (${response.status})`);
+  }
+  return (await response.json()) as ProjectDocumentSearch;
+}
+
 export async function listProjectDocuments(
   projectId: string,
   params: { limit?: number; offset?: number } = {},

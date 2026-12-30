@@ -208,7 +208,8 @@ async def test_conversion_publish_path_dispatches_off_the_loop(tmp_path, monkeyp
         await close_engine()
 
 
-async def test_tool_search_dispatches_off_the_loop(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("entry", ["tool", "api"])
+async def test_search_dispatches_off_the_loop(tmp_path, monkeypatch, entry) -> None:
     """The content tier of ``search_project_documents`` validates the original
     (``_content_intact``), resolves serving paths, samples text
     (``is_text_file_by_content``) and reads the scan window
@@ -222,8 +223,24 @@ async def test_tool_search_dispatches_off_the_loop(tmp_path, monkeypatch) -> Non
         staged = await stage_document_bytes(env.paths, user_id=_USER, project_id=env.project_id, chunks=[b"needle in the haystack"], max_bytes=1 << 20)
         await add_staged_document(env.docs, env.paths, user_id=_USER, project_id=env.project_id, name="hay.txt", staged=staged)
         calls.clear()
-        payload = json.loads(await _search_project_documents_impl(_runtime(env.project_id), query="needle", limit=10))
-        assert payload["results"] and payload["results"][0]["matched"] == "content"
+        if entry == "tool":
+            payload = json.loads(await _search_project_documents_impl(_runtime(env.project_id), query="needle", limit=10))
+            assert payload["results"] and payload["results"][0]["matched"] == "content"
+        else:
+            from _router_auth_helpers import call_unwrapped
+
+            from app.gateway.routers import project_documents as docs_router
+            from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+            state = SimpleNamespace(project_repo=ProjectRepository(get_session_factory()), project_document_repo=env.docs)
+            request = SimpleNamespace(app=SimpleNamespace(state=state))
+            token = set_current_user(SimpleNamespace(id=_USER))
+            try:
+                body = docs_router.ProjectDocumentSearchRequest(query="needle")
+                response = await call_unwrapped(docs_router.search_project_documents, env.project_id, request=request, body=body)
+                assert response.results[0].matched == "content"
+            finally:
+                reset_current_user(token)
         assert "_content_intact" in calls
         assert "resolve_document_paths" in calls
         assert "is_text_file_by_content" in calls

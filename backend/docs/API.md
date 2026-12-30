@@ -1842,6 +1842,44 @@ GET /api/projects/{project_id}/documents?limit=100&offset=0
 
 **Response:** `{"documents": [{"id", "name", "size_bytes", "sha256", "source_thread_id", "source_kind", "source_name", "created_at", "updated_at", "summary", "content_missing"}], "total", "limit", "offset"}` in `updated_at DESC, id ASC` order. `content_missing` is read-time truth (never persisted): `true` when the document's immutable original is missing or size-mismatched (external interference); the derived `converted.md` companion is not the integrity anchor. `summary` is a best-effort LLM-generated one-line description (nullable; see `projects.summaries_enabled` in `config.example.yaml`) — null when generation is disabled, pending, failed, or the source is ineligible; it is LLM-processed untrusted content and is tag-neutralized at every model-visible exit.
 
+#### Search Project Documents
+
+```http
+POST /api/projects/{project_id}/documents/search
+Content-Type: application/json
+
+{"query":"forecast","limit":20}
+```
+
+Requires `projects:read`. The trimmed query must contain 1–200 characters. The
+optional integer `limit` defaults to 20 and accepts 1–50. Invalid input returns
+`422`. Archived projects remain searchable.
+
+Matches are literal, case-insensitive substrings. The response ranks file names
+first, then summaries, then text, with one hit per document. Within a tier, the
+most recently updated documents come first. Use the returned `id` with the
+document content endpoint to open the file.
+
+```json
+{
+  "results": [{"id":"doc1","name":"notes.md","matched":"content","excerpt":"Sales forecast for June"}],
+  "stop_reason":"complete",
+  "content_scanned":true,
+  "skipped":0,
+  "truncated_count":0
+}
+```
+
+`matched` is `name`, `summary`, or `content`. The search examines up to 1,000
+recent active documents and uses the agent tool's `projects.search_max_chars_per_document`
+and `projects.search_max_total_chars` limits. `stop_reason` is `limit` when the result
+list fills, `budget` when the document or total character cap leaves candidates
+unexamined, and `complete` otherwise. `content_scanned` is false when metadata
+alone fills the list. Even a complete search can skip unreadable or binary
+files and PDFs or Office files with no cached conversion (`skipped`), or read
+only a prefix of a long document (`truncated_count`). Searches never trigger
+file conversion.
+
 #### Upload Document
 
 ```http

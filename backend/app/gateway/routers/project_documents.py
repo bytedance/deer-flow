@@ -1,7 +1,7 @@
 """Project document shelf API (Projects Phase 2 Slice B).
 
 Routes under ``/api/projects/{project_id}/documents``: upload one file,
-list the shelf, read/download a document's content, and move a document to
+list or search the shelf, read/download a document's content, and move a document to
 trash. Trashed rows are invisible to every endpoint. Fail closed everywhere:
 a missing or foreign project/document is a 404 (never a 403 that leaks
 existence), an archived project rejects uploads and individual trash with the
@@ -19,7 +19,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config, get_project_document_repo, get_project_repo, get_thread_store
@@ -40,6 +40,7 @@ from deerflow.projects.documents import (
     validate_shelf_filename,
 )
 from deerflow.projects.summaries import enqueue_summary
+from deerflow.projects.tools import search_shelf_rows
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.uploads.manager import normalize_filename
 from deerflow.utils.file_io import run_file_io
@@ -49,6 +50,9 @@ from deerflow.utils.thread_id import ThreadId
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/projects/{project_id}/documents", tags=["project-documents"])
+
+# Also bound lookups on large shelves of binary files that consume no text budget.
+_SEARCH_MAX_DOCUMENTS = 1000
 
 
 class ProjectDocumentResponse(BaseModel):
@@ -78,6 +82,27 @@ class ProjectDocumentListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class ProjectDocumentSearchRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=200)
+    limit: int = Field(default=20, ge=1, le=50, strict=True)
+
+
+class ProjectDocumentSearchHit(BaseModel):
+    id: str
+    name: str
+    matched: Literal["name", "summary", "content"]
+    excerpt: str
+
+
+class ProjectDocumentSearchResponse(BaseModel):
+    results: list[ProjectDocumentSearchHit]
+    stop_reason: Literal["complete", "limit", "budget"]
+    content_scanned: bool
+    skipped: int
+    truncated_count: int
 
 
 class ProjectDocumentUploadResponse(BaseModel):
@@ -191,6 +216,27 @@ async def list_project_documents(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.post("/search", response_model=ProjectDocumentSearchResponse)
+@require_permission("projects", "read")
+async def search_project_documents(project_id: str, body: ProjectDocumentSearchRequest, request: Request) -> ProjectDocumentSearchResponse:
+    """Search the owner's active shelf, including read-only archived projects."""
+    await _require_project(request, project_id)
+    repo = get_project_document_repo(request)
+    user_id = get_effective_user_id()
+    rows = await repo.list_active(project_id, limit=_SEARCH_MAX_DOCUMENTS + 1, offset=0, user_id=user_id)
+    result = await search_shelf_rows(repo, rows[:_SEARCH_MAX_DOCUMENTS], user_id=user_id, query=body.query, limit=body.limit)
+    stop_reason = result["stop_reason"]
+    if stop_reason == "complete" and len(rows) > _SEARCH_MAX_DOCUMENTS:
+        stop_reason = "budget"
+    return ProjectDocumentSearchResponse(
+        results=result["results"],
+        stop_reason=stop_reason,
+        content_scanned=result["content_scanned"],
+        skipped=sum(result["skipped"].values()),
+        truncated_count=result["truncated_count"],
     )
 
 

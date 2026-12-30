@@ -268,3 +268,21 @@ same projects and trash history from multiple working directories, set
 Permanently deleting read-only documents also works on Windows. A file that is
 already missing does not block deletion; other filesystem errors keep the entry
 in Trash for retry. Permissions on symlink targets are preserved.
+
+## Search a project
+
+In **Projects → Chats**, enter a keyword to search this project's conversation
+titles, including archived chats, and its document shelf. Clear the search field
+to return to the chat list. **Show more results** loads additional chat matches.
+
+With the [workspace search extension](workspace.md#search-conversations-and-messages)
+and permission to read runs, you can also search message text. Select a message
+to open its original conversation at that point. If message search is unavailable,
+title and document search still work.
+
+Document search checks the 1,000 most recently updated shelf entries and shows
+up to 20 matches. Filenames take priority over summaries, then matching passages
+in readable text.
+Search uses existing text conversions for Office files and PDFs. A notice appears
+when a scan reaches its limit or skips content. Select a result to open the shelf
+file in a new tab or download it, depending on its format.

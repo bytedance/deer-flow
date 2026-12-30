@@ -171,6 +171,79 @@ class TestRoundTrip:
             assert names == {a["id"]: "report.pdf", b["id"]: "report.pdf"}
 
 
+class TestDocumentSearch:
+    def test_search_member_shelf_only_and_open_matches(self, tmp_path):
+        app = _build_app(tmp_path)
+        with TestClient(app) as client:
+            pid = _create_project(client)["id"]
+            url = f"/api/projects/{pid}/documents"
+            name = _upload(client, pid, "Report.md", b"Report").json()["document"]
+            text = _upload(client, pid, "notes.txt", "季度 report 结果".encode()).json()["document"]
+            trashed = _upload(client, pid, "report-draft.md", b"obsolete").json()["document"]
+            assert client.delete(f"{url}/{trashed['id']}").status_code == 204
+            other = _create_project(client, "Other")["id"]
+            assert _upload(client, other, "report.md", b"elsewhere").status_code == 201
+
+            response = client.post(f"{url}/search", json={"query": " REPORT "})
+            assert response.status_code == 200
+            assert response.json() == {
+                "results": [
+                    {"id": name["id"], "name": "Report.md", "matched": "name", "excerpt": "Report.md"},
+                    {"id": text["id"], "name": "notes.txt", "matched": "content", "excerpt": "季度 report 结果"},
+                ],
+                "stop_reason": "complete",
+                "content_scanned": True,
+                "skipped": 0,
+                "truncated_count": 0,
+            }
+            for hit in response.json()["results"]:
+                assert client.get(f"{url}/{hit['id']}/content").status_code == 200
+
+            limited = client.post(f"{url}/search", json={"query": "report", "limit": 1}).json()
+            assert limited["results"] == response.json()["results"][:1]
+            assert limited["stop_reason"] == "limit"
+            assert limited["content_scanned"] is False
+
+    def test_search_reports_partial_results_and_avoids_conversion(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("deerflow.projects.tools._resolve_search_budgets", lambda: (4, 4))
+        with TestClient(_build_app(tmp_path)) as client:
+            pid = _create_project(client)["id"]
+            assert _upload(client, pid, "older.txt", b"target").status_code == 201
+            assert _upload(client, pid, "newer.txt", b"more target").status_code == 201
+            assert _upload(client, pid, "slides.pdf", b"%PDF-1.4 target").status_code == 201
+            result = client.post(f"/api/projects/{pid}/documents/search", json={"query": "target"}).json()
+            assert result["results"] == []
+            assert result["stop_reason"] == "budget"
+            assert result["skipped"] == 1
+            assert result["truncated_count"] == 1
+
+    def test_search_validates_input(self, tmp_path):
+        with TestClient(_build_app(tmp_path)) as client:
+            pid = _create_project(client)["id"]
+            for invalid in ({"query": "  "}, {"query": "x" * 201}, {"query": "x", "limit": 0}, {"query": "x", "limit": 51}):
+                assert client.post(f"/api/projects/{pid}/documents/search", json=invalid).status_code == 422
+
+    def test_search_requires_project_read_permission(self, tmp_path):
+        with TestClient(_build_app(tmp_path)) as client:
+            pid = _create_project(client)["id"]
+            url = f"/api/projects/{pid}/documents/search"
+            with patch(f"{__name__}._STUB_PERMISSIONS", [Permissions.PROJECTS_WRITE]):
+                assert client.post(url, json={"query": "needle"}).status_code == 403
+            with patch(f"{__name__}._STUB_PERMISSIONS", [Permissions.PROJECTS_READ]):
+                assert client.post(url, json={"query": "needle"}).status_code == 200
+
+    def test_search_caps_shelf_rows_including_skipped_files(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(project_documents, "_SEARCH_MAX_DOCUMENTS", 1)
+        with TestClient(_build_app(tmp_path)) as client:
+            pid = _create_project(client)["id"]
+            assert _upload(client, pid, "older.txt", b"target").status_code == 201
+            assert _upload(client, pid, "newer.pdf", b"%PDF-1.4").status_code == 201
+            result = client.post(f"/api/projects/{pid}/documents/search", json={"query": "target"}).json()
+            assert result["results"] == []
+            assert result["stop_reason"] == "budget"
+            assert result["skipped"] == 1
+
+
 class TestListContentMissing:
     """The shelf list reports per-row read-time integrity (§8.3/§11): the
     immutable ORIGINAL is the anchor — missing or size-mismatched ⇒
@@ -289,6 +362,7 @@ class TestFailClosed:
 
             # Missing project (the POST carries its required multipart file).
             assert client.get("/api/projects/nope/documents").status_code == 404
+            assert client.post("/api/projects/nope/documents/search", json={"query": "a"}).status_code == 404
             assert client.post("/api/projects/nope/documents", files={"file": ("a.txt", b"a")}).status_code == 404
             assert client.get("/api/projects/nope/documents/x/content").status_code == 404
             assert client.delete("/api/projects/nope/documents/x").status_code == 404
@@ -300,6 +374,7 @@ class TestFailClosed:
             # Foreign user sees nothing, anywhere.
             foreign = _as_user("user-b")
             assert client.get(f"/api/projects/{pid}/documents", headers=foreign).status_code == 404
+            assert client.post(f"/api/projects/{pid}/documents/search", json={"query": "a"}, headers=foreign).status_code == 404
             assert _upload(client, pid, "b.txt", b"b", headers=foreign).status_code == 404
             assert client.get(f"/api/projects/{pid}/documents/{doc['id']}/content", headers=foreign).status_code == 404
             assert client.delete(f"/api/projects/{pid}/documents/{doc['id']}", headers=foreign).status_code == 404
@@ -346,6 +421,7 @@ class TestFailClosed:
         with TestClient(app) as client:
             pid = _create_project(client)["id"]
             assert client.get(f"/api/projects/{pid}/documents").status_code == 503
+            assert client.post(f"/api/projects/{pid}/documents/search", json={"query": "a"}).status_code == 503
             assert _upload(client, pid, "a.txt", b"a").status_code == 503
             assert client.get(f"/api/projects/{pid}/documents/x/content").status_code == 503
             assert client.delete(f"/api/projects/{pid}/documents/x").status_code == 503
@@ -361,6 +437,7 @@ class TestArchivedMatrix:
 
             # Reads stay available (§8.4).
             assert client.get(f"/api/projects/{pid}/documents").json()["total"] == 1
+            assert client.post(f"/api/projects/{pid}/documents/search", json={"query": "alpha"}).json()["results"][0]["id"] == doc["id"]
             assert client.get(f"/api/projects/{pid}/documents/{doc['id']}/content").status_code == 200
 
             # Mutations fail closed.

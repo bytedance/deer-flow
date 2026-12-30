@@ -241,3 +241,75 @@ test("a project member thread renders no injected <project> text in the message 
   await expect(list.getByText(/<project>/)).toHaveCount(0);
   await expect(list.getByText(/Always answer in haiku/)).toHaveCount(0);
 });
+
+test("project search connects document excerpts and matching messages to their sources", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem("theme", "dark"));
+  mockLangGraphAPI(page, seedProject());
+  await page.route("**/api/search", async (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      query: "launch",
+      project_id: PROJECT_ID,
+    });
+    await route.fulfill({
+      json: {
+        items: [
+          {
+            type: "message",
+            thread_id: THREAD_ID,
+            title: "Project chat",
+            project_id: PROJECT_ID,
+            updated_at: "2026-09-10T10:00:00Z",
+            message_id: "msg/2",
+            seq: 3,
+            role: "assistant",
+            snippet: [
+              { text: "We scheduled the " },
+              { text: "launch", matched: true },
+              { text: " for October." },
+            ],
+          },
+        ],
+        cursor: null,
+        indexing: false,
+        messages_available: true,
+      },
+    });
+  });
+  const shelf = `/api/projects/${PROJECT_ID}/documents`;
+  await page.route(`**${shelf}/search`, async (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({ query: "launch" });
+    await route.fulfill({
+      json: {
+        results: [
+          {
+            id: "doc-1",
+            name: "Timeline.md",
+            matched: "content",
+            excerpt: "The launch window closes on October 20.",
+          },
+        ],
+        stop_reason: "complete",
+        content_scanned: true,
+        skipped: 0,
+        truncated_count: 0,
+      },
+    });
+  });
+  await page.goto(`/workspace/projects/${PROJECT_ID}`, {
+    waitUntil: "domcontentloaded",
+  });
+  const input = page.getByRole("searchbox", { name: /Search project/ });
+  await input.fill("launch");
+  const message = page.getByRole("link", { name: /We scheduled the launch/ });
+  await expect(message.locator("mark")).toHaveText("launch");
+  const file = page.getByRole("link", { name: /Timeline.md/ });
+  await expect(file).toContainText("The launch window closes on October 20.");
+  await expect(file).toHaveAttribute("href", `${shelf}/doc-1/content`);
+  await message.click();
+  await expect(page).toHaveURL(
+    new RegExp(`/workspace/chats/${THREAD_ID}\\?message=msg%2F2&message_seq=3`),
+  );
+});

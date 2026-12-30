@@ -667,6 +667,7 @@ def test_pat_projects_policy_admits_exactly_the_mounted_routes():
         ("PUT", "/api/projects/p1/documents"),
         ("DELETE", "/api/projects/p1/documents"),
         ("DELETE", "/api/projects/p1/documents/d1/content"),
+        ("GET", "/api/projects/p1/documents/search"),
         ("GET", "/api/projects/p1/documents/from-thread"),
         ("GET", "/api/projects/p1/documents/d1/attach-to-thread/t1"),
         ("POST", "/api/projects/p1/thread-files"),

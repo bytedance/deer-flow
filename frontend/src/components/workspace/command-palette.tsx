@@ -1,10 +1,7 @@
 "use client";
 
 import {
-  ArchiveIcon,
   Loader2Icon,
-  SearchIcon,
-  MessagesSquareIcon,
   KeyboardIcon,
   MessageSquarePlusIcon,
   SettingsIcon,
@@ -37,6 +34,7 @@ import {
 import { useWorkspaceSearch } from "@/core/search/hooks";
 import { useGlobalShortcuts } from "@/hooks/use-global-shortcuts";
 
+import { SearchHitContent } from "./search-hit-content";
 import { useSettingsDialog } from "./settings";
 
 export function CommandPalette() {
@@ -242,58 +240,7 @@ export function CommandPalette() {
                               setOpen(false);
                             }}
                           >
-                            {type === "thread" ? (
-                              <MessagesSquareIcon className="mt-0.5 size-4" />
-                            ) : (
-                              <SearchIcon className="mt-0.5 size-4" />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate font-medium">
-                                  {hit.title.trim()
-                                    ? hit.title
-                                    : t.workspaceSearch.untitled}
-                                </span>
-                                {hit.archived && (
-                                  <span className="text-muted-foreground flex shrink-0 items-center gap-1 text-xs">
-                                    <ArchiveIcon className="size-3" />
-                                    {t.workspaceSearch.archived}
-                                  </span>
-                                )}
-                              </div>
-                              {type === "message" && (
-                                <p className="text-muted-foreground mt-1 line-clamp-2 text-sm">
-                                  {hit.snippet.map((segment, index) =>
-                                    segment.matched ? (
-                                      <mark
-                                        key={index}
-                                        className="bg-foreground/10 text-foreground rounded-sm font-medium"
-                                      >
-                                        {segment.text}
-                                      </mark>
-                                    ) : (
-                                      <span key={index}>{segment.text}</span>
-                                    ),
-                                  )}
-                                </p>
-                              )}
-                              <div className="text-muted-foreground mt-1 flex gap-2 text-xs">
-                                {type === "message" && (
-                                  <span>
-                                    {hit.role === "user"
-                                      ? t.workspaceSearch.user
-                                      : t.workspaceSearch.assistant}
-                                  </span>
-                                )}
-                                <span>
-                                  {hit.updated_at
-                                    ? new Date(
-                                        hit.updated_at,
-                                      ).toLocaleDateString()
-                                    : ""}
-                                </span>
-                              </div>
-                            </div>
+                            <SearchHitContent hit={hit} />
                           </CommandItem>
                         ))}
                       </CommandGroup>

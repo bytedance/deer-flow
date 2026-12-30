@@ -866,6 +866,10 @@ export interface Translations {
     switchToFlat: string;
     // Project page
     threads: string;
+    search: string;
+    searchPartial: string;
+    searchLimit: string;
+    searchEmpty: string;
     threadsLoadFailed: string;
     untitled: string;
     settings: string;

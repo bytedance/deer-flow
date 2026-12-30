@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useParams } from "next/navigation";
 
 import { Button } from "@/components/ui/button";
 import { VirtualThreadList } from "@/components/workspace/thread-list-virtualizer";
@@ -10,11 +11,22 @@ import { pathOfThread } from "@/core/threads/utils";
 import { formatTimeAgo } from "@/core/utils/datetime";
 import { cn } from "@/lib/utils";
 
+import { ProjectSearch } from "./project-search";
+
 export function ProjectThreadsSection({
   query,
 }: {
   query: ProjectThreadsQueryResult;
 }) {
+  const { id } = useParams<{ id: string }>();
+  return (
+    <ProjectSearch key={id} projectId={id}>
+      <ProjectThreadList query={query} />
+    </ProjectSearch>
+  );
+}
+
+function ProjectThreadList({ query }: { query: ProjectThreadsQueryResult }) {
   const { t } = useI18n();
   const threads = query.data?.pages.flatMap((page) => page) ?? [];
   return (

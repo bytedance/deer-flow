@@ -27,6 +27,7 @@ export type WorkspaceSearchPage = {
 export type SearchFilters = {
   type: "all" | "thread" | "message";
   includeArchived: boolean;
+  projectId?: string;
 };
 
 export async function searchWorkspace(
@@ -42,6 +43,8 @@ export async function searchWorkspace(
       query,
       types: filters.type === "all" ? ["thread", "message"] : [filters.type],
       archived: filters.includeArchived ? null : false,
+      // Omit for workspace search. Explicit null means unassigned chats only.
+      project_id: filters.projectId,
       limit: 20,
       cursor,
     }),

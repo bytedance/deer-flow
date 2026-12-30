@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from langchain.tools import tool
 
@@ -31,6 +31,9 @@ from deerflow.projects.documents import auto_convert_documents_enabled, document
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import run_file_io
+
+if TYPE_CHECKING:
+    from deerflow.persistence.projects import ProjectDocumentRepository
 
 logger = logging.getLogger(__name__)
 
@@ -263,11 +266,6 @@ async def _search_project_documents_impl(runtime: Runtime, *, query: str, limit:
     if not query or len(query) > _SEARCH_QUERY_MAX_CHARS:
         return _error(_QUERY_BLANK_MESSAGE)
     limit = _clamp(limit, default=_SEARCH_DEFAULT_LIMIT, lower=1, upper=_SEARCH_MAX_LIMIT)
-    per_doc_cap, total_budget = await run_file_io(_resolve_search_budgets)
-    # re.IGNORECASE, NOT casefold: indices must stay original-text character
-    # positions — casefold changes length (ß→ss, İ→i̇) and would corrupt both
-    # the returned offset and the excerpt slice (spec §5.3).
-    pattern = re.compile(re.escape(query), re.IGNORECASE)
 
     # Tier 1: name/summary over the whole shelf, materialized in ONE query.
     # The rows are kept and reused for tier 2 — a stable candidate set.
@@ -278,6 +276,21 @@ async def _search_project_documents_impl(runtime: Runtime, *, query: str, limit:
     # between the snapshot and its content read follows the normal serving
     # rules ("missing" etc.) — shelf membership is fixed as of this call.
     shelf_rows = await repo.list_active(project_id, limit=1 << 62, offset=0, user_id=user_id)  # effectively unbounded: one read snapshot
+    result = await search_shelf_rows(repo, shelf_rows, user_id=user_id, query=query, limit=limit)
+    return json.dumps(result, ensure_ascii=False)
+
+
+async def search_shelf_rows(repo: ProjectDocumentRepository, shelf_rows: list[dict], *, user_id: str, query: str, limit: int) -> dict[str, Any]:
+    """Match a single owner-scoped snapshot for the document tool or Gateway.
+
+    Callers validate the query and result limit and select active rows for
+    the authorized project. Never expand the candidate set during a scan.
+    """
+    per_doc_cap, total_budget = await run_file_io(_resolve_search_budgets)
+    # re.IGNORECASE, NOT casefold: indices must stay original-text character
+    # positions — casefold changes length (ß→ss, İ→i̇) and would corrupt both
+    # the returned offset and the excerpt slice (spec §5.3).
+    pattern = re.compile(re.escape(query), re.IGNORECASE)
     name_hits: list[dict] = []
     summary_hits: list[dict] = []
     tier1_ids: set[str] = set()
@@ -298,19 +311,16 @@ async def _search_project_documents_impl(runtime: Runtime, *, query: str, limit:
     if len(results) >= limit:
         # Tier 1 alone filled the page: content was never read, and the
         # ranking is exact — the answer must NOT claim coverage (spec §6).
-        return json.dumps(
-            {
-                "results": results,
-                "stop_reason": "limit",
-                "content_scanned": False,
-                "skipped": {"non_text": 0, "unconverted": 0, "missing": 0, "error": 0},
-                "truncated_document_ids": [],
-                "truncated_count": 0,
-                "unscanned_document_ids": [],
-                "unscanned_count": 0,
-            },
-            ensure_ascii=False,
-        )
+        return {
+            "results": results,
+            "stop_reason": "limit",
+            "content_scanned": False,
+            "skipped": {"non_text": 0, "unconverted": 0, "missing": 0, "error": 0},
+            "truncated_document_ids": [],
+            "truncated_count": 0,
+            "unscanned_document_ids": [],
+            "unscanned_count": 0,
+        }
 
     # Tier 2: content scan over the SAME snapshot, in shelf order, skipping
     # tier-1 hits, bounded by the whole-shelf budget. auto_convert=False:
@@ -377,19 +387,16 @@ async def _search_project_documents_impl(runtime: Runtime, *, query: str, limit:
         # Exact — the snapshot IS the candidate set: unscanned = non-tier-1
         # rows minus those processed before the trip.
         unscanned_total = len(shelf_rows) - len(tier1_ids) - processed
-    return json.dumps(
-        {
-            "results": results,
-            "stop_reason": stop_reason,
-            "content_scanned": True,
-            "skipped": skipped,
-            "truncated_document_ids": truncated_capped,
-            "truncated_count": truncated_total,
-            "unscanned_document_ids": unscanned_ids,
-            "unscanned_count": unscanned_total,
-        },
-        ensure_ascii=False,
-    )
+    return {
+        "results": results,
+        "stop_reason": stop_reason,
+        "content_scanned": True,
+        "skipped": skipped,
+        "truncated_document_ids": truncated_capped,
+        "truncated_count": truncated_total,
+        "unscanned_document_ids": unscanned_ids,
+        "unscanned_count": unscanned_total,
+    }
 
 
 @tool
