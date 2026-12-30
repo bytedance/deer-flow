@@ -667,6 +667,12 @@ matching articles even when it must clear an out-of-scope PDF link. See
 [Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
 for an example and details on empty results.
 
+For Tencent Cloud WSA `web_search`, set `include_domains` and `exclude_domains`
+in `config.yaml` to filter pages before applying `max_results`. An excluded
+page leaves its slot available for the next matching page in the same WSA
+response. See [WSA source filters](../../backend/docs/CONFIGURATION.md#tencent-cloud-wsa-source-filters)
+for an example and details on empty results.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from

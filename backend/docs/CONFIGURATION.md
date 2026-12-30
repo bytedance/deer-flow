@@ -1671,6 +1671,36 @@ if Serply finds no results or every row is filtered out. With both filters
 disabled, an empty search still returns `No results found`. HTTP and response
 format errors remain errors.
 
+#### Tencent Cloud WSA source filters
+
+Set `TENCENTCLOUD_WSA_APIKEY` and configure the `web_search` entry in
+`config.yaml`. This example keeps results from `example.com` and its
+subdomains except `ads.example.com` and its subdomains.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.tencent_wsa.tools:web_search_tool
+    max_results: 2
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each optional list accepts up to 10 domains before deduplication and follows
+the [DuckDuckGo domain rules](#duckduckgo-source-filters). Exclusions take
+precedence. Invalid settings fail before DeerFlow contacts WSA.
+
+DeerFlow filters the original page URLs locally and keeps the first
+`max_results` matches in WSA order. The query, mode and requested count stay
+unchanged. A search can return fewer matches because DeerFlow makes no extra
+requests to replace filtered pages.
+
+With either list active, an empty search or a search with no matching pages
+returns `results: []` and `total_results: 0`. Omitting both lists or setting
+them to `[]` preserves the existing `No results found` error for empty searches.
+Provider errors and malformed responses remain errors.
+
 #### Serper source filters
 
 ```yaml

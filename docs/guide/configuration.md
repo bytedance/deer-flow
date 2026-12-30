@@ -145,7 +145,7 @@ fences, including unclosed fences, in complete and streamed replies.
 
    Unbrowse web fetch preserves the extracted text but prefixes a warning when the target page's HTTP status is 400–599, even when the scraping service itself returns a successful response. Empty-page errors retain that status too. Both messages include up to 500 characters of the reported final URL after removing any username and password; final URLs that cannot be parsed as HTTP(S) URLs with a host are omitted.
 
-   Tencent Cloud WSA web search contains malformed HTTP-success payloads the same way: a `Pages` container that is not a list, or a non-empty container holding no usable page, returns the provider's format error, while malformed page entries in an otherwise valid container are skipped so the valid rows survive. Missing, null, or empty `Pages` keep the existing "No results found" response.
+   Tencent Cloud WSA skips malformed entries in a mixed `Pages` list. It reports a format error for a non-list container or a non-empty list without any page objects. Missing, null or empty `Pages` return `No results found` by default. With [WSA source filters](../../backend/docs/CONFIGURATION.md#tencent-cloud-wsa-source-filters) active, an empty search or a search with no matching pages returns zero results.
 
    Serply web search contains malformed HTTP-success payloads the same way in every vertical: a `results`/`entries`/`articles` container that is not a list, or a non-empty list with no object entries, returns the provider's format error, while non-object entries in an otherwise valid list are skipped in order. Missing, null, or empty containers keep the existing "No results found" response.
 
