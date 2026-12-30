@@ -1140,6 +1140,69 @@ def test_upload_files_rejects_total_size_over_limit_and_cleans_request_files(tmp
     assert not (thread_uploads_dir / "second.txt").exists()
 
 
+@pytest.mark.parametrize("filename", ["report.txt", "report.pdf"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["over-limit", "cancelled"])
+def test_rejected_batch_keeps_later_same_name_upload(tmp_path, filename, cancelled):
+    """A rejected batch must not delete a later upload that reused the name.
+
+    The first request publishes ``filename``, then pauses before the last part.
+    Another request deletes that name and uploads a replacement. Rolling the
+    first request back must keep the replacement, including a converted
+    Markdown companion.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    config = SimpleNamespace(uploads={"max_total_size": 5, "auto_convert_documents": True})
+
+    async def convert(source, output_path):
+        output_path.write_bytes(source.read_bytes())
+        return output_path
+
+    async def upload(*files):
+        return await call_unwrapped(uploads.upload_files, "thread-a", request=MagicMock(), files=list(files), config=config)
+
+    class LastPart(ChunkedUpload):
+        async def read(self, size):
+            await call_unwrapped(uploads.delete_uploaded_file, "thread-a", filename, request=MagicMock())
+            if filename.endswith(".pdf"):
+                await call_unwrapped(uploads.delete_uploaded_file, "thread-a", "report.md", request=MagicMock())
+            other = await upload(ChunkedUpload(filename, [b"new"]))
+            assert other.success and other.files[0].filename == filename
+            if cancelled:
+                raise asyncio.CancelledError
+            return await super().read(size)
+
+    with (
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "convert_file_to_markdown", side_effect=convert),
+    ):
+        with pytest.raises(asyncio.CancelledError if cancelled else HTTPException) as rejected:
+            asyncio.run(upload(ChunkedUpload(filename, [b"old"]), ChunkedUpload("own.txt", [b"1"]), LastPart("last.txt", [b"23"])))
+
+    if not cancelled:
+        assert rejected.value.status_code == 413
+    assert not (thread_uploads_dir / "own.txt").exists()
+    assert not (thread_uploads_dir / "last.txt").exists()
+    assert (thread_uploads_dir / filename).read_bytes() == b"new"
+    if filename.endswith(".pdf"):
+        assert (thread_uploads_dir / "report.md").read_bytes() == b"new"
+        assert resolve_companion(thread_uploads_dir / filename) == thread_uploads_dir / "report.md"
+
+
+def test_cleanup_uploaded_paths_skips_replaced_file(tmp_path):
+    owned = tmp_path / "report.txt"
+    owned.write_bytes(b"old")
+    published = {owned: owned.lstat()}
+    owned.unlink()
+    owned.write_bytes(b"new")
+
+    uploads._cleanup_uploaded_paths(published)
+
+    assert owned.read_bytes() == b"new"
+
+
 def test_upload_files_does_not_sync_non_local_sandbox_when_total_size_exceeds_limit(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)

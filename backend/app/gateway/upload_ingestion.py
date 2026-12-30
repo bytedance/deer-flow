@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 
 from deerflow.config.app_config import AppConfig
-from deerflow.uploads.companions import register_companion, unregister_companion
+from deerflow.uploads.companions import register_companion
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_io import await_drained, run_file_io
 
@@ -156,8 +156,9 @@ class ThreadUploadIngestionService:
     more :meth:`ingest_chunks` calls, :meth:`finalize` (sandbox-readable
     permissions + non-mounted provider sync), then :meth:`aclose` (lease
     release) — use it as an async context manager. :meth:`cleanup_written`
-    removes every file written by this session; the ordinary endpoint invokes
-    it when a per-file failure aborts the request, and attach mirrors that.
+    removes files that still belong to this session; the ordinary endpoint
+    invokes it when a per-file failure aborts the request, and attach mirrors
+    that.
     """
 
     def __init__(self, *, request: Request | None, thread_id: str, user_id: str, app_config: AppConfig) -> None:
@@ -171,7 +172,7 @@ class ThreadUploadIngestionService:
         self._sandbox: Any = None
         self._auto_convert = False
         self._seen_filenames: set[str] = set()
-        self._written_paths: list[Path] = []
+        self._published: dict[Path, os.stat_result] = {}
         self._companion_pairs: list[tuple[Path, Path]] = []
         self._total_size = 0
 
@@ -255,8 +256,13 @@ class ThreadUploadIngestionService:
             name = claimed_name
             while True:
                 try:
-                    path = await run_file_io(uploads._link_staged_no_overwrite, staged_path, self._uploads_dir, name)
-                    self._written_paths.append(path)
+                    path = await run_file_io(
+                        uploads._link_staged_no_overwrite,
+                        staged_path,
+                        self._uploads_dir,
+                        name,
+                        published=self._published,
+                    )
                     return name, path
                 except FileExistsError:
                     name = uploads.claim_unique_filename(name, self._seen_filenames)
@@ -320,11 +326,11 @@ class ThreadUploadIngestionService:
                         self._uploads_dir,
                         safe_filename,
                         unlink_staged=convert_source_fd is None,
+                        published=self._published,
                     )
                     break
                 except FileExistsError:
                     safe_filename = uploads.claim_unique_filename(safe_filename, self._seen_filenames)
-            self._written_paths.append(path)
             if convert_source_fd is not None:
                 deferred_staged_path = upload_temp.temp_path
             upload_temp = None
@@ -461,29 +467,27 @@ class ThreadUploadIngestionService:
         await await_drained(self._finalize())
 
     async def _finalize(self) -> None:
-        await prepare_published_uploads(self._written_paths, sandbox=self._sandbox)
+        await prepare_published_uploads(list(self._published), sandbox=self._sandbox)
         # Record the final inode/version only after sandbox-readable chmod and
         # any synchronization have completed; chmod changes st_ctime_ns.
         for original, markdown in self._companion_pairs:
             await run_file_io(register_companion, original, markdown)
 
     async def cleanup_written(self) -> None:
-        """Remove every file this session wrote (ordinary rejected-request cleanup)."""
+        """Reclaim files that still belong to this session on rejection or cancellation."""
         await await_drained(self._cleanup_written())
 
     async def _cleanup_written(self) -> None:
-        if not self._written_paths:
+        if not self._published:
             return
         uploads = _uploads()
-        await run_file_io(uploads._cleanup_uploaded_paths, self._written_paths)
-        for original, _ in self._companion_pairs:
-            try:
-                await run_file_io(unregister_companion, original)
-            except Exception:
-                with suppress(Exception):
-                    logger.warning("Failed to remove upload companion record for %s", original, exc_info=True)
+        await run_file_io(
+            uploads._cleanup_uploaded_paths,
+            self._published,
+            [original for original, _ in self._companion_pairs],
+        )
         self._companion_pairs = []
-        self._written_paths = []
+        self._published.clear()
 
     async def aclose(self) -> None:
         """Release the sandbox request lease (failures are logged, never raised)."""
