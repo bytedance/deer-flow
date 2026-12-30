@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 try:
@@ -190,7 +190,7 @@ class _ProducerLease:
     renewal_task: asyncio.Task[None] | None = None
     lost: bool = False
     stopped: bool = False
-    end_confirmed: bool = False
+    end_state: Literal["open", "unconfirmed", "confirmed"] = "open"
     release_completed: bool = False
     discard_tracking_requested: bool = False
 
@@ -582,7 +582,7 @@ class RedisStreamBridge(StreamBridge):
                 return RuntimeError(f"Redis stream producer lease was lost for run {run_id}")
             if lease.stopped or current_lease is not lease:
                 return RuntimeError(f"Redis stream producer lease was already stopped for run {run_id}")
-            if lease.end_confirmed and fields.get("kind") != _KIND_END:
+            if lease.end_state == "confirmed" and fields.get("kind") != _KIND_END:
                 return RuntimeError(f"Redis stream for run {run_id} has already ended")
         elif current_lease is not None:
             if current_lease.lost:
@@ -769,7 +769,7 @@ class RedisStreamBridge(StreamBridge):
                 if item.lease is not None and item.fields["kind"] == _KIND_END:
                     # Record the Redis acknowledgement even if the caller was
                     # cancelled. END retries still validate ownership in Lua.
-                    item.lease.end_confirmed = True
+                    item.lease.end_state = "confirmed"
                 # Redis can accept later commands after a failed command.
                 # Only the contiguous prefix belongs in an interrupted reply.
                 if lost_error is None and item.on_ack is not None:
@@ -840,9 +840,10 @@ class RedisStreamBridge(StreamBridge):
                         await self._submit_write(run_id, state, item)
                 except (TimeoutError, asyncio.CancelledError):
                     await self._detach_stalled_writer(run_id, state)
-                    if restored_values and state.error is not None and not state.retired:
-                        # The worker observes this failure here, after its last
-                        # token drain. It must still be able to publish END.
+                    if (restored_values or lease is not None) and state.error is not None and not state.retired:
+                        # This bounded write reported its failure directly.
+                        # Keep data fenced, but let the owner retry END through
+                        # the usual lease check and idempotent Lua append.
                         state.worker_handled_error = True
                     raise
             else:
@@ -869,16 +870,19 @@ class RedisStreamBridge(StreamBridge):
             if item.lease is not None and item.completion is None and state.pending_end is not None:
                 while not state.pending_end.done():
                     await asyncio.wait({state.pending_end})
-                if state.pending_end.cancelled():
-                    # The caller may have gone away after sending END. Use the
-                    # message's own Lua reply instead of deferring its error
-                    # to an unrelated END retry. No separate probe is needed.
-                    item.completion = asyncio.get_running_loop().create_future()
             async with state.lock:
                 rejection = self._publisher_rejection_error(run_id, state, item.lease, item.fields)
                 if rejection is None:
                     if item.lease is not None and item.fields["kind"] == _KIND_END:
+                        # The lease outlives an idle publisher after a lost reply.
+                        # A retry must never downgrade a confirmed END.
+                        if item.lease.end_state == "open":
+                            item.lease.end_state = "unconfirmed"
                         state.pending_end = item.completion
+                    elif item.lease is not None and item.completion is None and item.lease.end_state == "unconfirmed":
+                        # Use this message's Lua reply, without a separate probe
+                        # or deferring its error to an unrelated END retry.
+                        item.completion = asyncio.get_running_loop().create_future()
                     state.pending.append(item)
                     enqueued = True
                     self._ensure_writer_locked(run_id, state)

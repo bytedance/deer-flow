@@ -3008,11 +3008,23 @@ async def run_agent(
                     # while scheduled-goal cleanup runs). Publish only the error
                     # the record actually committed.
                     interrupted = record.status == RunStatus.interrupted or record.abort_event.is_set()
-                    bounded = _declared_bridge_method(bridge, "interrupted_finalization") if interrupted else None
+                    send_error = terminal_error_frame is not None and record.status == RunStatus.error and record.error == terminal_error_frame.get("message")
+                    bounded = _declared_bridge_method(bridge, "interrupted_finalization") if interrupted or send_error else None
                     with bounded(run_id) if bounded is not None else nullcontext():
-                        if terminal_error_frame is not None and record.status == RunStatus.error and record.error == terminal_error_frame.get("message"):
-                            await bridge.publish(run_id, "error", terminal_error_frame)
-                        await bridge.publish_end(run_id)
+                        if send_error:
+                            try:
+                                await bridge.publish(run_id, "error", terminal_error_frame)
+                            except (Exception, asyncio.CancelledError) as exc:
+                                # END gets a separate attempt before lease release.
+                                # Preserve the first failure if both writes fail.
+                                deferred_finalization_interrupt = _defer_finalization_interrupt(deferred_finalization_interrupt, exc)
+                        if not record.ownership_lost:
+                            try:
+                                await bridge.publish_end(run_id)
+                            except (Exception, asyncio.CancelledError):
+                                if deferred_finalization_interrupt is None:
+                                    raise
+                                logger.warning("Failed to publish END while finalizing run %s", run_id, exc_info=True)
                 else:
                     logger.warning(
                         "Skipping stream end for run %s because its durable terminal status is unconfirmed",
