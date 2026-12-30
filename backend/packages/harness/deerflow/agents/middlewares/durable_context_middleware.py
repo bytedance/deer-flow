@@ -38,7 +38,7 @@ import hashlib
 import json
 import posixpath
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import replace
 from html import escape, unescape
 from itertools import chain
@@ -438,7 +438,9 @@ def _response_chain_id(message: object) -> str | None:
     """
     if not isinstance(message, AIMessage):
         return None
-    metadata = message.response_metadata or {}
+    metadata = message.response_metadata
+    if not isinstance(metadata, Mapping):
+        return None
     if metadata.get(STREAM_TRUNCATED_METADATA_KEY) is True:
         return None
     response_id = metadata.get("id")
@@ -465,7 +467,8 @@ def _has_stale_response_chain(messages: list[AnyMessage]) -> bool:
     """
     for message in reversed(messages):
         if isinstance(message, AIMessage):
-            return bool((message.response_metadata or {}).get(_DURABLE_CONTEXT_CHAIN_STALE_KEY))
+            metadata = message.response_metadata
+            return isinstance(metadata, Mapping) and bool(metadata.get(_DURABLE_CONTEXT_CHAIN_STALE_KEY))
     return False
 
 
@@ -484,7 +487,7 @@ def _mark_response_chain_stale(response: object) -> object:
     if isinstance(response, AIMessage):
         if _response_chain_id(response) is not None:
             return response
-        metadata = dict(response.response_metadata or {})
+        metadata = dict(response.response_metadata) if isinstance(response.response_metadata, Mapping) else {}
         metadata[_DURABLE_CONTEXT_CHAIN_STALE_KEY] = True
         return response.model_copy(update={"response_metadata": metadata})
     if isinstance(response, ModelResponse):
@@ -1127,10 +1130,12 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             rewrote_history = True
         if not rewrote_history:
             for original, projected in zip(history, projected_history, strict=True):
-                if projected is original:
+                if not is_durable_context_data(original):
                     continue
-                stored_wire = _recorded_wire_digest(original)
-                if stored_wire is not None and stored_wire == _content_digest(projected.content):
+                recorded = _recorded_wire_digest(original)
+                if recorded is None and projected is original:
+                    continue
+                if recorded == _content_digest(projected.content):
                     continue
                 rewrote_history = True
                 break
@@ -1146,10 +1151,13 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             # recomputed delta (e.g. compaction dropped an intermediate update)
             # would keep mismatching its old digest and replay on every call.
             for original, projected in zip(history, projected_history, strict=True):
-                if projected is original or not is_durable_context_data(original):
+                if not is_durable_context_data(original):
+                    continue
+                recorded = _recorded_wire_digest(original)
+                if recorded is None and projected is original:
                     continue
                 digest = _content_digest(projected.content)
-                if _recorded_wire_digest(original) == digest:
+                if recorded == digest:
                     continue
                 wire_refreshes.append(original.model_copy(update={"additional_kwargs": {**(original.additional_kwargs or {}), _DURABLE_CONTEXT_WIRE_DIGEST_KEY: digest}}))
         projected_pending = []
@@ -1177,7 +1185,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         contract = None
         if request.tools or projected_anchor is not None or pending or any(is_durable_context_data(message) for message in placed):
             contract = SystemMessage(
-                content=self._contract_text(goal_present=self._goal_present_for_contract(state, placed, projected_anchor), artifact_deltas=artifact_deltas and self._inject_tool_artifacts),
+                content=self._contract_text(goal_present=self._goal_present_for_contract(state, placed, projected_anchor), artifact_deltas=artifact_deltas),
                 additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "durable_context"),
             )
         return request.override(messages=insert_after_leading_system_messages(placed, [message for message in (contract, projected_anchor) if message is not None])), pending, anchor_write, wire_refreshes, replayed

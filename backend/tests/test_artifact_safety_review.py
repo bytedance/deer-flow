@@ -333,6 +333,20 @@ def test_registry_update_rejects_unverified_text_and_no_op():
     assert render_artifact_registry_update(second + "\nnot a row", second) is None
 
 
+def test_registry_update_falls_back_on_malformed_handles():
+    a = _delta_entry("art_00000001", name="a.txt")
+    valid = render_artifact_registry([a])
+    short = render_artifact_registry([a, _delta_entry("art_1234", name="short.txt")])
+    spaced = render_artifact_registry([a, _delta_entry("art_00000001 ", name="dup.txt")])
+
+    assert parse_rendered_artifact_rows(short) is None
+    assert parse_rendered_artifact_rows(spaced) is None
+    assert render_artifact_registry_update(valid, short) is None
+    assert render_artifact_registry_update(valid, spaced) is None
+    assert render_artifact_registry_update(short, valid) is None
+    assert render_artifact_registry_update(spaced, valid) is None
+
+
 def test_registry_update_keeps_row_bytes_as_the_renderer_escaping_authority():
     a = _delta_entry("art_00000001", name="a<b>.txt")
     b = _delta_entry("art_00000002", name="b.txt")

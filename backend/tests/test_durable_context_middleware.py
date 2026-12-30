@@ -2316,3 +2316,20 @@ class TestConsolidationAndContractGating:
 
         received = model.received[0]
         assert any("## Durable context authority contract" in str(message.content) for message in received)
+
+
+@pytest.mark.parametrize("with_valid_earlier", [False, True], ids=["no-valid-id", "earlier-valid-id"])
+def test_non_mapping_response_metadata_is_treated_as_missing(with_valid_earlier):
+    messages = []
+    if with_valid_earlier:
+        messages.append(AIMessage(content="earlier", response_metadata={"id": "resp_1"}))
+    legacy = AIMessage(content="legacy").model_copy(update={"response_metadata": ["legacy"]})
+    messages.extend([legacy, HumanMessage(content="continue")])
+    model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+    agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+    result = agent.invoke({"messages": messages})
+
+    assert result["messages"][-1].content == "ok"
+    stored = next(message for message in result["messages"] if isinstance(message, AIMessage) and message.content == "legacy")
+    assert stored.response_metadata == ["legacy"]

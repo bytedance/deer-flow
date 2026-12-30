@@ -96,6 +96,8 @@ _ARTIFACT_RENDER_PREAMBLE = (
 )
 _ARTIFACT_RENDER_OMISSION_FRAGMENT = "more artifact handles not shown"
 _ARTIFACT_RENDER_ROW = re.compile(r"^- `(?P<handle>[^`]+)` -> ")
+# Same shape the resolution middleware recognizes: ``art_`` + 8 lowercase hex.
+_ARTIFACT_HANDLE_RE = re.compile(r"art_[0-9a-f]{8}\Z")
 _STRUCTURED_DATA_MAX_BYTES = 4096
 _STRUCTURED_MAX_NODES = 1024
 _STRUCTURED_MAX_DEPTH = 32
@@ -697,7 +699,7 @@ def parse_rendered_artifact_rows(section: str) -> dict[str, str] | None:
         if match is None:
             return None
         handle = match.group("handle")
-        if not handle or handle in rows:
+        if not handle or handle in rows or _ARTIFACT_HANDLE_RE.fullmatch(handle) is None:
             return None
         rows[handle] = line
     return rows
