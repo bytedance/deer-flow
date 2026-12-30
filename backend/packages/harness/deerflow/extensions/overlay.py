@@ -450,6 +450,13 @@ def _walk_requirements(
         pending.extend((name, child) for child in _applicable_requirements(selected.requires, key[1]))
 
 
+def _unsatisfied_requirements(entry: dict[str, Any], packages: dict[str, _Package]) -> Iterator[tuple[str, Requirement, str | None]]:
+    for parent, requirement, selected in _walk_requirements(_entry_label(entry), _entry_requirements(entry), packages.get):
+        version = selected.version if selected else None
+        if not _satisfies(requirement, version):
+            yield parent, requirement, version
+
+
 def _check_dependents(
     root: Path,
     entries: list[dict[str, Any]],
@@ -461,21 +468,29 @@ def _check_dependents(
     """Check shared requirements before publishing an upgrade or removal."""
     action = "removal" if staged is None else "upgrade"
     available = {**_overlay_packages(root, entries, replaced, staged), **host}
-    provided = _installed_packages(root, replaced)
-    affected = provided.keys() | (staged or {}).keys()
+    current: dict[str, _Package] | None = None
     for candidate in entries:
         if candidate is replaced:
             continue
-        for _, requirement, selected in _walk_requirements(_entry_label(candidate), _entry_requirements(candidate), available.get):
+        label = _entry_label(candidate)
+        # An extra selected only by the consumer can introduce requirements
+        # absent from both provider directories. Compare the full graphs so
+        # unrelated, already broken entries do not prevent a repair.
+        failures = list(_unsatisfied_requirements(candidate, available))
+        if not failures:
+            continue
+        if current is None:
+            current = {**_overlay_packages(root, entries, None), **host}
+        previous_failures = set(_unsatisfied_requirements(candidate, current))
+        for parent, requirement, version in failures:
+            if (parent, requirement, version) in previous_failures:
+                continue
             package = canonicalize_name(requirement.name)
-            if package not in affected or package in host:
-                continue
-            if selected and _satisfies(requirement, selected.version):
-                continue
-            replacement = selected.version if selected else "nothing"
-            if package not in provided:
-                raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this upgrade would provide {package} {replacement}")
-            raise ValueError(f"overlay extension {_entry_label(candidate)} requires {requirement}, but this {action} would replace {package} {provided[package].version} with {replacement}")
+            previous = current.get(package)
+            replacement = version or "nothing"
+            if previous and previous.version != version:
+                raise ValueError(f"overlay extension {label} requires {requirement}, but this {action} would replace {package} {previous.version} with {replacement}")
+            raise ValueError(f"overlay extension {label} requires {requirement} via {parent}, but this {action} would leave {package} unsatisfied (available: {replacement})")
 
 
 def _pending_requirements(

@@ -928,3 +928,49 @@ def test_missing_provider_cannot_supply_a_shared_dependency(overlay_env, tmp_pat
     entry = _manifest(overlay_env)["extensions"][1]
     assert entry["dependencies"] == {"demo-dep": "2.0.0"}
     assert (overlay_env / entry["site_packages"] / "demo_dep-2.0.0.dist-info" / "METADATA").exists()
+
+
+@pytest.mark.parametrize("action", ["upgrade", "remove"])
+def test_provider_change_preserves_extras_selected_by_consumers(overlay_env, tmp_path, monkeypatch, action):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["other"] = {"version": "1", "module": "deerflow_extension_other", "requires": ("demo-dep[socks]>=2",)}
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    manager.install("other", yes=True, required=True)
+    extra = ('review-socks>=1; extra == "socks"',)
+    if action == "upgrade":
+        packages["deerflow-extension-demo"]["version"] = "1.3.0"
+        packages["demo-dep"].update(version="2.1", requires=extra)
+    else:
+        # Removing the first provider exposes a later copy with different extras.
+        fallback = overlay_env / _manifest(overlay_env)["extensions"][1]["site_packages"]
+        _write_dist(fallback, name="demo-dep", version="2.1", requires=extra)
+
+    manifest = overlay_env / "manifest.json"
+    before = manifest.read_bytes()
+    with pytest.raises(ValueError, match="other.*review-socks"):
+        if action == "upgrade":
+            manager.upgrade("deerflow-extension-demo", yes=True)
+        else:
+            manager.remove("demo")
+    assert manifest.read_bytes() == before
+    assert _restart(expect_other=True)["errors"] == []
+
+
+def test_provider_upgrade_ignores_unchanged_dependency_failures(overlay_env, tmp_path, monkeypatch):
+    project, _ = _write_project(tmp_path)
+    packages = _default_packages()
+    packages["other"] = {"version": "1", "module": "deerflow_extension_other", "requires": ("demo-dep>=2", "review-lib<2")}
+    monkeypatch.setitem(HOST_PACKAGES, "review-lib", overlay._Package("1"))
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    manager.install("other", yes=True)
+    # The host already broke this optional extension independently of the upgrade.
+    monkeypatch.setitem(HOST_PACKAGES, "review-lib", overlay._Package("2"))
+    packages["deerflow-extension-demo"]["version"] = "1.3.0"
+    packages["demo-dep"]["version"] = "2.1"
+    manager.upgrade("deerflow-extension-demo", yes=True)
+    assert _manifest(overlay_env)["extensions"][0]["dependencies"] == {"demo-dep": "2.1"}
