@@ -981,6 +981,7 @@ export const zhCN: Translations = {
   },
   // Sidebar projects section
   projects: {
+    openChat: "打开完整对话",
     title: "项目",
     newProject: "新建项目",
     namePlaceholder: "项目名称",

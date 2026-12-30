@@ -99,6 +99,11 @@ rs.mock("@/components/workspace/workspace-container", () => ({
 rs.mock("@/components/workspace/projects/project-documents-section", () => ({
   ProjectDocumentsSection: () => <div />,
 }));
+rs.mock("@/components/workspace/projects/project-chat", () => ({
+  default: ({ projectId }: { projectId: string }) => (
+    <textarea aria-label="Project chat" data-project={projectId} />
+  ),
+}));
 rs.mock("@/components/workspace/projects/project-threads-section", () => ({
   ProjectThreadsSection: () => <div />,
 }));
@@ -153,6 +158,15 @@ afterEach(() => {
   cleanup();
   rs.clearAllMocks();
   mocks.fetch.mockReset();
+});
+
+it("offers an inline composer only while the project is active", async () => {
+  const { rerender } = render(<ProjectPage />, { wrapper: Wrapper });
+  const composer = await screen.findByLabelText("Project chat");
+  expect(composer.getAttribute("data-project")).toBe("proj-1");
+  mocks.project = { ...makeProject(""), status: "archived" };
+  rerender(<ProjectPage />);
+  expect(screen.queryByLabelText("Project chat")).toBeNull();
 });
 
 describe("ProjectPage instructions limit", () => {

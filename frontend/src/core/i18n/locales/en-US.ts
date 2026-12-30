@@ -1050,6 +1050,7 @@ export const enUS: Translations = {
   },
   // Sidebar projects section
   projects: {
+    openChat: "Open full chat",
     title: "Projects",
     newProject: "New project",
     namePlaceholder: "Project name",

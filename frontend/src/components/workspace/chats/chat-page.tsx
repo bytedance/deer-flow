@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Folder } from "lucide-react";
+import { ArrowLeft, Expand, Folder } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -88,7 +88,7 @@ import { useModels } from "@/core/models/hooks";
 import { useModelControl } from "@/core/models/use-model-control";
 import { notificationBody } from "@/core/notification/body";
 import { useNotification } from "@/core/notification/hooks";
-import { useProject } from "@/core/projects";
+import { PROJECTS_QUERY_KEY, useProject } from "@/core/projects";
 import { useThreadScheduledTaskEvents } from "@/core/scheduled-tasks/events";
 import { useScheduleToolResultRefresh } from "@/core/scheduled-tasks/hooks";
 import { useLocalSettings, useThreadSettings } from "@/core/settings";
@@ -120,14 +120,24 @@ import { useSpecificChatMode } from "./use-chat-mode";
 import { useMarkOpenThreadRead } from "./use-mark-open-thread-read";
 import { useThreadChat } from "./use-thread-chat";
 
-export default function ChatPage() {
+export default function ChatPage({
+  inlineProjectId,
+}: {
+  inlineProjectId?: string;
+}) {
   const { t, locale } = useI18n();
   const { user } = useAuth();
   const canStopStreaming = hasPermission(user, PERMISSIONS.RUNS_CANCEL);
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { threadId, setThreadId, isNewThread, setIsNewThread, isMock } =
-    useThreadChat();
+  const {
+    threadId,
+    setThreadId,
+    isNewThread,
+    setIsNewThread,
+    resetToNewThread,
+    isMock,
+  } = useThreadChat(!!inlineProjectId);
   const hasWorkerThreadId = threadId.startsWith("coord-worker-");
   const workerDataEnabled =
     !isNewThread && !isMock && hasPermission(user, PERMISSIONS.RUNS_READ);
@@ -172,22 +182,36 @@ export default function ChatPage() {
     !workerAuthorizationRequired &&
     workerStatus !== "cancelled" &&
     workerStatus !== "cancelling";
-  // Project-scoped new chat: `/workspace/chats/new?project={id}` assigns the
-  // thread to the project on the FIRST submit — primarily via an explicit
-  // `POST /api/threads` pre-create with `project_id`, with the run-request
-  // metadata seed as the fallback channel (the SDK's own threads.create
-  // strips the reserved key, so the seed alone races the sidebar). Only
-  // meaningful while the thread is still lazy (`isNewThread`); once
-  // materialized the URL is replaced with the thread route and the param is
-  // gone. Invalid ids are dropped by backend admission.
-  const projectParam = isNewThread ? searchParams.get("project") : null;
+  // Only initial creation assigns membership. Later turns respect moves.
+  const projectParam = isNewThread
+    ? (inlineProjectId ?? searchParams.get("project"))
+    : null;
   // `isNewThread` tracks whether the backend has the thread yet — gates the
   // SDK's history fetch (see issue #2746).  `isWelcomeMode` is the visual
   // welcome layout (centered input, hero, quick actions); we flip it to false
   // the moment the user submits so the UI animates immediately, even though
   // `isNewThread` stays true until the backend actually creates the thread.
-  const [isWelcomeMode, setIsWelcomeMode] = useState(isNewThread);
+  const [showWelcome, setShowWelcome] = useState(isNewThread);
+  const isWelcomeMode = !inlineProjectId && showWelcome;
+  const compact = !!inlineProjectId && isNewThread && showWelcome;
   const queryClient = useQueryClient();
+  const refreshProjectThreads = useCallback(() => {
+    if (inlineProjectId) {
+      void queryClient.invalidateQueries({
+        queryKey: [...PROJECTS_QUERY_KEY, "threads", inlineProjectId],
+      });
+    }
+  }, [inlineProjectId, queryClient]);
+  const onMaterialize = useCallback(
+    (id: string) => {
+      // A router navigation would remount the stream during its first turn.
+      if (!inlineProjectId) history.replaceState(null, "", pathOfThread(id));
+      setThreadId(id);
+      setIsNewThread(false);
+      refreshProjectThreads();
+    },
+    [inlineProjectId, setThreadId, setIsNewThread, refreshProjectThreads],
+  );
   const refreshWorkerTasks = useCallback(() => {
     void queryClient.invalidateQueries({
       queryKey: COORDINATION_TASKS_QUERY_KEY,
@@ -248,7 +272,7 @@ export default function ChatPage() {
   // via onSend below — `isNewThread` stays true until onStart, so this effect
   // is harmless during the submit transition.
   useEffect(() => {
-    setIsWelcomeMode(isNewThread);
+    setShowWelcome(isNewThread);
   }, [isNewThread]);
 
   const { showNotification } = useNotification();
@@ -321,15 +345,11 @@ export default function ChatPage() {
     // LangGraph SDK eagerly fetches /history the moment it receives a
     // thread id and assumes the thread exists on the backend (issue #2746).
     onSend: () => {
-      setIsWelcomeMode(false);
+      setShowWelcome(false);
     },
-    onStart: (createdThreadId) => {
-      // ! Important: Never use next.js router for navigation in this case, otherwise it will cause the thread to re-mount and lose all states. Use native history API instead.
-      history.replaceState(null, "", `/workspace/chats/${createdThreadId}`);
-      setThreadId(createdThreadId);
-      setIsNewThread(false);
-    },
+    onStart: onMaterialize,
     onFinish: (state) => {
+      refreshProjectThreads();
       if (isManagedWorkerThread) refreshWorkerTasks();
       // A run in this thread ended (a send, or a joined scheduled run) while
       // it is open: it has been read.
@@ -410,15 +430,18 @@ export default function ChatPage() {
       !hasMoreHistory &&
       !hasThreadMessages
     ) {
-      router.replace("/workspace/chats/new");
+      if (inlineProjectId) resetToNewThread();
+      else router.replace("/workspace/chats/new");
     }
   }, [
     hasMoreHistory,
     hasThreadMessages,
+    inlineProjectId,
     isHistoryLoading,
     isManagedWorkerThread,
     isMock,
     isNewThread,
+    resetToNewThread,
     router,
     threadMetadata.data,
     threadMetadata.isFetching,
@@ -692,9 +715,7 @@ export default function ChatPage() {
         message.files.length === 0
       ) {
         if (isNewThread) {
-          history.replaceState(null, "", `/workspace/chats/${threadId}`);
-          setThreadId(threadId);
-          setIsNewThread(false);
+          onMaterialize(threadId);
         }
         options?.onSent?.();
         toast.success(
@@ -738,8 +759,7 @@ export default function ChatPage() {
       locale,
       isNewThread,
       projectParam,
-      setThreadId,
-      setIsNewThread,
+      onMaterialize,
       t.coordinationTasks.actionFailed,
       workerTask,
     ],
@@ -894,7 +914,7 @@ export default function ChatPage() {
     !hasOpenHumanInputCard &&
     !hasPendingApproval;
 
-  return (
+  const chat = (
     <ThreadContext.Provider value={{ thread, isMock }}>
       <SidecarProvider
         parentThreadId={threadId}
@@ -911,12 +931,15 @@ export default function ChatPage() {
             <header
               className={cn(
                 "absolute top-0 right-0 left-0 flex h-12 shrink-0 items-center gap-2 px-2 sm:px-4",
+                compact && "hidden",
                 isWelcomeMode
                   ? "bg-background/0 z-40 backdrop-blur-none"
                   : "bg-background/80 z-30 shadow-xs backdrop-blur",
               )}
             >
-              {!isMock && <WorkspaceSidebarTrigger className="md:hidden" />}
+              {!isMock && !inlineProjectId && (
+                <WorkspaceSidebarTrigger className="md:hidden" />
+              )}
               <div className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium">
                 {parentThreadId && (
                   <Link
@@ -931,11 +954,26 @@ export default function ChatPage() {
                     </span>
                   </Link>
                 )}
-                <ThreadTitle
-                  threadId={threadId}
-                  thread={thread}
-                  canonicalTitle={threadMetadata.data?.values?.title}
-                />
+                {inlineProjectId ? (
+                  <Link
+                    href={pathOfThread(threadId)}
+                    className="hover:bg-muted flex min-w-0 items-center gap-2 rounded-md p-2"
+                    aria-label={t.projects.openChat}
+                  >
+                    <Expand className="size-4 shrink-0" />
+                    <span className="truncate">
+                      {threadMetadata.data?.values?.title ??
+                        thread.values.title ??
+                        t.projects.openChat}
+                    </span>
+                  </Link>
+                ) : (
+                  <ThreadTitle
+                    threadId={threadId}
+                    thread={thread}
+                    canonicalTitle={threadMetadata.data?.values?.title}
+                  />
+                )}
                 {!isNewThread &&
                   !isMock &&
                   env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true" && (
@@ -944,11 +982,16 @@ export default function ChatPage() {
                       metadata={threadMetadata.data?.metadata}
                     />
                   )}
-                {affiliatedProjectId && (
+                {affiliatedProjectId && !inlineProjectId && (
                   <ProjectAffiliationBadge projectId={affiliatedProjectId} />
                 )}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div
+                className={cn(
+                  "flex shrink-0 items-center gap-2",
+                  inlineProjectId && "@max-lg:hidden",
+                )}
+              >
                 {!isNewThread &&
                   !isMock &&
                   env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true" && (
@@ -988,7 +1031,12 @@ export default function ChatPage() {
               </div>
             </header>
             <main className="flex min-h-0 max-w-full grow flex-col">
-              <div className="flex min-h-0 flex-1 justify-center">
+              <div
+                className={cn(
+                  "flex min-h-0 flex-1 justify-center",
+                  compact && "hidden",
+                )}
+              >
                 <MessageList
                   activeRunId={activeRunId}
                   activeRunStartedAt={activeRunStartedAt}
@@ -1064,6 +1112,8 @@ export default function ChatPage() {
                 className={cn(
                   "right-0 bottom-0 left-0 z-30 flex justify-center px-3 sm:px-4",
                   isWelcomeMode ? "absolute" : "relative shrink-0 pb-4",
+                  inlineProjectId && "pb-6",
+                  compact && "px-0 pb-0 sm:px-0",
                 )}
               >
                 <div
@@ -1207,7 +1257,8 @@ export default function ChatPage() {
                             "bg-background/5 w-full",
                             isWelcomeMode && "-translate-y-2 sm:-translate-y-4",
                           )}
-                          isWelcomeMode={isWelcomeMode}
+                          isWelcomeMode={isWelcomeMode || compact}
+                          showWelcomeSuggestions={!inlineProjectId}
                           threadId={threadId}
                           managedWorkerMode={isManagedWorkerThread}
                           workerTaskId={workerTask?.task.id}
@@ -1216,7 +1267,13 @@ export default function ChatPage() {
                               ? undefined
                               : (projectParam ?? affiliatedProjectId)
                           }
-                          draftThreadId={isNewThread ? "new" : threadId}
+                          draftThreadId={
+                            isNewThread
+                              ? inlineProjectId
+                                ? `project:${inlineProjectId}:new`
+                                : "new"
+                              : threadId
+                          }
                           knowledgeScopeControl={
                             !isManagedWorkerThread &&
                             selectorVisible &&
@@ -1277,13 +1334,7 @@ export default function ChatPage() {
                           onPrepareThread={ensureProjectThread}
                           onReferenceFileAttached={() => {
                             if (!isNewThread) return;
-                            history.replaceState(
-                              null,
-                              "",
-                              `/workspace/chats/${threadId}`,
-                            );
-                            setThreadId(threadId);
-                            setIsNewThread(false);
+                            onMaterialize(threadId);
                           }}
                           onSubmit={handleSubmit}
                           onBusySubmit={
@@ -1320,6 +1371,18 @@ export default function ChatPage() {
         </ChatBox>
       </SidecarProvider>
     </ThreadContext.Provider>
+  );
+  if (!inlineProjectId) return chat;
+  return (
+    <section
+      className={
+        compact
+          ? "min-h-36"
+          : "@container h-[clamp(24rem,calc(100dvh-16rem),50rem)] overflow-hidden rounded-xl border"
+      }
+    >
+      {chat}
+    </section>
   );
 }
 

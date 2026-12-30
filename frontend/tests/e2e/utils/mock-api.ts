@@ -2808,6 +2808,7 @@ export function handleRunStream(
   values: Record<string, unknown> = {},
   inputMessages?: unknown[],
   options?: {
+    includeRunLocation?: boolean;
     responseMessage?: Record<string, unknown>;
     messageMetadata?: Record<string, unknown>;
   },
@@ -2848,6 +2849,9 @@ export function handleRunStream(
   return route.fulfill({
     status: 200,
     contentType: "text/event-stream",
+    headers: options?.includeRunLocation
+      ? { "Content-Location": `/threads/${threadId}/runs/${MOCK_RUN_ID}` }
+      : undefined,
     body,
   });
 }

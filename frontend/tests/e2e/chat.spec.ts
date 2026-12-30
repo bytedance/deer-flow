@@ -12,6 +12,8 @@ import {
   handleRunStream,
   MOCK_THREAD_ID,
   mockLangGraphAPI,
+  runStreamThreadId,
+  visibleRunInputMessages,
 } from "./utils/mock-api";
 
 const RESEARCH_PROMPT =
@@ -80,6 +82,117 @@ async function sendComposerMessage(page: Page, input: Locator) {
   await input.press("Enter");
   return (await request).postDataJSON().input.messages.at(-1);
 }
+
+test.describe("Inline project chat", () => {
+  const project = { id: "proj-1", name: "Alpha" };
+  const projectPath = `/workspace/projects/${project.id}`;
+
+  test("links the first message and continues the same thread on the project page", async ({
+    page,
+  }) => {
+    const creates: { thread_id: string; project_id: string }[] = [];
+    const runs: string[] = [];
+    const api = mockLangGraphAPI(page, {
+      projects: [project],
+      honorRequestedThreadId: true,
+      runStreamHandler: (route) => {
+        const id = runStreamThreadId(route);
+        runs.push(id);
+        const responseMessage = {
+          type: "ai",
+          id: `project-ai-${runs.length}`,
+          content: `Project answer ${runs.length}`,
+        };
+        const saved = api.getThread(id);
+        const input = [
+          ...(saved?.messages ?? []),
+          ...visibleRunInputMessages(route),
+        ];
+        api.upsertThread({
+          ...saved,
+          thread_id: id,
+          title: "Summary",
+          messages: [...input, responseMessage],
+        });
+        return handleRunStream(route, {}, input, {
+          includeRunLocation: true,
+          responseMessage,
+        });
+      },
+    });
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        request.url().endsWith("/api/threads")
+      ) {
+        creates.push(request.postDataJSON());
+      }
+    });
+
+    await page.goto(projectPath);
+    const input = page.getByPlaceholder(/how can i assist you/i);
+    await expect(input).toBeVisible();
+    await expect(page.getByText("Surprise", { exact: true })).toHaveCount(0);
+    expect(creates).toHaveLength(0);
+    await input.fill("Summarize the project");
+    await input.press("Enter");
+    await expect(page.getByText("Project answer 1")).toBeVisible();
+    await expect(page).toHaveURL((url) => url.pathname === projectPath);
+    expect(creates).toHaveLength(1);
+    expect(creates[0]?.project_id).toBe(project.id);
+    const threadId = creates[0]?.thread_id;
+    expect(threadId).toBeTruthy();
+    expect(runs).toEqual([threadId]);
+    await expect(
+      page.getByRole("link", { name: "Open full chat" }),
+    ).toHaveAttribute("href", `/workspace/chats/${threadId}`);
+    await page.getByRole("tab", { name: "Settings" }).click();
+    await expect(input).toBeHidden();
+    await page.getByRole("tab", { name: "Chats" }).click();
+    await expect(page.getByText("Project answer 1")).toBeVisible();
+
+    await input.fill("What should we do next?");
+    await input.press("Enter");
+    await expect(page.getByText("Project answer 2")).toBeVisible();
+    await expect(page).toHaveURL((url) => url.pathname === projectPath);
+    expect(runs).toEqual([threadId, threadId]);
+    expect(creates).toHaveLength(1);
+  });
+
+  test("keeps a failed draft in its project without starting an unassigned run", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => localStorage.setItem("theme", "dark"));
+    const other = { id: "proj-2", name: "Beta" };
+    mockLangGraphAPI(page, { projects: [project, other] });
+    const runs: string[] = [];
+    await page.route("**/runs/stream", (route) => {
+      runs.push(runStreamThreadId(route));
+      return route.fallback();
+    });
+    await page.route("**/api/threads", (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ status: 409, json: { detail: "Project archived" } })
+        : route.fallback(),
+    );
+
+    await page.goto(projectPath);
+    const input = page.getByPlaceholder(/how can i assist you/i);
+    const draft = "Private Alpha notes";
+    await input.fill(draft);
+    await input.press("Enter");
+    await expect(
+      page.getByText(/couldn't link the chat to the project/i),
+    ).toBeVisible();
+    await expect(input).toHaveValue(draft);
+    await expect(page).toHaveURL((url) => url.pathname === projectPath);
+
+    await page.goto(`/workspace/projects/${other.id}`);
+    await expect(input).toHaveValue("");
+    expect(runs).toEqual([]);
+  });
+});
 
 test.describe("Project-scoped submit staleness", () => {
   test.beforeEach(async ({ page }) => {

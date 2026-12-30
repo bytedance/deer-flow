@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -57,6 +58,16 @@ import { useProjectMemoryMutationPending } from "@/core/projects/memory";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
+
+const ProjectChat = dynamic(
+  () => import("@/components/workspace/projects/project-chat"),
+  {
+    ssr: false,
+    loading: () => (
+      <div aria-busy="true" className="bg-muted h-36 rounded-2xl" />
+    ),
+  },
+);
 
 function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).length;
@@ -131,7 +142,14 @@ export default function ProjectPage() {
                       {t.projects.settings}
                     </TabsTrigger>
                   </TabsList>
-                  <TabsContent value="chats">
+                  <TabsContent
+                    value="chats"
+                    forceMount
+                    className="space-y-6 data-[state=inactive]:hidden"
+                  >
+                    {project.status === "active" && (
+                      <ProjectChat key={project.id} projectId={project.id} />
+                    )}
                     <ProjectThreadsSection query={threadsQuery} />
                   </TabsContent>
                   <TabsContent value="documents">

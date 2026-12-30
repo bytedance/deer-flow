@@ -3,6 +3,14 @@
 Projects group related conversations under a shared name, instructions, and
 document shelf.
 
+On an active project's **Chats** tab, enter a message above the conversation
+list. Replies stream in place and follow-ups continue the same conversation.
+Switching to another project tab and back keeps the conversation open.
+Choose **Open full chat** in its header for the full workspace, or **New chat**
+to start a separate conversation in the project. Opening the tab alone does
+not create a conversation. If linking fails, the draft stays in that project
+and no unassigned run starts.
+
 A conversation joins a project at creation time (when a project is selected) or
 later through the move menu. Runs never modify membership: submitting a message
 cannot assign or reassign a conversation. Moving a conversation out of a project
