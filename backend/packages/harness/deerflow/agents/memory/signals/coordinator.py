@@ -320,10 +320,6 @@ class MemorySignalCoordinator:
         cache_key = (self._sharing_key(self._prescreen), logical_set, context.digest)
         held = self._cache.get(cache_key)
         answers: dict[str, Answer] = dict(held.answers) if held is not None else {}
-        # Per-answer model provenance: merging a later partial response must not
-        # re-attribute answers already held (served by a different model) to the new
-        # one, or a later full cache hit reports the wrong model for the verdict.
-        models: dict[str, str] = dict(held.models) if held is not None else {}
         missing = {question_id: question for question_id, question in wanted.items() if question_id not in answers}
         # Question ids answered by the network this round. A side is a cache hit only
         # when it consumed none of them, so its ``cached`` flag — and the shadow
@@ -350,9 +346,10 @@ class MemorySignalCoordinator:
             answers.update(answer_set.answers)
             fetched = set(answer_set.answers)
             fetched_model = answer_set.model
-            models.update({question_id: answer_set.model for question_id in answer_set.answers})
+            # Merge into the live bucket so expired sibling answers are not
+            # resurrected while this round still interprets from its start snapshot.
             if answer_set.answers:
-                self._cache.put(cache_key, CachedVerdict(answers=dict(answers), models=dict(models)))
+                self._cache.merge(cache_key, answers=answer_set.answers, model=answer_set.model)
 
         # ``_interpret_side`` answers ``None`` for a question-level failure: the request
         # was usable, this side's verdict was not (which is not a request failure).

@@ -11,15 +11,21 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
+import deerflow.agents.memory.judging as judging_module
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.prompt import format_conversation_for_update
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater
+from deerflow.agents.memory.judging import AnswerCache, CachedVerdict
 from deerflow.agents.memory.prescreen.contract import (
     MODE_ENFORCE,
     MODE_OFF,
@@ -39,6 +45,7 @@ from deerflow.agents.memory.signals.contract import (
 )
 from deerflow.agents.memory.signals.coordinator import MemoryBatchContext, MemorySignalCoordinator
 from deerflow.agents.memory.signals.typesafe import QUESTION_AFFIRMATION, QUESTION_NEGATION, TypeSafeSignalClassifier
+from deerflow.typesafe.client import NoulAnswer
 from deerflow.typesafe.errors import TypeSafeError
 
 _API_KEY = "memory-judge-test-key"
@@ -816,6 +823,201 @@ class TestCoordinatorRules:
         assert "api_key_env" not in serialized
         assert declared["combine"] == "auto"
 
+    @pytest.mark.parametrize("finish_at", [108.0, 110.0, 112.0])
+    def test_late_partial_write_does_not_resurrect_expired_skip_verdict(self, monkeypatch, finish_at: float):
+        """A partial top-up finishing at/after a sibling's TTL must not resurrect an expired skip verdict."""
+        clock = [100.0]
+        monkeypatch.setattr(judging_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            questions = set(json.loads(request.content)["questions"])
+            if questions == {QUESTION_AFFIRMATION, QUESTION_NEGATION}:
+                clock[0] = finish_at
+                return httpx.Response(200, json={"model": "jev-B", "answers": {QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.1}, QUESTION_NEGATION: {"type": "noul", "noul": 0.1}}})
+            if clock[0] < 110.0:
+                return httpx.Response(200, json={"model": "jev-A", "answers": {_PRESCREEN_Q: {"type": "noul", "noul": 0.05}}})
+            return httpx.Response(200, json={"model": "jev-C", "answers": {_PRESCREEN_Q: {"type": "noul", "noul": 0.97}}})
+
+        server = _Server(responder)
+        factory = server.transport
+        judge = _judge(
+            _prescreen(server, mode=MODE_ENFORCE, transport_factory=factory, cache_ttl_seconds=10.0),
+            prescreen_mode=MODE_ENFORCE,
+            classifier=_classifier(server, mode=MODE_HINTS, transport_factory=factory, cache_ttl_seconds=10.0),
+            classifier_mode=MODE_HINTS,
+        )
+
+        assert judge.judge(_context(digest="d-ttl")).skip is True
+        clock[0] = 105.0
+        judge.judge(_context(digest="d-ttl"))  # fetches missing classifier; completes at finish_at
+
+        clock[0] = 113.0
+        replay = judge.judge(_context(digest="d-ttl"))
+        assert replay.vetoed_by_model_signal is False
+        if finish_at < 110.0:
+            assert server.count == 2 and replay.skip is True
+            assert replay.payload["prescreen"]["verdict"] == "skip" and replay.payload["prescreen"]["cached"] is True and replay.payload["prescreen"]["model"] == "jev-A"
+        else:
+            assert server.count == 3 and set(server.bodies()[-1]["questions"]) == {_PRESCREEN_Q} and replay.skip is False
+            assert replay.payload["prescreen"]["verdict"] == "extract" and replay.payload["prescreen"]["cached"] is False and replay.payload["prescreen"]["model"] == "jev-C"
+        assert replay.payload["signal_classification"]["cached"] is True and replay.payload["signal_classification"]["model"] == "jev-B"
+
+    def test_partial_top_up_refreshes_eviction_order_without_lru_reads(self, monkeypatch):
+        """Successful writes (not reads) refresh FIFO eviction so a live topped-up bucket outlives an expired one."""
+        clock = [100.0]
+        monkeypatch.setattr(judging_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        server = _Server(lambda req: httpx.Response(200, json={"model": "jev-1.13.0", "answers": {q: {"type": "noul", "noul": 0.9} for q in json.loads(req.content)["questions"]}}))
+        factory = server.transport
+        judge = _judge(
+            _prescreen(server, mode=MODE_ENFORCE, transport_factory=factory, cache_size=2, cache_ttl_seconds=10.0),
+            prescreen_mode=MODE_ENFORCE,
+            classifier=_classifier(server, mode=MODE_HINTS, transport_factory=factory, cache_size=2, cache_ttl_seconds=10.0),
+            classifier_mode=MODE_HINTS,
+        )
+
+        judge.judge(_context(digest="d-a", signals=frozenset({"correction"})))  # [d-a(110)]
+        clock[0] = 101.0
+        judge.judge(_context(digest="d-b"))  # [d-a(110), d-b(111)]
+        clock[0] = 108.0
+        judge.judge(_context(digest="d-a"))  # top-up refreshes order -> [d-b(111), d-a(118)]
+        clock[0] = 109.0
+        assert judge.judge(_context(digest="d-b")).payload["prescreen"]["cached"] is True  # pure read must NOT move d-b behind d-a
+        clock[0] = 112.0
+        judge.judge(_context(digest="d-c"))  # evicts expired d-b(111), keeping live d-a(118)
+
+        clock[0] = 113.0
+        replay_a = judge.judge(_context(digest="d-a"))
+        assert server.count == 4 and replay_a.payload["prescreen"]["cached"] is True and replay_a.payload["signal_classification"]["cached"] is True
+
+    def test_concurrent_partial_combined_judgments_preserve_answers_and_provenance(self):
+        """A slower classifier-only write preserves a concurrently cached prescreen answer and pairs probabilities with models."""
+        entered, release = threading.Event(), threading.Event()
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            if set(json.loads(request.content)["questions"]) == {QUESTION_AFFIRMATION, QUESTION_NEGATION}:
+                entered.set()
+                assert release.wait(timeout=5.0)
+                return httpx.Response(200, json={"model": "jev-B", "answers": {QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.1}, QUESTION_NEGATION: {"type": "noul", "noul": 0.9}}})
+            return httpx.Response(200, json={"model": "jev-A", "answers": {_PRESCREEN_Q: {"type": "noul", "noul": 0.9}, QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.9}, QUESTION_NEGATION: {"type": "noul", "noul": 0.1}}})
+
+        server = _Server(responder)
+        judge = _combined_judge(server)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                slow = executor.submit(judge.judge, _context(digest="d-shared", signals=frozenset({"correction"})))
+                assert entered.wait(timeout=5.0)
+                fast = judge.judge(_context(digest="d-shared"))
+                release.set()
+                slow_verdict = slow.result(timeout=5.0)
+            finally:
+                release.set()
+
+        assert fast.payload["signal_classification"]["labels"] == [LABEL_REINFORCEMENT] and fast.payload["signal_classification"]["model"] == "jev-A"
+        assert slow_verdict.payload["signal_classification"]["labels"] == [LABEL_CORRECTION] and slow_verdict.payload["signal_classification"]["model"] == "jev-B"
+        replay = judge.judge(_context(digest="d-shared"))
+        assert server.count == 2
+        assert replay.payload["prescreen"]["cached"] is True and replay.payload["prescreen"]["model"] == "jev-A"
+        cls = replay.payload["signal_classification"]
+        assert cls["cached"] is True and cls["model"] == "jev-B" and cls["labels"] == [LABEL_CORRECTION]
+        assert cls["probabilities"] == {LABEL_REINFORCEMENT: 0.1, LABEL_CORRECTION: 0.9}
+
+    @pytest.mark.parametrize("path", ["combined", "prescreen"])
+    def test_concurrent_cache_eviction_does_not_raise_or_corrupt(self, path: str):
+        """Synchronized eviction on both ``merge`` (combined) and ``put`` (standalone prescreen)."""
+        after_http, release = threading.Event(), threading.Event()
+        gate = threading.Lock()
+        claimed = in_evict = timed_out = False
+        overlaps = waiters = 0
+
+        class _GateLock:
+            def __init__(self, inner: threading.Lock) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> bool:
+                nonlocal waiters
+                if after_http.is_set():
+                    with gate:
+                        waiters += 1
+                        if in_evict:
+                            release.set()
+                ok = self._inner.acquire()
+                if after_http.is_set():
+                    with gate:
+                        waiters -= 1
+                return ok
+
+            def __exit__(self, *args) -> None:
+                self._inner.release()
+
+        class _PauseOnEvict(OrderedDict):
+            def __len__(self) -> int:
+                nonlocal claimed, in_evict, overlaps, timed_out
+                n = super().__len__()
+                if n > 1:
+                    wait = False
+                    with gate:
+                        if in_evict:
+                            overlaps += 1
+                            if overlaps >= 2:
+                                release.set()
+                            else:
+                                wait = True
+                        elif not claimed:
+                            claimed = True
+                            if waiters:
+                                release.set()
+                            else:
+                                in_evict = wait = True
+                    if wait:
+                        try:
+                            timed_out = not release.wait(timeout=5.0)
+                        finally:
+                            with gate:
+                                in_evict = False
+                return n
+
+        barrier = threading.Barrier(3, timeout=5.0)
+
+        def responder(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if body["state"]["conversation_tail"]["text"] == "batch-live":
+                barrier.wait()
+                after_http.set()
+            return httpx.Response(200, json={"model": "jev-1.13.0", "answers": {q: {"type": "noul", "noul": 0.9} for q in body["questions"]}})
+
+        server = _Server(responder)
+        if path == "combined":
+            factory = server.transport
+            target = _judge(
+                _prescreen(server, mode=MODE_ENFORCE, transport_factory=factory, cache_size=1),
+                prescreen_mode=MODE_ENFORCE,
+                classifier=_classifier(server, mode=MODE_HINTS, transport_factory=factory, cache_size=1),
+                classifier_mode=MODE_HINTS,
+            )
+            cache, call = target._cache, lambda text, d: target.judge(_context(text, digest=d))  # noqa: E731
+        else:
+            target = _prescreen(server, mode=MODE_ENFORCE, cache_size=1)
+            cache, call = target._cache, lambda text, d: target.decide(MemoryPrescreenRequest(batch_text=text, digest=d))  # noqa: E731
+
+        assert cache is not None
+        call("batch-seed", "d-seed")
+        cache._entries = _PauseOnEvict(cache._entries)
+        if hasattr(cache, "_lock"):
+            cache._lock = _GateLock(cache._lock)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            try:
+                results = [f.result(timeout=5.0) for f in [executor.submit(call, "batch-live", "d-live") for _ in range(3)]]
+            finally:
+                release.set()
+
+        assert not timed_out and overlaps == 0 and len(cache._entries) == 1
+        if path == "combined":
+            assert all(r.payload["prescreen"]["verdict"] == "extract" and not r.skip for r in results)
+            assert call("batch-live", "d-live").payload["prescreen"]["cached"] is True
+        else:
+            assert all(r is not None and r.verdict == "extract" for r in results)
+            assert (replay := call("batch-live", "d-live")) is not None and replay.cached is True
+
 
 # --- the adapters' own contracts ------------------------------------------
 
@@ -922,6 +1124,95 @@ class TestAdapterContracts:
         assert second is not None and second.cached is True
         assert second.model == "jev-A", "the empty retry's model must not replace the cached answer's model"
         assert second.labels == first.labels
+
+    def test_concurrent_partial_classifier_responses_merge_both_directions(self):
+        """Disjoint validated directions from concurrent cold-cache requests merge atomically."""
+        entered, release = threading.Event(), threading.Event()
+        call_lock, calls = threading.Lock(), 0
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            with call_lock:
+                calls += 1
+                first = calls == 1
+            if first:
+                entered.set()
+                assert release.wait(timeout=5.0)
+                return httpx.Response(200, json={"model": "jev-B", "answers": {QUESTION_NEGATION: {"type": "noul", "noul": 0.9}}})
+            return httpx.Response(200, json={"model": "jev-A", "answers": {QUESTION_AFFIRMATION: {"type": "noul", "noul": 0.9}}})
+
+        server = _Server(responder)
+        classifier = _classifier(server)
+        req = MemorySignalRequest(batch_text=_KEEPING_TEXT, digest="d-merge")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                slow = executor.submit(classifier.decide, req)
+                assert entered.wait(timeout=5.0)
+                fast = classifier.decide(req)
+                release.set()
+                slow_res = slow.result(timeout=5.0)
+            finally:
+                release.set()
+
+        assert fast is not None and fast.labels == frozenset({LABEL_REINFORCEMENT}) and fast.model == "jev-A"
+        assert slow_res is not None and slow_res.labels == frozenset({LABEL_CORRECTION}) and slow_res.model == "jev-B"
+        merged = classifier.decide(req)
+        assert server.count == 2 and merged is not None and merged.cached is True and merged.labels == frozenset({LABEL_REINFORCEMENT, LABEL_CORRECTION})
+        bucket = classifier._cache.get("d-merge")
+        assert bucket is not None and dict(bucket.models) == {QUESTION_AFFIRMATION: "jev-A", QUESTION_NEGATION: "jev-B"}
+        assert merged.model.startswith("unrecorded:sha256:")
+
+    def test_answer_cache_locks_get_put_and_merge_read_modify_write(self):
+        """``get``, ``put``, and ``merge``'s read-modify-write all hold ``_lock`` around ``_entries``."""
+        cache = AnswerCache(size=2, ttl_seconds=60.0)
+        q1, q2 = NoulAnswer(probability=0.9), NoulAnswer(probability=0.1)
+        entered, release = threading.Event(), threading.Event()
+        lock, unlocked_accesses, pause_on_get = cache._lock, 0, False
+
+        class _ProbeEntries(OrderedDict):
+            def get(self, key, default=None):
+                nonlocal unlocked_accesses
+                if not lock.locked():
+                    unlocked_accesses += 1
+                if pause_on_get and not entered.is_set():
+                    entered.set()
+                    release.wait(timeout=1.0)
+                return super().get(key, default)
+
+            def __setitem__(self, key, value) -> None:
+                nonlocal unlocked_accesses
+                if not lock.locked():
+                    unlocked_accesses += 1
+                super().__setitem__(key, value)
+
+        class _ReleaseOnWait:
+            def __enter__(self) -> bool:
+                if pause_on_get and entered.is_set() and lock.locked():
+                    release.set()
+                return lock.acquire()
+
+            def __exit__(self, *args) -> None:
+                lock.release()
+                if pause_on_get and entered.is_set():
+                    release.set()
+
+        cache._entries = _ProbeEntries()
+        cache._lock = _ReleaseOnWait()  # type: ignore[assignment]
+
+        cache.put("k0", CachedVerdict(answers={"a": q1}, models={"a": "m1"}))
+        assert cache.get("k0") is not None and unlocked_accesses == 0
+
+        pause_on_get = True
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                first = executor.submit(cache.merge, "k", answers={"a": q1}, model="m1")
+                assert entered.wait(timeout=5.0)
+                cache.merge("k", answers={"b": q2}, model="m2")
+                first.result(timeout=5.0)
+            finally:
+                release.set()
+
+        assert unlocked_accesses == 0 and set(cache._entries["k"][0].answers) == {"a", "b"}
 
     def test_invalid_configuration_fails_at_construction(self):
         with pytest.raises(ValueError, match="skip_threshold"):
