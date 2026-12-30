@@ -8,6 +8,7 @@ overwrites the previously accumulated value.
 from typing import get_type_hints
 
 import pytest
+from langgraph.types import Overwrite
 
 from deerflow.agents import thread_state as thread_state_module
 from deerflow.agents.thread_state import (
@@ -24,6 +25,7 @@ from deerflow.agents.thread_state import (
     merge_todos,
     merge_tool_artifacts,
     merge_viewed_images,
+    sandbox_replacement_update,
 )
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
@@ -60,6 +62,51 @@ class TestMergeSandbox:
         new = {"sandbox_id": "sandbox-2"}
         with pytest.raises(ValueError, match="Conflicting sandbox state updates"):
             merge_sandbox(existing, new)
+
+    def test_replacement_replaces_plain_sandbox_and_is_idempotent_for_siblings(self):
+        existing = {"sandbox_id": "old"}
+        replacement = sandbox_replacement_update("fresh", replaces_sandbox_id="old")
+        after_first = merge_sandbox(existing, replacement)
+        assert after_first == {"sandbox_id": "fresh"}
+        after_second = merge_sandbox(after_first, replacement)
+        assert after_second == {"sandbox_id": "fresh"}
+
+    def test_replacement_unwraps_fork_restored_overwrite_and_is_idempotent_for_siblings(self):
+        existing = Overwrite({"sandbox_id": "parent"})
+        replacement = sandbox_replacement_update("fresh", replaces_sandbox_id="parent")
+        after_first = merge_sandbox(existing, replacement)
+        assert not isinstance(after_first, Overwrite)
+        assert after_first == {"sandbox_id": "fresh"}
+        after_second = merge_sandbox(after_first, replacement)
+        assert not isinstance(after_second, Overwrite)
+        assert after_second == {"sandbox_id": "fresh"}
+
+    def test_same_id_fork_restored_replacement_unwraps_overwrite(self):
+        existing = Overwrite({"sandbox_id": "same"})
+        replacement = sandbox_replacement_update("same", replaces_sandbox_id="same")
+        merged = merge_sandbox(existing, replacement)
+        assert not isinstance(merged, Overwrite)
+        assert merged == {"sandbox_id": "same"}
+
+    def test_plain_idempotent_and_none_writes_preserve_fork_restored_overwrite(self):
+        existing = Overwrite({"sandbox_id": "parent"})
+        assert merge_sandbox(existing, {"sandbox_id": "parent"}) is existing
+        assert merge_sandbox(existing, None) is existing
+
+    def test_replacement_unwraps_empty_overwrite_none(self):
+        existing = Overwrite(None)
+        replacement = sandbox_replacement_update("fresh", replaces_sandbox_id=None)
+        merged = merge_sandbox(existing, replacement)
+        assert not isinstance(merged, Overwrite)
+        assert merged == {"sandbox_id": "fresh"}
+
+    def test_conflicting_sibling_replacements_raise(self):
+        existing = Overwrite({"sandbox_id": "parent"})
+        first = sandbox_replacement_update("fresh-1", replaces_sandbox_id="parent")
+        second = sandbox_replacement_update("fresh-2", replaces_sandbox_id="parent")
+        after_first = merge_sandbox(existing, first)
+        with pytest.raises(ValueError, match="Conflicting sandbox state updates"):
+            merge_sandbox(after_first, second)
 
 
 class TestMergeTodos:

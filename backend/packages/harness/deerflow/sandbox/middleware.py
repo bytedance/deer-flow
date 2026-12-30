@@ -16,7 +16,7 @@ from langgraph.types import Command, Overwrite
 
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
-from deerflow.agents.thread_state import SandboxStateField, ThreadDataStateField
+from deerflow.agents.thread_state import SandboxStateField, ThreadDataStateField, sandbox_replacement_update
 from deerflow.authz.sandbox_authz import (
     authorize_sandbox_execution,
     authorize_sandbox_execution_async,
@@ -818,7 +818,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         result: ToolMessage | Command,
         sandbox_id: str,
         *,
-        overwrite: bool = False,
+        replaces_sandbox_id: str | None = None,
+        replace: bool = False,
     ) -> ToolMessage | Command:
         """Wrap or merge ``result`` so that ``sandbox.sandbox_id`` is persisted.
 
@@ -828,9 +829,14 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         - ``Command`` with non-dict / None update -> leave it untouched to
           avoid silent data loss on unknown update shapes.
         """
-        sandbox_value: object = {"sandbox_id": sandbox_id}
-        if overwrite:
-            sandbox_value = Overwrite(sandbox_value)
+        sandbox_value: object = (
+            sandbox_replacement_update(
+                sandbox_id,
+                replaces_sandbox_id=replaces_sandbox_id,
+            )
+            if replace
+            else {"sandbox_id": sandbox_id}
+        )
         sandbox_update = {"sandbox": sandbox_value}
 
         if isinstance(result, ToolMessage):
@@ -876,7 +882,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 result = self._attach_sandbox_update(
                     result,
                     curr_sandbox_id,
-                    overwrite=prev_sandbox_id is not None or prev_fork_restored,
+                    replaces_sandbox_id=prev_sandbox_id,
+                    replace=prev_sandbox_id is not None or prev_fork_restored,
                 )
             return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
 
@@ -898,7 +905,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 result = self._attach_sandbox_update(
                     result,
                     curr_sandbox_id,
-                    overwrite=prev_sandbox_id is not None or prev_fork_restored,
+                    replaces_sandbox_id=prev_sandbox_id,
+                    replace=prev_sandbox_id is not None or prev_fork_restored,
                 )
             sandbox_id = curr_sandbox_id or prev_sandbox_id
             if sandbox_id is None:
