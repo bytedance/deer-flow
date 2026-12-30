@@ -69,6 +69,27 @@ export function getCoordinationTaskByThread(
   );
 }
 
+export async function listWorkerTaskInputs(
+  taskId: string,
+  latestSequence: number,
+  signal?: AbortSignal,
+) {
+  // Match the thread input window without walking the worker's entire inbox.
+  const after = Math.max(0, latestSequence - 32);
+  const rows = await request<
+    Array<{
+      sequence: number;
+      source: string;
+      content: string;
+      status: "pending" | "admitted" | "not_admitted";
+    }>
+  >(taskUrl(taskId, `/inputs?after=${after}&limit=32`), { signal });
+  // The thread endpoint already supplies run_input receipts.
+  return rows.filter(
+    (row) => row.source === "task_api" && row.status !== "admitted",
+  );
+}
+
 export function submitCoordinationInput(
   taskId: string,
   { requestId, content }: { requestId: string; content: string },
