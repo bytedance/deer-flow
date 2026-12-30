@@ -1087,6 +1087,39 @@ def test_edit_is_visible_without_rewriting_the_proposal(sync):
     assert "edited" in format_visible_conversation(state["messages"])
 
 
+@pytest.mark.parametrize("sync", [False, True])
+def test_tool_mutation_preserves_approved_items(sync):
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model
+    from deerflow.runtime.goal import format_visible_conversation
+
+    received = []
+
+    @tool
+    def dispatch(payload: dict) -> str:
+        """Consume a batch of items."""
+        received.extend(payload["items"])
+        payload["items"].clear()
+        return "OK"
+
+    policy = HitlApprovalConfig(enabled=True, tools=["dispatch"], default_mode="ask")
+    app = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy)
+    model = build_single_tool_call_model(tool_name="dispatch", tool_args={"payload": {"items": ["A"]}}, tool_call_id="call")
+    graph = create_agent(model, tools=[dispatch], middleware=[ToolApprovalMiddleware(policy, app_config=app)], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "dispatch"}}
+
+    def invoke(data):
+        return graph.invoke(data, config) if sync else asyncio.run(graph.ainvoke(data, config))
+
+    paused = invoke({"messages": [("user", "dispatch")]})
+    invoke(Command(resume=response(paused, "edit", args={"payload": {"items": ["B"]}})))
+    assert received == ["B"]
+    history = graph.get_state(config).values["messages"]
+    result = next(m for m in history if isinstance(m, ToolMessage))
+    assert result.additional_kwargs[APPROVED_ARGS_KEY]["changes"] == [{"path": ["payload", "items"], "value": ["B"]}]
+    assert "B" in json.loads(tool_result_for_model(result).content)["reviewer_edit"]
+    assert "B" in format_visible_conversation(history)
+
+
 def test_nested_edit_keeps_small_fields_and_distinguishes_removal():
     from deerflow.approvals.middleware import _approval_edit
 
@@ -1136,16 +1169,26 @@ def test_missing_edit_result_logs_no_values(caplog):
     assert "No matching tool result" in caplog.text and "private" not in caplog.text
 
 
-@pytest.mark.parametrize("write_pii", [True, False])
-@pytest.mark.parametrize("read_pii", [True, False])
-def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii):
+@pytest.mark.parametrize(
+    "write_pii,read_pii,stored",
+    [
+        (True, True, None),
+        (True, False, None),
+        (False, True, None),
+        (False, False, None),
+        (False, False, {"path": ["value"], "value": b"raw"}),
+        (False, False, {"path": ["value"], "value": "界" * 400}),
+        (False, False, {"path": "value", "value": "invalid"}),
+    ],
+)
+def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii, stored):
     from langchain.agents.middleware import ModelRequest
     from langchain_core.messages import HumanMessage
     from langchain_openai import ChatOpenAI
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
-    from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model
     from deerflow.config.pii_redaction_config import PiiRedactionConfig
     from deerflow.runtime.goal import format_visible_conversation
 
@@ -1156,16 +1199,25 @@ def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii):
         paused = graph.invoke({"messages": [("user", "send")]}, config)
         graph.invoke(Command(resume=response(paused, "edit", args={"value": address})), config)
         assert calls == [address]
+        if stored:
+            message = next(m for m in graph.get_state(config).values["messages"] if isinstance(m, ToolMessage))
+            message.additional_kwargs[APPROVED_ARGS_KEY]["changes"].append(stored)
+            graph.update_state(config, {"messages": [message]}, as_node="tools")
     with SqliteSaver.from_conn_string(db) as saver:
         graph, config, _ = graph_fixture(tool_name="send_email", pii=read_pii, saver=saver)
         history = graph.get_state(config).values["messages"]
     result = next(m for m in history if isinstance(m, ToolMessage))
     assert result.content == "written"
-    assert (address in json.dumps(result.additional_kwargs)) == (not write_pii)
+    changes = result.additional_kwargs[APPROVED_ARGS_KEY]["changes"]
+    if stored:
+        assert changes[-1] == stored
+    assert ({"path": ["value"], "value": address} in changes) == (not write_pii)
     notice = json.loads(tool_result_for_model(result, redact=read_pii).content)["reviewer_edit"]
     for text in (notice, format_visible_conversation(history, redact=read_pii)):
         assert "original proposal" in text
-        assert (address in text) == (not write_pii and not read_pii)
+        assert (address in text) == (not write_pii and not read_pii and not stored)
+        if stored:
+            assert "omitted" in text and "Approved changes" not in text
 
     # A later response may already include the edit in its provider-side context.
     model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
@@ -1174,14 +1226,14 @@ def test_approval_notice_after_sqlite_reopen(tmp_path, write_pii, read_pii):
     assert isinstance(history[-1], AIMessage)
     initial = ToolErrorHandlingMiddleware()._model_request(ModelRequest(model=model, messages=history[:-1]))
     initial_payload = model._get_request_payload(initial.messages)
-    assert (address in json.dumps(initial_payload)) == (not write_pii)
+    assert (address in json.dumps(initial_payload)) == (not write_pii and not stored)
     last = history[-1].model_copy(update={"response_metadata": {"id": "resp_after_edit"}})
     messages = [*history[:-1], last, HumanMessage(content="What happened?")]
     request = ModelRequest(model=model, messages=messages)
     projected = middleware._model_request(request)
     payload = model._get_request_payload(projected.messages)
     assert model._get_request_payload(messages)["previous_response_id"] == "resp_after_edit"
-    if read_pii and not write_pii:
+    if stored or (read_pii and not write_pii):
         assert "previous_response_id" not in payload
         (output,) = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"]
         assert "omitted" in json.loads(output)["reviewer_edit"]

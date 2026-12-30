@@ -53,25 +53,64 @@ class _ModelToolResultText(str):
     """Request-local encoding marker; copied or persisted text is never trusted."""
 
 
-def approval_notice(kwargs: dict, *, redact: bool = False) -> str | None:
-    edit = kwargs.get(APPROVED_ARGS_KEY)
-    if not isinstance(edit, dict) or not isinstance(edit.get("changes"), list) or not isinstance(edit.get("omitted"), bool):
+def _valid_change(item: object) -> bool:
+    if not isinstance(item, dict) or len(item) != 2:
+        return False
+    path = item.get("path")
+    if not isinstance(path, list) or not path or not all(isinstance(key, str) for key in path):
+        return False
+    return "value" in item or item.get("removed") is True or item.get("omitted") is True
+
+
+def _approval_details(changes: list) -> str | None:
+    if not all(map(_valid_change, changes)):
         return None
+    try:
+        details = json.dumps(changes, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(details.encode("utf-8")) <= EDIT_DETAIL_BYTES:
+            return details
+    except (TypeError, ValueError, RecursionError):
+        # Older checkpoints can contain values the current writer cannot emit.
+        return None
+    return None
+
+
+def _render_approval(kwargs: dict, *, redact: bool) -> tuple[str | None, bool]:
+    """Return the notice and whether it hides previously stored details."""
+    edit = kwargs.get(APPROVED_ARGS_KEY)
+    if not isinstance(edit, dict):
+        return None, False
+    changes = edit.get("changes")
+    if not isinstance(changes, list) or not isinstance(edit.get("omitted"), bool):
+        return None, redact and bool(changes)
     notice = "The recorded call is the agent's original proposal. A reviewer changed the arguments before submission."
-    if not redact and edit["changes"]:
-        details = json.dumps(edit["changes"], ensure_ascii=False, separators=(",", ":"))
+    details = _approval_details(changes) if changes and not redact else None
+    if details:
         notice += f" Approved changes: {details}"
-        if not edit["omitted"]:
-            return notice
-    return notice + " Some or all approved values are omitted."
+    if not details or edit["omitted"]:
+        notice += " Some or all approved values are omitted."
+    return notice, bool(changes) and details is None
+
+
+def approval_notice(kwargs: dict, *, redact: bool = False) -> str | None:
+    return _render_approval(kwargs, redact=redact)[0]
 
 
 def tool_result_for_model(message: ToolMessage, *, redact: bool = False) -> ToolMessage:
-    """Keep raw output in state. Show an approval edit even for errors without a structured status."""
+    return project_tool_result(message, redact=redact)[0]
+
+
+def project_tool_result(message: ToolMessage, *, redact: bool) -> tuple[ToolMessage, bool]:
+    """Return the request copy and whether prior provider context must be dropped."""
     if isinstance(message.content, _ModelToolResultText):
-        return message
+        return message, False
+    notice, hidden = _render_approval(message.additional_kwargs or {}, redact=redact)
+    return _with_tool_result_envelope(message, notice), hidden
+
+
+def _with_tool_result_envelope(message: ToolMessage, notice: str | None) -> ToolMessage:
+    """Keep raw output in state. Show an approval edit even for errors without a structured status."""
     kwargs = dict(message.additional_kwargs or {})
-    notice = approval_notice(kwargs, redact=redact)
     kwargs.pop(APPROVED_ARGS_KEY, None)
     if isinstance(message.content, list):
         if not notice:

@@ -706,6 +706,18 @@ def test_approval_notice_is_request_local_and_visible_to_goal(kind):
     assert msg.model_dump() == raw
 
 
+def test_stored_approval_budget_counts_the_whole_array_in_utf8():
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, EDIT_DETAIL_BYTES, approval_notice
+
+    changes = [{"path": ["a"], "removed": True}, {"path": ["b"], "omitted": True}, {"path": ["c"], "value": "界"}]
+    kwargs = {APPROVED_ARGS_KEY: {"changes": changes, "omitted": False}}
+    size = len(json.dumps(changes, ensure_ascii=False, separators=(",", ":")).encode())
+    changes[-1]["value"] += "x" * (EDIT_DETAIL_BYTES - size)
+    assert changes[-1]["value"] in approval_notice(kwargs)
+    changes[-1]["value"] += "x"
+    assert approval_notice(kwargs) == approval_notice(kwargs, redact=True)
+
+
 @pytest.mark.parametrize("edit", [None, [], {"id": "another"}, {"id": "call", "name": "write_file", "proposal": [], "actual": {}}])
 def test_unusable_approval_metadata_leaves_plain_text_unchanged(edit):
     from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model

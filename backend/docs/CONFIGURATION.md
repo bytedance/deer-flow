@@ -3210,6 +3210,12 @@ unresumable child.
 Approval permits an execution attempt. Guardrails, read-before-write rules,
 sandbox restrictions and tool-account authorization still run afterward.
 
+When a reviewer edits a call, the agent and goal evaluator see a notice with
+the approved changes as they were before the tool ran. The original proposal
+and tool output remain intact. The changes array is limited to 1,024 UTF-8
+bytes. If stored details are malformed or exceed that limit, the notice
+still reports the edit and omits the details.
+
 
 ## Computer Use
 

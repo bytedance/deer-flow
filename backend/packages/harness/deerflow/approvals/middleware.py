@@ -91,7 +91,8 @@ def _approval_edit(before, after, *, redact):
             for candidate in (item, {"path": item["path"], "omitted": True}):
                 size = len(canonical_json(candidate).encode("utf-8", "surrogatepass")) + bool(changes)
                 if size <= remaining:
-                    changes.append(candidate)
+                    # A tool can mutate nested arguments after approval.
+                    changes.append(copy.deepcopy(candidate))
                     remaining -= size
                     break
             else:
