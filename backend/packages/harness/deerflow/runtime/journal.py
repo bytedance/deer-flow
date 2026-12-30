@@ -717,8 +717,9 @@ class RunJournal(BaseCallbackHandler):
         if not self._first_human_message_captured and self._admitted_prompt_messages:
             self.record_initial_prompt(self._admitted_prompt_messages, _admitted=admitted)
         # A middleware may have supplied a tool result without firing on_tool_end.
-        # Record it before the reply that ends the turn, as on_chat_model_start would.
+        # Record it before any Steer input or early reply, as on_chat_model_start would.
         self._reconcile_consumed_tool_messages(incoming_messages)
+        self._record_run_inputs(incoming_messages, caller="lead_agent", admitted=admitted)
         for message in explicit_replies:
             if not isinstance(message, AIMessage) or message.additional_kwargs.get("hide_from_ui") is True:
                 continue
@@ -744,6 +745,35 @@ class RunJournal(BaseCallbackHandler):
             if identity is not None:
                 self._persisted_ai_message_identities.add(identity)
             self._record_message_summary(message, caller="lead_agent")
+
+    def _record_run_inputs(
+        self,
+        messages: Sequence[Any],
+        *,
+        caller: str,
+        admitted: bool = False,
+    ) -> None:
+        """Persist newly admitted user-visible Steer inputs for this run once."""
+        for m in messages:
+            if not isinstance(m, HumanMessage):
+                continue
+            input_id = m.additional_kwargs.get("run_input_id")
+            # Checkpoints retain earlier Steer inputs, but request IDs are run-local.
+            if not input_id or m.additional_kwargs.get("run_id") != self.run_id:
+                continue
+            if not _should_persist_human_input_message(m):
+                continue
+            if input_id not in self._captured_run_inputs:
+                persisted = restore_original_human_message(m)
+                self._put(
+                    event_type=LLM_HUMAN_INPUT_EVENT.event_type,
+                    category=LLM_HUMAN_INPUT_EVENT.category,
+                    content=persisted.model_dump(),
+                    metadata={"caller": caller},
+                    _admitted=admitted,
+                )
+                self._record_message_summary(persisted, caller=caller)
+                self._captured_run_inputs.add(input_id)
 
     def on_chat_model_start(
         self,
@@ -784,16 +814,7 @@ class RunJournal(BaseCallbackHandler):
                 self.record_initial_prompt(batch)
 
             for batch in messages:
-                for m in batch:
-                    input_id = m.additional_kwargs.get("run_input_id")
-                    # Checkpoints retain earlier Steer inputs, but request IDs are run-local.
-                    if not input_id or m.additional_kwargs.get("run_id") != self.run_id:
-                        continue
-                    if isinstance(m, HumanMessage) and input_id not in self._captured_run_inputs:
-                        persisted = restore_original_human_message(m)
-                        self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": caller})
-                        self._record_message_summary(persisted, caller=caller)
-                        self._captured_run_inputs.add(input_id)
+                self._record_run_inputs(batch, caller=caller)
 
     def on_llm_start(self, serialized: dict, prompts: list[str], *, run_id: UUID, parent_run_id: UUID | None = None, tags: list[str] | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
         # Fallback: on_chat_model_start is preferred. This just tracks latency.

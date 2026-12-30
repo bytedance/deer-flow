@@ -2410,4 +2410,54 @@ def test_pre_model_early_end_journals_prompt_and_explicit_reply_once_with_dedup(
         ]
         assert journal3.get_completion_data()["message_count"] == 2
 
+        # 4) Admitted user Steer inputs are persisted in order once; hidden extension
+        #    inputs and prior-run Steer inputs are excluded.
+        store4 = MemoryRunEventStore()
+        human4 = HumanMessage(id="h-early-4", content="Original request")
+        prior_steer = HumanMessage(
+            id="steer-prior",
+            content="Old run steer",
+            additional_kwargs={"run_input_id": "s-old", "run_input_source": "user", "run_id": "run-0"},
+        )
+        current_steer = HumanMessage(
+            id="steer-curr",
+            content="Steer update",
+            additional_kwargs={"run_input_id": "s-1", "run_input_source": "user", "run_id": "run-4"},
+        )
+        hidden_ext_steer = HumanMessage(
+            id="steer-hidden",
+            content="Hidden extension input",
+            name="extension-input",
+            additional_kwargs={
+                "run_input_id": "s-ext",
+                "run_input_source": "extension",
+                "run_id": "run-4",
+                "hide_from_ui": True,
+                "untrusted_input": True,
+            },
+        )
+        journal4 = RunJournal("run-4", "thread-4", store4, admitted_messages=[human4], flush_threshold=100)
+
+        class _SteerEarlyEndExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {"jump_to": "end", "messages": [AIMessage(id="ai-steer-4", content="Early steered reply")]}
+
+        wrapped4 = IsolatedMiddleware(_SteerEarlyEndExt(), "ext:j4", lambda _: None)
+        steer_state = {"messages": [prior_steer, human4, current_steer, hidden_ext_steer]}
+        rt4 = SimpleNamespace(context={"__run_journal": journal4})
+        await wrapped4._invoke_lifecycle_async("abefore_model", steer_state, rt4)
+        # Repeated call must remain idempotent.
+        await wrapped4._invoke_lifecycle_async("abefore_model", steer_state, rt4)
+        await journal4.flush()
+
+        rows4 = await store4.list_messages("thread-4", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows4] == [
+            ("llm.human.input", "Original request"),
+            ("llm.human.input", "Steer update"),
+            ("llm.ai.response", "Early steered reply"),
+        ]
+        assert journal4.get_completion_data()["message_count"] == 3
+        assert journal4.get_completion_data()["last_ai_message"] == "Early steered reply"
+
     asyncio.run(_run())

@@ -2021,3 +2021,113 @@ def test_pre_model_extension_early_end_after_tool_call_persists_explicit_reply_o
             assert tool_rows[0]["content"]["status"] == "error"
         assert [row["content"]["content"] for row in ai_rows] == ["Calling probe tool", "Post-tool early answer"]
         assert run_record["message_count"] == 4
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_pre_model_extension_early_end_persists_admitted_steer_and_hides_extension_inputs(isolated_app, mode):
+    """Gateway E2E regression (full + delta): when RunInputAdmissionMiddleware
+    admits a user Steer update (and a hidden extension input) before an opted-in
+    extension stops in abefore_model, the original prompt, visible Steer update,
+    and explicit assistant reply are persisted in order, exactly once, with
+    message_count == 3 and without exposing the hidden extension input."""
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents.middleware import AgentMiddleware, hook_config
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+    from deerflow.extensions.registry import ExtensionRegistry
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY
+
+    get_app_config().database.checkpoint_channel_mode = mode
+    get_app_config().run_events.backend = "db"
+
+    class _SteerEarlyEndExt(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active = False
+
+        async def abefore_agent(self, state, runtime):
+            if not self.active:
+                return None
+            control = runtime.context.get(INPUT_CONTEXT_KEY) if isinstance(getattr(runtime, "context", None), dict) else None
+            assert control is not None, "Expected Gateway RunInputControl in runtime.context"
+            await control.inputs.submit("steer-user-1", "Steer update", "steer", source="user")
+            await control.inputs.submit("steer-ext-1", "Hidden extension input", "steer", source="extension")
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            if self.active:
+                return {"jump_to": "end", "messages": [AIMessage(content="Early steered answer")]}
+            return None
+
+    class _Contributor:
+        def __init__(self, placement):
+            self._placement = placement
+
+        def contribute_middlewares(self, app_store, ctx):
+            return (self._placement,)
+
+    ext = _SteerEarlyEndExt()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("steer_early_end:install"):
+        registry.middlewares(_Contributor(MiddlewarePlacement(middleware=ext, scope=AgentScope.LEAD, placement=Placement.MODEL_PHYSICAL)))
+    loaded_extensions = registry.build()
+
+    model = FakeToolCallingModel(responses=[AIMessage(content="Follow-up answer")])
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        isolated_app.state.extensions = loaded_extensions
+        token = _register_user(client, email=f"steer-early-{mode}@example.com")
+        headers = {"X-CSRF-Token": token}
+        thread_id = _create_thread(client, token)
+        root = f"/api/threads/{thread_id}"
+        base_body = _run_body(context={"thinking_enabled": False, "is_plan_mode": False, "subagent_enabled": False})
+
+        # Turn 1: original input + admitted user Steer + hidden extension Steer -> pre-model early end
+        ext.active = True
+        r1 = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": {"messages": [{"role": "user", "content": "Original request"}]}},
+            headers=headers,
+        )
+        assert r1.status_code == 200, r1.text
+        ev1 = _parse_sse(r1.text)
+        assert not any(ev["event"] == "error" for ev in ev1), r1.text
+        assert ev1[-1]["event"] == "end", ev1
+        run1 = _run_id_from_response(r1)
+        run1_record = _wait_for_status(client, thread_id, run1, "success", timeout=10.0)
+        ext.active = False
+
+        assert run1_record["message_count"] == 3
+        page1 = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        assert [(row["event_type"], row["content"]["content"]) for row in page1] == [
+            ("llm.human.input", "Original request"),
+            ("llm.human.input", "Steer update"),
+            ("llm.ai.response", "Early steered answer"),
+        ]
+        assert [row["run_id"] for row in page1] == [run1, run1, run1]
+        assert all("Hidden extension input" not in str(row["content"]) for row in page1)
+        assert all("<system-reminder>" not in str(row["content"]["content"]) for row in page1)
+
+        # Turn 2: subsequent normal turn must NOT duplicate Turn 1's Steer update
+        r2 = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": {"messages": [{"role": "user", "content": "Follow-up question"}]}},
+            headers=headers,
+        )
+        assert r2.status_code == 200, r2.text
+        ev2 = _parse_sse(r2.text)
+        assert not any(ev["event"] == "error" for ev in ev2), r2.text
+        run2 = _run_id_from_response(r2)
+        run2_record = _wait_for_status(client, thread_id, run2, "success", timeout=10.0)
+        assert run2_record["message_count"] == 2
+
+        page2 = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        assert [(row["event_type"], row["content"]["content"]) for row in page2] == [
+            ("llm.human.input", "Original request"),
+            ("llm.human.input", "Steer update"),
+            ("llm.ai.response", "Early steered answer"),
+            ("llm.human.input", "Follow-up question"),
+            ("llm.ai.response", "Follow-up answer"),
+        ]
+        assert [row["run_id"] for row in page2] == [run1, run1, run1, run2, run2]
