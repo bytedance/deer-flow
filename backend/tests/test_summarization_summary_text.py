@@ -409,3 +409,35 @@ class TestSummaryWritesChannel:
         assert list(result.messages_to_summarize) == history[:-2]
         assert list(result.preserved_messages) == history[-2:]
         _assert_complete_inputs(model, result.messages_to_summarize, 90)
+
+
+def test_compaction_stores_the_full_summary_text_even_when_it_exceeds_the_prompt_render_budget():
+    """#10104: ``summary_text`` keeps the complete summary; prompt bounding happens later."""
+    pickup = "GARNET-742"
+    lines = []
+    for index in range(1, 65):
+        code = pickup if index == 40 else f"BOOK-{100 + index}"
+        lines.append(f"Order {index:02d}: pickup code {code}. Collect the prepaid books at the school library on Friday. Keep the receipt inside bag {index:02d} for the buyer.")
+    summary = "\n".join(lines)
+    model = _StaticChatModel(text=summary)
+    middleware = DeerFlowSummarizationMiddleware(
+        model=model,
+        trigger=("messages", 3),
+        keep=("messages", 1),
+        token_counter=_char_count,
+        trim_tokens_to_summarize=None,
+    )
+    history = [
+        HumanMessage(content="Here is the book fair pickup list.", id="h1"),
+        AIMessage(content="READY", id="a1"),
+        HumanMessage(content="Please remember every order line.", id="h2"),
+        AIMessage(content="READY", id="a2"),
+    ]
+
+    out = middleware.before_model({"messages": history}, SimpleNamespace(context={}))
+
+    assert out is not None
+    assert out["summary_text"] == summary
+    assert pickup in out["summary_text"]
+    assert len(out["summary_text"]) > 6000
+    assert out["summary_text"].find(pickup) > 4000

@@ -9,6 +9,7 @@ from deerflow.config._boolean_guards import reject_boolean
 
 ContextSizeType = Literal["fraction", "tokens", "messages"]
 DEFAULT_SKILL_FILE_READ_TOOL_NAMES: tuple[str, ...] = ("read_file", "read", "view", "cat")
+DEFAULT_SUMMARY_RENDER_CHAR_BUDGET = 6000
 #: Documented default retention policy after summarization. Shared with the
 #: summarization middleware's fraction-keep degradation fallback so the two
 #: cannot drift apart.
@@ -116,6 +117,17 @@ class SummarizationConfig(BaseModel):
         default_factory=lambda: list(DEFAULT_SKILL_FILE_READ_TOOL_NAMES),
         description="Tool names treated as skill-file reads when capturing loaded skills into the durable skill_context channel.",
     )
+    summary_render_char_budget: int = Field(
+        default=DEFAULT_SUMMARY_RENDER_CHAR_BUDGET,
+        ge=1,
+        description="Maximum characters of summary_text rendered into the durable-context prompt. Longer summaries keep the start and end; "
+        "lines from the omitted middle that the current user query names are restored within a small extra budget.",
+    )
+
+    @field_validator("summary_render_char_budget", mode="before")
+    @classmethod
+    def _reject_boolean_summary_render_budget(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")
 
 
 # Global configuration instance

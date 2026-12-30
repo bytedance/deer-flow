@@ -1118,6 +1118,7 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     # a raw equality even though the wiring is correct.
     assert durable[0]._skills_root == posixpath.normpath(app_config.skills.container_path)
     assert durable[0]._skill_read_tool_names == frozenset(app_config.summarization.skill_file_read_tool_names)
+    assert durable[0]._summary_render_char_budget == app_config.summarization.summary_render_char_budget
     assert middlewares.index(durable[0]) < middlewares.index(sentinel)
 
 
