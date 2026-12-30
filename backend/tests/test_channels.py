@@ -13616,6 +13616,19 @@ class TestSlackTextEscaping:
         sent = self._sent_text("[Search](https://example.com?a=1&b=2)")
         assert "<https://example.com?a=1&amp;b=2|Search>" in sent
 
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("Edit `__init__.py`, it runs on `0 9 * * *`.", "Edit `__init__.py`, it runs on `0 9 * * *`."),
+            ("Match `*.py` and `*.ts` if `a < b`.", "Match `*.py` and `*.ts` if `a &lt; b`."),
+            ("**Pass `**kwargs`** to [`run()`](https://example.com).", "*Pass `**kwargs`* to <https://example.com|`run()`>."),
+        ],
+        ids=["dunder-and-cron", "glob-and-escape", "inside-bold-and-link"],
+    )
+    def test_inline_code_is_sent_as_written(self, text, expected):
+        # The converter rewrites *, _ and [] inside code spans as well.
+        assert self._sent_text(text) == expected
+
     def test_blockquote_marker_at_line_start_is_preserved(self):
         # A ">" at the very start of a line is Slack's own blockquote marker
         # (the mrkdwn converter passes it through unchanged), not part of the
