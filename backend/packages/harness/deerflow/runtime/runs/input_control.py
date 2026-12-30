@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from deerflow.runtime.checkpoint_mode import frozen_checkpoint_channel_mode, raise_if_checkpoint_tuple_incompatible
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.utils.messages import SUBAGENT_RESULT_MESSAGE_NAME, find_tool_dispatch_message_id
 
 from .inputs import GRAPH_INVOCATION_KEY, RunInputs
@@ -84,7 +84,7 @@ class ChildInputGate:
                     return None
 
 
-async def recover_steer_receipts(inputs: RunInputs, row: dict, checkpointer) -> dict:
+async def recover_steer_receipts(inputs: RunInputs, row: dict, accessor: CheckpointStateAccessor, config: dict) -> dict:
     """Use committed root channels only. A pending write is not a checkpoint receipt."""
     state = row["run_inputs"]
     groups = {}
@@ -93,23 +93,21 @@ async def recover_steer_receipts(inputs: RunInputs, row: dict, checkpointer) -> 
             invocation = state.get("steer_invocations", {}).get(item["id"])
             groups.setdefault(invocation, []).append(item["id"])
 
-    config = {"configurable": {"thread_id": row["thread_id"], "checkpoint_ns": ""}}
     outcomes = {}
     for invocation, keys in groups.items():
         try:
-            if invocation:
-                # Exhaust the limited iterator to release the saver lock before touching RunStore.
-                matches = [c async for c in checkpointer.alist(config, filter={GRAPH_INVOCATION_KEY: invocation}, limit=1)]
-                if not matches or matches[0].metadata.get(GRAPH_INVOCATION_KEY) != invocation:
-                    continue
-                saved = matches[0]
-            else:
-                # Legacy claims have no selector. The head can prove application, never absence.
-                saved = await checkpointer.aget_tuple(config)
-                if saved is None:
-                    continue
-            raise_if_checkpoint_tuple_incompatible(saved, frozen_checkpoint_channel_mode() or "full")
-            values = saved.checkpoint["channel_values"]
+            # Pin the selected root checkpoint before materializing. A live head
+            # read can include pending writes and a later Run may now own the head.
+            selector = {GRAPH_INVOCATION_KEY: invocation} if invocation else None
+            matches = [c async for c in accessor.checkpointer.alist(config, filter=selector, limit=1)]
+            if not matches:
+                continue
+            saved = matches[0]
+            checkpoint_id = saved.checkpoint["id"]
+            snapshot = await accessor.aget({**config, "configurable": {**config["configurable"], "checkpoint_id": checkpoint_id}})
+            if snapshot.config["configurable"].get("checkpoint_id") != checkpoint_id or (invocation and snapshot.metadata.get(GRAPH_INVOCATION_KEY) != invocation):
+                continue
+            values = snapshot.values
             ids = []
             if "applied_run_inputs" in values:
                 progress = values["applied_run_inputs"]
@@ -125,6 +123,7 @@ async def recover_steer_receipts(inputs: RunInputs, row: dict, checkpointer) -> 
                 if key in ids:
                     outcomes[key] = "applied"
                 elif invocation:
+                    # A legacy claim has no selector. The head cannot prove absence.
                     outcomes[key] = "not_applied"
         except Exception:
             logger.warning("Could not verify Steer inputs for Run %s", inputs.run_id, exc_info=True)

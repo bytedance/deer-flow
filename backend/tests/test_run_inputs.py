@@ -186,7 +186,36 @@ async def test_startup_sweep_keeps_replacement_at_a_discovered_stage_path(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy"])
+async def test_worker_records_the_steer_claim_under_its_graph_invocation(tmp_path, monkeypatch):
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import StateGraph
+
+    from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.config.app_config import AppConfig
+    from deerflow.runtime.runs import RunContext, RunManager, run_agent
+    from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    manager = RunManager(store=MemoryRunStore())
+    record = await manager.create("thread", user_id=USER_ID)
+    inputs = RunInputs(manager.input_store, record.run_id, USER_ID)
+    await inputs.submit("update", "Add references", "steer")
+    saver = InMemorySaver()
+    graph = StateGraph(ThreadState, context_schema=dict).add_node("deliver", RunInputAdmissionMiddleware().abefore_model).set_entry_point("deliver").compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "thread"}}
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    ctx = RunContext(checkpointer=saver, agent_runs=object(), app_config=app_config)
+    await run_agent(MemoryStreamBridge(), manager, record, ctx=ctx, agent_factory=lambda config: graph, graph_input={"messages": [HumanMessage("Write a report")]}, config=config, stream_modes=["values"])
+    state = await inputs.read()
+    assert state["items"][0]["status"] == "applied"
+    saved = [c async for c in saver.alist(config, filter={"deerflow_graph_invocation_id": state["steer_invocations"]["update"]}, limit=1)]
+    assert saved[0].checkpoint["channel_values"]["applied_run_inputs"] == {"run_id": record.run_id, "ids": ["update"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "late_pause", "deleted"])
 async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(input_backend, monkeypatch, scenario):
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import StateGraph
@@ -194,6 +223,7 @@ async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(inpu
     from app.gateway import run_inputs
     from app.gateway.routers import thread_runs
     from deerflow.agents.thread_state import ThreadState
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
     from deerflow.runtime.runs.input_control import RunInputControl
     from deerflow.runtime.runs.manager import ORPHAN_RECOVERY_STOP_REASON, RunManager
 
@@ -216,6 +246,8 @@ async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(inpu
         graph = StateGraph(ThreadState).add_node("deliver", control.deliver).set_entry_point("deliver").compile(checkpointer=saver)
         config = {"configurable": {"thread_id": "thread"}, "metadata": {"deerflow_graph_invocation_id": invocation}}
         await graph.ainvoke({"messages": []}, config, durability="sync")
+        accessor = CheckpointStateAccessor.bind(graph, saver)
+        monkeypatch.setattr("app.gateway.services.build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {"configurable": {"thread_id": "thread", "checkpoint_ns": ""}})))
         return control
 
     control = await deliver("run", "written")
@@ -237,6 +269,20 @@ async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(inpu
         assert error.value.status_code == 409
         create.assert_not_awaited()
 
+    if scenario == "late_pause":
+        await control.inputs.pause()
+    if scenario == "deleted":
+        original = saver.alist
+
+        async def delete_during_read(*args, **kwargs):
+            async for saved in original(*args, **kwargs):
+                await input_backend.delete("run", user_id=USER_ID)
+                yield saved
+
+        monkeypatch.setattr(saver, "alist", delete_during_read)
+        assert await statuses() == {}
+        assert await input_backend.get("run", user_id=USER_ID) is None
+        return
     if scenario == "unavailable":
         with monkeypatch.context() as patch:
             failure = Mock(side_effect=OSError("offline"))

@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from starlette.datastructures import UploadFile
 
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_agent_runs, get_checkpointer, get_config, get_current_user, get_run_manager
+from app.gateway.deps import get_agent_runs, get_config, get_current_user, get_run_manager
 from deerflow.config.app_config import AppConfig
 from deerflow.runtime.runs.inputs import InputCancelled, InputConflict, RunInputs, orphaned_run
 from deerflow.runtime.runs.schemas import RunStatus
@@ -211,9 +211,15 @@ def _worker_input_receipt(item, run_id, request_id, consuming_run=None, unconsum
 async def _reconcile_steers(inputs: RunInputs, row: dict, request: Request) -> dict:
     state = row.get("run_inputs") or {}
     if orphaned_run(row) and any(item["status"] == "applying" for item in state.get("items", [])):
+        from app.gateway.services import build_thread_checkpoint_state_accessor
         from deerflow.runtime.runs.input_control import recover_steer_receipts
 
-        return await recover_steer_receipts(inputs, row, get_checkpointer(request))
+        try:
+            accessor, config = await build_thread_checkpoint_state_accessor(request, thread_id=row["thread_id"], fail_closed=True)
+        except Exception:
+            logger.warning("Could not open checkpoints for Run %s", inputs.run_id, exc_info=True)
+            return state
+        return await recover_steer_receipts(inputs, row, accessor, config)
     return state
 
 
@@ -246,7 +252,11 @@ async def list_thread_inputs(thread_id: str, request: Request):
     items = []
     for row in reversed(rows):
         inputs = RunInputs(store, row["run_id"], user_id)
-        state = await _reconcile_steers(inputs, row, request)
+        try:
+            state = await _reconcile_steers(inputs, row, request)
+        except InputConflict:
+            # The Run was deleted or replaced while reading its checkpoint.
+            continue
         for entry in state.get("items", []):
             entry = await _recover_unpublished_input(inputs, thread_id, entry)
             status = entry["status"]

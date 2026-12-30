@@ -154,6 +154,9 @@ class RunInputs:
         def change(state, row):
             state["closed"] = True
             for item in state["items"]:
+                # A stale worker can finish cleanup after another Gateway took over.
+                if item["status"] == "applying" and orphaned_run(row):
+                    continue
                 if item["status"] in ("pending", "applying"):
                     item["status"] = "not_applied"
 
