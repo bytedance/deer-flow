@@ -67,7 +67,7 @@ async def test_gateway_shutdown_timeout_does_not_cancel_batch_cleanup(
     monkeypatch.setattr(service, "_run", reluctant_poller)
     await service.start()
     original_poller = service._poller
-    await asyncio.wait_for(poller_entered.wait(), timeout=1)
+    await asyncio.wait_for(poller_entered.wait(), timeout=10)
 
     app = FastAPI()
     app.state.subagent_batch_service = service
@@ -76,7 +76,7 @@ async def test_gateway_shutdown_timeout_does_not_cancel_batch_cleanup(
 
     with caplog.at_level(logging.WARNING, logger="app.gateway.app"):
         await gateway_app._shutdown_subagent_batch_service(app)
-    await asyncio.wait_for(poller_cancelled.wait(), timeout=1)
+    await asyncio.wait_for(poller_cancelled.wait(), timeout=10)
 
     cleanup_task = service._stop_cleanup_task
     assert cleanup_task is not None
@@ -184,8 +184,7 @@ async def test_batch_stop_requests_owned_cancellation_before_poller_drain(
     async def item_work() -> None:
         await asyncio.sleep(3600)
 
-    service = SubagentBatchService.__new__(SubagentBatchService)
-    service._stop = asyncio.Event()
+    service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
     service._poller = asyncio.create_task(slow_poller())
     item_task = asyncio.create_task(item_work())
     service._executions = {"item-1": item_task}

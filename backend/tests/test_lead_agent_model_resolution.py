@@ -10,14 +10,20 @@ from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import real_subagents as real_subagents
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
 
 from deerflow.agents.lead_agent import agent as lead_agent_module
 from deerflow.agents.middlewares import summarization_middleware as summarization_middleware_module
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
 from deerflow.agents.thread_state import DeltaThreadState, ThreadState
-from deerflow.config.agents_config import AgentConfig
+from deerflow.config.agents_config import AgentConfig, AgentDefinition
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.loop_detection_config import LoopDetectionConfig
@@ -60,7 +66,7 @@ def model_control_assembly(monkeypatch):
     model_factory = MagicMock(return_value=object())
     monkeypatch.setattr(selection, "authorize_selected_model", strict)
     monkeypatch.setattr(lead_agent_module, "_authorize_model_name", fallback)
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda *args, **kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")
@@ -167,15 +173,246 @@ def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reade
         assert kwargs["include_conversation_reader"] is expected
 
 
+@pytest.fixture
+def standalone_mcp_config():
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    app_config.tool_search.enabled = False
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    return app_config
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("allowed", ["default", "alice"])
+@pytest.mark.asyncio
+async def test_standalone_sandbox_checks_server_owner(tmp_path, monkeypatch, standalone_mcp_config, allowed, asynchronous):
+    import asyncio
+
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.app_config import reset_app_config, set_app_config
+    from deerflow.sandbox.exceptions import SandboxAuthorizationError
+
+    observed = []
+
+    class Policy:
+        name = "sandbox-owner"
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return candidates
+
+        def authorize(self, request):
+            if request.resource == "sandbox":
+                observed.append(request.principal.user_id)
+                return AuthzDecision(allow=request.principal.user_id == allowed)
+            return AuthzDecision(allow=True)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+    monkeypatch.setattr(__name__ + ".Policy", Policy, raising=False)
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    app = AppConfig.model_validate(
+        {
+            **standalone_mcp_config.model_dump(),
+            "authorization": {"enabled": True, "provider": {"use": f"{__name__}:Policy"}},
+            "tools": [{"name": "ls", "group": "local", "use": "deerflow.sandbox.tools:ls_tool"}],
+        }
+    )
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="ls", tool_args={"path": "/mnt/user-data/workspace"}))
+    context = {"app_config": app, "thread_id": "scope", "user_id": "default"}
+    config = {"configurable": {"thread_id": "scope", "langgraph_auth_user_id": "alice"}, "context": context}
+    set_app_config(app)
+    try:
+        graph = await asyncio.to_thread(lead_agent_module.make_lead_agent, config)
+        state = {"messages": [HumanMessage(content="list")]}
+        run = graph.ainvoke(state, config=config, context=context) if asynchronous else asyncio.to_thread(graph.invoke, state, config=config, context=context)
+        if allowed == "alice":
+            result = await run
+            assert [(m.name, m.status) for m in result["messages"] if isinstance(m, ToolMessage)] == [("ls", "success")]
+        else:
+            with pytest.raises(SandboxAuthorizationError):
+                await run
+        assert set(observed) == {"alice"}
+        assert context["user_id"] == "default"
+    finally:
+        reset_app_config()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize(
+    ("legacy", "caller", "bootstrap"),
+    [(None, None, False), ("default", None, False), ("alice", None, False), (None, "default", False), ("alice", "default", False), ("alice", None, True), ("alice", "default", True)],
+)
+def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_catalog, discovery_session, agent_mcp_transport, standalone_mcp_config, legacy, caller, bootstrap):
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+    from langchain_core.runnables import RunnableConfig
+
+    class RunConfig(RunnableConfig):
+        context: dict
+
+    catalogs = []
+
+    class LeadModel(FakeToolCallingModel):
+        def bind_tools(self, tools, **kwargs):
+            catalogs.append({tool.name for tool in tools})
+            return self
+
+    users = {"default": "Bearer research-client-default", "alice": "Bearer research-client-alice"}
+    work = {
+        "type": "http",
+        "url": "https://mcp.example",
+        "headers": {"Authorization": "Bearer discovery-secret"},
+        "user_auth": {"users": users, "on_missing": "passthrough"},
+    }
+    owner_catalog("default", "default", work=work)
+    responses = build_single_tool_call_model(tool_name="work_search", tool_args={}).responses
+    if caller:
+        responses[0].tool_calls.append({"name": "mapped_search", "args": {}, "id": "mapped", "type": "tool_call"})
+    model = LeadModel(responses=responses)
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+
+    context = {"user_id": caller, "is_bootstrap": bootstrap, "thread_incarnation": "standalone-1", "app_config": standalone_mcp_config}
+    config = RunConfig(configurable={"thread_id": "standalone", "user_id": legacy}, context=context)
+    graph = lead_agent_module.make_lead_agent(config)
+    result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+
+    assert catalogs
+    for names in catalogs:
+        assert "work_search" in names
+        assert ("mapped_search" in names) == (caller == "default")
+        assert any(name.startswith("personal_") for name in names) == (caller == "default")
+    assert agent_mcp_transport.calls == [("search", users.get(caller, "Bearer discovery-secret"))]
+    assert set(discovery_session.opened) == ({"sse", "stdio"} if caller else set())
+    assert discovery_session.calls == ([("search", "fixture-default")] if caller else [])
+    expected = [("work_search", "success")]
+    if caller:
+        expected.append(("mapped_search", "success"))
+    assert [(msg.name, msg.status) for msg in result["messages"] if isinstance(msg, ToolMessage)] == expected
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize(
+    ("server_owner", "ambient", "caller", "expected"),
+    [(None, None, {}, None), ("default", None, {"user_id": "other"}, "default"), ("alice", None, {"user_id": "other"}, "alice"), (None, "alice", {}, "alice"), (None, "alice", {"user_id": None}, None)],
+)
+def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_mcp_config, owner_catalog, real_subagents, agent_mcp_transport, server_owner, ambient, caller, expected):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.app_config import reset_app_config, set_app_config
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    observed = []
+
+    class Policy:
+        name = "caller"
+
+        def filter_resources(self, principal, resource_type, candidates):
+            if resource_type == "tool" and "work_search" in candidates:
+                observed.append(("catalog", principal.user_id))
+            return candidates
+
+        def authorize(self, request):
+            if request.resource == "sandbox":
+                observed.append(("sandbox", request.principal.user_id))
+            if request.target in {"safe-model", "child", "task", "work_search"}:
+                observed.append((request.target, request.principal.user_id))
+            return AuthzDecision(allow=True)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+    monkeypatch.setattr(__name__ + ".Policy", Policy, raising=False)
+    app = AppConfig.model_validate({**standalone_mcp_config.model_dump(), "models": [*standalone_mcp_config.models, _make_model("child", supports_thinking=False)]})
+    app.authorization = AuthorizationConfig(enabled=True, provider=AuthorizationProviderConfig(use=f"{__name__}:Policy"))
+    users = {owner: f"Bearer research-client-{owner}" for owner in ("default", "alice")}
+    static = "Bearer discovery-secret"
+    owner_catalog("default", "default", work={"type": "http", "url": "https://mcp.example", "headers": {"Authorization": static}, "user_auth": {"users": users, "on_missing": "passthrough"}})
+    workspace = get_paths().sandbox_work_dir("standalone", user_id=expected or "default")
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "evidence.json").write_text('{"found": true}', encoding="utf-8", newline="\n")
+    args = {"prompt": "lookup", "subagent_type": "general-purpose", "model_name": "child", "acceptance_criteria": ['file:evidence.json json-keys:["found"]']}
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="task", tool_args=args))
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+    monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+    context = {"app_config": app, "subagent_enabled": True, "thread_id": "standalone", "thread_incarnation": "one"}
+    context.update(caller)
+    config = {"configurable": {"thread_id": "standalone", "user_id": "default", "langgraph_auth_user_id": server_owner}, "context": context}
+    set_app_config(app)
+    token = set_current_user(SimpleNamespace(id=ambient) if ambient else None)
+    try:
+        graph = lead_agent_module.make_lead_agent(config)
+        result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+        (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+        assert receipt["subagent_status"] == "completed"
+        assert receipt["subagent_acceptance_verdict"]["all_hold"] is True
+        assert agent_mcp_transport.calls == [("search", users.get(expected, static))]
+        assert set(observed) == {(name, expected) for name in ("safe-model", "child", "catalog", "task", "work_search", "sandbox")}
+    finally:
+        reset_current_user(token)
+        reset_app_config()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize(("caller", "expected"), [(None, "alice"), ("default", "default")])
+def test_standalone_lead_loads_agent_from_storage_owner(tmp_path, monkeypatch, standalone_mcp_config, caller, expected):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage, SystemMessage
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    markers = {"alice": "alice-storage-tag", "default": "default-storage-tag"}
+    for user, marker in markers.items():
+        directory = tmp_path / "users" / user / "agents" / "demo"
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").write_text(f"name: demo\nmcp_plugins: [{user}-plugin]\n", encoding="utf-8", newline="\n")
+        (directory / "SOUL.md").write_text(marker, encoding="utf-8", newline="\n")
+
+    seen = []
+
+    class LeadModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            for message in messages:
+                if isinstance(message, SystemMessage):
+                    seen.extend(user for user, marker in markers.items() if marker in message.content)
+            return super()._generate(messages, *args, **kwargs)
+
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: LeadModel(responses=[AIMessage(content="done")]))
+    context = {"agent_name": "demo", "user_id": caller, "app_config": standalone_mcp_config}
+    config = {"configurable": {"thread_id": "standalone", "user_id": "alice"}, "context": context}
+    graph = lead_agent_module.make_lead_agent(config)
+    graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+    assert seen == [expected]
+    assert config["metadata"]["mcp_plugins"] == [f"{expected}-plugin"]
+
+
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     captured: dict[str, object] = {}
 
     import deerflow.tools as tools_module
 
-    def _load_agent_config(name, *, user_id=None):
+    def _load_agent_definition(name, *, user_id=None):
         captured["agent_config_user_id"] = user_id
-        return AgentConfig(name=name)
+        return AgentDefinition(AgentConfig(name=name))
 
     def _load_skills(available_skills, *, app_config, user_id=None, skill_storage=None):
         captured["skills_user_id"] = user_id
@@ -189,7 +426,7 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
         captured["prompt_user_id"] = kwargs.get("user_id")
         return "system prompt"
 
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", _load_agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", _load_agent_definition)
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", _load_skills)
     monkeypatch.setattr(lead_agent_module, "build_middlewares", _build_middlewares)
     monkeypatch.setattr(lead_agent_module, "apply_prompt_template", _apply_prompt_template)
@@ -235,8 +472,8 @@ def test_make_lead_agent_applies_custom_agent_memory_opt_out(monkeypatch):
 
     monkeypatch.setattr(
         lead_agent_module,
-        "load_agent_config",
-        lambda name, *, user_id=None: AgentConfig(name=name, memory_enabled=False),
+        "load_agent_definition",
+        lambda name, *, user_id=None: AgentDefinition(AgentConfig(name=name, memory_enabled=False)),
     )
     monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [])
 
@@ -723,6 +960,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         {
             "context": {
                 "model_name": "context-model",
+                "user_id": None,
                 "thinking_enabled": False,
                 "reasoning_effort": "high",
                 "is_plan_mode": True,
@@ -739,7 +977,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         "app_config": app_config,
     }
     get_available_tools.assert_called_once_with(
-        mcp_user_id=ANY,
+        mcp_user_id=None,
         model_name="context-model",
         groups=None,
         subagent_enabled=True,
@@ -851,18 +1089,20 @@ def test_build_middlewares_uses_resolved_model_name_for_vision(monkeypatch):
     # verify the custom middleware is injected correctly.
     # With this test's default safety config enabled, the tail order is:
     #   ..., custom, TerminalResponseMiddleware, ModelLengthFinishReasonMiddleware,
-    #   SafetyFinishReasonMiddleware, ClarificationMiddleware, so the custom mock
-    #   sits at index [-5].
-    assert len(middlewares) > 0 and isinstance(middlewares[-5], MagicMock)
+    #   SafetyFinishReasonMiddleware, LeadAgentTurnLimitMiddleware,
+    #   ClarificationMiddleware, so the custom mock sits at index [-6].
+    assert len(middlewares) > 0 and isinstance(middlewares[-6], MagicMock)
 
     from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
 
-    assert isinstance(middlewares[-4], TerminalResponseMiddleware)
-    assert isinstance(middlewares[-3], ModelLengthFinishReasonMiddleware)
-    assert isinstance(middlewares[-2], SafetyFinishReasonMiddleware)
+    assert isinstance(middlewares[-5], TerminalResponseMiddleware)
+    assert isinstance(middlewares[-4], ModelLengthFinishReasonMiddleware)
+    assert isinstance(middlewares[-3], SafetyFinishReasonMiddleware)
+    assert isinstance(middlewares[-2], LeadAgentTurnLimitMiddleware)
     assert isinstance(middlewares[-1], ClarificationMiddleware)
 
 
@@ -1129,12 +1369,13 @@ def test_build_middlewares_injects_configured_extension_middlewares(monkeypatch)
     )
 
     middleware_types = [type(m).__name__ for m in middlewares]
-    assert middleware_types[-6:] == [
+    assert middleware_types[-7:] == [
         "ConfiguredGuardMiddleware",
         "ConfiguredAuditMiddleware",
         "TerminalResponseMiddleware",
         "ModelLengthFinishReasonMiddleware",
         "SafetyFinishReasonMiddleware",
+        "LeadAgentTurnLimitMiddleware",
         "ClarificationMiddleware",
     ]
     assert middlewares[middleware_types.index("ConfiguredGuardMiddleware") - 1] is manual_middleware
@@ -1534,7 +1775,7 @@ def test_switching_to_required_thinking_only_rejects_explicit_off(model_control_
     required = ModelConfig(name="required", model="required", use="langchain_openai:ChatOpenAI", reasoning={"thinking": "required", "on_disable_request": "reject"})
     app_config = _make_app_config([optional, required])
     agent = AgentConfig(name="dispatcher", model="optional", thinking_enabled=False)
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: agent)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda *args, **kwargs: AgentDefinition(agent))
 
     def assemble(name, **reasoning):
         config = {}
@@ -1572,7 +1813,7 @@ def test_make_lead_agent_applies_agent_model_settings(monkeypatch):
 
     import deerflow.tools as tools_module
 
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
     monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
 
@@ -1594,6 +1835,69 @@ def test_make_lead_agent_applies_agent_model_settings(monkeypatch):
     assert captured["reasoning_effort"] == "high"  # from agent config
 
 
+_OPENAI = {"use": "langchain_openai:ChatOpenAI", "model": "run-model"}
+_ANTHROPIC = {"use": "langchain_anthropic:ChatAnthropic", "model": "claude-sonnet-4-5"}
+
+
+def _assemble_with_output_cap(monkeypatch, entry, *, model_settings=None, **context):
+    """Assemble the lead agent from a config file's values, with the real model factory and middleware."""
+    import deerflow.tools as tools_module
+
+    monkeypatch.setenv("OUTPUT_CAP", "65536")
+    app_config = AppConfig.model_validate(
+        AppConfig.resolve_env_variables(
+            {
+                "models": [{"name": "run-model", "api_key": "offline-placeholder", "context_window": 128_000, **entry}],
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "summarization": {"enabled": True, "trigger": {"type": "fraction", "value": 0.8}, "max_trigger_tokens": 160_000},
+            }
+        )
+    )
+    agent_config = _make_agent_config(model_settings=model_settings, thinking_enabled=False)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    graph = lead_agent_module._make_lead_agent({"context": {"agent_name": "researcher", **context}}, app_config=app_config)
+    guard = next(item for item in graph["middleware"] if isinstance(item, ContextBudgetMiddleware))
+    summarization = next(item for item in graph["middleware"] if isinstance(item, summarization_middleware_module.DeerFlowSummarizationMiddleware))
+    return graph["model"], guard, summarization
+
+
+@pytest.mark.parametrize(
+    "entry, model_settings, requested, budget",
+    [
+        pytest.param({**_OPENAI, "max_tokens": 65_536}, None, 65_536, 62_464, id="number"),
+        pytest.param({**_OPENAI, "max_tokens": "$OUTPUT_CAP"}, None, 65_536, 62_464, id="environment"),
+        pytest.param({**_OPENAI, "max_completion_tokens": "65536"}, None, 65_536, 62_464, id="alias"),
+        pytest.param({**_OPENAI, "max_tokens": 4_096}, {"max_tokens": 65_536}, 65_536, 62_464, id="agent-raises"),
+        pytest.param({**_OPENAI, "max_tokens": 65_536}, {"max_tokens": 4_096}, 4_096, 123_904, id="agent-lowers"),
+        pytest.param({**_OPENAI, "max_tokens": 4_096, "when_thinking_disabled": {"max_tokens": 65_536}}, {"max_tokens": 1_000}, 65_536, 62_464, id="thinking-template"),
+        pytest.param(_OPENAI, None, None, 115_200, id="no-cap"),
+        pytest.param(_ANTHROPIC, {"max_tokens": 32_000}, 32_000, 96_000, id="agent-caps-anthropic"),
+        # Nobody configured the 64,000 that ChatAnthropic asks for by itself.
+        pytest.param(_ANTHROPIC, None, 64_000, 115_200, id="provider-default"),
+    ],
+)
+def test_context_budget_leaves_room_for_the_configured_output_cap(monkeypatch, entry, model_settings, requested, budget):
+    """The request guard and the summarization trigger size themselves from the cap of the run's chat model."""
+    model, guard, summarization = _assemble_with_output_cap(monkeypatch, entry, model_settings=model_settings)
+
+    payload = model._get_request_payload([HumanMessage(content="hi")])
+    assert payload.get("max_completion_tokens", payload.get("max_tokens")) == requested
+    assert guard.input_budget(model) == budget
+    assert summarization.trigger == [("fraction", 0.8), ("tokens", int(budget * 0.8))]
+    if model_settings and "when_thinking_disabled" not in entry:
+        assert summarization.model.max_tokens != model_settings["max_tokens"]  # the summary keeps the entry's own cap
+
+
+def test_bootstrap_agent_leaves_room_for_the_configured_output_cap(monkeypatch):
+    model, guard, summarization = _assemble_with_output_cap(monkeypatch, {**_OPENAI, "max_tokens": "$OUTPUT_CAP"}, is_bootstrap=True)
+
+    assert guard.input_budget(model) == 62_464
+    assert summarization.trigger == [("fraction", 0.8), ("tokens", 49_971)]
+
+
 def test_request_thinking_overrides_agent_default(monkeypatch):
     """An explicit request thinking_enabled wins over the agent's default."""
     app_config = _make_app_config([_make_model("agent-model", supports_thinking=True)])
@@ -1601,7 +1905,7 @@ def test_request_thinking_overrides_agent_default(monkeypatch):
 
     import deerflow.tools as tools_module
 
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
     monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
 
@@ -1633,7 +1937,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
     import deerflow.tools as tools_module
 
     get_available_tools = MagicMock(return_value=[])
-    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, *, user_id=None: agent_config)
+    monkeypatch.setattr(lead_agent_module, "load_agent_definition", lambda name, *, user_id=None: AgentDefinition(agent_config))
     monkeypatch.setattr(tools_module, "get_available_tools", get_available_tools)
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda config, model_name, agent_name=None, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())

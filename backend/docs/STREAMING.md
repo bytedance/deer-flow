@@ -145,8 +145,13 @@ sequenceDiagram
 - `runtime/runs/worker.py::run_agent` — 在 `asyncio.Task` 里跑 `agent.astream()`，把每个 chunk 通过 `serialize(chunk, mode=mode)` 转成 JSON，再 `bridge.publish()`。
 - `runtime/stream_bridge` — 抽象 Queue。`publish/subscribe` 解耦生产者和消费者，支持 `Last-Event-ID` 重连、心跳、多订阅者 fan-out。`stream_bridge.heartbeat_interval_seconds`（默认 15 秒）是 bridge 实例的默认心跳周期，统一作用于 Gateway SSE、`/wait` 和内部 channel watcher；显式传给 `subscribe()` 的值仍可覆盖单次订阅。Memory 和 Redis 都只保留 `queue_maxsize` 条数据事件。Memory 发布在 Condition 内再次检查捕获的 generation 是否已 retired 或 ended，只有通过检查后才分配事件 ID；cleanup 或 END 先取得锁时，已排队的迟到写入会被丢弃，不会消耗序号，也不会出现在 END 之后。`MemoryStreamBridge` 在分配事件 ID 前深拷贝发布的 payload，并在 stream Condition 外为每个订阅者返回独立深拷贝，因此生产者复用 payload 或订阅者修改数据都不会影响保留帧及重连重放；心跳与 END sentinel 保持对象身份。游标早于保留水位线时返回 `StreamGap`，不会从当前最早事件静默部分重放。Redis backend 会在写入数据或首个 END 时刷新 retained stream key TTL；启动恢复与基于 worker lease 的周期恢复共用 Gateway stream terminalization 路径：`RunManager` 先将 orphan run 持久化为 `error` 并写入显式的 `stop_reason=orphan_recovered`，随后 Gateway 发布 `END_SENTINEL` 并安排 stream cleanup。周期扫描、逐行状态写入和 Gateway callback 作为一个受监督的 single-flight 后台 task 执行；慢任务不会堆积，也不会阻塞唯一的 lease heartbeat。shutdown 优先收敛活跃 run，再处理恢复 task；尚未执行的延迟 stream cleanup 会改为立即删除。只有 runtime `yield` 前、无并发请求的启动恢复会把最新受影响 thread 标记为 error；周期恢复不做非原子的 thread 投影。普通 durable terminal status 本身仍不足以证明尾帧已发布；Redis producer 在 durable admission 前取得短租约，经 request task、worker、finalizer 转移并保留到 END。只有显式 `orphan_recovered` 或 durable terminal 加已失效的 tracked producer lease 才能在 heartbeat 上触发 END fallback；lease loss 会阻止后续 stream 写入，active 或 untracked producer 继续等待，避免截断尾帧。Redis END 通过同一个 Lua 原子完成 lease 校验、既有 END 检查和必要写入，因此重复调用、owner/recovery 竞争和 ACK 丢失重试至多追加一个 END；当 END 已位于 stream 尾部时，后续事件写入会被拒绝；旧 stream 中 END 后已有迟到数据时，仍允许继续写入数据。cleanup 后无 owner 的迟到 END 重试是成功 no-op，不会复活已删除的 stream。普通事件只做 O(1) 尾部 END 检查。`stream_bridge.legacy_end_scan_enabled` 默认 `true`：尾部不是 END 时扫描整个保留窗口，包括正常 run 的首次 END；原子 Lua 的耗时随保留条目数量和 payload 总字节数增长，期间会阻塞其他 Redis 客户端。只有全部旧 writer 停止且旧 replay buffer 已过期或清除后，才可设为 `false` 并重启所有 Gateway，使 END 检查也只看尾部。TTL 为 0 时必须显式清除旧 buffer。TTL 仍是 Redis 内存和故障安全网，不是正常的 subscriber 终止机制。
 - `stream_bridge.producer_lease_recovery_enabled` 是上述 producer-lease fallback 的 restart-required activate gate。升级时先保持 `false` 完成所有 writer 的滚动发布并排空旧 run，再在所有 Gateway 上同时设为 `true` 并重启；mixed-version 阶段不得启用。
+  当 SSE 或 `/wait` 确认运行已结束且生产者租约已失效时，Redis 在同一个 Lua 脚本中为仍保留的流补写缺失的 `END`，再删除跟踪标记。其他订阅者和重连客户端可以读完尾帧并收到同一个 `END`。这次补写保留原有的过期时间，不会重建已清理的流。
 - `app/gateway/services.py::sse_consumer` — 从 bridge 订阅，格式化为 SSE wire 帧。
 - `runtime/serialization.py::serialize` — mode-aware 序列化；`messages` mode 下 `serialize_messages_tuple` 把 `(chunk, metadata)` 转成 `[chunk.model_dump(), metadata]`。
+
+Redis 生产者把 token 级 `messages` 帧（含子图命名空间的 `messages|...`）按 run 排队，由该 run 唯一的 writer 用非事务 pipeline 批量写入（单次往返最多 256 帧），因此 Redis RTT 高于 token 间隔时图推进不再按 token 等待往返；待写队列同样以 `queue_maxsize` 为上界，队列满时 `publish` 等待反压。其余帧（`values`、`updates`、`metadata`、`error`、`custom` 等）仍同步写入，`publish` 返回即已落入 Redis 且先于它排空已排队的 token 帧，图因此不会带着写入缺口继续推进。`publish_end` 与租约释放前先排空队列；队列写失败或租约丢失会在下一次 `publish`/`publish_end` 暴露，abort 则丢弃尚未写入的队列。
+
+Redis 生产者开始停止时，当前进程立即拒绝后续事件写入和租约复用。若释放请求被取消，后续清理仍可使用原令牌重试。只要 Redis 中的 active key 仍然有效，订阅端就继续等待生产者。
 
 **`StreamBridge` 的存在价值**：当生产者（`run_agent` 任务）和消费者（HTTP 连接）在不同的 asyncio task 里运行时，需要一个可以跨 task 传递事件的中介。Queue 同时还承担断连重连的 buffer 和多订阅者的 fan-out。
 
@@ -166,7 +171,16 @@ data: {"code":"stream_replay_gap","run_id":"...","requested_event_id":"...","ear
 
 内存桥收到格式有效的重连游标时，如果对应的流已经清理，也会返回两端 ID 均为 `null` 的 `gap`，不为这次重连创建空流。对于流已清理或过期的已结束运行，Gateway 的 `GET /stream` 和 `GET /join` 在使用内存桥或 Redis 桥时都会对有效游标返回这样的 `gap`。不带游标或游标格式无效的普通观察请求仍收到 `end`。若清理恰好发生在 Gateway 检查流存在之后、订阅首次读到数据之前，Gateway 会在订阅的空闲心跳时复查，按同一规则返回 `gap` 或 `end`；生产者租约仍有效时继续等待。
 
-Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。这个检查有明确的性能代价：每轮订阅需要一个包含 `XRANGE`、`XREVRANGE`、非阻塞 `XREAD` 的事务快照；空闲时还需要单独的阻塞 `XREAD` 来唤醒。
+Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。
+
+每轮订阅在同一事务中用 Lua 校验游标，用非阻塞 `XREAD` 取回事件。脚本只返回校验所需的元数据，避免每批都把首尾事件的正文传给 Gateway。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
+
+- 若整个保留窗口能装进一批，脚本检查尾 ID 不早于游标，并返回 `XLEN` 和结束标志。由于 `XREAD` 不包含游标本身，读到全部保留事件说明游标早于首条。此时可从这批事件中直接取得首尾 ID。
+- 对更长的流，或账号不允许 `XLEN` 时，脚本用 `XRANGE` 精确查找游标。命中即确认游标仍在保留范围内。若无法确认，脚本读取实际首尾 ID，区分裁剪、未来游标和处于两个 ID 之间的合法游标。
+
+每个 bridge 首次读取时用 `EVAL` 发送脚本，之后用 `EVALSHA` 只发送脚本 ID。Redis 返回 `NOSCRIPT` 时，bridge 丢弃这次读取的结果，重新发送脚本并在同一事务内重读事件，确保边界和事件来自同一份快照。
+
+若订阅账号没有脚本权限（`NOPERM`），或服务器将 `EVAL` 或 `EVALSHA` 报为未知命令，bridge 会重试原有的 `XRANGE`、`XREVRANGE` 和 `XREAD` 事务。重试成功后，该 bridge 继续使用此方式，每批会传输完整首尾事件。订阅账号仍需具备这些读取权限，其他命令错误会正常抛出。
 
 “有效但已淘汰”和 malformed cursor 是不同策略：本契约只要求前者产生 `gap`。Redis 的 malformed ID 仍从 live tail 等待；Memory 对 malformed ID 及序号不低于水位线的未知 ID 仍采用既有的最早保留事件策略。对于序号已经低于水位线的数字格式 foreign ID，Memory 无法再校验已淘汰的 timestamp，因此保守返回 `gap`，优先保证客户端不会把不完整重放误认为完整。
 
@@ -202,6 +216,10 @@ sequenceDiagram
 ## 消费语义：delta vs cumulative
 
 LangGraph `messages` mode 给出的是 **delta**：每个 `AIMessageChunk.content` 只包含这一次新 yield 的 token，**不是**从头的累计文本。
+
+IM 渠道按消息 ID 逐段追加 `AIMessageChunk`，即使新分片以已有文本开头也会保留。例如 `"1"` 和 `"12 records"` 拼成 `"112 records"`。推理块不会进入预览或最终回复。纯空白分片保留在缓冲区中，用于后续正文的排版。
+
+没有 `values` 快照时，渠道使用累加的正文。已有快照时，只有后续收到可见正文且 Gateway 以 `end` 正常结束流，才会用新正文替换快照中的回答。取消或提前断流时保留已保存的回答。待澄清的问题和附件仍以快照为准。
 
 这个语义和 LangChain 的 `fs2 Stream` 风格一致：**上游发增量，下游负责累加**。Gateway 路径里前端 `useStream` React hook 自己维护累加器；DeerFlowClient 路径里 `chat()` 方法替调用者做累加。
 
@@ -380,6 +398,6 @@ assert "messages" in agent.stream.call_args.kwargs["stream_mode"]
 | 序列化到 wire 格式 | `packages/harness/deerflow/runtime/serialization.py` |
 | LangGraph mode 命名翻译 | `packages/harness/deerflow/runtime/stream_modes.py::to_langgraph_stream_modes`（调用点 `packages/harness/deerflow/runtime/runs/worker.py::run_agent`） |
 | 飞书渠道的增量卡片更新 | `app/channels/manager.py::_handle_streaming_chat` |
-| Channels 自带的 delta/cumulative 防御性累加 | `app/channels/manager.py::_merge_stream_text` |
+| IM 分片累加与累计文本兼容 | `app/channels/manager.py::_accumulate_stream_text`、`_merge_stream_text` |
 | Frontend useStream 支持的 mode 集合 | `frontend/src/core/api/stream-mode.ts` |
 | 核心回归测试 | `backend/tests/test_client.py::TestStream::test_messages_mode_emits_token_deltas` |

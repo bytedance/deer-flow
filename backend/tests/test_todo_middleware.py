@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import create_agent
 from langchain.agents.middleware import TodoListMiddleware
 from langchain.agents.middleware.types import ModelRequest
@@ -29,6 +30,7 @@ from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFi
 from deerflow.agents.middlewares.todo_middleware import (
     TODO_REMINDER_MESSAGE_NAME,
     TodoMiddleware,
+    _build_todo_cleared_notice,
     _build_todo_reminder,
     _format_completion_reminder,
     _format_todos,
@@ -36,6 +38,7 @@ from deerflow.agents.middlewares.todo_middleware import (
     _reminder_in_messages,
     _rendered_todo_section,
     _todos_in_messages,
+    is_todo_reminder_message,
 )
 from deerflow.agents.thread_state import ThreadState
 
@@ -139,6 +142,28 @@ class TestReminderInMessages:
     def test_false_for_human_without_name(self):
         msgs = [HumanMessage(content="todo_reminder")]
         assert _reminder_in_messages(msgs) is False
+
+    def test_predicate_rejects_other_middleware_producer_stamp(self):
+        other = HumanMessage(
+            content="other middleware context",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            additional_kwargs={
+                "hide_from_ui": True,
+                **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dynamic_context"),
+            },
+        )
+        assert is_todo_reminder_message(other) is False
+
+    def test_predicate_rejects_list_content_legacy_lookalike(self):
+        legacy = _legacy_reminder_msg("- [pending] Old task")
+        lookalike = HumanMessage(
+            id="list-lookalike",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            additional_kwargs={"hide_from_ui": True},
+            content=[{"type": "text", "text": legacy.content}],
+        )
+        assert is_todo_reminder_message(legacy) is True
+        assert is_todo_reminder_message(lookalike) is False
 
 
 class TestFormatTodos:
@@ -516,6 +541,81 @@ class TestBeforeModelLegacyAndCleared:
         assert len(msgs) == 1
         assert msgs[0].id != "user-msg-1"
         assert "Set up project" in msgs[0].content
+
+    def test_migrates_pre_2907_reminder_without_hidden_flag_in_place(self):
+        pre_2907 = _legacy_reminder_msg("- [pending] Deploy", message_id="legacy-pre-2907")
+        pre_2907 = pre_2907.model_copy(update={"additional_kwargs": {}})
+        assert is_todo_reminder_message(pre_2907) is True
+        mw = TodoMiddleware()
+        state = {
+            "messages": [HumanMessage(content="hi"), pre_2907],
+            "todos": [{"content": "Deploy", "status": "pending"}],
+        }
+        result = mw.before_model(state, _make_runtime())
+        assert result is not None
+        msgs = result["messages"]
+        assert len(msgs) == 1
+        assert msgs[0].id == "legacy-pre-2907"
+        assert _reminder_in_messages(msgs) is True
+
+    def test_human_input_response_is_not_reused_as_legacy_reminder(self):
+        caller_msg = _legacy_reminder_msg("- [pending] Old task", message_id="human-answer")
+        caller_msg = caller_msg.model_copy(
+            update={
+                "additional_kwargs": {
+                    "hide_from_ui": True,
+                    "human_input_response": {
+                        "version": 1,
+                        "kind": "human_input_response",
+                        "source": "ask_clarification",
+                        "request_id": "clarification:call-1",
+                        "response_kind": "text",
+                        "value": "Use Postgres",
+                    },
+                }
+            }
+        )
+        assert is_todo_reminder_message(caller_msg) is False
+        mw = TodoMiddleware()
+        state = {
+            "messages": [HumanMessage(content="hi"), caller_msg],
+            "todos": [{"content": "Set up project", "status": "pending"}],
+        }
+        result = mw.before_model(state, _make_runtime())
+        assert result is not None
+        msgs = result["messages"]
+        assert len(msgs) == 1
+        assert msgs[0].id != "human-answer"
+        assert "Set up project" in msgs[0].content
+
+    def test_explicit_false_hide_flag_is_not_pre_2907_reminder(self):
+        caller_msg = _legacy_reminder_msg("- [pending] Old task", message_id="visible-caller")
+        caller_msg = caller_msg.model_copy(update={"additional_kwargs": {"hide_from_ui": False}})
+        assert is_todo_reminder_message(caller_msg) is False
+        for todos in ([], [{"content": "Set up project", "status": "pending"}]):
+            mw = TodoMiddleware()
+            state = {"messages": [HumanMessage(content="hi"), caller_msg], "todos": todos}
+            result = mw.before_model(state, _make_runtime())
+            if not todos:
+                assert result is None
+            else:
+                assert result is not None
+                msgs = result["messages"]
+                assert len(msgs) == 1
+                assert msgs[0].id != "visible-caller"
+                assert "Set up project" in msgs[0].content
+
+    def test_cleared_notice_content_without_hide_flag_is_not_pre_2907_reminder(self):
+        cleared = _build_todo_cleared_notice().content.strip()
+        caller_msg = HumanMessage(
+            id="cleared-lookalike",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            content=cleared,
+        )
+        assert is_todo_reminder_message(caller_msg) is False
+        mw = TodoMiddleware()
+        state = {"messages": [HumanMessage(content="hi"), caller_msg], "todos": []}
+        assert mw.before_model(state, _make_runtime()) is None
 
     def test_injects_clear_notice_when_plan_cleared_and_write_still_visible(self):
         # Codex P2 on #8171 (follow-up): clearing the plan while the last

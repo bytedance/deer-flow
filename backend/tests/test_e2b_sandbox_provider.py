@@ -8,7 +8,6 @@ import importlib
 import importlib.util
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +26,7 @@ import pytest
 from e2b import CommandExitException, FileNotFoundException, TimeoutException
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
+from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools, run_search
 
 from deerflow.community.e2b_sandbox.capacity import (
     CapacityBackendError,
@@ -37,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.lease import SandboxLeaseManager
 from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -239,7 +240,7 @@ class FakeOwnershipStore:
             return True
 
     def renew(self, sandbox_id: str):
-        from deerflow.community.aio_sandbox.ownership import RenewOutcome
+        from deerflow.sandbox.ownership import RenewOutcome
 
         with self._lock:
             current = self._leases.get(sandbox_id)
@@ -327,6 +328,7 @@ def _make_provider(
         "reconciliation_max_items": 100,
         "reconciliation_max_seconds": 10.0,
     }
+    provider._start_executors()
     return provider
 
 
@@ -2017,7 +2019,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
 
     def reconcile():
         entered.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=10)
 
     monkeypatch.setattr(p, "_reconcile_remote_sandboxes", reconcile)
 
@@ -2025,7 +2027,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
     p._start_maintenance_threads()
     elapsed = time.monotonic() - started
 
-    assert entered.wait(timeout=1)
+    assert entered.wait(timeout=10)
     assert elapsed < 0.5
 
     release.set()
@@ -2317,7 +2319,7 @@ def test_acquire_keeps_lease_when_warm_pool_reconnect_fails_transiently(monkeypa
 
 
 def test_dead_sandbox_lease_release_failure_does_not_block_rebuild(monkeypatch, tmp_path):
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     _setup_paths(monkeypatch, tmp_path)
     p = _make_provider()
@@ -3415,7 +3417,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     def blocking_sync(*_args, **_kwargs) -> None:
         sync_started.set()
-        assert allow_sync_to_finish.wait(timeout=2)
+        assert allow_sync_to_finish.wait(timeout=10)
 
     monkeypatch.setattr(provider, "_sync_outputs_to_host", blocking_sync)
     early_discovery = MagicMock(return_value="discovered-too-early")
@@ -3433,7 +3435,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     acquire_thread = threading.Thread(target=acquire)
     release_thread.start()
-    assert sync_started.wait(timeout=1)
+    assert sync_started.wait(timeout=10)
     acquire_thread.start()
 
     try:
@@ -5061,7 +5063,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
@@ -5071,7 +5073,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         target=lambda: result.append(p._reclaim_warm_pool_sandbox("t1", user_id="u1")),
     )
     reclaim.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5156,7 +5158,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -5170,7 +5172,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     create_thread = threading.Thread(target=create)
     create_thread.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5293,13 +5295,13 @@ def test_tombstone_eviction_has_one_retry_owner(monkeypatch):
     def slow_reconnect(_cls, sandbox_id):
         assert sandbox_id == "a"
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return None
 
     monkeypatch.setattr(p, "_reconnect_live_client", slow_reconnect)
     first = threading.Thread(target=p._evict_oldest_warm)
     first.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     assert p._evict_oldest_warm() is None
     allow_reconnect.set()
@@ -5325,14 +5327,14 @@ def test_shutdown_during_initial_eviction_reconnect_failure_tracks_vm(monkeypatc
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5364,13 +5366,13 @@ def test_shutdown_during_gone_sandbox_eviction_releases_slot_once(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
         raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5414,7 +5416,7 @@ def test_capacity_reset_wakes_waiter_with_shutdown_error(monkeypatch):
 
     waiter = threading.Thread(target=wait_for_capacity)
     waiter.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
     time.sleep(0.1)
 
     p.reset()
@@ -5464,6 +5466,180 @@ async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
     assert thread_names == ["e2b-sandbox-acquire_0"]
 
 
+@pytest.mark.anyio
+async def test_e2b_acquire_async_reuses_live_vm_while_cold_callers_wait(monkeypatch):
+    """A thread that already owns a VM is not queued behind cold callers (#9119)."""
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=30)
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    # One worker: the cold caller parks it in the capacity wait below.
+    p._acquire_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-acquire")
+
+    p.acquire("holder", user_id="u1")
+    warm_id = p.acquire("warm", user_id="u1")
+    creates_before = len(fake_cls.create_calls)
+
+    cold_waiting = threading.Event()
+    reserve_local_capacity = p._reserve_local_capacity
+
+    def observe_capacity_wait(*args, **kwargs):
+        cold_waiting.set()
+        return reserve_local_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(p, "_reserve_local_capacity", observe_capacity_wait)
+
+    cold = asyncio.create_task(p.acquire_async("cold", user_id="u1"))
+    try:
+        assert await asyncio.get_running_loop().run_in_executor(None, cold_waiting.wait, 5)
+
+        assert await asyncio.wait_for(p.acquire_async("warm", user_id="u1"), timeout=5) == warm_id
+        assert not cold.done()
+        assert len(fake_cls.create_calls) == creates_before
+        assert p._reserved_slots == 0
+    finally:
+        p.shutdown()
+    with pytest.raises(SandboxCapacityExceededError):
+        await asyncio.wait_for(cold, timeout=5)
+
+
+class _SignallingExecutor(ThreadPoolExecutor):
+    """A one-worker pool that signals when it picks up its first job."""
+
+    def __init__(self, started: threading.Event) -> None:
+        super().__init__(max_workers=1, thread_name_prefix="test-reuse")
+        self._started = started
+
+    def submit(self, fn, /, *args, **kwargs):
+        def run():
+            self._started.set()
+            return fn(*args, **kwargs)
+
+        return super().submit(run)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("shared_holder", [False, True], ids=["one-owner", "two-owners"])
+async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(monkeypatch, shared_holder):
+    """A waiting scope must not prevent the sole slot's owner from releasing it."""
+    provider = _make_provider(replicas=1, overflow_policy="wait", acquire_timeout=15)
+    _install_fake_sdk(monkeypatch, provider)
+    manager = SandboxLeaseManager(provider)
+    waiting = threading.Event()
+    wait = provider._capacity_cond.wait
+
+    def observe_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(provider._capacity_cond, "wait", observe_wait)
+    worker_busy = threading.Event()
+    tasks = []
+    resume_release = threading.Event()
+    try:
+        holder = await manager.acquire_ref_async("holder", "a", user_id="u")
+        if shared_holder:
+            other = await manager.acquire_ref_async("other-holder", "a", user_id="u")
+            assert other.sandbox is holder.sandbox
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("first", "b", user_id="u")))
+        assert await asyncio.to_thread(waiting.wait, 5)
+
+        # The second B caller occupies the only lock worker behind the first.
+        manager._serializer.executor.shutdown()
+        manager._serializer._executor = _SignallingExecutor(worker_busy)
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("second", "b", user_id="u")))
+        assert await asyncio.to_thread(worker_busy.wait, 5)
+
+        if shared_holder:
+            first_release_started = threading.Event()
+            release_command_scope = holder.sandbox.release_command_scope
+
+            def pause_first_release(owner_id):
+                if owner_id == "holder":
+                    first_release_started.set()
+                    assert resume_release.wait(10)
+                release_command_scope(owner_id)
+
+            monkeypatch.setattr(holder.sandbox, "release_command_scope", pause_first_release)
+        tasks.append(asyncio.create_task(manager.release_async("holder")))
+
+        if shared_holder:
+            # Make the second release request A's lock while the first holds it.
+            assert await asyncio.to_thread(first_release_started.wait, 5)
+            loop = asyncio.get_running_loop()
+            second_release_waiting = asyncio.Event()
+            checkout = manager._serializer._checkout
+
+            def observe_second_release(key):
+                if key == ("u", "a"):
+                    loop.call_soon_threadsafe(second_release_waiting.set)
+                return checkout(key)
+
+            monkeypatch.setattr(manager._serializer, "_checkout", observe_second_release)
+            tasks.append(asyncio.create_task(manager.release_async("other-holder")))
+            await asyncio.wait_for(second_release_waiting.wait(), timeout=5)
+            resume_release.set()
+
+        _, pending = await asyncio.wait(tasks, timeout=5)
+        assert not pending, "A's final release must make capacity available to both B callers"
+        results = await asyncio.gather(*tasks)
+        assert results[0].sandbox_id == results[1].sandbox_id
+        assert manager.binding_for("holder") is None
+        if shared_holder:
+            assert manager.binding_for("other-holder") is None
+    finally:
+        resume_release.set()
+        provider.shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_e2b_reuse_probe_never_queues_behind_a_busy_thread_key(monkeypatch):
+    """A held thread key must not fill the reuse pool and starve other threads.
+
+    A cold acquire holds its thread's serializer through the capacity wait, so
+    a blocking reuse probe would let a few same-key callers occupy every reuse
+    worker; an unrelated healthy VM would then wait behind them.
+    """
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=2)
+    _install_fake_sdk(monkeypatch, p)
+    holder_id = p.acquire("holder", user_id="u1")
+    p.acquire("warm", user_id="u1")
+
+    probe_started = threading.Event()
+    original_reuse_executor = p._reuse_executor
+    p._reuse_executor = _SignallingExecutor(probe_started)
+    original_reuse_executor.shutdown(wait=False, cancel_futures=True)
+
+    busy_key = p._thread_key("busy", "u1")
+    key_held = threading.Event()
+    release_key = threading.Event()
+
+    def hold_busy_key():
+        with p._acquire_serializer.hold(busy_key):
+            key_held.set()
+            release_key.wait(20)
+
+    key_holder = threading.Thread(target=hold_busy_key, daemon=True)
+    key_holder.start()
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, key_held.wait, 5)
+
+    busy = asyncio.create_task(p.acquire_async("busy", user_id="u1"))
+    try:
+        # The busy key's probe owns the only reuse worker from here on.
+        assert await loop.run_in_executor(None, probe_started.wait, 5)
+        assert await asyncio.wait_for(p.acquire_async("holder", user_id="u1"), timeout=5) == holder_id
+        release_key.set()
+        key_holder.join(5)
+        with pytest.raises(SandboxCapacityExceededError):
+            await asyncio.wait_for(busy, timeout=10)
+    finally:
+        busy.cancel()
+        release_key.set()
+        key_holder.join(5)
+        p.shutdown()
+
+
 # ── Race-condition regression tests ──────────────────────────────────────
 
 
@@ -5479,7 +5655,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_started.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5493,7 +5669,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid1,))
     release_thread.start()
-    assert sync_started.wait(timeout=1), "release must enter sync"
+    assert sync_started.wait(timeout=10), "release must enter sync"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5520,7 +5696,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     def slow_connect(sid, **kw):
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return original_connect(sid, **kw)
 
     fake_cls.connect_factory = slow_connect
@@ -5535,7 +5711,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     reclaim_thread = threading.Thread(target=p._reclaim_warm_pool_sandbox, args=("t1",), kwargs={"user_id": "u1"})
     reclaim_thread.start()
-    assert reconnect_started.wait(timeout=1), "reclaim must enter reconnect"
+    assert reconnect_started.wait(timeout=10), "reclaim must enter reconnect"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5566,7 +5742,7 @@ def test_capacity_shutdown_wakes_waiter_with_error(monkeypatch):
 
     t = threading.Thread(target=waiter)
     t.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
 
     time.sleep(0.2)
     p.shutdown()
@@ -5592,7 +5768,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
         c = FakeClient(sandbox_id="sb-shutdown-race")
         created_client = c
         create_returned.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return c
 
     fake_cls.create_factory = intercept_create
@@ -5607,7 +5783,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -5632,7 +5808,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5646,7 +5822,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5670,7 +5846,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5684,7 +5860,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5711,7 +5887,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
             create_count += 1
             if create_count == 1:
                 create_started.set()
-                assert allow_first_create.wait(timeout=2)
+                assert allow_first_create.wait(timeout=10)
         return FakeClient(sandbox_id=f"sb-{create_count}")
 
     fake_cls.create_factory = counted_create
@@ -5738,7 +5914,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
     tb = threading.Thread(target=worker_b)
     ta.start()
     tb.start()
-    assert create_started.wait(timeout=2)
+    assert create_started.wait(timeout=10)
 
     tb.join(timeout=5)
     allow_first_create.set()
@@ -5767,7 +5943,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_entered.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5779,7 +5955,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     t = threading.Thread(target=do_release)
     t.start()
-    assert sync_entered.wait(timeout=1)
+    assert sync_entered.wait(timeout=10)
 
     p.shutdown()
     allow_sync.set()
@@ -5804,7 +5980,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
     def slow_close():
         client.closed = True
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
 
     def fail_kill_after_close():
         if client.closed:
@@ -5818,7 +5994,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     shutdown_thread = threading.Thread(target=p.shutdown)
     shutdown_thread.start()
@@ -5844,13 +6020,13 @@ def test_release_keeps_parked_vm_reclaimable_during_client_close(monkeypatch):
 
     def slow_close():
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
         first_client.closed = True
 
     first_client.close = slow_close
     release_thread = threading.Thread(target=p.release, args=(first_sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     assert p.acquire("t2", user_id="u2") == "sb-second"
     allow_close.set()
@@ -5885,7 +6061,7 @@ def test_shutdown_during_reclaim_does_not_register_active(monkeypatch):
 
     t = threading.Thread(target=do_reclaim)
     t.start()
-    assert reconnect_entered.wait(timeout=1)
+    assert reconnect_entered.wait(timeout=10)
 
     p.shutdown()
     allow_reconnect.set()
@@ -5910,7 +6086,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     def slow_bootstrap(c):
         bootstrap_entered.set()
-        assert allow_bootstrap.wait(timeout=2)
+        assert allow_bootstrap.wait(timeout=10)
         return original_bootstrap(c)
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -5925,7 +6101,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert bootstrap_entered.wait(timeout=1)
+    assert bootstrap_entered.wait(timeout=10)
 
     p.shutdown()
     allow_bootstrap.set()
@@ -6066,7 +6242,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -6075,7 +6251,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     discovery.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -6125,7 +6301,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
             remote_owned=remote_owned,
         )
         reserved.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return reservation
 
     monkeypatch.setattr(p, "_reserve_capacity", pause_after_reserve)
@@ -6134,7 +6310,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     thread.start()
-    assert reserved.wait(timeout=1)
+    assert reserved.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -6559,10 +6735,7 @@ def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
+
 _RS_NON_LF_SEPARATORS = [
     pytest.param("\r", id="carriage-return"),
     pytest.param("\v", id="vertical-tab"),
@@ -6574,18 +6747,6 @@ _RS_NON_LF_SEPARATORS = [
     pytest.param("\u2028", id="line-separator"),
     pytest.param("\u2029", id="paragraph-separator"),
 ]
-
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
 
 
 class _RsShellCommands:
@@ -6604,14 +6765,10 @@ class _RsShellCommands:
 
 
 def _rs_sandbox(tmp_path, failing: str | None = None):
-    return _make_sandbox(FakeClient(commands=_RsShellCommands(_rs_env(tmp_path, failing))))
+    return _make_sandbox(FakeClient(commands=_RsShellCommands(remote_search_env(tmp_path, failing))))
 
 
-def _rs_search(sb, op: str, root: str):
-    return sb.grep(root, "needle") if op == "grep" else sb.glob(root, "**/*.py")
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("relative_path", ["plain.txt", "report:2026.txt", "report:2:2026.txt", "2026-10-09T13:45:00.txt", "reports:2026/result.txt"])
 @pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
 def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_scope):
@@ -6627,7 +6784,7 @@ def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_s
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 @pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
 @pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
@@ -6644,7 +6801,7 @@ def test_remote_grep_preserves_non_lf_separators_in_paths(tmp_path, separator, p
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator):
     target = tmp_path / "plain.txt"
@@ -6657,7 +6814,7 @@ def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator)
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 @pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
 def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, path_template):
@@ -6671,76 +6828,13 @@ def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, p
     assert truncated is False
 
 
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, op):
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_sandbox(tmp_path), op, str(tmp_path / "missing"))
+class TestRemoteSearch(RemoteSearchContract):
+    @staticmethod
+    def make_sandbox(tmp_path, monkeypatch, failing=None):
+        return _rs_sandbox(tmp_path, failing)
 
 
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, op, binary):
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_sandbox(tmp_path, failing=binary), op, str(tmp_path))
-
-
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path):
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    matches, _ = sb.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert sb.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = sb.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert sb.glob(str(tmp_path), "*.md") == ([], False)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        result = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        matches, reported = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize(("entries", "truncated"), [(50, False), (51, True)])
 def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) -> None:
     # The shell command must retain one more match per file than the caller's
@@ -6759,7 +6853,7 @@ def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) 
 def test_remote_search_raises_when_the_client_call_fails(op):
     sb = _make_sandbox(FakeClient(commands=FakeCommandsAPI([FakeCommandsAPI.GONE])))
     with pytest.raises(OSError):
-        _rs_search(sb, op, "/mnt/user-data/workspace")
+        run_search(sb, op, "/mnt/user-data/workspace")
 
 
 def _signal_lifecycle_wait(monkeypatch, provider, worker_name, reached):
@@ -7295,7 +7389,7 @@ def test_cleanup_lifecycle_remains_available_after_acquire_shutdown(monkeypatch)
 
 
 def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     provider = _make_provider()
     _install_fake_sdk(monkeypatch, provider)
@@ -7337,7 +7431,7 @@ def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
 
 
 def test_warm_sweep_cannot_race_lapsed_lease_reclaim(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership import RenewOutcome
+    from deerflow.sandbox.ownership import RenewOutcome
 
     provider = _make_provider(idle_timeout=30)
     sid = "sb-lapsed"

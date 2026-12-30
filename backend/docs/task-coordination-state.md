@@ -60,8 +60,11 @@ changed settings returns HTTP 409.
 The response includes the task, its assignment (agent and thread), and the
 latest execution. After the task has admitted a Run, replaying the same create
 request returns the saved task view and its current `authorization_required`
-value, even if the Worker grant has expired. Read the same view with
-`GET /api/coordination/tasks/{task_id}`.
+value, even if the Worker grant has expired or the project is archived. Read the
+same view with `GET /api/coordination/tasks/{task_id}`. Project assignment on a
+new task requires an active project. Background tasks inherit the parent
+conversation's project. If it becomes unavailable before creation, dispatch
+fails without saving a task. A retry after deletion sees the unassigned parent.
 
 A signed-in caller with `runs:read` can find their top-level tasks with
 `GET /api/coordination/tasks`. Filter by `status` or `project_id`, and page
@@ -87,7 +90,23 @@ after task closure or grant expiry.
 This applies to the task input and managed Run input endpoints. New inputs need
 a valid Worker grant. A text message sent to the worker thread uses the same
 queue. Streaming and wait callers observe the run that consumes their message.
-An interrupted graph requires an explicit resume command.
+To answer a pause from a task card, send `POST /api/coordination/tasks/{task_id}/resume`
+with `request_id`, `value`, and `expected_execution_id` from the displayed
+`execution.id`. The optional `expected_interrupt_id` accepts the pending
+interrupt ID, clarification request ID, or tool approval request ID. A stale
+pause returns HTTP 409. Retrying an accepted reply with the same request ID,
+pause and value returns the current task view, even after the worker advances.
+
+In the parent conversation, a worker update and `get_background_task` include
+`pending_input.reply_to_execution_id` for a text clarification. Pass that ID
+to `send_task_followup` with the user's answer. A `waiting_for_clarification`
+checkpoint takes that answer before queued revisions. Omitting the ID queues
+a revision. Forms, approvals and other interrupts remain in the worker.
+
+Older `waiting_for_input` executions with `pause_kind: clarification` consume
+the next inbox entry as the answer. Once input is queued, another reply
+cannot jump ahead of it. Refresh the worker to see the current question.
+Retrying an accepted reply with the same ID and content does not queue it twice.
 
 The task owner can poll `GET /api/coordination/tasks/{task_id}/inputs`
 to read the inbox in sequence order. Pass the last seen `sequence` as
@@ -100,19 +119,38 @@ when the task has closed to further work.
 The Gateway freezes each turn before admission. The SQL transaction that
 creates the native run locks the task tree, verifies the execution epoch,
 and records the run ID. A follow-up that arrives during a turn advances
-the input sequence. When that run stops, the worker continues on its own
-thread with the outstanding inputs. Each task has one assignee per epoch.
-Workers can use the agent's allowed subagents for local delegation. Background
-batches can run local work. A batch cannot schedule an independent follow-up
-run on a managed thread; the task owns the next turn.
+the input sequence. When that run completes, the worker continues on its own
+thread with the outstanding inputs. If admission failed before a Run was
+created, reopening the task sends the undelivered messages before the new
+follow-up. Each task has one assignee per epoch.
+Workers can use the agent's allowed subagents for local delegation.
+The Gateway verifies the assignment before identifying the run as a managed
+worker. Managed workers cannot start background batches or other persistent
+workers.
 
 `POST /api/coordination/tasks/{task_id}/cancel` accepts `expected_revision`.
-It fences the owned subtree before requesting run and native batch
-cancellation. If confirmation takes longer than five seconds after the
-fence is committed, the response is HTTP 202 with status `cancelling`.
-The Gateway continues confirming in the background and publishes
-`cancelled` once the runs have stopped and batch cancellation is requested.
-Poll `GET /api/coordination/tasks/{task_id}` for the status.
+The caller's own run authority must still hold `runs:read` and `runs:cancel`
+when the request arrives; a caller that lacks them is rejected before anything
+is written. For coordination tasks, the in-conversation `cancel_background_task`
+tool is held to the same live check. The cancellation fences the owned subtree
+before requesting run and native batch cancellation. If confirmation takes
+longer than five seconds after the fence is committed, the response is HTTP 202
+with status `cancelling`. The Gateway continues confirming in the background
+and publishes `cancelled` once the runs have stopped and batch cancellation is
+requested. A permission withdrawn after the check leaves the task `cancelling`
+only if a remaining run or native batch operation needs that permission; it
+then stays `cancelling` until the permission is restored and recovery or a
+later authorized cancellation completes it. A fenced task with no active runs
+or batches still finishes. Poll
+`GET /api/coordination/tasks/{task_id}` for the status.
+
+To refresh `expected_revision`, read `task.revision` from
+`GET /api/coordination/tasks/{task_id}` or from the matching entry in
+`GET /api/threads/{thread_id}/coordination-tasks`. Each request reads the
+task revision and execution state from one database snapshot.
+`GET /api/coordination/tasks` returns summaries without either field.
+The task can still change after the read. If cancellation returns HTTP 409,
+fetch the task again before deciding whether to retry.
 
 A completed task links to the producing run's messages. For presented output
 files, the Gateway stores the captured bytes with their SHA-256 hashes and
@@ -132,8 +170,9 @@ deliveries produced by that execution.
 
 ## Authorization and restart recovery
 
-Dispatch saves a task-scoped grant alongside the first Worker assignment. The
-grant expires after 24 hours. Both the minted deadline and every expiry check
+Dispatch commits the task, grant, first Worker assignment and frozen turn in
+one transaction. Recovery can admit the turn if the Gateway stops after that
+commit. The grant expires after 24 hours. Both the minted deadline and every expiry check
 use the database clock, because one Gateway dispatches the task while any
 instance may admit its next Run or recover it after a restart; comparing host
 clocks would let a lagging instance extend a grant and a fast one hide a live
@@ -149,11 +188,39 @@ IM commands and delivery are covered by a later stage of
 
 On startup and periodically, the Gateway reconciles open tasks with grants.
 It observes live Runs, records results from committed terminal Run evidence,
-and retries frozen admissions with their original idempotency key. A Run
-interrupted by Gateway shutdown can continue from a pending checkpoint written
-by that Run. When the checkpoint is missing, the Gateway settles the execution
-from the Run's durable outcome. Pending approvals still require an
-explicit response. Recovery also continues work already fenced for cancellation.
+and retries frozen admissions with their original idempotency key.
+
+After shutdown or orphan recovery, the Gateway retries an ordinary worker
+message turn only when the database confirms its Run never started. The retry
+sends the frozen messages first, followed by queued inputs in sequence order.
+Input receipts follow the replacement Run. Until it is admitted the inputs
+are pending. Starting the Run atomically clears eligibility for this retry. A started
+worker can continue from its own pending checkpoint. Without a safe
+continuation, the task fails and queued inputs remain unadmitted. The thread
+input list reports these as `not_applied` so the chat stops polling. Recovery
+finishes outstanding cancellations without replaying the cancelled work.
+
+Pending approvals still require an explicit response. If the original Run
+acknowledged a reply that failed before graph entry, the recovered checkpoint
+offers only rejection. An unsupported decision leaves the pause intact.
+Recovery follows the original approval through title generation and history
+backfills, even if the head changes between reads. An earlier text answer
+in the same task does not count as a tool decision. On rejection, the worker
+retains its title and the cached run durations and message attribution.
+
+A background worker's update is linked to its parent Run in the admission
+transaction. At startup the Gateway checks that the update still belongs to
+that Run, the latest worker execution and the same parent conversation. It
+consumes the update as the Run starts, or interrupts an obsolete Run without
+invoking the parent agent. Recovery can admit a new attempt after a failure
+or Gateway shutdown before that transition, while the update is current and the
+previous attempt is still the latest Run on the parent conversation. A live
+attempt holds its place. User cancellation and the delivery transition both
+retire the update.
+
+While an interrupt reply awaits Run admission, the Gateway defers any
+undelivered pause update. Admission retires that update. If the reply rolls
+back, recovery can deliver the original question to the parent.
 
 The task view reports `authorization_required` when an open task lacks a
 valid grant or its current permissions no longer cover the work. Recovery

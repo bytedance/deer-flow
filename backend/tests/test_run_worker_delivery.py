@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Interrupt, interrupt
 
@@ -648,6 +648,7 @@ async def test_truncated_snapshots_limit_output_delivery_verification(tmp_path, 
             if terminal_outcome == "error":
                 raise RuntimeError("Agent failed after producing output")
             if terminal_outcome == "cancelled":
+                record.abort_event.set()
                 raise asyncio.CancelledError
             yield {"messages": [AIMessage(content="Created the output.")]}
 
@@ -1334,11 +1335,12 @@ async def test_delivery_event_emitted_when_cancelled_waiting_for_prior_finalizat
     run_manager.update_run_completion = AsyncMock(wraps=run_manager.update_run_completion)
     record = await run_manager.create("thread-1")
     store = MemoryRunEventStore()
-    monkeypatch.setattr(
-        run_manager,
-        "wait_for_prior_finalizing",
-        AsyncMock(side_effect=asyncio.CancelledError()),
-    )
+
+    async def cancel_waiting(*args, **kwargs):
+        record.abort_event.set()
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(run_manager, "wait_for_prior_finalizing", cancel_waiting)
 
     def unexpected_agent_factory(**kwargs):
         raise AssertionError("agent must not be built after preflight cancellation")
@@ -1359,6 +1361,77 @@ async def test_delivery_event_emitted_when_cancelled_waiting_for_prior_finalizat
     fetched = await run_manager.get(record.run_id)
     assert fetched.status == RunStatus.interrupted
     run_manager.update_run_completion.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_cancelled_child_task_is_a_run_error_not_an_interrupt():
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = _RecordingBridge()
+    store = MemoryRunEventStore()
+
+    class Agent:
+        async def astream(self, *args, **kwargs):
+            # Two visible chunks of one message reach the client before the
+            # cancelled child ends the run.
+            yield ("messages", (AIMessageChunk(id="msg-1", content="partial "), {}))
+            yield ("messages", (AIMessageChunk(id="msg-1", content="answer"), {}))
+            child = asyncio.create_task(asyncio.sleep(60))
+            child.cancel()
+            await child
+            yield ("values", {"messages": []})
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=store),
+        agent_factory=lambda *, config: Agent(),
+        graph_input={},
+        config={},
+        stream_modes=["messages-tuple", "values"],
+    )
+
+    events = [name for name, _ in bridge.events]
+    assert record.status == RunStatus.error
+    assert record.error
+    assert events.count("error") == 1
+    assert events[-1] == "end"
+
+    # The error outcome must not drop already-streamed text from the journal:
+    # it is persisted as a failed partial, not as an interrupted response.
+    journal_events = await store.list_events("thread-1", record.run_id)
+    partial = [e for e in journal_events if e["event_type"] == "llm.ai.response"]
+    assert len(partial) == 1
+    assert partial[0]["content"]["content"] == "partial answer"
+    assert partial[0]["metadata"]["partial"] is True
+    assert partial[0]["metadata"]["failed"] is True
+    assert partial[0]["metadata"]["interrupted"] is False
+
+
+@pytest.mark.anyio
+async def test_subagent_flush_preserves_host_cancellation_signal():
+    """flush() drains cancelling() to zero; the signal must survive for run_agent."""
+    from deerflow.runtime.runs.worker import _SubagentEventBuffer
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingStore:
+        async def put_batch(self, batch):
+            started.set()
+            await release.wait()
+
+    buffer = _SubagentEventBuffer(BlockingStore(), "thread-1", "run-1")
+    buffer._pending = [{"thread_id": "thread-1", "run_id": "run-1", "event_type": "subagent.end"}]
+    flush_task = asyncio.create_task(buffer.flush())
+    await started.wait()
+    flush_task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await flush_task
+    assert buffer.host_cancellation_seen is True
 
 
 @pytest.mark.anyio
@@ -1669,7 +1742,8 @@ async def test_approval_pause_bypasses_terminal_goal_delivery_and_batch_completi
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["full", "delta"])
-async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode):
+@pytest.mark.parametrize("stream_mode", ["values", "updates"])
+async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode, stream_mode):
     from langgraph.checkpoint.memory import InMemorySaver
 
     from deerflow.agents.thread_state import ThreadState
@@ -1718,7 +1792,48 @@ async def test_disabled_hitl_does_not_materialize_pending_approval_snapshot(mode
         agent_factory=lambda *, config: graph,
         graph_input={"messages": [HumanMessage(content="Finish normally")]},
         config={"configurable": {"thread_id": record.thread_id}},
+        stream_modes=[stream_mode],
     )
 
     assert record.status == RunStatus.success
     assert graph.post_stream_running_snapshots == 0
+
+
+@pytest.mark.anyio
+async def test_delivery_failure_run_end_mirrors_the_error_status(monkeypatch):
+    """A run failed by delivery verification reports that status on ``run.end``.
+
+    Run-row writers must not read a successful terminal frame on a failed run.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    store = MemoryRunEventStore()
+    monkeypatch.setattr(
+        "deerflow.runtime.runs.worker._produced_output_paths",
+        AsyncMock(return_value=["/mnt/user-data/outputs/report.md"]),
+    )
+
+    async def prepare_continuation(**kwargs):
+        kwargs["verdict_callback"]({"continuation_count": 1}, {"satisfied": True}, None)
+        return None
+
+    monkeypatch.setattr("deerflow.runtime.runs.worker._prepare_goal_continuation_input", prepare_continuation)
+
+    class ProseOnlyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            yield {"messages": [AIMessage(content="SESSION SUMMARY")]}
+
+    await run_agent(
+        _make_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=store),
+        agent_factory=lambda *, config: ProseOnlyAgent(),
+        graph_input={},
+        config={},
+    )
+
+    assert record.status == RunStatus.error
+    ends = await store.list_events("thread-1", record.run_id, event_types=["run.end"])
+    assert len(ends) == 1
+    assert ends[0]["metadata"]["status"] == "error"

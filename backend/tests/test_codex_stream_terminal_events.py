@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
 
+from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+from deerflow.config.app_config import AppConfig, LlmCallConfig
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models import openai_codex_provider as provider
 from deerflow.models.credential_loader import CodexCliCredential
 
@@ -67,6 +72,32 @@ def serve_events(monkeypatch):
 
 def message_item(text: str) -> dict:
     return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+
+
+def refusal_item(text: str) -> dict:
+    return {"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "refusal", "refusal": text}]}
+
+
+def completed_refusal_events(text: str, recover_streamed_output: bool) -> list[dict]:
+    item = refusal_item(text)
+    response = {
+        "id": "resp-refusal",
+        "status": "completed",
+        "model": "gpt-5.4",
+        "output": [] if recover_streamed_output else [item],
+        "usage": {"input_tokens": 4, "output_tokens": 3, "total_tokens": 7},
+    }
+    events = [{"type": "response.output_item.done", "output_index": 0, "item": item}] if recover_streamed_output else []
+    return [*events, {"type": "response.completed", "response": response}]
+
+
+def _error_middleware():
+    return LLMErrorHandlingMiddleware(
+        app_config=AppConfig(
+            sandbox=SandboxConfig(use="test"),
+            llm_call=LlmCallConfig(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1),
+        )
+    )
 
 
 @pytest.mark.parametrize("recover_streamed_output", [False, True])
@@ -282,3 +313,94 @@ def test_completed_response_usage_mapping_preserves_counts(model, serve_events, 
     assert result.response_metadata["token_usage"] == {"prompt_tokens": tokens, "completion_tokens": tokens, "total_tokens": 2 * tokens}
     assert stream.closed
     assert not stream.read_past_events
+
+
+REFUSAL_TEXT = "I cannot help with that request."
+
+
+@pytest.mark.parametrize("recover_streamed_output", [False, True])
+def test_completed_refusal_preserves_visible_explanation(model, serve_events, recover_streamed_output):
+    stream, requests = serve_events(
+        completed_refusal_events(REFUSAL_TEXT, recover_streamed_output),
+        tail_error=httpx.ReadTimeout("Connection stayed open after refusal"),
+    )
+
+    result = model.invoke([HumanMessage(content="Hello")])
+
+    assert result.content == REFUSAL_TEXT
+    assert result.additional_kwargs == {"refusal": REFUSAL_TEXT}
+    assert result.response_metadata["finish_reason"] == "refusal"
+    assert result.usage_metadata == {"input_tokens": 4, "output_tokens": 3, "total_tokens": 7}
+    assert result.tool_calls == []
+    assert len(requests) == 1
+    assert stream.closed
+    assert not stream.read_past_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover_streamed_output", [False, True])
+async def test_async_completed_refusal_preserves_visible_explanation(model, serve_events, recover_streamed_output):
+    stream, requests = serve_events(
+        completed_refusal_events(REFUSAL_TEXT, recover_streamed_output),
+        tail_error=httpx.ReadTimeout("Connection stayed open after refusal"),
+    )
+
+    result = await model.ainvoke([HumanMessage(content="Hello")])
+
+    assert result.content == REFUSAL_TEXT
+    assert result.additional_kwargs == {"refusal": REFUSAL_TEXT}
+    assert result.response_metadata["finish_reason"] == "refusal"
+    assert result.usage_metadata == {"input_tokens": 4, "output_tokens": 3, "total_tokens": 7}
+    assert result.tool_calls == []
+    assert len(requests) == 1
+    assert stream.closed
+    assert not stream.read_past_events
+
+
+@pytest.mark.parametrize("recover_streamed_output", [False, True])
+def test_completed_refusal_is_not_retried_by_error_middleware(model, serve_events, recover_streamed_output):
+    stream, requests = serve_events(completed_refusal_events(REFUSAL_TEXT, recover_streamed_output))
+    middleware = _error_middleware()
+
+    result = middleware.wrap_model_call(SimpleNamespace(), lambda _request: model.invoke([HumanMessage(content="Hello")]))
+
+    assert result.content == REFUSAL_TEXT
+    assert result.additional_kwargs["refusal"] == REFUSAL_TEXT
+    assert "deerflow_error_fallback" not in result.additional_kwargs
+    assert len(requests) == 1
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover_streamed_output", [False, True])
+async def test_async_completed_refusal_is_not_retried_by_error_middleware(model, serve_events, recover_streamed_output):
+    stream, requests = serve_events(completed_refusal_events(REFUSAL_TEXT, recover_streamed_output))
+    middleware = _error_middleware()
+
+    async def handler(_request):
+        return await model.ainvoke([HumanMessage(content="Hello")])
+
+    result = await middleware.awrap_model_call(SimpleNamespace(), handler)
+
+    assert result.content == REFUSAL_TEXT
+    assert result.additional_kwargs["refusal"] == REFUSAL_TEXT
+    assert "deerflow_error_fallback" not in result.additional_kwargs
+    assert len(requests) == 1
+    assert stream.closed
+
+
+def test_agent_turn_preserves_completed_codex_refusal(model, serve_events):
+    stream, requests = serve_events(completed_refusal_events(REFUSAL_TEXT, recover_streamed_output=False))
+    agent = create_agent(model=model, tools=[], middleware=[_error_middleware()], context_schema=dict)
+
+    state = agent.invoke(
+        {"messages": [HumanMessage(content="Hello")]},
+        context={"thread_id": "refusal-thread", "run_id": "refusal-run"},
+    )
+
+    final_message = state["messages"][-1]
+    assert final_message.content == REFUSAL_TEXT
+    assert final_message.additional_kwargs["refusal"] == REFUSAL_TEXT
+    assert "deerflow_error_fallback" not in final_message.additional_kwargs
+    assert len(requests) == 1
+    assert stream.closed

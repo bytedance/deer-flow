@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
@@ -26,6 +28,7 @@ from deerflow.sandbox.skill_view import (
 from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.status_contract import (
     SUBAGENT_ERROR_KEY,
     SUBAGENT_MODEL_NAME_KEY,
@@ -361,6 +364,67 @@ async def _no_sleep(_: float) -> None:
 class _DummyScheduledTask:
     def add_done_callback(self, _callback):
         return None
+
+
+def test_task_tool_rejects_more_acceptance_criteria_than_the_bound():
+    """A checklist past the documented bound must be rejected, not truncated.
+
+    ``normalize_acceptance_criteria`` cuts the list down to
+    ``MAX_ACCEPTANCE_CRITERIA`` entries without a signal, so the tool has to
+    refuse the delegation and let the model shorten or split it.
+    """
+    result = _run_task_tool(
+        runtime=None,
+        description="too many criteria",
+        prompt="do work",
+        subagent_type="general-purpose",
+        tool_call_id="tc-many",
+        acceptance_criteria=["c"] * (MAX_ACCEPTANCE_CRITERIA + 1),
+    )
+
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert f"at most {MAX_ACCEPTANCE_CRITERIA} are allowed" in message.content
+
+
+def test_task_tool_rejects_an_acceptance_criterion_longer_than_the_bound():
+    result = _run_task_tool(
+        runtime=None,
+        description="criterion too long",
+        prompt="do work",
+        subagent_type="general-purpose",
+        tool_call_id="tc-long",
+        acceptance_criteria=["x" * (MAX_CRITERION_CHARS + 1)],
+    )
+
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert f"limited to {MAX_CRITERION_CHARS} characters" in message.content
+
+
+def test_task_tool_accepts_the_exact_acceptance_criteria_bound(monkeypatch):
+    """The boundary itself must pass: the bound is a bound, not a limit the
+    model can never reach.
+
+    The delegation still fails on the unknown subagent, which proves the
+    checklist was not what stopped it.
+    """
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: None)
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+
+    result = _run_task_tool(
+        runtime=None,
+        description="at the bound",
+        prompt="do work",
+        subagent_type="general-purpose",
+        tool_call_id="tc-bound",
+        acceptance_criteria=["x" * MAX_CRITERION_CHARS] * MAX_ACCEPTANCE_CRITERIA,
+    )
+
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert "acceptance_criteria" not in message.content
+    assert "Unknown subagent type" in message.content
 
 
 def test_task_tool_returns_error_for_unknown_subagent(monkeypatch):
@@ -762,6 +826,7 @@ def test_task_tool_installs_and_closes_narrow_middleware_recorder(monkeypatch):
     proxy = kwargs["loop_detection_recorder"]
     assert kwargs["tool_promotion_recorder"] is proxy
     assert kwargs["tool_progress_recorder"] is proxy
+    assert kwargs["guardrail_recorder"] is proxy
     assert proxy.is_closed is True
     proxy.record_middleware(tag="loop_detection", name="LoopDetectionMiddleware", hook="after_model", action="warn", changes={})
     journal.record_middleware.assert_not_called()
@@ -1305,7 +1370,7 @@ def test_task_tool_emits_running_and_completed_events(monkeypatch):
     # by SubagentExecutor and injected as conversation items (Codex pattern).
     assert captured["executor_kwargs"]["config"].system_prompt == "Base system prompt"
 
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True, mcp_user_id="test-user-autouse")
+    get_available_tools.assert_called_once_with(app_config=None, model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True, mcp_user_id="test-user-autouse")
 
     event_types = [e["type"] for e in events]
     assert event_types == ["task_started", "task_running", "task_running", "task_completed"]
@@ -1316,6 +1381,55 @@ def test_task_tool_emits_running_and_completed_events(monkeypatch):
     assert events[0]["description"] == "collect diagnostics"
     assert events[0]["model_name"] == "ark-model"
     assert events[-1]["result"] == "all done"
+    assert all("dispatch_message_id" not in event for event in events)
+
+
+@pytest.mark.anyio
+async def test_task_events_keep_the_dispatch_message_when_a_run_reuses_call_id(monkeypatch):
+    class ScriptedModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    class Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        def execute_async(self, prompt, task_id):
+            assert task_id == "call_0"
+            return prompt
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: _make_subagent_config())
+    monkeypatch.setattr(
+        task_tool_module,
+        "get_background_task_result",
+        lambda prompt: _make_result(FakeSubagentStatus.COMPLETED, ai_messages=[{"type": "ai", "content": prompt}], result="done"),
+    )
+    monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda _: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+    dispatches = [
+        AIMessage(
+            content="",
+            id=f"dispatch-{job}",
+            tool_calls=[{"name": "task", "id": "call_0", "args": {"prompt": job, "subagent_type": "general-purpose"}}],
+        )
+        for job in ("first", "second")
+    ]
+    graph = create_agent(model=ScriptedModel(messages=iter([*dispatches, AIMessage(content="done")])), tools=[task_tool_module.task_tool])
+    events = [
+        event
+        async for event in graph.astream(
+            {"messages": [HumanMessage("run both jobs")]},
+            config={"metadata": {"model_name": "test-model"}},
+            context={"thread_id": "thread-1", "run_id": "run-1"},
+            stream_mode="custom",
+        )
+        if event["type"].startswith("task_")
+    ]
+    lifecycle = ["task_started", "task_running", "task_completed"]
+    assert [(event["type"], event["task_id"], event.get("dispatch_message_id")) for event in events] == [(event_type, "call_0", dispatch.id) for dispatch in dispatches for event_type in lifecycle]
+    assert [event["message"]["content"] for event in events if event["type"] == "task_running"] == ["first", "second"]
 
 
 def test_task_tool_emits_cumulative_usage_on_running_event(monkeypatch):
@@ -1545,7 +1659,9 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
     # The key assertion: groups should be propagated from parent metadata
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, mcp_user_id="alice", **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {}))
+    get_available_tools.assert_called_once_with(
+        app_config=None, model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, mcp_user_id="alice", **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {})
+    )
 
 
 def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
@@ -1595,6 +1711,7 @@ def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     get_available_tools.assert_called_once_with(
+        app_config=None,
         model_name="vision-subagent-model",
         groups=None,
         subagent_enabled=False,
@@ -1738,7 +1855,7 @@ def test_task_tool_no_tool_groups_passes_none(monkeypatch):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: ok"
     # No tool_groups in metadata → groups=None (default behavior preserved)
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False, mcp_user_id="test-user-autouse")
+    get_available_tools.assert_called_once_with(app_config=None, model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False, mcp_user_id="test-user-autouse")
 
 
 def test_task_tool_runtime_none_passes_groups_none(monkeypatch):
@@ -2977,6 +3094,7 @@ def test_deferred_final_usage_reported_on_parent_loop_with_real_recorder(monkeyp
     monkeypatch.setattr(task_tool_module, "aemit_custom_event", fail_on_status_emit)
     monkeypatch.setattr(task_tool_module, "request_cancel_background_task", lambda execution_id_arg: cancel_calls.append(execution_id_arg))
     monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda execution_id_arg: cleanup_calls.append(execution_id_arg))
+    monkeypatch.setattr(task_tool_module, "_UNEXPECTED_EXIT_GRACE_SECONDS", 0.2)
     monkeypatch.setattr(task_tool_module, "run_on_isolated_subagent_loop", transport_to_persistent_loop)
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
 
@@ -3809,13 +3927,13 @@ def test_terminal_events_include_usage(monkeypatch, status, expected_type):
     }
 
 
-def test_terminal_event_usage_none_when_no_records(monkeypatch):
-    """Terminal event has usage=None when token_usage_records is empty."""
+@pytest.mark.parametrize("records", [[], [{"count_call": 1, "usage_missing": 1, "total_tokens": 0}]])
+def test_terminal_event_omits_usage_without_measured_tokens(monkeypatch, records):
     config = _make_subagent_config()
     runtime = _make_runtime()
     events = []
 
-    result = _make_result(FakeSubagentStatus.COMPLETED, result="done", token_usage_records=[])
+    result = _make_result(FakeSubagentStatus.COMPLETED, result="done", token_usage_records=records)
 
     monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
     monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
@@ -3826,7 +3944,7 @@ def test_terminal_event_usage_none_when_no_records(monkeypatch):
     monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda _: None)
     monkeypatch.setattr("deerflow.tools.get_available_tools", MagicMock(return_value=[]))
 
-    _run_task_tool(
+    command = _run_task_tool(
         runtime=runtime,
         description="test",
         prompt="do work",
@@ -3837,6 +3955,7 @@ def test_terminal_event_usage_none_when_no_records(monkeypatch):
     completed = [e for e in events if e["type"] == "task_completed"]
     assert len(completed) == 1
     assert completed[0]["usage"] is None
+    assert SUBAGENT_TOKEN_USAGE_KEY not in _task_tool_message(command).additional_kwargs
 
 
 @pytest.mark.asyncio
@@ -4343,7 +4462,7 @@ def test_preflight_rejects_unknown_context_mode(monkeypatch):
 
 
 def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: False)
+    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda config=None: False)
 
     config, error = _preflight(subagent_type="bash")
 
@@ -4353,7 +4472,7 @@ def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):
 
 def test_preflight_allows_bash_when_host_bash_is_enabled(monkeypatch):
     resolved = _make_subagent_config(name="bash")
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: True)
+    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda config=None: True)
     monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **kwargs: ["bash"])
     monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: resolved)
 

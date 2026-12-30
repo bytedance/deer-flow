@@ -106,6 +106,15 @@ def _tm(content: str = "ok", name: str = "tool", tool_call_id: str = "tc-1") -> 
     return ToolMessage(content=content, name=name, tool_call_id=tool_call_id)
 
 
+def _fallback_config() -> ToolOutputConfig:
+    return ToolOutputConfig(
+        externalize_min_chars=50,
+        fallback_max_chars=200,
+        fallback_head_chars=80,
+        fallback_tail_chars=40,
+    )
+
+
 def _pytest_like_output(exit_line: str = "Exit Code: 1") -> str:
     """Pytest-shaped bash output in the default 12k–20k budget window."""
     return "============================= test session starts =============================\n" + ("collected 12 items\n" + "." * 12 + "\n") * 500 + f"12 passed in 1.23s\n{exit_line}"
@@ -140,8 +149,21 @@ class TestMessageText:
     def test_list_of_text_dicts(self):
         assert _message_text([{"text": "x"}, {"text": "y"}]) == "x\ny"
 
+    def test_input_text_blocks_are_rendered(self):
+        assert _message_text([{"type": "input_text", "text": "done"}]) == "done"
+        assert _message_text([{"type": "input_text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
+
     def test_list_with_image_returns_none(self):
         assert _message_text([{"type": "image", "data": "..."}]) is None
+
+    @pytest.mark.parametrize("block_type", ["output_text", "text-plain"])
+    def test_provider_text_blocks_are_counted_in_message_text(self, block_type):
+        long_block = {"type": block_type, "text": "x" * 100}
+        short_block = {"type": block_type, "text": "done"}
+        assert _message_text([long_block]) == "x" * 100
+        assert _message_text([short_block]) == "done"
+        assert _message_text([{"type": "text", "text": "y" * 100}, short_block]) == "y" * 100 + "\ndone"
+        assert _message_text([short_block, short_block]) == "done\ndone"
 
     def test_empty_list(self):
         assert _message_text([]) is None
@@ -198,6 +220,33 @@ class TestStructuredJsonMindIEBudget:
         assert "x" * 10_000 not in visible
         assert message.content[0]["json"] == payload
 
+    def test_mixed_json_and_captioned_image_externalizes_without_losing_media(self, tmp_path):
+        payload = {"rows": ["x" * 10_000], "answer": "TAIL_SENTINEL"}
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,BINARY_SENTINEL"},
+            "text": "caption",
+        }
+        message = ToolMessage(
+            content=[{"type": "json", "json": payload}, image],
+            name="query_rows",
+            tool_call_id="call_rows_caption",
+        )
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=100, preview_head_chars=20, preview_tail_chars=10))
+
+        result = middleware.wrap_tool_call(_make_request(tool_name="query_rows", outputs_path=str(tmp_path)), lambda _: message)
+
+        assert result is not message
+        assert isinstance(result.content, list)
+        assert image in result.content
+        texts = [part["text"] for part in result.content if isinstance(part, dict) and part.get("type") == "text"]
+        assert len(texts) == 1
+        assert "Full query_rows output saved to" in texts[0]
+        assert "caption" not in texts[0]
+        assert "BINARY_SENTINEL" not in texts[0]
+        assert "x" * 10_000 not in texts[0]
+        assert message.content[0]["json"] == payload
+
     @pytest.mark.anyio
     async def test_mixed_json_media_history_is_budgeted_before_mindie(self):
         from deerflow.models.mindie_provider import _fix_messages
@@ -246,6 +295,216 @@ class TestStructuredJsonMindIEBudget:
 
         assert result is message
         assert payload in _fix_messages([result])[0].content
+
+
+def _budget_query_rows(content: list, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> ToolMessage:
+    """Run the repeated ``query_rows`` tool-call budget setup."""
+    message = ToolMessage(content=content, name="query_rows", tool_call_id="call_rows")
+    return ToolOutputBudgetMiddleware(config=config or ToolOutputConfig()).wrap_tool_call(_make_request(tool_name="query_rows", tool_call_id="call_rows", outputs_path=outputs_path), lambda _: message)
+
+
+def _provider_request_payload(content: list, model, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> tuple[ToolMessage, dict]:
+    """Budget *content* as a tool result, then serialize the model-facing request.
+
+    The budgeted message is what state keeps; the payload dict is what the
+    OpenAI adapter would send after ``ModelContentCompatibilityMiddleware``.
+    """
+    from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
+
+    budgeted = _budget_query_rows(content, outputs_path, config=config)
+    history = [HumanMessage(content="Query the rows"), AIMessage(content="", tool_calls=[{"name": "query_rows", "args": {}, "id": "call_rows"}]), budgeted]
+    request = ModelRequest(model=model, messages=history, system_message=None, tool_choice=None, tools=[], response_format=None, state={"messages": history}, runtime=SimpleNamespace(), model_settings={})
+    seen: list[ModelRequest] = []
+    ModelContentCompatibilityMiddleware(supports_vision=True).wrap_model_call(request, lambda prepared: seen.append(prepared) or AIMessage(content="ok"))
+    return budgeted, model._get_request_payload(seen[0].messages)
+
+
+def _openai_model(api: str):
+    from langchain_openai import ChatOpenAI
+
+    return ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", use_responses_api=api == "responses")
+
+
+def _extract_openai_tool_parts(payload: dict, api: str) -> tuple[list[dict], list[dict]]:
+    """Return ``(image_parts, text_parts)`` emitted for the tool turn."""
+    if api == "responses":
+        (output,) = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"]
+        parts = output if isinstance(output, list) else [{"type": "input_text", "text": output}]
+        images = [p for p in parts if isinstance(p, dict) and p.get("type") == "input_image"]
+        texts = [p for p in parts if isinstance(p, dict) and p.get("type") == "input_text"]
+        return images, texts
+    tool_and_after = payload["messages"][2:]
+    images = [p for m in tool_and_after if isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+    texts = [p for m in tool_and_after if isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict) and p.get("type") == "text"]
+    texts.extend({"type": "text", "text": m["content"]} for m in tool_and_after if isinstance(m.get("content"), str))
+    return images, texts
+
+
+_OVERSIZED_JSON = {"type": "json", "json": {"rows": ["x" * 40_000], "answer": "TAIL_SENTINEL"}}
+
+
+@pytest.mark.parametrize("storage", [False, True], ids=["fallback", "externalized"])
+@pytest.mark.parametrize("api", ["chat-completions", "responses"])
+class TestProviderRequestBudget:
+    """Budgeted tool results must serialize through the provider adapters."""
+
+    def test_captioned_source_image_keeps_image_and_caption_in_openai_request(self, api, storage, tmp_path):
+        image = {"type": "image", "source": {"type": "url", "url": "https://example.com/chart.png"}, "text": "CAPTION_SENTINEL"}
+
+        budgeted, payload = _provider_request_payload([_OVERSIZED_JSON, image], _openai_model(api), str(tmp_path) if storage else None)
+        images, texts = _extract_openai_tool_parts(payload, api)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert image in budgeted.content
+        if api == "responses":
+            assert any(part.get("image_url") == "https://example.com/chart.png" for part in images)
+        else:
+            assert any(part.get("image_url", {}).get("url") == "https://example.com/chart.png" for part in images)
+        assert any(part.get("text") == "CAPTION_SENTINEL" for part in texts)
+        assert "x" * 30_000 not in serialized
+        assert ("Full query_rows output saved to" in serialized) is storage
+
+    def test_oversized_plaintext_document_is_budgeted_for_openai(self, api, storage, tmp_path):
+        document = {"type": "text-plain", "text": "y" * 40_000, "mime_type": "text/plain"}
+
+        budgeted, payload = _provider_request_payload([document], _openai_model(api), str(tmp_path) if storage else None)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert budgeted.content[0]["type"] == "text-plain"
+        assert budgeted.content[0]["mime_type"] == "text/plain"
+        assert "y" * 30_000 not in serialized
+        assert "text-plain" not in serialized
+        assert ("Full query_rows output saved to" in serialized) is storage
+
+    def test_short_plaintext_document_next_to_oversized_json_reaches_openai(self, api, storage, tmp_path):
+        document = {"type": "text-plain", "text": "SHORT_DOC_SENTINEL", "mime_type": "text/plain"}
+
+        budgeted, payload = _provider_request_payload([_OVERSIZED_JSON, document], _openai_model(api), str(tmp_path) if storage else None)
+        _, texts = _extract_openai_tool_parts(payload, api)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert document in budgeted.content
+        assert any(part.get("text") == "SHORT_DOC_SENTINEL" for part in texts)
+        assert "x" * 30_000 not in serialized
+        assert "text-plain" not in serialized
+
+    def test_sub_trigger_text_plus_plaintext_document_triggers_externalization(self, api, storage, tmp_path):
+        # 11k text + 10k text-plain = 21k (> 12k externalize trigger, <= 30k fallback).
+        doc = {"type": "text-plain", "text": "d" * 10_000, "mime_type": "text/plain", "title": "notes"}
+        budgeted, payload = _provider_request_payload([{"type": "text", "text": "t" * 11_000}, doc], _openai_model(api), str(tmp_path) if storage else None)
+        serialized = json.dumps(payload, ensure_ascii=False)
+
+        assert "text-plain" not in serialized
+        if storage:
+            assert "Full query_rows output saved to" in serialized
+            assert "t" * 11_000 not in serialized
+            assert budgeted.content[0]["type"] == "text-plain"
+            assert budgeted.content[0]["title"] == "notes"
+        else:
+            assert len(serialized) < 30_000
+
+
+def _codex_function_output(content: list, outputs_path: str | None, *, config: ToolOutputConfig | None = None) -> tuple[ToolMessage, str]:
+    from unittest.mock import patch
+
+    from deerflow.models.credential_loader import CodexCliCredential
+
+    with patch("deerflow.models.openai_codex_provider.load_codex_cli_credential", return_value=CodexCliCredential(access_token="tok-test", account_id="acc-test")):
+        from deerflow.models.openai_codex_provider import CodexChatModel
+
+        model = CodexChatModel(model="gpt-5.4", reasoning_effort="medium")
+    budgeted = _budget_query_rows(content, outputs_path, config=config)
+    _, items = model._convert_messages([budgeted])
+    (output,) = [item["output"] for item in items if item.get("type") == "function_call_output"]
+    return budgeted, output
+
+
+@pytest.mark.parametrize("storage", [False, True], ids=["fallback", "externalized"])
+class TestCodexOutputTextBudget:
+    """Codex flattens ``output_text`` into the tool result, so it is model-visible text."""
+
+    def test_standalone_output_text_is_budgeted(self, storage, tmp_path):
+        block = {"type": "output_text", "text": "z" * 40_000, "annotations": []}
+
+        budgeted, output = _codex_function_output([block], str(tmp_path) if storage else None)
+
+        assert len(output) < 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert budgeted.content[0]["type"] == "output_text"
+        assert budgeted.content[0]["annotations"] == []
+        if storage:
+            (saved,) = (tmp_path / ToolOutputConfig().storage_subdir).iterdir()
+            assert saved.read_text(encoding="utf-8") == "z" * 40_000
+
+    def test_short_output_text_does_not_exempt_oversized_text(self, storage, tmp_path):
+        short = {"type": "output_text", "text": "DONE_SENTINEL"}
+
+        budgeted, output = _codex_function_output([{"type": "text", "text": "z" * 40_000}, short], str(tmp_path) if storage else None)
+
+        assert len(output) < 30_000
+        assert "DONE_SENTINEL" in output
+        assert short in budgeted.content
+        assert ("Full query_rows output saved to" in output) is storage
+
+    def test_many_sub_trigger_output_text_blocks_cannot_bypass_budget(self, storage, tmp_path):
+        # Each block (10k) is below the 12k externalize trigger, but 10 blocks total 100k.
+        blocks = [{"type": "output_text", "text": f"{i}" * 10_000} for i in range(10)]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
+
+        assert len(output) <= 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert len(budgeted.content) == 1
+        assert budgeted.content[0]["type"] == "output_text"
+        if storage:
+            (saved,) = (tmp_path / ToolOutputConfig().storage_subdir).iterdir()
+            assert len(saved.read_text(encoding="utf-8")) == 100_009
+
+    def test_sub_trigger_text_plus_output_text_cannot_bypass_fallback(self, storage, tmp_path):
+        # 29k ordinary text + 5k output_text = 34k (> 30k fallback limit).
+        blocks = [{"type": "text", "text": "a" * 29_000}, {"type": "output_text", "text": "b" * 5_000, "annotations": [{"id": 1}]}]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
+
+        assert len(output) <= 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert budgeted.content[0]["type"] == "output_text"
+        assert budgeted.content[0]["annotations"] == [{"id": 1}]
+
+    def test_oversized_text_plus_large_kept_output_text_cannot_exceed_fallback(self, storage, tmp_path):
+        # Even when externalization is disabled, 40k text + 25k output_text must stay <= 30k.
+        config = ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=30_000)
+        blocks = [{"type": "text", "text": "a" * 40_000}, {"type": "output_text", "text": "b" * 25_000, "annotations": [{"id": "big"}]}]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None, config=config)
+
+        assert len(output) <= 30_000
+        assert budgeted.content[0]["annotations"] == [{"id": "big"}]
+
+    def test_multiple_oversized_carriers_preserve_all_metadata(self, storage, tmp_path):
+        blocks = [
+            {"type": "output_text", "text": "a" * 40_000, "annotations": [{"id": 1}]},
+            {"type": "output_text", "text": "b" * 40_000, "annotations": [{"id": 2}]},
+        ]
+
+        budgeted, output = _codex_function_output(blocks, str(tmp_path) if storage else None)
+
+        assert len(output) <= 30_000
+        assert ("Full query_rows output saved to" in output) is storage
+        assert [b["annotations"] for b in budgeted.content] == [[{"id": 1}], [{"id": 2}]]
+        assert budgeted.content[1]["text"] == ""
+
+
+def test_needs_budget_externalize_only_counts_aggregated_provider_blocks():
+    config = ToolOutputConfig(externalize_min_chars=50_000, fallback_max_chars=30_000)
+    # Two 30k output_text blocks total 60k (> 50k externalize threshold).
+    msg = ToolMessage(
+        content=[{"type": "output_text", "text": "a" * 30_000}, {"type": "output_text", "text": "b" * 30_000}],
+        name="tool",
+        tool_call_id="tc-agg",
+    )
+    assert _needs_budget(msg, config, externalize_only=True) is True
+    assert _needs_budget(msg, config, externalize_only=False) is True
 
 
 class TestSnapToLineBoundary:
@@ -387,6 +646,132 @@ class TestExternalizePathTraversal:
         assert path is None
 
 
+_needs_symlinks = pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs privileges on Windows")
+
+
+_needs_search_only_dir_handle = pytest.mark.skipif(
+    os.name == "nt" or not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or os.geteuid() == 0,
+    reason="needs POSIX permission bits, O_PATH or O_SEARCH, and a non-root user",
+)
+
+
+def _swap_storage_dir_for_link(storage: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+    moved = storage.rename(storage.with_name("moved-by-sandbox"))
+    storage.symlink_to(target)
+    return moved
+
+
+def _swap_in_link_after_open(monkeypatch, target: pathlib.Path) -> list[pathlib.Path]:
+    """Replace the storage dir with a link right after the Gateway opened it."""
+    from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+    real_open = mod._StorageDir.open
+    moved: list[pathlib.Path] = []
+
+    def open_then_swap(path: str, *, create: bool):
+        storage = real_open(path, create=create)
+        if not moved:
+            moved.append(_swap_storage_dir_for_link(pathlib.Path(path), target))
+        return storage
+
+    monkeypatch.setattr(mod._StorageDir, "open", staticmethod(open_then_swap))
+    return moved
+
+
+@_needs_symlinks
+class TestExternalizeStorageLinks:
+    """A mounted sandbox can replace outputs/.tool-results with a link to any host path."""
+
+    @staticmethod
+    def _thread_outputs(tmp_path: pathlib.Path, thread: str) -> pathlib.Path:
+        outputs = tmp_path / "threads" / thread / "user-data" / "outputs"
+        outputs.mkdir(parents=True)
+        return outputs
+
+    @pytest.mark.parametrize("link_kind", ["absolute", "relative-to-another-thread"])
+    def test_linked_storage_dir_is_not_followed(self, tmp_path, link_kind):
+        outputs = self._thread_outputs(tmp_path, "t1")
+        target = tmp_path / "host-dir" if link_kind == "absolute" else self._thread_outputs(tmp_path, "t2")
+        target.mkdir(exist_ok=True)
+        (outputs / ".tool-results").symlink_to(target if link_kind == "absolute" else "../../../t2/user-data/outputs")
+
+        path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+
+        assert path is None
+        assert list(target.iterdir()) == []
+
+    def test_linked_outputs_dir_is_not_followed(self, tmp_path):
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        outputs = tmp_path / "outputs"
+        outputs.symlink_to(target)
+
+        path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+
+        assert path is None
+        assert list(target.iterdir()) == []
+
+    def test_link_swapped_in_after_the_check_is_not_followed(self, tmp_path, monkeypatch):
+        outputs = self._thread_outputs(tmp_path, "t1")
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        moved = _swap_in_link_after_open(monkeypatch, target)
+
+        path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+
+        # The write stays in the directory that was opened, wherever it now is.
+        assert path is not None
+        assert list(target.iterdir()) == []
+        assert (moved[0] / path.rsplit("/", 1)[1]).read_text(encoding="utf-8") == "sandbox output"
+
+    @pytest.mark.parametrize("linked", ["storage-dir", "outputs-dir", "outputs-junction"])
+    def test_path_fallback_refuses_links(self, tmp_path, monkeypatch, linked):
+        """Without dir_fd support (Windows), links and junctions are refused by path."""
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        monkeypatch.setattr(mod, "_STORAGE_DIR_FD", False)
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        outputs = tmp_path / "outputs"
+        if linked == "outputs-dir":
+            outputs.symlink_to(target)
+        else:
+            outputs.mkdir()
+        if linked == "storage-dir":
+            (outputs / ".tool-results").symlink_to(target)
+        real_isjunction = os.path.isjunction
+        if linked == "outputs-junction":
+            monkeypatch.setattr(os.path, "isjunction", lambda path: os.fspath(path) == str(outputs) or real_isjunction(path))
+
+        assert _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results") is None
+        # Nothing is created through the link, not even the storage directory.
+        assert list(target.rglob("*")) == []
+        if linked == "outputs-junction":
+            assert list(outputs.iterdir()) == []
+
+        if linked == "outputs-dir":
+            outputs.unlink()
+            outputs.mkdir()
+        elif linked == "storage-dir":
+            (outputs / ".tool-results").unlink()
+        else:
+            monkeypatch.setattr(os.path, "isjunction", real_isjunction)
+        path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+        assert path is not None
+        assert (outputs / ".tool-results" / path.rsplit("/", 1)[1]).read_text(encoding="utf-8") == "sandbox output"
+
+    @_needs_search_only_dir_handle
+    def test_outputs_dir_without_list_permission_still_persists(self, tmp_path):
+        outputs = self._thread_outputs(tmp_path, "t1")
+        outputs.chmod(0o300)
+        try:
+            path = _externalize("sandbox output", tool_name="bash", tool_call_id="call-1", outputs_path=str(outputs), storage_subdir=".tool-results")
+        finally:
+            outputs.chmod(0o700)
+        assert path is not None
+        assert (outputs / ".tool-results" / path.rsplit("/", 1)[1]).read_text(encoding="utf-8") == "sandbox output"
+
+
 class TestStorageSubdirConfig:
     """storage_subdir must be a single path segment.
 
@@ -446,6 +831,21 @@ class TestNeedsBudget:
         config = ToolOutputConfig(externalize_min_chars=10)
         msg = ToolMessage(content=[{"type": "image", "data": "x" * 100}], name="tool", tool_call_id="tc-1")
         assert _needs_budget(msg, config) is False
+
+    def test_input_text_blocks_need_budget(self):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        standalone = ToolMessage(
+            content=[{"type": "input_text", "text": "x" * 100}],
+            name="tool",
+            tool_call_id="tc-1",
+        )
+        mixed = ToolMessage(
+            content=[{"type": "text", "text": "x" * 100}, {"type": "input_text", "text": "done"}],
+            name="tool",
+            tool_call_id="tc-2",
+        )
+        assert _needs_budget(standalone, config) is True
+        assert _needs_budget(mixed, config) is True
 
     def test_structured_json_output_needs_budget(self):
         config = ToolOutputConfig(externalize_min_chars=50)
@@ -1079,6 +1479,42 @@ class TestWrapToolCallExternalize:
             with open(os.path.join(storage_dir, files[0]), encoding="utf-8") as f:
                 assert f.read() == content
 
+    def test_mixed_text_and_input_text_externalizes_both_into_the_output_file(self, tmp_path):
+        config = ToolOutputConfig(externalize_min_chars=50, preview_head_chars=20, preview_tail_chars=10)
+        mw = ToolOutputBudgetMiddleware(config=config)
+        text = "TEXT_SENTINEL" + "x" * 500
+        msg = ToolMessage(
+            content=[{"type": "text", "text": text}, {"type": "input_text", "text": "INPUT_SENTINEL"}],
+            name="custom_tool",
+            tool_call_id="tc-1",
+        )
+        req = _make_request(tool_name="custom_tool", outputs_path=str(tmp_path))
+
+        result = mw.wrap_tool_call(req, lambda _: msg)
+
+        assert isinstance(result, ToolMessage)
+        assert result is not msg
+        assert isinstance(result.content, str)
+        assert "Full custom_tool output saved to" in result.content
+        storage_dir = tmp_path / config.storage_subdir
+        files = os.listdir(storage_dir)
+        assert len(files) == 1
+        assert (storage_dir / files[0]).read_text(encoding="utf-8") == text + "\nINPUT_SENTINEL"
+
+    @_needs_symlinks
+    def test_linked_storage_dir_keeps_the_output_inline(self, tmp_path):
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        outputs = tmp_path / "outputs"
+        outputs.mkdir()
+        (outputs / ".tool-results").symlink_to(target)
+        mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=100, preview_head_chars=50, preview_tail_chars=30))
+
+        result = mw.wrap_tool_call(_make_request(outputs_path=str(outputs)), lambda _: _tm("x" * 500, name="remote_executor"))
+
+        assert "saved to" not in result.content
+        assert list(target.iterdir()) == []
+
     def test_identical_outputs_record_the_same_source_digest(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=100))
@@ -1173,12 +1609,7 @@ class TestToolOutputBlobPersistence:
                 raise BlobWriteError("backend detail")
 
         monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: FailingStore())
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         result = ToolOutputBudgetMiddleware(config=config).wrap_tool_call(
             _make_request(outputs_path=str(tmp_path)),
             lambda _: _tm("x" * 500, name="remote_executor"),
@@ -1285,12 +1716,7 @@ class TestToolOutputBlobPersistence:
 
 class TestWrapToolCallFallback:
     def test_fallback_when_no_outputs_path(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         content = "x" * 500
         msg = _tm(content, name="mcp_tool")
@@ -1305,12 +1731,7 @@ class TestWrapToolCallFallback:
         assert len(result.content) < len(content)
 
     def test_fallback_when_disk_write_fails(self):
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         content = "x" * 500
         msg = _tm(content, name="tool")
@@ -1326,12 +1747,7 @@ class TestWrapToolCallFallback:
         # Review feedback on #6208: the MindIE adapter serializes {"type": "json"}
         # blocks to text, so a large structured result must hit the budget here,
         # not sail through to provider normalization at full size.
-        config = ToolOutputConfig(
-            externalize_min_chars=50,
-            fallback_max_chars=200,
-            fallback_head_chars=80,
-            fallback_tail_chars=40,
-        )
+        config = _fallback_config()
         mw = ToolOutputBudgetMiddleware(config=config)
         msg = ToolMessage(
             content=[{"type": "json", "json": {"rows": ["x" * 500]}}],
@@ -1346,6 +1762,26 @@ class TestWrapToolCallFallback:
         assert result is not msg
         assert isinstance(result.content, str)
         assert "omitted from query_rows output" in result.content
+        assert len(result.content) <= 200
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param([{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}], id="mixed"),
+            pytest.param([{"type": "input_text", "text": "x" * 500}], id="standalone"),
+        ],
+    )
+    def test_input_text_falls_back_to_truncation(self, content):
+        mw = ToolOutputBudgetMiddleware(config=_fallback_config())
+        msg = ToolMessage(content=content, name="custom_tool", tool_call_id="tc-1")
+        req = _make_request(outputs_path=None)
+
+        result = mw.wrap_tool_call(req, lambda _: msg)
+
+        assert isinstance(result, ToolMessage)
+        assert result is not msg
+        assert isinstance(result.content, str)
+        assert "omitted from custom_tool output" in result.content
         assert len(result.content) <= 200
 
 
@@ -1443,6 +1879,45 @@ class TestWrapToolCallCommand:
         command = Command(update={"key": "value"})
         result = mw.wrap_tool_call(_make_request(), lambda _: command)
         assert result is command
+
+    def test_command_with_captioned_image_is_unchanged(self, tmp_path):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        mw = ToolOutputBudgetMiddleware(config=config)
+        tool_msg = ToolMessage(
+            content=[
+                {"type": "text", "text": "x" * 100},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+            ],
+            name="present_files",
+            tool_call_id="tc-cmd-mix",
+        )
+        command = Command(update={"messages": [tool_msg]})
+        req = _make_request(tool_name="present_files", outputs_path=str(tmp_path))
+
+        result = mw.wrap_tool_call(req, lambda _: command)
+
+        assert result is command
+        assert not (tmp_path / config.storage_subdir).exists()
+
+    def test_command_with_text_and_input_text_is_budgeted(self):
+        config = _fallback_config()
+        mw = ToolOutputBudgetMiddleware(config=config)
+        tool_msg = ToolMessage(
+            content=[{"type": "text", "text": "x" * 500}, {"type": "input_text", "text": "done"}],
+            name="present_files",
+            tool_call_id="tc-cmd-input-text",
+        )
+        command = Command(update={"messages": [tool_msg]})
+        req = _make_request(tool_name="present_files")
+
+        result = mw.wrap_tool_call(req, lambda _: command)
+
+        assert isinstance(result, Command)
+        assert result is not command
+        new_msg = result.update["messages"][0]
+        assert isinstance(new_msg.content, str)
+        assert "omitted from present_files output" in new_msg.content
+        assert len(new_msg.content) <= 200
 
 
 class TestWrapToolCallEdgeCases:
@@ -1589,6 +2064,41 @@ class TestMCPContentAndArtifact:
         result = mw.wrap_tool_call(req, lambda _: msg)
 
         assert result is msg
+
+    @pytest.mark.parametrize(
+        ("standalone_block", "mixed_block"),
+        [
+            pytest.param(
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "x" * 100},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+                id="captioned-image",
+            ),
+            pytest.param(
+                {"type": "reasoning", "text": "x" * 100},
+                {"type": "reasoning", "text": "short"},
+                id="reasoning",
+            ),
+            pytest.param(
+                {"type": "unknown_block", "text": "x" * 100},
+                {"type": "unknown_block", "text": "short"},
+                id="unknown",
+            ),
+        ],
+    )
+    def test_non_text_blocks_with_text_field_are_retained_and_skipped(self, standalone_block, mixed_block, tmp_path):
+        config = ToolOutputConfig(externalize_min_chars=10)
+        mw = ToolOutputBudgetMiddleware(config=config)
+        standalone = ToolMessage(content=[standalone_block], name="mcp_tool", tool_call_id="tc-standalone")
+        mixed_content = [{"type": "text", "text": "x" * 100}, mixed_block]
+        mixed = ToolMessage(content=mixed_content, name="mcp_tool", tool_call_id="tc-mix-text")
+        req = _make_request(tool_name="mcp_tool", outputs_path=str(tmp_path))
+
+        assert _message_text([standalone_block]) is None
+        assert _message_text(mixed_content) is None
+        assert _needs_budget(standalone, config) is False
+        assert _needs_budget(mixed, config) is False
+        assert mw.wrap_tool_call(req, lambda _: mixed) is mixed
+        assert not (tmp_path / config.storage_subdir).exists()
 
     def test_small_text_blocks_pass_through(self):
         config = ToolOutputConfig(externalize_min_chars=1000)
@@ -1815,6 +2325,203 @@ class TestToolOutputBlobRestore:
 
         assert reads == [ref]
 
+    @_needs_symlinks
+    @pytest.mark.parametrize("linked", ["storage-dir", "outputs-dir", "swapped-after-check", "output-file"])
+    def test_restore_does_not_follow_sandbox_links(self, monkeypatch, tmp_path, linked):
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        data = b"restored output"
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        outputs = tmp_path / "outputs"
+        if linked == "outputs-dir":
+            outputs.symlink_to(target)
+        else:
+            outputs.mkdir()
+        if linked == "storage-dir":
+            (outputs / ".tool-results").symlink_to(target)
+        if linked == "output-file":
+            # Even a host file with the expected bytes is not taken as the output.
+            host_copy = tmp_path / "host-copy"
+            host_copy.write_bytes(data)
+            (outputs / ".tool-results").mkdir()
+            (outputs / ".tool-results" / "remote_executor-tc-1.txt").symlink_to(host_copy)
+        moved = _swap_in_link_after_open(monkeypatch, target) if linked == "swapped-after-check" else []
+        request, _ = self._request(outputs, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore())
+
+        ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+
+        assert list(target.rglob("*")) == []
+        if moved:
+            assert (moved[0] / "remote_executor-tc-1.txt").read_bytes() == data
+        if linked == "output-file":
+            # The link itself is replaced; its target is never written.
+            restored = outputs / ".tool-results" / "remote_executor-tc-1.txt"
+            assert not restored.is_symlink()
+            assert restored.read_bytes() == data
+
+    @_needs_symlinks
+    @pytest.mark.parametrize("store", ["fails", "returns-other-bytes", "succeeds"])
+    def test_restore_stays_in_the_inspected_directory(self, monkeypatch, tmp_path, store):
+        """A link swapped in while the blob is read redirects neither cleanup nor the write."""
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        data = b"restored output"
+        storage = tmp_path / "outputs" / ".tool-results"
+        storage.mkdir(parents=True)
+        (storage / "remote_executor-tc-1.txt").write_bytes(b"stale output")
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        victim = target / "remote_executor-tc-1.txt"
+        victim.write_bytes(b"host file")
+        request, _ = self._request(tmp_path / "outputs", data)
+        moved: list[pathlib.Path] = []
+
+        class SwappingStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                moved.append(_swap_storage_dir_for_link(storage, target))
+                if store == "fails":
+                    raise BlobReadError("unavailable")
+                return data if store == "succeeds" else b"other bytes"
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SwappingStore())
+
+        ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+
+        assert victim.read_bytes() == b"host file"
+        assert sorted(p.name for p in target.iterdir()) == ["remote_executor-tc-1.txt"]
+        restored = moved[0] / "remote_executor-tc-1.txt"
+        if store == "succeeds":
+            assert restored.read_bytes() == data
+        else:
+            assert not restored.exists()
+
+    @_needs_symlinks
+    @pytest.mark.parametrize("linked", ["outputs-dir", "outputs-junction", "storage-dir", "output-file"])
+    def test_restore_path_fallback_refuses_links(self, monkeypatch, tmp_path, linked):
+        """Without dir_fd support (Windows), recovery refuses links and junctions by path."""
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        monkeypatch.setattr(mod, "_STORAGE_DIR_FD", False)
+        data = b"restored output"
+        target = tmp_path / "host-dir"
+        target.mkdir()
+        victim = target / "remote_executor-tc-1.txt"
+        victim.write_bytes(b"host file")
+        outputs = tmp_path / "outputs"
+        if linked == "outputs-dir":
+            outputs.symlink_to(target)
+        else:
+            (outputs / ".tool-results").mkdir(parents=True)
+        if linked == "outputs-junction":
+            real_isjunction = os.path.isjunction
+            monkeypatch.setattr(os.path, "isjunction", lambda path: os.fspath(path) == str(outputs) or real_isjunction(path))
+        if linked == "storage-dir":
+            (outputs / ".tool-results").rmdir()
+            (outputs / ".tool-results").symlink_to(target)
+        if linked == "output-file":
+            # Even a host file with the expected bytes is not taken as the output.
+            host_copy = tmp_path / "host-copy"
+            host_copy.write_bytes(data)
+            (outputs / ".tool-results" / "remote_executor-tc-1.txt").symlink_to(host_copy)
+        request, _ = self._request(outputs, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore())
+
+        ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+
+        assert victim.read_bytes() == b"host file"
+        assert sorted(p.name for p in target.iterdir()) == ["remote_executor-tc-1.txt"]
+        if linked == "output-file":
+            # The link itself is replaced; its target is never written.
+            restored = outputs / ".tool-results" / "remote_executor-tc-1.txt"
+            assert not restored.is_symlink()
+            assert restored.read_bytes() == data
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes required")
+    @pytest.mark.parametrize("data", [b"restored output", b""], ids=["output", "empty-output"])
+    @pytest.mark.parametrize("store", ["succeeds", "disabled"])
+    @pytest.mark.parametrize("dir_fd", [True, False], ids=["dir-fd", "path-fallback"])
+    def test_restore_replaces_a_planted_fifo_without_waiting_on_it(self, monkeypatch, tmp_path, dir_fd, store, data):
+        """The output name is learnable; a named pipe there must not block recovery.
+
+        An empty pipe reads like an empty output, so only the file type keeps
+        it from being taken as the restored result.
+        """
+        import threading
+
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        if not dir_fd:
+            monkeypatch.setattr(mod, "_STORAGE_DIR_FD", False)
+        storage = tmp_path / ".tool-results"
+        storage.mkdir()
+        planted = storage / "remote_executor-tc-1.txt"
+        os.mkfifo(planted)
+        request, _ = self._request(tmp_path, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore() if store == "succeeds" else None)
+        outcome: list[BaseException | None] = []
+
+        def recover() -> None:
+            try:
+                ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+                outcome.append(None)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=recover, daemon=True)
+        worker.start()
+        worker.join(10)
+        if worker.is_alive():
+            # Open the write end so the blocked reader returns and the thread ends.
+            with contextlib.suppress(OSError):
+                os.close(os.open(planted, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(5)
+            pytest.fail("recovery blocked opening a named pipe at the output name")
+        assert outcome == [None]
+        if store == "succeeds":
+            assert planted.is_file() and planted.read_bytes() == data
+        else:
+            # Without a blob store the pipe is discarded as a mismatched output.
+            assert not os.path.lexists(planted)
+
+    @_needs_search_only_dir_handle
+    def test_restore_into_outputs_dir_without_list_permission(self, monkeypatch, tmp_path):
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        data = b"restored output"
+        outputs = tmp_path / "outputs"
+        outputs.mkdir()
+        request, _ = self._request(outputs, data)
+
+        class SharedStore:
+            def get_bytes(self, requested: BlobRef) -> bytes:
+                return data
+
+        monkeypatch.setattr(mod, "get_blob_store_if_enabled", lambda: SharedStore())
+        outputs.chmod(0o300)
+        try:
+            ToolOutputBudgetMiddleware().wrap_model_call(request, lambda prepared: [])
+        finally:
+            outputs.chmod(0o700)
+
+        assert (outputs / ".tool-results" / "remote_executor-tc-1.txt").read_bytes() == data
+
     def test_digest_matching_local_file_avoids_blob_store(self, monkeypatch, tmp_path):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 
@@ -1961,6 +2668,21 @@ class TestPatchModelMessages:
         assert result is not None
         assert isinstance(result[0].content, str)
         assert "omitted" in result[0].content
+
+    def test_mixed_text_and_captioned_image_history_is_unchanged(self):
+        config = ToolOutputConfig(fallback_max_chars=50, fallback_head_chars=20, fallback_tail_chars=10)
+        messages = [
+            ToolMessage(
+                content=[
+                    {"type": "text", "text": "x" * 100},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}, "text": "caption"},
+                ],
+                name="tool",
+                tool_call_id="tc-1",
+            )
+        ]
+
+        assert _patch_model_messages(messages, config) is None
 
 
 # ===========================================================================

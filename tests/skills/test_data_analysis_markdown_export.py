@@ -105,6 +105,20 @@ def test_text_exports_write_nested_values_and_null_as_text(tmp_path, extension):
     assert cells == NESTED_TEXT
 
 
+def test_console_table_keeps_multiline_headers_and_values_on_one_line():
+    analysis = runpy.run_path(str(SCRIPT))
+    with duckdb.connect() as con:
+        sql = "SELECT 'a\rb\nc\r\nd' AS \"order\nnotes\", 42 AS id"
+        result = analysis["action_query"](con, sql, {})
+    assert result.splitlines() == [
+        r"order\nnotes | id",
+        "-------------+---",
+        r"a\rb\nc\r\nd | 42",
+        "",
+        "(1 rows)",
+    ]
+
+
 def test_console_table_writes_nested_values_as_text(capsys):
     analysis = runpy.run_path(str(SCRIPT))
     with duckdb.connect() as con:

@@ -10,17 +10,15 @@ directories + the legacy shared layout) and the ``db`` backend (the shared
 The dispatcher calls :func:`build_github_agent_registry` once per webhook
 delivery. We avoid re-loading every agent on each call via a small cache keyed
 on the store's :meth:`~deerflow.persistence.agents.base.AgentStore.signature`
-change token: the file backend derives it from ``config.yaml`` mtimes (any
-edit, addition, or deletion invalidates the cache transparently); the db backend
-derives it from a deterministic digest of each agent's owner, name, config, and
-soul. Operators who hand-edit a ``config.yaml`` see the change on the next
-webhook.
-
-Cache invalidation caveat (file backend): mtime granularity on macOS HFS+ /
-APFS is ~1 µs but on some filesystems (FAT, network shares with caching) it's
-1 s. Two edits inside the same coarse-tick would look identical. For the
-dispatch path that's fine — webhooks are rare relative to operator edits, and
-the next non-coincident write reconciles.
+change token: both backends derive it from a deterministic digest of each
+agent's owner, name, config, and soul (the file backend hashes ``config.yaml``
+and ``SOUL.md`` contents; the db backend hashes the stored rows). On a cache
+miss the token and the agents are taken from one :meth:`AgentStore.snapshot`
+read, so an edit landing between two reads cannot store the newer index under
+the older token. Any edit, addition, or deletion invalidates the cache
+transparently — including a rewrite that preserves the file's mtime or byte
+length, and a ``SOUL.md``-only change. Operators who hand-edit ``config.yaml``
+see the change on the next webhook.
 """
 
 from __future__ import annotations
@@ -111,18 +109,23 @@ def build_github_agent_registry() -> _Registry:
     dispatcher will never fan a webhook out to it.
 
     Warm path (no agents added/removed/edited since the last call) costs
-    only the store's ``signature()`` — cheap on both backends. Cold path
-    reloads every agent and refreshes the cache. The result is shared across
+    only the store's ``signature()`` — no config parsing on either backend.
+    Cold path reloads every agent and refreshes the cache. The result is shared across
     callers (returned by reference) since :class:`GitHubAgentMatch` is frozen
     and the registry is intended as read-only.
     """
     global _cache
     store = get_agent_store()
     with _cache_lock:
-        signature = store.signature()
-        if _cache is not None and _cache[0] == signature:
+        # Warm path: the token alone settles it, without parsing any config.
+        if _cache is not None and store.signature() == _cache[0]:
             return _cache[1]
-        registry = _build_index(store.list_all())
+        # Cold path: token and agents come from one snapshot, so the entry is
+        # stored under the token of the contents its index was built from.
+        # Otherwise an edit between two reads would cache the newer registry
+        # under the older token and keep routing by it after the edit is undone.
+        signature, agents = store.snapshot()
+        registry = _build_index(agents)
         _cache = (signature, registry)
         return registry
 

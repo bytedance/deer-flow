@@ -3,10 +3,10 @@ name: Website Deploy
 # Builds the static website (deerflow.tech) and releases it to BytePlus veFaaS:
 # the staging function first, then production. The build job holds no secrets.
 # The deploy job belongs to the `website-production` environment, which only
-# `main` may use and which waits for a required reviewer before GitHub gives the
-# job its BytePlus key, so code merged into `main` cannot reach the key unless a
-# reviewer approves the run. The deploy job runs only scripts/deploy_website.py,
-# which uses the Python standard library. See docs/guide/deployment.md.
+# `main` may use. The environment gives the job its BytePlus key without a manual
+# approval, so reviewing the pull request is the last check before a release.
+# The deploy job runs only scripts/deploy_website.py, which uses the Python
+# standard library. See docs/guide/deployment.md.
 
 on:
   push:
@@ -87,9 +87,8 @@ jobs:
     environment:
       name: website-production
       url: ${{ vars.WEBSITE_PRODUCTION_URL }}
-    # A newer run waits for the current one instead of racing it. A run that
-    # waits for approval holds the group, and GitHub keeps only the newest run
-    # queued behind it, so cancel a stale waiting run to deploy the latest main.
+    # A newer run waits for the current one instead of racing it. GitHub keeps
+    # only the newest waiting run and cancels an older one.
     concurrency:
       group: website-deploy
       cancel-in-progress: false

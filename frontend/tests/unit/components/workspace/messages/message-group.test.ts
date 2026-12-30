@@ -1106,6 +1106,30 @@ describe("MessageGroup tool links", () => {
       expect(render).not.toThrow();
     }
   });
+  it("renders nothing when all tool calls are promoted background-task receipts", () => {
+    const html = renderGroup([
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: [{ id: "call-1", name: "start_background_task", args: {} }],
+      } as Message,
+      {
+        id: "tool-1",
+        type: "tool",
+        name: "start_background_task",
+        tool_call_id: "call-1",
+        content: JSON.stringify({ task_id: "task-1" }),
+        additional_kwargs: {
+          background_task_id: "task-1",
+          background_task_title: "Worker A",
+          background_task_status: "running",
+        },
+      } as Message,
+    ]);
+
+    expect(html).toBe("");
+  });
 });
 
 function renderToolCall(

@@ -1,5 +1,6 @@
 """Native batch dependencies use committed outcomes without occupying worker slots."""
 
+import asyncio
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -7,13 +8,13 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.schema import DropSchema
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
-from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
+from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -74,6 +75,76 @@ async def finish(repo, item, *, succeeded=True, stop_reason=None, **overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_claim_leaves_unvisited_batches_available_to_another_worker(repo, monkeypatch):
+    for key in ("a", "b"):
+        await create(repo, [{"key": key, "prompt": key}], batch_id=key, submission_key=f"run:{key}")
+
+    now = datetime.now(UTC)
+    peer = SubagentBatchRepository(get_session_factory())
+    read_counts = repo._counts
+    peer_claims = []
+    checked = False
+
+    async def count_while_peer_claims(session, batch_id):
+        nonlocal checked
+        if not checked:
+            checked = True
+            # The first transaction holds the parent lock until claim_items
+            # commits. The peer must skip that batch and lease the other one.
+            async with asyncio.timeout(10):
+                peer_claims.extend(await peer.claim_items(now=now, lease_owner="peer", lease_seconds=120, limit=1))
+        return await read_counts(session, batch_id)
+
+    monkeypatch.setattr(repo, "_counts", count_while_peer_claims)
+    first = await claim(repo, now=now, limit=1)
+    assert [item["batch_id"] for item in first] == ["a"]
+    assert [item["batch_id"] for item in peer_claims] == ["b"]
+    assert await claim(repo, now=now, limit=1) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_claim_skips_locked_prefix_in_one_query(repo):
+    now = datetime.now(UTC)
+    engine = get_engine().sync_engine
+    statements = []
+
+    def record_statement(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    async with get_session_factory().begin() as holder:
+        for start, size in ((0, 1), (1, 10)):
+            for i in range(start, size):
+                key = f"locked-{i}"
+                await create(repo, [{"key": key, "prompt": key}], batch_id=key, submission_key=key)
+            await holder.execute(select(SubagentBatchRow.id).with_for_update())
+            statements.clear()
+            event.listen(engine, "before_cursor_execute", record_statement)
+            try:
+                async with asyncio.timeout(10):
+                    assert await claim(repo, now=now, limit=1) == []
+            finally:
+                event.remove(engine, "before_cursor_execute", record_statement)
+            assert len(statements) == 1
+
+        await create(repo, [{"key": "ready", "prompt": "ready"}], batch_id="ready")
+        assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_claim_scans_past_a_full_batch_to_fill_one_slot(repo):
+    await create(repo, [{"key": "a", "prompt": "A"}], batch_id="a", max_running_items=1)
+    now = datetime.now(UTC)
+    assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["a"]
+    await create(repo, [{"key": "b", "prompt": "B"}], batch_id="b", submission_key="run:b")
+    # Tied creation times must advance by ID past the full parent.
+    async with get_session_factory().begin() as session:
+        await session.execute(update(SubagentBatchRow).values(created_at=now))
+    assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["b"]
+
+
+@pytest.mark.asyncio
 async def test_ready_dependency_starts_before_unrelated_item_finishes_and_survives_reopen(repo):
     await create(
         repo,
@@ -118,6 +189,79 @@ async def test_failed_prerequisite_blocks_descendants_but_keeps_independent_work
     assert batch["counts"]["succeeded"] == 1
     rows = await repo.list_items("batch", user_id="owner")
     assert all(item["attempt"] == 0 for item in rows if item["item_key"] in {"d", "e"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_policy", ["retry", "conservative"])
+@pytest.mark.parametrize("failure", ["final", "provider", "paused-expiry"])
+async def test_manual_retry_before_next_poll_keeps_descendants_failed(repo, failure, recovery_policy):
+    await create(
+        repo,
+        [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "c", "prompt": "Use B", "depends_on": ["b"]}],
+        recovery_policy=recovery_policy,
+    )
+    now = datetime.now(UTC)
+    item = (await claim(repo, now=now))[0]
+    if failure == "paused-expiry":
+        await repo.pause_batch("batch", user_id="owner")
+        assert await claim(repo, now=now + timedelta(seconds=121)) == []
+    elif failure == "provider":
+        assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="Unavailable", now=now, refund_attempt=False)
+    else:
+        assert await finish(repo, item, succeeded=False)
+
+    assert await repo.retry_item("batch", item["id"], user_id="owner")
+    if failure == "paused-expiry":
+        await repo.resume_batch("batch", user_id="owner")
+    retry = (await claim(repo))[0]
+    assert retry["item_key"] == "a"
+    assert await finish(repo, retry)
+    assert await claim(repo) == []
+    rows = await repo.list_items("batch", user_id="owner")
+    assert [(row["item_key"], row["status"], row["attempt"]) for row in rows] == [("a", "succeeded", 1), ("b", "failed", 0), ("c", "failed", 0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_promotion_query_count_is_independent_of_live_window(repo):
+    engine = get_engine().sync_engine
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    totals = []
+    for window in (1, 100):
+        key = f"batch-{window}"
+        items = [{"key": f"item-{i}", "prompt": "Read"} for i in range(102)]
+        items[0]["depends_on"] = ["item-1"]
+        await create(repo, items, batch_id=key, submission_key=key, max_live_items=window, max_running_items=1)
+        statements.clear()
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            claimed = await claim(repo, limit=1)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        totals.append(len(statements))
+        assert [(row["position"], row["attempt"]) for row in claimed] == [(1, 1)]
+        rows = await repo.list_items(key, user_id="owner", limit=102)
+        assert [row["status"] for row in rows] == ["pending", "leased"] + ["queued"] * (window - 1) + ["pending"] * (101 - window)
+        await repo.cancel_batch(key, user_id="owner")
+
+    assert totals[1] == totals[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_promotion_skips_locked_item_and_fills_only_free_slots(repo):
+    await create(repo, [{"key": str(i), "prompt": "Read"} for i in range(5)], max_live_items=2, max_running_items=1)
+    async with get_session_factory().begin() as holder:
+        await holder.execute(select(SubagentBatchItemRow.id).where(SubagentBatchItemRow.position == 0).with_for_update())
+        async with asyncio.timeout(10):
+            claimed = await claim(repo, limit=1)
+        assert [row["position"] for row in claimed] == [1]
+    rows = await repo.list_items("batch", user_id="owner")
+    assert [row["status"] for row in rows] == ["pending", "leased", "queued", "pending", "pending"]
 
 
 @pytest.mark.asyncio
@@ -294,3 +438,55 @@ async def test_capped_attempt_can_retry_before_releasing_its_dependent(repo):
     ready = await claim(repo)
     assert [item["item_key"] for item in ready] == ["b"]
     assert ready[0]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("independent", [False, True])
+async def test_paused_batch_propagates_capped_result_without_another_poll(repo, independent):
+    items = [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "d", "prompt": "Use B", "depends_on": ["b"]}]
+    if independent:
+        items.append({"key": "c", "prompt": "Independent work"})
+    await create(repo, items, max_live_items=1, continuation={"prompt": "Summarize"})
+    (item,) = await claim(repo)
+    assert item["item_key"] == "a"
+    await repo.pause_batch("batch", user_id="owner")
+    assert await finish(repo, item, stop_reason="turn_capped")
+
+    # A paused batch with no expired lease gets no further item poll.
+    rows = await repo.list_items("batch", user_id="owner", include_result=True)
+    assert rows[0]["status"] == "succeeded" and rows[0]["result"] == "A useful result"
+    assert [(row["status"], row["attempt"]) for row in rows[1:3]] == [("failed", 0), ("failed", 0)]
+    batch = await repo.get_batch("batch", user_id="owner")
+    assert batch["status"] == ("paused" if independent else "completed")
+    if independent:
+        assert rows[3]["status"] == "pending"
+    followups = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
+    assert [entry["id"] for entry in followups] == ([] if independent else ["batch"])
+
+
+@pytest.mark.asyncio
+async def test_capped_result_fails_descendants_but_outage_pause_holds_followup_until_resume(repo):
+    items = [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "d", "prompt": "Use B", "depends_on": ["b"]}]
+    items.extend({"key": key, "prompt": key} for key in ("x", "y", "z"))
+    await create(repo, items, max_live_items=4, max_running_items=4, continuation={"prompt": "Summarize"})
+    now = datetime.now(UTC)
+    running = {item["item_key"]: item for item in await claim(repo, now=now, limit=4)}
+    # Three independent attempts exhaust their budgets while A is still running.
+    for key in ("x", "y", "z"):
+        assert await repo.requeue_item_after_provider_outage(running[key]["id"], lease_owner="worker", error="Unavailable", now=now, refund_attempt=False)
+    paused = await repo.get_batch("batch", user_id="owner")
+    assert paused["status"] == "paused" and paused["pause_reason"]
+
+    assert await finish(repo, running["a"], stop_reason="turn_capped")
+    batch = await repo.get_batch("batch", user_id="owner")
+    rows = await repo.list_items("batch", user_id="owner")
+    assert {row["item_key"] for row in rows if row["status"] == "failed"} == {"b", "d", "x", "y", "z"}
+    assert batch["counts"]["succeeded"] == 1
+    assert batch["status"] == "paused" and batch["completed_at"] is None
+    assert batch["pause_reason"] == paused["pause_reason"]
+    assert await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120) == []
+
+    resumed = await repo.resume_batch("batch", user_id="owner")
+    assert resumed["status"] == "completed" and resumed["completed_at"] is not None
+    (followup,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
+    assert followup["id"] == "batch"

@@ -481,6 +481,76 @@ class TestWebSearchTool:
 
         assert parsed["error"] == "Sofya API error: HTTP 402"
 
+    @pytest.mark.parametrize(
+        ("status_code", "category"),
+        [(401, "auth"), (403, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")],
+    )
+    def test_http_errors_report_status_in_artifact_and_classify(self, mock_config_with_key, status_code, category):
+        from langchain_core.messages import ToolCall, ToolMessage
+
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+        from deerflow.community.sofya.tools import web_search_tool
+
+        request = httpx.Request("POST", "https://sofya.co/v1/search")
+        response = httpx.Response(status_code, text="private provider body", request=request)
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError("error", request=request, response=response)
+        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-1", args={"query": "test"})
+
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
+            message = web_search_tool.invoke(call)
+
+        assert isinstance(message, ToolMessage)
+        assert message.tool_call_id == "sofya-search-1"
+        assert message.content == json.dumps({"error": f"Sofya API error: HTTP {status_code}", "query": "test"})
+        assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
+        assert "private provider body" not in message.content
+        meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+
+    def test_successful_search_has_no_status_artifact(self, mock_config_with_key):
+        from langchain_core.messages import ToolCall
+
+        from deerflow.community.sofya.tools import web_search_tool
+
+        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-ok", args={"query": "test"})
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_search_response([{"title": "Result", "url": "https://example.com", "content": "Body"}])
+            message = web_search_tool.invoke(call)
+
+        assert message.artifact is None
+        assert json.loads(message.content)["total_results"] == 1
+
+    def test_non_http_search_failures_have_no_status_artifact(self, mock_config_with_key):
+        from langchain_core.messages import ToolCall
+
+        from deerflow.community.sofya.tools import web_search_tool
+
+        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-fail", args={"query": "test"})
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_search_response("nope")
+            malformed = web_search_tool.invoke(call)
+        assert malformed.artifact is None
+        assert json.loads(malformed.content)["error"] == "Sofya returned an unexpected response format"
+
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.side_effect = httpx.ConnectError("boom")
+            network = web_search_tool.invoke(call)
+        assert network.artifact is None
+        assert json.loads(network.content)["error"] == "boom"
+
+    def test_missing_key_has_no_status_artifact(self, mock_config_no_key):
+        from langchain_core.messages import ToolCall
+
+        from deerflow.community.sofya.tools import web_search_tool
+
+        call = ToolCall(type="tool_call", name="web_search", id="sofya-search-key", args={"query": "test"})
+        with patch.dict("os.environ", {}, clear=True):
+            missing_key = web_search_tool.invoke(call)
+        assert missing_key.artifact is None
+        assert "SOFYA_API_KEY" in json.loads(missing_key.content)["error"]
+
     def test_network_error_returns_error_json(self, mock_config_with_key):
         with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
             mock_client_cls.return_value.__enter__.return_value.post.side_effect = httpx.ConnectError("boom")
@@ -667,6 +737,58 @@ class TestWebFetchTool:
             result = web_fetch_tool.invoke({"url": "https://example.com"})
 
         assert result == "Error: Sofya API error: HTTP 401"
+
+    @pytest.mark.parametrize(
+        ("status_code", "category"),
+        [(401, "auth"), (403, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")],
+    )
+    def test_http_errors_report_status_in_artifact_and_classify(self, mock_config_with_key, status_code, category):
+        from langchain_core.messages import ToolCall, ToolMessage
+
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+        from deerflow.community.sofya.tools import web_fetch_tool
+
+        request = httpx.Request("POST", "https://sofya.co/v1/fetch")
+        response = httpx.Response(status_code, text="private provider body", request=request)
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError("error", request=request, response=response)
+        call = ToolCall(type="tool_call", name="web_fetch", id="sofya-fetch-1", args={"url": "https://example.com"})
+
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
+            message = web_fetch_tool.invoke(call)
+
+        assert isinstance(message, ToolMessage)
+        assert message.tool_call_id == "sofya-fetch-1"
+        assert message.content == f"Error: Sofya API error: HTTP {status_code}"
+        assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
+        assert "private provider body" not in message.content
+        meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+
+    def test_non_http_fetch_failures_have_no_status_artifact(self, mock_config_with_key):
+        from langchain_core.messages import ToolCall
+
+        from deerflow.community.sofya.tools import web_fetch_tool
+
+        call = ToolCall(type="tool_call", name="web_fetch", id="sofya-fetch-fail", args={"url": "https://example.com"})
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_fetch_response([{"title": "Page", "content": "Body", "success": True}])
+            fetched = web_fetch_tool.invoke(call)
+        assert fetched.artifact is None
+        assert fetched.content == "# Page\n\nBody"
+
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_fetch_response(["junk"])
+            malformed = web_fetch_tool.invoke(call)
+        assert malformed.artifact is None
+        assert malformed.content == "Error: Sofya returned an unexpected response format"
+
+        with patch("deerflow.community.sofya.tools.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.post.return_value = _make_fetch_response([{"url": "https://example.com", "success": False, "error": "404 Not Found"}])
+            failed = web_fetch_tool.invoke(call)
+        assert failed.artifact is None
+        assert failed.content == "Error: 404 Not Found"
 
     def test_missing_key_returns_error_string(self, mock_config_no_key):
         with patch.dict("os.environ", {}, clear=True):

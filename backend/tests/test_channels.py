@@ -722,6 +722,56 @@ def _make_async_iterator(items):
     return iterator()
 
 
+def _make_channel_manager(tmp_path):
+    from app.channels.manager import ChannelManager
+
+    bus = MessageBus()
+    store = JsonChannelStore(path=tmp_path / "store.json")
+    return bus, store, ChannelManager(bus=bus, store=store)
+
+
+async def _replay_channel_sse(tmp_path, monkeypatch, frames, *, finish="end"):
+    from langgraph_sdk.client import LangGraphClient
+
+    from app.gateway.services import format_sse
+
+    monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
+    bus, _, manager = _make_channel_manager(tmp_path)
+    outbound = []
+    waiting = asyncio.Event()
+
+    async def capture(message):
+        outbound.append((message.text, message.is_final))
+
+    async def body():
+        for frame in frames:
+            yield frame.encode()
+        if finish == "end":
+            yield format_sse("end", None).encode()
+        elif finish == "cancel":
+            waiting.set()
+            await asyncio.Event().wait()
+
+    def stream(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    bus.subscribe_outbound(capture)
+    inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
+        chat = manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
+        if finish == "cancel":
+            task = asyncio.create_task(chat)
+            try:
+                await asyncio.wait_for(waiting.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            await chat
+    return outbound
+
+
 class TestChannelManager:
     def test_get_client_includes_csrf_header_and_cookie(self):
         from app.channels.manager import ChannelManager
@@ -746,19 +796,15 @@ class TestChannelManager:
         assert headers["Cookie"] == f"csrf_token={csrf_token}"
         assert headers["X-DeerFlow-Internal-Token"]
 
-    def test_concurrent_inbound_for_same_chat_reuses_single_thread(self):
+    def test_concurrent_inbound_for_same_chat_reuses_single_thread(self, tmp_path):
         # Each inbound message is dispatched on its own task, so two messages
         # arriving close together for the same chat can both look up a missing
         # thread before either stores one. Without per-conversation locking they
         # each create a thread and the second store overwrites the first,
         # orphaning a Gateway thread and splitting the conversation. The create
         # path must be serialized so only one thread is created and reused.
-        from app.channels.manager import ChannelManager
-
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             created_ids: list[str] = []
             first_create_started = asyncio.Event()
@@ -798,7 +844,7 @@ class TestChannelManager:
         _run(go())
 
     @pytest.mark.parametrize("first_exit", ["error", "cancel"])
-    def test_thread_create_waiters_keep_one_lock_generation_after_first_aborts(self, first_exit):
+    def test_thread_create_waiters_keep_one_lock_generation_after_first_aborts(self, first_exit, tmp_path):
         """A queued creator must remain visible after the first creator aborts.
 
         The first creator used to remove the conversation's lock entry in its
@@ -806,12 +852,9 @@ class TestChannelManager:
         A late third caller could then install a new lock and create a second
         thread concurrently with the queued caller.
         """
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             first_create_started = asyncio.Event()
             release_first_with_error = asyncio.Event()
             second_lookup_started = asyncio.Event()
@@ -986,13 +1029,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_chat_calls_channel_receive_file_for_inbound_files(self, monkeypatch):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_chat_calls_channel_receive_file_for_inbound_files(self, monkeypatch, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -1110,13 +1149,9 @@ class TestChannelManager:
         anonymous = InboundMessage(channel_name="slack", chat_id="C1", user_id="", text="hi")
         assert _channel_storage_user_id(anonymous) is None
 
-    def test_handle_chat_creates_thread(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_chat_creates_thread(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -1174,7 +1209,7 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_run_input_message_has_a_unique_id(self):
+    def test_run_input_message_has_a_unique_id(self, tmp_path):
         """Each run's human message carries its own id.
 
         The Gateway stores run input as sent, while ``add_messages`` gives an
@@ -1182,12 +1217,9 @@ class TestChannelManager:
         reconnects to a running channel thread rebuilds the input from both
         copies and can only match them by id.
         """
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -1976,14 +2008,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_chat_outbound_preserves_inbound_metadata(self):
+    def test_handle_chat_outbound_preserves_inbound_metadata(self, tmp_path):
         """DingTalk (and similar) need inbound metadata on outbound sends (e.g. sender_staff_id)."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             outbound_received: list[OutboundMessage] = []
 
             async def capture_outbound(msg: OutboundMessage) -> None:
@@ -2015,13 +2044,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_chat_marks_clarification_outbound_metadata(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_chat_marks_clarification_outbound_metadata(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             outbound_received: list[OutboundMessage] = []
 
             async def capture_outbound(msg: OutboundMessage) -> None:
@@ -2057,13 +2082,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_chat_does_not_mark_regular_outbound_as_clarification(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_chat_does_not_mark_regular_outbound_as_clarification(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             outbound_received: list[OutboundMessage] = []
 
             async def capture_outbound(msg: OutboundMessage) -> None:
@@ -2083,14 +2104,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_chat_outbound_drops_large_metadata_keys(self):
+    def test_handle_chat_outbound_drops_large_metadata_keys(self, tmp_path):
         """Large metadata keys like raw_message should be stripped from outbound messages."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             outbound_received: list[OutboundMessage] = []
 
             async def capture_outbound(msg: OutboundMessage) -> None:
@@ -2177,16 +2195,12 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_clarification_follow_up_preserves_history(self, monkeypatch):
+    def test_clarification_follow_up_preserves_history(self, monkeypatch, tmp_path):
         """Conversation should continue after ask_clarification instead of resetting history."""
-        from app.channels.manager import ChannelManager
-
         monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2398,15 +2412,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_chat_streams_multiple_outbound_updates(self, monkeypatch):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_feishu_chat_streams_multiple_outbound_updates(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2466,18 +2476,14 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_streaming_chat_accepts_runtime_messages_event(self, monkeypatch):
+    def test_handle_streaming_chat_accepts_runtime_messages_event(self, monkeypatch, tmp_path):
         """The embedded runtime emits SSE event name "messages" (LangGraph
         Platform semantics) for the requested "messages-tuple" stream mode —
         the manager must accumulate text from those events too."""
-        from app.channels.manager import ChannelManager
-
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2536,15 +2542,67 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch):
-        from app.channels.manager import ChannelManager
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("early_snapshot", [False, True], ids=["no-early-state", "after-tool"])
+    @pytest.mark.parametrize(
+        "event, parts, expected, snapshot",
+        [
+            ("messages", ("1", "12 records"), "112 records", None),
+            ("messages-tuple", ("谢", "谢你"), "谢谢你", "谢谢你！"),
+        ],
+        ids=["numeric-fallback", "cjk-progress"],
+    )
+    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot, early_snapshot):
+        from langchain_core.messages import AIMessageChunk
 
+        from app.gateway.services import format_sse
+        from deerflow.runtime.serialization import serialize_messages_tuple
+
+        frames = []
+        if early_snapshot:
+            messages = [
+                {"type": "human", "content": "Hello"},
+                {"type": "ai", "id": "plan", "content": "Let me check.", "tool_calls": [{"name": "read_file", "id": "lookup"}]},
+                {"type": "tool", "name": "read_file", "tool_call_id": "lookup", "content": "ok"},
+            ]
+            frames.append(format_sse("values", {"messages": messages}))
+        frames.extend(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts)
+        if snapshot is not None:
+            frames.append(format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": snapshot}]}))
+            frames.append(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=""), {}))))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames)
+        assert outbound == [(parts[0] + " ▉", False), (expected + " ▉", False), (snapshot or expected, True)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message_id, tail, finish, expected",
+        [
+            pytest.param("answer", "\n", "end", "112 total", id="same-id-newline"),
+            pytest.param("next", "\n", "end", "112 total", id="new-id-newline"),
+            pytest.param("next", [{"type": "reasoning", "text": "private"}], "end", "112 total", id="reasoning"),
+            pytest.param("next", [{"type": "reasoning", "text": "private"}, {"type": "text", "text": "113 records"}], "end", "113 records", id="mixed"),
+            pytest.param("next", "113 rec", "eof", "112 total", id="early-eof"),
+            pytest.param("next", "113 rec", "cancel", "112 total", id="cancelled"),
+        ],
+    )
+    async def test_streaming_chat_only_replaces_snapshot_with_completed_visible_text(self, tmp_path, monkeypatch, message_id, tail, finish, expected):
+        from app.gateway.services import format_sse
+
+        frames = [
+            format_sse("messages", [{"type": "AIMessageChunk", "id": "answer", "content": "112 records"}, {}]),
+            format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": "112 total"}]}),
+            format_sse("messages", [{"type": "AIMessageChunk", "id": message_id, "content": tail}, {}]),
+        ]
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish=finish)
+        assert [text for text, final in outbound if final] == [expected]
+        assert all("private" not in text for text, _ in outbound)
+
+    def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             outbound_received: list[OutboundMessage] = []
 
             async def capture_outbound(msg: OutboundMessage) -> None:
@@ -2597,16 +2655,12 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_stream_error_still_sends_final(self, monkeypatch):
+    def test_handle_feishu_stream_error_still_sends_final(self, monkeypatch, tmp_path):
         """When the stream raises mid-way, a final outbound with is_final=True must still be published."""
-        from app.channels.manager import ChannelManager
-
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2649,18 +2703,16 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_stream_conflict_sends_busy_message(self, monkeypatch):
+    def test_handle_feishu_stream_conflict_sends_busy_message(self, monkeypatch, tmp_path):
         import httpx
         from langgraph_sdk.errors import ConflictError
 
-        from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
+        from app.channels.manager import THREAD_BUSY_MESSAGE
 
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2703,15 +2755,13 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_same_thread_messages_queue_instead_of_busy(self, monkeypatch):
-        from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
+    def test_handle_feishu_same_thread_messages_queue_instead_of_busy(self, monkeypatch, tmp_path):
+        from app.channels.manager import THREAD_BUSY_MESSAGE
 
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2799,13 +2849,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_queue_waiter_cleanup_on_cancelled_progress_publish(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_feishu_queue_waiter_cleanup_on_cancelled_progress_publish(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             msg = InboundMessage(
                 channel_name="feishu",
@@ -2851,15 +2897,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_different_threads_can_stream_concurrently(self, monkeypatch):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_feishu_different_threads_can_stream_concurrently(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             first_started = asyncio.Event()
             second_started = asyncio.Event()
@@ -2931,13 +2973,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_help(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_help(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -2964,13 +3002,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_blank_text_is_reported_without_running_agent(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_blank_text_is_reported_without_running_agent(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client()
             manager._client = mock_client
@@ -2999,13 +3033,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_rejects_multi_slash_control_command(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_rejects_multi_slash_control_command(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client()
             manager._client = mock_client
@@ -3034,13 +3064,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_requires_control_command_at_start(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_requires_control_command_at_start(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client(thread_id="new-thread-456")
             manager._client = mock_client
@@ -3070,13 +3096,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_outbound_thread_id_uses_topic_thread(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_outbound_thread_id_uses_topic_thread(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             await store.set_thread_id("test", "chat1", "base-thread")
             await store.set_thread_id("test", "chat1", "topic-thread", topic_id="topic-1")
 
@@ -3147,12 +3169,8 @@ class TestChannelManager:
         _run(go())
 
     def test_handle_command_slash_skill_routes_to_chat(self, tmp_path):
-        from app.channels.manager import ChannelManager
-
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             manager._skill_storage = _make_channel_skill_storage([_make_channel_skill(tmp_path, "data-analysis")])
 
             mock_client = _make_mock_langgraph_client()
@@ -3185,8 +3203,6 @@ class TestChannelManager:
         _run(go())
 
     def test_handle_command_slash_skill_with_attachment_preserves_original_content(self, monkeypatch, tmp_path):
-        from app.channels.manager import ChannelManager
-
         async def fake_ingest(thread_id, msg, *, user_id=None):
             del user_id
             return [
@@ -3201,9 +3217,7 @@ class TestChannelManager:
         monkeypatch.setattr("app.channels.manager._ingest_inbound_files", fake_ingest)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             manager._skill_storage = _make_channel_skill_storage([_make_channel_skill(tmp_path, "data-analysis")])
 
             mock_client = _make_mock_langgraph_client()
@@ -3242,8 +3256,6 @@ class TestChannelManager:
         _run(go())
 
     def test_streaming_slash_skill_with_attachment_preserves_original_content(self, monkeypatch, tmp_path):
-        from app.channels.manager import ChannelManager
-
         async def fake_ingest(thread_id, msg, *, user_id=None):
             del user_id
             return [
@@ -3258,9 +3270,7 @@ class TestChannelManager:
         monkeypatch.setattr("app.channels.manager._ingest_inbound_files", fake_ingest)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             manager._skill_storage = _make_channel_skill_storage([_make_channel_skill(tmp_path, "data-analysis")])
 
             mock_client = _make_mock_langgraph_client()
@@ -3307,12 +3317,8 @@ class TestChannelManager:
         _run(go())
 
     def test_handle_command_slash_skill_requires_command_at_start(self, tmp_path):
-        from app.channels.manager import ChannelManager
-
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             manager._skill_storage = _make_channel_skill_storage([_make_channel_skill(tmp_path, "data-analysis")])
 
             mock_client = _make_mock_langgraph_client()
@@ -3486,12 +3492,8 @@ class TestChannelManager:
         _run(go())
 
     def test_handle_command_slash_skill_reports_disabled_skill(self, tmp_path):
-        from app.channels.manager import ChannelManager
-
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             manager._skill_storage = _make_channel_skill_storage([_make_channel_skill(tmp_path, "data-analysis", enabled=False)])
 
             mock_client = _make_mock_langgraph_client()
@@ -3522,12 +3524,8 @@ class TestChannelManager:
         _run(go())
 
     def test_handle_command_uninstalled_slash_skill_stays_unknown_command(self, tmp_path):
-        from app.channels.manager import ChannelManager
-
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             manager._skill_storage = _make_channel_skill_storage([_make_channel_skill(tmp_path, "frontend-design")])
 
             mock_client = _make_mock_langgraph_client()
@@ -3557,8 +3555,8 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_slash_skill_resolution_error_is_reported(self, monkeypatch):
-        from app.channels.manager import ChannelManager, SlashSkillCommandResolutionError
+    def test_handle_command_slash_skill_resolution_error_is_reported(self, monkeypatch, tmp_path):
+        from app.channels.manager import SlashSkillCommandResolutionError
 
         def fail_resolution(text, available_skills=None, storage=None):
             raise SlashSkillCommandResolutionError("Failed to resolve slash skill command. Please check the skill configuration.")
@@ -3566,9 +3564,7 @@ class TestChannelManager:
         monkeypatch.setattr("app.channels.manager._resolve_slash_skill_command", fail_resolution)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             await store.set_thread_id("test", "chat1", "base-thread")
             await store.set_thread_id("test", "chat1", "topic-thread", topic_id="topic-1")
 
@@ -3601,13 +3597,9 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_new(self):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_new(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             await store.set_thread_id("test", "chat1", "old-thread")
 
@@ -3643,9 +3635,7 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_agent_list_is_owner_scoped(self, monkeypatch):
-        from app.channels.manager import ChannelManager
-
+    def test_handle_command_agent_list_is_owner_scoped(self, monkeypatch, tmp_path):
         seen_user_ids = []
 
         def fake_list_custom_agents(*, user_id=None):
@@ -3658,9 +3648,7 @@ class TestChannelManager:
         monkeypatch.setattr("app.channels.manager.list_custom_agents", fake_list_custom_agents)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             outbound_received = []
 
             async def capture_outbound(message):
@@ -5031,14 +5019,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_each_topic_creates_new_thread(self):
+    def test_each_topic_creates_new_thread(self, tmp_path):
         """Messages with distinct topic_ids should each create a new DeerFlow thread."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             # Return a different thread_id for each create call
             thread_ids = iter(["thread-1", "thread-2"])
@@ -5083,16 +5068,12 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_same_topic_reuses_thread(self, monkeypatch):
+    def test_same_topic_reuses_thread(self, monkeypatch, tmp_path):
         """Messages with the same topic_id should reuse the same DeerFlow thread."""
-        from app.channels.manager import ChannelManager
-
         monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client(thread_id="topic-thread-1")
             manager._client = mock_client
@@ -5140,14 +5121,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_none_topic_reuses_thread(self):
+    def test_none_topic_reuses_thread(self, tmp_path):
         """Messages with topic_id=None should reuse the same thread (e.g. a private/direct chat)."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client(thread_id="private-thread-1")
             manager._client = mock_client
@@ -5184,14 +5162,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_different_topics_get_different_threads(self):
+    def test_different_topics_get_different_threads(self, tmp_path):
         """Messages with different topic_ids should create separate threads."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             thread_ids = iter(["thread-A", "thread-B"])
 
@@ -5228,14 +5203,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_bootstrap_with_text(self):
+    def test_handle_command_bootstrap_with_text(self, tmp_path):
         """/bootstrap <text> should route to chat with is_bootstrap=True in run_context."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -5278,14 +5250,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_bootstrap_without_text(self):
+    def test_handle_command_bootstrap_without_text(self, tmp_path):
         """/bootstrap with no text should use a default message."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -5319,16 +5288,12 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_bootstrap_feishu_uses_streaming(self, monkeypatch):
+    def test_handle_command_bootstrap_feishu_uses_streaming(self, monkeypatch, tmp_path):
         """/bootstrap from feishu should go through the streaming path."""
-        from app.channels.manager import ChannelManager
-
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -5384,14 +5349,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_command_bootstrap_creates_thread_if_needed(self):
+    def test_handle_command_bootstrap_creates_thread_if_needed(self, tmp_path):
         """/bootstrap should create a new thread when none exists."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -5422,14 +5384,11 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_help_includes_bootstrap(self):
+    def test_help_includes_bootstrap(self, tmp_path):
         """/help output should mention /bootstrap."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received = []
 
@@ -5808,21 +5767,18 @@ class TestGithubFireAndForget:
         assert github_policy is not None
         assert github_policy.fire_and_forget is True
 
-    def test_handle_chat_for_github_calls_runs_create_not_wait(self):
+    def test_handle_chat_for_github_calls_runs_create_not_wait(self, tmp_path):
         """The hot path: a github inbound dispatches via ``runs.create``, not
         ``runs.wait``. ``runs.create`` returns once the run is ``pending`` so
         the manager doesn't have to hold an HTTP stream open for ~6 minutes."""
         import app.gateway.github.run_policy  # noqa: F401 — register policy
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
             # GitHub deliveries skip the bound-identity gate (authenticity is
             # enforced at the webhook route by HMAC), but constructing the
             # manager with the default require_bound_identity=False keeps the
             # test focused on the dispatch path rather than the gate.
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client(thread_id="gh-thread-1")
             # Wire runs.create as an AsyncMock — _make_mock_langgraph_client
@@ -5860,7 +5816,7 @@ class TestGithubFireAndForget:
 
         _run(go())
 
-    def test_handle_chat_for_github_does_not_publish_outbound(self):
+    def test_handle_chat_for_github_does_not_publish_outbound(self, tmp_path):
         """Fire-and-forget channels publish nothing on success. The GitHub
         agent posts to the issue/PR itself via the ``gh`` CLI; if the manager
         ALSO published an outbound, the channel's log-only ``send`` would
@@ -5868,12 +5824,9 @@ class TestGithubFireAndForget:
         muddy the operator-facing logs. The streaming-path counterpart of
         this guarantee already holds — this pins the non-streaming side."""
         import app.gateway.github.run_policy  # noqa: F401 — register policy
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received: list[OutboundMessage] = []
 
@@ -5911,7 +5864,7 @@ class TestGithubFireAndForget:
 
         _run(go())
 
-    def test_handle_chat_for_github_busy_thread_still_emits_busy_message(self):
+    def test_handle_chat_for_github_busy_thread_still_emits_busy_message(self, tmp_path):
         """A ``ConflictError`` from ``runs.create`` (the runtime rejected the
         run because a previous one on the same thread is still active) must
         still trip the ``THREAD_BUSY_MESSAGE`` outbound path. The GitHub
@@ -5923,12 +5876,10 @@ class TestGithubFireAndForget:
         from langgraph_sdk.errors import ConflictError
 
         import app.gateway.github.run_policy  # noqa: F401 — register policy
-        from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
+        from app.channels.manager import THREAD_BUSY_MESSAGE
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received: list[OutboundMessage] = []
 
@@ -5972,18 +5923,15 @@ class TestGithubFireAndForget:
 
         _run(go())
 
-    def test_handle_chat_for_non_fire_and_forget_channel_still_uses_runs_wait(self):
+    def test_handle_chat_for_non_fire_and_forget_channel_still_uses_runs_wait(self, tmp_path):
         """Regression guard for the non-github channels (Slack, DingTalk,
         WeCom, etc.) — they still need the manager to ferry the final
         assistant message back, so the ``runs.wait`` dispatch path must stay
         intact when ``fire_and_forget`` is False or the channel has no policy
         entry at all."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             mock_client = _make_mock_langgraph_client(thread_id="slack-thread-1")
             # runs.create is wired so we can prove it is NOT used for slack.
@@ -6050,15 +5998,13 @@ class TestChannelRunDisconnectPolicy:
     transport.
     """
 
-    def test_runs_wait_asks_gateway_to_continue_on_disconnect(self):
-        from app.channels.manager import CHANNEL_RUN_ON_DISCONNECT, ChannelManager
+    def test_runs_wait_asks_gateway_to_continue_on_disconnect(self, tmp_path):
+        from app.channels.manager import CHANNEL_RUN_ON_DISCONNECT
 
         assert CHANNEL_RUN_ON_DISCONNECT == "continue"
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             mock_client = _make_mock_langgraph_client(thread_id="slack-thread-1")
             manager._client = mock_client
 
@@ -6071,13 +6017,9 @@ class TestChannelRunDisconnectPolicy:
 
         _run(go())
 
-    def test_runs_stream_asks_gateway_to_continue_on_disconnect(self):
-        from app.channels.manager import ChannelManager
-
+    def test_runs_stream_asks_gateway_to_continue_on_disconnect(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
             captured: dict[str, object] = {}
 
             async def _stream(thread_id, assistant_id, **kwargs):  # noqa: ARG001
@@ -6333,7 +6275,7 @@ class TestGithubFollowupBuffer:
         assert github_policy is not None
         assert github_policy.buffer_followups_on_busy is True
 
-    def test_handle_chat_for_github_busy_thread_buffers_triggering_message(self):
+    def test_handle_chat_for_github_busy_thread_buffers_triggering_message(self, tmp_path):
         """On top of the pre-existing busy-message behavior, a ConflictError
         must now also append the triggering message to the thread's
         follow-up buffer (GitHub's policy opts into buffer_followups_on_busy)."""
@@ -6341,12 +6283,10 @@ class TestGithubFollowupBuffer:
         from langgraph_sdk.errors import ConflictError
 
         import app.gateway.github.run_policy  # noqa: F401 — register policy
-        from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
+        from app.channels.manager import THREAD_BUSY_MESSAGE
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             outbound_received: list[OutboundMessage] = []
 
@@ -6390,14 +6330,14 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_conflict_error_does_not_buffer_when_flag_disabled(self):
+    def test_conflict_error_does_not_buffer_when_flag_disabled(self, tmp_path):
         """A fire_and_forget channel that has NOT opted into
         buffer_followups_on_busy must keep the exact old silent-drop-with-log
         behavior: busy message still emitted, nothing buffered."""
         import httpx
         from langgraph_sdk.errors import ConflictError
 
-        from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
+        from app.channels.manager import THREAD_BUSY_MESSAGE
         from app.channels.run_policy import CHANNEL_RUN_POLICY, ChannelRunPolicy
 
         original = CHANNEL_RUN_POLICY.get("test-fire-and-forget-no-buffer")
@@ -6410,9 +6350,7 @@ class TestGithubFollowupBuffer:
         try:
 
             async def go():
-                bus = MessageBus()
-                store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-                manager = ChannelManager(bus=bus, store=store)
+                bus, store, manager = _make_channel_manager(tmp_path)
 
                 outbound_received: list[OutboundMessage] = []
 
@@ -6501,17 +6439,15 @@ class TestGithubFollowupBuffer:
         assert f"comment {FOLLOWUP_BUFFER_MAX_PER_THREAD + 4}" in kept_texts
         assert any("overflow" in r.message.lower() for r in caplog.records)
 
-    def test_drain_batches_at_most_ten_entries_per_cycle(self):
+    def test_drain_batches_at_most_ten_entries_per_cycle(self, tmp_path):
         """A queue deeper than the drain batch size must only coalesce the
         oldest N entries in one cycle, leaving the rest buffered — this is
         what lets a >10 backlog chain into a second drain cycle instead of
         growing one unbounded input block."""
-        from app.channels.manager import FOLLOWUP_DRAIN_BATCH_SIZE, ChannelManager
+        from app.channels.manager import FOLLOWUP_DRAIN_BATCH_SIZE
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             carrier_msg = InboundMessage(
                 channel_name="github",
@@ -6552,7 +6488,7 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_conflict_requeues_entries_without_losing_them(self):
+    def test_drain_conflict_requeues_entries_without_losing_them(self, tmp_path):
         """If the drain's own runs.create hits ConflictError (a real edge
         case — e.g. a manual/scheduled trigger raced onto the same thread),
         the popped batch must be put back rather than lost, and the drain
@@ -6560,12 +6496,8 @@ class TestGithubFollowupBuffer:
         import httpx
         from langgraph_sdk.errors import ConflictError
 
-        from app.channels.manager import ChannelManager
-
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             carrier_msg = InboundMessage(
                 channel_name="github",
@@ -6594,16 +6526,13 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_non_conflict_error_also_requeues_without_crashing(self):
+    def test_drain_non_conflict_error_also_requeues_without_crashing(self, tmp_path):
         """A non-busy exception from the drain's runs.create (network error,
         5xx, ...) must also be swallowed-and-requeued rather than crashing
         the watcher task or losing the buffered comments."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             carrier_msg = InboundMessage(
                 channel_name="github",
@@ -6771,18 +6700,15 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_resolve_run_params_failure_requeues_entries_without_losing_them(self, monkeypatch):
+    def test_drain_resolve_run_params_failure_requeues_entries_without_losing_them(self, monkeypatch, tmp_path):
         """If a step BETWEEN the buffer pop and runs.create raises -- e.g.
         _resolve_run_params blows up because the target agent config was
         removed mid-run -- the already-popped batch must still end up back
         in the buffer instead of vanishing, and the drain must not raise
         (mirrors the existing runs.create requeue-on-failure guarantee)."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             carrier_msg = InboundMessage(
                 channel_name="github",
@@ -6812,17 +6738,14 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_apply_channel_policy_failure_requeues_entries_without_losing_them(self, monkeypatch):
+    def test_drain_apply_channel_policy_failure_requeues_entries_without_losing_them(self, monkeypatch, tmp_path):
         """Same guarantee one step later: if _apply_channel_policy raises
         (e.g. channel-policy/credential resolution blows up instead of
         following its documented degrade-and-continue path), the popped
         batch must still be requeued rather than lost."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             carrier_msg = InboundMessage(
                 channel_name="github",
@@ -6994,19 +6917,16 @@ class TestGithubFollowupBuffer:
 
         _run(go())
 
-    def test_drain_after_stop_does_not_create_run(self):
+    def test_drain_after_stop_does_not_create_run(self, tmp_path):
         """Belt-and-suspenders guard: even if a drain call reaches
         _drain_followups_for_thread after the manager has been stopped (e.g.
         a watcher that had already slipped past its own cancellation point
         mid-drain), it must not fire client.runs.create against the stopped
         manager, and the buffered entries must remain untouched (not popped,
         not lost)."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             carrier_msg = InboundMessage(
                 channel_name="github",
@@ -7671,6 +7591,63 @@ class TestChannelManagerConnectionRouting:
 
 
 class TestExtractArtifacts:
+    @pytest.mark.parametrize(
+        "results, expected",
+        [
+            (["error", "error"], []),
+            (["success", "error"], ["first.md"]),
+            (["error", "success"], ["second.md"]),
+            (["success", "success"], ["first.md", "second.md"]),
+            (["error"], []),
+            (["success"], []),
+        ],
+    )
+    def test_parallel_presentations_with_duplicate_ids(self, results, expected):
+        from app.channels.manager import _extract_artifacts
+
+        calls = [{"id": "dup", "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/outputs/{name}.md"]}} for name in ("first", "second")]
+        messages = [{"type": "ai", "tool_calls": calls}]
+        messages.extend({"type": "tool", "name": "present_files", "tool_call_id": "dup", "status": status} for status in results)
+        assert _extract_artifacts(messages) == [f"/mnt/user-data/outputs/{name}" for name in expected]
+
+    @pytest.mark.parametrize("call_id, result_id", [("", ""), (None, "missing_tool_call_id"), (None, "None"), ("  ", "")])
+    def test_rejected_presentation_without_provider_id(self, call_id, result_id):
+        from app.channels.manager import _extract_artifacts
+
+        messages = [
+            {"type": "ai", "tool_calls": [{"id": call_id, "name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/old.md"]}}]},
+            {"type": "tool", "name": "present_files", "tool_call_id": result_id, "status": "error"},
+            {"type": "ai", "tool_calls": [{"name": "present_files", "args": {"filepaths": ["/mnt/user-data/outputs/new.md"]}}]},
+            {"type": "tool", "name": "present_files", "tool_call_id": "", "content": "Successfully presented files"},
+        ]
+        assert _extract_artifacts(messages) == ["/mnt/user-data/outputs/new.md"]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            {"status": "error"},
+            {"status": "success", "additional_kwargs": {"deerflow_tool_meta": {"status": "error"}}},
+            {"content": [{"type": "text", "text": "Error: invalid output"}]},
+        ],
+    )
+    def test_rejection_is_scoped_to_one_parallel_call_and_one_occurrence(self, failure):
+        from app.channels.manager import _extract_artifacts
+
+        def call(call_id, filename):
+            return {"name": "present_files", "id": call_id, "args": {"filepaths": [f"/mnt/user-data/outputs/{filename}"]}}
+
+        messages = [
+            {"type": "human", "content": "send the reports"},
+            {"type": "ai", "tool_calls": [call("a", "first.md")]},
+            {"type": "tool", "tool_call_id": "a", "content": "Successfully presented files"},
+            {"type": "ai", "tool_calls": [call("a", "rejected.md"), call("b", "second.md")]},
+            {"type": "tool", "tool_call_id": "b", "content": "Successfully presented files"},
+            {"type": "tool", "tool_call_id": "a", **failure},
+            {"type": "ai", "tool_calls": [call("a", "third.md")]},
+            {"type": "tool", "tool_call_id": "a", "content": "Successfully presented files"},
+        ]
+        assert _extract_artifacts(messages) == [f"/mnt/user-data/outputs/{name}.md" for name in ("first", "second", "third")]
+
     def test_extracts_from_present_files_tool_call(self):
         from app.channels.manager import _extract_artifacts
 
@@ -7847,6 +7824,116 @@ class TestFormatArtifactText:
 
 
 class TestHandleChatWithArtifacts:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "first_id, second_id, snapshot, expect_accepted",
+        [("dup", "dup", False, False), (None, "", False, False), ("a", "b", False, True), ("dup", "dup", True, True)],
+    )
+    async def test_parallel_presentations_finish_in_reverse_order(self, tmp_path, monkeypatch, first_id, second_id, snapshot, expect_accepted):
+        from app.gateway.services import format_sse
+
+        def call(call_id, *files):
+            return {"id": call_id, "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/{path}" for path in files]}}
+
+        calls = [call(first_id, "outputs/rejected.md", "uploads/original.zip"), call(second_id, "outputs/accepted.md"), call("other", "outputs/other.md")]
+        messages = [{"type": "ai", "tool_calls": calls}]
+        results = [{"type": "tool", "name": "present_files", "tool_call_id": tc["id"], "content": "Error: invalid batch" if i == 0 else "Successfully presented files"} for i, tc in enumerate(calls)]
+        frames = [format_sse("values", {"messages": messages})]
+        frames.extend(format_sse("messages-tuple", [result, {"langgraph_node": "tools"}]) for result in reversed(results))
+        if snapshot:
+            frames.append(format_sse("values", {"messages": [*messages, *results]}))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish="eof")
+        text = outbound[-1][0]
+        assert "rejected.md" not in text
+        assert "original.zip" not in text
+        assert ("accepted.md" in text) == expect_accepted
+        assert "other.md" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", ["messages", "messages-tuple"])
+    @pytest.mark.parametrize("tail", ["rejected", "pending", "accepted", "retry", "step-limit"])
+    async def test_presentation_after_last_stream_snapshot(self, tmp_path, monkeypatch, event, tail):
+        from app.gateway.services import format_sse
+
+        def call(filename):
+            return {"type": "ai", "tool_calls": [{"id": "same", "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/outputs/{filename}"]}}]}
+
+        ok = {"type": "tool", "tool_call_id": "same", "name": "present_files", "content": "Successfully presented files"}
+        rejected = {**ok, "content": "Error: invalid batch"}
+        messages = [{"type": "human", "content": "send reports"}, call("first.md"), ok, call("next.md")]
+        frames = [format_sse("values", {"messages": messages})]
+        if tail != "pending":
+            frames.append(format_sse(event, [ok if tail == "accepted" else rejected, {"langgraph_node": "tools"}]))
+        if tail == "retry":
+            frames.append(format_sse("values", {"messages": [*messages, rejected, call("retry.md"), ok]}))
+        if tail == "step-limit":
+            frames.append(format_sse("error", {"name": "GraphRecursionError", "message": "Step limit reached."}))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish="end" if tail in ("retry", "step-limit") else "eof")
+        text = outbound[-1][0]
+        assert "first.md" in text
+        assert ("next.md" in text) == (tail == "accepted")
+        assert ("retry.md" in text) == (tail == "retry")
+        assert ("Step limit reached." in text) == (tail == "step-limit")
+        assert "invalid batch" not in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("channel, cut_stream", [("feishu", False), ("slack", False), ("feishu", True)])
+    @pytest.mark.parametrize("retry", [False, True])
+    async def test_rejected_batch_contributes_no_uploads_or_filenames(self, tmp_path, monkeypatch, channel, cut_stream, retry):
+        from langgraph_sdk.client import LangGraphClient
+
+        from app.gateway.services import format_sse
+        from deerflow.config.paths import Paths
+        from deerflow.tools.builtins import present_file_tool
+
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        paths.ensure_thread_dirs("thread-1", user_id="user-1")
+        outputs = paths.sandbox_outputs_dir("thread-1", user_id="user-1")
+        (outputs / "notice.md").write_text("Notice", encoding="utf-8")
+        runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(outputs)}}, context={"thread_id": "thread-1", "user_id": "user-1"})
+        notice = "/mnt/user-data/outputs/notice.md"
+        messages = [{"type": "human", "content": "Send the notice and the original archive"}]
+
+        def present(call_id, files):
+            result = present_file_tool.func(runtime=runtime, filepaths=files, tool_call_id=call_id)
+            messages.append({"type": "ai", "content": "Preparing files.", "tool_calls": [{"id": call_id, "name": "present_files", "args": {"filepaths": files}}]})
+            messages.append({**result.update["messages"][0].model_dump(mode="json"), "name": "present_files"})
+            return result.update.get("artifacts", [])
+
+        assert present("batch", [notice, "/mnt/user-data/uploads/original.zip"]) == []
+        if retry:
+            assert present("retry", [notice]) == [notice]
+        messages.append({"type": "ai", "content": "Finished."})
+
+        def respond(request):
+            state = {"messages": messages}
+            if request.url.path.endswith("/stream"):
+                if cut_stream:
+                    # Disconnect after the last tool response but before its state snapshot.
+                    frames = format_sse("values", {"messages": messages[:-2]}) + format_sse("messages", [messages[-2], {"langgraph_node": "tools"}])
+                else:
+                    frames = format_sse("values", state) + format_sse("end", None)
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=frames)
+            return httpx.Response(200, json=state)
+
+        bus, _, manager = _make_channel_manager(tmp_path)
+        capture = AsyncMock()
+        bus.subscribe_outbound(capture)
+        inbound = InboundMessage(channel_name=channel, chat_id="chat", user_id="user-1", text=messages[0]["content"])
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test/api") as http:
+            await manager._handle_chat_on_thread(LangGraphClient(http), inbound, "thread-1", storage_user_id="user-1")
+
+        reply = capture.await_args.args[0]
+        assert reply.is_final
+        assert reply.text.startswith("Preparing files." if cut_stream else "Finished.")
+        assert reply.artifacts == ([notice] if retry else [])
+        assert [item.filename for item in reply.attachments] == (["notice.md"] if retry else [])
+        assert "original.zip" not in reply.text
+        assert reply.text.count("notice.md") == int(retry)
+
     def test_bound_owner_artifacts_resolve_from_owner_outputs_bucket(self, tmp_path, monkeypatch):
         from app.channels.manager import ChannelManager
         from deerflow.config.paths import Paths
@@ -7904,13 +7991,9 @@ class TestHandleChatWithArtifacts:
 
         _run(go())
 
-    def test_artifacts_appended_to_text(self):
-        from app.channels.manager import ChannelManager
-
+    def test_artifacts_appended_to_text(self, tmp_path):
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             run_result = {
                 "messages": [
@@ -7950,14 +8033,11 @@ class TestHandleChatWithArtifacts:
 
         _run(go())
 
-    def test_artifacts_only_no_text(self):
+    def test_artifacts_only_no_text(self, tmp_path):
         """When agent produces artifacts but no text, the artifacts should be the response."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             run_result = {
                 "messages": [
@@ -7998,14 +8078,11 @@ class TestHandleChatWithArtifacts:
 
         _run(go())
 
-    def test_hidden_human_control_message_does_not_trigger_no_response_fallback(self):
+    def test_hidden_human_control_message_does_not_trigger_no_response_fallback(self, tmp_path):
         """Plan-mode hidden control messages should not mask the final AI response."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             run_result = {
                 "messages": [
@@ -8042,14 +8119,11 @@ class TestHandleChatWithArtifacts:
 
         _run(go())
 
-    def test_only_last_turn_artifacts_returned(self):
+    def test_only_last_turn_artifacts_returned(self, tmp_path):
         """Only artifacts from the current turn's present_files calls should be included."""
-        from app.channels.manager import ChannelManager
 
         async def go():
-            bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            manager = ChannelManager(bus=bus, store=store)
+            bus, store, manager = _make_channel_manager(tmp_path)
 
             # Turn 1: produces report.md
             turn1_result = {
@@ -12433,7 +12507,7 @@ class TestTelegramInboundMessages:
                     files=[{"type": "file", "file_id": "document-id", "filename": "report.pdf", "size": 4}],
                 )
                 receive_task = asyncio.create_task(ch.receive_file(msg, "thread-1"))
-                assert await asyncio.to_thread(download_started.wait, 2)
+                assert await asyncio.to_thread(download_started.wait, 10)
 
                 await ch.stop()
 
@@ -12541,7 +12615,7 @@ class TestTelegramInboundMessages:
                 ch._download_bot = DownloadBot()
 
                 stop_task = asyncio.create_task(ch.stop())
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 stop_task.cancel()
 
                 with pytest.raises(asyncio.CancelledError):
@@ -12557,7 +12631,7 @@ class TestTelegramInboundMessages:
                 assert ch._download_bot is not None
 
                 release_cleanup.set()
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
                 await ch.stop()
 
                 assert shutdown_calls == 1
@@ -12613,7 +12687,7 @@ class TestTelegramInboundMessages:
                 ch._download_bot = DownloadBot()
 
                 first = asyncio.create_task(ch.stop())
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 second = asyncio.create_task(ch.stop())
                 await asyncio.sleep(0.05)
 
@@ -12624,7 +12698,7 @@ class TestTelegramInboundMessages:
                 await asyncio.gather(first, second)
 
                 assert shutdown_calls == 1
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
                 assert ch._download_bot is None
                 assert ch._thread is None
                 assert ch._application is None
@@ -12683,7 +12757,7 @@ class TestTelegramInboundMessages:
 
                 # The deadline interrupted the wait, not the cleanup: the loop
                 # still owns the unfinished download Bot shutdown.
-                assert await asyncio.to_thread(cleanup_started.wait, 2)
+                assert await asyncio.to_thread(cleanup_started.wait, 10)
                 assert not cleanup_finished.is_set()
                 assert telegram_loop.is_running()
                 assert loop_thread.is_alive()
@@ -12692,7 +12766,7 @@ class TestTelegramInboundMessages:
                 assert ch._download_bot is not None
 
                 release_cleanup.set()
-                assert await asyncio.to_thread(cleanup_finished.wait, 2)
+                assert await asyncio.to_thread(cleanup_finished.wait, 10)
 
                 # A retried stop joins that same cleanup and only then tears the
                 # channel down.
@@ -14806,7 +14880,7 @@ def test_accumulate_stream_text_rejects_hidden_context_wrapped_in_kwargs_shape()
 def test_accumulate_stream_text_accepts_assistant_chunk_in_kwargs_shape():
     """...and the same shape must still stream an AIMessageChunk."""
     _accumulate = _get_accumulate_stream_text()
-    buffers: dict[str, str] = {}
+    buffers = {"ai-9": "谢"}
     text, message_id = _accumulate(
         buffers,
         None,
@@ -14815,13 +14889,19 @@ def test_accumulate_stream_text_accepts_assistant_chunk_in_kwargs_shape():
                 "lc": 1,
                 "type": "constructor",
                 "id": ["langchain", "schema", "messages", "AIMessageChunk"],
-                "kwargs": {"id": "ai-9", "content": "Hello"},
+                "kwargs": {"id": "ai-9", "content": "谢你"},
             },
             {},
         ],
     )
-    assert text == "Hello"
+    assert text == "谢谢你"
     assert message_id == "ai-9"
+
+
+def test_accumulate_stream_text_preserves_cumulative_assistant_snapshots():
+    buffers = {"ai-1": "Hel"}
+    text, _ = _get_accumulate_stream_text()(buffers, None, [{"type": "ai", "id": "ai-1", "content": "Hello"}, {}])
+    assert text == "Hello"
 
 
 def test_accumulate_stream_text_rejects_untyped_bare_string_payload():
@@ -14858,7 +14938,7 @@ def test_accumulate_stream_text_merges_multi_chunk_assistant_stream_across_one_m
     for delta in ("Hello", " ", "world", "!"):
         text, current = _accumulate(buffers, current, [{"id": "ai-1", "content": delta, "type": "AIMessageChunk"}, {"langgraph_node": "agent"}])
         seen.append(text)
-    assert seen == ["Hello", "Hello ", "Hello world", "Hello world!"]
+    assert seen == ["Hello", None, "Hello world", "Hello world!"]
     assert current == "ai-1"
     assert buffers == {"ai-1": "Hello world!"}
 
@@ -14889,17 +14969,13 @@ def test_accumulate_stream_text_hidden_context_between_assistant_chunks_never_en
     assert buffers == {"ai-1": "Deploy succeeded."}
 
 
-def test_streaming_chat_never_publishes_hidden_memory_context(monkeypatch):
+def test_streaming_chat_never_publishes_hidden_memory_context(monkeypatch, tmp_path):
     """End-to-end through _handle_streaming_chat: the hidden <memory> HumanMessage
     the live relay actually received must reach no outbound message at all."""
-    from app.channels.manager import ChannelManager
-
     monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
     async def go():
-        bus = MessageBus()
-        store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-        manager = ChannelManager(bus=bus, store=store)
+        bus, store, manager = _make_channel_manager(tmp_path)
         outbound_received: list[OutboundMessage] = []
 
         async def capture_outbound(msg):

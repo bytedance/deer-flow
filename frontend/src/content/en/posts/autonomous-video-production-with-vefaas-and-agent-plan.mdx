@@ -1,0 +1,153 @@
+---
+title: End-to-End Autonomous Video Production with DeerFlow, BytePlus Agent Plan, and veFaaS Cloud Sandboxes
+description: How DeerFlow pairs Deep Research, a deterministic director skill (preflight.py + generate.py + stitch.sh), BytePlus Agent Plan (Seedream & Seedance 2.5), and serverless veFaaS sandboxes to go from reference images and a goal to a 1080p video with synchronized audio.
+date: 2026-12-15
+tags:
+  - Agents
+  - Skills
+  - Sandbox
+  - Multimodal
+---
+
+## End-to-End Autonomous Video Production with DeerFlow, BytePlus Agent Plan, and veFaaS Cloud Sandboxes
+
+Most AI video demos still rely on a human writing the shot list by hand and pasting prompts into a web UI. The moment you ask an agent to run the full pipeline — researching a topic, authoring a director script, validating timing and asset references, calling an external generator, and stitching clips inside an isolated cloud environment — free-form prompting breaks down fast.
+
+In DeerFlow 2.0, combining a **deterministic director skill** (`skills/public/video-generation`), **BytePlus Agent Plan** (one unified API key for LLM reasoning, Seedream reference images, and Seedance 2.5 video with synchronized audio), and **BytePlus veFaaS Cloud Sandboxes** turns that fragile manual workflow into an autonomous end-to-end loop. Given reference images and a single high-level goal, DeerFlow researches, plans, writes the production script, passes a deterministic preflight gate, renders draft and 1080p deliverables inside a remote serverless sandbox, and presents the finished video.
+
+## System Architecture
+
+Instead of bundling media binaries onto the Gateway host or hardcoding vendor logic into the core runtime, DeerFlow splits responsibilities across four clean layers:
+
+| Layer | Component | Responsibility |
+| --- | --- | --- |
+| **Planning & Research** | DeerFlow 2.0 Lead Agent (`dola-seed-2.1-turbo`) | Plans milestones, runs Deep Research into `/mnt/user-data/outputs/*.md`, authors director prompts in `/mnt/user-data/workspace/*.txt`, and verifies generated outputs |
+| **Director Skill** | `skills/public/video-generation` | Provides commercial short-film templates (`templates/commercial-short-ad.md`), deterministic prompt linting (`scripts/preflight.py`), rendering (`scripts/generate.py`), and FFmpeg stitching (`scripts/stitch.sh`) |
+| **Unified Multimodal API** | [BytePlus Agent Plan](https://www.byteplus.com/en/activity/agentplan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow) | Powers LLM planning (`dola-seed-2.1-turbo`), reference keyframes (`dola-seedream-5.0-pro` / `5.5`), and native-audio video rendering (`dreamina-seedance-2.5` / `dreamina-seedance-2.5-flash`, `4`–`30`s per clip) through one OpenAI-compatible endpoint (`https://ark.ap-southeast.bytepluses.com/api/plan/v3`) and `$BYTEPLUS_AGENTPLAN_API_KEY` |
+| **Isolated Cloud Execution** | [BytePlus veFaaS Sandbox](https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow) | Executes bash, `preflight.py`, `generate.py`, and `ffmpeg` assembly inside serverless `all-in-one-sandbox` containers managed by `VeFaaSSandboxProvider` (SigV4 control plane + `AioSandbox` HTTP data plane) |
+
+Because everything runs through `VeFaaSSandboxProvider`, media dependencies (`ffmpeg`, Python runtimes, and video downloads) stay off the DeerFlow Gateway host, while the Lead Agent sees the standard `/mnt/user-data/uploads`, `/mnt/user-data/workspace`, and `/mnt/user-data/outputs` layout.
+
+## Why a Deterministic Director Gate Matters
+
+Sending an unconstrained LLM prompt straight to a video model burns time and credits: models slip in unrenderable hype adjectives (`"stunning"`, `"8K"`, `"masterpiece"`), miscount `@Image N` slots, leave gaps in shot timecodes, or overload short clips with too much dialogue.
+
+The `video-generation` skill enforces structure before spending video generation quota, offering two tracks in `skills/public/video-generation/templates/commercial-short-ad.md`:
+
+- **Track A — Single-Pass 15–30s Beat-Synced Commercial**: Ideal for BytePlus Agent Plan Seedance 2.5 (`4`–`30`s per clip with multi-image references and synchronized audio). The agent writes a plain-text director script with **6 required sections**:
+  1. `CHARACTER DIRECTION`
+  2. `REFERENCE MAP` (`@Image 1`, `@Image 2`, ... matching `--reference-images` order)
+  3. `ENVIRONMENT`
+  4. `AUDIO DIRECTION` (declaring `SPEECH INVENTORY: ...` explicitly)
+  5. `SHOT LIST` (contiguous integer timecodes from `0s` to target duration, each shot carrying a `(music: ...)` cue)
+  6. `CONTINUITY AND PRODUCT CONSISTENCY`
+- **Track B — Multi-Shot Short Film & Explainer**: Splits long narratives into 3–4 scene beats sharing a visual bible, generates matching keyframes via the `image-generation` skill (Seedream), renders clips, and normalizes heterogeneous streams in `scripts/stitch.sh --mode normalize` (unifying resolution, SAR, frame rate, pixel format, and 48kHz stereo AAC audio).
+
+Before any API request leaves the sandbox, `scripts/preflight.py` runs in blocking mode against the script, image count, and target duration. If timecodes skip a second, `@Image` indices disagree with `--reference-images`, or speech/caption budgets overflow, `preflight.py` exits non-zero and lets the agent self-correct in text — before a single paid render starts. When generating, the skill recommends a two-stage pass: a fast `480p` draft via `dreamina-seedance-2.5-flash` followed by the `720p` or `1080p` final render via `dreamina-seedance-2.5`.
+
+## Two Real End-to-End Walkthroughs
+
+We validated the full autonomous pipeline — no manual script editing, no local execution — across two distinct production briefs:
+
+### 1. 15-Second Technical Explainer (`2026 AI Agent Harness`)
+
+- **Inputs**: Two uploaded visual reference images (macro detail anchor + modular architectural diorama) and a single high-level goal asking DeerFlow to research 2026 AI agent harness engineering and turn the findings into a 15s 1080p video.
+- **Autonomous Execution**: Inside the veFaaS cloud sandbox, DeerFlow's Lead Agent completed Deep Research into `2026-ai-agent-harness-research.md`, synthesized the structured beat-synced prompt in `/mnt/user-data/workspace/agent_harness_15s.txt`, passed `scripts/preflight.py`, and rendered `/mnt/user-data/outputs/2026-ai-agent-harness-1080p.mp4` via `generate.py`.
+
+![2026 AI Agent Harness: 2 input reference images (top) and 4 frames from the autonomous 15s 1080p Seedance 2.5 output (bottom)](/images/blog/agent-harness-15s-storyboard.jpg)
+
+### 2. 30-Second EV Launch Commercial (`AURA GT-01`)
+
+- **Inputs**: Three visual-bible reference frames (exterior hero shot, cockpit detail macro, and rear tunnel lighting) and a goal prompt requesting a 30-second cinema-style electric vehicle launch commercial.
+- **Autonomous Execution**: Leveraging Seedance 2.5's 30-second single-clip capacity, DeerFlow autonomously drafted `/mnt/user-data/outputs/2026-ev-cinema-commercial-brief.md`, validated the 30-second shot list through `preflight.py`, and executed the full 1080p single-pass render into `/mnt/user-data/outputs/aura-gt01-cinema-30s-1080p.mp4` with native synchronized audio.
+
+![AURA GT-01: 3 visual-bible reference frames (top) and 4 frames from the autonomous 30s 1080p Seedance 2.5 launch commercial (bottom)](/images/blog/aura-gt01-30s-storyboard.jpg)
+
+## Production Lessons & Upstream Fixes
+
+Running real multi-minute research and video generation jobs inside serverless cloud sandboxes immediately surfaced control-plane edge cases that synthetic unit tests miss. During verification, we fixed three live `VeFaaSSandboxProvider` issues upstream in [PR #8984](https://github.com/bytedance/deer-flow/pull/8984):
+
+1. **Handling `Ready` alongside `Running`**: veFaaS `DescribeSandbox` can report `Ready` for a live sandbox instance; polling now accepts both `Running` and `Ready` cleanly instead of timing out healthy instances.
+2. **Idempotent `ResourceNotFound` handling during teardown**: Treating `ResourceNotFound` / not-found control-plane errors as clean absence prevents release and reconciliation loops from treating already-reaped instances as failure states.
+3. **Startup command overrides (`InstanceImageInfo.Command`)**: Ensuring `sandbox.vefaas.command` pairs cleanly with `sandbox.port` (`InstanceImageInfo.Port`) when overriding custom container entrypoints.
+
+Beyond sandbox reliability, three skill design practices made the biggest difference in production runs:
+
+- **Gate before spend**: Make `scripts/preflight.py` deterministic and zero-API-cost so the agent iterates on structure, word budgets, and `@Image N` alignment locally in text before calling `generate.py`.
+- **Two-stage rendering**: Preview framing and motion at `480p` with `dreamina-seedance-2.5-flash` before committing `1080p` quota with `dreamina-seedance-2.5`.
+- **Keep credentials out of prompts and files**: Forward `$BYTEPLUS_AGENTPLAN_API_KEY` via `sandbox.environment` so scripts never persist plaintext keys into `/mnt/user-data/workspace` or `/mnt/user-data/outputs`.
+
+## Reproduce This Workflow in 5 Minutes
+
+> **Plan Tier Note**: Per the [BytePlus ModelArk & Volcano Ark guide](/docs/reference/model-providers/ark), `dola-seed-2.1-turbo` and Seedream are available across all Agent Plan tiers, while **Seedance 2.5** (`dreamina-seedance-2.5` and `dreamina-seedance-2.5-flash`) requires **Large**, **Max**, or **Enterprise Shared Package**.
+
+Combine **BytePlus Agent Plan** with **BytePlus veFaaS Cloud Sandbox** in `config.yaml` (using environment variable references rather than plaintext keys):
+
+```yaml
+models:
+  - name: dola-seed-2.1-turbo-ap
+    display_name: Dola-Seed-2.1-Turbo (BytePlus Agent Plan)
+    use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+    model: dola-seed-2.1-turbo
+    api_base: https://ark.ap-southeast.bytepluses.com/api/plan/v3
+    api_key: $BYTEPLUS_AGENTPLAN_API_KEY
+    timeout: 600.0
+    max_retries: 2
+    supports_thinking: true
+    supports_vision: true
+    supports_reasoning_effort: true
+    when_thinking_enabled:
+      extra_body:
+        thinking:
+          type: enabled
+    when_thinking_disabled:
+      extra_body:
+        thinking:
+          type: disabled
+
+sandbox:
+  use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+  vefaas:
+    region: ap-southeast-1
+    endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
+    function_id: $BYTEPLUS_VEFAAS_SANDBOX_APP_ID
+    sandbox_base_url: $BYTEPLUS_VEFAAS_SANDBOX_BASE_URL
+    access_key_env: BYTEPLUS_ACCESS_KEY_ID
+    secret_key_env: BYTEPLUS_SECRET_ACCESS_KEY
+  environment:
+    BYTEPLUS_AGENTPLAN_API_KEY: $BYTEPLUS_AGENTPLAN_API_KEY
+```
+
+Inside the sandbox, the `video-generation` skill runs this deterministic `preflight.py` → two-stage `generate.py` flow:
+
+```bash
+# 1. Validate prompt structure, timecodes, and @Image references (zero API spend)
+python /mnt/skills/public/video-generation/scripts/preflight.py \
+  --prompt-file /mnt/user-data/workspace/commercial_ad_15s.txt \
+  --image-count 2 \
+  --duration 15
+
+# 2. Fast 480p draft check with Flash
+VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
+BYTEPLUS_AGENTPLAN_VIDEO_MODEL=dreamina-seedance-2.5-flash \
+BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=480p \
+BYTEPLUS_AGENTPLAN_VIDEO_DURATION=15 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/commercial_ad_15s.txt \
+    --reference-images /mnt/user-data/uploads/ref_1.jpg /mnt/user-data/uploads/ref_2.jpg \
+    --output-file /mnt/user-data/outputs/commercial_ad_15s_draft_480p.mp4 \
+    --aspect-ratio 16:9
+
+# 3. Final 1080p render with Seedance 2.5
+VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
+BYTEPLUS_AGENTPLAN_VIDEO_MODEL=dreamina-seedance-2.5 \
+BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=1080p \
+BYTEPLUS_AGENTPLAN_VIDEO_DURATION=15 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/commercial_ad_15s.txt \
+    --reference-images /mnt/user-data/uploads/ref_1.jpg /mnt/user-data/uploads/ref_2.jpg \
+    --output-file /mnt/user-data/outputs/commercial_ad_15s_final_1080p.mp4 \
+    --aspect-ratio 16:9
+```
+
+To explore all provider flags and multi-shot stitching options, see the [BytePlus ModelArk & Volcano Ark guide](/docs/reference/model-providers/ark), the [Sandbox Guide](/docs/harness/sandbox), and `skills/public/video-generation/templates/commercial-short-ad.md` in the repository.

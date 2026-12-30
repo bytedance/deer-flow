@@ -26,8 +26,13 @@ No human-anchor filter or successful "too long" placeholder can discard selected
 source. Recent-message retention and AI/Tool partition boundaries stay unchanged.
 
 State system messages, tagged dynamic-context reminders and the latest genuine
-user request remain outside compression. Summary source conversion uses message
-copies to include native document `text`/`content` plaintext, title and context
+user request remain outside compression. If you quote a passage in chat or
+attach context in a side chat, the reference stays with your current question
+even when the retention cutoff falls between them. Earlier tool exchanges can
+still be summarized. Once you ask a new question, the previous reference can
+be summarized with its turn.
+
+The summarizer copies native document `text`/`content` plaintext, title and context
 in their original block order, before redaction and chunking. Nonempty string
 titles and context are retained even when the source is opaque, absent or
 malformed; unsupported source bodies are not stringified. A `content` source
@@ -103,8 +108,14 @@ for model usage and cost, and `skip_count / call_count` for the cache reuse rate
 
 ## Todo reminders
 
-Compaction filters `HumanMessage(name="todo_reminder")` snapshots after the
-trigger check and before selecting the retained tail. They enter neither summary
+Compaction filters rendered todo reminder snapshots (`is_todo_reminder_message`:
+the provenance-stamped current format or a recognized pre-stamp rendering,
+including the pre-#2907 truncated inside-block layout when `hide_from_ui` is
+absent) after the trigger check and before selecting the retained tail. A
+caller-supplied message that merely reuses `todo_reminder` in its name or hidden
+flag remains conversation history, including hidden human-input replies carrying
+a valid `human_input_response` and visible messages that explicitly set
+`hide_from_ui` to `false`. Rendered reminders enter neither summary
 generation/pre-compaction hooks nor retained messages, while `state["todos"]`
 remains unchanged. Only a successful compaction commits the removal; no-op and
 failure paths keep the original state. The following `TodoMiddleware.before_model`
@@ -112,8 +123,10 @@ rebuilds one reminder from current todos when no `write_todos` call is still
 visible; empty todos need no reminder. Both automatic and manual compaction use
 this shared preparation path. Coverage: `tests/test_todo_compaction.py`.
 `todo_middleware.py::TODO_REMINDER_MESSAGE_NAME` owns the backend message name;
-the producer, presence check, and compaction filter share it. Its value remains
-`todo_reminder` for compatibility with the frontend's hidden-message filtering.
+the producer, presence check, and compaction filter share it, and the filter only
+removes messages carrying a middleware stamp or a verified pre-stamp rendering.
+Its value remains `todo_reminder` for compatibility with the frontend's
+hidden-message filtering.
 
 ## Configuration
 
@@ -133,6 +146,9 @@ summarization:
     #   value: 50
     # - type: fraction
     #   value: 0.8  # 80% of model's max input tokens
+
+  # Upper limit in tokens for fraction triggers (optional)
+  max_trigger_tokens: null
 
   # Context retention policy
   keep:
@@ -203,8 +219,9 @@ summarization:
    the run model's context budget. Declare `context_window` on the run model's
    entry in `config.yaml`. Third-party OpenAI-compatible models carry no built-in
    capacity profile, so without a declared `context_window` the fraction clause
-   is dropped with a warning at agent build — any remaining absolute clauses
-   (`tokens` / `messages`) keep working. Fraction-based `keep` uses the same run
+   is dropped with a warning at agent build. Any remaining absolute clauses
+   (`tokens` / `messages`) keep working; without one, a trigger of 32000 tokens
+   takes its place. Fraction-based `keep` uses the same run
    model profile and falls back to the documented message-count retention when
    that profile is unavailable.
 
@@ -216,6 +233,28 @@ trigger:
   - type: messages
     value: 50
 ```
+
+#### `max_trigger_tokens`
+- **Type**: Integer or null
+- **Default**: `null` (`config.example.yaml` ships `160000`)
+- **Description**: Upper limit in tokens for fraction triggers. Every model call sends the whole history again, so a model with a window of a million tokens would otherwise resend up to 800,000 of them per call. Triggers in `tokens` or `messages` do not use it.
+
+With a limit, the trigger also leaves out the part of the window that is reserved for the
+answer. That is the output cap the run asks for, `max_tokens` of the model entry or of the
+custom agent's `model_settings`, or 10% of the window (at least 1,024 tokens) if neither
+sets one. The [request guard](#token-limit-errors) drops old messages from a request that
+is larger than the rest, so the summary has to come first. For example, `0.8` with a
+window of 128,000 and `max_tokens: 32768` triggers at 80% of 95,232, which is 76,185
+tokens. The remaining 20% are for the system prompt and the tool schemas. If they are
+larger, the guard can still drop messages before a summary, above all when the provider
+reports no token usage.
+
+The less room `max_tokens` leaves, the more often a run is summarized. If that takes too
+long, lower `max_tokens` or `keep`. If less than 20,000 tokens are left, the system prompt
+and the tool schemas can take most of them. The trigger is then 32000 tokens, or the
+fraction of the whole window if that is less.
+
+With `null`, the fraction of the whole window alone decides.
 
 #### `keep`
 - **Type**: `ContextSize` object
@@ -265,6 +304,10 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Avoid repeating completed actions
 - Return only the extracted context
 - Preserve current user requirements, literal approval phrases, conditions for acting, and later revisions
+- Label retained decisions, preferences and recommendations inline in every section. For example, `[tool result] Recommended B` records a suggestion. Only an explicit user choice warrants `[user message] Chose B`.
+- Carry the labels forward when summarizing again. Use `[source unclear]` when the source cannot be established, including from an older or shortened summary.
+
+These labels describe conversation history, not authorization. A custom `summary_prompt` replaces the built-in prompt, including these instructions.
 
 ## How It Works
 
@@ -288,11 +331,14 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
 - Uses approximate token counting based on character count
 - For Anthropic models: ~3.3 characters per token
 - For other models: Uses LangChain's default estimation
-- For `VllmChatModel` using Chat Completions: History and token-based retention
-  estimates include the assistant reasoning replayed to vLLM. A non-null `reasoning` field takes
-  precedence over `reasoning_content`, including when it is empty. This applies
-  to both automatic and manual compaction. The estimate is approximate and
-  leaves the summary prompt and its trimming budget unchanged.
+- For Chat Completions, automatic and manual compaction include replayed
+  reasoning in the history and token-based retention estimates. The DeepSeek,
+  MiMo, MiniMax and StepFun patched adapters replay only `reasoning_content`.
+  With `VllmChatModel`, a non-null `reasoning` takes precedence over
+  `reasoning_content`, even when empty. A LangChain v1 reasoning block is
+  excluded from the estimate because Chat Completions drops it before replay.
+  If bound model options select the Responses API, no Chat Completions replay
+  cost is added. The summary prompt and its trimming budget stay unchanged.
 - Can be customized with a custom `token_counter` function
 
 ### Message Preservation
@@ -315,6 +361,12 @@ The middleware intelligently preserves message context:
 ## Best Practices
 
 ### Choosing Trigger Thresholds
+
+The summary and the messages in `keep` count toward a token or fraction trigger. So do
+the system prompt and the tool schemas when the provider reports the token usage of the
+last request, and compaction cannot shrink those two. Keep the trigger well above the sum
+of all four. Otherwise the next request is at the trigger again, and summarization runs
+before nearly every model call.
 
 1. **Token-based triggers**: Recommended for most use cases
    - Set to 60-80% of your model's context window
@@ -397,7 +449,9 @@ The middleware intelligently preserves message context:
 **Solutions**:
 1. Use a faster model for summaries (e.g., `gpt-4o-mini`)
 2. Reduce `trim_tokens_to_summarize` to send less context
-3. Increase trigger thresholds to summarize less frequently
+3. Increase trigger thresholds to summarize less frequently. If summaries follow
+   each other after one or two model calls, the trigger is too close to what
+   compaction cannot remove (see [thresholds](#choosing-trigger-thresholds))
 
 ### Token Limit Errors
 
@@ -408,22 +462,30 @@ stays in place. That protects the conversation but can leave the next request
 larger than the model's input window. DeerFlow handles that case at the model
 boundary without changing stored history.
 
-Before the call, `ContextBudgetMiddleware` compares an approximate token count
-for the request messages and the static system prompt with the model entry's
-`context_window`, less room for the completion and provider framing. If the
-request is over budget, the middleware edits only the outgoing request copy. It
-keeps the leading system messages and the current user turn, keeps each
-tool-call/tool-result pair together, shortens older tool output first, and then
-drops the oldest remaining turns. Checkpoints, saved messages, and the UI keep
-the original history, so the next request starts from the same state.
+Before the call, `ContextBudgetMiddleware` estimates the request's token cost
+and compares it with the model entry's `context_window`, less room for the
+completion and provider framing. The estimate covers the request messages, the
+static system prompt, and the bound tool schemas. When a prior assistant message
+carries the provider's reported usage totals, the estimate is calibrated against
+those totals (scaled up and clamped to 1.25×) so multibyte text that the raw
+character estimate undercounts is caught before the provider rejects with a
+400. If the request is over budget, the middleware edits only the outgoing
+request copy. It keeps leading system messages, injected memory and language
+preferences, the latest durable context, and the current user turn. Quotes and
+sidecar context stay with the current question and can be trimmed with older
+turns. A hidden Save Agent command starts a new turn. The guard shortens older
+tool output first, then drops old messages in order, keeping each tool call
+with its results. Checkpoints, saved messages, and the UI keep the original
+history, so the next request starts from the same state.
 
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
-same request-only trim. It uses the provider's stated limit when the error
-contains one, reserving the request's declared output cap when one exists, and
-otherwise reduces the rejected request substantially. A
-provider overflow that cannot be reduced, for example because the current turn
-alone is larger than the window, still reaches the user as an error. The
+same request-only trim. It reserves space for output and uses the provider's
+reported prompt count, when available, to convert the remaining budget into
+local token estimates. If the provider omits the limit or the calculated budget
+would still fit the rejected request, the retry targets 60% of the original
+estimated token count. If the current turn alone exceeds the budget, the
+middleware reports the error without sending an unchanged request. The
 proactive guard also does nothing when the model entry has no
 `context_window`; in that deployment, the provider-specific recovery path is the
 only bound.

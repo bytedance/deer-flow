@@ -177,11 +177,15 @@ class LocalDirectoryReader:
                     continue
                 dir_names.remove(dirname)
                 file_count = self._append_symlink(snapshot, path, root_resolved, file_count)
+                if file_count > self.limits.max_files:
+                    return self._sort_snapshot(snapshot)
 
             for filename in file_names:
                 path = current / filename
                 if path.is_symlink():
                     file_count = self._append_symlink(snapshot, path, root_resolved, file_count)
+                    if file_count > self.limits.max_files:
+                        return self._sort_snapshot(snapshot)
                     continue
 
                 rel_path = self._relative(path, root_resolved, snapshot)
@@ -281,14 +285,12 @@ class ArchivePackageReader:
         try:
             with zipfile.ZipFile(self.archive_path, "r") as zf:
                 total_bytes = 0
-                members = sorted(zf.infolist(), key=lambda info: info.filename)
+                members = sorted((info for info in zf.infolist() if not info.is_dir()), key=lambda info: info.filename)
                 if len(members) > self.limits.max_files:
                     snapshot["truncated"] = True
                     snapshot["reader_errors"].append({"code": "too_many_files", "path": None, "message": "Archive member count exceeds the review limit"})
                     members = members[: self.limits.max_files]
                 for info in members:
-                    if info.is_dir():
-                        continue
                     rel_path = self._normalize_archive_name(info.filename, snapshot)
                     if rel_path is None:
                         continue

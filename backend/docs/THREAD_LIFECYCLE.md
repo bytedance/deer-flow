@@ -67,6 +67,27 @@ A changed prompt can receive a new title when its replay base is untitled.
 A stopped turn is editable when its owner-scoped run journal shows a terminal
 assistant text reply and no pending clarification, even if the reply has yet to
 reach a checkpoint.
+Regenerate and Edit & Rerun rewind the checkpoint past the source prompt while
+hiding only one `regenerate_from_run_id` in the message journal, so both
+prepare endpoints return HTTP 409 when a hidden control run (such as a
+background worker wakeup) or another cross-run boundary sits between the source
+prompt and the target reply; sending a new message restores normal replay on
+subsequent turns. Same-run controls (such as in-run goal continuations),
+`summary` messages, and confirmed hidden `human_input_response` replies remain
+replayable. When a branch or checkpoint-seeded thread groups an inherited turn
+(including an inherited background update) under one synthetic `branch_seed` or
+`checkpoint_history_seed` run, immediate regeneration stays allowed until a new
+cross-run update arrives on that thread. Checkpoint history backfills record
+the source checkpoint ID so hidden controls after the last answer are covered
+only while they match the inherited snapshot. If an older backfill has no
+source ID, the exemption ends at the answer. The seed boundary follows the
+same linked checkpoint walk as the replay base. Journal lookups page back to
+the target answer and the latest confirmed input before it, including when
+a rolled-back retry left more recent events.
+Submitting a prepared replay rechecks the answer, owning Run and base checkpoint
+under the thread lock. A report that arrives between preparation and submission
+can invalidate either replay mode. The Gateway returns HTTP 409 before rewinding
+and the client must prepare again against the updated conversation.
 When the prompt changed, the edited message copies its uploaded files and
 quoted-message context from the source message. Its @ selections,
 `skill_references` and `extension_mentions`, are copied only while their
@@ -80,9 +101,13 @@ mark, number, "_" or "-" is a longer word unless that text closes the opening
 markers, as in "_@label_". As when the composer restores labels,
 the longest label is matched first, so "@Alice Chen" does not also keep a
 selection labeled "Alice". Selections that share a label, such as two members
-shown as "Release / Alice", cannot be told apart in plain text: they are kept
-only while the edited text still has every "@label" the source text had, and are
-all dropped otherwise. Other metadata is not copied.
+shown as "Release / Alice", cannot be told apart in plain text. They are kept
+only while the edited text still has every non-worker "@label" the source text
+had, and are all dropped otherwise. Both counts exclude verified worker spans.
+For older messages without positions, each inline worker accounts for one
+full-title match without binding a task ID to a guessed position. A worker with
+no spare match beyond the original same-label selections stays detached.
+Other metadata is not copied.
 
 A branch reserves the child thread and creates its ownership record before
 writing its replay base and head. The gateway checks the child reservation

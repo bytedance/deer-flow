@@ -23,6 +23,7 @@ read-before-write middleware's own policy; both rewrite through the shared
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -30,10 +31,11 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
-from typing import TYPE_CHECKING, Any, NamedTuple, override
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -100,6 +102,21 @@ class _BudgetedContent(NamedTuple):
     artifact: dict[str, Any] | None = None
 
 
+class _BudgetableSplit(NamedTuple):
+    text: str | None
+    retained: list[Any]
+    # Indices into ``retained`` of provider text blocks whose text joined the
+    # budget; the first one carries the replacement text, and later ones that
+    # hold provider metadata stay in place with empty text.
+    carriers: tuple[int, ...]
+
+
+# Provider text blocks whose ``text`` the model sees as text. ``text-plain``
+# is a document block (Anthropic renders it natively), ``output_text`` is a
+# Responses provider block that providers such as Codex flatten to text.
+_PROVIDER_TEXT_BLOCK_TYPES = frozenset({"text-plain", "output_text"})
+
+
 def _default_config() -> ToolOutputConfig:
     return ToolOutputConfig()
 
@@ -109,18 +126,29 @@ def _default_config() -> ToolOutputConfig:
 # ---------------------------------------------------------------------------
 
 
-def _split_budgetable_content(content: Any) -> tuple[str | None, list[Any]]:
+def _split_budgetable_content(content: Any, *, carrier_trigger: int | None = None) -> _BudgetableSplit:
     """Render text/JSON for budgeting, retaining other blocks for the provider.
 
-    JSON blocks count even when mixed with media. Legacy text/image results
-    without JSON keep their existing pass-through behavior.
+    Standard text/input_text blocks, JSON payloads and legacy untyped text
+    dicts are budgeted and consumed into the replacement text. Provider text
+    blocks (``text-plain`` documents and ``output_text``) render as text for
+    the model: a block whose own text exceeds *carrier_trigger* joins the
+    budget and stays in ``retained`` as its carrier (keeping its type and
+    metadata with the budgeted text), while a shorter one stays untouched.
+    With ``carrier_trigger`` omitted, every provider text block is treated as
+    a carrier. Media, reasoning and unknown blocks stay retained even when
+    they carry a ``text`` field. JSON blocks count even when mixed with media.
+    Legacy text/media results without JSON keep their existing pass-through
+    behavior.
     """
     if isinstance(content, str):
-        return content, []
+        return _BudgetableSplit(content, [], ())
     if isinstance(content, list):
         pieces: list[str] = []
         retained: list[Any] = []
+        carriers: list[int] = []
         has_json = False
+        has_opaque = False
         for part in content:
             if isinstance(part, str):
                 pieces.append(part)
@@ -131,19 +159,61 @@ def _split_budgetable_content(content: Any) -> tuple[str | None, list[Any]]:
                     pieces.append(json.dumps(part["json"], ensure_ascii=False))
                 except (TypeError, ValueError):
                     pieces.append(str(part["json"]))
-            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            elif isinstance(part, dict) and part.get("type") in (None, "text", "input_text") and isinstance(part.get("text"), str):
                 pieces.append(part["text"])
-            else:
+            elif isinstance(part, dict) and part.get("type") in _PROVIDER_TEXT_BLOCK_TYPES and isinstance(part.get("text"), str):
+                part_text = part["text"]
+                if carrier_trigger is None or len(part_text) > carrier_trigger:
+                    pieces.append(part_text)
+                    carriers.append(len(retained))
                 retained.append(part)
-        if retained and not has_json:
-            return None, retained
-        return ("\n".join(pieces) if pieces else None), retained
-    return None, []
+            else:
+                has_opaque = True
+                retained.append(part)
+        if has_opaque and not has_json:
+            return _BudgetableSplit(None, retained, ())
+        return _BudgetableSplit("\n".join(pieces) if pieces else None, retained, tuple(carriers))
+    return _BudgetableSplit(None, [], ())
+
+
+def _has_provider_metadata(block: Any) -> bool:
+    """Whether a provider text block carries keys beyond ``type`` and ``text``."""
+    return isinstance(block, dict) and any(key not in ("type", "text") for key in block)
+
+
+def _kept_provider_text_len(split: _BudgetableSplit) -> int:
+    """Total characters in provider text blocks left untouched in *split*."""
+    consumed = set(split.carriers)
+    return sum(len(block["text"]) for index, block in enumerate(split.retained) if index not in consumed and isinstance(block, dict) and block.get("type") in _PROVIDER_TEXT_BLOCK_TYPES and isinstance(block.get("text"), str))
+
+
+def _replace_budgeted_content(split: _BudgetableSplit, replacement: str) -> str | list[Any]:
+    """Build the model-bound content for *replacement* while keeping carriers.
+
+    Provider text carriers keep their block type and metadata; the first one
+    carries the budgeted replacement, and any later carrier carrying metadata
+    keeps that metadata with empty text. Other consumed text/JSON blocks are
+    replaced by it, and untouched retained blocks keep their relative order.
+    """
+    if not split.carriers:
+        return [{"type": "text", "text": replacement}, *split.retained] if split.retained else replacement
+    first_carrier, *extra_carriers = split.carriers
+    extra = set(extra_carriers)
+    rebuilt: list[Any] = []
+    for index, block in enumerate(split.retained):
+        if index == first_carrier:
+            rebuilt.append({**block, "text": replacement})
+        elif index in extra:
+            if _has_provider_metadata(block):
+                rebuilt.append({**block, "text": ""})
+        else:
+            rebuilt.append(block)
+    return rebuilt
 
 
 def _message_text(content: Any) -> str | None:
-    """Return the text/JSON representation eligible for output budgeting."""
-    return _split_budgetable_content(content)[0]
+    """Return the full text/JSON representation eligible for output budgeting."""
+    return _split_budgetable_content(content).text
 
 
 def _snap_to_line_boundary(text: str, pos: int) -> int:
@@ -219,6 +289,124 @@ def _build_externalized_filename(*, tool_name: str, tool_call_id: str, content: 
     return f"{safe_name}-{digest.hexdigest()}.{ext}"
 
 
+# A mounted sandbox owns its outputs directory and everything below it, so it
+# can replace ``outputs`` or ``outputs/<storage_subdir>`` with a symlink to any
+# path on the Gateway host. Host reads, writes and cleanup open both levels
+# without following a link and name files relative to that descriptor, so a
+# link planted after the check cannot redirect them either. Windows has no
+# ``dir_fd`` support and refuses links and junctions by path instead.
+# ``os.supports_dir_fd`` never lists ``os.replace``; it uses the same
+# ``renameat`` as ``os.rename``.
+_STORAGE_DIR_FD = os.name == "posix" and {os.open, os.mkdir, os.rename, os.unlink} <= os.supports_dir_fd
+# O_PATH (Linux) and O_SEARCH (macOS) open a directory for lookups only, so
+# write and search permission suffices, as it does for path-based writes.
+# Elsewhere O_RDONLY also needs read (list) permission on the directory.
+_STORAGE_DIR_FLAGS = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+# O_NONBLOCK keeps a named pipe at a learnable output name from blocking the
+# open until a writer appears; it does not change reads of a regular file.
+_STORAGE_FILE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+
+
+class _NotRegularFile(OSError):
+    """The storage entry is a named pipe, device, socket or directory."""
+
+
+def _refuse_link(path: str) -> None:
+    if os.path.islink(path) or os.path.isjunction(path):
+        raise OSError(errno.ELOOP, "Refusing to use tool output storage through a link", path)
+
+
+class _StorageDir:
+    """``<outputs>/<storage_subdir>``, opened without following a link at either level.
+
+    With ``dir_fd`` support, every entry is named relative to the held
+    descriptor. Without it (Windows), entries are full paths, after both levels
+    were checked by path and refused when they are links or junctions.
+    """
+
+    def __init__(self, path: str, fd: int | None) -> None:
+        self.path = path
+        self.fd = fd
+
+    @classmethod
+    def open(cls, path: str, *, create: bool) -> _StorageDir:
+        """Open *path*, creating both levels when *create* is set.
+
+        Raises ``FileNotFoundError`` when a level is missing and *create* is
+        not set, and another ``OSError`` when a level is a link or not a
+        directory.
+        """
+        outputs_dir, name = os.path.split(path)
+        if create:
+            os.makedirs(outputs_dir, exist_ok=True)
+        if not _STORAGE_DIR_FD:
+            # Check each level before creating or using anything below it.
+            _refuse_link(outputs_dir)
+            if create:
+                try:
+                    os.mkdir(path)
+                except FileExistsError:
+                    pass
+            _refuse_link(path)
+            if not os.path.isdir(path):
+                if os.path.lexists(path):
+                    raise NotADirectoryError(errno.ENOTDIR, "Tool output storage is not a directory", path)
+                raise FileNotFoundError(errno.ENOENT, "Tool output storage is missing", path)
+            return cls(path, None)
+        parent = os.open(outputs_dir, _STORAGE_DIR_FLAGS)
+        try:
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            return cls(path, os.open(name, _STORAGE_DIR_FLAGS, dir_fd=parent))
+        finally:
+            os.close(parent)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def entry(self, name: str) -> str:
+        """Name *name* relative to the descriptor, or by full path without one."""
+        return name if self.fd is not None else os.path.join(self.path, name)
+
+    def at(self) -> dict[str, int]:
+        return {} if self.fd is None else {"dir_fd": self.fd}
+
+    def rename_at(self) -> dict[str, int]:
+        return {} if self.fd is None else {"src_dir_fd": self.fd, "dst_dir_fd": self.fd}
+
+    def open_private(self, name: str, flags: int) -> int:
+        """Restrict the staging file from creation, before any tool output is written."""
+        return os.open(name, flags, 0o600, **self.at())
+
+    def open_read(self, name: str) -> BinaryIO:
+        """Open *name* for reading without following a final link or waiting on a pipe.
+
+        Raises ``_NotRegularFile`` for anything but a regular file, checked on
+        the opened descriptor so the check and the read see the same entry.
+        """
+        if self.fd is None:
+            filepath = os.path.join(self.path, name)
+            _refuse_link(filepath)
+            fd = os.open(filepath, _STORAGE_FILE_READ_FLAGS)
+        else:
+            fd = os.open(name, _STORAGE_FILE_READ_FLAGS, dir_fd=self.fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _NotRegularFile(errno.EINVAL, "Not a regular file", name)
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def unlink(self, name: str) -> None:
+        os.unlink(self.entry(name), **self.at())
+
+
 def _externalize(
     content: str,
     *,
@@ -232,36 +420,37 @@ def _externalize(
         return None
     storage_dir = os.path.join(outputs_path, storage_subdir)
     try:
-        os.makedirs(storage_dir, exist_ok=True)
+        storage = _StorageDir.open(storage_dir, create=True)
     except OSError:
+        logger.warning("Tool output storage %s is not a plain directory; keeping the output inline", storage_dir, exc_info=True)
         return None
 
     # Each writer owns a unique sibling temp file, so concurrent calls cannot
     # truncate or clean up each other's pending output. Publish only after close
     # (also required on Windows), keeping the final filename deterministic.
-    tmp_path = None
+    tmp_name = None
     try:
         filename = _build_externalized_filename(tool_name=tool_name, tool_call_id=tool_call_id, content=content)
         filepath = os.path.join(storage_dir, filename)
         if not os.path.abspath(filepath).startswith(os.path.abspath(storage_dir)):
             return None
 
-        candidate_path = os.path.join(storage_dir, f".tool-output-{uuid.uuid4().hex}.tmp")
-        # Exclusive creation keeps per-writer ownership while honoring umask,
-        # unlike NamedTemporaryFile's fixed 0600 mode on mounted outputs.
+        candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
         # newline="" keeps the bytes equal to the stamped blob ref; Windows
         # text mode would write CRLF and restore would discard the file.
-        with open(candidate_path, "x", encoding="utf-8", newline="") as f:
-            tmp_path = candidate_path
+        with open(storage.entry(candidate_name), "x", encoding="utf-8", newline="", opener=storage.open_private) as f:
+            tmp_name = candidate_name
             f.write(content)
-        os.replace(tmp_path, filepath)
+        os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
     except (OSError, UnicodeEncodeError):
-        if tmp_path is not None:
+        if tmp_name is not None:
             try:
-                os.unlink(tmp_path)
+                storage.unlink(tmp_name)
             except OSError:
                 pass
         return None
+    finally:
+        storage.close()
 
     return f"{_VIRTUAL_OUTPUTS_BASE}/{storage_subdir}/{filename}"
 
@@ -286,20 +475,15 @@ def _host_path_for_externalized_output(
     if posixpath.normpath(virtual_path) != virtual_path or posixpath.dirname(virtual_path) != virtual_dir:
         return None
     filename = posixpath.basename(virtual_path)
-    if not filename or filename in {".", ".."}:
+    if not filename or filename in {".", ".."} or "\\" in filename or "\0" in filename:
         return None
 
-    outputs_root = os.path.realpath(os.path.abspath(outputs_path))
-    storage_root = os.path.realpath(os.path.join(outputs_root, storage_subdir))
-    candidate = os.path.realpath(os.path.join(storage_root, filename))
-    try:
-        if os.path.commonpath([outputs_root, storage_root]) != outputs_root:
-            return None
-        if os.path.commonpath([storage_root, candidate]) != storage_root:
-            return None
-    except ValueError:
-        return None
-    if os.path.dirname(candidate) != storage_root:
+    # Stay anchored at the thread's own outputs directory. Resolving links here
+    # would move the root along with a sandbox-planted link; _StorageDir opens
+    # both levels without following one instead.
+    storage_dir = os.path.join(os.path.normpath(os.path.abspath(outputs_path)), storage_subdir)
+    candidate = os.path.join(storage_dir, filename)
+    if os.path.dirname(candidate) != storage_dir or os.path.basename(candidate) != filename:
         return None
     return candidate
 
@@ -716,10 +900,29 @@ def _patch_tool_message(
     if tool_name in config.exempt_tools:
         return msg
 
-    text, retained_blocks = _split_budgetable_content(msg.content)
-    if text is None:
+    trigger = _effective_trigger(tool_name, config)
+    split_all = _split_budgetable_content(msg.content)
+    if split_all.text is None:
         return msg
 
+    split = split_all
+    kept_len = 0
+    if trigger > 0 and split_all.carriers:
+        candidate = _split_budgetable_content(msg.content, carrier_trigger=trigger)
+        candidate_kept = _kept_provider_text_len(candidate)
+        if candidate_kept > 0 and candidate.text is not None:
+            externalize_threshold = config.tool_overrides.get(tool_name, config.externalize_min_chars)
+            fallback_threshold = config.fallback_max_chars
+            # Leave short provider blocks untouched only when the remaining text
+            # alone still crosses every active threshold crossed by the full
+            # output, and the kept blocks stay within the threshold themselves.
+            externalize_ok = externalize_threshold <= 0 or len(split_all.text) <= externalize_threshold or (len(candidate.text) > externalize_threshold and candidate_kept <= externalize_threshold)
+            fallback_ok = fallback_threshold <= 0 or len(split_all.text) <= fallback_threshold or (len(candidate.text) > fallback_threshold and candidate_kept < fallback_threshold)
+            if externalize_ok and fallback_ok:
+                split = candidate
+                kept_len = candidate_kept
+
+    text = split.text
     budgeted = _budget_content(
         text,
         tool_name=tool_name,
@@ -730,8 +933,23 @@ def _patch_tool_message(
         thread_id=thread_id,
         artifact=msg.artifact,
     )
+    # On inline fallback truncation (pure in-memory, no file written), verify
+    # the truncated text plus untouched provider blocks stays within the
+    # fallback limit; otherwise budget all blocks together.
+    if split is not split_all and budgeted is not None and budgeted.transform_kind == "truncated" and config.fallback_max_chars > 0 and len(budgeted.replacement) + kept_len > config.fallback_max_chars:
+        split = split_all
+        text = split.text
+        budgeted = _budget_content(
+            text,
+            tool_name=tool_name,
+            tool_call_id=msg.tool_call_id or "",
+            outputs_path=outputs_path,
+            config=config,
+            sandbox=sandbox,
+            thread_id=thread_id,
+            artifact=msg.artifact,
+        )
     update: dict[str, Any] = {}
-    trigger = _effective_trigger(tool_name, config)
     citation_result = None
     if budgeted is not None and budgeted.artifact is not None:
         update["artifact"] = budgeted.artifact
@@ -749,7 +967,7 @@ def _patch_tool_message(
         replacement, artifact = prune_sources(replacement, update.get("artifact", msg.artifact))
         if artifact is not msg.artifact or "artifact" in update:
             update["artifact"] = artifact
-    update["content"] = [{"type": "text", "text": replacement}, *retained_blocks] if retained_blocks else replacement
+    update["content"] = _replace_budgeted_content(split, replacement)
     if getattr(msg, "response_metadata", None):
         update["response_metadata"] = dict(msg.response_metadata)
     new_kwargs = dict(getattr(msg, "additional_kwargs", None) or {})
@@ -948,40 +1166,47 @@ def _has_tool_output_blob_refs(messages: list[Any]) -> bool:
     return any(isinstance(message, ToolMessage) and isinstance(getattr(message, "additional_kwargs", None), dict) and TOOL_OUTPUT_BLOB_KEY in message.additional_kwargs for message in messages)
 
 
-def _write_restored_output(filepath: str, data: bytes) -> bool:
-    """Atomically publish restored bytes without exposing a partial file."""
-    directory = os.path.dirname(filepath)
-    tmp_path: str | None = None
+def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir | None = None) -> bool:
+    """Atomically publish restored bytes without exposing a partial file.
+
+    Pass the *storage* handle that inspected the local copy, so the write
+    lands in that same directory; without one, the directory is opened (and
+    created) here.
+    """
+    directory, filename = os.path.split(filepath)
+    owned: _StorageDir | None = None
+    tmp_name: str | None = None
     try:
-        os.makedirs(directory, exist_ok=True)
-        candidate_path = os.path.join(directory, f".tool-output-{uuid.uuid4().hex}.tmp")
-        # Match initial publication's creation permissions for mounted sandbox
-        # readers, while retaining the recovering Gateway's restrictive umask.
-        with open(candidate_path, "xb") as handle:
-            tmp_path = candidate_path
+        if storage is None:
+            storage = owned = _StorageDir.open(directory, create=True)
+        candidate_name = f".tool-output-{uuid.uuid4().hex}.tmp"
+        with open(storage.entry(candidate_name), "xb", opener=storage.open_private) as handle:
+            tmp_name = candidate_name
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, filepath)
-        tmp_path = None
+        os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
+        tmp_name = None
         return True
     except OSError:
         logger.warning("Failed to restore externalized tool output on this Gateway", exc_info=True)
         return False
     finally:
-        if tmp_path is not None:
+        if tmp_name is not None and storage is not None:
             try:
-                os.unlink(tmp_path)
+                storage.unlink(tmp_name)
             except FileNotFoundError:
                 pass
             except OSError:
                 logger.warning("Failed to clean up tool-output restore temp file", exc_info=True)
+        if owned is not None:
+            owned.close()
 
 
-def _discard_mismatched_output(filepath: str) -> None:
+def _discard_mismatched_output(storage: _StorageDir, filename: str) -> None:
     """Do not leave known-wrong bytes behind a trusted read_file reference."""
     try:
-        os.unlink(filepath)
+        storage.unlink(filename)
     except FileNotFoundError:
         pass
     except OSError:
@@ -1023,46 +1248,62 @@ def _restore_tool_output_blobs(messages: list[Any], *, outputs_path: str) -> Non
         )
         if filepath is None:
             continue
-
-        local_mismatch = False
+        directory, filename = os.path.split(filepath)
+        # One handle covers inspection, restoration and mismatch cleanup, so a
+        # link swapped in between them cannot redirect any of the three.
         try:
-            if os.stat(filepath).st_size != ref.size:
-                local_mismatch = True
-            else:
-                with open(filepath, "rb") as handle:
-                    if ref.matches(handle.read()):
-                        continue
-                    local_mismatch = True
+            storage = _StorageDir.open(directory, create=False)
         except FileNotFoundError:
-            pass
+            storage = None
         except OSError:
-            logger.warning("Failed to inspect local externalized tool output", exc_info=True)
+            logger.warning("Tool output storage %s is not a plain directory; skipping restore", directory, exc_info=True)
+            continue
 
-        if not store_resolved:
-            blob_store = get_blob_store_if_enabled()
-            store_resolved = True
-        if blob_store is None:
-            if local_mismatch:
-                _discard_mismatched_output(filepath)
-            continue
         try:
-            data = blob_store.get_bytes(ref)
-        except BlobStoreError:
-            logger.warning(
-                "Failed to resolve externalized tool output blob %s",
-                ref.sha256[:12],
-                exc_info=True,
-            )
-            if local_mismatch:
-                _discard_mismatched_output(filepath)
-            continue
-        if not ref.matches(data):
-            logger.warning("Blob backend returned mismatched tool output %s", ref.sha256[:12])
-            if local_mismatch:
-                _discard_mismatched_output(filepath)
-            continue
-        if not _write_restored_output(filepath, data) and local_mismatch:
-            _discard_mismatched_output(filepath)
+            local_mismatch = False
+            if storage is not None:
+                try:
+                    with storage.open_read(filename) as handle:
+                        if os.fstat(handle.fileno()).st_size != ref.size or not ref.matches(handle.read()):
+                            local_mismatch = True
+                        else:
+                            continue
+                except FileNotFoundError:
+                    pass
+                except _NotRegularFile:
+                    # A planted pipe or device is replaced like wrong bytes.
+                    local_mismatch = True
+                except OSError:
+                    logger.warning("Failed to inspect local externalized tool output", exc_info=True)
+
+            if not store_resolved:
+                blob_store = get_blob_store_if_enabled()
+                store_resolved = True
+            if blob_store is None:
+                if storage is not None and local_mismatch:
+                    _discard_mismatched_output(storage, filename)
+                continue
+            try:
+                data = blob_store.get_bytes(ref)
+            except BlobStoreError:
+                logger.warning(
+                    "Failed to resolve externalized tool output blob %s",
+                    ref.sha256[:12],
+                    exc_info=True,
+                )
+                if storage is not None and local_mismatch:
+                    _discard_mismatched_output(storage, filename)
+                continue
+            if not ref.matches(data):
+                logger.warning("Blob backend returned mismatched tool output %s", ref.sha256[:12])
+                if storage is not None and local_mismatch:
+                    _discard_mismatched_output(storage, filename)
+                continue
+            if not _write_restored_output(filepath, data, storage=storage) and storage is not None and local_mismatch:
+                _discard_mismatched_output(storage, filename)
+        finally:
+            if storage is not None:
+                storage.close()
 
 
 # ---------------------------------------------------------------------------

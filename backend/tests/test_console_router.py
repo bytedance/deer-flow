@@ -22,12 +22,15 @@ from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+from support.subagent_batches import create_batch, finalize_item
 
 from app.gateway.routers import console
 from deerflow.persistence.base import Base
 from deerflow.persistence.run.model import RunRow
+from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
+from deerflow.subagents.batch_service import _usage
 
 # Pinned to noon UTC so hour-level seed offsets (NOW - 1h, NOW - 2h) never cross
 # the midnight boundary into the previous calendar day, which would otherwise
@@ -218,6 +221,45 @@ class TestConsoleRuns:
 
 
 class TestConsoleUsage:
+    @pytest.mark.parametrize(
+        ("today", "at", "offset", "local_day", "in_week"),
+        [
+            ("2026-11-06", "2026-10-31T04:30:00Z", -300, "2026-10-31", True),
+            ("2026-03-13", "2026-03-07T04:30:00Z", -240, "2026-03-06", False),
+        ],
+    )
+    def test_local_days_across_dst(self, client, session_factory, monkeypatch, today, at, offset, local_day, in_week):
+        _FrozenDatetime._frozen = datetime.fromisoformat(f"{today}T12:00:00Z")
+        spent = datetime.fromisoformat(at)
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-c"))
+
+        async def insert_run():
+            async with session_factory() as session:
+                session.add(RunRow(run_id="dst", thread_id="t3", user_id="user-c", status="success", total_tokens=1200, created_at=spent, updated_at=spent))
+                await session.commit()
+
+        asyncio.run(insert_run())
+        _insert_user_c_item(session_factory, {"total_tokens": 50}, model_name="gpt-x", completed_at=spent, updated_at=spent)
+        params = {"timezone": "America/New_York", "tz_offset_minutes": offset}
+        week = client.get("/api/console/usage", params={**params, "days": 7}).json()
+        assert week["total_tokens"] == (1250 if in_week else 0)
+        month = client.get("/api/console/usage", params={**params, "days": 30}).json()
+        assert [(d["date"], d["total_tokens"]) for d in month["days"] if d["total_tokens"]] == [(local_day, 1250)]
+
+        legacy = client.get("/api/console/usage", params={"days": 30, "tz_offset_minutes": offset}).json()
+        fixed_day = (spent + timedelta(minutes=offset)).date().isoformat()
+        assert next(d for d in legacy["days"] if d["date"] == fixed_day)["total_tokens"] == 1250
+
+    def test_invalid_timezone(self, client):
+        assert client.get("/api/console/usage", params={"timezone": "Invalid/Zone"}).status_code == 422
+
+    def test_timezone_length_limit(self, client):
+        response = client.get("/api/console/usage", params={"timezone": "x" * 129})
+        assert response.status_code == 422
+        error = response.json()["detail"][0]
+        assert error["loc"] == ["query", "timezone"]
+        assert error["ctx"]["max_length"] == 128
+
     def test_daily_buckets_and_model_breakdown(self, client):
         resp = client.get("/api/console/usage", params={"days": 14})
         assert resp.status_code == 200
@@ -778,6 +820,35 @@ def _insert_user_c_item(session_factory, token_usage: dict, *, model_name: str, 
 
 
 class TestConsoleBatchItemAttempts:
+    def test_missing_batch_report_only_invalidates_affected_costs(self, client, session_factory, monkeypatch):
+        earlier = NOW - timedelta(days=3)
+
+        async def retry():
+            repo = SubagentBatchRepository(session_factory)
+            await create_batch(repo, count=1)
+            [item] = await repo.claim_items(now=earlier, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="outage", now=earlier, missing_usage={"MiniMax-M2-2026-10-01": 1})
+            [retried] = await repo.claim_items(now=NOW, lease_owner="worker", lease_seconds=60, limit=1)
+            known = _usage([{"input_tokens": 800, "output_tokens": 400, "total_tokens": 1200}], "minimax-m2")
+            assert await finalize_item(repo, retried["id"], owner="worker", succeeded=True, at=NOW, token_usage=known)
+
+        asyncio.run(retry())
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-1"))
+        monkeypatch.setattr(console, "get_app_config", _priced_config)
+
+        data = client.get("/api/console/usage", params={"days": 7}).json()
+        days = {d["date"]: d for d in data["days"]}
+        assert data["total_tokens"] == 1200
+        assert data["total_batch_items"] == 1
+        assert days[earlier.date().isoformat()]["batch_items"] == 0
+        assert list(data["by_model"]) == ["minimax-m2"]
+        assert days[earlier.date().isoformat()]["cost"] is None
+        assert days[NOW.date().isoformat()]["cost"] == pytest.approx(0.0192)
+        assert data["by_model"]["minimax-m2"]["cost"] is None
+        assert data["total_cost"] is None
+        assert client.get("/api/console/stats").json()["total_cost"] is None
+        assert client.get("/api/console/usage", params={"days": 1}).json()["total_cost"] == pytest.approx(0.0192)
+
     def test_each_model_of_an_attempt_is_priced_at_its_own_rate_with_cache_hits(self, client, session_factory, monkeypatch):
         at = NOW - timedelta(minutes=10)
         attempt = {

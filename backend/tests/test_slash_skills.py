@@ -162,6 +162,35 @@ def test_skill_activation_middleware_injects_hidden_human_context_for_model_call
     assert request.state["messages"] == [original]
 
 
+def test_skill_activation_ignores_trailing_transient_progress_hint(monkeypatch, tmp_path):
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\nUse pandas.")
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    middleware = SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)
+    original = HumanMessage(content="/data-analysis analyze uploads/foo.csv", id="msg-1")
+    hint = HumanMessage(content="framework hint", name="progress_hint")
+    request = _make_model_request(
+        [
+            original,
+            AIMessage(content="", id="a-1", tool_calls=[{"name": "bash", "args": {}, "id": "call-1"}]),
+            ToolMessage(content="tool result", tool_call_id="call-1", id="t-1"),
+            hint,
+        ]
+    )
+    captured = {}
+
+    def handler(model_request: ModelRequest):
+        captured["messages"] = model_request.messages
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(request, handler)
+
+    assert isinstance(result, AIMessage)
+    assert is_slash_skill_activation_reminder(captured["messages"][0])
+    assert captured["messages"][1] is original
+    assert captured["messages"][-1] is hint
+
+
 def test_skill_activation_middleware_reads_public_skill_from_real_user_scoped_storage(monkeypatch, tmp_path):
     skills_root = tmp_path / "skills"
     skill_dir = skills_root / "public" / "ppt-generation"

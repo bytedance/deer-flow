@@ -78,6 +78,7 @@ import stat
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Any, Literal, TypedDict
 
 from markdown_it import MarkdownIt
@@ -152,6 +153,12 @@ def _unittest_test_summary_holds(text: str) -> bool:
 # must not be mistaken for Go's package-level `ok` record above.
 _NODE_TEST_POINT_RE = re.compile(r"^[ \t]*(?:\#[ \t]+Subtest:[^\r\n]*|(?:not )?ok[ \t]+[0-9]+(?:[ \t]+[-#][^\r\n]*|[ \t]*)|[✔✖﹣▶⚠][ \t]+[^\r\n]*)\r?$", re.MULTILINE)
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+# In pytest output a parameter ID can precede a verbose outcome or a short
+# report's optional " - message". Keep the outcome, message and actual totals.
+_PYTEST_PARAMETER_ID_RE = re.compile(
+    r"(\.py::[^\[\r\n]+)\[[^\r\n]*?\](?=[ \t]+(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS)\b|[ \t]+-[ \t]|[ \t]*\r?$)",
+    re.MULTILINE,
+)
 _NODE_TEST_SUMMARY_RE = re.compile(
     r"^(?P<prefix>\#|ℹ)[ \t]+tests (?P<total>[0-9]{1,9})\r?\n"
     r"(?P=prefix)[ \t]+suites [0-9]{1,9}\r?\n"
@@ -596,6 +603,7 @@ def _read_bounded_file_content(
     the owning event loop; ``None`` rechecks the live grant here (sync path).
     """
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
+    from deerflow.runtime.user_context import runtime_authorization_context
     from deerflow.sandbox.tools import _resolve_local_read_path, ensure_sandbox_initialized, is_local_sandbox
 
     if not is_local_sandbox(runtime):
@@ -623,7 +631,7 @@ def _read_bounded_file_content(
         return payload[:-4] if payload.endswith(b"\n000") else None
     # Reuse live sandbox authorization; persisted local sandbox IDs cannot bypass revoked permissions.
     if admission_denied is None:
-        authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+        authorize_sandbox_execution(context=runtime_authorization_context(runtime), app_config=safe_app_config())
     host_path = _resolve_local_read_path(resolved, thread_data)
     if host_path == resolved:
         return None
@@ -913,10 +921,11 @@ def _check_file_leaf(
     local = is_local_sandbox(runtime)
     if local and admission_denied is None:
         from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
+        from deerflow.runtime.user_context import runtime_authorization_context
 
         # Authorize before canonicalization or metadata probes.
         try:
-            authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+            authorize_sandbox_execution(context=runtime_authorization_context(runtime), app_config=safe_app_config())
         except SandboxError:
             base["detail"] = "sandbox access denied; file unverified"
             return base
@@ -2188,6 +2197,7 @@ def summarize_test_output(output: str) -> Literal["passed", "failed", "unverifie
     # Test names are arbitrary data, not runner summaries. Exclude TAP/spec
     # point labels from negative/zero evidence too (`test('1 failed', ...)`).
     text = _NODE_TEST_POINT_RE.sub("", _ANSI_SGR_RE.sub("", output))
+    text = _PYTEST_PARAMETER_ID_RE.sub(r"\1[]", text)
     build_summary = _build_test_summary_holds(text)
     node_summary = _node_test_summary_outcome(text)
     if node_summary is not None:
@@ -2380,29 +2390,28 @@ async def check_acceptance_criteria_async(
     acquisition. Drain the checklist before the parent releases its sandbox.
     """
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
+    from deerflow.runtime.user_context import runtime_authorization_context
     from deerflow.sandbox.exceptions import SandboxError
     from deerflow.sandbox.lease import run_sync_lifecycle_operation
-    from deerflow.sandbox.tools import _SANDBOX_AUTHORIZATION_CHECKED
+    from deerflow.sandbox.tools import _share_sandbox_grant
 
     criteria = normalize_acceptance_criteria(acceptance_criteria)
     if not criteria:
         return None
 
     admission_denied: bool | None = None
-    token = None
+    grant = nullcontext()
     if any(parse_file_criterion(criterion) is not None for criterion in criteria):
+        context = runtime_authorization_context(runtime)
         try:
-            await authorize_sandbox_execution_async(
-                context=getattr(runtime, "context", None) or {},
-                app_config=await safe_app_config_async(),
-            )
+            await authorize_sandbox_execution_async(context=context, app_config=await safe_app_config_async())
         except SandboxError:
             admission_denied = True
         else:
             admission_denied = False
-            token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
+            grant = _share_sandbox_grant(runtime, context["user_id"])
 
-    try:
+    with grant:
         return await run_sync_lifecycle_operation(
             check_acceptance_criteria,
             criteria,
@@ -2411,9 +2420,6 @@ async def check_acceptance_criteria_async(
             bash_executions=bash_executions,
             admission_denied=admission_denied,
         )
-    finally:
-        if token is not None:
-            _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 def validate_acceptance_verdict(value: object) -> AcceptanceVerdict | None:

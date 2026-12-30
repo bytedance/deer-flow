@@ -48,6 +48,8 @@ PROVIDERS = (
     ManagedModelProvider("zai", "Z.AI (International, API)", "https://api.z.ai/api/paas/v4", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("minimax", "MiniMax (International, API)", "https://api.minimax.io/v1", _MINIMAX, defaults={"temperature": 1.0}),
     ManagedModelProvider("minimax-cn", "MiniMax (China, API)", "https://api.minimaxi.com/v1", _MINIMAX, defaults={"temperature": 1.0}),
+    ManagedModelProvider("minimax-token-plan", "MiniMax (International, Token Plan)", "https://api.minimax.io/v1", _MINIMAX, defaults={"temperature": 1.0}),
+    ManagedModelProvider("minimax-cn-token-plan", "MiniMax (China, Token Plan)", "https://api.minimax.cn/v1", _MINIMAX, defaults={"temperature": 1.0}),
     ManagedModelProvider("stepfun", "StepFun", "https://api.stepfun.com/v1", _STEPFUN),
     ManagedModelProvider("openai-compatible", "Custom OpenAI-compatible", None),
 )
@@ -161,8 +163,15 @@ def _capabilities(provider: str, model: str) -> dict[str, Any]:
         )
     elif provider in {"minimax", "minimax-cn"} and model in {"MiniMax-M2.7", "MiniMax-M2.7-highspeed"}:
         result["reasoning"] = {"thinking": "required", "dialect": "none", "history": "preserve"}
-    elif provider in {"minimax", "minimax-cn"} and model in {"MiniMax-M4", "MiniMax-M3.1-Flash"}:
+    elif provider in {"minimax", "minimax-cn", "minimax-token-plan", "minimax-cn-token-plan"} and model in {"MiniMax-M4", "MiniMax-M3.1-Flash"}:
         result.update(supports_vision=True, reasoning={"thinking": "required", "dialect": "none", "history": "preserve"})
+    elif provider in {"minimax-token-plan", "minimax-cn-token-plan"} and model == "DeepSeek-Flash":
+        result.update(
+            supports_vision=True,
+            reasoning={"thinking": "optional", "dialect": "none", "history": "preserve"},
+            when_thinking_enabled={"extra_body": {"thinking": {"type": "adaptive"}}},
+            when_thinking_disabled={"extra_body": {"thinking": {"type": "disabled"}}},
+        )
     elif provider in {"minimax", "minimax-cn"} and model == "MiniMax-M3":
         result.update(
             supports_vision=True,

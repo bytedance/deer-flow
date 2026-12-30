@@ -13,9 +13,18 @@ from sqlalchemy.orm import aliased
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
+from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
+from deerflow.persistence.scheduled_task_runs.projection import (
+    account_launch,
+    advance_schedule,
+    can_project,
+    is_fixed_cron_occurrence,
+    once_run_still_scheduled,
+    pause_unschedulable,
+    run_metadata_links_occurrence,
+    run_metadata_matches_occurrence,
+)
 from deerflow.persistence.scheduled_tasks.model import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -24,7 +33,7 @@ from deerflow.persistence.scheduled_tasks.model import (
 )
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
@@ -187,6 +196,12 @@ class ScheduledTaskRunRepository:
         self._run_repository = run_repository or RunRepository(session_factory)
         self._recovery_terminal_publisher = recovery_terminal_publisher
         self._finalization_observer: FinalizationObserver | None = None
+        # Occurrences whose startup repair failed, with the launch-claim
+        # generation observed at the scan. Nothing later in a single-instance
+        # poll revisits a ``running`` occurrence whose durable run is missing,
+        # so the service retries these exact identities while the generation
+        # still matches.
+        self._startup_recovery_pending: list[tuple[str, str, int]] = []
 
     def set_finalization_observer(self, callback: FinalizationObserver | None) -> None:
         self._finalization_observer = callback
@@ -194,6 +209,9 @@ class ScheduledTaskRunRepository:
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRunRow) -> dict[str, Any]:
         data = row.to_dict(exclude={"occurrence_seq", "launch_accounted"})
+        if row.status == "launching" and row.run_id is None:
+            # A claim's tentative start is not yet proof of a launch.
+            data["started_at"] = None
         for key in (
             "scheduled_for",
             "lease_expires_at",
@@ -225,7 +243,7 @@ class ScheduledTaskRunRepository:
             row.started_at = candidate.created_at
 
     @staticmethod
-    def _associate_task_with_run(
+    async def _associate_task_with_run(
         task: ScheduledTaskRow | None,
         row: ScheduledTaskRunRow,
         candidate: RunRow,
@@ -236,9 +254,9 @@ class ScheduledTaskRunRepository:
         account_launch(task, row, candidate.run_id)
         if task.last_run_id == candidate.run_id or not can_project(task, row):
             return
-        launched_at = candidate.created_at
-        if launched_at.tzinfo is None:
-            launched_at = launched_at.replace(tzinfo=UTC)
+        # Match completion's projection even if the run store's clock falls
+        # on the other side of a cron slot from the recorded launch attempt.
+        launched_at = utc(row.started_at if row.started_at is not None and is_fixed_cron_occurrence(task, row) else candidate.created_at)
         task.last_run_at = launched_at
         task.last_run_id = candidate.run_id
         task.last_thread_id = row.thread_id
@@ -246,12 +264,7 @@ class ScheduledTaskRunRepository:
         # cadence while repairing launch bookkeeping after a crash.
         schedule_error = None
         if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger):
-            task.next_run_at, schedule_error = stored_next_run_at(
-                task.schedule_type,
-                task.schedule_spec,
-                task.timezone,
-                now=launched_at,
-            )
+            schedule_error = await advance_schedule(task, row, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         task.updated_at = datetime.now(UTC)
@@ -443,11 +456,16 @@ class ScheduledTaskRunRepository:
         evaluator's reason is deliberately not the summary; it stays in
         ``goal_verdict``.
         """
-        number = run_number_expression(ScheduledTaskRunRow).label("run_number")
-        stmt = select(ScheduledTaskRunRow, number, RunRow.total_tokens, RunRow.last_ai_message).outerjoin(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id).where(ScheduledTaskRunRow.task_id == task_id)
+        # Pick the page before counting launches for each row. Otherwise SQLite
+        # can run the correlated count for every occurrence it considers while sorting.
+        order = (ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+        ids = select(ScheduledTaskRunRow.id).where(ScheduledTaskRunRow.task_id == task_id)
         if status is not None:
-            stmt = stmt.where(ScheduledTaskRunRow.status == status)
-        stmt = stmt.order_by(ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc()).limit(limit).offset(offset)
+            ids = ids.where(ScheduledTaskRunRow.status == status)
+        page = ids.order_by(*order).limit(limit).offset(offset).subquery()
+        number = run_number_expression(ScheduledTaskRunRow).label("run_number")
+        stmt = select(ScheduledTaskRunRow, number, RunRow.total_tokens, RunRow.last_ai_message).join(page, page.c.id == ScheduledTaskRunRow.id)
+        stmt = stmt.outerjoin(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id).order_by(*order)
         async with self._sf() as session:
             result = await session.execute(stmt)
             rows = []
@@ -667,12 +685,18 @@ class ScheduledTaskRunRepository:
             ]
             if created_after is not None:
                 claim_conditions.append(ScheduledTaskRunRow.created_at > created_after)
+            # A queued retry can cross another cron slot. If completion wins
+            # the race with launch bookkeeping, it needs this attempt's clock
+            # before it releases the active slot. Keep scheduled_for as the
+            # admission time for queue expiry and late launch reconciliation.
+            delayed_cron = is_fixed_cron_occurrence(task, row) and utc(row.scheduled_for) < utc(now)
             # Start the lease in the UPDATE, after any wait for the claim locks.
             claimed = await session.scalar(
                 update(ScheduledTaskRunRow)
                 .where(*claim_conditions)
                 .values(
                     status="launching",
+                    started_at=now if delayed_cron else None,
                     lease_owner=lease_owner,
                     lease_expires_at=_launch_lease_time(session, seconds_from_now=lease_seconds),
                     # attempt_count doubles as the launch-claim generation:
@@ -712,6 +736,7 @@ class ScheduledTaskRunRepository:
                 .where(*conditions)
                 .values(
                     status="queued",
+                    started_at=None,
                     lease_owner=None,
                     lease_expires_at=None,
                     error=error,
@@ -778,18 +803,11 @@ class ScheduledTaskRunRepository:
                         else:
                             schedule_error = None
                             if row.trigger == "manual":
-                                next_at = task.next_run_at
                                 task_status = task.status or "enabled"
                             else:
-                                next_at, schedule_error = stored_next_run_at(
-                                    task.schedule_type,
-                                    task.schedule_spec,
-                                    task.timezone,
-                                    now=now,
-                                )
+                                schedule_error = await advance_schedule(task, row, now=now)
                                 task_status = "failed" if task.schedule_type == "once" else "enabled"
                             task.status = task_status
-                            task.next_run_at = next_at
                             task.last_thread_id = row.thread_id
                             task.last_error = error
                             task.lease_owner = None
@@ -844,17 +862,10 @@ class ScheduledTaskRunRepository:
                 schedule_error = None
                 if row.trigger == "manual":
                     task_status = task.status or "enabled"
-                    next_at = task.next_run_at
                 else:
                     task_status = "failed" if task.schedule_type == "once" else "enabled"
-                    next_at, schedule_error = stored_next_run_at(
-                        task.schedule_type,
-                        task.schedule_spec,
-                        task.timezone,
-                        now=now,
-                    )
+                    schedule_error = await advance_schedule(task, row, now=now)
                 task.status = task_status
-                task.next_run_at = next_at
                 task.last_run_at = now
                 task.last_run_id = None
                 task.last_thread_id = row.thread_id
@@ -945,7 +956,13 @@ class ScheduledTaskRunRepository:
             return True
 
     async def recover_expired_launch_claims(self, *, error: str, now: datetime) -> int:
-        """Recover single-instance claims that outlived their short lease."""
+        """Recover single-instance claims that outlived their short lease.
+
+        Each candidate commits in its own transaction. A damaged occurrence
+        rolls back only its own writes, is logged, and stays eligible for the
+        next pass; it cannot withhold recovery from the remaining occurrences
+        (see ``app/scheduler/guide/failure-isolation.md``).
+        """
         async with self._sf() as session:
             stmt = (
                 select(ScheduledTaskRunRow.id, ScheduledTaskRunRow.task_id)
@@ -956,34 +973,47 @@ class ScheduledTaskRunRepository:
                 .order_by(ScheduledTaskRunRow.task_id.asc(), ScheduledTaskRunRow.id.asc())
             )
             row_keys = list((await session.execute(stmt)).all())
-            recovered = 0
-            for row_id, task_id in row_keys:
-                task = await self._lock_task(session, task_id)
-                row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
-                if row is None or row.status != "launching":
-                    continue
-                # The scan only identifies candidates. While waiting for the
-                # parent lock, the old launch can requeue and a manual trigger
-                # can claim this same occurrence again, even under the same
-                # lease owner. Revalidate expiry under the write lock before
-                # clearing any claim or reconciling its underlying run.
-                if await _launch_lease_is_alive(session, row.lease_expires_at):
-                    continue
-                candidate = await self._find_underlying_run(session, row, task)
-                row.lease_owner = None
-                row.lease_expires_at = None
-                if candidate is None:
-                    row.status = "queued"
-                elif candidate.status in {"pending", "running"}:
-                    self._associate_scheduled_run(row, candidate)
-                    self._associate_task_with_run(task, row, candidate)
-                    row.status = "running"
-                    row.error = None
-                else:
-                    await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
-                recovered += 1
-            await session.commit()
-            return recovered
+        recovered = 0
+        for row_id, task_id in row_keys:
+            try:
+                async with self._sf() as session:
+                    task = await self._lock_task(session, task_id)
+                    row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
+                    if row is None or row.status != "launching":
+                        await session.rollback()
+                        continue
+                    # The scan only identifies candidates. While waiting for the
+                    # parent lock, the old launch can requeue and a manual trigger
+                    # can claim this same occurrence again, even under the same
+                    # lease owner. Revalidate expiry under the write lock before
+                    # clearing any claim or reconciling its underlying run.
+                    if await _launch_lease_is_alive(session, row.lease_expires_at):
+                        await session.rollback()
+                        continue
+                    candidate = await self._find_underlying_run(session, row, task)
+                    row.lease_owner = None
+                    row.lease_expires_at = None
+                    if candidate is None:
+                        row.status = "queued"
+                        row.started_at = None
+                    elif candidate.status in {"pending", "running"}:
+                        self._associate_scheduled_run(row, candidate)
+                        await self._associate_task_with_run(task, row, candidate)
+                        row.status = "running"
+                        row.error = None
+                    else:
+                        await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
+                    await session.commit()
+                    recovered += 1
+            except Exception:
+                # The per-row session above rolls back this occurrence only.
+                # Keep the remaining candidates eligible for this pass instead
+                # of letting one damaged row block every expired claim.
+                logger.exception(
+                    "Failed to recover expired scheduled launch %s; continuing with the remaining occurrences",
+                    row_id,
+                )
+        return recovered
 
     async def update_status(
         self,
@@ -1066,11 +1096,18 @@ class ScheduledTaskRunRepository:
         Waiting rows are durable queue entries and survive restart. A
         ``launching`` row without a committed live run is safe to retry; a
         ``running`` row belonged to the dead in-process runtime.
+
+        Each candidate commits in its own transaction, so one damaged
+        occurrence cannot abort the startup sweep or leave the remaining
+        occurrences unrecovered. Failed identities are retained for
+        ``retry_pending_startup_recovery`` because no later single-instance
+        poll revisits a ``running`` occurrence whose durable run is missing.
         """
         stmt = (
             select(
                 ScheduledTaskRunRow.id,
                 ScheduledTaskRunRow.task_id,
+                ScheduledTaskRunRow.attempt_count,
             )
             .where(ScheduledTaskRunRow.status.in_(EXECUTING_RUN_STATUSES))
             .order_by(
@@ -1081,22 +1118,64 @@ class ScheduledTaskRunRepository:
         now = datetime.now(UTC)
         async with self._sf() as session:
             row_keys = list((await session.execute(stmt)).all())
-            recovered = 0
-            for row_id, task_id in row_keys:
-                task = await self._lock_task(session, task_id)
-                row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
-                if row is None or row.status not in EXECUTING_RUN_STATUSES:
-                    continue
-                row.lease_owner = None
-                row.lease_expires_at = None
-                candidate = await self._find_underlying_run(session, row, task)
-                if row.status == "launching" and candidate is None:
-                    row.status = "queued"
-                else:
-                    await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
-                recovered += 1
-            await session.commit()
-            return recovered
+        recovered, failed = await self._recover_stale_occurrences(row_keys, error=error, now=now, phase="at startup")
+        self._startup_recovery_pending = failed
+        return recovered
+
+    async def retry_pending_startup_recovery(self, *, error: str, now: datetime) -> int:
+        """Retry the startup occurrences whose repair failed, one poll at a time.
+
+        Only identities that failed at startup are revisited, and each carries
+        the launch-claim generation observed at that time. Under the row lock
+        the retry skips a row whose ``attempt_count`` advanced, so a queue
+        reclaim that started the occurrence again is never mistaken for the
+        dead attempt and cannot release its slot or interrupt its live run.
+        """
+        pending = list(self._startup_recovery_pending)
+        if not pending:
+            return 0
+        recovered, failed = await self._recover_stale_occurrences(pending, error=error, now=now, phase="on startup retry")
+        self._startup_recovery_pending = failed
+        return recovered
+
+    async def _recover_stale_occurrences(self, row_keys: list[tuple[str, str, int]], *, error: str, now: datetime, phase: str) -> tuple[int, list[tuple[str, str, int]]]:
+        recovered = 0
+        failed: list[tuple[str, str, int]] = []
+        for row_id, task_id, attempt_count in row_keys:
+            try:
+                async with self._sf() as session:
+                    task = await self._lock_task(session, task_id)
+                    row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
+                    if row is None or row.status not in EXECUTING_RUN_STATUSES:
+                        await session.rollback()
+                        continue
+                    # The scan only identified a candidate. A queue reclaim can
+                    # requeue and start this same occurrence while a retry is
+                    # outstanding, so the recorded generation must still match
+                    # under the lock before this pass changes its lease/status.
+                    if int(row.attempt_count or 0) != attempt_count:
+                        await session.rollback()
+                        continue
+                    row.lease_owner = None
+                    row.lease_expires_at = None
+                    candidate = await self._find_underlying_run(session, row, task)
+                    if row.status == "launching" and candidate is None:
+                        row.status = "queued"
+                        row.started_at = None
+                    else:
+                        await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
+                    await session.commit()
+                    recovered += 1
+            except Exception:
+                # The per-row session above rolls back this occurrence only;
+                # the remaining candidates of the pass still finish.
+                failed.append((row_id, task_id, attempt_count))
+                logger.exception(
+                    "Failed to reconcile stale scheduled occurrence %s %s; continuing with the remaining occurrences",
+                    row_id,
+                    phase,
+                )
+        return recovered, failed
 
     async def reconcile_active_runs(
         self,
@@ -1152,116 +1231,133 @@ class ScheduledTaskRunRepository:
                 )
             )
             row_keys = list(result.all())
-            stale = 0
-            associations: list[tuple[ScheduledTaskRow | None, ScheduledTaskRunRow, RunRow]] = []
-            finalizations: list[tuple[ScheduledTaskRow | None, ScheduledTaskRunRow, RunRow | None]] = []
-            for row_id, task_id in row_keys:
-                # Keep the same task -> scheduled-run lock order used by
-                # pause/delete. Reversing these two locks lets a user action
-                # and a peer reconciliation deadlock each other on Postgres.
-                # Multi-instance reconciliation is Postgres-only. Keep this a
-                # row lock without SQLite's writer-lock emulation because the
-                # SQLite regression path performs durable-run takeover in a
-                # nested short transaction below.
-                task = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
-                row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
-                if row is None or row.status not in EXECUTING_RUN_STATUSES:
-                    continue
-                candidate = await self._find_underlying_run(session, row, task)
-                if candidate is not None:
-                    self._associate_scheduled_run(row, candidate)
-                    # Defer parent writes until all run takeovers have finished.
-                    # Flushing a parent mutation before claim_for_takeover()
-                    # would hold SQLite's writer lock across the nested short
-                    # transaction used by that durable-run CAS.
-                    associations.append((task, row, candidate))
-                if candidate is not None and candidate.status not in {"pending", "running"}:
-                    finalizations.append((task, row, candidate))
-                    stale += 1
-                    continue
-                if candidate is not None and candidate.status in {"pending", "running"}:
-                    if _lease_is_alive(candidate.lease_expires_at, now=now, grace_seconds=lease_grace_seconds):
-                        # A peer can observe the committed durable run before
-                        # the launcher writes its scheduled-run bookkeeping.
-                        # Once reconciliation releases the short launch claim,
-                        # that owner-fenced write must be allowed to fail
-                        # without leaving incomplete or stale history behind.
-                        row.error = None
-                        if row.status == "launching":
-                            row.status = "running"
-                            row.lease_owner = None
-                            row.lease_expires_at = None
+        stale = 0
+        for row_id, task_id in row_keys:
+            try:
+                async with self._sf() as session:
+                    # Keep the same task -> scheduled-run lock order used by
+                    # pause/delete. Reversing these two locks lets a user action
+                    # and a peer reconciliation deadlock each other on Postgres.
+                    # Multi-instance reconciliation is Postgres-only. Keep this a
+                    # row lock without SQLite's writer-lock emulation because the
+                    # SQLite regression path performs durable-run takeover in a
+                    # separate short transaction below.
+                    task = await session.get(ScheduledTaskRow, task_id, with_for_update=True)
+                    row = await session.get(ScheduledTaskRunRow, row_id, with_for_update=True)
+                    if row is None or row.status not in EXECUTING_RUN_STATUSES:
+                        await session.rollback()
                         continue
-                    # Run takeover commits in its own short transaction. If this
-                    # outer commit fails, the next poll finishes scheduled-row
-                    # bookkeeping while the run remains safely terminal.
-                    claimed = await self._run_repository.claim_for_takeover(
-                        candidate.run_id,
-                        grace_seconds=lease_grace_seconds,
-                        error=error,
-                        stop_reason="scheduled_task_orphan_recovered",
-                    )
-                    if claimed and self._recovery_terminal_publisher is not None:
-                        target = self._recovery_terminal_publisher.authorize_takeover(
-                            claimed=claimed,
-                            thread_id=candidate.thread_id,
-                            run_id=candidate.run_id,
-                            user_id=candidate.user_id,
-                            operation_kind=candidate.operation_kind,
-                            run_incarnation=candidate.run_incarnation,
-                            retention_revision=candidate.evidence_retention_revision,
-                        )
-                        if target is not None:
-                            recovery_targets.append(target)
-                    if not claimed:
-                        refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
-                        if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
+                    candidate = await self._find_underlying_run(session, row, task)
+                    if candidate is not None:
+                        self._associate_scheduled_run(row, candidate)
+                    if candidate is not None and candidate.status not in {"pending", "running"}:
+                        await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
+                        await session.commit()
+                        stale += 1
+                        continue
+                    if candidate is not None and candidate.status in {"pending", "running"}:
+                        if _lease_is_alive(candidate.lease_expires_at, now=now, grace_seconds=lease_grace_seconds):
+                            # A peer can observe the committed durable run before
+                            # the launcher writes its scheduled-run bookkeeping.
+                            # Once reconciliation releases the short launch claim,
+                            # that owner-fenced write must be allowed to fail
+                            # without leaving incomplete or stale history behind.
+                            row.error = None
+                            if row.status == "launching":
+                                row.status = "running"
+                                row.lease_owner = None
+                                row.lease_expires_at = None
+                            await self._associate_task_with_run(task, row, candidate)
+                            await session.commit()
                             continue
-                        if refreshed is not None:
-                            # Completion can beat takeover. Its committed
-                            # terminal outcome/verdict is stronger than the
-                            # active snapshot read above. Keep this detached:
-                            # recovery must not write a stale ORM RunRow back.
-                            candidate = RunRow(
-                                run_id=candidate.run_id,
+                        # Run takeover commits in its own short transaction. The
+                        # occurrence bookkeeping below commits separately, so a
+                        # failure here leaves the run safely terminal and lets the
+                        # next poll finish this row.
+                        claimed = await self._run_repository.claim_for_takeover(
+                            candidate.run_id,
+                            grace_seconds=lease_grace_seconds,
+                            error=error,
+                            stop_reason="scheduled_task_orphan_recovered",
+                        )
+                        if claimed and self._recovery_terminal_publisher is not None:
+                            target = self._recovery_terminal_publisher.authorize_takeover(
+                                claimed=claimed,
                                 thread_id=candidate.thread_id,
+                                run_id=candidate.run_id,
                                 user_id=candidate.user_id,
-                                created_at=candidate.created_at,
-                                status=refreshed["status"],
-                                error=refreshed.get("error"),
-                                goal_verdict=refreshed.get("goal_verdict"),
+                                operation_kind=candidate.operation_kind,
+                                run_incarnation=candidate.run_incarnation,
+                                retention_revision=candidate.evidence_retention_revision,
                             )
-                if row.status == "launching" and row.run_id is None:
-                    if await _launch_lease_is_alive(session, row.lease_expires_at):
+                            if target is not None:
+                                recovery_targets.append(target)
+                        if not claimed:
+                            refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
+                            if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
+                                await self._associate_task_with_run(task, row, candidate)
+                                await session.commit()
+                                continue
+                            if refreshed is not None:
+                                # Completion can beat takeover. Its committed
+                                # terminal outcome/verdict is stronger than the
+                                # active snapshot read above. Keep this detached:
+                                # recovery must not write a stale ORM RunRow back.
+                                candidate = RunRow(
+                                    run_id=candidate.run_id,
+                                    thread_id=candidate.thread_id,
+                                    user_id=candidate.user_id,
+                                    created_at=candidate.created_at,
+                                    status=refreshed["status"],
+                                    error=refreshed.get("error"),
+                                    goal_verdict=refreshed.get("goal_verdict"),
+                                )
+                    if row.status == "launching" and row.run_id is None:
+                        if await _launch_lease_is_alive(session, row.lease_expires_at):
+                            await session.rollback()
+                            continue
+                        row.status = "queued"
+                        row.started_at = None
+                        row.lease_owner = None
+                        row.lease_expires_at = None
+                        await session.commit()
+                        stale += 1
                         continue
-                    row.status = "queued"
-                    row.lease_owner = None
-                    row.lease_expires_at = None
+                    await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
+                    await session.commit()
                     stale += 1
-                    continue
-                finalizations.append((task, row, candidate))
-                stale += 1
-            terminal_ids = {row.id for _, row, _ in finalizations}
-            for task, row, candidate in associations:
-                if row.id not in terminal_ids:
-                    self._associate_task_with_run(task, row, candidate)
-            for task, row, candidate in finalizations:
-                await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
-            await session.commit()
-            return stale
+            except Exception:
+                # The per-row session above rolls back this occurrence only.
+                # Keep the remaining candidates eligible for this pass instead
+                # of letting one damaged row block active-run reconciliation.
+                logger.exception(
+                    "Failed to reconcile scheduled occurrence %s; continuing with the remaining occurrences",
+                    row_id,
+                )
+        return stale
 
     @staticmethod
     async def _find_underlying_run(session: AsyncSession, row: ScheduledTaskRunRow, task: ScheduledTaskRow | None) -> RunRow | None:
-        run_ids = [candidate for candidate in (row.run_id, task.last_run_id if task is not None else None) if candidate]
-        for run_id in dict.fromkeys(run_ids):
-            candidate = await session.get(RunRow, run_id)
-            if candidate is None:
-                continue
-            linked_task_run_id = (candidate.metadata_json or {}).get("scheduled_task_run_id")
-            # A stale parent ``last_run_id`` may point at a previous occurrence.
-            # Let the current scheduled-run metadata lookup recover the live row.
-            if linked_task_run_id is None or linked_task_run_id == row.id:
+        # A run recorded directly on the occurrence is authoritative when its
+        # stored link agrees with this occurrence.
+        if row.run_id:
+            candidate = await session.get(RunRow, row.run_id)
+            if candidate is not None and run_metadata_matches_occurrence(candidate.metadata_json, row.id):
                 return candidate
-
+        # A parent ``last_run_id`` is a hint: a recurring task can still carry
+        # the previous occurrence's run while the new occurrence's durable run
+        # is committed but not yet recorded. The exact occurrence match must
+        # outrank that unverified fallback.
         result = await session.execute(select(RunRow).where(RunRow.metadata_json["scheduled_task_run_id"].as_string() == row.id).order_by(RunRow.created_at.desc()).limit(1))
-        return result.scalars().first()
+        exact = result.scalars().first()
+        if exact is not None:
+            return exact
+        # ``last_run_id`` predates this launch, so it is only usable when its
+        # metadata names this occurrence. An unverifiable hint (unlinked or a
+        # malformed JSON value) must not finalize the occurrence from the
+        # previous run's outcome; a launching row stays queued for a new launch.
+        if task is not None and task.last_run_id and task.last_run_id != row.run_id:
+            candidate = await session.get(RunRow, task.last_run_id)
+            if candidate is not None and run_metadata_links_occurrence(candidate.metadata_json, row.id):
+                return candidate
+        return None

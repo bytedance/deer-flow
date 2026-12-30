@@ -1,6 +1,9 @@
 """Unit tests for HarnessGuardMiddleware."""
 
+import ast
 import json
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -8,6 +11,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from support.str_replace import WORKSPACE, edit_agent
+from support.str_replace import batch_file as batch_file
 
 from deerflow.agents.middlewares.harness_guard_middleware import (
     HARNESS_GUARD_KEY,
@@ -787,6 +792,128 @@ def _alternating_loop_graph(final_query_succeeds: bool):
 
 def _last_tool_message(state):
     return [message for message in state["messages"] if isinstance(message, ToolMessage)][-1]
+
+
+def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=True):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    target, reads, writes, state = batch_file
+    target = target.with_suffix(suffix)
+    target.write_bytes(source)
+    path = f"{WORKSPACE}/{target.name}"
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, **args})
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=blocking))
+    result = edit_agent(model, guard).invoke(state, context={"thread_id": "guard-test"})
+    message = _last_tool_message(result)
+    # Every accepted example changes the file, including the single edit to empty JSON.
+    if expected == source:
+        assert message.status == "error"
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+        writes.assert_not_called()
+    else:
+        assert message.content == "OK"
+        writes.assert_called_once()
+    assert target.read_bytes() == expected
+    assert reads.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "closing_replacement", "blocking", "expected"),
+    [
+        (b"value = (1)\n", "]", True, b"value = [1]\n"),
+        (b"value = (1)\n", "}", True, b"value = (1)\n"),
+        (b"value = (1)\n", "}", False, b"value = [1}\n"),
+        (b"value := (1)\n", "}", True, b"value := [1}\n"),
+    ],
+)
+def test_batch_syntax_guard_checks_only_the_complete_edit(batch_file, monkeypatch, source, closing_replacement, blocking, expected):
+    from deerflow.agents.middlewares import harness_guard_middleware as guard
+
+    syntax = MagicMock(wraps=guard.verify_content_syntax)
+    monkeypatch.setattr(guard, "verify_content_syntax", syntax)
+    edits = [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": closing_replacement}]
+    _check_guarded_edit(batch_file, ".py", source, {"edits": edits}, expected, blocking=blocking)
+    checks = [source.decode()] if blocking else []
+    if blocking and source == b"value = (1)\n":
+        checks.append(f"value = [1{closing_replacement}\n")
+    assert [call.args for call in syntax.call_args_list] == [(f"{WORKSPACE}/test.py", text) for text in checks]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source", "old", "new", "expected"),
+    [
+        (".py", b"value = 1\r\n", "1", "2", b"value = 2\r\n"),
+        (".py", b"value = 1\r\n", "1", "(", b"value = 1\r\n"),
+        (".py", b"value = (\nother = (\n", "value = (", "value = 1", b"value = 1\nother = (\n"),
+        (".json", b'{"value": 1}\r\n', "1", "2", b'{"value": 2}\r\n'),
+        (".json", b'{"value": 1}\n', "1", "[", b'{"value": 1}\n'),
+    ],
+    ids=["python-valid", "python-invalid", "python-partial-repair", "json-valid", "json-invalid"],
+)
+def test_single_syntax_guard_checks_the_written_candidate(batch_file, suffix, source, old, new, expected):
+    _check_guarded_edit(batch_file, suffix, source, {"old_str": old, "new_str": new}, expected)
+
+
+@pytest.mark.parametrize("edit", ["repair-source", "executable-candidate", "candidate-at-parser-limit"])
+def test_single_edit_handles_python_parser_depth(batch_file, edit):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+    target, reads, writes, state = batch_file
+    target = target.with_suffix(".py")
+    path = f"{WORKSPACE}/{target.name}"
+    simple = "value = 1"
+    term_count = 2_980 if edit == "executable-candidate" else 10_000
+    deep = "value = " + " + ".join(["1"] * term_count)
+    source, candidate = (deep, simple) if edit == "repair-source" else (simple, deep)
+    candidate_bytes = f"{candidate}\r\n".encode()
+    if edit == "executable-candidate":
+        # A fresh interpreter keeps pytest's stack depth out of the executability check.
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", "import sys\nexec(sys.stdin.buffer.read())\nprint(value)"],
+            input=candidate_bytes,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert result.stdout.strip() == str(term_count).encode()
+    else:
+        with pytest.raises(RecursionError):
+            ast.parse(deep)
+    target.write_bytes(f"{source}\r\n".encode())
+
+    gate = ReadBeforeWriteMiddleware()
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    context = {"thread_id": "guard-test"}
+    reader = build_single_tool_call_model(tool_name="read_file", tool_args={"path": path})
+    read_state = edit_agent(reader, gate, guard).invoke(state, context=context)
+    reads.reset_mock()
+
+    editor = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": source, "new_str": candidate})
+    result = edit_agent(editor, gate, guard).invoke(read_state, context=context)
+
+    assert _last_tool_message(result).content == "OK"
+    assert target.read_bytes() == candidate_bytes
+    reads.assert_called_once()
+    writes.assert_called_once()
+
+
+@pytest.mark.parametrize("edit_mode", ["empty-batch", "valid-batch", "empty-single"])
+def test_str_replace_syntax_guard_checks_empty_json_only_for_batches(batch_file, edit_mode):
+    first, second = '{\r\n  "first": 1,\r\n', '  "second": 2\r\n}\r\n'
+    source = first + second
+    if edit_mode == "empty-single":
+        args = {"old_str": source, "new_str": "", "replace_all": True}
+        expected = b""
+    elif edit_mode == "empty-batch":
+        args = {"edits": [{"old_str": first, "new_str": ""}, {"old_str": second, "new_str": ""}]}
+        expected = source.encode()
+    else:
+        args = {"edits": [{"old_str": '"first": 1', "new_str": '"first": 3'}, {"old_str": '"second": 2', "new_str": '"second": 4'}]}
+        expected = b'{\r\n  "first": 3,\r\n  "second": 4\r\n}\r\n'
+    _check_guarded_edit(batch_file, ".json", source.encode(), args, expected)
 
 
 class TestAlternatingLoopGraph:

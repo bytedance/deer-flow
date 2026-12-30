@@ -18,7 +18,7 @@ not load the nested files on their own.
 | nginx, Compose, provisioner | [docker/AGENTS.md](docker/AGENTS.md) |
 | Orchestration scripts, `scripts/pnpm.py` | [scripts/AGENTS.md](scripts/AGENTS.md) |
 | Skill review, skill tests | [skills/AGENTS.md](skills/AGENTS.md) |
-| Extension examples | `examples/*/AGENTS.md` |
+| Extension examples | [examples/README.md](examples/README.md) |
 
 Humans start at [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 [docs/guide/](docs/guide/).
@@ -116,11 +116,3 @@ Values, defaults, field lists, function inventories, test names, issue numbers
 and history stay in the code, the tests and git. Write full sentences in the
 positive form and give the reason. `make check-agent-guidance` enforces the size
 budget.
-
-### Office preview example
-
-`examples/deerflow-extension-office-preview/` packages Office readers through the
-optional `artifactPreviews` browser contract. Keep parser dependencies and resources
-in the extension; rebuild its manifest and static module graph after UI changes.
-Test packaged assets with the Office E2E fixtures; rendering must preserve original
-downloads and state its search limits.

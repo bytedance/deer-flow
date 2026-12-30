@@ -1,6 +1,7 @@
 """Exercise the public skill creation and packaging commands."""
 
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -8,8 +9,16 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 SKILL_CREATOR = Path(__file__).resolve().parents[2] / "skills/public/skill-creator"
+
+
+def _symlink_or_skip(link: Path, target: Path | str, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("symlink creation is unavailable on this host (on Windows it requires Developer Mode or elevation)")
 
 
 def run_cli(script, *args, cwd, entrypoint="script"):
@@ -100,6 +109,24 @@ def test_init_creates_skill_under_requested_root(tmp_path, name):
     assert manifest.read_text(encoding="utf-8") == "Edited by the author.\n"
 
 
+@pytest.mark.parametrize("name", ["on", "2026", "null", "demo"])
+def test_init_preserves_skill_name_when_packaging(tmp_path, name):
+    result = run_cli("init_skill", name, "--path", tmp_path, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    skill = tmp_path / name
+    manifest = skill / "SKILL.md"
+    content = manifest.read_text(encoding="utf-8-sig")
+    assert yaml.safe_load(content.split("---", 2)[1])["name"] == name
+
+    content = re.sub(r"(?m)^description: .*", "description: Example skill.", content, count=1)
+    manifest.write_text(content, encoding="utf-8")
+    result = run_cli("package_skill", skill, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(tmp_path / f"{name}.skill") as package:
+        assert package.read(f"{name}/SKILL.md") == manifest.read_bytes()
+
+
 @pytest.mark.parametrize(("filename", "diagnostic"), [
     ("SKILL.md", "Error creating SKILL.md"),
     ("example.py", "Error creating resource directories"),
@@ -157,7 +184,7 @@ def test_init_rejects_existing_directory_link(tmp_path):
     root.mkdir()
     target = tmp_path / "existing"
     target.mkdir()
-    (root / "my-skill").symlink_to(target, target_is_directory=True)
+    _symlink_or_skip(root / "my-skill", target, target_is_directory=True)
     result = run_cli("init_skill", "my-skill", "--path", root, cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert not list(target.iterdir())
@@ -179,10 +206,10 @@ def test_package_includes_regular_files_and_skips_symbolic_links(tmp_path):
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
     (fixtures / "sample.txt").write_text("Sample fixture.\n", encoding="utf-8")
-    (assets / "file-link").symlink_to(fixtures / "sample.txt")
-    (assets / "dir-link").symlink_to(fixtures, target_is_directory=True)
-    (assets / "internal-link").symlink_to("example.txt")
-    (assets / "broken-link").symlink_to("missing")
+    _symlink_or_skip(assets / "file-link", fixtures / "sample.txt")
+    _symlink_or_skip(assets / "dir-link", fixtures, target_is_directory=True)
+    _symlink_or_skip(assets / "internal-link", "example.txt")
+    _symlink_or_skip(assets / "broken-link", "missing")
 
     # The default output can be the source directory, including on a repeat run.
     for _ in range(2):
@@ -203,7 +230,7 @@ def test_package_requires_regular_manifest(tmp_path):
     template.write_text(
         "---\nname: example-skill\ndescription: Example skill.\n---\n", encoding="utf-8"
     )
-    (skill / "SKILL.md").symlink_to(template)
+    _symlink_or_skip(skill / "SKILL.md", template)
     output = tmp_path / "dist"
     result = run_cli("package_skill", skill, output, cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
@@ -219,7 +246,7 @@ def test_package_rejects_output_file_link(tmp_path):
     target = tmp_path / "sample.txt"
     target.write_bytes(b"Example fixture.")
     archive = tmp_path / "example-skill.skill"
-    archive.symlink_to(target)
+    _symlink_or_skip(archive, target)
     result = run_cli("package_skill", skill, cwd=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert archive.is_symlink()

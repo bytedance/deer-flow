@@ -23,18 +23,25 @@ def is_valid_thread_incarnation(value: object) -> TypeGuard[str | None]:
 
 def mcp_session_scope_key(
     *,
-    user_id: str,
+    user_id: str | None,
     thread_id: str,
     thread_incarnation: str | None = None,
     credential_generation: str | None = None,
 ) -> str:
     """Return the canonical user/thread/incarnation session key.
 
+    Pass the execution owner, before applying any storage fallback.
     A legacy NULL incarnation retains the pre-activation scope so rolling
     upgrades do not split an existing legacy session.
     """
     if not is_valid_thread_incarnation(thread_incarnation):
         raise RuntimeError("MCP session scope requires a non-empty thread incarnation")
+    if user_id is None:
+        from deerflow.runtime.user_context import DEFAULT_USER_ID
+
+        # Keep teardown keyed by storage bucket while isolating anonymous sessions.
+        user_id = DEFAULT_USER_ID
+        credential_generation = "anonymous"
     if credential_generation is not None:
         if not isinstance(credential_generation, str) or not credential_generation:
             raise RuntimeError("MCP credential generation must be a non-empty string")
