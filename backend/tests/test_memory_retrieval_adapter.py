@@ -113,6 +113,44 @@ def test_mixed_script_fact_is_recallable_without_memory_zh_extra(tmp_path: Path,
         adapter.close()
 
 
+def test_advanced_query_operands_follow_mixed_script_index_without_memory_zh_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FTS5 phrases and operators keep matching a mixed-script fact.
+
+    Advanced queries used to reach MATCH untouched, so after ``Python에서``
+    became the two index tokens ``python`` and ``에서`` the phrase
+    ``"Python에서 실행"``, the AND query and the NOT exclusion stopped matching
+    the fact they describe. Operands now tokenize with the same fallback as the
+    index while operators keep their meaning.
+    """
+    monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.retrieval._jieba_available", False)
+    adapter = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3")
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        adapter.upsert(_fact("ko-target", "사용자는 Python에서 실행"), scope=scope, path="")
+        adapter.upsert(_fact("ko-other", "일정은 내일 실행"), scope=scope, path="")
+        for query in ('"Python에서 실행"', "Python에서 AND 실행"):
+            results = adapter.search(query, scopes=[scope], top_k=5, mode="fts5", filters=None)
+            assert sorted(item["fact"]["id"] for item in results) == ["ko-target"]
+
+        excluded = adapter.search("실행 NOT Python에서", scopes=[scope], top_k=5, mode="fts5", filters=None)
+        assert sorted(item["fact"]["id"] for item in excluded) == ["ko-other"]
+    finally:
+        adapter.close()
+
+
+def test_single_supplementary_han_query_uses_prefix_without_memory_zh_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single-character query reaches a supplementary-plane Han bigram."""
+    monkeypatch.setattr("deerflow.agents.memory.backends.deermem.deermem.core.retrieval._jieba_available", False)
+    adapter = FTS5RetrievalAdapter(tmp_path / "facts.sqlite3")
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        adapter.upsert(_fact("name", "工程师𠮷田负责检索"), scope=scope, path="")
+        results = adapter.search("𠮷", scopes=[scope], top_k=5, mode="fts5", filters=None)
+        assert [item["fact"]["id"] for item in results] == ["name"]
+    finally:
+        adapter.close()
+
+
 def test_score_time_decay_and_advanced_phrase_query(tmp_path: Path) -> None:
     engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
     try:
@@ -744,7 +782,7 @@ def test_schema_drift_still_raises_after_the_tokenized_retry(tmp_path: Path) -> 
             engine.search('"alpha" OR beta', scope_user='"alice"', scope_agent='"agent-a"')
 
         assert "schema is stale" in str(excinfo.value)
-        assert recording.queries[0] == '"alpha" OR beta'
+        assert recording.queries[0] == '"alpha" OR "beta"'
         assert len(recording.queries) == 2
         assert recording.queries[1] != recording.queries[0]
         assert '"beta"' in recording.queries[1]
