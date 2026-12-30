@@ -231,6 +231,43 @@ def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fal
     return entries
 
 
+def _freeze_legacy_token_usage(
+    token_usage: dict[str, Any] | None,
+    model_name: str | None,
+    fallback_at: datetime | None,
+) -> dict[str, Any] | None:
+    """Pin usage that predates per-attempt records to its original date."""
+    if not isinstance(token_usage, dict) or fallback_at is None:
+        return token_usage
+
+    counted = {key: 0 for key in _USAGE_COUNTERS}
+    for _at, by_model in _attempt_models(token_usage.get("attempts"), fallback_at):
+        for usage in by_model.values():
+            if isinstance(usage, dict):
+                for key in _USAGE_COUNTERS:
+                    counted[key] += _usage_count(usage.get(key))
+
+    rest = {
+        key: _usage_count(token_usage.get(key)) - counted[key]
+        for key in _USAGE_COUNTERS
+    }
+    if not any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
+        return token_usage
+
+    attempts = list(token_usage.get("attempts") or [])
+    attempts.append(
+        {
+            "at": coerce_iso(fallback_at),
+            "by_model": {
+                model_name or "unknown": {
+                    key: max(value, 0) for key, value in rest.items()
+                }
+            },
+        }
+    )
+    return {**token_usage, "attempts": attempts}
+
+
 class SubagentBatchRepository:
     """Durable batch/item state with lease-based multi-worker claiming."""
 
@@ -1379,6 +1416,12 @@ class SubagentBatchRepository:
             # SQLite ignores FOR UPDATE. Advance the generation with the reset
             # so a stale read stays stale even if the next attempt fails again.
             generation = item.retry_generation
+            fallback_at = item.completed_at or item.updated_at
+            if fallback_at is not None and fallback_at.tzinfo is None:
+                fallback_at = fallback_at.replace(tzinfo=UTC)
+            frozen_usage = _freeze_legacy_token_usage(
+                item.token_usage, item.model_name, fallback_at
+            )
             changed = await session.execute(
                 update(SubagentBatchItemRow)
                 .where(
@@ -1403,6 +1446,7 @@ class SubagentBatchRepository:
                     cancel_requested_at=None,
                     not_before=None,
                     provider_retries=0,
+                    token_usage=frozen_usage,
                     updated_at=now,
                 )
                 .execution_options(synchronize_session=False)
