@@ -216,3 +216,65 @@ def test_stream_snapshot_cannot_subtract_already_accounted_usage(client, snapsho
     else:
         reconciled = next(event for event in events if event.type == "messages-tuple" and event.data["content"] == "Hello again")
         assert reconciled.data["usage_metadata"] == {key: max(final_usage[key] - partial.usage_metadata[key], 0) for key in expected}
+
+
+def test_stream_accounts_usage_added_by_later_snapshot(client):
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    usage = {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+    msg = AIMessage(id="a", content="Hi")
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("draft", lambda _: {"messages": [msg]})
+    graph.add_node("enrich", lambda _: {"messages": [msg.model_copy(update={"usage_metadata": usage})]})
+    graph.add_edge(START, "draft")
+    graph.add_edge("draft", "enrich")
+    graph.add_edge("enrich", END)
+
+    with patch.object(client, "_ensure_agent", return_value=(graph.compile(), None)):
+        events = list(client.stream("hi"))
+
+    final_values = [event for event in events if event.type == "values"][-1]
+    assert final_values.data["messages"][-1]["usage_metadata"] == usage
+    assert events[-1].type == "end"
+    assert events[-1].data["usage"] == usage
+
+
+def test_stream_reconciles_usage_added_by_later_snapshot_after_streamed_partial(client):
+    partial = AIMessageChunk(id="a", content="Hello", usage_metadata={"input_tokens": 10, "output_tokens": 1, "total_tokens": 11})
+    without_usage = AIMessage(id="a", content="Hello")
+    with_usage = AIMessage(id="a", content="Hello", usage_metadata={"input_tokens": 10, "output_tokens": 4, "total_tokens": 14})
+    duplicate = with_usage.model_copy()
+
+    agent = MagicMock()
+    agent.stream.return_value = iter(
+        [
+            ("messages", (partial, {})),
+            ("values", {"messages": [without_usage]}),
+            ("values", {"messages": [with_usage]}),
+            ("values", {"messages": [duplicate]}),
+        ]
+    )
+    with patch.object(client, "_ensure_agent", return_value=(agent, None)):
+        events = list(client.stream("hi"))
+
+    assert events[-1].type == "end"
+    assert events[-1].data["usage"] == with_usage.usage_metadata
+
+
+def test_stream_does_not_double_count_usage_on_later_replacement_snapshot(client):
+    first = AIMessage(id="a", content="Hello", usage_metadata={"input_tokens": 10, "output_tokens": 4, "total_tokens": 14})
+    replaced = AIMessage(id="a", content="Hello!", usage_metadata={"input_tokens": 10, "output_tokens": 4, "total_tokens": 14})
+
+    agent = MagicMock()
+    agent.stream.return_value = iter(
+        [
+            ("values", {"messages": [first]}),
+            ("values", {"messages": [replaced]}),
+        ]
+    )
+    with patch.object(client, "_ensure_agent", return_value=(agent, None)):
+        events = list(client.stream("hi"))
+
+    assert events[-1].type == "end"
+    assert events[-1].data["usage"] == first.usage_metadata
