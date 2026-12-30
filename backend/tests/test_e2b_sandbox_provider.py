@@ -5467,6 +5467,33 @@ async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_e2b_acquire_async_propagates_each_request_trace(monkeypatch):
+    from deerflow.trace_context import get_current_trace_id, request_trace_context
+
+    p = _make_provider()
+    sdk = _install_fake_sdk(monkeypatch, p)
+    monkeypatch.setattr(p, "_skill_projection_mounts", lambda *_: [])
+    seen = []
+
+    def create(**_kwargs):
+        seen.append(("create", get_current_trace_id()))
+        client = FakeClient()
+        client.set_timeout = lambda _seconds: seen.append(("reuse", get_current_trace_id()))
+        return client
+
+    sdk.create_factory = create
+    try:
+        with request_trace_context("first"):
+            sid = await p.acquire_async("t1", user_id="u1")
+        for trace in ("second", "third"):
+            with request_trace_context(trace):
+                assert await p.acquire_async("t1", user_id="u1") == sid
+        assert seen == [("create", "first"), ("reuse", "second"), ("reuse", "third")]
+    finally:
+        p.shutdown()
+
+
+@pytest.mark.anyio
 async def test_e2b_acquire_async_reuses_live_vm_while_cold_callers_wait(monkeypatch):
     """A thread that already owns a VM is not queued behind cold callers (#9119)."""
     p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=30)

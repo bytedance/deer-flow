@@ -53,6 +53,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -648,11 +649,11 @@ class E2BSandboxProvider(SandboxProvider):
         loop = asyncio.get_running_loop()
         if thread_id:
             reuse = partial(self._reuse_existing_sandbox, thread_id, user_id=effective_user_id)
-            reused = await loop.run_in_executor(self._reuse_executor, reuse)
+            reused = await loop.run_in_executor(self._reuse_executor, copy_context().run, reuse)
             if reused is not None:
                 return reused
         acquire = partial(self.acquire, thread_id, user_id=effective_user_id)
-        return await loop.run_in_executor(self._acquire_executor, acquire)
+        return await loop.run_in_executor(self._acquire_executor, copy_context().run, acquire)
 
     def _acquire_internal(self, thread_id: str | None, *, user_id: str) -> str:
         # The serializer may have queued this caller before shutdown started.
