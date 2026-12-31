@@ -236,7 +236,7 @@ def _resolve_new_final_assistant_replies(
     suppresses the fallback.
     """
     incoming_obj_to_sim_id: dict[int, str] = {}
-    incoming_ai_contents: dict[str, Any] = {}
+    incoming_ids: set[str] = set()
     incoming_copies: list[Any] = []
     for idx, msg in enumerate(incoming):
         if isinstance(msg, BaseMessageChunk):
@@ -249,10 +249,9 @@ def _resolve_new_final_assistant_replies(
         if isinstance(normalized, BaseMessage):
             sim_id = normalized.id if normalized.id is not None else f"__isolated_incoming_{idx}__"
             incoming_obj_to_sim_id[id(msg)] = sim_id
+            incoming_ids.add(sim_id)
             copied = normalized.model_copy(update={"id": sim_id})
             incoming_copies.append(copied)
-            if isinstance(normalized, AIMessage):
-                incoming_ai_contents[sim_id] = normalized.content
         else:
             incoming_copies.append(msg)
 
@@ -266,10 +265,9 @@ def _resolve_new_final_assistant_replies(
                 normalized_update.append(msg)
                 update_copies.append(msg.model_copy(update={"id": replayed_sim_id}))
                 continue
-            is_final_ai = _is_final_assistant_message(msg)
             existing_id = msg.id
-            is_replayed_ai = existing_id is not None and existing_id in incoming_ai_contents and incoming_ai_contents[existing_id] == msg.content
-            if is_final_ai and not is_replayed_ai:
+            is_existing_incoming = existing_id is not None and existing_id in incoming_ids
+            if _is_final_assistant_message(msg) and not is_existing_incoming:
                 if existing_id is None:
                     assigned = msg.model_copy(update={"id": str(uuid4())})
                     normalized_update.append(assigned)
@@ -295,19 +293,16 @@ def _resolve_new_final_assistant_replies(
         # so the invalid update is skipped before anything is journaled.
         merged = list(add_messages(incoming_copies, update_copies))
 
-    if not new_final_ids:
+    if not new_final_ids or not merged:
         return normalized_update, []
 
-    if not merged:
-        return normalized_update, []
     last = merged[-1]
-    is_replayed_last = isinstance(last, BaseMessage) and last.id in incoming_ai_contents and incoming_ai_contents[last.id] == last.content
-    if not (_is_final_assistant_message(last) and last.id in new_final_ids and not is_replayed_last):
+    if not (_is_final_assistant_message(last) and last.id in new_final_ids):
         return normalized_update, []
 
     explicit_by_id: dict[str, AIMessage] = {}
     for msg in merged:
-        if _is_final_assistant_message(msg) and msg.id in new_final_ids and not (msg.id in incoming_ai_contents and incoming_ai_contents[msg.id] == msg.content):
+        if _is_final_assistant_message(msg) and msg.id in new_final_ids:
             # Overwrite bypasses add_messages deduplication; keep the last
             # surviving entry per ID in order so journaling mirrors final state.
             explicit_by_id.pop(msg.id, None)

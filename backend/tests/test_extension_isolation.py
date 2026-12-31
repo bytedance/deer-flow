@@ -2634,3 +2634,238 @@ def test_create_agent_skips_invalid_early_end_message_update_without_journaling(
         assert journal4.get_completion_data()["last_ai_message"] == "Valid removal early answer"
 
     asyncio.run(_run())
+
+
+def test_pre_model_early_end_in_place_edit_of_prior_reply_stays_out_of_journal():
+    """Editing a message whose ID already exists in incoming history must stay
+    in its original position without being journaled as a reply for the current
+    turn or suppressing the synthetic fallback when no new reply is appended."""
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
+    from langgraph.types import Overwrite
+
+    from deerflow.runtime.events.store import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
+
+    async def _run() -> None:
+        # 1) Edit prior reply a1 in place + append new reply a2 ->
+        #    graph state updates a1 before u2 and appends a2; turn-2 journal records only u2 and a2.
+        u1 = HumanMessage(id="u1", content="turn 1 prompt")
+        a1 = AIMessage(id="a1", content="turn 1 reply")
+        u2 = HumanMessage(id="u2", content="turn 2 prompt")
+
+        store1 = MemoryRunEventStore()
+        journal1 = RunJournal("run-edit-1", "thread-edit-1", store1, admitted_messages=[u2], flush_threshold=100)
+        model1 = _counting_model([AIMessage(content="MUST NOT RUN")])
+
+        class _EditPriorAndReplyExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": [
+                        AIMessage(id="a1", content="edited history"),
+                        AIMessage(id="a2", content="current reply"),
+                    ],
+                }
+
+        agent1 = create_agent(
+            model=model1,
+            tools=[],
+            middleware=[IsolatedMiddleware(_EditPriorAndReplyExt(), "ext:edit-and-reply", lambda _: None)],
+        )
+        out1 = await agent1.ainvoke(
+            {"messages": [u1, a1, u2]},
+            config={"callbacks": [journal1]},
+            context={"__run_journal": journal1},
+        )
+        await journal1.flush()
+
+        assert model1.call_count == 0
+        assert [(m.id, m.content) for m in out1["messages"]] == [
+            ("u1", "turn 1 prompt"),
+            ("a1", "edited history"),
+            ("u2", "turn 2 prompt"),
+            ("a2", "current reply"),
+        ]
+        rows1 = await store1.list_messages("thread-edit-1", user_id=None)
+        assert [(r["event_type"], r["content"]["id"], r["content"]["content"]) for r in rows1] == [
+            ("llm.human.input", "u2", "turn 2 prompt"),
+            ("llm.ai.response", "a2", "current reply"),
+        ]
+        assert journal1.get_completion_data()["message_count"] == 2
+        assert journal1.get_completion_data()["last_ai_message"] == "current reply"
+
+        # 2) Edit prior reply a1 in place + remove u2 (no new reply) ->
+        #    edited a1 must NOT suppress the fallback or be journaled for turn 2.
+        store2 = MemoryRunEventStore()
+        journal2 = RunJournal("run-edit-2", "thread-edit-2", store2, admitted_messages=[u2], flush_threshold=100)
+        model2 = _counting_model([AIMessage(content="MUST NOT RUN")])
+
+        class _EditPriorAndRemoveCurrentExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": [
+                        AIMessage(id="a1", content="edited history"),
+                        RemoveMessage(id="u2"),
+                    ],
+                }
+
+        agent2 = create_agent(
+            model=model2,
+            tools=[],
+            middleware=[IsolatedMiddleware(_EditPriorAndRemoveCurrentExt(), "ext:edit-and-remove", lambda _: None)],
+        )
+        out2 = await agent2.ainvoke(
+            {"messages": [u1, a1, u2]},
+            config={"callbacks": [journal2]},
+            context={"__run_journal": journal2},
+        )
+        await journal2.flush()
+
+        assert model2.call_count == 0
+        assert len(out2["messages"]) == 3
+        assert [(m.id, m.content) for m in out2["messages"][:2]] == [
+            ("u1", "turn 1 prompt"),
+            ("a1", "edited history"),
+        ]
+        assert isinstance(out2["messages"][-1], AIMessage)
+        assert out2["messages"][-1].content == "No response generated"
+        rows2 = await store2.list_messages("thread-edit-2", user_id=None)
+        assert [(r["event_type"], r["content"]["id"], r["content"]["content"]) for r in rows2] == [
+            ("llm.human.input", "u2", "turn 2 prompt"),
+        ]
+        assert journal2.get_completion_data()["message_count"] == 1
+        assert journal2.get_completion_data()["last_ai_message"] is None
+
+        # 3) Overwrite equivalents: edited prior ID stays excluded from turn-2 journal
+        #    both when accompanied by a new reply and when left as the tail.
+        store3 = MemoryRunEventStore()
+        journal3 = RunJournal("run-edit-3", "thread-edit-3", store3, admitted_messages=[u2], flush_threshold=100)
+        model3 = _counting_model([AIMessage(content="MUST NOT RUN")])
+
+        class _OverwriteEditAndReplyExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": Overwrite(
+                        [
+                            u1,
+                            AIMessage(id="a1", content="edited history"),
+                            u2,
+                            AIMessage(id="a2", content="current reply"),
+                        ]
+                    ),
+                }
+
+        agent3 = create_agent(
+            model=model3,
+            tools=[],
+            middleware=[IsolatedMiddleware(_OverwriteEditAndReplyExt(), "ext:ow-edit-and-reply", lambda _: None)],
+        )
+        out3 = await agent3.ainvoke(
+            {"messages": [u1, a1, u2]},
+            config={"callbacks": [journal3]},
+            context={"__run_journal": journal3},
+        )
+        await journal3.flush()
+
+        assert model3.call_count == 0
+        assert [(m.id, m.content) for m in out3["messages"]] == [
+            ("u1", "turn 1 prompt"),
+            ("a1", "edited history"),
+            ("u2", "turn 2 prompt"),
+            ("a2", "current reply"),
+        ]
+        rows3 = await store3.list_messages("thread-edit-3", user_id=None)
+        assert [(r["event_type"], r["content"]["id"], r["content"]["content"]) for r in rows3] == [
+            ("llm.human.input", "u2", "turn 2 prompt"),
+            ("llm.ai.response", "a2", "current reply"),
+        ]
+
+        store4 = MemoryRunEventStore()
+        journal4 = RunJournal("run-edit-4", "thread-edit-4", store4, admitted_messages=[u2], flush_threshold=100)
+        model4 = _counting_model([AIMessage(content="MUST NOT RUN")])
+
+        class _OverwriteEditOnlyExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": Overwrite([u1, AIMessage(id="a1", content="edited history")]),
+                }
+
+        agent4 = create_agent(
+            model=model4,
+            tools=[],
+            middleware=[IsolatedMiddleware(_OverwriteEditOnlyExt(), "ext:ow-edit-only", lambda _: None)],
+        )
+        out4 = await agent4.ainvoke(
+            {"messages": [u1, a1, u2]},
+            config={"callbacks": [journal4]},
+            context={"__run_journal": journal4},
+        )
+        await journal4.flush()
+
+        assert model4.call_count == 0
+        assert len(out4["messages"]) == 3
+        assert [(m.id, m.content) for m in out4["messages"][:2]] == [
+            ("u1", "turn 1 prompt"),
+            ("a1", "edited history"),
+        ]
+        assert isinstance(out4["messages"][-1], AIMessage)
+        assert out4["messages"][-1].content == "No response generated"
+        rows4 = await store4.list_messages("thread-edit-4", user_id=None)
+        assert [(r["event_type"], r["content"]["id"], r["content"]["content"]) for r in rows4] == [
+            ("llm.human.input", "u2", "turn 2 prompt"),
+        ]
+        assert journal4.get_completion_data()["message_count"] == 1
+        assert journal4.get_completion_data()["last_ai_message"] is None
+
+        # 4) Converting an existing non-AI incoming ID (u1) into an AIMessage + removing u2
+        #    also must not suppress the fallback or get journaled as turn 2's reply.
+        store5 = MemoryRunEventStore()
+        journal5 = RunJournal("run-edit-5", "thread-edit-5", store5, admitted_messages=[u2], flush_threshold=100)
+        model5 = _counting_model([AIMessage(content="MUST NOT RUN")])
+
+        class _MutateIncomingHumanIdExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": [
+                        AIMessage(id="u1", content="converted prior human"),
+                        RemoveMessage(id="a1"),
+                        RemoveMessage(id="u2"),
+                    ],
+                }
+
+        agent5 = create_agent(
+            model=model5,
+            tools=[],
+            middleware=[IsolatedMiddleware(_MutateIncomingHumanIdExt(), "ext:mutate-u1", lambda _: None)],
+        )
+        out5 = await agent5.ainvoke(
+            {"messages": [u1, a1, u2]},
+            config={"callbacks": [journal5]},
+            context={"__run_journal": journal5},
+        )
+        await journal5.flush()
+
+        assert model5.call_count == 0
+        assert len(out5["messages"]) == 2
+        assert out5["messages"][0].id == "u1" and out5["messages"][0].content == "converted prior human"
+        assert isinstance(out5["messages"][-1], AIMessage)
+        assert out5["messages"][-1].content == "No response generated"
+        rows5 = await store5.list_messages("thread-edit-5", user_id=None)
+        assert [(r["event_type"], r["content"]["id"], r["content"]["content"]) for r in rows5] == [
+            ("llm.human.input", "u2", "turn 2 prompt"),
+        ]
+        assert journal5.get_completion_data()["message_count"] == 1
+        assert journal5.get_completion_data()["last_ai_message"] is None
+
+    asyncio.run(_run())
