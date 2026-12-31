@@ -248,7 +248,18 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
         if not messages:
             return {"uploaded_files": []}
 
+        # Server-appended synthetic hints (e.g. the conversation-references
+        # notice) are hide_from_ui HumanMessages placed after the user's
+        # message; they must not shadow it, or current uploads are missed.
         last_message_index = len(messages) - 1
+        while last_message_index >= 0:
+            candidate = messages[last_message_index]
+            if isinstance(candidate, HumanMessage) and (candidate.additional_kwargs or {}).get("hide_from_ui"):
+                last_message_index -= 1
+                continue
+            break
+        if last_message_index < 0:
+            return {"uploaded_files": []}
         last_message = messages[last_message_index]
 
         if not isinstance(last_message, HumanMessage):

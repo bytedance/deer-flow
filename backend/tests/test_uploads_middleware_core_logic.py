@@ -271,6 +271,25 @@ class TestBeforeAgent:
         state = self._state(HumanMessage(content="q"), AIMessage(content="a"))
         assert mw.before_agent(state, _runtime()) == {"uploaded_files": []}
 
+    def test_injects_uploads_when_synthetic_hint_follows_user_message(self, tmp_path):
+        """A hide_from_ui hint appended after the user message (conversation
+        references) must not shadow the current upload."""
+        mw = _middleware(tmp_path)
+        uploads_dir = _uploads_dir(tmp_path)
+        (uploads_dir / "notes.txt").write_text("hello", encoding="utf-8")
+        msg = _human("read this", files=[{"filename": "notes.txt", "size": 5, "path": "/mnt/user-data/uploads/notes.txt"}])
+        hint = HumanMessage(
+            content="Read-only conversation references for this run: []",
+            additional_kwargs={"hide_from_ui": True},
+        )
+        result = mw.before_agent(self._state(msg, hint), _runtime())
+
+        assert result is not None
+        assert [f["filename"] for f in result["uploaded_files"]] == ["notes.txt"]
+        assert "<current_uploads>" in result["messages"][0].content
+        assert "notes.txt" in result["messages"][0].content
+        assert result["messages"][1] is hint
+
     def test_clears_uploaded_files_when_no_files_in_kwargs(self, tmp_path):
         mw = _middleware(tmp_path)
         state = self._state(_human("plain message"))
