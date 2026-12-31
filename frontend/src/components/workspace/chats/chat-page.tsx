@@ -122,8 +122,10 @@ import { useThreadChat } from "./use-thread-chat";
 
 export default function ChatPage({
   inlineProjectId,
+  isVisible = true,
 }: {
   inlineProjectId?: string;
+  isVisible?: boolean;
 }) {
   const { t, locale } = useI18n();
   const { user } = useAuth();
@@ -243,10 +245,10 @@ export default function ChatPage({
     enabled: !isNewThread && !isMock,
     isMock,
   });
-  // A saved thread that exists on the server is being read while open:
-  // clears its unread dot (sidebar and chats list) on every device.
+  // Project chats stay mounted while another tab is visible.
   const markThreadRead = useMarkOpenThreadRead(threadId, {
-    enabled: !isNewThread && !isMock && threadMetadata.data != null,
+    enabled:
+      isVisible && !isNewThread && !isMock && threadMetadata.data != null,
   });
   // Lifecycle lines of schedules created in this chat ("Paused by agent",
   // "Finished"); they stay after the task is deleted.

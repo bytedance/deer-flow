@@ -5,7 +5,9 @@ document shelf.
 
 On an active project's **Chats** tab, enter a message above the conversation
 list. Replies stream in place and follow-ups continue the same conversation.
-Switching to another project tab and back keeps the conversation open.
+Switching to another project tab keeps the conversation open. New replies
+stay unread until you return to **Chats**. If you delete the open conversation
+from the sidebar, your next message starts a new one in the same project.
 Choose **Open full chat** in its header for the full workspace, or **New chat**
 to start a separate conversation in the project. Opening the tab alone does
 not create a conversation. If linking fails, the draft stays in that project

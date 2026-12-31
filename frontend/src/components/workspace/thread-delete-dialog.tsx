@@ -86,16 +86,15 @@ export function ThreadDeleteDialogProvider({
     try {
       await deleteThread({
         threadId: thread.thread_id,
-        onDeleted: isCurrentThread
-          ? () => {
-              resetThreadChatAfterDelete({
-                deletedThreadId: thread.thread_id,
-                nextPath: nextThreadPath,
-                force: true,
-              });
-              void router.replace(nextThreadPath);
-            }
-          : undefined,
+        onDeleted: () => {
+          // Project chats match the deleted ID without owning the route.
+          resetThreadChatAfterDelete({
+            deletedThreadId: thread.thread_id,
+            nextPath: nextThreadPath,
+            force: isCurrentThread,
+          });
+          if (isCurrentThread) void router.replace(nextThreadPath);
+        },
       });
       setTarget(null);
     } catch (error) {

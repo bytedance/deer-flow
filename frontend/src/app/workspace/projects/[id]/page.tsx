@@ -148,7 +148,11 @@ export default function ProjectPage() {
                     className="space-y-6 data-[state=inactive]:hidden"
                   >
                     {project.status === "active" && (
-                      <ProjectChat key={project.id} projectId={project.id} />
+                      <ProjectChat
+                        key={project.id}
+                        projectId={project.id}
+                        isVisible={tab === "chats"}
+                      />
                     )}
                     <ProjectThreadsSection query={threadsQuery} />
                   </TabsContent>

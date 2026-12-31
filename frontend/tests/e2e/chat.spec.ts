@@ -87,13 +87,18 @@ test.describe("Inline project chat", () => {
   const project = { id: "proj-1", name: "Alpha" };
   const projectPath = `/workspace/projects/${project.id}`;
 
-  test("links the first message and continues the same thread on the project page", async ({
-    page,
-  }) => {
+  test.beforeEach(async ({ page }) => {
+    await page.route("**/api/projects/*/threads?*", (route) =>
+      route.fulfill({ json: [] }),
+    );
+  });
+
+  async function startProjectChat(page: Page, threadActivity = false) {
     const creates: { thread_id: string; project_id: string }[] = [];
     const runs: string[] = [];
     const api = mockLangGraphAPI(page, {
       projects: [project],
+      features: { threadActivity: { available: threadActivity } },
       honorRequestedThreadId: true,
       runStreamHandler: (route) => {
         const id = runStreamThreadId(route);
@@ -140,12 +145,22 @@ test.describe("Inline project chat", () => {
     await expect(page).toHaveURL((url) => url.pathname === projectPath);
     expect(creates).toHaveLength(1);
     expect(creates[0]?.project_id).toBe(project.id);
-    const threadId = creates[0]?.thread_id;
+    const threadId = creates[0]!.thread_id;
     expect(threadId).toBeTruthy();
     expect(runs).toEqual([threadId]);
     await expect(
       page.getByRole("link", { name: "Open full chat" }),
     ).toHaveAttribute("href", `/workspace/chats/${threadId}`);
+    const row = page.locator(
+      `a[data-sidebar="menu-button"][href="/workspace/chats/${threadId}"]`,
+    );
+    return { api, creates, input, row, runs, threadId };
+  }
+
+  test("links the first message and continues the same thread on the project page", async ({
+    page,
+  }) => {
+    const { creates, input, runs, threadId } = await startProjectChat(page);
     await page.getByRole("tab", { name: "Settings" }).click();
     await expect(input).toBeHidden();
     await page.getByRole("tab", { name: "Chats" }).click();
@@ -157,6 +172,62 @@ test.describe("Inline project chat", () => {
     await expect(page).toHaveURL((url) => url.pathname === projectPath);
     expect(runs).toEqual([threadId, threadId]);
     expect(creates).toHaveLength(1);
+  });
+
+  test("starts a new project chat after deleting the open thread from the sidebar", async ({
+    page,
+  }) => {
+    const { creates, input, row, runs, threadId } =
+      await startProjectChat(page);
+    await row.hover();
+    await row.locator("..").getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Delete chat" });
+    await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(
+      page.getByRole("link", { name: "Open full chat" }),
+    ).toHaveCount(0);
+    await expect(page).toHaveURL((url) => url.pathname === projectPath);
+
+    await input.fill("Start again");
+    await input.press("Enter");
+    await expect(page.getByText("Project answer 2")).toBeVisible();
+    expect(creates).toHaveLength(2);
+    expect(creates[1]?.project_id).toBe(project.id);
+    expect(creates[1]?.thread_id).not.toBe(threadId);
+    expect(runs).toEqual([threadId, creates[1]?.thread_id]);
+  });
+
+  test("keeps replies unread until the Chats tab is visible again", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    const firstPoll = page.waitForResponse("**/api/thread-activity*");
+    const { api, row, threadId } = await startProjectChat(page, true);
+    await firstPoll;
+    await expect(row).toBeVisible();
+    await page.getByRole("tab", { name: "Documents" }).click();
+    await expect(page.getByText("Project answer 1")).toBeHidden();
+
+    api.upsertThread({
+      ...api.getThread(threadId),
+      thread_id: threadId,
+      unread: true,
+    });
+    api.pushThreadActivity({ thread_id: threadId, status: "success" });
+    await page.clock.fastForward(16_000);
+    const dot = row.getByTestId("thread-unread-dot");
+    await expect(dot).toBeVisible();
+    await page.clock.runFor(1_500);
+    await expect(dot).toBeVisible();
+    expect(api.readRequests).toEqual([]);
+
+    await page.getByRole("tab", { name: "Chats" }).click();
+    await expect(page.getByText("Project answer 1")).toBeVisible();
+    await page.clock.runFor(1_500);
+    await expect.poll(() => api.readRequests).toEqual([threadId]);
+    await expect(dot).toHaveCount(0);
   });
 
   test("keeps a failed draft in its project without starting an unassigned run", async ({
