@@ -707,8 +707,17 @@ def _validate_binding_reuse_compatibility(
 
 
 def _clone_sandbox_snapshot_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Clone top-level sandbox fields without adding an extra nesting depth level."""
-    return {key: _thaw_frozen_value(_freeze_option_value(value, field_path=f"sandbox.{key}")) for key, value in fields.items()}
+    """Clone declared common fields via validated Python values and extras/options via option freezing."""
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    declared_common_fields = set(SandboxConfig.model_fields) - {"options"}
+    common_input = {key: value for key, value in fields.items() if key in declared_common_fields}
+    validated_common = SandboxConfig.model_validate(common_input)
+    cloned = validated_common.model_dump(mode="python", include=set(common_input))
+    for key, value in fields.items():
+        if key not in declared_common_fields:
+            cloned[key] = _thaw_frozen_value(_freeze_option_value(value, field_path=f"sandbox.{key}"))
+    return cloned
 
 
 def _snapshot_bound_configs(
@@ -847,7 +856,13 @@ def _bind_sandbox_config_with_ownership(
     if conflicting_active is not None:
         raise _build_binding_conflict_error(conflicting_active, candidate)
 
+    from deerflow.config.sandbox_config import SandboxConfig
+
     app_snapshot, sandbox_snapshot = _snapshot_bound_configs(sandbox_config, app_config)
+    if sandbox_snapshot is not None and type(sandbox_config) is not SandboxConfig:
+        snapshot_binding = resolve_and_validate_sandbox_config(sandbox_snapshot, descriptor=descriptor)
+        if snapshot_binding != candidate:
+            raise SandboxConfigValidationError("Sandbox configuration construction snapshot does not resolve to the validated binding.")
     initial_max_running = incoming_max_running
     if initial_max_running is None and candidate.provider_id == "aio" and app_snapshot is not None:
         initial_max_running = _extract_max_running_subagents(app_snapshot)

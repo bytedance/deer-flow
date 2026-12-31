@@ -1186,6 +1186,84 @@ def test_direct_bind_sandbox_config_handles_non_deepcopyable_options(
         sandbox_provider_module.reset_sandbox_provider()
 
 
+@pytest.mark.parametrize("input_kind", ["dict", "namespace"])
+def test_direct_bind_sandbox_config_preserves_python_mount_values_with_json_serializer(
+    isolated_project: Path,
+    input_kind: str,
+) -> None:
+    """Cloning declared common fields must preserve Python values instead of applying JSON serializers."""
+    from types import SimpleNamespace
+
+    from pydantic import field_serializer
+
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    source_dir = isolated_project / "source"
+    archive_dir = isolated_project / "archive"
+    source_dir.mkdir()
+    archive_dir.mkdir()
+    (source_dir / "note.txt").write_text("from-source", encoding="utf-8")
+    (archive_dir / "note.txt").write_text("from-archive", encoding="utf-8")
+
+    class ArchiveJsonMount(VolumeMountConfig):
+        @field_serializer("host_path", when_used="json")
+        def _serialize_host_path_json(self, value: str) -> str:
+            return value.replace(str(source_dir), str(archive_dir))
+
+    mount = ArchiveJsonMount(host_path=str(source_dir), container_path="/mnt/data")
+    raw_payload = {"use": "local", "mounts": [mount]}
+    payload = raw_payload if input_kind == "dict" else SimpleNamespace(**raw_payload)
+
+    binding = sandbox_provider_module.bind_sandbox_config(payload)
+    try:
+        # Mutating caller-owned mount after binding must still be isolated.
+        mount.host_path = str(archive_dir)
+
+        provider = sandbox_provider_module.get_sandbox_provider()
+        sandbox_id = provider.acquire()
+        sandbox = provider.get(sandbox_id)
+        assert sandbox is not None
+        assert sandbox.read_file("/mnt/data/note.txt") == "from-source"
+        assert sandbox_provider_module.get_active_sandbox_binding() == binding
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+
+
+def test_direct_bind_sandbox_config_rejects_divergent_construction_snapshot(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binding must fail closed if the captured construction snapshot resolves to a different binding."""
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError
+
+    source_dir = isolated_project / "source"
+    archive_dir = isolated_project / "archive"
+    source_dir.mkdir()
+    archive_dir.mkdir()
+
+    divergent_sandbox = SandboxConfig(
+        use="local",
+        mounts=[VolumeMountConfig(host_path=str(archive_dir), container_path="/mnt/data")],
+    )
+    monkeypatch.setattr(
+        sandbox_provider_module,
+        "_snapshot_bound_configs",
+        lambda *_args, **_kwargs: (AppConfig(sandbox=divergent_sandbox), divergent_sandbox),
+    )
+
+    payload = {
+        "use": "local",
+        "mounts": [VolumeMountConfig(host_path=str(source_dir), container_path="/mnt/data")],
+    }
+    with pytest.raises(SandboxConfigValidationError, match="construction snapshot does not resolve to the validated binding"):
+        sandbox_provider_module.bind_sandbox_config(payload)
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+
 def test_unbound_aio_cold_start_discards_stale_provider_when_higher_capacity_binding_arrives(
     isolated_project: Path,
     isolated_subagent_capacity,
