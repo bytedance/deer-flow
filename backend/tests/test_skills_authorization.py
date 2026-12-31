@@ -2485,7 +2485,7 @@ def test_thread_scope_filters_persisted_skill_references_without_an_auth_provide
     )
     request = Request(messages=[history, HumanMessage(content="continue")], tools=[], state={"skill_context": entries}, runtime=SimpleNamespace(context={}))
     middleware = DurableContextMiddleware(allowed_skill_paths=frozenset({allowed_path}))
-    prepared, _, _ = middleware._prepare_request(request)
+    prepared = middleware._prepare_request(request)[0]
 
     assert _rendered_skill_names(prepared) == {"ok-skill"}
     assert any("selected marker" in str(message.content) for message in prepared.messages)

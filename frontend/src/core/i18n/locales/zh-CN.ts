@@ -2169,11 +2169,15 @@ export const zhCN: Translations = {
       reject: "拒绝",
       approveAll: "全部批准",
       rejectAll: "全部拒绝并结束",
+      legacyRecovery:
+        "这条旧版审批的工具调用 ID 缺失或重复。全部拒绝后即可继续对话，以下操作均不会执行。",
       submitDecisions: "提交所选决定",
       reasonLabel: "拒绝理由（可选）",
       reasonPlaceholder: "告诉智能体不应执行这些工具的原因……",
       submitFailed: "审批提交失败。请检查所选决定后重试。",
       submitTimeout: "审批提交超时，已停止本次提交。请检查所选决定后重试。",
+      modeNotAllowed:
+        "所选的工具权限模式已不被允许，请检查工具权限后重新发送。",
       featureDisabled: "工具审批现已关闭，仍可安全地全部拒绝并结束。",
       noPending: "该审批已不再挂起，请重新加载对话后重试。",
     },

@@ -36,14 +36,97 @@ def test_setup_sandbox_image_selection(tmp_path, encoding, configured, newline):
     # Preserve carriage returns in arguments instead of normalizing them away.
     args = capture.read_bytes().decode("utf-8").split("\n")[:-1]
     assert args[0] == "pull"
-    assert len(args) == 2
+    assert args[1] == "--"
+    assert len(args) == 3
     if configured:
-        assert args[1] == image
+        assert args[2] == image
         assert f"Using configured image: {image}" in result.stdout
         assert "Using default image:" not in result.stdout
     else:
-        assert args[1] != image
-        assert f"Using default image: {args[1]}" in result.stdout
+        assert args[2] != image
+        assert f"Using default image: {args[2]}" in result.stdout
+
+
+@pytest.mark.parametrize("value", ["# default", "null"], ids=["comment-only", "null"])
+def test_setup_sandbox_comment_only_image_falls_back(tmp_path, value):
+    """An empty scalar under sandbox.image uses the pinned default image."""
+    (tmp_path / "config.yaml").write_text(f"sandbox:\n  image: {value}\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture = tmp_path / "docker-args.txt"
+    for name, script in {
+        "docker": '#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$CAPTURE_DOCKER_ARGS"\n',
+        "container": "#!/usr/bin/env bash\nexit 0\n",
+    }.items():
+        path = bin_dir / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "CAPTURE_DOCKER_ARGS": str(capture)}
+    result = subprocess.run([BASH, str(REPO_ROOT / "scripts/setup-sandbox.sh")], cwd=tmp_path, env=env, capture_output=True, text=True, check=True)
+    args = capture.read_bytes().decode("utf-8").split("\n")[:-1]
+    assert args[0] == "pull"
+    assert args[1] == "--"
+    assert args[2] == "enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0"
+    assert "Using default image:" in result.stdout
+    assert "Using configured image:" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("config", "image"),
+    [
+        pytest.param('sandbox:\n  "image": example.invalid/quoted-key:1\n', "example.invalid/quoted-key:1", id="double-quoted-key"),
+        pytest.param("sandbox:\n  'image': 'example.invalid/single-key:2'\n", "example.invalid/single-key:2", id="single-quoted-key"),
+        pytest.param("sandbox:\n  image:\n    example.invalid/next-line:3\n", "example.invalid/next-line:3", id="value-on-next-line"),
+    ],
+)
+def test_setup_sandbox_reads_quoted_key_and_next_line_image(tmp_path, config, image):
+    """YAML key quoting and next-line values resolve to the private image, never the public default."""
+    (tmp_path / "config.yaml").write_text(config, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture = tmp_path / "docker-args.txt"
+    for name, script in {
+        "docker": '#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$CAPTURE_DOCKER_ARGS"\n',
+        "container": "#!/usr/bin/env bash\nexit 0\n",
+    }.items():
+        path = bin_dir / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "CAPTURE_DOCKER_ARGS": str(capture)}
+    result = subprocess.run([BASH, str(REPO_ROOT / "scripts/setup-sandbox.sh")], cwd=tmp_path, env=env, capture_output=True, text=True, check=True)
+    args = capture.read_bytes().decode("utf-8").split("\n")[:-1]
+    assert args == ["pull", "--", image]
+    assert f"Using configured image: {image}" in result.stdout
+    assert "Using default image:" not in result.stdout
+    assert "enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["$SANDBOX_IMAGE_REF", "&anchor example.invalid/foo:1", "--help", '"--help"'],
+    ids=["env-reference", "anchor", "option-like-plain", "option-like-quoted"],
+)
+def test_setup_sandbox_unresolvable_image_fails_before_pull(tmp_path, value):
+    """A configured image the lookup cannot resolve must not fall back to the default."""
+    (tmp_path / "config.yaml").write_text(f"sandbox:\n  image: {value}\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture = tmp_path / "docker-args.txt"
+    for name, script in {
+        "docker": '#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$CAPTURE_DOCKER_ARGS"\n',
+        "container": "#!/usr/bin/env bash\nexit 0\n",
+    }.items():
+        path = bin_dir / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "CAPTURE_DOCKER_ARGS": str(capture)}
+    result = subprocess.run([BASH, str(REPO_ROOT / "scripts/setup-sandbox.sh")], cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "refusing to fall back to the default image" in result.stderr
+    assert "Using default image:" not in result.stdout
+    assert "Pulling image using Docker" not in result.stdout
+    assert "Sandbox image pulled successfully" not in result.stdout
+    assert not capture.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="isolated POSIX PATH simulates macOS runtime discovery")
@@ -63,7 +146,7 @@ def test_setup_sandbox_runtime_selection(tmp_path, apple_exit, docker_available,
     # Do not inherit the host PATH: an installed Docker must not mask the bug
     # or be invoked by a test. All engine commands below are local stubs.
     (bin_dir / "bash").symlink_to(BASH)
-    for tool in ("sed", "grep", "awk", "head"):
+    for tool in ("sed", "grep", "awk", "head", "dirname"):
         executable = shutil.which(tool)
         if executable is None:
             pytest.skip(f"shell-script test requires {tool}")
@@ -91,7 +174,7 @@ def test_setup_sandbox_runtime_selection(tmp_path, apple_exit, docker_available,
     args = capture.read_text(encoding="utf-8").splitlines() if capture.exists() else []
     expected_args = []
     for engine in expected_engines:
-        expected_args.extend([engine, "image", "pull", image] if engine == "container" else [engine, "pull", image])
+        expected_args.extend([engine, "image", "pull", "--", image] if engine == "container" else [engine, "pull", "--", image])
     assert args == expected_args
     if expected_exit == 0:
         assert "Sandbox image pulled successfully" in result.stdout

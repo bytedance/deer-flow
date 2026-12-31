@@ -503,10 +503,7 @@ def _build_subagent_section(
     """
     n = clamp_subagent_concurrency(max_concurrent)
     total = clamp_total_subagents_per_run(max_total)
-    if allowed_subagents is None:
-        available_names = get_available_subagent_names(app_config=app_config) if app_config is not None else get_available_subagent_names()
-    else:
-        available_names = get_available_subagent_names(app_config=app_config, allowed_subagents=allowed_subagents) if app_config is not None else get_available_subagent_names(allowed_subagents=allowed_subagents)
+    available_names = get_available_subagent_names(app_config=app_config, allowed_subagents=allowed_subagents)
     if not available_names:
         return ""
     # A bash subagent inherits the lead's tool groups, so it has bash only when the lead does.

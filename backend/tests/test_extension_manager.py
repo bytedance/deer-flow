@@ -1944,6 +1944,64 @@ def test_plugins_rewrite_preserves_trailing_content_below_a_final_plugins_block(
     assert config["log_level"] == "info"
 
 
+def test_set_config_replaces_the_deployment_config_and_keeps_the_load_switch(tmp_path: Path) -> None:
+    root = tmp_path / "deer-flow"
+    root.mkdir()
+    _write_host_project(root)
+    config_path = root / "config.yaml"
+    config_path.write_text(
+        'log_level: info\nplugins: [{name: demo, package: deerflow-extension-demo, use: "demo_extension:install", enabled: true, config: {enabled: false, keep: 1}}]\n',
+        encoding="utf-8",
+    )
+    manager = ExtensionManager(root)
+
+    manager.set_config("demo", {"enabled": True, "agents": ["lead"]})
+
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert config["log_level"] == "info"
+    plugin = config["plugins"][0]
+    assert plugin["enabled"] is True
+    assert plugin["config"] == {"enabled": True, "agents": ["lead"]}
+    assert manager.list_configured()[0].config == {"enabled": True, "agents": ["lead"]}
+    with pytest.raises(ValueError):
+        manager.set_config("missing", {})
+
+
+def test_deerflow_extensions_config_replaces_the_configured_plugin_config(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    root = tmp_path / "deer-flow"
+    root.mkdir()
+    _write_host_project(root)
+    config_path = root / "config.yaml"
+    config_path.write_text(
+        'log_level: info\nplugins: [{name: demo, package: deerflow-extension-demo, use: "demo_extension:install", enabled: true, config: {keep: 1}}]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(root))
+    monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("DEER_FLOW_EXTENSION_NAME", "demo")
+    monkeypatch.setenv("DEER_FLOW_EXTENSION_CONFIG", '{"agents": ["lead"]}')
+
+    assert deerflow_main(["extensions", "config", "demo", '{"agents": ["lead"]}']) == 0
+    assert "Updated the config of demo" in capsys.readouterr().out
+    plugin = yaml.safe_load(config_path.read_text(encoding="utf-8"))["plugins"][0]
+    assert plugin["enabled"] is True
+    assert plugin["config"] == {"agents": ["lead"]}
+
+    assert deerflow_main(["extensions", "config", "--name-env", "--config-env", "__deerflow_extension_name__", "__deerflow_extension_config__"]) == 0
+    capsys.readouterr()
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["plugins"][0]["config"] == {"agents": ["lead"]}
+
+    assert deerflow_main(["extensions", "config", "demo", "[]"]) == 1
+    assert "extension config must be a JSON object" in capsys.readouterr().err
+    assert deerflow_main(["extensions", "config", "missing", "{}"]) == 1
+    assert "extension command failed" in capsys.readouterr().err
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["plugins"][0]["config"] == {"agents": ["lead"]}
+
+
 def test_null_plugins_is_treated_as_the_runtime_default_and_can_be_managed(tmp_path: Path) -> None:
     root = tmp_path / "deer-flow"
     root.mkdir()

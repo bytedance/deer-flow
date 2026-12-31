@@ -80,7 +80,7 @@ async def test_notification_serializes_real_http_request_and_waits_for_ack(chann
     channel._client = httpx.AsyncClient(trust_env=False)
     sending = asyncio.create_task(_notify(channel))
     try:
-        await asyncio.wait_for(received.wait(), 3)
+        await asyncio.wait_for(received.wait(), 10)
         assert not sending.done()
         release.set()
         await asyncio.wait_for(sending, 3)

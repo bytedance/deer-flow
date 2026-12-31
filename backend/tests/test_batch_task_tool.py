@@ -466,6 +466,8 @@ async def test_item_template_submits_the_built_items(batch_service, args, expect
         "depends-on",
     ],
 )
+# Rejected before any database write; the over-limit lookup also runs on PostgreSQL below.
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
 async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_service, args, error) -> None:
     service, repository = batch_service
 

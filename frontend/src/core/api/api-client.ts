@@ -503,6 +503,38 @@ class StreamRecoveryClient extends RunsClient {
   }
 }
 
+const failedResponseSignals = new WeakMap<Response, AbortSignal>();
+
+// The SDK retries an aborted request with backoff, and keeps its queue slot,
+// unless the error message starts with "AbortError".
+async function fetchWithoutAbortRetries(
+  ...args: Parameters<typeof fetch>
+): Promise<Response> {
+  try {
+    const response = await fetch(...args);
+    if (!response.ok && args[1]?.signal) {
+      failedResponseSignals.set(response, args[1].signal);
+    }
+    return response;
+  } catch (error) {
+    const stopsRetries =
+      error instanceof Error && error.message.startsWith("AbortError");
+    if (args[1]?.signal?.aborted && !stopsRetries) {
+      throw new DOMException("AbortError", "AbortError");
+    }
+    throw error;
+  }
+}
+
+// The SDK calls this after it has read the body of a failed response and before
+// it waits for the next attempt. The request can be aborted while it reads.
+async function stopRetriesAfterAbort(response?: Response): Promise<boolean> {
+  if (response && failedResponseSignals.get(response)?.aborted) {
+    throw new DOMException("AbortError", "AbortError");
+  }
+  return true;
+}
+
 function createCompatibleClient(isMock?: boolean): LangGraphClient {
   if (isStaticWebsiteOnly()) {
     return createStaticClient();
@@ -511,6 +543,10 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
+    callerOptions: {
+      fetch: fetchWithoutAbortRetries,
+      onFailedResponseHook: stopRetriesAfterAbort,
+    },
     onRequest: withGatewaySession,
   });
 

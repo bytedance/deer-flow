@@ -230,7 +230,8 @@ def helm_claim_api(tmp_path: Path):
     config = tmp_path / "kubeconfig"
     config.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8", newline="\n")
     with HTTPServer(("127.0.0.1", 0), Api) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        # shutdown() waits for the next poll, which defaults to half a second.
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             connection = ("--kubeconfig", str(config), "--kube-apiserver", f"http://127.0.0.1:{server.server_port}")
@@ -633,6 +634,27 @@ def test_rendered_helm_extensions_config_is_writable_and_seeded(persistence_enab
 
     volumes = {item["name"]: item for item in pod_spec["volumes"]}
     assert volumes["extensions-seed"]["configMap"]["name"].endswith("-extensions")
+    if persistence_enabled:
+        assert volumes["home"]["persistentVolumeClaim"]["claimName"].endswith("-home")
+    else:
+        assert volumes["home"]["emptyDir"] == {}
+
+
+@pytest.mark.parametrize("persistence_enabled", [True, False])
+def test_runtime_extensions_live_in_their_own_directory_on_the_home_volume(persistence_enabled: bool) -> None:
+    template = GATEWAY_TEMPLATE.read_text(encoding="utf-8")
+    assert "/home-pvc/deer-flow/extensions" in template, "init-home must create the extensions directory so uid 1000 can write it"
+
+    pod_spec = _gateway_deployment(_render_chart(f"persistence.home.enabled={str(persistence_enabled).lower()}"))["spec"]["template"]["spec"]
+    gateway = _named(pod_spec["containers"], "gateway")
+    assert _env(gateway)["DEER_FLOW_EXTENSIONS_DIR"]["value"] == "/var/lib/deer-flow/extensions"
+
+    mounts = [mount for mount in gateway["volumeMounts"] if mount["mountPath"] == "/var/lib/deer-flow/extensions"]
+    assert mounts == [{"name": "home", "mountPath": "/var/lib/deer-flow/extensions", "subPath": "deer-flow/extensions"}]
+
+    # The directory follows the home volume: persistent only when the home
+    # claim is, because there is no second claim for it to live on.
+    volumes = {item["name"]: item for item in pod_spec["volumes"]}
     if persistence_enabled:
         assert volumes["home"]["persistentVolumeClaim"]["claimName"].endswith("-home")
     else:
