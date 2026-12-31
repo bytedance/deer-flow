@@ -490,7 +490,8 @@ Ordinary `task` delegation and explicit durable `batch_task` execution share the
 
 When durable batches compete for free execution slots, the scheduler favors the
 owner with the oldest successful claim turn, then the least recently served
-batch of that owner. Waiting batches can therefore take turns even when only
+batch of that owner, with a bounded initial preference for a batch that has
+not yet been served. Waiting batches can therefore take turns even when only
 one slot becomes free at a time. The turn is stored with the batch, survives a
 worker restart, and changes only after a successful item claim. Existing work
 is not preempted; running/live caps, dependencies, retry delays and pauses still

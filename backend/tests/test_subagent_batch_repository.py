@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from langchain_core.messages import AIMessage
-from sqlalchemy import event, inspect, select, text
+from sqlalchemy import event, inspect, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from support.subagent_batches import RetrySession, finalize_item, item_state
 from support.subagent_batches import batch_repository as batch_repository
@@ -23,6 +23,7 @@ from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, Su
 from deerflow.persistence.subagent_batches.sql import (
     _PROVIDER_UNAVAILABLE_STREAK_KEY,
     MAX_ITEM_PROVIDER_RETRIES,
+    _effective_batch_claim_turn,
     provider_backoff_delay,
 )
 from deerflow.subagents.provider_failures import is_provider_outage
@@ -1738,6 +1739,22 @@ async def _create_fairness_batch(repo, *, batch_id, user_id, count, max_running=
         max_attempts=2,
         execution_spec={"subagent_config": {"name": "general-purpose", "description": "test"}},
     )
+
+
+@pytest.mark.asyncio
+async def test_fairness_unserved_batch_rank_is_bounded(batch_repository):
+    # Evaluate the production SQL expression on ordinary constant rank values;
+    # no scheduler workload is needed to verify its ordering contract.
+    cases = [
+        (None, 0, 0),
+        (None, 1, 0),
+        (None, 4, 3),
+        (2, 4, 2),
+        (4, 4, 4),
+    ]
+    async with batch_repository._sf() as session:
+        values = (await session.execute(select(*(_effective_batch_claim_turn(literal(previous), literal(owner)) for previous, owner, _ in cases)))).one()
+    assert tuple(values) == tuple(expected for _, _, expected in cases)
 
 
 @pytest.mark.asyncio

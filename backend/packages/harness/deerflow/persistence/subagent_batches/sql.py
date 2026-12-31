@@ -98,6 +98,11 @@ def provider_backoff_delay(retries: int) -> timedelta:
     return timedelta(seconds=min(_PROVIDER_BACKOFF_BASE_SECONDS * 2**exponent, _PROVIDER_BACKOFF_MAX_SECONDS))
 
 
+def _effective_batch_claim_turn(last_claim_turn: ColumnElement[int | None], owner_turn: ColumnElement[int]) -> ColumnElement[int]:
+    """Give unserved batches a bounded initial preference within their owner."""
+    return func.coalesce(last_claim_turn, case((owner_turn > 0, owner_turn - 1), else_=0))
+
+
 def _due(now: datetime) -> ColumnElement[bool]:
     """Only promote or claim items whose provider backoff has elapsed.
 
@@ -755,9 +760,9 @@ class SubagentBatchRepository:
             # batches so submitting another batch cannot erase that owner's turn.
             owned = aliased(SubagentBatchRow)
             owner_turn = func.coalesce(select(func.max(owned.last_claim_turn)).where(owned.user_id == SubagentBatchRow.user_id).correlate(SubagentBatchRow).scalar_subquery(), 0).label("owner_turn")
-            batch_turn = func.coalesce(SubagentBatchRow.last_claim_turn, 0)
+            batch_turn = _effective_batch_claim_turn(SubagentBatchRow.last_claim_turn, owner_turn).label("batch_turn")
             order = (owner_turn, batch_turn, SubagentBatchRow.created_at, SubagentBatchRow.id)
-            candidates = select(SubagentBatchRow, owner_turn).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible).order_by(*order).limit(1).execution_options(populate_existing=True)
+            candidates = select(SubagentBatchRow, owner_turn, batch_turn).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), eligible).order_by(*order).limit(1).execution_options(populate_existing=True)
             if session.get_bind().dialect.name == "postgresql":
                 candidates = candidates.with_for_update(of=SubagentBatchRow, skip_locked=True)
 
@@ -769,8 +774,8 @@ class SubagentBatchRepository:
                 selected = (await session.execute(stmt)).first()
                 if selected is None:
                     break
-                batch, selected_owner_turn = selected
-                cursor = (selected_owner_turn, batch.last_claim_turn or 0, batch.created_at, batch.id)
+                batch, selected_owner_turn, selected_batch_turn = selected
+                cursor = (selected_owner_turn, selected_batch_turn, batch.created_at, batch.id)
                 runnable_batch = select(SubagentBatchRow.id).where(SubagentBatchRow.id == batch.id, SubagentBatchRow.status.in_(("queued", "running")))
 
                 expired = list(
