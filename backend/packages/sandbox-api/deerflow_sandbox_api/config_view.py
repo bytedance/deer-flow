@@ -89,6 +89,10 @@ def _freeze_pydantic_secret(value: Any, *, _path: str) -> Any | None:
 
 def _freeze_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0, _path: str = "options") -> Any:
     if _is_exact_immutable_scalar(value):
+        try:
+            hash(value)
+        except TypeError:
+            raise TypeError(f"SandboxProviderConfigView options at {_path!r} contain an unhashable value of type {type(value).__qualname__!r}.") from None
         return value
     if isinstance(value, (bytearray, memoryview)):
         return _freeze_buffer_to_bytes(value)
@@ -97,6 +101,11 @@ def _freeze_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0,
         return secret_copy
     if isinstance(value, _enum.Enum):
         if _is_exact_immutable_scalar(value.value):
+            try:
+                hash(value)
+                hash(value.value)
+            except TypeError:
+                raise TypeError(f"SandboxProviderConfigView options at {_path!r} contain an unhashable Enum member of type {type(value).__qualname__!r}.") from None
             return value
         raise TypeError(f"SandboxProviderConfigView options at {_path!r} do not support Enum member with unsupported value type {type(value.value).__qualname__!r}.")
     if isinstance(value, (str, bytes, _collections.UserString)):
@@ -153,7 +162,18 @@ def _freeze_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0,
     raise TypeError(f"SandboxProviderConfigView options at {_path!r} do not support value of type {type(value).__qualname__!r}.")
 
 
-@dataclass(frozen=True, slots=True)
+def _hashable_frozen_value(value: Any) -> Any:
+    """Convert an already-frozen option value tree into a hashable key."""
+    if isinstance(value, Mapping):
+        return ("mapping", tuple((key, _hashable_frozen_value(value[key])) for key in sorted(value)))
+    if isinstance(value, tuple):
+        return ("tuple", tuple(_hashable_frozen_value(item) for item in value))
+    if isinstance(value, frozenset):
+        return ("frozenset", value)
+    return value
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class SandboxProviderConfigView:
     """Narrow, deeply frozen, hashable view of the active sandbox provider binding.
 
@@ -161,11 +181,21 @@ class SandboxProviderConfigView:
     deeply read-only ``options``, and ``config_fingerprint``) without
     host-control-plane ``capabilities`` or disk I/O. ``repr`` and ``str`` list
     option keys only so secret option values are never leaked in logs or errors.
+
+    Equality and hashing:
+    - When ``config_fingerprint`` is non-empty (e.g. host-bound views), equality
+      and ``hash()`` operate in O(1) over ``(provider_id, factory_path,
+      config_fingerprint)`` and intentionally ignore ``options`` (matching
+      ``EffectiveSandboxBindingSpec``).
+    - When ``config_fingerprint`` is empty (``""``, the default for lightweight
+      standalone/test views), equality and ``hash()`` include the deeply frozen
+      ``options`` so views with different options do not silently compare equal
+      or collide as dict/set keys.
     """
 
     provider_id: str | None
     factory_path: str
-    options: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), repr=False, compare=False)
+    options: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), repr=False)
     config_fingerprint: str = ""
 
     def __post_init__(self) -> None:
@@ -173,15 +203,45 @@ class SandboxProviderConfigView:
             raise TypeError("SandboxProviderConfigView.options must be a mapping.")
         object.__setattr__(self, "options", _freeze_value(self.options))
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SandboxProviderConfigView):
+            return NotImplemented
+        if (self.provider_id, self.factory_path, self.config_fingerprint) != (
+            other.provider_id,
+            other.factory_path,
+            other.config_fingerprint,
+        ):
+            return False
+        if self.config_fingerprint:
+            return True
+        return self.options == other.options
+
+    def __hash__(self) -> int:
+        if self.config_fingerprint:
+            return hash((self.provider_id, self.factory_path, self.config_fingerprint))
+        return hash((self.provider_id, self.factory_path, self.config_fingerprint, _hashable_frozen_value(self.options)))
+
     def __repr__(self) -> str:
         keys = tuple(sorted(self.options))
         return f"SandboxProviderConfigView(provider_id={self.provider_id!r}, factory_path={self.factory_path!r}, option_keys={keys!r}, config_fingerprint={self.config_fingerprint!r})"
 
 
+_REVOKED: Any = object()
+
+
+class _OverrideFrame:
+    """Linked override frame revoked on exit so inherited async contexts fall through."""
+
+    __slots__ = ("view", "parent")
+
+    def __init__(self, view: SandboxProviderConfigView | None, parent: _OverrideFrame | None) -> None:
+        self.view = view
+        self.parent = parent
+
+
 ProviderConfigViewResolver = Callable[[], SandboxProviderConfigView | None]
 _provider_config_view_resolver: ProviderConfigViewResolver | None = None
-_UNSET: Any = object()
-_provider_config_view_override: ContextVar[Any] = ContextVar("_provider_config_view_override", default=_UNSET)
+_provider_config_view_override: ContextVar[_OverrideFrame | None] = ContextVar("_provider_config_view_override", default=None)
 
 
 def register_provider_config_view_resolver(resolver: ProviderConfigViewResolver | None) -> None:
@@ -192,7 +252,7 @@ def register_provider_config_view_resolver(resolver: ProviderConfigViewResolver 
 
 @contextmanager
 def use_provider_config_view(view: SandboxProviderConfigView | None) -> Iterator[None]:
-    """Context-local override for ``get_active_provider_config_view()``.
+    """Context-local, exit-revocable override for ``get_active_provider_config_view()``.
 
     Used both in offline provider tests (pass a synthetic view, or ``None`` to
     suppress an active host view) and by the host during cold-start provider
@@ -201,20 +261,34 @@ def use_provider_config_view(view: SandboxProviderConfigView | None) -> Iterator
     around ``cls(**kwargs)``, cold-start construction always sees the validated
     binding even if an outer caller suppressed the view with ``None``.
 
+    The override is atomically revoked and its view reference released in
+    ``finally`` on exit, so callbacks or tasks that copied the context (e.g.
+    via ``loop.call_soon()`` or ``asyncio.create_task()``) automatically fall
+    through to any still-active outer override or the active host resolver
+    without retaining stale views or secrets.
+
     Note that ``threading.Thread`` does not automatically inherit ``ContextVar``
     values; copy the context explicitly when spawning worker threads.
     """
-    token = _provider_config_view_override.set(view)
+    parent = _provider_config_view_override.get()
+    while parent is not None and parent.view is _REVOKED:
+        parent = parent.parent
+    frame = _OverrideFrame(view, parent)
+    token = _provider_config_view_override.set(frame)
     try:
         yield
     finally:
+        frame.view = _REVOKED
         _provider_config_view_override.reset(token)
 
 
 def get_active_provider_config_view() -> SandboxProviderConfigView | None:
     """Return the active provider configuration view, or ``None`` if unbound."""
-    override = _provider_config_view_override.get()
-    if override is not _UNSET:
-        return override
+    frame = _provider_config_view_override.get()
+    while frame is not None:
+        view = frame.view
+        if view is not _REVOKED:
+            return view
+        frame = frame.parent
     resolver = _provider_config_view_resolver
     return resolver() if resolver is not None else None

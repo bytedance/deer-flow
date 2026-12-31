@@ -20,7 +20,7 @@ def _run(tmp_path: Path, entrypoint: list[str]) -> tuple[int, dict]:
     # global stubs and another test's app config must not leak into this run.
     env = {
         **os.environ,
-        "PYTHONPATH": os.pathsep.join(str(BACKEND / path) for path in (".", "packages/harness", "packages/extension-api")),
+        "PYTHONPATH": os.pathsep.join(str(BACKEND / path) for path in (".", "packages/harness", "packages/sandbox-api", "packages/extension-api")),
     }
     result = subprocess.run(
         [sys.executable, *entrypoint, "run-offline", "--output-dir", str(tmp_path)],

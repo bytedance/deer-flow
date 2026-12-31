@@ -294,9 +294,21 @@ try:
         else:
             raise AssertionError(f"Expected TypeError for {type(bad_val).__name__}")
 
+    # Default empty config_fingerprint compares and hashes frozen options.
+    v_us = SandboxProviderConfigView(provider_id="pilot", factory_path="pilot:Provider", options={"region": "us-east"})
+    v_eu = SandboxProviderConfigView(provider_id="pilot", factory_path="pilot:Provider", options={"region": "eu-west"})
+    v_us_dup = SandboxProviderConfigView(provider_id="pilot", factory_path="pilot:Provider", options={"region": "us-east"})
+    assert v_us != v_eu
+    assert len({v_us, v_eu}) == 2
+    assert v_us == v_us_dup and hash(v_us) == hash(v_us_dup)
+
+    import contextvars
     with use_provider_config_view(view):
         assert get_active_provider_config_view() is view
+        copied_ctx = contextvars.copy_context()
+        assert copied_ctx.run(get_active_provider_config_view) is view
     assert get_active_provider_config_view() is None
+    assert copied_ctx.run(get_active_provider_config_view) is None
 finally:
     provider.serializer.close()
 
@@ -641,6 +653,44 @@ def test_config_view_deep_freeze_hashable_and_redacted() -> None:
     assert view1 != SandboxProviderConfigView(provider_id="other", factory_path="custom.pkg:Provider", config_fingerprint="fp-abc")
     assert view1 != SandboxProviderConfigView(provider_id="custom", factory_path="other.pkg:Provider", config_fingerprint="fp-abc")
     assert view1 != SandboxProviderConfigView(provider_id="custom", factory_path="custom.pkg:Provider", config_fingerprint="fp-other")
+    assert view1 != SandboxProviderConfigView(provider_id="custom", factory_path="custom.pkg:Provider", options=raw_options)
+
+    # Default empty config_fingerprint falls back to comparing and hashing deeply frozen options.
+    v_us = SandboxProviderConfigView(
+        provider_id="custom",
+        factory_path="custom.pkg:Provider",
+        options={"region": "us-east", "nested": {"ports": [80, 443], "tags": {"a", "b"}, "items": [{"k": "v"}]}},
+    )
+    v_eu = SandboxProviderConfigView(
+        provider_id="custom",
+        factory_path="custom.pkg:Provider",
+        options={"region": "eu-west", "nested": {"ports": [80, 443], "tags": {"a", "b"}, "items": [{"k": "v"}]}},
+    )
+    v_us_reordered = SandboxProviderConfigView(
+        provider_id="custom",
+        factory_path="custom.pkg:Provider",
+        options={"nested": {"items": ({"k": "v"},), "tags": frozenset({"b", "a"}), "ports": (80, 443)}, "region": "us-east"},
+    )
+    assert v_us != v_eu
+    assert len({v_us, v_eu}) == 2
+    assert {v_us: "us", v_eu: "eu"}[v_us] == "us"
+    assert {v_us: "us", v_eu: "eu"}[v_eu] == "eu"
+    assert v_us == v_us_reordered
+    assert hash(v_us) == hash(v_us_reordered)
+
+    # Tag collision guard: literal ("mapping", ...) tuple must not collide with an actual mapping.
+    v_literal_tuple = SandboxProviderConfigView(
+        provider_id="custom",
+        factory_path="custom.pkg:Provider",
+        options={"x": ("mapping", (("a", 1),))},
+    )
+    v_real_mapping = SandboxProviderConfigView(
+        provider_id="custom",
+        factory_path="custom.pkg:Provider",
+        options={"x": {"a": 1}},
+    )
+    assert v_literal_tuple != v_real_mapping
+    assert len({v_literal_tuple, v_real_mapping}) == 2
 
     # Mutating original input dicts does not leak into frozen view.
     raw_options["api_key"] = "mutated"
@@ -783,6 +833,12 @@ def test_config_view_rejects_invalid_options_cycles_depth_and_non_str_keys() -> 
     class _MutableTzEnum(enum.Enum):
         BAD = dt.datetime(2026, 12, 30, tzinfo=_MutableTz(0))
 
+    class _UnhashableEnum(enum.Enum):
+        BAD = "a"
+
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
     class _SubBytes(bytes):
         pass
 
@@ -899,6 +955,8 @@ def test_config_view_rejects_invalid_options_cycles_depth_and_non_str_keys() -> 
         dt.time(12, 0, tzinfo=_MutableTz(0)),
         _MutableEnum.BAD,
         _MutableTzEnum.BAD,
+        _UnhashableEnum.BAD,
+        decimal.Decimal("sNaN"),
     ):
         with pytest.raises(TypeError, match=r"options\.bad") as exc_info:
             SandboxProviderConfigView(provider_id="x", factory_path="x:Y", options={"bad": unsupported})
@@ -1055,6 +1113,128 @@ def test_config_view_available_during_direct_and_prebound_cold_start_constructio
         assert get_active_provider_config_view() is None
     finally:
         reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+async def test_construction_override_expires_in_inherited_async_contexts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox import bind_sandbox_config, get_sandbox_provider
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    loop = asyncio.get_running_loop()
+    factory_path = "example.external_sandbox:AsyncSchedulingProvider"
+    cfg_a = SandboxConfig(use=factory_path, options={"region": "region-a"})
+    cfg_b = SandboxConfig(use=factory_path, options={"region": "region-b"})
+    app_cfg_a = AppConfig(sandbox=cfg_a)
+
+    failed_callback_views: list[SandboxProviderConfigView | None] = []
+    failed_task_views: list[SandboxProviderConfigView | None] = []
+    failed_tasks: list[asyncio.Task[None]] = []
+
+    class _FailingSchedulingProvider(_RecordingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            view = get_active_provider_config_view()
+            assert view is not None and view.options["region"] == "region-a"
+            loop.call_soon(lambda: failed_callback_views.append(get_active_provider_config_view()))
+
+            async def _read_later() -> None:
+                failed_task_views.append(get_active_provider_config_view())
+
+            failed_tasks.append(asyncio.create_task(_read_later()))
+            raise RuntimeError("constructor failed after scheduling")
+
+    success_callback_views: list[SandboxProviderConfigView | None] = []
+    success_task_views: list[SandboxProviderConfigView | None] = []
+    success_tasks: list[asyncio.Task[None]] = []
+
+    class _SucceedingSchedulingProvider(_RecordingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            view = get_active_provider_config_view()
+            assert view is not None and view.options["region"] == "region-a"
+            loop.call_soon(lambda: success_callback_views.append(get_active_provider_config_view()))
+
+            async def _read_later() -> None:
+                success_task_views.append(get_active_provider_config_view())
+
+            success_tasks.append(asyncio.create_task(_read_later()))
+
+    reset_sandbox_provider()
+    try:
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_app_config", lambda: app_cfg_a)
+
+        # 1. Constructor schedules loop.call_soon + Task and then raises:
+        #    inherited contexts must NOT see the failed candidate's view once construction exits.
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.resolve_class", lambda path, base: _FailingSchedulingProvider)
+        with pytest.raises(RuntimeError, match="constructor failed after scheduling"):
+            get_sandbox_provider()
+        assert get_active_provider_config_view() is None
+        await asyncio.gather(*failed_tasks)
+        await asyncio.sleep(0)
+        assert failed_callback_views == [None]
+        assert failed_task_views == [None]
+
+        # 2. Constructor succeeds for A, schedules loop.call_soon + Task, then host resets & rebinds to B:
+        #    inherited contexts must see the current binding B, not stale construction override A.
+        reset_sandbox_provider()
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.resolve_class", lambda path, base: _SucceedingSchedulingProvider)
+        get_sandbox_provider()
+        reset_sandbox_provider()
+        bind_sandbox_config(cfg_b)
+        await asyncio.gather(*success_tasks)
+        await asyncio.sleep(0)
+        assert len(success_callback_views) == 1 and success_callback_views[0] is not None
+        assert success_callback_views[0].options["region"] == "region-b"
+        assert len(success_task_views) == 1 and success_task_views[0] is not None
+        assert success_task_views[0].options["region"] == "region-b"
+        # 3. Nested revocation + GC release: inner exit falls back to still-active outer override,
+        #    outer exit falls back to host resolver, and revoked frame releases its view/secret for GC.
+        import contextvars
+        import gc
+        import weakref
+
+        from pydantic import SecretStr
+
+        outer_view = SandboxProviderConfigView(provider_id="outer", factory_path="outer:P", options={"region": "outer"})
+        inner_view = SandboxProviderConfigView(provider_id="inner", factory_path="inner:P", options={"token": SecretStr("ephemeral-secret")})
+        inner_secret_ref = weakref.ref(inner_view.options["token"])
+        with use_provider_config_view(outer_view):
+            with use_provider_config_view(inner_view):
+                nested_ctx = contextvars.copy_context()
+                assert nested_ctx.run(get_active_provider_config_view) is inner_view
+            del inner_view
+            gc.collect()
+            assert inner_secret_ref() is None  # revoked frame must not retain old view/secret
+            assert nested_ctx.run(get_active_provider_config_view) is outer_view
+        resolved_after_outer = nested_ctx.run(get_active_provider_config_view)
+        assert resolved_after_outer is not None
+        assert resolved_after_outer.options["region"] == "region-b"
+
+        # 4. Outer None suppression + inner override: inner exit falls back to None (not host resolver),
+        #    and outer exit then falls back to host resolver (region-b).
+        inner_under_none = SandboxProviderConfigView(provider_id="inner", factory_path="inner:P", options={"region": "inner"})
+        with use_provider_config_view(None):
+            with use_provider_config_view(inner_under_none):
+                suppressed_ctx = contextvars.copy_context()
+                assert suppressed_ctx.run(get_active_provider_config_view) is inner_under_none
+            assert suppressed_ctx.run(get_active_provider_config_view) is None
+        resolved_after_none = suppressed_ctx.run(get_active_provider_config_view)
+        assert resolved_after_none is not None
+        assert resolved_after_none.options["region"] == "region-b"
+    finally:
+        reset_sandbox_provider()
+
+
+def test_blocking_io_detectors_include_sandbox_api_scan_root() -> None:
+    from support.detectors import blocking_io_changed, blocking_io_static, thread_boundaries
+
+    expected_path = REPO_ROOT / "backend" / "packages" / "sandbox-api" / "deerflow_sandbox_api"
+    assert expected_path in blocking_io_static.DEFAULT_SCAN_PATHS
+    assert expected_path in thread_boundaries.DEFAULT_SCAN_PATHS
+    assert blocking_io_static._scan_root("backend/packages/sandbox-api/deerflow_sandbox_api/provider.py") == "backend/packages/sandbox-api/deerflow_sandbox_api"
+    assert "backend/packages/sandbox-api/deerflow_sandbox_api" in blocking_io_changed.SCAN_ROOTS
 
 
 def test_config_view_contextvar_override_suppression_and_host_binding(monkeypatch: pytest.MonkeyPatch) -> None:
