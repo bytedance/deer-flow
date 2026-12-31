@@ -208,7 +208,7 @@ class ScheduledTaskRunRepository:
 
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRunRow) -> dict[str, Any]:
-        data = row.to_dict(exclude={"occurrence_seq", "launch_accounted"})
+        data = row.to_dict(exclude={"occurrence_seq", "launch_accounted", "traceparent"})
         if row.status == "launching" and row.run_id is None:
             # A claim's tentative start is not yet proof of a launch.
             data["started_at"] = None
@@ -303,6 +303,7 @@ class ScheduledTaskRunRepository:
         expected_task_updated_at: datetime | str | None = None,
         expected_task_lease_owner: str | None = None,
         release_task_lease_status: str | None = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
         row = ScheduledTaskRunRow(
             id=run_record_id,
@@ -312,6 +313,7 @@ class ScheduledTaskRunRepository:
             trigger=trigger,
             status=status,
             launch_accounted=False,
+            traceparent=traceparent,
             created_at=datetime.now(UTC),
         )
         async with self._sf() as session:
@@ -712,6 +714,7 @@ class ScheduledTaskRunRepository:
                 return None
             # Return the generation issued by this UPDATE, even if a peer immediately reclaims it.
             snapshot = self._row_to_dict(claimed)
+            snapshot["traceparent"] = claimed.traceparent
             await session.commit()
             return snapshot
 

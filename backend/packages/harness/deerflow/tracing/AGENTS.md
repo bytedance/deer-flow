@@ -12,6 +12,26 @@ cd backend
 python -m pytest tests -q -k "tracing or langfuse or monocle"
 ```
 
+## Distributed tracing
+
+Gateway accepts a W3C `traceparent` and keeps the active server span when ASGI
+is already instrumented. Strip untrusted trace headers at the deployment
+ingress if clients should only start new traces. The host persists the
+canonical parent with Run admission and manual scheduled occurrences, and
+captures it in durable batch execution specs. Client JSON cannot set these
+fields, and public responses omit them. A continuation without an upstream
+parent resolves the selected checkpoint after the Worker startup barrier. A
+new HTTP server span is only a fallback. The checkpoint's source Run selects
+the admission parent only within the same owner and thread. Durable propagation
+carries span identity, flags and the fallback decision, without tracing baggage.
+
+A fresh Gateway run without a parent starts a `deerflow.run.admit` span.
+The Worker and native subagents emit `deerflow.run` and `deerflow.subagent`
+through the same OpenTelemetry tracer provider. Without an SDK provider
+this is propagation only. Use the existing task lifecycle and model
+observers for extensions. Collector setup, downstream HTTP instrumentation,
+and export policy belong to the deployment.
+
 ## LangSmith and Langfuse
 
 - **Callbacks attach at the graph invocation root, not at the model.** One run

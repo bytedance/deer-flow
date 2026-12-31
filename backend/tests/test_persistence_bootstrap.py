@@ -440,6 +440,50 @@ async def test_scheduled_task_delegation_and_cron_cursor_upgrade_retry_and_downg
             await engine.dispose()
 
 
+@asyncio_test
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_scheduled_traceparent_migration_chains_after_cron_cursor(tmp_path, backend):
+    previous = "0072_scheduled_cron_cursor"
+    revision = "0073_scheduled_traceparent"
+    engine, schema = await _drift_engine(tmp_path, backend)
+    try:
+        cfg = _get_alembic_config(engine, postgres_schema=schema or None)
+
+        async def columns(table):
+            async with engine.connect() as conn:
+                return await conn.run_sync(lambda sync: {entry["name"]: entry for entry in sa.inspect(sync).get_columns(table)})
+
+        await asyncio.to_thread(command.upgrade, cfg, previous)
+        prior_runs = await columns("scheduled_task_runs")
+        prior_tasks = await columns("scheduled_tasks")
+        assert "traceparent" not in prior_runs
+        assert "cron_cursor_local" in prior_tasks
+
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        new_runs = await columns("scheduled_task_runs")
+        assert set(new_runs) == set(prior_runs) | {"traceparent"}
+        assert new_runs["traceparent"]["nullable"] is True
+        assert new_runs["traceparent"]["default"] is None
+        assert set(await columns("scheduled_tasks")) == set(prior_tasks)
+
+        # The same upgrade can be retried after DDL but before the version stamp.
+        await asyncio.to_thread(command.stamp, cfg, previous)
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        assert set(await columns("scheduled_task_runs")) == set(new_runs)
+        await asyncio.to_thread(command.downgrade, cfg, previous)
+        assert set(await columns("scheduled_task_runs")) == set(prior_runs)
+        assert set(await columns("scheduled_tasks")) == set(prior_tasks)
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        assert "traceparent" in await columns("scheduled_task_runs")
+    finally:
+        try:
+            if schema:
+                async with engine.begin() as conn:
+                    await conn.execute(sa.text(f'DROP SCHEMA "{schema}" CASCADE'))
+        finally:
+            await engine.dispose()
+
+
 def _seed_at_revision(revision: str, *, drop_version_row: bool):
     async def seed(engine, schema: str) -> None:
         await asyncio.to_thread(_upgrade, _get_alembic_config(engine, postgres_schema=schema), revision)
