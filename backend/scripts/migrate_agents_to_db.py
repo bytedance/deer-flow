@@ -85,8 +85,8 @@ def main() -> int:
 
     asyncio.run(init_engine_from_config(config.database))
 
-    agent_dest = SqlAgentStore(config.database.app_sync_sqlalchemy_url)
-    managed_dest = SqlManagedSubagentStore(config.database.app_sync_sqlalchemy_url)
+    agent_dest = SqlAgentStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
+    managed_dest = SqlManagedSubagentStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
     imported_agents = 0
     skipped_agents = 0
     for user_id, cfg in agents:
@@ -95,7 +95,7 @@ def main() -> int:
         # (only the keys the operator actually wrote), matching the file layout.
         document = cfg.model_dump(exclude_unset=True)
         try:
-            agent_dest.create(cfg.name, document, soul, user_id=user_id)
+            agent_dest.import_existing(cfg.name, document, soul, user_id=user_id)
             imported_agents += 1
             logger.info("imported Custom Agent %s/%s", user_id, cfg.name)
         except AgentExistsError:

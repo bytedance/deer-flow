@@ -22,7 +22,7 @@ from deerflow.config.mcp_agent_auth_config import BindingId, DefinitionDigest, M
 from deerflow.mcp.headers import apply_header_overrides, header_spellings
 from deerflow.mcp.oauth import OAuthTokenManager
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_owner
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ def grant_subject(app_config: Any, binding: McpAgentCredentialBinding) -> McpAge
     server = app_config.extensions.mcp_servers.get(binding.server)
     if server is None:
         return None
-    return McpAgentGrantSubject(agent=binding.agent, server=binding.server, destination_digest=_destination_digest(server), credential_digest=_credential_digest(binding))
+    return McpAgentGrantSubject(agent=binding.agent, server=binding.server, destination_digest=http_destination_digest(server), credential_digest=_credential_digest(binding))
 
 
 def runtime_grant_in_force(app_config: Any, binding_id: str, binding: McpAgentCredentialBinding, grant: StoredMcpAgentGrant | None) -> tuple[frozenset[str], frozenset[str]]:
@@ -116,7 +116,7 @@ def _credential_digest(binding: McpAgentCredentialBinding) -> str:
     return canonical_hash(binding.oauth.model_dump(mode="json", exclude={"client_secret", "refresh_token", "refresh_skew_seconds"}))
 
 
-def _destination_digest(server: McpServerConfig) -> str:
+def http_destination_digest(server: McpServerConfig) -> str:
     return canonical_hash({"transport": server.type, "url": server.url})
 
 
@@ -166,7 +166,7 @@ def capture_agent_authority(app_config: Any, *, user_id: str, agent_config: Agen
                 agent=binding.agent,
                 definition_digest=digest,
                 credential_digest=_credential_digest(binding),
-                destination_digest=_destination_digest(app_config.extensions.mcp_servers[binding.server]),
+                destination_digest=http_destination_digest(app_config.extensions.mcp_servers[binding.server]),
             )
         )
     return AgentMcpAuthority(user_id, tuple(references), canonical_json(agent_config.model_dump(mode="json")), soul)
@@ -175,7 +175,7 @@ def capture_agent_authority(app_config: Any, *, user_id: str, agent_config: Agen
 def runtime_agent_authority(runtime: Any) -> AgentMcpAuthority | None:
     context = getattr(runtime, "context", None)
     authority = context.get(AGENT_AUTH_CONTEXT_KEY) if isinstance(context, Mapping) else None
-    if isinstance(authority, AgentMcpAuthority) and authority.user_id == resolve_runtime_user_id(runtime):
+    if isinstance(authority, AgentMcpAuthority) and authority.user_id == resolve_runtime_owner(runtime):
         return authority
     return None
 
@@ -229,7 +229,7 @@ def _current_binding(reference: AgentCredentialReference, user_id: str) -> McpAg
         or server is None
         or not server.enabled
         or not server.agent_auth
-        or _destination_digest(server) != reference.destination_digest
+        or http_destination_digest(server) != reference.destination_digest
         or _credential_digest(binding) != reference.credential_digest
     ):
         raise McpAgentAuthorizationError(f"MCP agent credential binding '{reference.binding}' is unavailable or revoked")
@@ -298,7 +298,7 @@ def build_agent_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | N
         reference = next((ref for ref in authority.references if ref.server == request.server_name), None) if authority is not None else None
         if reference is None:
             raise McpAgentAuthorizationError(f"No admitted agent credential for MCP server '{request.server_name}'")
-        if _destination_digest(server) != reference.destination_digest:
+        if http_destination_digest(server) != reference.destination_digest:
             raise McpAgentAuthorizationError(f"MCP destination no longer matches binding '{reference.binding}'")
         binding = await asyncio.to_thread(_current_binding, reference, authority.user_id)
         manager = _token_manager(reference, binding)

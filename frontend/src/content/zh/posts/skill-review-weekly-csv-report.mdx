@@ -1,0 +1,117 @@
+---
+title: "周报生成成功了，为什么 Agent 下次还会犯同样的错？"
+description: "跟着一份周报，从两条工具回执找出过时的命令参数，再用 DeerFlow Skill Review 验证草稿、批准、重试和撤销。"
+date: 2026-12-24
+tags:
+  - Extensions
+  - Skills
+  - Agent Harness
+authors:
+  - name: shaojunying
+    url: https://github.com/shaojunying
+---
+
+## 周报生成成功了，为什么 Agent 下次还会犯同样的错？
+
+先看一个例子。有个生成 CSV 周报的自定义技能，里面写着用 `--fmt csv` 调用脚本。后来脚本的参数改成了 `--format`，技能没人更新。Agent 照着技能执行，第一次报错，它自己看了一下 `--help`，换成 `--format` 重跑，报表照样生成了。
+
+从结果看，任务是成功的。问题只留在中间那几步工具调用里，一般不会有人去翻。下次再跑，Agent 还是会先错一次。
+
+[Skill Review 0.1.0](https://github.com/deer-flow/deerflow-extension-skill-review/tree/v0.1.0) 是一个 DeerFlow 扩展，需要手动启用。任务成功结束后，它会读这次运行的记录，给用到的自定义技能起草修改，交给技能的所有者决定要不要采用。
+
+这个 CSV 示例来自扩展自带的测试，报表、工具输出和复盘模型的回答都是预先写好的。这能验证流程和权限有没有问题，但真实模型给的建议准不准，这里测不出来。
+
+## 从运行记录到一行修改
+
+例子在 [tests/fakes.py](https://github.com/deer-flow/deerflow-extension-skill-review/blob/v0.1.0/tests/fakes.py#L65-L78) 里。Agent 先读取了 `/mnt/skills/custom/csv-report/SKILL.md`，后面的事件里和这次修改有关的是这三条：
+
+| 事件 | 工具返回 | 含义 |
+| --- | --- | --- |
+| 5 | `error: unrecognized arguments: --fmt` | 脚本不认技能里写的旧参数 |
+| 7 | `usage: report.py --format {csv,json}` | 帮助信息里的新参数和可选值 |
+| 9 | `wrote report.csv` | 换了参数后重试成功 |
+
+复盘模型给出的修改只有一行：
+
+```diff
+-Run `python scripts/report.py --fmt csv`.
++Run `python scripts/report.py --format csv`.
+```
+
+它依据的是第 5 条和第 7 条：一条说明旧参数不能用了，一条给出了新参数。第 9 条证实重试成功，但仅凭这一条看不出该改哪个参数。
+
+草稿里会带上 `evidence_seqs: [5, 7]`。扩展会检查这些编号确实出现在发给模型的记录里，如果模型编了一个第 99 条，草稿会被直接丢掉。但编号存在不代表推理是对的，第 7 条能不能支持这个改动，还是要所有者自己看。
+
+## 触发时机
+
+扩展不会在每次工具报错时都去复盘。一次报错可能只是偶发故障，马上写进技能并不合适。等任务跑完再看，出错、重试和最终结果都在记录里，判断起来更有依据。
+
+计数按线程累计，单位是主 Agent 调用工具的轮数，一轮里并行调了几个工具都只算一轮。默认累计满十轮，并且这次任务成功结束，才会把这次运行放进后台队列。失败、取消或暂停的运行不触发复盘，但计数会保留。上面的表只列了三条事件，测试里另外跑满了十轮来触发复盘。
+
+后台任务要等宿主把这次运行的证据封存好才开始读。它先确定用到了哪个技能，再由宿主检查所有者和允许修改的技能范围。都通过以后才调用复盘模型，每次只针对一个技能。
+
+## 重复批准或回退时，技能文件会怎样？
+
+复盘只生成草稿，不碰技能文件本身。只有所有者能查看草稿。其他已登录用户直接请求这份草稿的详情，会收到 HTTP 404。
+
+会改动文件的只有 `apply` 和 `revert`，这两步主要处理了三种情况：
+
+- 同一份草稿 apply 两次，两次返回的是同一个操作，只提交一次。
+- apply 请求发出去后客户端没收到响应，界面还停在“待处理”。用户再点一次时，扩展会先向宿主查上一次的结果，已经提交过就直接返回那次的操作，不会写第二遍。
+- revert 正常会恢复原文，并记成一次新的操作，历史还在。但如果 apply 之后有人又手动改过这个技能，回退会把那次改动覆盖掉，所以这时扩展返回 HTTP 409，保留新内容。
+
+扩展自带的测试覆盖了重复批准、响应丢失和正常撤销。为了验证回退冲突，我还用发布的 0.1.0 wheel 和下文指定的 DeerFlow 版本跑了三组本地集成测试。批准后再单独更新技能，连续两次请求撤销都返回 HTTP 409，新内容完整保留。集成测试里技能加载中间件、运行日志、SQLite 证据存储和技能修订服务用的都是宿主自己的实现，只有模型和扫描器的响应是预设的，HTTP 请求在进程内完成。
+
+## 一个限制：斜杠命令
+
+扩展靠两种信息判断这次运行用了哪个技能：宿主提供的技能使用记录，以及工具参数里出现的自定义技能路径。用斜杠命令加载技能时，工具参数里通常只有命令名，没有路径。如果宿主这边也没有记录，扩展就不知道该改哪个技能，会跳过这次复盘，不让模型去猜。
+
+集成测试里对比过这两种情况。只用斜杠命令加载时，封存快照里没有技能记录，扩展返回 `NO_SKILL_USED`，没有调用复盘模型。同一个技能在命令里带上完整路径，就能正常生成一份待批准的草稿。
+
+如果 Agent 明明用了某个技能，却一直没有触发复盘，可以先排查是不是这个原因。[DeerFlow #9550](https://github.com/bytedance/deer-flow/pull/9550) 提议把实际用到的技能名写进封存快照，让扩展有机会识别这类斜杠命令。上面的测试用的是不含这个改动的主线。CSV 的例子里 Agent 是直接读取技能文件的，所以没有这个问题。
+
+## 自己试一下
+
+### 跑测试
+
+需要 Git、uv 和 Python 3.12，在空目录里执行下面的命令。本文用的版本是 2026 年 12 月 24 日的 DeerFlow 主线[提交 6472fc7c](https://github.com/bytedance/deer-flow/commit/6472fc7ce1ae18e720fa5574d8a477570821ec69)（2.3.0-dev）、Extension API 0.2.16 和 Skill Review 0.1.0。拉代码和装依赖需要联网，测试本身用的是模拟宿主和预设的模型回答，不需要模型密钥。
+
+```sh
+git clone --depth 1 --branch v0.1.0 https://github.com/deer-flow/deerflow-extension-skill-review.git
+git init -q deer-flow
+git -C deer-flow fetch --depth 1 https://github.com/bytedance/deer-flow.git 6472fc7ce1ae18e720fa5574d8a477570821ec69
+git -C deer-flow checkout --detach 6472fc7ce1ae18e720fa5574d8a477570821ec69
+cd deerflow-extension-skill-review
+
+uv run --no-project --python 3.12 --with pytest --with pytest-asyncio --with httpx \
+  --with ../deer-flow/backend/packages/extension-api --with-editable . \
+  python -m pytest -q \
+  tests/test_review.py::test_a_tool_heavy_run_yields_one_candidate_that_the_owner_applies_and_reverts \
+  tests/test_routes.py::test_the_owner_reviews_the_diff_applies_and_reverts \
+  tests/test_review.py::test_a_run_that_used_no_custom_skill_is_skipped_without_a_model_call \
+  tests/test_review.py::test_an_apply_cancelled_after_host_admission_reconciles_on_retry
+```
+
+跑完应该是 `4 passed`。四个用例的预期如下，最后一个就是上面说的断线重试：
+
+| 用例 | 预期结果 |
+| --- | --- |
+| 达到阈值后生成草稿 | 复盘模型调用一次，生成一份候选修改，技能文件本身没有任何变化 |
+| 所有者重复 apply，然后 revert | 两次 apply 返回同一个操作，只提交一次；revert 后恢复原文 |
+| 没有用到自定义技能 | 返回 `NO_SKILL_USED`，不调用复盘模型 |
+| 宿主已接受提交，但调用方被取消 | 再次 apply 时查到已有的操作，不会重复提交 |
+
+### 接入自己的技能
+
+在已经配好的 DeerFlow 开发环境里，从仓库根目录安装放在同级目录的扩展：
+
+```sh
+make extension-install SOURCE="$PWD/../deerflow-extension-skill-review"
+make extension-list
+```
+
+配置前建议先看[完整配置示例](https://github.com/deer-flow/deerflow-extension-skill-review/tree/v0.1.0#install-and-configure)。版本要求是 Extension API 0.2.13 以上的 0.2.x。修改技能还需要持久化数据库、`run_events.backend: db`，以及单台使用本地磁盘的 POSIX 主机。扩展代码会在你的环境里运行，安装前请确认来源可信。
+
+在 `config.yaml` 的 `skill-review` 条目里给对应用户开三项权限：读取运行证据、调用已配置的模型、修改技能。如果已经有 `csv-report` 这个技能，可以把 `host_access.skill_mutations.target_skills` 设成 `[csv-report]`，只允许改它。重启 Gateway，看 `GET /api/extension-skill-review/health` 返回的 `ready`。前面的离线测试不会在你的环境里创建这个技能。
+
+之后用所有者身份请求 `/api/extension-skill-review/candidates`，拿到候选 ID 后可以看详情和 diff。觉得合适就 `apply`，宿主检查通过后才会提交。如果旧脚本在别的环境里还在用，可以 `discard`，保留原来的说明。已经 apply 的修改可以 `revert`。

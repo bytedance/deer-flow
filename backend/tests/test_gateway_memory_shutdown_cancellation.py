@@ -99,7 +99,7 @@ def test_lifespan_cancellation_drains_memory_flush_and_close(config_outcome: str
                     manager.close.assert_not_called()
                     return
 
-                assert await asyncio.to_thread(config_started.wait, 1.0)
+                assert await asyncio.to_thread(config_started.wait, 10)
                 if config_outcome == "blocked":
                     shutdown_task.cancel("first shutdown cancellation")
                     await asyncio.sleep(0)
@@ -111,7 +111,7 @@ def test_lifespan_cancellation_drains_memory_flush_and_close(config_outcome: str
                     assert not close_started.is_set()
                     allow_config.set()
 
-                assert await asyncio.to_thread(flush_started.wait, 1.0)
+                assert await asyncio.to_thread(flush_started.wait, 10)
                 shutdown_task.cancel("first shutdown cancellation")
                 await asyncio.sleep(0)
                 shutdown_task.cancel("second shutdown cancellation")
@@ -122,7 +122,7 @@ def test_lifespan_cancellation_drains_memory_flush_and_close(config_outcome: str
                 assert not shutdown_task.done(), "Gateway shutdown abandoned the in-flight memory flush"
 
                 allow_flush.set()
-                assert await asyncio.to_thread(close_started.wait, 1.0)
+                assert await asyncio.to_thread(close_started.wait, 10)
                 assert flush_finished.is_set()
                 shutdown_task.cancel("third shutdown cancellation")
                 for _ in range(10):

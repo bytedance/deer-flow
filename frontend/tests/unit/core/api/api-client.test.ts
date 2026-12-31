@@ -9,6 +9,7 @@ import {
   StreamReplayGapError,
 } from "@/core/api/api-client";
 import { getMessageGroups } from "@/core/messages/utils";
+import { withRecoveredInputSeq } from "@/core/threads/message-order";
 
 function makeSessionStorage() {
   const values = new Map<string, string>();
@@ -445,7 +446,12 @@ test("hydrates the active run input before replaying an incremental stream", asy
           values: {
             messages: [
               { id: "human-1", type: "human", content: "First question" },
-              { id: "human-2", type: "human", content: "Second question" },
+              {
+                id: "human-2",
+                type: "system",
+                content: "Hidden context",
+                additional_kwargs: { hide_from_ui: true },
+              },
             ],
           },
         }),
@@ -1009,7 +1015,7 @@ test.each([
   },
 );
 
-test("recovers a gap emitted by the initial run stream", async () => {
+async function recoverInitialStream(submitted: Message, checkpoint: Message[]) {
   const sessionStorage = makeSessionStorage();
   const gap = {
     code: "stream_replay_gap",
@@ -1030,7 +1036,7 @@ test("recovers a gap emitted by the initial run stream", async () => {
     if (path.includes("/threads/thread-2/state")) {
       return new Response(
         JSON.stringify({
-          values: { messages: [{ type: "ai", content: "checkpoint" }] },
+          values: { messages: checkpoint },
         }),
         { status: 200 },
       );
@@ -1055,13 +1061,7 @@ test("recovers a gap emitted by the initial run stream", async () => {
     "lead_agent",
     {
       input: {
-        messages: [
-          {
-            id: "human-2",
-            type: "human",
-            content: "Question awaiting checkpoint",
-          },
-        ],
+        messages: [submitted],
       },
       streamResumable: true,
     },
@@ -1069,28 +1069,87 @@ test("recovers a gap emitted by the initial run stream", async () => {
     received.push(entry);
   }
 
-  expect(received).toEqual([
-    {
-      event: "custom",
-      data: { type: "stream_replay_gap", ...gap },
-    },
-    {
-      event: "values",
-      data: {
-        messages: [
-          { type: "ai", content: "checkpoint" },
-          {
-            id: "human-2",
-            type: "human",
-            content: "Question awaiting checkpoint",
-          },
-        ],
-      },
-    },
-    { event: "end", data: null },
+  expect(received.map((entry) => entry.event)).toEqual([
+    "custom",
+    "values",
+    "end",
   ]);
+  expect(received[0]?.data).toEqual({ type: "stream_replay_gap", ...gap });
+  expect(fetchFn).toHaveBeenCalledTimes(3);
   expect(recoveryHeaders[0]?.get("Last-Event-ID")).toBe("5-0");
   expect(sessionStorage.getItem("lg:stream:thread-2")).toBe("run-2");
+  return received[1]?.data;
+}
+
+const gapQuestion = {
+  id: "human-2",
+  type: "human",
+  content: "Second question",
+} satisfies Message;
+const gapControl = {
+  id: gapQuestion.id,
+  type: "system",
+  content: "Hidden context",
+  additional_kwargs: { hide_from_ui: true, deerflow_seq: 2 },
+} satisfies Message;
+const gapEcho = {
+  ...gapQuestion,
+  id: "human-2__user",
+  additional_kwargs: { deerflow_seq: 3 },
+};
+const previousAnswer = {
+  id: "prior",
+  type: "ai",
+  content: "Previous answer",
+} satisfies Message;
+const restoredAnswer = {
+  id: "current",
+  type: "ai",
+  content: "Current answer",
+} satisfies Message;
+
+test.each([
+  {
+    name: "missing echo",
+    checkpoint: [previousAnswer],
+    expected: [previousAnswer, gapQuestion],
+  },
+  {
+    name: "hidden copy",
+    checkpoint: [previousAnswer, gapControl, restoredAnswer],
+    expected: [
+      previousAnswer,
+      withRecoveredInputSeq(gapQuestion, 2),
+      restoredAnswer,
+    ],
+  },
+  {
+    name: "visible echo with the original ID",
+    checkpoint: [previousAnswer, gapQuestion, restoredAnswer],
+    expected: [previousAnswer, gapQuestion, restoredAnswer],
+  },
+  {
+    name: "visible rekeyed echo",
+    checkpoint: [previousAnswer, gapEcho, restoredAnswer],
+    expected: [previousAnswer, gapEcho, restoredAnswer],
+  },
+])(
+  "recovers a gap emitted by the initial run stream ($name)",
+  async ({ checkpoint, expected }) => {
+    expect(await recoverInitialStream(gapQuestion, checkpoint)).toEqual({
+      messages: expected,
+    });
+  },
+);
+
+test("keeps a hidden submitted input hidden during gap recovery", async () => {
+  const hiddenInput = {
+    ...gapQuestion,
+    additional_kwargs: { hide_from_ui: true },
+  };
+  expect(await recoverInitialStream(hiddenInput, [gapControl])).toEqual({
+    messages: [gapControl],
+  });
 });
 
 test("recovers from stream replay gap with null retained bounds", async () => {
@@ -1585,3 +1644,74 @@ test("sends the Gateway session with every LangGraph request", async () => {
     expect(request.csrf).toBe(request.method === "GET" ? null : "csrf-session");
   }
 });
+
+function rejectOnAbort(init?: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    const abort = () =>
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    if (init?.signal?.aborted) abort();
+    init?.signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function failWithSlowBody(init?: RequestInit): Promise<Response> {
+  const body = new ReadableStream({
+    start(controller) {
+      init?.signal?.addEventListener("abort", () =>
+        controller.error(
+          new DOMException("The operation was aborted.", "AbortError"),
+        ),
+      );
+    },
+  });
+  return Promise.resolve(new Response(body, { status: 503 }));
+}
+
+test.each([
+  ["before an answer", rejectOnAbort],
+  ["while the SDK reads an error response", failWithSlowBody],
+])(
+  "a read aborted %s is not retried and frees its slot",
+  async (_when, answer) => {
+    const requests: string[] = [];
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage: makeSessionStorage(),
+    });
+    rs.stubGlobal(
+      "fetch",
+      rs.fn((url: string | URL, init?: RequestInit) => {
+        if (init?.signal?.aborted) return rejectOnAbort(init);
+        requests.push(new URL(url).pathname.replace("/mock/api/threads/", ""));
+        return init?.signal ? answer(init) : Promise.resolve(Response.json([]));
+      }),
+    );
+
+    const { threads } = getAPIClient(true);
+    const owner = new AbortController();
+    const left = Promise.allSettled(
+      ["t-1", "t-2", "t-3", "t-4", "t-queued"].map((threadId) =>
+        threads.getHistory(threadId, { signal: owner.signal }),
+      ),
+    );
+    await rs.waitFor(() => expect(requests).toHaveLength(4));
+    // Let the SDK pass the headers.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    owner.abort();
+    const next = threads.getHistory("t-next");
+    // Shorter than the first backoff of the SDK, which is at least one second.
+    await rs.waitFor(() => expect(requests).toContain("t-next/history"), {
+      timeout: 500,
+    });
+
+    await expect(next).resolves.toEqual([]);
+    expect(await left).toEqual(
+      Array(5).fill({
+        status: "rejected",
+        reason: expect.objectContaining({ name: "AbortError" }),
+      }),
+    );
+    expect(requests).not.toContain("t-queued/history");
+  },
+);

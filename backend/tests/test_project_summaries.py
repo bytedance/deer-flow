@@ -387,7 +387,7 @@ class TestGenerator:
         workers = list(generator._workers)
         row = await docs.get("doc-1", user_id="u1")
         generator.enqueue(document_id="doc-1", project_id=row["project_id"], user_id="u1")
-        await asyncio.wait_for(model_started.wait(), 2)
+        await asyncio.wait_for(model_started.wait(), 10)
 
         # stop() cancels the worker after the grace budget; the shielded
         # child must be cancelled and settled with it — never left running

@@ -166,14 +166,21 @@ values as hex text, also inside lists, structs and maps. JSON object keys are
 text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
 text form, for example `{"2024-01-02": 1}`.
 
-A result column whose MAP keys have a UNION or TIMESTAMP_NS type, at any depth,
-stops the JSON export before the output file is opened. The DuckDB Python client
-can merge keys that DuckDB keeps apart, such as a DECIMAL key `1.50` and a DOUBLE
-key `1.5` in one UNION, or timestamps a nanosecond apart, and the merged entry
-would be lost without an error. Use `map_entries(<column>)` to export the
-key-value pairs as a list, or CAST the keys to one plain type, such as
-`VARCHAR`. Two keys that would be written as the same JSON text also stop the
-export.
+JSON export stops before opening the output file if a MAP at any depth has
+UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys. The DuckDB Python
+client can silently merge distinct keys, such as a DECIMAL `1.50` and a DOUBLE
+`1.5` in one UNION, timestamps a nanosecond apart, or times with different
+offsets like `12:00+01` and `11:00+00`. Ordinary finite DATE and TIMESTAMP MAP
+keys export normally; if a DATE or TIMESTAMP key is `infinity` or `-infinity`,
+the export stops before opening the output file because DuckDB maps it to the
+same Python boundary value as a finite date or timestamp. Use
+`map_entries(<column>)` to export key-value pairs as a list, or CAST the keys to
+one plain type, such as `VARCHAR`, to keep both entries. Two keys that would be
+written as the same JSON text also stop the export. Every result-producing
+statement is checked, including `INSERT`/`UPDATE`/`DELETE ... RETURNING` and the
+final statement of multi-statement SQL; unrelated ROW columns without a checked
+MAP keep exporting. On DuckDB 1.x, non-SELECT results with DATE/TIMESTAMP MAP
+columns are rejected before fetching.
 
 ### Parameters
 
@@ -326,7 +333,9 @@ The script automatically caches loaded data to avoid re-parsing files on every c
 
 - On first load, files are parsed into a private DuckDB generation under the system temporary directory (.data-analysis-cache/generations-v1/). Its writer closes before a complete generation and table map become visible together through an atomic manifest replacement
 - The cache key hashes the ordered input basenames and a separate SHA256 digest of each file. Renaming, reordering, or changing inputs creates a new cache; moving unchanged, identically named inputs to another directory preserves reuse. Older flat caches are ignored and rebuilt from source without deleting the old files
-- Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Earlier caches that may omit an input are rebuilt on demand.
+- Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Caches that may omit an input or contain CSV values inferred from directory names such as `year=2025` are rebuilt on demand.
+- If the reader skips an unreadable workbook or a failed sheet, `query` and `summary` can still use the readable tables. The partial import stays uncached so the next command retries it. Empty `.xls` sheets do not prevent caching.
+- `inspect` stops on a partial import because SQL names can switch sources on retry. A failed query or missing summary table also withholds suggested names in this case. Run `inspect` again after fixing the input or with only the readable files. Use the same files in the same order for subsequent queries.
 - Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
 

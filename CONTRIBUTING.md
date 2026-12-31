@@ -13,6 +13,33 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
    community can help create the repository and set up and maintain its
    integration CI and release workflows through
    [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops).
+4. For organization hosting, select **Yes, I would like a repository under
+   deer-flow** in the proposal. After confirming scope, package name, license,
+   attribution and maintainers, a maintainer adds
+   `extension:provision-approved`. The `extension` label is only for
+   classification and is not provisioning approval. The separate approval
+   label triggers a draft provisioning PR; its review and merge remain a
+   maintainer decision. The automatic draft uses the GitHub Issue author as
+   the proposed repository maintainer (Maintain access), not the free-text
+   maintainer field. Review and correct the proposed logins, roles and
+   attribution before merging. Do not add the approval label during routine triage.
+5. For organization hosting, after the provisioning PR is merged, Terraform
+   creates the repository and
+   the seed workflow opens an initialization/import PR. Accept the repository
+   invitation and review the imported source, attribution and CI before merge.
+   Coordinate the one-time PyPI Trusted Publisher setup with the maintainers
+   after initialization is merged and main CI passes.
+6. Develop and test the actual extension, review its version change and push
+   the matching release tag. Do not publish an empty starter. For
+   organization-hosted extensions, DevOps detects matching GitHub Releases and
+   published PyPI wheels and opens a draft Registry PR. Self-hosted extensions
+   can submit their own Registry PR. Registry compatibility checks verify the
+   published wheel, and maintainers review and merge the admission PR before
+   the verified release appears in the Marketplace.
+
+For the full workflow and responsibilities, see
+[Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)
+([Chinese](https://deerflow.tech/zh/docs/harness/extensions/contributing)).
 
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.
@@ -372,7 +399,7 @@ before review.
 python -m pip install -r tests/skills/requirements.txt
 python -m pytest tests/skills -q
 
-# Default backend tests (eight parallel shards matching CI; excludes live, blocking-I/O, bundled-extension and benchmark tests)
+# Default backend tests (eight parallel shards; excludes live, blocking-I/O, bundled-extension and benchmark tests)
 cd backend
 make test
 
@@ -382,7 +409,7 @@ make test TEST_JOBS=1
 # Strict blocking-I/O tests
 make test-blocking-io
 
-# Behavior suites of the bundled extension examples
+# Behavior suite of the Bookmarks example
 make test-bundled-extensions
 
 # Offline tests for benchmark scripts
@@ -472,7 +499,7 @@ affect timing assertions.
 
 Pull requests trigger the following CI workflows:
 
-- **Backend unit tests** — [.github/workflows/backend-unit-tests.yml](.github/workflows/backend-unit-tests.yml) (skipped only when every changed file is one the backend suite never reads)
+- **Backend unit tests** — [.github/workflows/backend-unit-tests.yml](.github/workflows/backend-unit-tests.yml) (full shards skipped when the backend scope is unnecessary or the PR qualifies for the documentation-only check below)
 - **Bundled extension tests** — [.github/workflows/bundled-extension-tests.yml](.github/workflows/bundled-extension-tests.yml) (triggered by example packages, `backend/packages/**`, `backend/app/gateway/**` and the marked test modules)
 - **Frontend unit tests** — [.github/workflows/frontend-unit-tests.yml](.github/workflows/frontend-unit-tests.yml) (run when `frontend/` or a file it reads changes)
 - **Frontend E2E tests** — [.github/workflows/e2e-tests.yml](.github/workflows/e2e-tests.yml) (triggered only when `frontend/` files change)
@@ -491,6 +518,20 @@ scope, including paths based on `import.meta.url`. The backend guard in
 `backend/tests/test_ci_changed_scopes.py` flags frontend paths that would skip
 the backend suite, including paths built from module-level Python constants.
 
+A PR that changes only explicitly classified documentation (ordinary root
+README/changelog/contributor prose, guide and planning Markdown, scoped
+repository `AGENTS.md` files, or blog posts and their raster images) can
+avoid the backend test shards. The existing default-install collection
+job runs the focused guidance and contributor-document contracts instead.
+Lint, the agent-guidance size and inheritance check, and relevant frontend
+build/tests keep their existing scopes. The optimization is not a general
+Markdown extension rule: backend contract documents, website guides,
+packaged skills, examples, fixtures, executable files or mode/type changes,
+and mixed documentation/code changes retain the existing test policy.
+Unknown diffs, CI changes, pushes and manual runs cannot use this shortcut.
+If a new test consumes an eligible document, update the classifier or the
+focused contract checks in the same PR before depending on that document.
+
 The browser E2E and full-stack replay jobs use the official Playwright image,
 which includes Chromium and its system libraries. When upgrading the locked
 Playwright version, update the image tags in both browser workflows to match.
@@ -502,16 +543,25 @@ setup also verifies SSL and SQLite imports before launching fixture gateways.
 
 ### Test and diagnostics notes
 
-Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
+Backend `make test` runs eight duration-balanced shards concurrently and reports
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
 
 To try assigning whole files before collection, run `make test TEST_SPLIT=files`
-from `backend/` or enable **Assign whole files before pytest collection** in a manual
-**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
-baseline and estimates new files at the median measured file duration. Compare
-the slowest shard and the full set of outcomes on the same commit. Push and PR
-runs continue to balance individual cases.
+from `backend/`. Each worker uses the same read-only `.test_durations`
+baseline and estimates new files at the median measured file duration.
+
+CI assigns whole files too. Each of its four runners starts one worker per core
+through `backend/scripts/ci_test_workers.py`, and gives every worker its own
+PostgreSQL database and Redis database. A test that queries server-wide state,
+such as `pg_stat_activity`, must filter on `current_database()`. To repeat one
+CI worker, run `make test-shard TEST_SPLIT=files SPLITS=16 GROUP=<n>`, where
+`n` is `4 * (shard - 1) + worker`.
+
+If up to five tests fail on a runner, CI runs them once more, alone, after the
+workers are done. Tests that pass then are reported as "Flaky test" warnings on
+the run page and do not fail the job. Treat such a warning as a bug in the test
+or in the code: it usually depends on timing.
 
 The [Maintain backend test durations](.github/workflows/backend-test-durations.yml)
 workflow checks `main` every Monday at 03:17 UTC. It measures the suite when
@@ -542,7 +592,8 @@ This command requires a valid root `config.yaml` and API credentials.
 It can incur API costs and create local sandboxes, artifacts, or files.
 Direct pytest runs additionally require `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
-Bundled extension examples keep their behavior suites in `backend/tests/` under
+The reference example runs its package tests in [Extension Package Check](.github/workflows/extension-package-check.yml).
+Bookmarks keeps its behavior tests in `backend/tests/` under
 the `bundled_extension` pytest marker. The core shards exclude them so an
 optional example cannot fail an unrelated core PR, and a separate CI workflow
 runs them when an example, the public extension contract or the bundled tests

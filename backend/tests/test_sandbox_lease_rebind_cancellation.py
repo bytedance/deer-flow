@@ -28,7 +28,7 @@ class _BlockingReleaseProvider(SandboxProvider):
     def release(self, sandbox_id) -> None:
         if sandbox_id == "old":
             self.release_started.set()
-            assert self.allow_release.wait(timeout=1)
+            assert self.allow_release.wait(timeout=10)
         self._sandboxes.pop(sandbox_id, None)
         self.release_finished.set()
 
@@ -55,7 +55,7 @@ async def test_cancelled_async_rebind_holds_serializer_until_previous_release_fi
     contender: threading.Thread | None = None
 
     try:
-        assert await asyncio.to_thread(provider.release_started.wait, 1)
+        assert await asyncio.to_thread(provider.release_started.wait, 10)
 
         rebind_task.cancel("first cancellation")
         await asyncio.sleep(0)

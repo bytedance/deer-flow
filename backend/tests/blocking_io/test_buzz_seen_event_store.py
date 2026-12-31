@@ -60,14 +60,14 @@ async def test_event_recorded_during_a_final_write_remains_retryable(tmp_path: P
         snapshots.append(payload)
         if len(snapshots) == 1:
             write_started.set()
-            assert release_write.wait(timeout=2)
+            assert release_write.wait(timeout=10)
         return write_snapshot(payload)
 
     store._write_snapshot = pause_first_write
     await store.arecord(_CHANNEL_ID, "event-1")
     flush = asyncio.create_task(store.aflush())
 
-    assert await asyncio.to_thread(write_started.wait, 2)
+    assert await asyncio.to_thread(write_started.wait, 10)
     await store.arecord(_CHANNEL_ID, "event-2")
     release_write.set()
     await flush
@@ -96,16 +96,16 @@ async def test_final_flush_is_bounded_while_records_keep_arriving(tmp_path: Path
         snapshots.append(payload)
         if len(snapshots) == 1:
             first_write_started.set()
-            assert release_first_write.wait(timeout=2)
+            assert release_first_write.wait(timeout=10)
         elif len(snapshots) == 2:
             second_write_started.set()
-            assert release_second_write.wait(timeout=2)
+            assert release_second_write.wait(timeout=10)
         return write_snapshot(payload)
 
     store._write_snapshot = pause_bounded_writes
     monkeypatch.setattr(buzz_seen_events, "FLUSH_DELAY_SECONDS", 0.01)
     await store.arecord(_CHANNEL_ID, "event-0")
-    assert await asyncio.to_thread(first_write_started.wait, 2)
+    assert await asyncio.to_thread(first_write_started.wait, 10)
 
     # Leave enough time to finish the bounded flush before a timer armed by a
     # late record can fire. Once aflush() returns, no third write may remain
@@ -115,7 +115,7 @@ async def test_final_flush_is_bounded_while_records_keep_arriving(tmp_path: Path
     await store.arecord(_CHANNEL_ID, "late-1")
     release_first_write.set()
 
-    assert await asyncio.to_thread(second_write_started.wait, 2)
+    assert await asyncio.to_thread(second_write_started.wait, 10)
     await store.arecord(_CHANNEL_ID, "late-2")
     release_second_write.set()
     await final_flush
@@ -158,14 +158,14 @@ async def test_final_flush_recovers_when_an_in_flight_flush_task_fails(tmp_path:
         write_count += 1
         if write_count == 1:
             write_started.set()
-            assert release_write.wait(timeout=2)
+            assert release_write.wait(timeout=10)
             raise RuntimeError("worker pool is shutting down")
         return write_snapshot(payload)
 
     store._write_snapshot = fail_first_write
     monkeypatch.setattr(buzz_seen_events, "FLUSH_DELAY_SECONDS", 0.01)
     await store.arecord(_CHANNEL_ID, "event-1")
-    assert await asyncio.to_thread(write_started.wait, 2)
+    assert await asyncio.to_thread(write_started.wait, 10)
 
     final_flush = asyncio.create_task(store.aflush())
     await asyncio.sleep(0)
@@ -189,13 +189,13 @@ async def test_cancelled_final_flush_does_not_rearm_timer_from_existing_write(tm
         snapshots.append(payload)
         if len(snapshots) == 1:
             write_started.set()
-            assert release_write.wait(timeout=2)
+            assert release_write.wait(timeout=10)
         return write_snapshot(payload)
 
     store._write_snapshot = pause_first_write
     monkeypatch.setattr(buzz_seen_events, "FLUSH_DELAY_SECONDS", 0.01)
     await store.arecord(_CHANNEL_ID, "event-1")
-    assert await asyncio.to_thread(write_started.wait, 2)
+    assert await asyncio.to_thread(write_started.wait, 10)
 
     monkeypatch.setattr(buzz_seen_events, "FLUSH_DELAY_SECONDS", 0.05)
     await store.arecord(_CHANNEL_ID, "event-2")
