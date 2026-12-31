@@ -1647,8 +1647,10 @@ def _assemble_lead_agent(
     _append_project_document_tools_if_pinned(authorization_candidates, cfg)
     append_task_continuity_tools(authorization_candidates, resolved_app_config)
     artifact_config = resolved_app_config.tool_artifacts
+    artifact_listing = None
     if not cfg.get("is_subagent") and artifact_config.enabled and artifact_config.inject_model_context and artifact_config.resolve_handles_in_args:
-        _append_named_tools_without_conflicts(authorization_candidates, [make_list_tool_artifacts_tool(resolved_app_config.pii_redaction)], kind="Built-in")
+        artifact_listing = make_list_tool_artifacts_tool(resolved_app_config.pii_redaction, tool_output=getattr(resolved_app_config, "tool_output", None))
+        _append_named_tools_without_conflicts(authorization_candidates, [artifact_listing], kind="Built-in")
     configured_tool_ids = {id(tool) for tool in configured_tools}
     authorized_tools, _authz_provider = apply_tool_authorization(
         authorization_candidates,
@@ -1724,6 +1726,11 @@ def _assemble_lead_agent(
     )
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
     verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
+    if artifact_listing is not None and any(tool is artifact_listing for tool in final_tools):
+        # LangChain gives explicit tools precedence. Yield only the built-in
+        # fallback to a declaration covered by the same name-based verdict.
+        if any(getattr(tool, "name", getattr(tool, "__name__", None)) == artifact_listing.name for middleware in bound_middlewares for tool in getattr(middleware, "tools", ())):
+            final_tools = [tool for tool in final_tools if tool is not artifact_listing]
     lead_recursion_limit = _resolve_lead_recursion_limit(resolved_app_config, bound_middlewares, config)
     graph = create_agent(
         model=chat_model,

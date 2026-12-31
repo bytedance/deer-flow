@@ -105,7 +105,6 @@ _ARTIFACT_LIST_CURSOR_PREFIX = {None: "a", "file": "f", "image": "i"}
 _ARTIFACT_LIST_CURSOR_RE = re.compile(r"[afi]\.[0-9a-f]{8}")
 _ARTIFACT_LIST_MAX_ROWS = 20
 _ARTIFACT_LIST_MAX_CHARS = 3000
-# Even if every character needs a 12-character JSON surrogate pair, a row fits.
 _ARTIFACT_LIST_NAME_CHARS = 120
 _ARTIFACT_LIST_TOOL_CHARS = 80
 _STRUCTURED_DATA_MAX_BYTES = 4096
@@ -598,6 +597,10 @@ def extract_artifacts_from_result(
                     continue
                 name = link.get("name")
                 mime = link.get("mime_type")
+                # A ResourceLink can name a reference already found in structured content.
+                existing = entries_by_ref.get(uri)
+                if isinstance(name, str) and name and existing is not None and existing["display_name"] == _display_name_for_ref(uri):
+                    existing["display_name"] = name
                 _add_unique(
                     artifact_type="file",
                     display_name=name if isinstance(name, str) and name else _display_name_for_ref(uri),
@@ -660,8 +663,19 @@ def project_artifact_labels(entry: ArtifactEntry, redact: Callable[[str], str | 
     return projected
 
 
+def artifact_entries_by_handle(entries: list[ArtifactEntry] | None) -> dict[str, ArtifactEntry]:
+    """Select the last row with a usable reference for each handle, in registry order."""
+    by_handle: dict[str, ArtifactEntry] = {}
+    for entry in entries if isinstance(entries, list) else ():
+        if isinstance(entry, dict) and entry.get("handle") and isinstance(entry.get("real_ref"), str) and entry["real_ref"]:
+            handle = str(entry["handle"])
+            by_handle.pop(handle, None)
+            by_handle[handle] = entry
+    return by_handle
+
+
 def _listing_name(label: str) -> str:
-    # Strip URL suffixes before splitting, since a signature or fragment can contain slashes.
+    # Only URI syntax gives a literal '#' a meaning other than a filename character.
     if "://" in label or label.startswith("//"):
         try:
             url = urlsplit(label)
@@ -670,8 +684,23 @@ def _listing_name(label: str) -> str:
         if not (url.scheme or url.netloc):
             return ""
         label = unquote(url.path)
-    path = label.partition("?")[0].partition("#")[0].replace("\\", "/").rstrip("/")
+    else:
+        label = label.partition("?")[0]
+    path = label.replace("\\", "/").rstrip("/")
     return path.rsplit("/", 1)[-1]
+
+
+def _encode_artifact_page(rows: list[dict[str, str]], next_cursor: str | None) -> str:
+    # Keep framework-looking HTML tags inert without changing the decoded fields.
+    return json.dumps({"artifacts": rows, "next_cursor": next_cursor}, separators=(",", ":")).replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
+
+
+def _listing_error(code: str, message: str, max_chars: int) -> str:
+    for payload in ({"error": code, "message": message}, {"error": code}, {"error": "budget_too_small"}, {}):
+        content = json.dumps(payload, separators=(",", ":"))
+        if len(content) <= max_chars:
+            return content
+    return "0"
 
 
 def list_artifact_page(
@@ -680,52 +709,66 @@ def list_artifact_page(
     artifact_type: ArtifactListingType | None = None,
     cursor: str | None = None,
     redact: Callable[[str], str | None] = str,
+    max_chars: int | None = None,
 ) -> str:
     """Encode a bounded page of current, referenceable file and image handles."""
+    max_chars = _ARTIFACT_LIST_MAX_CHARS if max_chars is None else min(_ARTIFACT_LIST_MAX_CHARS, max(1, max_chars))
     prefix = _ARTIFACT_LIST_CURSOR_PREFIX[artifact_type]
     if cursor is not None and (_ARTIFACT_LIST_CURSOR_RE.fullmatch(cursor) is None or cursor[0] != prefix):
-        return json.dumps({"error": "invalid_cursor", "message": "Use the previous page's next_cursor with the same type filter, or omit cursor to restart."})
+        return _listing_error("invalid_cursor", "Use the previous page's next_cursor with the same type filter, or omit cursor to restart.", max_chars)
 
+    # Overwrite writes can leave duplicate handles. Select the resolver's row
+    # before filtering so an older file cannot represent a newer image.
     by_handle = {
-        entry["handle"]: entry
-        for entry in (entries if isinstance(entries, list) else [])
+        handle: entry
+        for handle, entry in artifact_entries_by_handle(entries).items()
         if _is_displayable_artifact_entry(entry)
-        and _ARTIFACT_HANDLE_RE.fullmatch(entry["handle"])
+        and _ARTIFACT_HANDLE_RE.fullmatch(handle)
         and entry.get("artifact_type") in ("file", "image")
         and (artifact_type is None or entry["artifact_type"] == artifact_type)
-        and isinstance(ref := entry.get("real_ref"), str)
-        and _is_referenceable_url(ref)
+        and _is_referenceable_url(entry["real_ref"])
     }
     newest_first = list(reversed(by_handle))
     if cursor is not None:
         anchor = f"{_HANDLE_PREFIX}{cursor[2:]}"
         if anchor not in by_handle:
-            return json.dumps({"error": "stale_cursor", "message": "This position is no longer retained. Omit cursor to restart."})
+            return _listing_error("stale_cursor", "This position is no longer retained. Omit cursor to restart.", max_chars)
         newest_first = newest_first[newest_first.index(anchor) + 1 :]
 
     rows: list[dict[str, str]] = []
-    content = '{"artifacts":[],"next_cursor":null}'
+    content = _encode_artifact_page([], None)
+    if len(content) > max_chars:
+        return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
     for index, handle in enumerate(newest_first[:_ARTIFACT_LIST_MAX_ROWS]):
         entry = by_handle[handle]
         ref = entry["real_ref"]
-        # Older remote labels could have been derived from a slash in the query or fragment.
-        name = ref if ref.startswith(_HTTP_URL_PREFIXES) else entry.get("display_name", "")
-        projected = project_artifact_labels({**entry, "display_name": _listing_name(name) or "artifact", "tool_name": _listing_name(entry.get("tool_name", ""))}, redact)
-        rows.append(
-            {
-                "handle": handle,
-                "display_name": (projected["display_name"] or "")[:_ARTIFACT_LIST_NAME_CHARS],
-                "type": entry["artifact_type"],
-                "source_tool": (projected.get("tool_name") or "")[:_ARTIFACT_LIST_TOOL_CHARS],
-                "status": "consumed" if entry.get("consumed_by") else "available",
-            }
-        )
+        label = entry.get("display_name", "")
+        # Legacy names derived from the entire URL can be a suffix of its query
+        # or fragment. Rebuild those names from the URL path; keep explicit names.
+        if ref.startswith(_HTTP_URL_PREFIXES) and label == _display_name_for_ref(ref):
+            label = ref
+        projected = project_artifact_labels({**entry, "display_name": _listing_name(label) or _listing_name(ref) or "artifact", "tool_name": _listing_name(entry.get("tool_name", ""))}, redact)
+        row = {
+            "handle": handle,
+            "display_name": (projected["display_name"] or "")[:_ARTIFACT_LIST_NAME_CHARS],
+            "type": entry["artifact_type"],
+            "source_tool": (projected.get("tool_name") or "")[:_ARTIFACT_LIST_TOOL_CHARS],
+            "status": "consumed" if entry.get("consumed_by") else "available",
+        }
+        rows.append(row)
         next_cursor = f"{prefix}.{handle[len(_HANDLE_PREFIX) :]}" if index + 1 < len(newest_first) else None
-        candidate = json.dumps({"artifacts": rows, "next_cursor": next_cursor}, separators=(",", ":"))
-        # Keep framework-looking HTML tags inert without changing the decoded JSON fields.
-        candidate = candidate.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
-        if len(candidate) > _ARTIFACT_LIST_MAX_CHARS:
+        candidate = _encode_artifact_page(rows, next_cursor)
+        if len(candidate) > max_chars and index > 0:
             break
+        # A single escaped label can exceed a small budget. Trim presentation
+        # fields first so the page can still carry a handle and advance.
+        for field in ("source_tool", "display_name"):
+            if len(candidate) <= max_chars:
+                break
+            row[field] = row[field][: max(0, len(row[field]) - (len(candidate) - max_chars))]
+            candidate = _encode_artifact_page(rows, next_cursor)
+        if len(candidate) > max_chars:
+            return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
         content = candidate
     return content
 

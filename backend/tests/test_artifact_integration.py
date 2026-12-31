@@ -25,8 +25,11 @@ from langchain_core.messages.content import create_image_block
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Overwrite
+from mcp.types import CallToolResult, ResourceLink
 from PIL import Image
 
+from deerflow.agents.lead_agent import agent as lead_agent_module
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
@@ -34,6 +37,11 @@ from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummari
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadState
+from deerflow.config.app_config import AppConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.config.tool_output_config import ToolOutputConfig
+from deerflow.mcp.tools import _convert_call_tool_result
 from deerflow.tools.artifact_registry import generate_handle
 from deerflow.tools.builtins import view_image_tool
 from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
@@ -171,7 +179,8 @@ class ArtifactBrowsingModel(RecordingToolCallingModel):
 
 
 @pytest.mark.parametrize("kind", ["file", "image"])
-def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(kind):
+@pytest.mark.parametrize("budget_mode", ["default", "fallback", "per-tool"])
+def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(kind, budget_mode, monkeypatch):
     suffix = "pdf" if kind == "file" else "png"
     names = [f"report-{i:03d}.{suffix}" for i in range(80)]
     refs = [f"/mnt/user-data/outputs/{name}" if kind == "file" else f"https://images.example/private/{name}?sig=secret/{i}#hidden" for i, name in enumerate(names)]
@@ -195,26 +204,35 @@ def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(ki
     saver = InMemorySaver()
     config = {"configurable": {"thread_id": f"artifact-browse-{kind}"}}
     summary = "The first request finished generating the batch."
+    output_config = ToolOutputConfig(exempt_tools=["create_batch"])
+    if budget_mode == "fallback":
+        output_config.externalize_min_chars = 0
+        output_config.fallback_max_chars = 2_000
+    elif budget_mode == "per-tool":
+        output_config.tool_overrides = {"list_tool_artifacts": 2_000}
+    app_config = AppConfig(
+        models=[ModelConfig(name="test", display_name="Test", use="langchain_openai:ChatOpenAI", model="test", supports_vision=kind == "image")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        tool_output=output_config,
+    )
+    app_config.memory.enabled = False
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [create_batch, read_artifact])
+    monkeypatch.setattr(
+        lead_agent_module,
+        "_create_summarization_middleware",
+        lambda **kwargs: DeerFlowSummarizationMiddleware(
+            model=FakeMessagesListChatModel(responses=[AIMessage(content=summary)]),
+            trigger=("messages", 5),
+            keep=("messages", 2),
+            token_counter=len,
+        ),
+    )
 
     def build_graph(model):
-        return create_agent(
-            model=model,
-            tools=[create_batch, read_artifact, make_list_tool_artifacts_tool()],
-            middleware=[
-                ArtifactResolutionMiddleware(),
-                ToolErrorHandlingMiddleware(),
-                ArtifactCaptureMiddleware(),
-                DurableContextMiddleware(),
-                DeerFlowSummarizationMiddleware(
-                    model=FakeMessagesListChatModel(responses=[AIMessage(content=summary)]),
-                    trigger=("messages", 5),
-                    keep=("messages", 2),
-                    token_counter=len,
-                ),
-            ],
-            state_schema=ThreadState,
-            checkpointer=saver,
-        )
+        monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+        graph = lead_agent_module.assemble_lead_agent({}, app_config=app_config).graph
+        graph.checkpointer = saver
+        return graph
 
     producer = RecordingToolCallingModel(responses=[AIMessage(content="", tool_calls=[{"name": "create_batch", "args": {}, "id": "create"}]), AIMessage(content="Batch complete")])
     created = build_graph(producer).invoke({"messages": [HumanMessage("Generate the batch")]}, config)
@@ -233,6 +251,8 @@ def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(ki
     assert all(refs[0] not in str(message.content) and target["handle"] not in str(message.content) for message in first_request)
     assert resumed["summary_text"] == summary
     assert len(browser.received) >= 6  # at least four pages, a downstream call and its result
+    pages = {message.tool_call_id: message for request in browser.received for message in request if isinstance(message, ToolMessage) and message.name == "list_tool_artifacts"}
+    assert all(len(json.loads(message.content)["content"]) <= (3_000 if budget_mode == "default" else 2_000) for message in pages.values())
     assert reads == [refs[0]]
     assert resumed["tool_artifacts"] == [{**target, "consumed_by": [f"browse-{len(browser.received) - 1}"]}, *created["tool_artifacts"][1:]]
 
@@ -255,6 +275,93 @@ def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(ki
     error = next(message for message in eviction.received[-1] if isinstance(message, ToolMessage) and message.tool_call_id == "retry-read")
     assert error.status == "error" and "Unknown or expired artifact handle" in error.content
     assert reads == [refs[0]]
+
+
+def test_browse_signed_resource_links_with_the_same_url_path():
+    refs = {
+        "report#1.pdf": "https://files.example/download?sig=first/private#page/one",
+        "report#2.pdf": "https://files.example/download?sig=second/private#page/two",
+    }
+    reads = {}
+
+    @tool(response_format="content_and_artifact")
+    def export_reports():
+        """Return the MCP resource links for two reports."""
+        return _convert_call_tool_result(
+            CallToolResult(
+                content=[ResourceLink(type="resource_link", name=name, uri=uri, mimeType="application/pdf") for name, uri in refs.items()],
+                structuredContent={"url": refs["report#1.pdf"]},
+            )
+        )
+
+    @tool("read_file")
+    def read_artifact(filename: str, path: str) -> str:
+        """Read the resolved artifact reference."""
+        reads[filename] = path
+        return "Read successfully"
+
+    class ResourceBrowsingModel(RecordingToolCallingModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if self.i == 2:
+                result = next(message for message in reversed(messages) if isinstance(message, ToolMessage))
+                assert all(value not in result.content for value in ("files.example", "sig=", "private", "#page/"))
+                rows = json.loads(result.content)["artifacts"]
+                handles = {row["display_name"]: row["handle"] for row in rows}
+                assert handles.keys() == refs.keys()
+                assert len(set(handles.values())) == len(refs)
+                self.responses[2] = AIMessage(content="", tool_calls=[{"name": "read_file", "id": f"read-{index}", "args": {"filename": name, "path": handles[name]}} for index, name in enumerate(refs)])
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    model = ResourceBrowsingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "export_reports", "id": "export", "args": {}}]),
+            AIMessage(content="", tool_calls=[{"name": "list_tool_artifacts", "id": "list", "args": {"type": "file"}}]),
+            AIMessage(content=""),
+            AIMessage(content="Done"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[export_reports, read_artifact, make_list_tool_artifacts_tool()], middleware=[ArtifactResolutionMiddleware(), ArtifactCaptureMiddleware()], state_schema=ThreadState)
+    graph.invoke({"messages": [HumanMessage("Export and read both reports")]}, {"configurable": {"thread_id": "signed-resource-links"}})
+    assert reads == refs
+
+
+def test_listing_and_resolution_use_the_same_reference_after_state_overwrite():
+    handle = "art_00000001"
+    old_ref = "/mnt/user-data/outputs/report.pdf"
+    new_ref = "/mnt/user-data/outputs/chart.png"
+
+    @tool
+    def inspect_artifact(path: str) -> str:
+        """Return the reference seen by the downstream tool."""
+        return path
+
+    model = RecordingToolCallingModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "list_tool_artifacts", "id": "files", "args": {"type": "file"}},
+                    {"name": "list_tool_artifacts", "id": "images", "args": {"type": "image"}},
+                ],
+            ),
+            AIMessage(content="", tool_calls=[{"name": "inspect_artifact", "id": "inspect", "args": {"path": handle}}]),
+            AIMessage(content="Done"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[inspect_artifact, make_list_tool_artifacts_tool()], middleware=[ArtifactResolutionMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "overwritten-artifact"}}
+    stored = [
+        {"handle": handle, "artifact_type": "file", "display_name": "report.pdf", "real_ref": old_ref, "tool_name": "export"},
+        {"handle": handle, "artifact_type": "image", "display_name": "chart.png", "real_ref": new_ref, "tool_name": "export"},
+    ]
+    graph.update_state(config, {"tool_artifacts": Overwrite(stored)}, as_node="model")
+    result = graph.invoke({"messages": [HumanMessage("List and inspect the artifact")]}, config)
+    assert result["tool_artifacts"] == stored
+    messages = {message.tool_call_id: message.content for message in result["messages"] if isinstance(message, ToolMessage)}
+    assert messages["inspect"] == new_ref
+    assert not json.loads(messages["files"])["artifacts"]
+    [image] = json.loads(messages["images"])["artifacts"]
+    assert (image["handle"], image["display_name"], image["type"]) == (handle, "chart.png", "image")
 
 
 @pytest.mark.asyncio

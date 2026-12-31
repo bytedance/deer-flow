@@ -29,7 +29,8 @@ def _entry(handle: str, i: int) -> dict:
 
 
 @pytest.mark.parametrize("long_labels", [False, True])
-def test_list_pages_walk_all_retained_rows_within_budgets(long_labels):
+@pytest.mark.parametrize("max_chars", [3000, 2000, 160])
+def test_list_pages_walk_all_retained_rows_within_budgets(long_labels, max_chars):
     entries = [_entry(f"art_{i:08x}", i) for i in range(80)]
     if long_labels:
         for entry in entries:
@@ -38,8 +39,8 @@ def test_list_pages_walk_all_retained_rows_within_budgets(long_labels):
     cursor = None
     seen = []
     for _ in entries:
-        content = artifact_registry.list_artifact_page(entries, cursor=cursor)
-        assert len(content) <= 3000
+        content = artifact_registry.list_artifact_page(entries, cursor=cursor, max_chars=max_chars)
+        assert len(content) <= max_chars
         page = json.loads(content)
         assert 1 <= len(page["artifacts"]) <= 20
         seen.extend(row["handle"] for row in page["artifacts"])
@@ -66,6 +67,12 @@ def test_list_pages_filter_types_and_keep_duplicate_names_and_consumed_rows():
     assert list_rows(entries, "file") == files
     assert list_rows(entries, "image") == image
     assert list_rows(None) == list_rows([]) == list_rows(entries[3:]) == list_rows(entries[:1], "image") == []
+
+
+def test_list_page_reports_when_budget_cannot_fit_a_handle():
+    content = artifact_registry.list_artifact_page([_entry("art_00000001", 1)], max_chars=50)
+    assert len(content) <= 50
+    assert json.loads(content) == {"error": "budget_too_small"}
 
 
 @pytest.mark.parametrize(

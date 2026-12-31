@@ -8,8 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 
 import pytest
+from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 from support.mcp_agent_auth import real_subagents as real_subagents
 from support.mcp_cache import discovery_session as discovery_session
@@ -135,8 +137,8 @@ def test_artifact_list_tool_is_scoped_to_enabled_lead_agents(model_control_assem
     graph = lead_agent_module._make_lead_agent({"context": context}, app_config=app_config)
     tools = [tool for tool in graph["tools"] if tool.name == "list_tool_artifacts"]
     assert len(tools) == expected_count
-    for tool in tools:
-        assert set(tool.tool_call_schema.model_json_schema()["properties"]) == {"type", "cursor"}
+    for listing in tools:
+        assert set(listing.tool_call_schema.model_json_schema()["properties"]) == {"type", "cursor"}
 
 
 def test_artifact_list_tool_respects_authorization(model_control_assembly):
@@ -158,8 +160,6 @@ def test_artifact_list_tool_respects_authorization(model_control_assembly):
 
 
 def test_artifact_list_tool_preserves_existing_tool_with_same_name(model_control_assembly, monkeypatch):
-    from langchain_core.tools import tool
-
     import deerflow.tools as tools
 
     @tool("list_tool_artifacts")
@@ -173,6 +173,40 @@ def test_artifact_list_tool_preserves_existing_tool_with_same_name(model_control
 
     [entry] = [tool for tool in graph["tools"] if tool.name == "list_tool_artifacts"]
     assert entry is external_tool
+
+
+@tool("list_tool_artifacts")
+def _browse_reports(collection: str) -> str:
+    """List the reports in an external collection."""
+    return f"Reports in {collection}"
+
+
+class ConfiguredArtifactListingMiddleware(AgentMiddleware):
+    tools = [_browse_reports]
+
+
+@pytest.mark.asyncio
+async def test_lead_graph_preserves_middleware_artifact_listing_tool(monkeypatch):
+    advertised = []
+
+    class ListingModel(FakeToolCallingModel):
+        def bind_tools(self, tools, **kwargs):
+            advertised.extend(tool for tool in tools if tool.name == "list_tool_artifacts")
+            return self
+
+    model = ListingModel(responses=[AIMessage(content="", tool_calls=[{"name": "list_tool_artifacts", "id": "list", "args": {"collection": "quarterly"}}]), AIMessage(content="Done")])
+    config = _make_app_config([_make_model("test-model", supports_thinking=False)])
+    config.memory.enabled = False
+    config.extensions.middlewares = [f"{__name__}:ConfiguredArtifactListingMiddleware"]
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+    graph = lead_agent_module.assemble_lead_agent({}, app_config=config).graph
+    state = await graph.ainvoke({"messages": [HumanMessage("List the quarterly reports")]}, context={"thread_id": "declared-artifact-tool"})
+
+    [result] = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+    assert result.content == "Reports in quarterly"
+    assert advertised
+    assert all(set(tool.tool_call_schema.model_json_schema()["properties"]) == {"collection"} for tool in advertised)
 
 
 class ConfiguredGuardMiddleware(AgentMiddleware):
