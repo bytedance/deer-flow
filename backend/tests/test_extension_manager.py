@@ -589,6 +589,47 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
     ]
 
 
+def test_upgrade_keeps_the_source_that_a_workspace_member_inherits(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "deer-flow"
+    source = tmp_path / "demo-source"
+    index = tmp_path / "simple" / "deerflow-extension-demo"
+    root.mkdir()
+    source.mkdir()
+    _write_host_project(root)
+    _write_local_extension(source)
+    wheel = _write_demo_wheel(index, version="3.0.0")
+    (index / "index.html").write_text(f'<a href="{wheel.name}">{wheel.name}</a>', encoding="utf-8")
+    manager = ExtensionManager(root)
+    manager.install(str(source), yes=True)
+    backend = root / "backend"
+    project, lock = backend / "pyproject.toml", backend / "uv.lock"
+    project.write_text(project.read_text(encoding="utf-8") + '\n[tool.uv.workspace]\nmembers = ["packages/*"]\n', encoding="utf-8")
+    member = backend / "packages" / "member" / "pyproject.toml"
+    member.parent.mkdir(parents=True)
+    header = '[project]\nname = "member"\nversion = "0.0.0"\nrequires-python = ">=3.12"\n'
+
+    with _serve_directory(index.parent) as index_url:
+        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
+        for declaration in (
+            'dependencies = ["Deerflow_Extension.Demo"]\n',
+            '[project.optional-dependencies]\nextra = ["deerflow-extension-demo"]\n',
+            '[dependency-groups]\nother = ["deerflow-extension-demo"]\n',
+        ):
+            member.write_text(header + declaration, encoding="utf-8")
+            subprocess.run(["uv", "lock"], cwd=backend, check=True)
+            before = project.read_bytes(), lock.read_bytes()
+            with pytest.raises(ValueError, match="workspace member packages/member"):
+                manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+            assert (project.read_bytes(), lock.read_bytes()) == before
+
+        # Without the dependency, a workspace member does not block the upgrade.
+        member.write_text(header, encoding="utf-8")
+        subprocess.run(["uv", "lock"], cwd=backend, check=True)
+        manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+
+    assert re.search(r'name = "deerflow-extension-demo"\s+version = "3.0.0"', lock.read_text(encoding="utf-8")) is not None
+
+
 def test_upgrade_keeps_an_index_that_is_mixed_with_another_source(tmp_path: Path) -> None:
     _write_host_project(tmp_path)
     project = tmp_path / "backend" / "pyproject.toml"

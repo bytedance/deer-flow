@@ -238,6 +238,8 @@ class ExtensionManager:
                         raise ValueError(f"extension {remote_distribution!r} is not installed; use install")
                     if requirement.url is None:
                         stale_source = _overriding_source(remote_distribution, self.pyproject_path)
+                        if stale_source is not None and (member := _member_inheriting_source(remote_distribution, self.backend_dir)):
+                            raise ValueError(f"workspace member {member} also uses the old source of {stale_source!r}; give it a source of its own in [tool.uv.sources] first")
                 elif _installed_git_distribution(source, self.pyproject_path) is None:
                     # Bare git+ URLs are not named Requirements; resolve them
                     # against the already-installed extensions group instead.
@@ -841,6 +843,30 @@ def _overriding_source(distribution: str, pyproject: Path) -> str | None:
             raise ValueError(f"{name!r} has an index and another source in [tool.uv.sources]; edit them before the upgrade")
         if any(overrides):
             return name
+    return None
+
+
+def _member_inheriting_source(distribution: str, backend_dir: Path) -> str | None:
+    """Return a workspace member that depends on *distribution* through the root source entry.
+
+    ``uv remove`` drops that entry without a look at the members.
+    """
+    root = backend_dir.resolve()
+    for member in sorted(_workspace_member_dirs(root) - {root}):
+        pyproject = member / "pyproject.toml"
+        if not pyproject.is_file() or distribution in map(_normalize_distribution, _uv_sources(pyproject)):
+            continue
+        with pyproject.open("rb") as stream:
+            document = tomllib.load(stream)
+        project = document.get("project", {})
+        declared = [
+            project.get("dependencies", []),
+            *project.get("optional-dependencies", {}).values(),
+            *document.get("dependency-groups", {}).values(),
+            document.get("tool", {}).get("uv", {}).get("dev-dependencies", []),
+        ]
+        if any(isinstance(spec, str) and _distribution_name_from_spec(spec) == distribution for specs in declared for spec in specs):
+            return member.relative_to(root).as_posix()
     return None
 
 
