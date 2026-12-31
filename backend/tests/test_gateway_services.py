@@ -77,7 +77,7 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
     from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
     from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
     from deerflow.config import paths
-    from deerflow.runtime import RunManager
+    from deerflow.runtime import RunManager, RunStatus
     from deerflow.runtime.runs.store.memory import MemoryRunStore
     from deerflow.runtime.user_context import get_effective_user_id
 
@@ -85,7 +85,9 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
     app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
     app.include_router(uploads.router)
     app.include_router(thread_runs.router)
-    state = _make_start_run_request(RunManager(store=MemoryRunStore())).app.state
+    run_store = MemoryRunStore()
+    state = _make_start_run_request(RunManager(store=run_store)).app.state
+    state.run_store = run_store
     for key, value in vars(state).items():
         setattr(app.state, key, value)
     monkeypatch.setattr(paths, "_paths", paths.Paths(tmp_path))
@@ -101,19 +103,25 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
     messages.append(card)
     data = b'[{"order":42}]'
     reads = []
+    answers = {}
 
-    async def checkpoint(thread="orders", step=1):
+    async def checkpoint(thread="orders", step=1, *, turn=()):
         if step == 1:
             await state.thread_store.create(thread, user_id=str(user.id))
+        config = {"configurable": {"thread_id": thread, "checkpoint_ns": ""}}
+        if step > 1:
+            config = (await state.checkpointer.aget_tuple(config)).config
         head = empty_checkpoint()
-        head.update(channel_values={"messages": messages if step == 1 else [*messages, HumanMessage(content="moved on")]}, channel_versions={"messages": step})
-        await state.checkpointer.aput({"configurable": {"thread_id": thread, "checkpoint_ns": ""}}, head, {"step": step, "source": "loop", "parents": {}}, {"messages": step})
+        head.update(channel_values={"messages": [*messages, *turn]}, channel_versions={"messages": step})
+        await state.checkpointer.aput(config, head, {"step": step, "source": "loop", "parents": {}}, {"messages": step})
 
-    async def read_orders(*_, **kwargs):
+    async def read_orders(_bridge, _manager, record, **kwargs):
         graph = kwargs["graph_input"]
         runtime = SimpleNamespace(context={"thread_id": "orders", "user_id": get_effective_user_id()})
-        (attachment,) = UploadsMiddleware().before_agent(graph, runtime)["uploaded_files"]
+        update = UploadsMiddleware().before_agent(graph, runtime)
+        (attachment,) = update["uploaded_files"]
         reads.append(json.loads((uploads.get_uploads_dir("orders") / attachment["filename"]).read_bytes()))
+        answers[record.run_id] = update["messages"][-1]
 
     monkeypatch.setattr(services, "run_agent", read_orders)
     await checkpoint()
@@ -123,13 +131,42 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
             params = {"clarification_id": card.id, "clarification_field": field}
             return await client.post(f"{thread}/uploads", params=params, files={"files": (name, content, "application/json")})
 
-        async def submit(refs, thread="orders", **kwargs):
+        async def submit(refs, thread="orders", *, message_id=None, **kwargs):
             reply = {"version": 1, "kind": "human_input_response", "source": "ask_clarification", "request_id": card.id, "response_kind": "text", "value": "Orders", "uploads": refs}
             meta = {"human_input_response": reply, "hide_from_ui": True, "files": [{"filename": "forged", "size": 1}]}
             body = {"input": {"messages": [{"type": "human", "content": "Orders", "additional_kwargs": meta}]}}
+            if message_id:
+                body["input"]["messages"][0]["id"] = message_id
             return await client.post(f"{thread}/runs", json=body, **kwargs)
 
-        yield SimpleNamespace(client=client, upload=upload, submit=submit, reads=reads, data=data, checkpoint=checkpoint, directory=uploads.ensure_uploads_dir("orders", user_id=str(user.id)), card=card, user=user)
+        async def finish(run, status=RunStatus.success):
+            record = await state.run_manager.get(run["run_id"])
+            await record.task
+            await state.run_manager.set_status(record.run_id, status)
+            return answers[record.run_id]
+
+        async def prepare_replay(run):
+            answer = await finish(run)
+            answer.additional_kwargs["run_id"] = run["run_id"]
+            await checkpoint(step=2, turn=[answer, AIMessage(id="ai-orders", content="Found order 42")])
+            prepared = await client.post("orders/runs/regenerate/prepare", json={"message_id": "ai-orders"})
+            assert prepared.is_success, prepared.text
+            payload = prepared.json()
+            return {key: payload[key] for key in ("input", "checkpoint", "metadata")}
+
+        yield SimpleNamespace(
+            client=client,
+            upload=upload,
+            submit=submit,
+            reads=reads,
+            data=data,
+            checkpoint=checkpoint,
+            finish=finish,
+            prepare_replay=prepare_replay,
+            directory=uploads.ensure_uploads_dir("orders", user_id=str(user.id)),
+            card=card,
+            user=user,
+        )
 
 
 def _file_reference(response):
@@ -158,6 +195,81 @@ async def test_file_clarification_orders_round_trip(orders_chat):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry_id", ["original", "new-ui-id"])
+async def test_file_clarification_retries_failed_card_recheck(orders_chat, monkeypatch, retry_id):
+    from fastapi import HTTPException
+
+    from app.gateway import services
+    from deerflow.runtime import RunStatus
+
+    chat = orders_chat
+    refs = {"orders": _file_reference(await chat.upload())}
+
+    async def unavailable(*args):
+        raise HTTPException(503, "Checkpoint unavailable")
+
+    with monkeypatch.context() as scoped:
+        # The first check belongs to clarification_uploads, the second runs after admission.
+        scoped.setattr(services, "pending_fields", unavailable)
+        failed = await chat.submit(refs, message_id="original")
+    assert failed.status_code == 503
+    assert chat.reads == []
+
+    retry = await chat.submit(refs, message_id=retry_id)
+    assert retry.is_success, retry.text
+    # An interruption after the worker read the file must keep the card key.
+    await chat.finish(retry.json(), RunStatus.interrupted)
+    duplicate = await chat.submit(refs, message_id=retry_id)
+    assert duplicate.json()["run_id"] == retry.json()["run_id"]
+    assert duplicate.json()["status"] == "interrupted"
+    assert (await chat.submit(refs, message_id="another-id")).status_code == 409
+    assert chat.reads == [[{"order": 42}]]
+
+
+@pytest.mark.asyncio
+async def test_file_clarification_regenerates_verified_answer(orders_chat):
+    from copy import deepcopy
+
+    chat = orders_chat
+    ref = _file_reference(await chat.upload())
+    original = (await chat.submit({"orders": ref})).raise_for_status().json()
+    payload = await chat.prepare_replay(original)
+    assert ref["receipt"] not in json.dumps(payload)
+
+    # A pinned submission and a client-supplied replay marker alone are insufficient.
+    for key in ("metadata", "checkpoint"):
+        invalid = {k: v for k, v in payload.items() if k != key}
+        assert (await chat.client.post("orders/runs", json=invalid)).status_code == 409
+    wrong_base = deepcopy(payload)
+    wrong_base["checkpoint"]["checkpoint_map"] = {"": "other-checkpoint"}
+    assert (await chat.client.post("orders/runs", json=wrong_base)).status_code == 409
+    edited = deepcopy(payload)
+    edited["input"]["messages"][0]["content"] = "edited"
+    assert (await chat.client.post("orders/runs", json=edited)).status_code == 409
+    forged = deepcopy(payload)
+    meta = forged["input"]["messages"][0]["additional_kwargs"]
+    meta["human_input_response"]["uploads"]["orders"] = "other.json"
+    meta["files"][0]["filename"] = "other.json"
+    (chat.directory / "other.json").write_bytes(chat.data)
+    assert (await chat.client.post("orders/runs", json=forged)).status_code == 409
+    path = chat.directory / ref["filename"]
+    path.write_bytes(chat.data.replace(b"42", b"43"))
+    assert (await chat.client.post("orders/runs", json=payload)).status_code == 409
+    path.write_bytes(chat.data)
+    assert chat.reads == [[{"order": 42}]]
+
+    replay = await chat.client.post("orders/runs", json=payload)
+    assert replay.is_success, replay.text
+    run = replay.json()
+    await chat.finish(run)
+    assert run["run_id"] != original["run_id"]
+    meta = run["kwargs"]["input"]["messages"][0]["additional_kwargs"]
+    assert meta["hide_from_ui"] is True
+    assert meta["files"] == original["kwargs"]["input"]["messages"][0]["additional_kwargs"]["files"]
+    assert chat.reads == [[{"order": 42}], [{"order": 42}]]
+
+
+@pytest.mark.asyncio
 async def test_file_clarification_rejects_invalid_or_excess_files(orders_chat, monkeypatch):
     from app.gateway.routers import uploads
 
@@ -178,6 +290,8 @@ async def test_file_clarification_rejects_invalid_or_excess_files(orders_chat, m
 
 @pytest.mark.asyncio
 async def test_file_clarification_rejects_stale_or_foreign_receipts(orders_chat, monkeypatch):
+    from langchain_core.messages import HumanMessage
+
     from app.gateway import clarification_uploads
 
     chat = orders_chat
@@ -194,7 +308,7 @@ async def test_file_clarification_rejects_stale_or_foreign_receipts(orders_chat,
     (chat.directory / ref["filename"]).write_bytes(chat.data.replace(b"42", b"43"))
     assert (await chat.submit({"orders": ref})).status_code == 409
     (chat.directory / ref["filename"]).write_bytes(chat.data)
-    await chat.checkpoint(step=2)
+    await chat.checkpoint(step=2, turn=[HumanMessage(content="moved on")])
     assert (await chat.upload()).status_code == 409
     assert (await chat.submit({"orders": ref})).status_code == 409
     assert chat.reads == []

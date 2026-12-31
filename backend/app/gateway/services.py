@@ -32,7 +32,7 @@ from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
 from app.gateway.checkpoint_lineage import checkpoint_configurable, checkpoint_exists, checkpoint_messages
-from app.gateway.clarification_uploads import admit_file_reply, pending_fields
+from app.gateway.clarification_uploads import admit_file_reply, pending_fields, verify_file_replay
 from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
@@ -1257,7 +1257,7 @@ def _is_retryable_resume_start_failure(record: RunRecord | None) -> bool:
     return record is not None and record.status == RunStatus.error and isinstance(record.error, str) and record.error.startswith("Failed to attach run worker:")
 
 
-async def _discard_failed_resume_admission(request: Request, run_mgr: RunManager, record: RunRecord) -> None:
+async def _discard_failed_admission(request: Request, run_mgr: RunManager, record: RunRecord) -> None:
     """Release a failed admission's key so an identical retry can start work."""
     await get_run_store(request).delete(record.run_id, user_id=record.user_id)
     await run_mgr.cleanup(record.run_id, delay=0)
@@ -3436,7 +3436,10 @@ async def start_run_reporting_reuse(
                     admitted_run = await existing_run()
                     if admitted_run is None:
                         try:
-                            replay_head = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+                            head_id, prepared = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+                            if prepared is not None:
+                                await verify_file_replay(thread_id, body, current_human_message, prepared, config["configurable"], app_config)
+                            replay_head = head_id
                         except HTTPException as exc:
                             # A peer Gateway can win during the source read.
                             if exc.status_code != 409 or idempotency_key is None:
@@ -3570,7 +3573,7 @@ async def start_run_reporting_reuse(
                         # The original request never attached a worker. Preserve
                         # idempotency for real execution outcomes, but let this
                         # identical retry replace only that failed admission.
-                        await _discard_failed_resume_admission(request, run_mgr, record)
+                        await _discard_failed_admission(request, run_mgr, record)
                         record = await admit_run()
                         if record.idempotency_reused:
                             # A concurrent identical retry won the replacement.
@@ -3595,7 +3598,14 @@ async def start_run_reporting_reuse(
                         if check_queue:
                             await check_queue(record.run_id)
                     except BaseException:
-                        await await_drained(run_mgr.cancel(record.run_id))
+                        # Only a fresh admission reaches this block, and no worker
+                        # exists yet. Never reclaim a key based on interrupted status.
+                        async def cancel_unstarted_run() -> None:
+                            await run_mgr.cancel(record.run_id)
+                            if file_reply_key:
+                                await _discard_failed_admission(request, run_mgr, record)
+
+                        await await_drained(cancel_unstarted_run())
                         raise
                 worker = run_after_metadata(record)
                 answered_approval = None

@@ -151,6 +151,10 @@ thread attachments and their stored filenames, so it can distinguish
 moved on, ask for a fresh card. File fields are available in regular Web
 chat. Managed workers and messaging channels keep their existing input flows.
 
+If submission fails while the card is still open, retry with the same upload.
+After the agent responds, **Regenerate** reuses the original files. If a file
+has changed or is no longer available, ask for a new card and upload it again.
+
 ## Read-only knowledge sources
 
 Three retrieval tools can be configured independently in `tools[]`: document

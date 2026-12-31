@@ -22,6 +22,7 @@ from deerflow.uploads.manager import get_uploads_dir, normalize_filename, upload
 from deerflow.utils.file_io import run_file_io
 
 if TYPE_CHECKING:
+    from app.gateway.routers.thread_runs import RegeneratePrepareResponse
     from app.gateway.routers.uploads import UploadLimits
     from app.gateway.run_models import RunCreateRequest
     from deerflow.config.app_config import AppConfig
@@ -95,8 +96,14 @@ def upload_receipt(thread_id: str, request_id: str, field: str, filename: str, d
     return hmac.new(key, payload, "sha256").hexdigest()
 
 
-def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict], refs: dict, limits: UploadLimits) -> list[dict]:
-    if refs.keys() - fields.keys() or any(f["required"] and name not in refs for name, f in fields.items()):
+def _fingerprint(receipt: str) -> str:
+    """A checkpoint can verify the same bytes later without storing a usable receipt."""
+    return hashlib.sha256(receipt.encode()).hexdigest()
+
+
+def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict] | None, refs: dict, limits: UploadLimits) -> list[dict]:
+    """Check fresh receipts against the open card, or fingerprints from a verified replay."""
+    if fields is not None and (refs.keys() - fields.keys() or any(f["required"] and name not in refs for name, f in fields.items())):
         raise HTTPException(422, "Missing or unknown file field")
     if len(refs) > limits.max_files:
         raise HTTPException(413, "Too many files")
@@ -105,8 +112,10 @@ def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict], refs
     total = 0
     for name, ref in refs.items():
         try:
-            filename, receipt = ref["filename"], ref["receipt"]
-            if not isinstance(filename, str) or not isinstance(receipt, str) or normalize_filename(filename) != filename or Path(filename).suffix.lower() not in fields[name]["accept"]:
+            filename = ref["filename"]
+            proof = ref["receipt"] if fields is not None else ref["fingerprint"]
+            accepted = fields[name]["accept"] if fields is not None else CLARIFICATION_EXTENSIONS
+            if not isinstance(filename, str) or not isinstance(proof, str) or normalize_filename(filename) != filename or Path(filename).suffix.lower() not in accepted:
                 raise ValueError
             path = directory / filename
             entry = path.lstat()
@@ -123,12 +132,23 @@ def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict], refs
                     raise HTTPException(413, "Upload exceeds size limit")
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 expected = upload_receipt(thread_id, request_id, name, filename, digest)
-                if not hmac.compare_digest(receipt, expected) or not os.path.samestat(opened, path.lstat()):
+                if fields is None:
+                    expected = _fingerprint(expected)
+                if not hmac.compare_digest(proof, expected) or not os.path.samestat(opened, path.lstat()):
                     raise ValueError
         except (KeyError, TypeError, ValueError, OSError) as exc:
             raise HTTPException(409, "File unavailable or changed. Upload it again.") from exc
         files.append({"filename": filename, "size": size, "path": upload_virtual_path(filename), "status": "uploaded"})
     return files
+
+
+def _file_response(kwargs: dict) -> dict | None:
+    raw = kwargs.get("human_input_response")
+    if isinstance(raw, dict):
+        request_id = raw.get("request_id")
+        if "uploads" in raw or (isinstance(request_id, str) and request_id.startswith(FILE_CLARIFICATION_PREFIX)):
+            return raw
+    return None
 
 
 async def admit_file_reply(request: Request, thread_id: str, body: RunCreateRequest, graph_input: dict[str, Any], config: AppConfig) -> str | None:
@@ -138,26 +158,58 @@ async def admit_file_reply(request: Request, thread_id: str, body: RunCreateRequ
         if not isinstance(message, HumanMessage):
             continue
         kwargs = message.additional_kwargs
-        raw = kwargs.get("human_input_response")
-        if not isinstance(raw, dict):
-            continue
-        request_id = raw.get("request_id")
-        if "uploads" not in raw and not (isinstance(request_id, str) and request_id.startswith(FILE_CLARIFICATION_PREFIX)):
+        raw = _file_response(kwargs)
+        if raw is None:
             continue
         reply = read_human_input_response(kwargs)
         refs = raw.get("uploads", {})
         if not reply or reply["source"] != "ask_clarification" or reply["response_kind"] != "text" or not isinstance(refs, dict):
             raise HTTPException(422, "Invalid file response")
+        metadata = body.metadata or {}
+        configurable = (body.config or {}).get("configurable") or {}
+        custom_checkpoint = body.checkpoint_id or any(configurable.get(k) for k in ("checkpoint_id", "checkpoint_ns", "checkpoint_map"))
+        if len(messages) != 1 or body.command or custom_checkpoint or body.multitask_strategy != "reject":
+            raise HTTPException(409, "File replies must target the current idle thread")
+        if body.checkpoint and "regenerate_from_run_id" in metadata and "replay_kind" not in metadata:
+            # The admission lock re-resolves the source and verifies the files
+            # before creating a new replay. Never reuse the original card key.
+            return None
+        if body.checkpoint or "regenerate_from_run_id" in metadata:
+            raise HTTPException(409, "File replies must target the current idle thread")
         from app.gateway.routers.uploads import _get_upload_limits
 
-        configurable = (body.config or {}).get("configurable") or {}
-        pinned = body.checkpoint or body.checkpoint_id or any(configurable.get(k) for k in ("checkpoint_id", "checkpoint_ns", "checkpoint_map"))
-        if len(messages) != 1 or body.command or pinned or body.multitask_strategy != "reject":
-            raise HTTPException(409, "File replies must target the current idle thread")
+        request_id = reply["request_id"]
         fields = await pending_fields(request, thread_id, request_id)
         files = await run_file_io(_verify_files, thread_id, request_id, fields, refs, _get_upload_limits(config))
         kwargs["files"] = files
-        kwargs["human_input_response"] = {**reply, "uploads": {name: ref["filename"] for name, ref in refs.items()}}
+        kwargs["human_input_response"] = {
+            **reply,
+            "uploads": {name: ref["filename"] for name, ref in refs.items()},
+            "upload_fingerprints": {name: _fingerprint(ref["receipt"]) for name, ref in refs.items()},
+        }
         identity = json.dumps([get_effective_user_id(), thread_id, request_id]).encode()
         return "clarification:" + hashlib.sha256(identity).hexdigest()
     return None
+
+
+async def verify_file_replay(thread_id: str, body: RunCreateRequest, message: HumanMessage | None, prepared: RegeneratePrepareResponse, configurable: dict, config: AppConfig) -> None:
+    """Rebuild attachments only for the exact answer recovered under the replay lock."""
+    source = prepared.input["messages"][0]["additional_kwargs"]
+    raw = _file_response(source)
+    if raw is None and (message is None or _file_response(message.additional_kwargs) is None):
+        return
+    from app.gateway.routers.uploads import _get_upload_limits
+
+    if raw is None or message is None or body.input != prepared.input or configurable.get("checkpoint_map") != prepared.checkpoint.get("checkpoint_map"):
+        raise HTTPException(409, "File reply changed. Prepare the replay again.")
+    uploads = raw.get("uploads")
+    fingerprints = raw.get("upload_fingerprints")
+    if not isinstance(uploads, dict) or not isinstance(fingerprints, dict) or uploads.keys() != fingerprints.keys():
+        raise HTTPException(409, "Cannot verify the original files. Upload them again.")
+    refs = {name: {"filename": filename, "fingerprint": fingerprints[name]} for name, filename in uploads.items()}
+    files = await run_file_io(_verify_files, thread_id, raw["request_id"], None, refs, _get_upload_limits(config))
+    # The run record was normalized before the lock. Its attachment list must
+    # match what we are about to hand to the worker.
+    if files != source.get("files"):
+        raise HTTPException(409, "Cannot verify the original files. Upload them again.")
+    message.additional_kwargs["files"] = files

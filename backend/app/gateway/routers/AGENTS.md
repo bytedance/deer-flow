@@ -19,6 +19,9 @@ make test-blocking-io                            # after adding any file, config
 - **File clarifications.** Issue receipts for the stored upload name and verify
   them against the caller's thread when resuming. Recheck the pending card
   after acquiring the run slot because a concurrent turn can answer it first.
+  If that check fails before worker startup, release the card key. Regenerate
+  uses the answer recovered under the replay lock and verifies the stored
+  receipt fingerprints before rebuilding attachments.
 - **Fixed text in 5xx responses.** Exceptions from storage, config loading and
   subprocesses contain host paths. Log the exception on the server and return a
   fixed detail string.
