@@ -128,14 +128,15 @@ def _summary_message(message: AnyMessage) -> AnyMessage:
 def _summary_tool_result(message: ToolMessage, *, redact: bool = False) -> ToolMessage:
     """Project a tool result for compaction without touching stored messages.
 
-    SDK tools can return text-only content block lists. Flatten those on a
-    request-local copy so the shared string projection preserves execution
-    status alongside the original text and any approval notice; document blocks
-    and mixed media keep their existing rendering path. ``redact`` follows the
-    current PII policy so approval edits stay hidden when filtering is enabled.
+    SDK tools and LangChain `@tool` calls can return text-only content block
+    lists, including plain string items. Flatten those on a request-local copy
+    so the shared string projection preserves execution status alongside the
+    original text and any approval notice; document blocks and mixed media keep
+    their existing rendering path. ``redact`` follows the current PII policy so
+    approval edits stay hidden when filtering is enabled.
     """
     content = message.content
-    if isinstance(content, list) and content and all(isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) for block in content):
+    if isinstance(content, list) and content and all(isinstance(block, str) or (isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)) for block in content):
         message = message.model_copy(update={"content": str(message.text)})
     return tool_result_for_model(message, redact=redact)
 

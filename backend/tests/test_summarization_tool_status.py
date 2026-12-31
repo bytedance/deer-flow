@@ -257,3 +257,42 @@ def test_summary_projection_honors_current_approval_redaction_policy(blocks: boo
     assert "Some or all approved values are omitted." in with_filtering
     assert '"status": "error"' in with_filtering
     assert result.additional_kwargs[APPROVED_ARGS_KEY] == edit
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        ["same text"],
+        ["same ", {"type": "text", "text": "text"}],
+    ],
+    ids=["plain-string-list", "mixed-string-and-text-block"],
+)
+def test_summary_prompt_preserves_status_for_text_lists_with_plain_strings(content):
+    middleware = _middleware()
+    call = {"name": "read_file", "args": {"path": _PATH}, "id": "read-1"}
+
+    def prompt(status: str) -> str | None:
+        result = ToolMessage(
+            content=list(content),
+            name="read_file",
+            tool_call_id="read-1",
+            status=status,
+            additional_kwargs={TOOL_META_KEY: {"status": status, "source": "tool_return"}},
+        )
+        return middleware._build_summary_prompt(
+            [
+                HumanMessage(content=f"Read {_PATH}."),
+                AIMessage(content="", tool_calls=[call]),
+                result,
+            ]
+        )
+
+    failed = prompt("error")
+    succeeded = prompt("success")
+
+    assert failed is not None and succeeded is not None
+    assert failed != succeeded
+    assert '"status": "error"' in failed
+    assert '"status": "success"' in succeeded
+    assert "same text" in failed
+    assert "same text" in succeeded
