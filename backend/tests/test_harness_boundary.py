@@ -222,6 +222,13 @@ def _resolve_dynamic_import_target(name: str, package: str | None) -> str:
     return ".".join(base_parts)
 
 
+def _literal_fromlist_entries(call: ast.Call) -> list[str]:
+    fromlist = call.args[3] if len(call.args) > 3 else next((kw.value for kw in call.keywords if kw.arg == "fromlist"), None)
+    if not isinstance(fromlist, (ast.List, ast.Tuple, ast.Set)):
+        return []
+    return [elt.value for elt in fromlist.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value and elt.value != "*"]
+
+
 def _private_framework_imports(filepath: Path) -> dict[str, int]:
     tree = ast.parse(filepath.read_text(encoding="utf-8"), filename=str(filepath))
     aliases: dict[str, set[str]] = {}
@@ -243,13 +250,15 @@ def _private_framework_imports(filepath: Path) -> dict[str, int]:
                 target = f"{node.module}.{alias.name}"
                 record(target, alias.lineno)
                 # A from-import can bind a class such as BaseTool. Only follow module-style names.
-                if alias.name.islower():
+                if alias.name != "*" and alias.name == alias.name.lower():
                     aliases.setdefault(alias.asname or alias.name, set()).add(target)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and _is_private_segment(node.attr):
             for target in _attribute_chain_paths(node, aliases, require_import=True):
-                record(target, node.lineno)
+                # Skip member access on a class/constant reached through a module alias (e.g. `tools.BaseTool._...`).
+                if all(part == part.lower() for part in target.split(".")[1:-1]):
+                    record(target, node.lineno)
         elif isinstance(node, ast.Call):
             name = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
             if isinstance(name, ast.Constant) and isinstance(name.value, str):
@@ -260,6 +269,8 @@ def _private_framework_imports(filepath: Path) -> dict[str, int]:
                     record(_resolve_dynamic_import_target(name.value, package), node.lineno)
                 elif any(path in ("__import__", "builtins.__import__") for path in func_paths):
                     record(name.value, node.lineno)
+                    for entry in _literal_fromlist_entries(node):
+                        record(f"{name.value}.{entry}", node.lineno)
     return targets
 
 
@@ -282,11 +293,12 @@ def test_private_framework_guard_allows_public_imports_and_instance_attributes(t
     allowed.write_text(
         "import langgraph_sdk as sdk\n"
         "import langgrapher\n"
+        "import langchain_core.tools as tools\n"
         "from langgraph_sdk import __version__ as version\n"
         "from langchain_core.tools import BaseTool\n"
         "from .langgraph_adapter import _helper\n"
         "client = sdk.get_client()\n"
-        "client._transport, sdk.__version__, BaseTool._to_args_and_kwargs.__code__, langgrapher._helper\n"
+        "client._transport, sdk.__version__, BaseTool._to_args_and_kwargs.__code__, tools.BaseTool._to_args_and_kwargs, langgrapher._helper\n"
         "getattr(client, '_client', None)\n"
         "langgraph_client._state\n",
         encoding="utf-8",
@@ -326,6 +338,9 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         'load("._internal", package="langgraph")\n'
         '__import__("langchain_extra._private")\n'
         'dyn_import("langgraph.pregel._task_status")\n'
+        '__import__("langgraph", fromlist=["_fromlist_private"])\n'
+        'dyn_import("langgraph_sdk", None, None, ("_positional_private",))\n'
+        '__import__("langgraph", fromlist=["graph", "__version__"])\n'
         'importlib.import_module("langchain_core.messages")\n'
         'other.import_module("langgraph._private")\n',
         encoding="utf-8",
@@ -336,6 +351,8 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         "langgraph._internal": 6,
         "langchain_extra._private": 7,
         "langgraph.pregel._task_status": 8,
+        "langgraph._fromlist_private": 9,
+        "langgraph_sdk._positional_private": 10,
     }
 
 
