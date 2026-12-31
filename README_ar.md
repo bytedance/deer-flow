@@ -15,7 +15,7 @@ DeerFlow، اختصارًا لـ **D**eep **E**xploration and **E**fficient **R*
 https://github.com/user-attachments/assets/a8bcadc4-e040-4cf2-8fda-dd768b999c18
 
 > [!NOTE]
-> **DeerFlow 2.0 إعادة كتابة كاملة من الصفر.** لا يتشارك أي شيفرة مع الإصدار الأول. إذا كنت تبحث عن إطار البحث العميق الأصلي (Deep Research)، فهو تجري صيانته في [الفرع `1.x`](https://github.com/bytedance/deer-flow/tree/main-1.x) — والمساهمات هناك ما زالت مرحَّبًا بها. أما التطوير النشط فقد انتقل إلى الإصدار 2.0.
+> **DeerFlow 2.0 إعادة كتابة كاملة من الصفر.** لا يتشارك أي كود مع الإصدار الأول. إذا كنت تبحث عن إطار عمل البحث العميق الأصلي (Deep Research)، فستجده في [الفرع `1.x`](https://github.com/bytedance/deer-flow/tree/main-1.x)، وصيانته مستمرة — والمساهمات هناك ما زالت مرحَّبًا بها. أما التطوير النشط فقد انتقل إلى الإصدار 2.0.
 
 ## الموقع الرسمي
 
@@ -124,14 +124,14 @@ make dev
 | --- | --- |
 | النماذج والمزوّدون و `config.yaml` ومتغيرات البيئة | [التهيئة](docs/guide/configuration.md) |
 | بحث الويب في DeepSeek ووضع التفكير ومقتطفات الاستشهاد | [بحث الويب في DeepSeek](backend/docs/CONFIGURATION.md#deepseek-web-search) |
-| عوامل تصفية مصادر بحث الويب في DDG | [عوامل تصفية مصادر DuckDuckGo](backend/docs/CONFIGURATION.md#duckduckgo-source-filters) |
+| مرشّحات المصادر (filters) في بحث الويب عبر DDG | [مرشّحات المصادر في DuckDuckGo](backend/docs/CONFIGURATION.md#duckduckgo-source-filters) |
 | Docker والتطوير المحلي والترقيات والنشر في بيئة الإنتاج | [تشغيل التطبيق](docs/guide/deployment.md) |
 | أدوات ملفات مساحة العمل ومزوّدو الصدفة (shell) المعزولة والرفع والمخرجات | [بيئة التشغيل المعزولة](docs/guide/sandbox.md) |
 | أجهزة boxd ونسخ المخرجات المحدودة وإعادة محاولات التنظيف | [مزوّد بيئة التشغيل المعزولة boxd](backend/packages/harness/deerflow/community/boxd_sandbox/README.md) |
 | بيئات تشغيل معزولة سحابية عبر BytePlus veFaaS ومستوى التحكم (control plane) SigV4 وربط وحدات تخزين TOS (mounts) الاختياري | [مزوّد بيئة التشغيل المعزولة veFaaS](backend/packages/harness/deerflow/community/vefaas_sandbox/README.md) |
 | المهارات والأدوات المدمجة وسير العمل بالنصوص البرمجية والتكامل مع Claude Code | [المهارات والأدوات](docs/guide/skills-and-tools.md) |
 | خوادم MCP ومعالجة الصور الخاصة بكل نموذج | [خادم MCP](docs/guide/mcp.md)، [نتائج الصور](backend/docs/MCP_SERVER.md#image-results-and-model-capabilities) |
-| الوكلاء الفرعيون وتفويض المهام وسجل نقاط التحقق الاختياري في SQLite | [الوكلاء الفرعيون](docs/guide/subagents.md)، [فحص السجل الفرعي لسلسلة رسائل واحدة](docs/guide/subagents.md#inspect-one-threads-child-history)، [قيود الأدوات](docs/guide/subagents.md#tool-restrictions) |
+| الوكلاء الفرعيون وتفويض المهام وسجل نقاط التحقق الاختياري في SQLite | [الوكلاء الفرعيون](docs/guide/subagents.md)، [فحص السجل الفرعي لسلسلة رسائل واحدة](docs/guide/subagents.md#inspect-one-threads-child-history)، [قيود الأدوات](docs/guide/subagents.md#tool-restrictions)، [استرداد الدُّفعات وتشخيص النتائج](backend/docs/BATCH_CONTINUATION.md#conservative-recovery-opt-in) |
 | الإضافات المنشورة وتثبيتها | [فهرس الإضافات](examples/README.md#published-extensions) |
 | فرق الوكلاء والتخزين الدائم في SQLite/PostgreSQL وسلوك الإيقاف | [إضافة فرق الوكلاء](https://github.com/deer-flow/deerflow-extension-agent-teams#readme) |
 | الذاكرة طويلة المدى | [الذاكرة طويلة المدى](docs/guide/memory.md) |
@@ -171,7 +171,7 @@ DeerFlow محايد تجاه النماذج — فهو يعمل مع أي نمو
 
 ## ⚠️ إشعار الأمان
 
-يستطيع DeerFlow تنفيذ الأوامر وقراءة الملفات وكتابتها. وهو مصمَّم للعمل في بيئة محلية موثوقة، كما أن حساب مسؤول Gateway يعادل تنفيذ الشيفرة على المضيف. قبل نشره على خادم أو إتاحته على شبكة، اقرأ [إشعار الأمان](docs/guide/security.md) كاملًا و [SECURITY.md](SECURITY.md).
+يستطيع DeerFlow تنفيذ الأوامر وقراءة الملفات وكتابتها. وهو مصمَّم للعمل في بيئة محلية موثوقة، كما أن حساب مسؤول Gateway يعادل تنفيذ الكود على المضيف. قبل نشره على خادم أو إتاحته على شبكة، اقرأ [إشعار الأمان](docs/guide/security.md) كاملًا و [SECURITY.md](SECURITY.md).
 
 موافقة الأدوات أثناء التشغيل معطّلة افتراضيًا. ويحذّر Gateway عند بدء التشغيل إذا كانت معطّلة. راجع [المهارات والأدوات](docs/guide/skills-and-tools.md) لمعرفة كيفية التهيئة.
 
