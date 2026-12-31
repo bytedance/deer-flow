@@ -4,6 +4,11 @@ import {
   createHitlApprovalResponses,
   parseHitlApprovalRequest,
 } from "@/core/messages/human-input";
+import {
+  effectiveApprovalMode,
+  withEffectiveApprovalMode,
+  type ApprovalMode,
+} from "@/core/threads/tool-approvals";
 
 describe("tool approval v2", () => {
   it("preserves the exact editable operation and live child routing", () => {
@@ -45,5 +50,46 @@ describe("tool approval v2", () => {
         transport: "live",
       }),
     ).toBeNull();
+  });
+});
+
+describe("stored approval mode under the current policy", () => {
+  it.each<
+    [ApprovalMode | undefined, ApprovalMode, ApprovalMode[], ApprovalMode]
+  >([
+    [undefined, "auto", ["ask", "auto"], "auto"],
+    ["full", "ask", ["ask", "auto", "full"], "full"],
+    ["full", "ask", ["ask", "auto"], "ask"],
+    ["full", "auto", ["ask", "auto"], "auto"],
+    ["auto", "ask", ["ask"], "ask"],
+    // The default is more permissive than the selection.
+    ["auto", "full", ["full", "ask"], "ask"],
+    ["ask", "full", ["full", "auto"], "auto"],
+    ["ask", "full", ["full"], "full"],
+  ])(
+    "selected %s with default %s in %j runs as %s",
+    (selected, default_mode, allowed_modes, expected) => {
+      // The gate being off never loosens the mode that is sent.
+      for (const enabled of [true, false]) {
+        const feature = { enabled, default_mode, allowed_modes };
+        expect(effectiveApprovalMode(selected, feature)).toBe(expected);
+        expect(
+          withEffectiveApprovalMode({ tool_approval_mode: selected }, feature)
+            .tool_approval_mode,
+        ).toBe(selected && expected);
+      }
+    },
+  );
+
+  it("keeps other settings, and the stored mode until the policy loads", () => {
+    const settings = { tool_approval_mode: "full" as const, other: 1 };
+    expect(
+      withEffectiveApprovalMode(settings, {
+        enabled: false,
+        default_mode: "ask",
+        allowed_modes: ["ask", "auto"],
+      }),
+    ).toEqual({ tool_approval_mode: "ask", other: 1 });
+    expect(withEffectiveApprovalMode(settings, undefined)).toBe(settings);
   });
 });

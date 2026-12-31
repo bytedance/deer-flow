@@ -19,6 +19,9 @@ from deerflow.subagents.status_contract import (
     read_subagent_result_metadata,
 )
 
+DELEGATION_LEDGER_HEADING = "## Work already delegated"
+DELEGATION_EXCERPTS_HEADING = "## Additional task excerpts (numbered from newest in Work already delegated)"
+
 _RESULT_BRIEF_CAP = 2000
 _DESCRIPTION_CAP = 200
 _LEDGER_RENDER_CHAR_BUDGET = 6000
@@ -220,7 +223,7 @@ def _compact_ledger(entries: list[DelegationEntry], max_chars: int) -> tuple[str
         return "", 0
 
     lines = [
-        "## Work already delegated",
+        DELEGATION_LEDGER_HEADING,
         "Newest entries first. In-progress work is already delegated. Completed means execution ended, not task acceptance. Retain useful work and address remaining gaps within the current budget.",
     ]
     omitted = 0
@@ -263,7 +266,7 @@ def render_delegation_sections(entries: list[DelegationEntry], *, active_result_
         for number, entry in enumerate(reversed(entries[-visible:]), 1)
         if entry["status"] == "completed" and isinstance(entry.get("result_ref"), str) and entry["result_ref"] and entry["result_ref"] not in active_result_refs and len(entry.get("result_brief") or "") > _LEDGER_ENTRY_RESULT_RENDER_CAP
     ]
-    header = "## Additional task excerpts (numbered from newest in Work already delegated)"
+    header = DELEGATION_EXCERPTS_HEADING
     remaining = max_chars - len(ledger) - len("\n\n") - len(header)
     lines = [header]
     for index, (number, entry) in enumerate(candidates):
