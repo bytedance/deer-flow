@@ -102,3 +102,71 @@ async def test_raw_libpq_url_bootstraps_through_database_config():
         async with cleanup.begin() as conn:
             await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await cleanup.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "connect_args", "expected"),
+    [
+        ("application_name=gw", {}, {"server_settings": {"application_name": "gw"}}),
+        ("application_name=web%20app%2Bworker", {}, {"server_settings": {"application_name": "web app+worker"}}),
+        ("application_name=gw", {"server_settings": {"search_path": "s"}}, {"server_settings": {"search_path": "s", "application_name": "gw"}}),
+        ("application_name=gw", {"server_settings": None}, {"server_settings": {"application_name": "gw"}}),
+        ("application_name=gw", {"server_settings": {"application_name": "explicit"}}, {"server_settings": {"application_name": "explicit"}}),
+        ("connect_timeout=5", {}, {"timeout": 5.0}),
+        ("connect_timeout=1", {}, {"timeout": 2.0}),
+        ("connect_timeout=0", {}, {"timeout": None}),
+        ("connect_timeout=5", {"timeout": 7}, {"timeout": 7}),
+        ("", {}, {}),
+    ],
+)
+async def test_libpq_connection_options_are_translated_for_asyncpg(monkeypatch, query, connect_args, expected):
+    pytest.importorskip("asyncpg")
+    import inspect
+
+    import asyncpg
+    from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
+
+    from deerflow.persistence.postgres_url import normalize_asyncpg_url
+
+    class CapturedConnectError(Exception):
+        pass
+
+    captured = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        raise CapturedConnectError
+
+    monkeypatch.setattr(AsyncAdapt_asyncpg_dbapi, "connect", capture)
+    url = normalize_asyncpg_url(f"postgresql://user:password@localhost/test?{query}")
+    engine = create_async_engine(url, connect_args=connect_args)
+    try:
+        with pytest.raises(CapturedConnectError):
+            await engine.connect()
+    finally:
+        await engine.dispose()
+    assert "application_name" not in captured
+    assert "connect_timeout" not in captured
+    assert {key: captured[key] for key in ("server_settings", "timeout") if key in captured} == expected
+    inspect.signature(asyncpg.connect).bind(**captured)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["connect_timeout=5s", "connect_timeout=nan", "connect_timeout=5&connect_timeout=6"])
+async def test_invalid_connect_timeout_is_rejected_for_asyncpg(monkeypatch, query):
+    pytest.importorskip("asyncpg")
+    from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
+
+    from deerflow.persistence.postgres_url import normalize_asyncpg_url
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid connection options reached asyncpg")
+
+    monkeypatch.setattr(AsyncAdapt_asyncpg_dbapi, "connect", unexpected)
+    engine = create_async_engine(normalize_asyncpg_url(f"postgresql://user:password@localhost/test?{query}"))
+    try:
+        with pytest.raises(ValueError, match="connect_timeout"):
+            await engine.connect()
+    finally:
+        await engine.dispose()

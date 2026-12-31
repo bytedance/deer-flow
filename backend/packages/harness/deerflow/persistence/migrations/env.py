@@ -22,6 +22,7 @@ from alembic import context
 from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import deerflow.persistence.postgres_url  # noqa: F401 — registers the asyncpg libpq-option translation hook
 from deerflow.persistence.base import Base
 from deerflow.persistence.migrations._env_filters import (
     LANGGRAPH_OWNED_TABLES,
