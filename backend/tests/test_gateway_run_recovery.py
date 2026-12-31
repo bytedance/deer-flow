@@ -615,6 +615,65 @@ async def test_periodic_recovery_store_retry_yields_to_newer_run(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_periodic_recovery_keeps_run_added_while_retry_is_finishing(monkeypatch):
+    """A recovery that arrives while a retry resolves an older run must still be projected."""
+    thread_store = _FakeThreadStore()
+    store, manager, recovered_runs, projector = await _recover_orphan_with_projector(thread_store, retry_delay=0)
+    original_update = thread_store.update_status
+    original_reserve = manager.reserve_thread_operation
+    start_retry = asyncio.Event()
+    retry_finishing = asyncio.Event()
+    finish_retry = asyncio.Event()
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    @asynccontextmanager
+    async def pause_first_retry(*args, **kwargs):
+        pause = asyncio.current_task() is projector._retry_task and not retry_finishing.is_set()
+        if pause:
+            await start_retry.wait()
+        async with original_reserve(*args, **kwargs) as reservation:
+            yield reservation
+        if pause:
+            retry_finishing.set()
+            await finish_retry.wait()
+
+    monkeypatch.setattr(manager, "reserve_thread_operation", pause_first_retry)
+    monkeypatch.setattr(thread_store, "update_status", fail)
+    try:
+        await projector.project(recovered_runs)
+        monkeypatch.setattr(thread_store, "update_status", original_update)
+        now = datetime.now(UTC)
+        await store.put(
+            "newer-orphan",
+            thread_id="thread-1",
+            user_id="alice",
+            status="running",
+            owner_worker_id="dead-worker",
+            lease_expires_at=(now - timedelta(seconds=30)).isoformat(),
+            created_at=(now - timedelta(seconds=30)).isoformat(),
+        )
+        newer_runs = await manager.reconcile_orphaned_inflight_runs(
+            error=runtime_module.STARTUP_ORPHAN_RECOVERY_ERROR,
+            stop_reason=runtime_module.ORPHAN_RECOVERY_STOP_REASON,
+        )
+        assert [run.run_id for run in newer_runs] == ["newer-orphan"]
+
+        start_retry.set()
+        await asyncio.wait_for(retry_finishing.wait(), timeout=5)
+        projection = asyncio.create_task(projector.project(newer_runs))
+        await asyncio.sleep(0)
+        finish_retry.set()
+        await asyncio.wait_for(projection, timeout=5)
+
+        assert thread_store.status_updates == [("thread-1", "error", "alice")]
+        assert not projector._pending
+    finally:
+        await projector.close()
+
+
+@pytest.mark.anyio
 async def test_periodic_recovery_backs_off_while_store_is_unavailable(monkeypatch):
     """An outage is retried with a growing, capped delay rather than polled."""
     thread_store = _FakeThreadStore()

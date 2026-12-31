@@ -949,8 +949,10 @@ class _PeriodicRecoveredThreadProjector:
     async def project(self, recovered_runs: list[RunRecord]) -> None:
         if self._closed:
             return
-        _merge_periodic_recovered_thread_runs(self._pending, recovered_runs)
         async with self._lock:
+            # A retry drops the whole entry of a thread once it is resolved, so
+            # a run merged while it is finishing would be dropped with it.
+            _merge_periodic_recovered_thread_runs(self._pending, recovered_runs)
             await _project_periodic_recovered_thread_statuses(
                 self._run_manager,
                 self._thread_store,
