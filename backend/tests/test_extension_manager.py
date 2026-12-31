@@ -589,6 +589,29 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
     ]
 
 
+def test_upgrade_keeps_an_index_that_is_mixed_with_another_source(tmp_path: Path) -> None:
+    _write_host_project(tmp_path)
+    project = tmp_path / "backend" / "pyproject.toml"
+    content = project.read_text(encoding="utf-8").replace("extensions = []", 'extensions = ["deerflow-extension-demo"]')
+    content += """
+[[tool.uv.index]]
+name = "private"
+url = "https://example.com/simple"
+
+[tool.uv.sources]
+deerflow-extension-demo = [
+    { index = "private", marker = "sys_platform == 'linux'" },
+    { path = "extensions/sources/deerflow-extension-demo", marker = "sys_platform != 'linux'" },
+]
+"""
+    project.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="has an index and another source"):
+        ExtensionManager(tmp_path).upgrade("deerflow-extension-demo==3.0.0", yes=True)
+
+    assert project.read_text(encoding="utf-8") == content
+
+
 def test_failed_upgrade_leaves_snapshot_when_staging_rename_fails(tmp_path: Path, monkeypatch) -> None:
     """A snapshot that cannot be moved must stay the live tree.
 

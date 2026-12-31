@@ -831,11 +831,15 @@ def _overriding_source(distribution: str, pyproject: Path) -> str | None:
     """Return the source entry that would override a plain package requirement.
 
     An ``index`` entry only selects the package index, so it still applies.
+    ``uv remove`` drops all entries of a package, so a mix of both is refused.
     """
     for name, declared in _uv_sources(pyproject).items():
         if _normalize_distribution(name) != _normalize_distribution(distribution):
             continue
-        if any("index" not in entry for entry in (declared if isinstance(declared, list) else [declared])):
+        overrides = ["index" not in entry for entry in (declared if isinstance(declared, list) else [declared])]
+        if any(overrides) and not all(overrides):
+            raise ValueError(f"{name!r} has an index and another source in [tool.uv.sources]; edit them before the upgrade")
+        if any(overrides):
             return name
     return None
 
