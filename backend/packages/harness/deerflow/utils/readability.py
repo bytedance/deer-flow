@@ -73,7 +73,9 @@ class Article:
         return markdown
 
     def to_message(self) -> list[dict]:
-        image_pattern = r"!\[.*?\]\((.*?)\)"
+        # Markdown image targets may be angle-bracketed, carry an optional
+        # title, or contain balanced parentheses (common in Wikipedia URLs).
+        image_pattern = re.compile(r"!\[.*?\]\((?:<(?P<angle>[^>]*)>|(?P<bare>[^()\s]*(?:\([^()\s]*\)[^()\s]*)*))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
 
         content: list[dict[str, str]] = []
         markdown = self.to_markdown()
@@ -81,16 +83,18 @@ class Article:
         if not markdown or not markdown.strip():
             return [{"type": "text", "text": "No content available"}]
 
-        parts = re.split(image_pattern, markdown)
-
-        for i, part in enumerate(parts):
-            if i % 2 == 1:
-                image_url = urljoin(self.url, part.strip())
-                content.append({"type": "image_url", "image_url": {"url": image_url}})
-            else:
-                text_part = part.strip()
-                if text_part:
-                    content.append({"type": "text", "text": text_part})
+        pos = 0
+        for match in image_pattern.finditer(markdown):
+            text_part = markdown[pos : match.start()].strip()
+            if text_part:
+                content.append({"type": "text", "text": text_part})
+            target = match.group("angle") or match.group("bare") or ""
+            image_url = urljoin(self.url, target.strip())
+            content.append({"type": "image_url", "image_url": {"url": image_url}})
+            pos = match.end()
+        text_part = markdown[pos:].strip()
+        if text_part:
+            content.append({"type": "text", "text": text_part})
 
         # If after processing all parts, content is still empty, provide a fallback message.
         if not content:
