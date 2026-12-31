@@ -1968,6 +1968,7 @@ export interface Translations {
       reasonPlaceholder: string;
       submitFailed: string;
       submitTimeout: string;
+      modeNotAllowed: string;
       featureDisabled: string;
       noPending: string;
     };

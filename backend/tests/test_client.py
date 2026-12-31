@@ -143,11 +143,13 @@ class TestClientInit:
 
     def test_custom_config_path(self, mock_app_config):
         with (
-            patch("deerflow.client.reload_app_config") as mock_reload,
-            patch("deerflow.client.get_app_config", return_value=mock_app_config),
+            patch("deerflow.client.reload_app_config", return_value=mock_app_config) as mock_reload,
+            patch("deerflow.client.get_app_config") as mock_get_app_config,
         ):
-            DeerFlowClient(config_path="/tmp/custom.yaml")
+            client = DeerFlowClient(config_path="/tmp/custom.yaml")
             mock_reload.assert_called_once_with("/tmp/custom.yaml")
+            mock_get_app_config.assert_not_called()
+            assert client._app_config is mock_app_config
 
     def test_installs_process_subagent_capacity_from_frozen_config(self, mock_app_config):
         runtime_config = SubagentRuntimeConfig(max_running=7)

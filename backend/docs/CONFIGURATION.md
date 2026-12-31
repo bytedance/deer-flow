@@ -737,7 +737,7 @@ HTTP 400 INVALID_ARGUMENT: function call `<tool>` in the N. content block is
 missing a `thought_signature`.
 ```
 
-Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it re-injects the tool-call signatures (sourced from `AIMessage.additional_kwargs["tool_calls"]`) into every outgoing payload:
+Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when parsing responses and serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it captures tool-call signatures from both non-streaming and streaming responses (`extra_content.google.thought_signature` on Google's official endpoints as well as top-level `thought_signature` / `thoughtSignature` on third-party proxies) and re-injects them into every outgoing payload:
 
 ```yaml
 models:
@@ -1948,7 +1948,7 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
-> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
+> **Startup sandbox binding & `sandbox.options`**: DeerFlow validates and binds one active sandbox configuration per process (`EffectiveSandboxBindingSpec`, inspectable via `get_active_sandbox_binding()`) at Gateway startup, `DeerFlowClient` initialization, and unbound cold `get_sandbox_provider()` while keeping provider construction lazy. Initializing a second host or client with an incompatible sandbox configuration fails fast with `SandboxConfigBindingError` (or `SystemExit` at Gateway startup), while equivalent normalized configurations reuse the active binding; bare `AppConfig.from_file()` does not invoke the validator automatically. After hot-reloading `config.yaml`, `get_app_config().sandbox` reflects disk state while the active startup binding, lazy provider construction snapshot (used when the provider singleton is constructed), and provider singleton remain pinned until process restart. `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and migrated sandbox providers; built-in providers keep their existing top-level `sandbox.*` fields, and changing `sandbox` or `sandbox.options` requires restarting the process.
 
 **Local Workspace** (provides workspace file tools):
 ```yaml
@@ -2885,6 +2885,7 @@ models:
 - `DEER_FLOW_PROJECT_ROOT` - Project root for relative runtime paths
 - `DEER_FLOW_CONFIG_PATH` - Custom config file path
 - `DEER_FLOW_EXTENSIONS_CONFIG_PATH` - Custom extensions config file path
+- `DEER_FLOW_EXTENSIONS_DIR` - Persistent directory for runtime-installed extensions. When set, `deerflow extensions install` writes there instead of the checkout's dependency files and `config.yaml`. See [Runtime-installed extensions](../../docs/guide/deployment.md#runtime-installed-extensions)
 - `DEER_FLOW_HOME` - Runtime state directory (defaults to `.deer-flow` under the project root)
 - `DEER_FLOW_CREDENTIALS_KEY` - At-rest encryption key(s) for stored credentials; comma-separate to rotate. See [Credentials encryption key](#credentials-encryption-key-deer_flow_credentials_key)
 - `DEER_FLOW_SKILLS_PATH` - Skills directory when `skills.path` is omitted
@@ -3161,7 +3162,14 @@ hitl_approval:
 Clients select `context.tool_approval_mode` per run from the operator's `allowed_modes`.
 The default ceiling permits Ask and Auto. Full requires explicitly adding `full`
 to that operator-owned list; the client selection is not persisted server-side
-and cannot extend the ceiling.
+and cannot extend the ceiling. While the gate is enabled, a mode outside
+`allowed_modes` is rejected with 422 `invalid_approval_mode`; while it is disabled,
+such a mode is ignored. All paused calls can still be rejected while the gate is
+disabled. The run that processes the rejection uses Ask for later calls, whatever
+the selected or default mode, and denies the ones that need approval. The web
+composer remembers the last selection per browser. If the policy no longer allows
+it, the composer shows and sends `default_mode`, or the strictest allowed mode when
+`default_mode` is more permissive than the selection.
 This setting is separate from Flash/Thinking/Pro/Ultra. `deny_tools` blocks in
 every mode. `always_ask_tools` requires a human in every mode and cannot receive
 a chat grant. Uninspectable tool implementations cannot receive chat grants.

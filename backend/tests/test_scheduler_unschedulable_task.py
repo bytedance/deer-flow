@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import update
+from sqlalchemy import literal, update
 
 from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_update
 from app.scheduler.service import ScheduledTaskService
@@ -92,6 +92,43 @@ async def _assert_paused(tasks, task_id):
     assert task["status"] == "paused"
     assert task["next_run_at"] is None
     assert task["last_error"] == UNSCHEDULABLE_ERROR
+
+
+async def test_late_gateway_response_preserves_the_recovered_cron_slot(repos, set_launch_db_time, monkeypatch):
+    tasks, runs, run_store, _ = repos
+    due = datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
+    await _create_task(tasks, "report", next_run_at=due, schedule_type="cron", schedule_spec={"cron": "* * * * *"})
+    poll = due + timedelta(seconds=59)
+    set_launch_db_time(poll)
+    recovered = []
+
+    async def slow_launch(**kwargs):
+        # Admission crosses the minute boundary. Only the response outlives the lease.
+        started = poll + timedelta(seconds=2)
+        monkeypatch.setattr(run_store, "_live_lease_predicate", lambda session, lease: lease > literal(started))
+        await run_store.create_thread_operation_atomic(
+            "late",
+            thread_id=kwargs["thread_id"],
+            user_id="user-1",
+            owner_worker_id="gateway",
+            metadata=kwargs["metadata"],
+            scheduled_launch_claim=kwargs["scheduled_launch_claim"],
+            created_at=started.isoformat(),
+            lease_expires_at=(started + timedelta(minutes=5)).isoformat(),
+        )
+        now = poll + timedelta(seconds=6)
+        set_launch_db_time(now)
+        await runs.recover_expired_launch_claims(error="lease expired", now=now)
+        task = await tasks.get("report", user_id="user-1")
+        recovered.append(datetime.fromisoformat(task["next_run_at"]))
+        return {"run_id": "late", "thread_id": kwargs["thread_id"]}
+
+    service = ScheduledTaskService(task_repo=tasks, task_run_repo=runs, launch_run=slow_launch, poll_interval_seconds=5, lease_seconds=5, max_concurrent_runs=1)
+    await service.run_once(now=poll)
+    assert recovered == [due + timedelta(minutes=2)]
+    task = await tasks.get("report", user_id="user-1")
+    assert task["run_count"] == 1
+    assert datetime.fromisoformat(task["next_run_at"]) == recovered[0]
 
 
 @pytest.mark.parametrize("context_mode", ["reuse_thread", "fresh_thread_per_run"])
