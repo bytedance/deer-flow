@@ -27,13 +27,14 @@ SNAPSHOT_SYSTEM_NOTE = (
     "The snapshot does not receive later parent messages."
 )
 
-# Keep media as input blocks so vision/audio-capable child models can still use
-# the retained conversation. Provider reasoning/signature and tool-use blocks
-# are deliberately excluded; tool calls are rendered separately as inert text.
+# Keep media (including OpenAI Responses native input_image / input_file) as
+# input blocks so vision/audio-capable child models can still use the retained
+# conversation. Provider reasoning/signature and tool-use blocks are
+# deliberately excluded; tool calls are rendered separately as inert text.
 # A tuple, not a frozenset: block types are probed by equality because
 # `type: []` / `type: {}` are legal JSON from a provider, and hashing an
 # unhashable value would raise TypeError instead of skipping the block.
-_MEDIA_BLOCK_TYPES = ("image", "image_url", "audio", "input_audio", "video", "file", "document")
+_MEDIA_BLOCK_TYPES = ("image", "image_url", "audio", "input_audio", "video", "file", "document", "input_image", "input_file")
 
 
 def _neutralize_document_content_block(block: Any) -> Any:
@@ -79,6 +80,51 @@ def _neutralize_document_text(document: dict[str, Any]) -> dict[str, Any]:
                 source["content"] = [_neutralize_document_content_block(block) for block in content]
         document["source"] = source
     return document
+
+
+def _neutralize_mapping_strings(mapping: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """Return *mapping* unchanged, or a copy with string values under *keys* neutralized."""
+    updated: dict[str, Any] | None = None
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str):
+            safe = neutralize_untrusted_tags(value)
+            if safe != value:
+                if updated is None:
+                    updated = dict(mapping)
+                updated[key] = safe
+    return updated if updated is not None else mapping
+
+
+def _neutralize_media_text(media: dict[str, Any]) -> dict[str, Any]:
+    """Neutralize model-visible text fields on retained media blocks.
+
+    Hidden snapshots bypass input sanitization, so plain-text metadata such as
+    file names, document titles/context, and image captions that downstream
+    adapters or middleware expose to the model must be neutralized here without
+    mutating parent state or decoding opaque payloads.
+    """
+    block_type = media.get("type")
+    if block_type == "document":
+        return _neutralize_document_text(media)
+    if block_type in ("file", "input_file"):
+        keys = ("filename", "title", "context", "text") if media.get("source_type") == "text" else ("filename", "title", "context")
+        result = _neutralize_mapping_strings(media, keys)
+        nested_file = result.get("file")
+        if isinstance(nested_file, dict):
+            safe_file = _neutralize_mapping_strings(nested_file, ("filename",))
+            if safe_file is not nested_file:
+                result = {**result, "file": safe_file}
+        for container_key in ("extras", "metadata"):
+            container = result.get(container_key)
+            if isinstance(container, dict):
+                safe_container = _neutralize_mapping_strings(container, ("filename", "title", "context"))
+                if safe_container is not container:
+                    result = {**result, container_key: safe_container}
+        return result
+    if block_type in ("image", "image_url", "input_image"):
+        return _neutralize_mapping_strings(media, ("text",))
+    return media
 
 
 def _is_conversation_message(message: Any) -> bool:
@@ -153,7 +199,7 @@ class ParentContextSnapshot:
                 if isinstance(block, str):
                     if block:
                         history.append({"type": "text", "text": neutralize_untrusted_tags(block)})
-                elif block.get("type") in ("text", "output_text") and isinstance(block.get("text"), str):
+                elif block.get("type") in ("text", "output_text", "input_text") and isinstance(block.get("text"), str):
                     history.append({"type": "text", "text": neutralize_untrusted_tags(block["text"])})
                 elif block.get("type") in _MEDIA_BLOCK_TYPES:
                     media = {key: value for key, value in block.items() if key != "cache_control"}
@@ -164,7 +210,7 @@ class ParentContextSnapshot:
                         # Omit this block without discarding the conversation.
                         history.append({"type": "text", "text": "[Historical media omitted: content could not be serialized. Do not assume its contents.]"})
                     else:
-                        history.append(_neutralize_document_text(media) if media["type"] == "document" else media)
+                        history.append(_neutralize_media_text(media))
                 elif isinstance(block, dict) and not isinstance(block.get("type"), str):
                     # A non-string type is a malformed block, not one of the
                     # deliberate exclusions above, so say why it vanished
