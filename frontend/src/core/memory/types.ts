@@ -5,6 +5,8 @@ export interface MemoryFact {
   confidence: number;
   createdAt: string;
   source: string;
+  lastConfirmedAt?: string | null;
+  confirmationCount?: number | null;
   [key: string]: unknown;
 }
 

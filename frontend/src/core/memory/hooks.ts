@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   clearMemory,
+  confirmMemoryFact,
   createMemoryFact,
   deleteMemoryFact,
   importMemory,
@@ -81,6 +82,18 @@ export function useUpdateMemoryFact() {
       factId: string;
       input: MemoryFactPatchInput;
     }) => updateMemoryFact(factId, input),
+    onSuccess: async (memory) => {
+      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
+      queryClient.setQueryData<UserMemory>(["memory"], memory);
+    },
+  });
+}
+
+export function useConfirmMemoryFact() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (factId: string) => confirmMemoryFact(factId),
     onSuccess: async (memory) => {
       await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
       queryClient.setQueryData<UserMemory>(["memory"], memory);

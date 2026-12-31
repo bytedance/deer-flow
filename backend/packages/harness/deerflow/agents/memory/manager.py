@@ -549,6 +549,21 @@ class MemoryManager(BaseModel):
         """Update one fact by id (preserving omitted fields). Default: unsupported."""
         raise NotImplementedError(f"update_fact not supported by {type(self).__name__}")
 
+    def confirm_fact(
+        self,
+        fact_id: str,
+        *,
+        agent_name: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an explicit human confirmation of one fact.
+
+        Implementations stamp ``lastConfirmedAt`` to now and increment
+        ``confirmationCount`` (at least 1) while preserving content, category,
+        and confidence. Default: unsupported.
+        """
+        raise NotImplementedError(f"confirm_fact not supported by {type(self).__name__}")
+
     # B-class: no agent-side caller yet -- signatures only, for future scenarios.
     # Default no-op so callers can invoke unconditionally without gating. (The
     # self-serving hooks on_delegation / on_session_end / on_memory_write are

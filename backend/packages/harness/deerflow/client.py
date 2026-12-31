@@ -2013,6 +2013,13 @@ class DeerFlowClient:
             **self._memory_scope_kwargs(manager),
         )
 
+    def confirm_memory_fact(self, fact_id: str) -> dict:
+        """Record an explicit human confirmation of a saved memory fact."""
+        from deerflow.agents.memory import get_memory_manager
+
+        manager = get_memory_manager()
+        return manager.confirm_fact(fact_id, user_id=get_effective_user_id(), **self._memory_scope_kwargs(manager))
+
     def get_memory_config(self) -> dict:
         """Get memory system configuration.
 

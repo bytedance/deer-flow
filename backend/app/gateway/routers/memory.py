@@ -87,6 +87,8 @@ class Fact(BaseModel):
     scope: dict[str, str | None] | None = Field(default=None, description="Canonical user/agent scope")
     revision: int | None = Field(default=None, description="Fact optimistic revision")
     updatedAt: str | None = Field(default=None, description="Last fact update timestamp")
+    lastConfirmedAt: str | None = Field(default=None, description="UTC ISO timestamp of the latest explicit human confirmation")
+    confirmationCount: int | None = Field(default=None, description="Number of explicit human confirmations")
     consolidatedAt: str | None = None
     consolidatedFrom: list[str] | None = None
 
@@ -150,7 +152,7 @@ def _unsupported_501(manager: object, label: str) -> HTTPException:
     """501 for an unsupported memory operation.
 
     Tier-3 hooks (``reload_memory`` / ``create_fact`` / ``delete_fact`` /
-    ``update_fact``) and tier-2 management ops (``get_memory`` / ``clear_memory``
+    ``update_fact`` / ``confirm_fact``) and tier-2 management ops (``get_memory`` / ``clear_memory``
     / ``import_memory``) all default to ``raise NotImplementedError``; backends
     that support them override, unsupported ones inherit the raise. Before the
     contract change these were ``@abstractmethod`` (every backend implemented
@@ -542,6 +544,40 @@ async def update_memory_fact_endpoint(fact_id: str, body: FactPatchRequest, requ
         raise _map_memory_manager_error(exc) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Failed to update memory fact.") from exc
+
+    return MemoryResponse(**memory_data)
+
+
+@router.post(
+    "/memory/facts/{fact_id}/confirm",
+    response_model=MemoryResponse,
+    response_model_exclude_none=True,
+    summary="Confirm Memory Fact",
+    description="Record an explicit human confirmation of a saved memory fact, refreshing lastConfirmedAt and incrementing confirmationCount.",
+)
+@require_permission("memory", "write")
+async def confirm_memory_fact_endpoint(fact_id: str, request: Request, agent_name: str | None = None) -> MemoryResponse:
+    """Confirm a single fact, preserving content, category, and confidence."""
+    manager = await asyncio.to_thread(get_memory_manager)
+    selected_agent = _management_agent_name_or_501(manager, agent_name)
+    scope_kwargs = _agent_scope_kwargs(selected_agent)
+    try:
+        memory_data = await run_drained_write(
+            "Confirm memory fact",
+            manager.confirm_fact,
+            (NotImplementedError, KeyError, MemoryConflictError, MemoryCorruptionError, OSError),
+            fact_id,
+            user_id=_resolve_memory_user_id(request),
+            **scope_kwargs,
+        )
+    except NotImplementedError:
+        raise _unsupported_501(manager, "confirm fact") from None
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Memory fact '{fact_id}' not found.") from exc
+    except (MemoryConflictError, MemoryCorruptionError) as exc:
+        raise _map_memory_manager_error(exc) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Failed to confirm memory fact.") from exc
 
     return MemoryResponse(**memory_data)
 

@@ -2633,6 +2633,10 @@ export const enUS: Translations = {
       factDeleteConfirmDescription:
         "This fact will be removed from memory immediately. This action cannot be undone.",
       factDeleteSuccess: "Fact deleted",
+      confirmFact: "Confirm",
+      confirmFactSuccess: "Fact confirmed",
+      factConfirmed: "Confirmed",
+      factConfirmationCount: "Confirmations",
       factContentLabel: "Content",
       factCategoryLabel: "Category",
       factConfidenceLabel: "Confidence",
@@ -2644,7 +2648,7 @@ export const enUS: Translations = {
       factValidationConfidence: "Confidence must be a number between 0 and 1.",
       noFacts: "No saved facts yet.",
       summaryReadOnly:
-        "Summary sections are read-only for now. You can currently add, edit, or delete individual facts, or clear all memory.",
+        "Summary sections are read-only for now. You can currently add, edit, confirm, or delete individual facts, or clear all memory.",
       memoryFullyEmpty: "No memory saved yet.",
       factPreviewLabel: "Fact to delete",
       searchPlaceholder: "Search memory",

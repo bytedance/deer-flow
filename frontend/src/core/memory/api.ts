@@ -148,3 +148,13 @@ export async function updateMemoryFact(
   );
   return readMemoryResponse(response, "Failed to update memory fact");
 }
+
+export async function confirmMemoryFact(factId: string): Promise<UserMemory> {
+  const response = await fetch(
+    `${getBackendBaseURL()}/api/memory/facts/${encodeURIComponent(factId)}/confirm`,
+    {
+      method: "POST",
+    },
+  );
+  return readMemoryResponse(response, "Failed to confirm memory fact");
+}

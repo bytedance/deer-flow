@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  CheckIcon,
   DownloadIcon,
   PenLineIcon,
   PlusIcon,
@@ -28,6 +29,7 @@ import { useI18n } from "@/core/i18n/hooks";
 import { exportMemory } from "@/core/memory/api";
 import {
   useClearMemory,
+  useConfirmMemoryFact,
   useCreateMemoryFact,
   useDeleteMemoryFact,
   useImportMemory,
@@ -240,6 +242,7 @@ export function MemorySettingsPage() {
   const importMemoryMutation = useImportMemory();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const updateMemoryFact = useUpdateMemoryFact();
+  const confirmMemoryFact = useConfirmMemoryFact();
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [factToDelete, setFactToDelete] = useState<MemoryFact | null>(null);
   const [factToEdit, setFactToEdit] = useState<MemoryFact | null>(null);
@@ -275,6 +278,9 @@ export function MemorySettingsPage() {
     "This fact will be removed from memory immediately. This action cannot be undone.";
   const factDeleteSuccess =
     t.settings.memory.factDeleteSuccess ?? "Fact deleted";
+  const confirmFactLabel = t.settings.memory.confirmFact ?? "Confirm";
+  const confirmFactSuccess =
+    t.settings.memory.confirmFactSuccess ?? "Fact confirmed";
   const addFactLabel = t.settings.memory.addFact;
   const addFactTitle = t.settings.memory.addFactTitle;
   const editFactTitle = t.settings.memory.editFactTitle;
@@ -423,6 +429,15 @@ export function MemorySettingsPage() {
       await deleteMemoryFact.mutateAsync(factToDelete.id);
       toast.success(factDeleteSuccess);
       setFactToDelete(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleConfirmFact(fact: MemoryFact) {
+    try {
+      await confirmMemoryFact.mutateAsync(fact.id);
+      toast.success(confirmFactSuccess);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
@@ -663,6 +678,28 @@ export function MemorySettingsPage() {
                                   t.settings.memory.markdown.table.unknown,
                                 )}
                               </span>
+                              {typeof fact.lastConfirmedAt === "string" &&
+                              fact.lastConfirmedAt ? (
+                                <span>
+                                  <span className="text-muted-foreground">
+                                    {t.settings.memory.factConfirmed}:
+                                  </span>{" "}
+                                  {formatFactCreatedAt(
+                                    fact.lastConfirmedAt,
+                                    t.settings.memory.markdown.table.unknown,
+                                  )}
+                                </span>
+                              ) : null}
+                              {typeof fact.confirmationCount === "number" &&
+                              Number.isFinite(fact.confirmationCount) &&
+                              fact.confirmationCount >= 1 ? (
+                                <span>
+                                  <span className="text-muted-foreground">
+                                    {t.settings.memory.factConfirmationCount}:
+                                  </span>{" "}
+                                  {fact.confirmationCount}
+                                </span>
+                              ) : null}
                               <span>
                                 <span className="text-muted-foreground">
                                   {t.settings.memory.markdown.table.source}:
@@ -691,8 +728,26 @@ export function MemorySettingsPage() {
                               variant="ghost"
                               size="icon"
                               className="shrink-0"
+                              onClick={() => void handleConfirmFact(fact)}
+                              disabled={
+                                deleteMemoryFact.isPending ||
+                                confirmMemoryFact.isPending
+                              }
+                              title={confirmFactLabel}
+                              aria-label={confirmFactLabel}
+                            >
+                              <CheckIcon className="h-4 w-4" />
+                            </Button>
+
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="shrink-0"
                               onClick={() => openEditFactDialog(fact)}
-                              disabled={deleteMemoryFact.isPending}
+                              disabled={
+                                deleteMemoryFact.isPending ||
+                                confirmMemoryFact.isPending
+                              }
                               title={t.common.edit}
                               aria-label={t.common.edit}
                             >
@@ -704,7 +759,10 @@ export function MemorySettingsPage() {
                               size="icon"
                               className="text-destructive hover:text-destructive shrink-0"
                               onClick={() => setFactToDelete(fact)}
-                              disabled={deleteMemoryFact.isPending}
+                              disabled={
+                                deleteMemoryFact.isPending ||
+                                confirmMemoryFact.isPending
+                              }
                               title={t.common.delete}
                               aria-label={t.common.delete}
                             >

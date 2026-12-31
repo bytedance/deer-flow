@@ -61,8 +61,8 @@ atexit.register(lambda: _SYNC_MEMORY_UPDATER_EXECUTOR.shutdown(wait=False))
 
 # Data-access + fact-CRUD functions (_save_memory_to_file / get_memory_data /
 # reload_memory_data / import_memory_data / clear_memory_data / create_memory_fact /
-# delete_memory_fact / update_memory_fact) moved into MemoryUpdater as instance
-# methods (use self._storage). See the class below.
+# delete_memory_fact / update_memory_fact / confirm_memory_fact) moved into
+# MemoryUpdater as instance methods (use self._storage). See the class below.
 def _validate_confidence(confidence: float) -> float:
     """Validate persisted fact confidence so stored JSON stays standards-compliant."""
     if not math.isfinite(confidence) or confidence < 0 or confidence > 1:
@@ -1468,6 +1468,64 @@ class MemoryUpdater:
             if current != original:
                 raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during update")
         raise AssertionError("bounded fact update retry did not return or raise")
+
+    def confirm_memory_fact(self, fact_id: str, agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
+        """Stamp ``lastConfirmedAt`` to now and increment ``confirmationCount``.
+
+        Preserves content, category, and confidence. A missing fact id raises
+        ``KeyError``. Concurrent fact-revision races raise
+        ``MemoryFactRevisionConflict`` (HTTP 409 at the Gateway). Re-confirming
+        is allowed: each call refreshes the timestamp and increments the count.
+        """
+        if agent_name is None:
+            raise ValueError("agent_name")
+        incremental = getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes
+        if incremental and hasattr(self._storage, "get_fact"):
+            original = self._storage.get_fact(fact_id, agent_name=agent_name, user_id=user_id)
+            memory_data = self.get_memory_data(user_id=user_id)
+        else:
+            memory_data = self.get_memory_data(agent_name, user_id=user_id)
+            original = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
+        if original is None:
+            raise KeyError(fact_id)
+
+        updated_fact = dict(original)
+        updated_fact["lastConfirmedAt"] = utc_now_iso_z()
+        prior_count = original.get("confirmationCount")
+        if isinstance(prior_count, bool) or not isinstance(prior_count, int) or prior_count < 1:
+            updated_fact["confirmationCount"] = 1
+        else:
+            updated_fact["confirmationCount"] = prior_count + 1
+
+        for attempt in range(3):
+            revision = int(memory_data.get("revision") or 0)
+            if not incremental:
+                updated_memory = dict(memory_data)
+                updated_memory["facts"] = [updated_fact if fact.get("id") == fact_id else fact for fact in memory_data["facts"]]
+                if self._save_memory_to_file(updated_memory, agent_name, user_id=user_id, expected_revision=revision):
+                    return updated_memory
+                if attempt == 2:
+                    raise OSError(f"Failed to save memory data after confirming fact '{fact_id}'")
+            else:
+                try:
+                    self._storage.apply_changes(
+                        {"upserts": [updated_fact], "upsertRevisions": {fact_id: int(original.get("revision") or 1)}},
+                        agent_name=agent_name,
+                        user_id=user_id,
+                        expected_manifest_revision=revision,
+                        allow_manifest_rebase=True,
+                    )
+                except MemoryManifestRevisionConflict:
+                    if attempt == 2:
+                        raise
+                else:
+                    return self.get_memory_data(agent_name, user_id=user_id)
+
+            memory_data = self.reload_memory_data(agent_name, user_id=user_id)
+            current = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
+            if current != original:
+                raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during confirm")
+        raise AssertionError("bounded fact confirm retry did not return or raise")
 
     def _build_signal_hints(self, signals: frozenset[str]) -> str:
         """Remind extraction that lexical matches cannot establish intent."""

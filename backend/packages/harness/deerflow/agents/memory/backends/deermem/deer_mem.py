@@ -705,3 +705,19 @@ class DeerMem(MemoryManager):
             )
         )
         return _compat_document(memory_data)
+
+    def confirm_fact(
+        self,
+        fact_id: str,
+        *,
+        agent_name: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        memory_data = _call_backend(
+            lambda: self._updater.confirm_memory_fact(
+                fact_id,
+                agent_name=_resolve_agent_name(agent_name),
+                user_id=user_id,
+            )
+        )
+        return _compat_document(memory_data)

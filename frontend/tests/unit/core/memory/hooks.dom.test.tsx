@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import * as api from "@/core/memory/api";
 import {
   useClearMemory,
+  useConfirmMemoryFact,
   useCreateMemoryFact,
   useDeleteMemoryFact,
   useImportMemory,
@@ -17,6 +18,7 @@ import type { UserMemory } from "@/core/memory/types";
 rs.mock("@/core/memory/api", () => ({
   loadMemory: rs.fn(),
   clearMemory: rs.fn(),
+  confirmMemoryFact: rs.fn(),
   createMemoryFact: rs.fn(),
   deleteMemoryFact: rs.fn(),
   importMemory: rs.fn(),
@@ -72,6 +74,7 @@ const cases = [
   { action: "import", contents: ["imported fact"] },
   { action: "create", contents: ["old fact", "new fact"] },
   { action: "update", contents: ["edited fact"] },
+  { action: "confirm", contents: ["old fact"] },
 ] as const;
 
 for (const { action, contents } of cases) {
@@ -87,6 +90,7 @@ for (const { action, contents } of cases) {
     rs.mocked(api.importMemory).mockResolvedValue(confirmed);
     rs.mocked(api.createMemoryFact).mockResolvedValue(confirmed);
     rs.mocked(api.updateMemoryFact).mockResolvedValue(confirmed);
+    rs.mocked(api.confirmMemoryFact).mockResolvedValue(confirmed);
 
     const client = new QueryClient({
       defaultOptions: {
@@ -108,6 +112,7 @@ for (const { action, contents } of cases) {
         import: useImportMemory(),
         create: useCreateMemoryFact(),
         update: useUpdateMemoryFact(),
+        confirm: useConfirmMemoryFact(),
       }),
       { wrapper },
     );
@@ -144,6 +149,9 @@ for (const { action, contents } of cases) {
             factId: "old fact",
             input: { content: "edited fact" },
           });
+          break;
+        case "confirm":
+          await result.current.confirm.mutateAsync("old fact");
           break;
       }
     });

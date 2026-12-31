@@ -108,6 +108,8 @@ def test_minimal_backend_onboards_via_factory_with_only_add_get_context():
         manager.delete_fact("x", user_id="u")
     with pytest.raises(NotImplementedError):
         manager.update_fact("x", user_id="u")
+    with pytest.raises(NotImplementedError):
+        manager.confirm_fact("x", user_id="u")
 
 
 def test_tier1_abstract_enforcement():
@@ -384,5 +386,5 @@ def test_only_add_and_get_context_are_abstract():
     assert "get_context" in MemoryManager.__abstractmethods__
     assert "from_config" in MemoryManager.__abstractmethods__
     # tier-2/3 are NOT abstract (they have defaults)
-    for non_abstract in ("search", "get_memory", "shutdown_flush", "warm", "create_fact", "on_pre_compress"):
+    for non_abstract in ("search", "get_memory", "shutdown_flush", "warm", "create_fact", "confirm_fact", "on_pre_compress"):
         assert non_abstract not in MemoryManager.__abstractmethods__, non_abstract

@@ -1042,6 +1042,102 @@ def test_update_memory_fact_raises_for_unknown_id() -> None:
         raise AssertionError("Expected KeyError for missing fact id")
 
 
+def test_confirm_memory_fact_stamps_time_and_increments_count() -> None:
+    current_memory = _make_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "User prefers tabs",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-18T00:00:00Z",
+                "source": "manual",
+            },
+        ]
+    )
+    updater = _make_updater(memory=current_memory)
+    with patch(
+        "deerflow.agents.memory.backends.deermem.deermem.core.updater.utc_now_iso_z",
+        return_value="2026-08-13T12:00:00Z",
+    ):
+        result = updater.confirm_memory_fact(fact_id="fact_edit", agent_name="researcher")
+
+    fact = result["facts"][0]
+    assert fact["content"] == "User prefers tabs"
+    assert fact["category"] == "preference"
+    assert fact["confidence"] == 0.8
+    assert fact["createdAt"] == "2026-03-18T00:00:00Z"
+    assert fact["source"] == "manual"
+    assert fact["lastConfirmedAt"] == "2026-08-13T12:00:00Z"
+    assert fact["confirmationCount"] == 1
+
+
+def test_confirm_memory_fact_reconfirm_refreshes_time_and_increments_count() -> None:
+    current_memory = _make_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "User prefers tabs",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-18T00:00:00Z",
+                "source": "manual",
+                "lastConfirmedAt": "2026-01-01T00:00:00Z",
+                "confirmationCount": 2,
+            },
+        ]
+    )
+    updater = _make_updater(memory=current_memory)
+    timestamps = iter(["2026-08-13T12:00:00Z", "2026-08-13T12:05:00Z"])
+    with patch(
+        "deerflow.agents.memory.backends.deermem.deermem.core.updater.utc_now_iso_z",
+        side_effect=lambda: next(timestamps),
+    ):
+        first = updater.confirm_memory_fact(fact_id="fact_edit", agent_name="researcher")
+        second = updater.confirm_memory_fact(fact_id="fact_edit", agent_name="researcher")
+
+    assert first["facts"][0]["lastConfirmedAt"] == "2026-08-13T12:00:00Z"
+    assert first["facts"][0]["confirmationCount"] == 3
+    assert second["facts"][0]["lastConfirmedAt"] == "2026-08-13T12:05:00Z"
+    assert second["facts"][0]["confirmationCount"] == 4
+    assert second["facts"][0]["content"] == "User prefers tabs"
+    assert second["facts"][0]["category"] == "preference"
+    assert second["facts"][0]["confidence"] == 0.8
+
+
+def test_confirm_memory_fact_raises_for_unknown_id() -> None:
+    updater = _make_updater()
+    try:
+        updater.confirm_memory_fact(fact_id="fact_missing", agent_name="researcher")
+    except KeyError as exc:
+        assert exc.args == ("fact_missing",)
+    else:
+        raise AssertionError("Expected KeyError for missing fact id")
+
+
+def test_confirm_memory_fact_concurrent_revision_conflicts(tmp_path: Path) -> None:
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with (
+        closing(DeerMem(backend_config=config)) as peer,
+        closing(DeerMem(backend_config={**config, "storage_class": f"{__name__}._PausedFileStorage"})) as writer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        _, fact_id = peer.create_fact("User prefers SQLite", **scope)
+        pending = pool.submit(writer.confirm_fact, fact_id, **scope)
+        try:
+            assert writer._storage.ready.wait(timeout=10)
+            committed = peer.confirm_fact(fact_id, **scope)
+        finally:
+            writer._storage.resume.set()
+        with pytest.raises(MemoryConflictError) as exc:
+            pending.result()
+        assert isinstance(exc.value.__cause__, MemoryFactRevisionConflict)
+        assert peer.reload_memory(**scope) == committed
+        assert committed["facts"][0]["confirmationCount"] == 1
+        assert committed["facts"][0]["content"] == "User prefers SQLite"
+
+
 def test_update_memory_fact_rejects_invalid_confidence() -> None:
     current_memory = _make_memory(
         facts=[
