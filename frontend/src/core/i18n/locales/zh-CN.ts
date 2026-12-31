@@ -1220,6 +1220,16 @@ export const zhCN: Translations = {
 
   // 定时任务
   scheduledTasks: {
+    timePreview: {
+      loading: "正在向服务器核对时间…",
+      failed: "无法向服务器核对时间。",
+      retry: "重试预览",
+      scheduled: "计划执行时间为 {time}",
+      next: "下一次执行时间为 {time}",
+      random: "此计划在保存时随机选择执行时间，例如 {time}。",
+      end: "截止于 {time}",
+      different: "浏览器将同一时刻显示为 {time}。排期以服务器的时区规则为准。",
+    },
     scheduleType: {
       cron: "重复",
       once: "单次",
@@ -1243,6 +1253,8 @@ export const zhCN: Translations = {
       runAt: "运行时间",
       invalidRunAt: "所选时区中不存在这个本地时间，请选择其他时间。",
       timezone: "时区",
+      unsupportedTimezone:
+        "当前浏览器不支持 {tz}。如需编辑或复制单次执行计划或结束时间，请使用支持该时区的浏览器。",
       intervalAmount: "每",
       intervalUnit: "间隔单位",
       intervalUnitSeconds: "秒",
@@ -2157,11 +2169,15 @@ export const zhCN: Translations = {
       reject: "拒绝",
       approveAll: "全部批准",
       rejectAll: "全部拒绝并结束",
+      legacyRecovery:
+        "这条旧版审批的工具调用 ID 缺失或重复。全部拒绝后即可继续对话，以下操作均不会执行。",
       submitDecisions: "提交所选决定",
       reasonLabel: "拒绝理由（可选）",
       reasonPlaceholder: "告诉智能体不应执行这些工具的原因……",
       submitFailed: "审批提交失败。请检查所选决定后重试。",
       submitTimeout: "审批提交超时，已停止本次提交。请检查所选决定后重试。",
+      modeNotAllowed:
+        "所选的工具权限模式已不被允许，请检查工具权限后重新发送。",
       featureDisabled: "工具审批现已关闭，仍可安全地全部拒绝并结束。",
       noPending: "该审批已不再挂起，请重新加载对话后重试。",
     },
@@ -2215,7 +2231,7 @@ export const zhCN: Translations = {
       "暂无 Token 用量。只有模型成功返回且供应商提供 usage_metadata 时才会显示。",
     unavailableShort: "未返回用量",
     collecting: "统计中",
-    note: "顶部总量优先使用后端持久化的线程用量；当当前回复仍在流式返回时，还会叠加可见的进行中用量。每轮和调试用量只来自当前可见消息，可能与平台账单页不完全一致。",
+    note: "顶部总量包含已上报的子代理用量，回复期间会定期刷新，可能晚于任务卡片更新。每轮和调试用量只来自当前可见消息。总量可能与平台账单不完全一致。",
     presets: {
       off: "关闭",
       summary: "总览",

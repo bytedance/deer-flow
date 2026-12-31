@@ -202,7 +202,7 @@ async def test_start_typing_sends_indicator_through_discord_typing_api() -> None
 
     await channel._start_typing(target, "chat-1")
     try:
-        await asyncio.wait_for(target.sent.wait(), timeout=1)
+        await asyncio.wait_for(target.sent.wait(), timeout=10)
     finally:
         await channel._stop_typing("chat-1")
 

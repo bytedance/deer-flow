@@ -201,6 +201,13 @@ class MemoryRunStore(RunStore):
             return None
         return run
 
+    async def find_idempotent_run(self, idempotency_key: str, *, user_id: str | None) -> dict[str, Any] | None:
+        for run_id in self._runs_by_idempotency_key.get(idempotency_key, ()):
+            row = self._runs.get(run_id)
+            if row is not None and row.get("idempotency_key") == idempotency_key and row.get("user_id") == user_id:
+                return copy.deepcopy(row)
+        return None
+
     async def list_changed(
         self,
         *,
@@ -220,6 +227,7 @@ class MemoryRunStore(RunStore):
         *,
         user_id=None,
         limit=100,
+        status: str | None = None,
         before_created_at=None,
         before_run_id=None,
     ):
@@ -235,6 +243,7 @@ class MemoryRunStore(RunStore):
             if (run := self._runs.get(run_id)) is not None
             and run.get("operation_kind", "run") == "run"
             and (user_id is None or run.get("user_id") == user_id)
+            and (status is None or run.get("status") == status)
             and run_is_before_cursor(
                 run.get("created_at"),
                 run["run_id"],

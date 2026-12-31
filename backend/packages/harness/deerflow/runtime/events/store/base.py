@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 
 _AI_MESSAGE_RUN_LOOKUP_PAGE_SIZE = 1000
@@ -39,6 +40,27 @@ class RunEventStoreNotCommittedError(RuntimeError):
     because a store that committed and then lost its acknowledgement would
     otherwise produce duplicate events.
     """
+
+
+class RunEventSequenceExhaustedError(RuntimeError):
+    """Raised when a thread cannot allocate another seq within ``MAX_EVENT_SEQ``.
+
+    Gateways accept seq cursors up to ``MAX_EVENT_SEQ`` on every store, so a
+    store must not hand out a larger seq: a page response carrying that seq
+    would generate a ``next_before_seq`` the follow-up request rejects.
+    """
+
+
+def allocate_event_seq(max_seq: int | None, *, count: int = 1) -> int:
+    """Return the first of ``count`` consecutive seq values after *max_seq*.
+
+    Validates the whole range first so a batch fails before any row is
+    written when the thread would pass ``MAX_EVENT_SEQ``.
+    """
+    first = (max_seq or 0) + 1
+    if first + count - 1 > MAX_EVENT_SEQ:
+        raise RunEventSequenceExhaustedError(f"Thread event sequence range exhausted: allocating {count} event(s) after seq {max_seq or 0} would exceed the maximum seq {MAX_EVENT_SEQ}")
+    return first
 
 
 class RunEventLifecycleRejected(RuntimeError):

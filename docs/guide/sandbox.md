@@ -58,25 +58,30 @@ error even when the referenced sandbox is cached.
 Local workspaces use the dedicated file tools. Switch to an isolated sandbox
 provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
-warning. The Python sandbox catalog also recognizes the 8 built-in short IDs
-(`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`)
-alongside canonical `pkg.mod:Class` paths; however, the standard Docker Compose
-launcher (`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts
-(such as `scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm,
-`lark-cli` sandbox detection, and provisioner startup checks still require full
-`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
-catalog, but is not supported by `make docker-start` yet), so keep full
-`pkg.mod:Class` values in `config.yaml` when using those features. Blank, unknown, or malformed
-`sandbox.use` values — as well as any class path inside the
-`deerflow.sandbox.local` namespace — fail closed and keep Bash disabled. Unregistered external `pkg.mod:Class` providers
-can set a boolean `supports_isolated_bash` class attribute on their
-`SandboxProvider` subclass to declare whether Bash is isolated; because
-capability checks do not import modules on the event loop, this declaration
-takes effect once the provider's module is loaded or the provider is
-initialized (before first load, or without an explicit declaration, unregistered
-providers log a one-time transitional warning and remain temporarily allowed).
-Changing `sandbox.use` requires restarting the Gateway so the active provider
-instance and capability checks remain consistent.
+warning. The sandbox catalog also recognizes the 8 built-in short IDs (`local`,
+`aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`) alongside
+canonical `pkg.mod:Class` paths. Gateway startup, `DeerFlowClient`
+initialization, and unbound `get_sandbox_provider()` validate and bind one
+process-wide sandbox configuration, failing fast on incompatible
+configurations. The standard Docker Compose launcher (`make docker-start` /
+`scripts/sandbox-mode.sh`) recognizes short ID `aio` and both the canonical and
+legacy AIO class paths; `scripts/doctor.py` recognizes those AIO spellings and
+the `local` short ID, and `scripts/dev_multi_instance.py` recognizes the same
+AIO spellings, while the setup wizard writes canonical class paths and treats
+`local` as local. Sandbox
+prewarm and `lark-cli` runtime detection use the catalog descriptors for all
+built-in identifiers. Blank, unknown, or malformed
+`sandbox.use` values — as well as any class path inside the `deerflow.sandbox.local`
+namespace — fail closed and keep Bash disabled. Unregistered external
+`pkg.mod:Class` providers can set a
+boolean `supports_isolated_bash` class attribute on their `SandboxProvider`
+subclass to declare whether Bash is isolated; because capability checks do not
+import modules on the event loop, this declaration takes effect once the
+provider's module is loaded or the provider is initialized (before first load,
+or without an explicit declaration, unregistered providers log a one-time
+transitional warning and remain temporarily allowed). Changing `sandbox.use`
+requires restarting the Gateway so the active provider instance and capability
+checks remain consistent.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
@@ -84,7 +89,9 @@ to a named pipe.
 
 For Docker development and production, service startup follows the configured
 sandbox mode, including when the `sandbox:` header or `use` field has a trailing
-YAML comment. With `AioSandboxProvider`, an omitted `provisioner_url`, an empty
+YAML comment. With an AIO provider (`sandbox.use: aio`,
+`deerflow.community.aio_sandbox:AioSandboxProvider`, or the legacy module
+alias), an omitted `provisioner_url`, an empty
 string (`""` or `''`), or YAML null (`null`, `~`, or a blank value), including
 trailing comments, selects `aio`: `provisioner` is not started and the Docker
 socket overlay is enabled. This grants the gateway host root-equivalent Docker
@@ -182,8 +189,10 @@ reconnection behavior.
 
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
-Managed async AIO runs can opt into bounded sandbox prewarming to overlap startup
-with the first model call. Direct SDK graphs keep lazy acquisition. It defaults off; see the guide and
+Managed async runs on providers whose catalog capability declares
+`supports_prewarm` (currently the built-in `aio` and `vefaas` providers) can opt
+into bounded sandbox prewarming to overlap startup with the first model call.
+Direct SDK graphs keep lazy acquisition. It defaults off; see the guide and
 [sandbox benchmarks](../../backend/scripts/benchmark/sandbox/README.md) before enabling it on a shared host.
 
 Remote directory listings report traversal failures (for example, unreadable
@@ -596,7 +605,11 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
-`write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+`write_file` and `str_replace` reject a standalone elision placeholder as new content. The built-in `str_replace` rejects a placeholder in `new_str` before reading the target file. When read-before-write is enabled, the gate records the refusal as a blocked write so it can elide oversized arguments from later model requests. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+
+For a single `str_replace` edit, use `read_file` on the current version first when read-before-write is enabled. After validating the arguments and path, the built-in tool takes the file lock, reads the file once, checks the read mark, and computes the replacement. If the read mark is missing or stale, read the current version before retrying, even if the old text still matches. The lock serializes writes that share the same sandbox and resolved path in one process. Shell commands, external writers and other processes can still change the file concurrently.
+
+With HarnessGuard syntax blocking enabled, a single edit to a valid Python or JSON file is checked against the complete candidate before writing. Single edits can repair files with existing syntax errors and can clear a JSON file. A single edit can proceed if parsing the original Python or JSON file reaches the parser's recursion limit, or if parsing a Python candidate reaches that limit. If the original JSON passes the syntax check and the candidate reaches the recursion limit, HarnessGuard blocks the edit.
 
 Use one `str_replace` call with `edits` to make several changes to an existing file.
 
@@ -614,7 +627,7 @@ Each anchor must occur exactly once in the original file. Adjacent anchors are a
 
 When read-before-write is enabled, first use `read_file` to inspect the anchors. The tool checks the read mark against the file it opens for editing. Re-read and rebuild the batch if the file changes, including while approval is pending. Approval covers the whole batch. With HarnessGuard syntax blocking enabled, the guard checks the combined result for Python and JSON files whose original syntax is valid. Invalid arguments, a failed read or version check, rejected approval, and failed anchor or syntax checks all stop before writing. A successful batch makes one provider write and follows the provider's existing guarantees for I/O failures and concurrent external writers.
 
-An enabled batch check must match the tool call before it can write. A mismatch stops the batch and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.
+An enabled version or syntax check must match the tool call ID and requested path. A mismatch stops the edit before reading the file and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.
 
 An invalid parameter edit keeps the approval pending so you can correct it in the same card. To delete text, use an empty string for `new_str`. With syntax blocking enabled, a batch that would empty a valid JSON document is blocked. A single replacement can still empty the file.
 

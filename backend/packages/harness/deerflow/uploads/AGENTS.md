@@ -53,6 +53,14 @@ make test-blocking-io
   propagate.
 - **Staging cleanup continues after a scan error**, with a warning. A directory
   that vanished is not an error.
+- **Rejected or cancelled batches reclaim only files that still match the
+  identity recorded at publication.** A later upload that reused the name, and
+  its Markdown companion record, stay in place.
+- **Open the copy-lock sidecar before the first publication and keep that
+  descriptor for rollback.** Cleanup holds the retained descriptor so a parent
+  that cannot create `.upload-copy.lock` after files are visible cannot skip
+  reclaiming the rejected batch. If the sidecar cannot be opened, fail before
+  publishing.
 - **Filesystem work in handlers goes through `utils.file_io.run_file_io`**, which
   keeps the request context.
 - **Scan a heading's closing markers linearly.** Do not run an unanchored

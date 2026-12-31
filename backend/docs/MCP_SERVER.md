@@ -174,8 +174,10 @@ ambiguous deployment tool from that turn. The client pairs deployment
 tools with their published configuration and refreshes a cached graph when
 a selected deployment endpoint changes, even under the same name.
 If a selected deployment server fails discovery, the client can still use
-healthy tools on this turn. It retries missing groups on the next turn
-without rediscovering successful deployment servers. An unselected failure
+healthy tools immediately. Later turns retry only selected missing servers.
+Readers share a retry and recheck installation IDs after waiting. If an edit
+interrupts discovery, only tools with matching configurations and session
+bindings remain available for that turn. An unselected failure
 does not prevent graph reuse. Selected personal connection changes and
 retries after incomplete discovery take effect on the next turn. A successful empty tool
 list and a connection omitted by policy both allow reuse. For privileged
@@ -584,6 +586,19 @@ the task alive and recognize its ID after DeerFlow reconnects. Status and cancel
 must therefore persist its own tasks; multi-instance deployments should
 normally use an independently running HTTP/SSE service.
 
+For deployment servers, DeerFlow saves a destination fingerprint with each
+task. HTTP and SSE use the transport and exact URL. Stdio uses the configured
+command, arguments, working directory and environment, before adding the
+thread workspace. Changing an HTTP credential or a timeout alone preserves
+the binding. Keep the same remote task namespace behind that destination.
+DeerFlow cannot detect a different backend or tenant behind an unchanged URL.
+
+If the destination changes or cannot be verified, polling and cancellation
+mark the local task as failed without contacting the replacement. The original
+remote job may still be running. Before upgrading, finish or cancel outstanding
+deployment tasks created without a destination fingerprint. Personal server
+names and agent credential references already bind their destinations.
+
 A task-enabled server that fails or times out during tool discovery is skipped
 like any other MCP server: its submit tool is absent, other servers keep their
 tools, and the server returns on the next MCP tool reload. After the server
@@ -591,7 +606,8 @@ recovers, an administrator can force that reload with the cache-reset endpoint
 (`POST /api/mcp/cache/reset`, described above) instead of editing the config or
 restarting the Gateway; a config change or restart also reloads it. A server
 that answers discovery without one of its configured raw tools is a
-configuration error instead: no MCP tools load until the names match.
+configuration error. This blocks initial discovery. During a selective
+retry, the embedded client keeps the previously available tools.
 
 For deployment-level HTTP/SSE servers with `task_toolsets`, discovery, ordinary
 tool calls, and background submit/status/cancel calls share the cached access
@@ -719,14 +735,19 @@ token and refresh token in the `mcp_oauth_tokens` table (migration
 - Gateway replicas share one chain. Before refreshing, a replica re-reads the
   row and uses a peer's still-valid access token. Otherwise it claims the
   refresh with a 30-second lease, so only one replica calls the token endpoint
-  and the others wait for its result. The holder renews the lease while the
-  token request runs (HTTP timeouts bound each read, not the whole response)
-  and abandons a request after 120 seconds. No row lock is held during the
-  token request.
-- If the new tokens cannot be stored (the database is briefly unavailable),
-  the process keeps using them, retries storing them every few seconds, and
-  stores them before its next refresh, so nobody falls back to the refresh
-  token it already consumed.
+  and the others wait for its result. The holder renews the lease through
+  the token request and the database write. The request has a 120-second
+  limit and holds no row lock.
+- Cancelling a run that owns the refresh lets the Gateway finish the request
+  and save any rotated tokens before the run exits. The cancelled run never
+  calls the tool. Runs waiting for that refresh can cancel immediately.
+- If the database fails to save the new tokens, the Gateway retries the write
+  once under the same lease. It never repeats the token request for this retry.
+  Each write, lease renewal and release caps PostgreSQL statement time or
+  SQLite lock waits at two seconds, respecting shorter database limits.
+- If both writes fail, the current token manager keeps the new tokens and
+  retries on later calls. If that manager is discarded before it can save
+  them, a later discovery may still need a new refresh token.
 - A stored access token is reused only by processes that request it the same
   way (`extra_token_params` such as `resource`, and the response-field
   settings). After such a change the next request refreshes from the stored

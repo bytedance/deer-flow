@@ -27,7 +27,8 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   `frontend/package.json` pin falls back to Corepack; without Corepack, the
   runner stops before running the mismatched pnpm.
 - **Shell filters stay compatible with GNU and BSD sed**, because macOS ships
-  the BSD tools. `sandbox-mode.sh` uses Bash and awk only.
+  the BSD tools. `sandbox-mode.sh` and `sandbox-image.sh` use Bash, sed and
+  awk only.
 - **Lookups that run before the environment exists use the standard library
   only.** Config detection, label checks and the dotenv helpers run before
   `uv sync`.

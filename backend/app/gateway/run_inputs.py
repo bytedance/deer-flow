@@ -191,7 +191,7 @@ async def _recover_unpublished_input(inputs: RunInputs, thread_id: str, entry: d
     return await inputs.publication_failed(entry["id"], child_id, attempt=attempt, require_unstarted=True)
 
 
-def _worker_input_receipt(item, run_id, request_id, consuming_run=None, cancelled=False):
+def _worker_input_receipt(item, run_id, request_id, consuming_run=None, unconsumed_status="pending"):
     return {
         "id": request_id,
         "target_run_id": run_id,
@@ -199,7 +199,7 @@ def _worker_input_receipt(item, run_id, request_id, consuming_run=None, cancelle
         "mode": "queue",
         "text": item["content"],
         "created_at": item["created_at"],
-        "status": "applied" if consuming_run else "cancelled" if cancelled else "pending",
+        "status": "applied" if consuming_run else unconsumed_status,
         **({"run_id": consuming_run} if consuming_run else {}),
     }
 
@@ -209,17 +209,24 @@ async def list_thread_inputs(thread_id: str, request: Request):
     if user_id is None:
         raise HTTPException(401, "Authentication required")
     from app.gateway.coordination_workers import managed_task
+    from deerflow.persistence.coordination.model import TaskStatus
     from deerflow.persistence.coordination.sql import TaskNotFound
 
     if task_id := await managed_task(request, thread_id):
         try:
-            receipts, active, cancelled = await request.app.state.coordination_workers.repo.input_receipts(user_id, task_id)
+            receipts, active, task_status = await request.app.state.coordination_workers.repo.input_receipts(user_id, task_id)
         except TaskNotFound as exc:
             raise HTTPException(404, "Task not found") from exc
+        if task_status in (TaskStatus.CANCELLING, TaskStatus.CANCELLED):
+            unconsumed_status = "cancelled"
+        elif task_status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
+            unconsumed_status = "pending"
+        else:
+            unconsumed_status = "not_applied"
         items = []
         for item, consuming_run in receipts:
             _, run, key = item["request_id"].split(":", 2)
-            items.append(_worker_input_receipt(item, run, key, consuming_run, cancelled))
+            items.append(_worker_input_receipt(item, run, key, consuming_run, unconsumed_status))
         return {"items": items, "active_run_id": active}
     store = _store(request)
     rows = await store.list_input_runs(thread_id, user_id=user_id)
