@@ -26,6 +26,17 @@ describe("getStreamErrorToastMessage", () => {
     ).toBe(enUS.conversation.sandboxBusy);
   });
 
+  it("explains a rejected approval mode instead of showing the response body", () => {
+    const error = Object.assign(
+      new Error('HTTP 422: {"detail":{"code":"invalid_approval_mode"}}'),
+      { status: 422 },
+    );
+
+    expect(getStreamErrorToastMessage(error, enUS)).toBe(
+      enUS.humanInput.approval.modeNotAllowed,
+    );
+  });
+
   it("keeps other run errors' messages", () => {
     const error = new Error("boom");
     error.name = "RuntimeError";
