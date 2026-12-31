@@ -287,16 +287,16 @@ def _resolve_new_final_assistant_replies(
             normalized_update.append(msg)
             update_copies.append(msg)
 
-    if not new_final_ids:
-        return normalized_update, []
-
     if is_overwrite:
         merged = update_copies
     else:
-        try:
-            merged = list(add_messages(incoming_copies, update_copies))
-        except Exception:
-            merged = [*incoming_copies, *update_copies]
+        # Let reducer validation failures (e.g. RemoveMessage targeting a missing
+        # ID or unconvertible message items) propagate to the isolation boundary
+        # so the invalid update is skipped before anything is journaled.
+        merged = list(add_messages(incoming_copies, update_copies))
+
+    if not new_final_ids:
+        return normalized_update, []
 
     if not merged:
         return normalized_update, []
@@ -681,19 +681,19 @@ class IsolatedMiddleware(AgentMiddleware):
         degradation for a failed observation is applying no state update."""
         try:
             result = getattr(self._inner, hook)(state, runtime)
+            return self._normalize_lifecycle_result(hook, result, state, runtime)
         except GraphBubbleUp:
             raise
         except Exception as exc:
             self._report(hook, exc)
             return None
-        return self._normalize_lifecycle_result(hook, result, state, runtime)
 
     async def _invoke_lifecycle_async(self, hook: str, state: Any, runtime: Any) -> Any:
         try:
             result = await getattr(self._inner, hook)(state, runtime)
+            return self._normalize_lifecycle_result(hook, result, state, runtime)
         except GraphBubbleUp:
             raise
         except Exception as exc:
             self._report(hook, exc)
             return None
-        return self._normalize_lifecycle_result(hook, result, state, runtime)

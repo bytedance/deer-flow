@@ -2461,3 +2461,176 @@ def test_pre_model_early_end_journals_prompt_and_explicit_reply_once_with_dedup(
         assert journal4.get_completion_data()["last_ai_message"] == "Early steered reply"
 
     asyncio.run(_run())
+
+
+def test_create_agent_skips_invalid_early_end_message_update_without_journaling():
+    """When add_messages rejects an early-end update (e.g. RemoveMessage for a
+    missing ID or an unconvertible item), IsolatedMiddleware must fail open with
+    a diagnostic instead of journaling a phantom reply or crashing the graph."""
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import hook_config
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
+
+    from deerflow.extensions.loader import Diagnostic
+    from deerflow.runtime.events.store import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
+
+    async def _run() -> None:
+        # 1) Async abefore_model returning RemoveMessage(missing) + AIMessage("Early answer")
+        diags1: list[Diagnostic] = []
+        cleanup_calls1 = 0
+        model1 = GenericFakeChatModel(messages=iter([AIMessage(id="ai-model-1", content="Normal model answer")]))
+        store1 = MemoryRunEventStore()
+        human1 = HumanMessage(id="h-invalid-1", content="Hello")
+        journal1 = RunJournal("run-inv-1", "thread-inv-1", store1, admitted_messages=[human1], flush_threshold=100)
+
+        class _InvalidRemoveExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": [RemoveMessage(id="already-removed"), AIMessage(content="Early answer")],
+                }
+
+        class _CleanupTracker(AgentMiddleware):
+            async def aafter_agent(self, state, runtime):
+                nonlocal cleanup_calls1
+                cleanup_calls1 += 1
+                return None
+
+        agent1 = create_agent(
+            model=model1,
+            tools=[],
+            middleware=[IsolatedMiddleware(_InvalidRemoveExt(), "ext:invalid-remove", diags1.append), _CleanupTracker()],
+        )
+        out1 = await agent1.ainvoke(
+            {"messages": [human1]},
+            config={"callbacks": [journal1]},
+            context={"__run_journal": journal1},
+        )
+        await journal1.flush()
+
+        assert cleanup_calls1 == 1
+        assert len(diags1) == 1
+        assert diags1[0].level == "error"
+        assert "already-removed" in diags1[0].message
+        assert out1["messages"][-1].content == "Normal model answer"
+        assert all(getattr(m, "content", None) != "Early answer" for m in out1["messages"])
+
+        rows1 = await store1.list_messages("thread-inv-1", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows1] == [
+            ("llm.human.input", "Hello"),
+            ("llm.ai.response", "Normal model answer"),
+        ]
+        assert journal1.get_completion_data()["message_count"] == 2
+        assert journal1.get_completion_data()["last_ai_message"] == "Normal model answer"
+
+        # 2) Sync before_model returning RemoveMessage(missing) with no AIMessage
+        diags2: list[Diagnostic] = []
+        model2 = GenericFakeChatModel(messages=iter([AIMessage(id="ai-model-2", content="Sync fallback model answer")]))
+        store2 = MemoryRunEventStore()
+        human2 = HumanMessage(id="h-invalid-2", content="Sync hello")
+        journal2 = RunJournal("run-inv-2", "thread-inv-2", store2, admitted_messages=[human2], flush_threshold=100)
+
+        class _SyncInvalidRemoveExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            def before_model(self, state, runtime):
+                return {"jump_to": "end", "messages": [RemoveMessage(id="already-removed")]}
+
+        agent2 = create_agent(
+            model=model2,
+            tools=[],
+            middleware=[IsolatedMiddleware(_SyncInvalidRemoveExt(), "ext:sync-invalid-remove", diags2.append)],
+        )
+        out2 = await agent2.ainvoke(
+            {"messages": [human2]},
+            config={"callbacks": [journal2]},
+            context={"__run_journal": journal2},
+        )
+        await journal2.flush()
+
+        assert len(diags2) == 1
+        assert diags2[0].level == "error"
+        assert "already-removed" in diags2[0].message
+        assert out2["messages"][-1].content == "Sync fallback model answer"
+        rows2 = await store2.list_messages("thread-inv-2", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows2] == [
+            ("llm.human.input", "Sync hello"),
+            ("llm.ai.response", "Sync fallback model answer"),
+        ]
+        assert journal2.get_completion_data()["message_count"] == 2
+        assert journal2.get_completion_data()["last_ai_message"] == "Sync fallback model answer"
+
+        # 3) Unconvertible message item alongside an explicit reply -> skipped, not journaled
+        diags3: list[Diagnostic] = []
+        model3 = GenericFakeChatModel(messages=iter([AIMessage(id="ai-model-3", content="Unconvertible fallback answer")]))
+        store3 = MemoryRunEventStore()
+        human3 = HumanMessage(id="h-invalid-3", content="Bad item hello")
+        journal3 = RunJournal("run-inv-3", "thread-inv-3", store3, admitted_messages=[human3], flush_threshold=100)
+
+        class _InvalidItemExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {"jump_to": "end", "messages": [123, AIMessage(content="Bad item reply")]}
+
+        agent3 = create_agent(
+            model=model3,
+            tools=[],
+            middleware=[IsolatedMiddleware(_InvalidItemExt(), "ext:invalid-item", diags3.append)],
+        )
+        out3 = await agent3.ainvoke(
+            {"messages": [human3]},
+            config={"callbacks": [journal3]},
+            context={"__run_journal": journal3},
+        )
+        await journal3.flush()
+
+        assert len(diags3) == 1
+        assert diags3[0].level == "error"
+        assert out3["messages"][-1].content == "Unconvertible fallback answer"
+        rows3 = await store3.list_messages("thread-inv-3", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows3] == [
+            ("llm.human.input", "Bad item hello"),
+            ("llm.ai.response", "Unconvertible fallback answer"),
+        ]
+        assert journal3.get_completion_data()["last_ai_message"] == "Unconvertible fallback answer"
+
+        # 4) Positive control: RemoveMessage targeting an existing ID succeeds and journals the surviving reply
+        diags4: list[Diagnostic] = []
+        model4 = GenericFakeChatModel(messages=iter([AIMessage(content="MUST NOT RUN")]))
+        store4 = MemoryRunEventStore()
+        human4 = HumanMessage(id="h-valid-4", content="Replaceable hello")
+        journal4 = RunJournal("run-inv-4", "thread-inv-4", store4, admitted_messages=[human4], flush_threshold=100)
+
+        class _ValidRemoveExt(AgentMiddleware):
+            @hook_config(can_jump_to=["end"])
+            async def abefore_model(self, state, runtime):
+                return {
+                    "jump_to": "end",
+                    "messages": [RemoveMessage(id="h-valid-4"), AIMessage(content="Valid removal early answer")],
+                }
+
+        agent4 = create_agent(
+            model=model4,
+            tools=[],
+            middleware=[IsolatedMiddleware(_ValidRemoveExt(), "ext:valid-remove", diags4.append)],
+        )
+        out4 = await agent4.ainvoke(
+            {"messages": [human4]},
+            config={"callbacks": [journal4]},
+            context={"__run_journal": journal4},
+        )
+        await journal4.flush()
+
+        assert diags4 == []
+        assert [m.content for m in out4["messages"]] == ["Valid removal early answer"]
+        rows4 = await store4.list_messages("thread-inv-4", user_id=None)
+        assert [(r["event_type"], r["content"]["content"]) for r in rows4] == [
+            ("llm.human.input", "Replaceable hello"),
+            ("llm.ai.response", "Valid removal early answer"),
+        ]
+        assert journal4.get_completion_data()["message_count"] == 2
+        assert journal4.get_completion_data()["last_ai_message"] == "Valid removal early answer"
+
+    asyncio.run(_run())
