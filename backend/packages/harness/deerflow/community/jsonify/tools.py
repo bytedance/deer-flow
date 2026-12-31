@@ -163,6 +163,9 @@ async def _read_rows(settings: _JsonifySettings, args: _RowsArgs) -> dict[str, A
                 break
             # Stop on an empty page or a cursor that does not advance, so a misbehaving endpoint cannot spin the loop.
             if not has_more or not page_rows or not isinstance(next_offset, int) or next_offset <= offset:
+                # Rows remain unreturned when the endpoint says has_more but
+                # paging cannot continue; report that instead of completeness.
+                truncated = truncated or has_more
                 break
             offset = next_offset
 
