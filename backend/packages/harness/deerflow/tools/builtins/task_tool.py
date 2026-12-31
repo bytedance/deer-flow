@@ -1434,10 +1434,12 @@ async def _delegate_task(
                     error=error,
                 )
 
-            # Log status changes for debugging
-            if result.status != last_status:
-                logger.info(f"[trace={trace_id}] Task {tool_call_id} execution {execution_id} status: {result.status.value}")
-                last_status = result.status
+            # The worker publishes terminal status after its final messages and usage.
+            # Only act on a status observed before reading that payload.
+            observed_status = result.status
+            if observed_status != last_status:
+                logger.info(f"[trace={trace_id}] Task {tool_call_id} execution {execution_id} status: {observed_status.value}")
+                last_status = observed_status
 
             # The collector publishes cumulative records. Reuse one snapshot for
             # both live progress and the terminal event so the frontend can
@@ -1466,8 +1468,7 @@ async def _delegate_task(
                     logger.info(f"[trace={trace_id}] Task {tool_call_id} sent message #{i + 1}/{current_message_count}")
                 last_message_count = current_message_count
 
-            # Check if task completed, failed, or timed out
-            if result.status == SubagentStatus.COMPLETED:
+            if observed_status == SubagentStatus.COMPLETED:
                 _report_subagent_usage(runtime, result)
                 await aemit_custom_event(
                     {
@@ -1525,7 +1526,7 @@ async def _delegate_task(
                     acceptance_verdict=acceptance_verdict,
                     knowledge_sources=getattr(result, "knowledge_sources", None),
                 )
-            elif result.status == SubagentStatus.FAILED:
+            elif observed_status == SubagentStatus.FAILED:
                 _report_subagent_usage(runtime, result)
                 await aemit_custom_event(
                     {
@@ -1552,7 +1553,7 @@ async def _delegate_task(
                     tool_receipts=getattr(result, "tool_receipts", None),
                     source_messages=getattr(result, "ai_messages", None),
                 )
-            elif result.status == SubagentStatus.CANCELLED:
+            elif observed_status == SubagentStatus.CANCELLED:
                 _report_subagent_usage(runtime, result)
                 await aemit_custom_event(
                     {
@@ -1575,7 +1576,7 @@ async def _delegate_task(
                     tool_receipts=getattr(result, "tool_receipts", None),
                     source_messages=getattr(result, "ai_messages", None),
                 )
-            elif result.status == SubagentStatus.TIMED_OUT:
+            elif observed_status == SubagentStatus.TIMED_OUT:
                 _report_subagent_usage(runtime, result)
                 await aemit_custom_event(
                     {
@@ -1605,6 +1606,11 @@ async def _delegate_task(
                     tool_receipts=getattr(result, "tool_receipts", None),
                     source_messages=getattr(result, "ai_messages", None),
                 )
+
+            # A progress callback can yield while the worker finishes. Drain any
+            # remaining messages and refresh usage without waiting another poll.
+            if result.status != observed_status:
+                continue
 
             # Still running, wait before next poll
             await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)

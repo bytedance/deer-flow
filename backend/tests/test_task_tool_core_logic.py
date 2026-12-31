@@ -1433,6 +1433,8 @@ async def test_task_events_keep_the_dispatch_message_when_a_run_reuses_call_id(m
 
 
 def test_task_tool_emits_cumulative_usage_on_running_event(monkeypatch):
+    from deerflow.subagents.executor import SubagentResult, SubagentStatus
+
     config = _make_subagent_config()
     runtime = _make_runtime()
     events = []
@@ -1445,35 +1447,34 @@ def test_task_tool_emits_cumulative_usage_on_running_event(monkeypatch):
             "total_tokens": 120,
         }
     ]
-    responses = iter(
-        [
-            _make_result(
-                FakeSubagentStatus.RUNNING,
-                ai_messages=[{"id": "m1", "content": "researching"}],
-                token_usage_records=usage_records,
-            ),
-            _make_result(
-                FakeSubagentStatus.COMPLETED,
-                result="done",
-                token_usage_records=usage_records,
-            ),
-        ]
-    )
+    first = {"id": "m1", "content": "researching"}
+    result = SubagentResult(task_id="tc-live-usage", trace_id="trace-1", status=SubagentStatus.RUNNING, ai_messages=[first], token_usage_records=usage_records)
 
-    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    def writer(event):
+        events.append(event)
+        if event["type"] == "task_running" and event["message_index"] == 1:
+            # Finish on the same holder while the poller is emitting the first message.
+            final_usage = {"source_run_id": "subagent-call-2", "input_tokens": 30, "output_tokens": 10, "total_tokens": 40}
+            assert result.try_set_terminal(
+                SubagentStatus.COMPLETED,
+                result="done",
+                ai_messages=[first, {"id": "m2", "content": "done"}],
+                token_usage_records=[*usage_records, final_usage],
+            )
+
     monkeypatch.setattr(
         task_tool_module,
         "SubagentExecutor",
         type("DummyExecutor", (), {"__init__": lambda self, **kwargs: None, "execute_async": lambda self, prompt, task_id=None: task_id}),
     )
     monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
-    monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _: next(responses))
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
+    monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _: result)
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: writer)
     monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
     monkeypatch.setattr(task_tool_module, "_report_subagent_usage", lambda *_: None)
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
 
-    _run_task_tool(
+    output = _run_task_tool(
         runtime=runtime,
         description="research",
         prompt="find facts",
@@ -1481,13 +1482,14 @@ def test_task_tool_emits_cumulative_usage_on_running_event(monkeypatch):
         tool_call_id="tc-live-usage",
     )
 
-    running = next(event for event in events if event["type"] == "task_running")
-    assert running["usage"] == {
-        "input_tokens": 100,
-        "output_tokens": 20,
-        "total_tokens": 120,
-    }
+    assert [event["type"] for event in events] == ["task_started", "task_running", "task_running", "task_completed"]
+    _, running, last, completed = events
+    assert [running["message"]["id"], last["message"]["id"]] == ["m1", "m2"]
+    assert running["usage"] == {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
     assert running["model_name"] == "ark-model"
+    expected = {"input_tokens": 130, "output_tokens": 30, "total_tokens": 160}
+    assert last["usage"] == completed["usage"] == expected
+    assert _task_tool_message(output).additional_kwargs[SUBAGENT_TOKEN_USAGE_KEY] == expected
 
 
 @pytest.mark.parametrize("context_mode", [None, "isolated", "snapshot"])
