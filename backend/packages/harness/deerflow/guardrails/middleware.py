@@ -24,6 +24,18 @@ logger = logging.getLogger(__name__)
 _REASON_MESSAGE_LIMIT = 500
 
 
+def _validated_decision(decision: object, *, method_name: str) -> GuardrailDecision:
+    """Reject a verdict that is not a ``GuardrailDecision`` with a real ``bool`` allow.
+
+    ``GuardrailDecision`` is a plain dataclass, so a custom or remote provider can
+    return ``GuardrailDecision(allow="false")`` or a non-decision object; a truthy
+    non-bool would otherwise be read as an allow and bypass ``fail_closed``.
+    """
+    if not isinstance(decision, GuardrailDecision) or type(decision.allow) is not bool:
+        raise TypeError(f"GuardrailProvider.{method_name} must return GuardrailDecision with a bool allow")
+    return decision
+
+
 class GuardrailMiddleware(AgentMiddleware[AgentState]):
     """Evaluate tool calls against a GuardrailProvider before execution.
 
@@ -189,7 +201,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         context = self._resolve_context(request)
         gr = self._build_request(request, context)
         try:
-            decision = self.provider.evaluate(gr)
+            decision = _validated_decision(self.provider.evaluate(gr), method_name="evaluate")
         except GraphBubbleUp:
             # Preserve LangGraph control-flow signals (interrupt/pause/resume).
             raise
@@ -239,7 +251,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         context = self._resolve_context(request)
         gr = self._build_request(request, context)
         try:
-            decision = await self.provider.aevaluate(gr)
+            decision = _validated_decision(await self.provider.aevaluate(gr), method_name="aevaluate")
         except GraphBubbleUp:
             # Preserve LangGraph control-flow signals (interrupt/pause/resume).
             raise
