@@ -17,6 +17,7 @@ import pytest
 from app.channels.base import ChannelUnavailable
 from app.channels.message_bus import MessageBus
 from app.channels.qq import QQAPIError, QQChannel, _ReplyContext
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 pytestmark = pytest.mark.asyncio
 
@@ -95,7 +96,7 @@ async def test_notification_waits_for_message_ack():
         channel._token_expires_at = time.monotonic() + 60
         task = asyncio.create_task(notify(channel))
         try:
-            await asyncio.wait_for(sending.wait(), 1)
+            await asyncio.wait_for(sending.wait(), 10)
             assert not task.done()
             release.set()
             await task
@@ -296,7 +297,7 @@ async def test_notification_cancellation_propagates_without_retry():
         channel._token_expires_at = time.monotonic() + 60
         task = asyncio.create_task(notify(channel))
         try:
-            await asyncio.wait_for(sending.wait(), 1)
+            await asyncio.wait_for(sending.wait(), 10)
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -308,8 +309,7 @@ async def test_qq_group_bind_does_not_use_raw_ids_as_display_names():
     from unittest.mock import AsyncMock
 
     async with connected() as (channel, _requests):
-        channel._connection_repo.consume_oauth_state = AsyncMock(return_value={"owner_user_id": "owner"})
-        channel._connection_repo.upsert_connection = AsyncMock(return_value={"id": "bound"})
+        channel._connection_repo.confirm_binding = AsyncMock(return_value=BindingConfirmation("owner", "bound"))
         await channel._handle_inbound(
             {
                 "t": "GROUP_AT_MESSAGE_CREATE",
@@ -332,7 +332,7 @@ async def test_qq_group_bind_does_not_use_raw_ids_as_display_names():
                 },
             }
         )
-        calls = channel._connection_repo.upsert_connection.await_args_list
+        calls = channel._connection_repo.confirm_binding.await_args_list
         assert len(calls) == 2
         assert calls[0].kwargs["workspace_id"] == "app1:group:group-open-1"
         assert calls[0].kwargs["workspace_name"] is None

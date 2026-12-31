@@ -44,17 +44,23 @@ logger = logging.getLogger(__name__)
 # TodoMiddleware prompts (minimal SDK version)
 # ---------------------------------------------------------------------------
 
-_TODO_SYSTEM_PROMPT = """
+_TODO_SYSTEM_PROMPT = (
+    """
 <todo_list_system>
 You have access to the `write_todos` tool to help you manage and track complex multi-step objectives.
 
 **CRITICAL RULES:**
-- Mark todos as completed IMMEDIATELY after finishing each step - do NOT batch completions
-- Keep EXACTLY ONE task as `in_progress` at any time (unless tasks can run in parallel)
-- Update the todo list in REAL-TIME as you work - this gives users visibility into your progress
+- Update todos at meaningful milestones and group related changes when practical
+- Mark `completed` only after a task is fully finished and verified
+- Use `in_progress` only while actively working; use `blocked` or `waiting` when work cannot continue in this run
 - DO NOT use this tool for simple tasks (< 3 steps) - just complete them directly
-</todo_list_system>
+
 """
+    "Task states: `pending` (not started), `in_progress` (active), `blocked` (blocked by a dependency or error), "
+    "`waiting` (waiting for the user or an external resource), and `completed` (fully finished and verified). "
+    "Keep `completed` truthful; blocked or waiting tasks may remain when the run ends.\n"
+    "</todo_list_system>\n"
+)
 
 _TODO_TOOL_DESCRIPTION = "Use this tool to create and manage a structured task list for complex work sessions.  Only use for complex tasks (3+ steps)."
 
@@ -230,11 +236,12 @@ def _assemble_from_features(
       12.  LoopDetectionMiddleware (loop_detection feature)
       13.  TokenBudgetMiddleware (token_budget feature)
       13a. ModelContentCompatibilityMiddleware (always)
+      13b. SubagentLimitWrapUpMiddleware (subagent feature)
       14.  ClarificationMiddleware (always last)
 
     Two-phase ordering:
       1. Built-in chain — fixed sequential append.
-      2. Extra middleware — inserted via @Next/@Prev.
+      2. Extra middleware — inserted via @Next/@Prev, always before 13b and 14.
 
     Each feature value is handled as:
       - ``False``: skip
@@ -448,7 +455,10 @@ def _assemble_from_features(
     # middlewares, and the always-last ClarificationMiddleware.
     from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
 
-    chain.append(ModelContentCompatibilityMiddleware())
+    # The factory has no model capability profile. The vision feature already
+    # sends images to the model in a user message, so it declares a model that
+    # accepts them; without it the capability is unknown.
+    chain.append(ModelContentCompatibilityMiddleware(supports_vision=True if feat.vision is not False else None))
 
     # --- [14] Clarification (always last among built-ins) ---
     chain.append(ClarificationMiddleware())
@@ -462,6 +472,15 @@ def _assemble_from_features(
         clar_idx = next(i for i, m in enumerate(chain) if isinstance(m, ClarificationMiddleware))
         if clar_idx != len(chain) - 1:
             chain.append(chain.pop(clar_idx))
+
+    # --- [13b] SubagentLimitWrapUp ---
+    # after_agent runs in reverse order: continue before any cleanup hook
+    # executes, including those of extra_middleware. Hence inserted after them.
+    if feat.subagent is not False:
+        from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware, SubagentLimitWrapUpMiddleware
+
+        if any(isinstance(m, SubagentLimitMiddleware) for m in chain):
+            chain.insert(len(chain) - 1, SubagentLimitWrapUpMiddleware())
 
     return chain, extra_tools
 
@@ -545,3 +564,18 @@ def _insert_extra(chain: list[AgentMiddleware], extras: list[AgentMiddleware]) -
                 raise ValueError(f"Circular dependency among extra middlewares: {', '.join(t.__name__ for t in circular)}")
             raise ValueError(f"Cannot resolve positions for {', '.join(names)} — anchors {', '.join(a.__name__ for _, _, a in remaining)} not found in chain")
         pending = remaining
+
+
+def coordination_task_tools(*, subagent_enabled: bool, context, thread_id) -> tuple:
+    """The lead graph pins this capability before authorizing its tool set."""
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow.coordination_runtime import is_coordination_task_runtime_available, is_coordination_worker_context
+
+    if not subagent_enabled or not context or context.get(AGENT_RUNS_CONTEXT_KEY) is None or context.get("is_subagent"):
+        return ()
+    if not isinstance(thread_id, str) or is_coordination_worker_context(context) or not is_coordination_task_runtime_available():
+        return ()
+    from deerflow.tools.builtins.background_task_tool import COORDINATION_TASK_TOOLS
+
+    return COORDINATION_TASK_TOOLS

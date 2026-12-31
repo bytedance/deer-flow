@@ -1,8 +1,7 @@
-import { redirect } from "next/navigation";
 import { type ReactNode } from "react";
 
 import { GatewayOfflineFallback } from "@/components/workspace/gateway-offline-fallback";
-import { AuthDisabledContext, AuthProvider } from "@/core/auth/AuthProvider";
+import { AuthDisabledProvider, AuthProvider } from "@/core/auth/AuthProvider";
 import { getServerSideUser } from "@/core/auth/server";
 import { assertNever } from "@/core/auth/types";
 import { I18nProvider } from "@/core/i18n/context";
@@ -22,9 +21,12 @@ export default async function AuthLayout({
 
   switch (result.tag) {
     case "authenticated":
-      redirect("/workspace");
+    // Signed-in sessions render the page instead of redirecting here. Layouts
+    // cannot read searchParams, so a redirect from this layout would always
+    // drop `next`, and the post-SSO /auth/callback?next=… arrives with the
+    // fresh session cookie. Each page sends a signed-in user on: login and
+    // the callback to the validated `next`, setup to the workspace.
     case "needs_setup":
-      // Allow access to setup page
       content = (
         <AuthProvider initialUser={result.user}>{children}</AuthProvider>
       );
@@ -42,9 +44,7 @@ export default async function AuthLayout({
       // unconditional redirect to the same login URL would loop.
       content = (
         <AuthProvider initialUser={null}>
-          <AuthDisabledContext.Provider value={true}>
-            {children}
-          </AuthDisabledContext.Provider>
+          <AuthDisabledProvider>{children}</AuthDisabledProvider>
         </AuthProvider>
       );
       break;

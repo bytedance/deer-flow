@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from sqlalchemy import JSON, BigInteger, DateTime, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from deerflow.persistence.base import Base
@@ -26,6 +26,7 @@ class ScheduledTaskRow(Base):
     standing_notes: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     context_mode: Mapped[str] = mapped_column(String(32), default="fresh_thread_per_run")
     assistant_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    subagent_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     title: Mapped[str] = mapped_column(String(255))
     prompt: Mapped[str] = mapped_column(Text)
     schedule_type: Mapped[str] = mapped_column(String(16))
@@ -34,6 +35,10 @@ class ScheduledTaskRow(Base):
     status: Mapped[str] = mapped_column(String(16), default="enabled", index=True)
     overlap_policy: Mapped[str] = mapped_column(String(16), default="enqueue")
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    # Keep the original offset with the local cron occurrence. Both databases
+    # lose that offset when storing an instant in a timestamp column.
+    # When a limit clears next_run_at, only the first eligible date remains.
+    cron_cursor_local: Mapped[str | None] = mapped_column(String(40), nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

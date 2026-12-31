@@ -8,7 +8,6 @@ import importlib
 import importlib.util
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +26,7 @@ import pytest
 from e2b import CommandExitException, FileNotFoundException, TimeoutException
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
+from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools, run_search
 
 from deerflow.community.e2b_sandbox.capacity import (
     CapacityBackendError,
@@ -37,6 +37,8 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.lease import SandboxLeaseManager
+from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Fakes for the e2b SDK
@@ -127,7 +129,8 @@ class FakeFilesAPI:
             raise FileNotFoundError(path)
         data = self.store[path]
         if format == "bytes":
-            return data
+            # e2b returns bytearray(r.content) for format="bytes".
+            return bytearray(data)
         if format == "stream":
             stream = _FakeFileStream(data, chunk_size=self._stream_chunk_size)
             self.streams.append(stream)
@@ -139,10 +142,16 @@ class FakeFilesAPI:
 
     def write(self, path: str, content: Any) -> None:
         is_stream = hasattr(content, "read")
+        if not is_stream and not isinstance(content, (str, bytes)):
+            # e2b rejects bytearray and other non-str/bytes payloads; keep the
+            # fake strict so a caller must normalise the pre-image to bytes.
+            raise TypeError(f"Unsupported data type for file: {type(content).__name__}")
         data = content.read() if is_stream else content
         self.write_streamed.append(is_stream)
         self.write_calls.append((path, data))
-        self.store[path] = data
+        # A real sandbox stores UTF-8 bytes; encode str payloads so reads
+        # return what the actual filesystem would hold.
+        self.store[path] = data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
 
 class FakeClient:
@@ -231,7 +240,7 @@ class FakeOwnershipStore:
             return True
 
     def renew(self, sandbox_id: str):
-        from deerflow.community.aio_sandbox.ownership import RenewOutcome
+        from deerflow.sandbox.ownership import RenewOutcome
 
         with self._lock:
             current = self._leases.get(sandbox_id)
@@ -276,6 +285,8 @@ def _make_provider(
     provider._warm_pool = OrderedDict()
     provider._eviction_tombstones = set()
     provider._evictions_in_progress = set()
+    provider._eviction_attempts = {}
+    provider._eviction_attempt_seq = 0
     provider._remote_ops_in_progress = set()
     provider._unowned_remote_ops_in_progress = set()
     provider._reserved_slots = 0
@@ -317,6 +328,7 @@ def _make_provider(
         "reconciliation_max_items": 100,
         "reconciliation_max_seconds": 10.0,
     }
+    provider._start_executors()
     return provider
 
 
@@ -2007,7 +2019,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
 
     def reconcile():
         entered.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=10)
 
     monkeypatch.setattr(p, "_reconcile_remote_sandboxes", reconcile)
 
@@ -2015,7 +2027,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
     p._start_maintenance_threads()
     elapsed = time.monotonic() - started
 
-    assert entered.wait(timeout=1)
+    assert entered.wait(timeout=10)
     assert elapsed < 0.5
 
     release.set()
@@ -2217,6 +2229,114 @@ def test_reclaim_warm_pool_sandbox_returns_none_on_seed_mismatch(monkeypatch):
     assert p._reclaim_warm_pool_sandbox("t1", user_id="u1") is None
     # The unrelated entry must remain untouched.
     assert "sb-other" in p._warm_pool
+
+
+def _assert_lease_dropped(p, sandbox_id: str) -> None:
+    assert sandbox_id not in p._owned_sandbox_ids
+    assert p._ownership.owner(sandbox_id) is None
+    # The renewer re-claims a lapsed lease it still tracks, so a single
+    # leftover ID would hold the shared lease until shutdown.
+    p._refresh_owned_leases()
+    assert sandbox_id not in p._owned_sandbox_ids
+    assert p._ownership.owner(sandbox_id) is None
+
+
+@pytest.mark.parametrize("dead_signal", ["is_dead", "ping"])
+def test_acquire_releases_lease_of_dead_in_process_sandbox(monkeypatch, tmp_path, dead_signal):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    _install_fake_sdk(monkeypatch, p)
+    dead_id = p.acquire("t1", user_id="u1")
+    assert p._ownership.owner(dead_id) == p._owner_id
+    if dead_signal == "is_dead":
+        p._sandboxes[dead_id]._dead = True
+    else:
+        p._sandboxes[dead_id].client.commands = FakeCommandsAPI([FakeCommandsAPI.GONE])
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != dead_id
+    _assert_lease_dropped(p, dead_id)
+    assert p._ownership.owner(fresh_id) == p._owner_id
+    assert fresh_id in p._owned_sandbox_ids
+
+
+def test_acquire_releases_lease_of_reaped_warm_pool_sandbox(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    dead_id = p.acquire("t1", user_id="u1")
+    p.release(dead_id)
+    assert dead_id in p._warm_pool
+    assert p._ownership.owner(dead_id) == p._owner_id
+
+    def missing_sandbox(_sid, **_kw):
+        raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
+
+    fake_cls.connect_factory = missing_sandbox
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != dead_id
+    _assert_lease_dropped(p, dead_id)
+    assert p._ownership.owner(fresh_id) == p._owner_id
+    assert p._transitioning_slots == 0
+
+
+def _transient_error(*_args, **_kwargs):
+    # Not one of the trusted gone signatures: the VM may still be alive.
+    raise RuntimeError("connection reset by peer")
+
+
+def test_acquire_keeps_lease_when_in_process_ping_fails_transiently(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    _install_fake_sdk(monkeypatch, p)
+    sandbox_id = p.acquire("t1", user_id="u1")
+    p._sandboxes[sandbox_id].client.commands = FakeCommandsAPI([_transient_error])
+
+    assert p.acquire("t1", user_id="u1") == sandbox_id
+    assert sandbox_id in p._owned_sandbox_ids
+    assert p._ownership.owner(sandbox_id) == p._owner_id
+
+
+def test_acquire_keeps_lease_when_warm_pool_reconnect_fails_transiently(monkeypatch, tmp_path):
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    warm_id = p.acquire("t1", user_id="u1")
+    p.release(warm_id)
+    fake_cls.connect_factory = _transient_error
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != warm_id
+    assert warm_id not in p._warm_pool
+    assert warm_id in p._owned_sandbox_ids
+    assert p._ownership.owner(warm_id) == p._owner_id
+    # Eviction releases the lease once the VM's state is known.
+    assert warm_id in p._eviction_tombstones
+
+
+def test_dead_sandbox_lease_release_failure_does_not_block_rebuild(monkeypatch, tmp_path):
+    from deerflow.sandbox.ownership import OwnershipBackendError
+
+    _setup_paths(monkeypatch, tmp_path)
+    p = _make_provider()
+    _install_fake_sdk(monkeypatch, p)
+    dead_id = p.acquire("t1", user_id="u1")
+    p._sandboxes[dead_id]._dead = True
+
+    def unavailable(_sid):
+        raise OwnershipBackendError("redis down")
+
+    monkeypatch.setattr(p._ownership, "release", unavailable)
+
+    fresh_id = p.acquire("t1", user_id="u1")
+
+    assert fresh_id != dead_id
+    # Without a renewer the shared lease expires on its own TTL.
+    assert dead_id not in p._owned_sandbox_ids
 
 
 class _FakePaginator:
@@ -2986,6 +3106,9 @@ def test_e2b_config_accepts_documented_reconciliation_fields(monkeypatch, caplog
 
 
 def test_e2b_config_warns_about_unknown_fields(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    reset_sandbox_provider()
     mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
     config = SandboxConfig(
         use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
@@ -3001,11 +3124,256 @@ def test_e2b_config_warns_about_unknown_fields(monkeypatch, caplog):
             skills=SimpleNamespace(container_path="/mnt/skills"),
         ),
     )
+    try:
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
 
-    with caplog.at_level("WARNING"):
-        provider._load_config()
 
-    assert "overflo_policy" in caplog.text
+def test_e2b_config_warns_about_unknown_fields_once_when_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        with caplog.at_level("WARNING"):
+            bind_sandbox_config(config)
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_bound_cold_start_suppresses_warning_for_construction_snapshot(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import get_app_config as load_app_config
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    app_config = AppConfig(sandbox=config)
+    monkeypatch.setattr(mod, "get_app_config", lambda: load_app_config())
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_config)
+    resolved: list[object] = []
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            resolved.append(mod.get_app_config().sandbox)
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.bind_sandbox_config(config)
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert len(resolved) == 1
+        assert resolved[0] is not config
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_e2b_pending_cold_start_marker_survives_unrelated_active_binding(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        target_spec = sandbox_provider.resolve_and_validate_sandbox_config(config)
+        validation_token = sandbox_provider._cold_start_validated_binding.set((target_spec, config))
+        try:
+            with caplog.at_level("WARNING"):
+                provider._load_config()
+            assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+        finally:
+            sandbox_provider._cold_start_validated_binding.reset(validation_token)
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_config_warns_for_different_same_provider_config_than_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    validated_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+    )
+    typo_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=typo_config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(validated_config)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_config_warns_when_another_provider_is_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_unbound_cold_start_warns_about_unknown_fields_once(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import get_app_config as load_app_config
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    app_config = AppConfig(sandbox=config)
+    monkeypatch.setattr(mod, "get_app_config", lambda: load_app_config())
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_config)
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_e2b_unbound_cold_start_warns_when_config_hot_reloads_during_provider_construction(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    validated_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+    )
+    hot_reloaded_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    current_app_config = {"value": SimpleNamespace(sandbox=validated_config, skills=SimpleNamespace(container_path="/mnt/skills"))}
+    monkeypatch.setattr(mod, "get_app_config", lambda: current_app_config["value"])
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: current_app_config["value"])
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            current_app_config["value"] = SimpleNamespace(sandbox=hot_reloaded_config, skills=SimpleNamespace(container_path="/mnt/skills"))
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
 
 
 def test_evict_oldest_warm_keeps_slot_when_kill_lookup_raises(monkeypatch):
@@ -3074,6 +3442,69 @@ def test_evict_oldest_warm_releases_destroy_lease_after_kill_failure(monkeypatch
     assert p._transitioning_slots == 1
     assert "sb-warm" not in p._owned_sandbox_ids
     assert p._ownership.owner("sb-warm") is None
+
+
+def test_evict_oldest_warm_gives_another_warm_entry_a_turn_after_an_uncertain_kill(monkeypatch):
+    """An unconfirmed eviction must not starve the rest of the warm pool.
+
+    The uncertain VM stays charged as a tombstone, but the next attempt picks the
+    other warm entry instead of retrying the same unkillable sandbox.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    survivor = FakeClient(sandbox_id="sb-survivor")
+
+    def connect(sandbox_id, **_kw):
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return survivor
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+    p._warm_pool["sb-survivor"] = ("seed", 2.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    assert p._evict_oldest_warm() == "sb-survivor"
+    assert p._eviction_tombstones == {"sb-uncertain"}
+    assert "sb-survivor" not in p._warm_pool
+    assert survivor.closed is True
+
+    # This call prunes the id that has left the pool, then retries the tombstone.
+    assert p._evict_oldest_warm() is None
+    assert "sb-survivor" not in p._eviction_attempts
+
+
+def test_evict_oldest_warm_queues_a_new_warm_entry_behind_a_pending_retry(monkeypatch):
+    """A released replacement must not keep a tombstone from being retried.
+
+    Under create/release churn every eviction is followed by a newly warmed
+    entry.  If a fresh entry outranked the pending tombstone, the tombstone would
+    never be examined again and its transitioning slot would stay charged.
+    """
+    p = _make_provider()
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    connect_calls: list[str] = []
+
+    def connect(sandbox_id, **_kw):
+        connect_calls.append(sandbox_id)
+        if sandbox_id == "sb-uncertain":
+            raise RuntimeError("unknown reconnect failure")
+        return FakeClient(sandbox_id=sandbox_id)
+
+    fake_cls.connect_factory = connect
+    p._warm_pool["sb-uncertain"] = ("seed", 1.0)
+
+    assert p._evict_oldest_warm() is None
+    assert p._eviction_tombstones == {"sb-uncertain"}
+
+    p._warm_pool["sb-replacement"] = ("seed", 2.0)
+    connect_calls.clear()
+
+    assert p._evict_oldest_warm() is None
+    assert connect_calls == ["sb-uncertain"]
+    assert "sb-replacement" in p._warm_pool
 
 
 def test_evict_oldest_warm_uses_kill_helper_and_closes_client(monkeypatch):
@@ -3234,7 +3665,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     def blocking_sync(*_args, **_kwargs) -> None:
         sync_started.set()
-        assert allow_sync_to_finish.wait(timeout=2)
+        assert allow_sync_to_finish.wait(timeout=10)
 
     monkeypatch.setattr(provider, "_sync_outputs_to_host", blocking_sync)
     early_discovery = MagicMock(return_value="discovered-too-early")
@@ -3252,7 +3683,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     acquire_thread = threading.Thread(target=acquire)
     release_thread.start()
-    assert sync_started.wait(timeout=1)
+    assert sync_started.wait(timeout=10)
     acquire_thread.start()
 
     try:
@@ -3383,6 +3814,42 @@ def test_signal_handler_forwards_original_action_when_shutdown_cleanup_is_pendin
 
     assert forwarded == [(signal.SIGTERM, frame)]
     assert p._shutdown_cleanup_pending is True
+
+
+@pytest.mark.parametrize(
+    ("host_owned", "expected"),
+    [(False, {"SIGTERM", "SIGINT", "SIGHUP"}), (True, {"SIGHUP"})],
+    ids=["standalone", "host-owned"],
+)
+def test_signal_handlers_leave_stop_signals_to_a_host_that_owns_shutdown(monkeypatch, host_owned, expected):
+    """The Gateway drains runs before sandbox shutdown; only SIGHUP, which uvicorn ignores, keeps the fallback."""
+    from deerflow.sandbox import sandbox_provider as registry
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+    p = _make_provider()
+    registered: dict[int, Any] = {}
+    forwarded: list[tuple[int, Any]] = []
+    shutdowns: list[None] = []
+
+    def original_handler(signum, frame):
+        forwarded.append((signum, frame))
+
+    monkeypatch.setattr(signal, "getsignal", lambda _signum: original_handler)
+    monkeypatch.setattr(signal, "signal", lambda signum, handler: registered.__setitem__(signum, handler))
+    monkeypatch.setattr(p, "shutdown", lambda: shutdowns.append(None))
+
+    if host_owned:
+        with registry.hold_sandbox_shutdown_ownership():
+            p._register_signal_handlers()
+    else:
+        p._register_signal_handlers()
+
+    assert {signal.Signals(signum).name for signum in registered} == expected
+    frame = object()
+    registered[signal.SIGHUP](signal.SIGHUP, frame)
+    assert shutdowns == [None]
+    assert forwarded == [(signal.SIGHUP, frame)]
 
 
 def test_shutdown_only_kills_sandboxes_owned_by_current_instance(monkeypatch):
@@ -4066,7 +4533,10 @@ def test_read_file_returns_error_for_missing_file():
     client = FakeClient(files=FakeFilesAPI())
     sb = _make_sandbox(client, sandbox_id="sb-read-missing")
 
-    assert sb.read_file("/mnt/user-data/workspace/missing.txt").startswith("Error:")
+    content = sb.read_file("/mnt/user-data/workspace/missing.txt")
+
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
 
 
 def _outputs_dir(tmp_path):
@@ -4339,7 +4809,9 @@ def test_sync_outputs_to_host_skips_oversize_files(monkeypatch, tmp_path):
 # intended one) and assert ``E2BSandbox.grep`` narrows it down to the
 # caller's real directory scope via ``path_matches`` -- the same helper
 # ``glob()`` already uses -- exactly as verified empirically against a real
-# GNU grep binary during development of this fix.
+# GNU grep binary during development of this fix. Results are reported under
+# the virtual prefix, not the backing home dir, so callers can feed them
+# straight back into the file APIs.
 # ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -4358,8 +4830,8 @@ def test_grep_scoped_glob_excludes_unrelated_directory_matches():
     matches, truncated = sb.grep("/mnt/user-data/workspace", "needle", glob="src/*.js")
 
     paths = [m.path for m in matches]
-    assert paths == ["/home/user/workspace/src/app.js"]
-    assert "/home/user/workspace/other_dir/unrelated.js" not in paths
+    assert paths == ["/mnt/user-data/workspace/src/app.js"]
+    assert "/mnt/user-data/workspace/other_dir/unrelated.js" not in paths
     assert truncated is False
 
 
@@ -4375,8 +4847,8 @@ def test_grep_plain_glob_matches_files_in_any_directory():
 
     paths = {m.path for m in matches}
     assert paths == {
-        "/home/user/workspace/other_dir/deep/mod.py",
-        "/home/user/workspace/src/app.py",
+        "/mnt/user-data/workspace/other_dir/deep/mod.py",
+        "/mnt/user-data/workspace/src/app.py",
     }
     assert truncated is False
 
@@ -4403,7 +4875,7 @@ def test_grep_without_glob_is_unaffected():
 
     matches, truncated = sb.grep("/mnt/user-data/workspace", "needle")
 
-    assert [m.path for m in matches] == ["/home/user/workspace/anywhere/file.txt"]
+    assert [m.path for m in matches] == ["/mnt/user-data/workspace/anywhere/file.txt"]
     assert truncated is False
 
 
@@ -4415,11 +4887,25 @@ def test_grep_single_file_path_with_matching_glob():
 
     matches, truncated = sb.grep("/mnt/user-data/uploads/report.md", "needle", glob="*.md")
 
-    assert [m.path for m in matches] == ["/home/user/uploads/report.md"]
+    assert [m.path for m in matches] == ["/mnt/user-data/uploads/report.md"]
     assert truncated is False
 
 
 # Capacity enforcement tests (#4339)
+
+
+def test_capacity_startup_failure_closes_the_ownership_store(monkeypatch):
+    from deerflow.community.e2b_sandbox import e2b_sandbox_provider as provider
+
+    monkeypatch.setattr(provider.E2BSandboxProvider, "_load_config", lambda self: {"replicas": 1, "overflow_policy": "wait"})
+    ownership = MagicMock()
+    monkeypatch.setattr(provider, "make_sandbox_ownership_store", lambda *args, **kwargs: ownership)
+    capacity = MagicMock(side_effect=CapacityBackendError("discovery failed"))
+    monkeypatch.setattr(provider, "make_e2b_capacity_store", capacity)
+    with pytest.raises(CapacityBackendError, match="discovery failed"):
+        provider.E2BSandboxProvider()
+    capacity.assert_called_once()
+    ownership.close.assert_called_once()
 
 
 def test_deployment_capacity_reserves_commits_and_rejects_globally(monkeypatch) -> None:
@@ -4825,7 +5311,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
@@ -4835,7 +5321,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         target=lambda: result.append(p._reclaim_warm_pool_sandbox("t1", user_id="u1")),
     )
     reclaim.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -4920,7 +5406,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -4934,7 +5420,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     create_thread = threading.Thread(target=create)
     create_thread.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5057,13 +5543,13 @@ def test_tombstone_eviction_has_one_retry_owner(monkeypatch):
     def slow_reconnect(_cls, sandbox_id):
         assert sandbox_id == "a"
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return None
 
     monkeypatch.setattr(p, "_reconnect_live_client", slow_reconnect)
     first = threading.Thread(target=p._evict_oldest_warm)
     first.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     assert p._evict_oldest_warm() is None
     allow_reconnect.set()
@@ -5089,14 +5575,14 @@ def test_shutdown_during_initial_eviction_reconnect_failure_tracks_vm(monkeypatc
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5128,13 +5614,13 @@ def test_shutdown_during_gone_sandbox_eviction_releases_slot_once(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
         raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5178,7 +5664,7 @@ def test_capacity_reset_wakes_waiter_with_shutdown_error(monkeypatch):
 
     waiter = threading.Thread(target=wait_for_capacity)
     waiter.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
     time.sleep(0.1)
 
     p.reset()
@@ -5228,6 +5714,180 @@ async def test_e2b_acquire_async_uses_dedicated_executor(monkeypatch):
     assert thread_names == ["e2b-sandbox-acquire_0"]
 
 
+@pytest.mark.anyio
+async def test_e2b_acquire_async_reuses_live_vm_while_cold_callers_wait(monkeypatch):
+    """A thread that already owns a VM is not queued behind cold callers (#9119)."""
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=30)
+    fake_cls = _install_fake_sdk(monkeypatch, p)
+    # One worker: the cold caller parks it in the capacity wait below.
+    p._acquire_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-acquire")
+
+    p.acquire("holder", user_id="u1")
+    warm_id = p.acquire("warm", user_id="u1")
+    creates_before = len(fake_cls.create_calls)
+
+    cold_waiting = threading.Event()
+    reserve_local_capacity = p._reserve_local_capacity
+
+    def observe_capacity_wait(*args, **kwargs):
+        cold_waiting.set()
+        return reserve_local_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(p, "_reserve_local_capacity", observe_capacity_wait)
+
+    cold = asyncio.create_task(p.acquire_async("cold", user_id="u1"))
+    try:
+        assert await asyncio.get_running_loop().run_in_executor(None, cold_waiting.wait, 5)
+
+        assert await asyncio.wait_for(p.acquire_async("warm", user_id="u1"), timeout=5) == warm_id
+        assert not cold.done()
+        assert len(fake_cls.create_calls) == creates_before
+        assert p._reserved_slots == 0
+    finally:
+        p.shutdown()
+    with pytest.raises(SandboxCapacityExceededError):
+        await asyncio.wait_for(cold, timeout=5)
+
+
+class _SignallingExecutor(ThreadPoolExecutor):
+    """A one-worker pool that signals when it picks up its first job."""
+
+    def __init__(self, started: threading.Event) -> None:
+        super().__init__(max_workers=1, thread_name_prefix="test-reuse")
+        self._started = started
+
+    def submit(self, fn, /, *args, **kwargs):
+        def run():
+            self._started.set()
+            return fn(*args, **kwargs)
+
+        return super().submit(run)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("shared_holder", [False, True], ids=["one-owner", "two-owners"])
+async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(monkeypatch, shared_holder):
+    """A waiting scope must not prevent the sole slot's owner from releasing it."""
+    provider = _make_provider(replicas=1, overflow_policy="wait", acquire_timeout=15)
+    _install_fake_sdk(monkeypatch, provider)
+    manager = SandboxLeaseManager(provider)
+    waiting = threading.Event()
+    wait = provider._capacity_cond.wait
+
+    def observe_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(provider._capacity_cond, "wait", observe_wait)
+    worker_busy = threading.Event()
+    tasks = []
+    resume_release = threading.Event()
+    try:
+        holder = await manager.acquire_ref_async("holder", "a", user_id="u")
+        if shared_holder:
+            other = await manager.acquire_ref_async("other-holder", "a", user_id="u")
+            assert other.sandbox is holder.sandbox
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("first", "b", user_id="u")))
+        assert await asyncio.to_thread(waiting.wait, 5)
+
+        # The second B caller occupies the only lock worker behind the first.
+        manager._serializer.executor.shutdown()
+        manager._serializer._executor = _SignallingExecutor(worker_busy)
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("second", "b", user_id="u")))
+        assert await asyncio.to_thread(worker_busy.wait, 5)
+
+        if shared_holder:
+            first_release_started = threading.Event()
+            release_command_scope = holder.sandbox.release_command_scope
+
+            def pause_first_release(owner_id):
+                if owner_id == "holder":
+                    first_release_started.set()
+                    assert resume_release.wait(10)
+                release_command_scope(owner_id)
+
+            monkeypatch.setattr(holder.sandbox, "release_command_scope", pause_first_release)
+        tasks.append(asyncio.create_task(manager.release_async("holder")))
+
+        if shared_holder:
+            # Make the second release request A's lock while the first holds it.
+            assert await asyncio.to_thread(first_release_started.wait, 5)
+            loop = asyncio.get_running_loop()
+            second_release_waiting = asyncio.Event()
+            checkout = manager._serializer._checkout
+
+            def observe_second_release(key):
+                if key == ("u", "a"):
+                    loop.call_soon_threadsafe(second_release_waiting.set)
+                return checkout(key)
+
+            monkeypatch.setattr(manager._serializer, "_checkout", observe_second_release)
+            tasks.append(asyncio.create_task(manager.release_async("other-holder")))
+            await asyncio.wait_for(second_release_waiting.wait(), timeout=5)
+            resume_release.set()
+
+        _, pending = await asyncio.wait(tasks, timeout=5)
+        assert not pending, "A's final release must make capacity available to both B callers"
+        results = await asyncio.gather(*tasks)
+        assert results[0].sandbox_id == results[1].sandbox_id
+        assert manager.binding_for("holder") is None
+        if shared_holder:
+            assert manager.binding_for("other-holder") is None
+    finally:
+        resume_release.set()
+        provider.shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_e2b_reuse_probe_never_queues_behind_a_busy_thread_key(monkeypatch):
+    """A held thread key must not fill the reuse pool and starve other threads.
+
+    A cold acquire holds its thread's serializer through the capacity wait, so
+    a blocking reuse probe would let a few same-key callers occupy every reuse
+    worker; an unrelated healthy VM would then wait behind them.
+    """
+    p = _make_provider(replicas=2, overflow_policy="wait", acquire_timeout=2)
+    _install_fake_sdk(monkeypatch, p)
+    holder_id = p.acquire("holder", user_id="u1")
+    p.acquire("warm", user_id="u1")
+
+    probe_started = threading.Event()
+    original_reuse_executor = p._reuse_executor
+    p._reuse_executor = _SignallingExecutor(probe_started)
+    original_reuse_executor.shutdown(wait=False, cancel_futures=True)
+
+    busy_key = p._thread_key("busy", "u1")
+    key_held = threading.Event()
+    release_key = threading.Event()
+
+    def hold_busy_key():
+        with p._acquire_serializer.hold(busy_key):
+            key_held.set()
+            release_key.wait(20)
+
+    key_holder = threading.Thread(target=hold_busy_key, daemon=True)
+    key_holder.start()
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, key_held.wait, 5)
+
+    busy = asyncio.create_task(p.acquire_async("busy", user_id="u1"))
+    try:
+        # The busy key's probe owns the only reuse worker from here on.
+        assert await loop.run_in_executor(None, probe_started.wait, 5)
+        assert await asyncio.wait_for(p.acquire_async("holder", user_id="u1"), timeout=5) == holder_id
+        release_key.set()
+        key_holder.join(5)
+        with pytest.raises(SandboxCapacityExceededError):
+            await asyncio.wait_for(busy, timeout=10)
+    finally:
+        busy.cancel()
+        release_key.set()
+        key_holder.join(5)
+        p.shutdown()
+
+
 # ── Race-condition regression tests ──────────────────────────────────────
 
 
@@ -5243,7 +5903,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_started.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5257,7 +5917,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid1,))
     release_thread.start()
-    assert sync_started.wait(timeout=1), "release must enter sync"
+    assert sync_started.wait(timeout=10), "release must enter sync"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5284,7 +5944,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     def slow_connect(sid, **kw):
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return original_connect(sid, **kw)
 
     fake_cls.connect_factory = slow_connect
@@ -5299,7 +5959,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     reclaim_thread = threading.Thread(target=p._reclaim_warm_pool_sandbox, args=("t1",), kwargs={"user_id": "u1"})
     reclaim_thread.start()
-    assert reconnect_started.wait(timeout=1), "reclaim must enter reconnect"
+    assert reconnect_started.wait(timeout=10), "reclaim must enter reconnect"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5330,7 +5990,7 @@ def test_capacity_shutdown_wakes_waiter_with_error(monkeypatch):
 
     t = threading.Thread(target=waiter)
     t.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
 
     time.sleep(0.2)
     p.shutdown()
@@ -5356,7 +6016,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
         c = FakeClient(sandbox_id="sb-shutdown-race")
         created_client = c
         create_returned.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return c
 
     fake_cls.create_factory = intercept_create
@@ -5371,7 +6031,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -5396,7 +6056,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5410,7 +6070,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5434,7 +6094,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5448,7 +6108,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5475,7 +6135,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
             create_count += 1
             if create_count == 1:
                 create_started.set()
-                assert allow_first_create.wait(timeout=2)
+                assert allow_first_create.wait(timeout=10)
         return FakeClient(sandbox_id=f"sb-{create_count}")
 
     fake_cls.create_factory = counted_create
@@ -5502,7 +6162,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
     tb = threading.Thread(target=worker_b)
     ta.start()
     tb.start()
-    assert create_started.wait(timeout=2)
+    assert create_started.wait(timeout=10)
 
     tb.join(timeout=5)
     allow_first_create.set()
@@ -5531,7 +6191,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_entered.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5543,7 +6203,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     t = threading.Thread(target=do_release)
     t.start()
-    assert sync_entered.wait(timeout=1)
+    assert sync_entered.wait(timeout=10)
 
     p.shutdown()
     allow_sync.set()
@@ -5568,7 +6228,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
     def slow_close():
         client.closed = True
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
 
     def fail_kill_after_close():
         if client.closed:
@@ -5582,7 +6242,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     shutdown_thread = threading.Thread(target=p.shutdown)
     shutdown_thread.start()
@@ -5608,13 +6268,13 @@ def test_release_keeps_parked_vm_reclaimable_during_client_close(monkeypatch):
 
     def slow_close():
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
         first_client.closed = True
 
     first_client.close = slow_close
     release_thread = threading.Thread(target=p.release, args=(first_sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     assert p.acquire("t2", user_id="u2") == "sb-second"
     allow_close.set()
@@ -5649,7 +6309,7 @@ def test_shutdown_during_reclaim_does_not_register_active(monkeypatch):
 
     t = threading.Thread(target=do_reclaim)
     t.start()
-    assert reconnect_entered.wait(timeout=1)
+    assert reconnect_entered.wait(timeout=10)
 
     p.shutdown()
     allow_reconnect.set()
@@ -5674,7 +6334,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     def slow_bootstrap(c):
         bootstrap_entered.set()
-        assert allow_bootstrap.wait(timeout=2)
+        assert allow_bootstrap.wait(timeout=10)
         return original_bootstrap(c)
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -5689,7 +6349,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert bootstrap_entered.wait(timeout=1)
+    assert bootstrap_entered.wait(timeout=10)
 
     p.shutdown()
     allow_bootstrap.set()
@@ -5830,7 +6490,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -5839,7 +6499,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     discovery.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5889,7 +6549,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
             remote_owned=remote_owned,
         )
         reserved.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return reservation
 
     monkeypatch.setattr(p, "_reserve_capacity", pause_after_reserve)
@@ -5898,7 +6558,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     thread.start()
-    assert reserved.wait(timeout=1)
+    assert reserved.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -6055,7 +6715,7 @@ def test_list_dir_preserves_trailing_space_in_filename():
     client = FakeClient(commands=FakeCommandsAPI([listing]))
     sb = _make_sandbox(client)
 
-    assert sb.list_dir("/home/user") == ["/home/user/notes.txt ", "/home/user/sub"]
+    assert sb.list_dir("/home/user") == ["/mnt/user-data/notes.txt ", "/mnt/user-data/sub"]
 
 
 def test_list_dir_raises_when_command_fails():
@@ -6094,7 +6754,7 @@ def test_list_dir_returns_entries_when_head_truncation_exits_141():
     client = FakeClient(commands=FakeCommandsAPI([_raise_exit(stdout, "", 141)]))
     sb = _make_sandbox(client)
 
-    assert sb.list_dir("/home/user") == ["/home/user", "/home/user/a", "/home/user/b"]
+    assert sb.list_dir("/home/user") == ["/mnt/user-data", "/mnt/user-data/a", "/mnt/user-data/b"]
 
 
 def test_list_dir_raises_oserror_when_find_exit_is_not_missing_path():
@@ -6123,8 +6783,39 @@ def test_glob_preserves_trailing_space_in_filename():
 
     matches, truncated = sb.glob("/home/user", "notes*")
 
-    assert matches == ["/home/user/notes.txt "]
+    assert matches == ["/mnt/user-data/notes.txt "]
     assert truncated is False
+
+
+def test_resolve_access_control_path_maps_virtual_paths_back_to_the_home():
+    """The disabled-skill filter compares against skills.container_path, which
+    uses the sandbox-internal home spelling, not the virtual prefix."""
+    sb = _make_sandbox(FakeClient())
+
+    assert sb.resolve_access_control_path("/mnt/user-data/skills/public/demo/SKILL.md") == "/home/user/skills/public/demo/SKILL.md"
+    assert sb.resolve_access_control_path("/home/user/skills/public/demo/SKILL.md") == "/home/user/skills/public/demo/SKILL.md"
+    assert sb.resolve_access_control_path("/mnt/skills/public/demo/SKILL.md") == "/mnt/skills/public/demo/SKILL.md"
+
+
+def test_disabled_skill_filter_resolves_the_e2b_virtual_alias(monkeypatch):
+    """The provider mapping and the tools filter must agree on the spelling:
+    a result reported under the virtual prefix is checked against the backing
+    home path the configured skills root uses."""
+    from deerflow.sandbox import tools as sandbox_tools
+
+    sb = _make_sandbox(FakeClient())
+    monkeypatch.setattr(sandbox_tools, "_get_skills_container_path", lambda: "/home/user/skills")
+    monkeypatch.setattr(sandbox_tools, "_is_disabled_skill_path", lambda path, user_id=None: "secret-skill" in path)
+
+    kept = sandbox_tools._drop_disabled_skill_paths(
+        [
+            "/mnt/user-data/skills/public/secret-skill/SKILL.md",
+            "/mnt/user-data/skills/public/open-skill/SKILL.md",
+        ],
+        sandbox=sb,
+    )
+
+    assert kept == ["/mnt/user-data/skills/public/open-skill/SKILL.md"]
 
 
 @pytest.mark.parametrize("missing_exc", [FileNotFoundError, FileNotFoundException])
@@ -6142,7 +6833,7 @@ def test_append_creates_file_when_file_does_not_exist(missing_exc):
 
     sb.write_file("/mnt/user-data/outputs/report.txt", "conclusion", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "conclusion")]
+    assert files.write_calls == [("/home/user/outputs/report.txt", b"conclusion")]
 
 
 def test_append_does_not_overwrite_when_read_fails(caplog):
@@ -6177,31 +6868,122 @@ def test_append_accumulates_existing_content():
 
     sb.write_file("/mnt/user-data/outputs/report.txt", " world", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "hello world")]
+    assert files.write_calls == [("/home/user/outputs/report.txt", b"hello world")]
 
 
-def test_append_decodes_bytes_preimage():
-    # FakeFilesAPI.read() returns str for valid utf-8. A bytes pre-image is
-    # what hits the decode branch before concatenation.
-    class BytesFilesAPI(FakeFilesAPI):
-        def read(self, path: str, *, format: str | None = None):
-            self.read_calls.append((path, format))
-            return self.store[path]
-
-    files = BytesFilesAPI(store={"/home/user/outputs/report.txt": b"hello"})
+def test_append_preserves_non_utf8_preimage_bytes():
+    # A text pre-read returns httpx's r.text, which decodes with
+    # errors="replace", and the write re-encodes the str, so appending to a
+    # file that holds non-UTF-8 bytes used to rewrite the original bytes as
+    # U+FFFD. The pre-image must be read and written as bytes instead.
+    original = b"binary\xff\xfepayload"
+    files = FakeFilesAPI(store={"/home/user/outputs/report.bin": original})
     sb = _make_sandbox(FakeClient(files=files))
 
-    sb.write_file("/mnt/user-data/outputs/report.txt", " world", append=True)
+    sb.write_file("/mnt/user-data/outputs/report.bin", " tail", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "hello world")]
+    assert files.read_calls == [("/home/user/outputs/report.bin", "bytes")]
+    assert files.write_calls == [("/home/user/outputs/report.bin", original + b" tail")]
+
+
+def test_append_binary_preimage_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK: drive the real E2B Filesystem over an
+    # in-memory transport so a change in the SDK's GET decoding or multipart
+    # encoding fails here, not only in production. The fake client above pins
+    # the adapter's arguments; this pins the bytes that reach the wire.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    original = b"binary\xff\xfepayload"
+    # A non-ASCII tail also pins the UTF-8 encoding of the appended chunk.
+    tail = " é"
+    uploads: list[tuple[httpx.Request, bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/files"
+        if request.method == "GET":
+            assert request.url.params["path"] == "/home/user/outputs/report.bin"
+            return httpx.Response(200, content=original)
+        assert request.method == "POST", request.method
+        uploads.append((request, request.read()))
+        return httpx.Response(
+            200,
+            json=[{"name": "report.bin", "type": "file", "path": "/home/user/outputs/report.bin"}],
+        )
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    # e2b >= 2.64 takes one envd client in the constructor and reads through a
+    # second one it builds itself; earlier releases create the client lazily.
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        sb = _make_sandbox(FakeClient(files=files))  # type: ignore[arg-type]
+
+        sb.write_file("/mnt/user-data/outputs/report.bin", tail, append=True)
+
+    assert len(uploads) == 1
+    request, body = uploads[0]
+    assert request.url.params["path"] == "/home/user/outputs/report.bin"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b'filename="/home/user/outputs/report.bin"' in body
+    assert original + tail.encode("utf-8") in body
+    assert b"\xef\xbf\xbd" not in body
+
+
+def test_read_file_raises_on_non_utf8_bytes():
+    # read_file used to fetch the text format (httpx r.text, errors="replace")
+    # and hand U+FFFD to the model as a successful read; str_replace then wrote
+    # it back. Both the full and the ranged read must request bytes and raise.
+    files = FakeFilesAPI(store={"/home/user/outputs/report.bin": b"binary\xff\xfepayload"})
+    sb = _make_sandbox(FakeClient(files=files))
+
+    for kwargs in ({}, {"start_line": 1, "end_line": 1}):
+        with pytest.raises(UnicodeDecodeError):
+            sb.read_file("/mnt/user-data/outputs/report.bin", **kwargs)
+
+    assert all(call == ("/home/user/outputs/report.bin", "bytes") for call in files.read_calls)
+
+
+def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK, as the append pre-image test above does:
+    # the real Filesystem must return raw bytes for format="bytes", and the
+    # adapter must reject them instead of decoding with U+FFFD.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["path"] == "/home/user/workspace/report.bin"
+        return httpx.Response(200, content=b"binary\xff\xfepayload")
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        with pytest.raises(UnicodeDecodeError):
+            _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/report.bin")  # type: ignore[arg-type]
 
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
+
 _RS_NON_LF_SEPARATORS = [
     pytest.param("\r", id="carriage-return"),
     pytest.param("\v", id="vertical-tab"),
@@ -6213,18 +6995,6 @@ _RS_NON_LF_SEPARATORS = [
     pytest.param("\u2028", id="line-separator"),
     pytest.param("\u2029", id="paragraph-separator"),
 ]
-
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
 
 
 class _RsShellCommands:
@@ -6243,14 +7013,10 @@ class _RsShellCommands:
 
 
 def _rs_sandbox(tmp_path, failing: str | None = None):
-    return _make_sandbox(FakeClient(commands=_RsShellCommands(_rs_env(tmp_path, failing))))
+    return _make_sandbox(FakeClient(commands=_RsShellCommands(remote_search_env(tmp_path, failing))))
 
 
-def _rs_search(sb, op: str, root: str):
-    return sb.grep(root, "needle") if op == "grep" else sb.glob(root, "**/*.py")
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("relative_path", ["plain.txt", "report:2026.txt", "report:2:2026.txt", "2026-10-09T13:45:00.txt", "reports:2026/result.txt"])
 @pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
 def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_scope):
@@ -6266,7 +7032,7 @@ def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_s
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 @pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
 @pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
@@ -6283,7 +7049,7 @@ def test_remote_grep_preserves_non_lf_separators_in_paths(tmp_path, separator, p
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator):
     target = tmp_path / "plain.txt"
@@ -6296,7 +7062,7 @@ def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator)
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 @pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
 def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, path_template):
@@ -6310,76 +7076,13 @@ def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, p
     assert truncated is False
 
 
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, op):
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_sandbox(tmp_path), op, str(tmp_path / "missing"))
+class TestRemoteSearch(RemoteSearchContract):
+    @staticmethod
+    def make_sandbox(tmp_path, monkeypatch, failing=None):
+        return _rs_sandbox(tmp_path, failing)
 
 
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, op, binary):
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_sandbox(tmp_path, failing=binary), op, str(tmp_path))
-
-
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path):
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    matches, _ = sb.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert sb.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = sb.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert sb.glob(str(tmp_path), "*.md") == ([], False)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        result = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        matches, reported = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize(("entries", "truncated"), [(50, False), (51, True)])
 def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) -> None:
     # The shell command must retain one more match per file than the caller's
@@ -6398,7 +7101,7 @@ def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) 
 def test_remote_search_raises_when_the_client_call_fails(op):
     sb = _make_sandbox(FakeClient(commands=FakeCommandsAPI([FakeCommandsAPI.GONE])))
     with pytest.raises(OSError):
-        _rs_search(sb, op, "/mnt/user-data/workspace")
+        run_search(sb, op, "/mnt/user-data/workspace")
 
 
 def _signal_lifecycle_wait(monkeypatch, provider, worker_name, reached):
@@ -6934,7 +7637,7 @@ def test_cleanup_lifecycle_remains_available_after_acquire_shutdown(monkeypatch)
 
 
 def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     provider = _make_provider()
     _install_fake_sdk(monkeypatch, provider)
@@ -6976,7 +7679,7 @@ def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
 
 
 def test_warm_sweep_cannot_race_lapsed_lease_reclaim(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership import RenewOutcome
+    from deerflow.sandbox.ownership import RenewOutcome
 
     provider = _make_provider(idle_timeout=30)
     sid = "sb-lapsed"

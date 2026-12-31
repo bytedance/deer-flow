@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from typing import Final
 
+MCP_BROWSER_USER_CONTEXT_KEY: Final[str] = "__deerflow_mcp_browser_user"
+
 CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: Final[str] = "__deerflow_pre_run_message_ids"
 
 # Server-authored checkpoint metadata that binds materialized state to the
@@ -17,6 +19,15 @@ DEFAULT_AGENT_NAME_METADATA_VALUE: Final[str] = "__default__"
 # Clients can never supply it: it is popped from both run-config sections at
 # Gateway admission and refused by the run worker's runtime-context merge.
 PROJECT_CONTEXT_KEY: Final[str] = "__deerflow_project_context"
+AGENT_AUTH_CONTEXT_KEY: Final[str] = "__deerflow_mcp_agent_authority"
+
+# Server-owned record of the Lead Agent turns a run has spent (``{"used": n}``),
+# installed by the run worker only while ``lead_agent.max_turns`` is in force.
+# One record per run: every graph invocation of that run, a Goal continuation
+# included, counts against it, while a new run starts from zero. Its presence
+# also marks the run's ``recursion_limit`` as a budget derived from the turn
+# budget for this run's own middleware chain rather than a caller's value.
+LEAD_TURN_BUDGET_CONTEXT_KEY: Final[str] = "__deerflow_lead_turn_budget"
 
 
 def checkpoint_agent_binding_metadata(metadata: object) -> dict[str, str]:

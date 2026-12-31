@@ -8,7 +8,8 @@ Both run on the calling test's event loop and only ever bind ``127.0.0.1:0``.
   i.e. once the client actually released the TCP connection.
 - ``LocalHttpServer`` answers every request with a fixed status and JSON body,
   or (``stall=True``) accepts the connection and never responds. Each request
-  body is recorded so tests can assert on what the SDK sent.
+  body is recorded so tests can assert on what the SDK sent, and ``calls``
+  keeps each request's method, path and headers (names lowercased).
 """
 
 from __future__ import annotations
@@ -91,11 +92,13 @@ class StalledWebSocketServer:
 
 
 class LocalHttpServer:
-    def __init__(self, *, status: int = 200, body: Any = None, stall: bool = False) -> None:
+    def __init__(self, *, status: int = 200, body: Any = None, stall: bool = False, drop_first_response_for: str | None = None) -> None:
         self.status = status
         self.body = body if body is not None else {}
         self.stall = stall
+        self.drop_first_response_for = drop_first_response_for
         self.requests: list[dict[str, Any]] = []
+        self.calls: list[tuple[str, str, dict[str, str]]] = []
         self.accepted = asyncio.Event()
         self.closed = asyncio.Event()
         self.port = 0
@@ -123,11 +126,18 @@ class LocalHttpServer:
             head = await reader.readuntil(b"\r\n\r\n")
             length = int(_header(head, "Content-Length") or 0)
             raw = await reader.readexactly(length) if length else b""
+            request_line, *header_lines = head.decode("latin-1").split("\r\n")
+            method, path, _ = request_line.split(" ", 2)
+            headers = {name.strip().lower(): value.strip() for name, sep, value in (line.partition(":") for line in header_lines) if sep}
+            self.calls.append((method, path, headers))
             try:
                 self.requests.append(json.loads(raw) if raw else {})
             except ValueError:
                 self.requests.append({"raw": raw.decode("latin-1")})
             self.accepted.set()
+            if path == self.drop_first_response_for:
+                self.drop_first_response_for = None
+                return  # The request was fully read, but the peer will see EOF before any response.
             if self.stall:
                 while await reader.read(65536):
                     pass  # hold the request open until the client gives up

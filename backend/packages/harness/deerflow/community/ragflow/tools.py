@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from langchain_core.tools import StructuredTool
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, ValidationError, ValidationInfo, field_validator
 
 from deerflow.community.provider_credentials import redact_secret, reject_url_userinfo, resolve_api_key
 from deerflow.config import get_app_config
+from deerflow.config._boolean_guards import reject_boolean
 from deerflow.knowledge import format_result
 from deerflow.knowledge.sources import redact_strings
 from deerflow.knowledge_scope import (
@@ -23,7 +24,7 @@ from deerflow.knowledge_scope import (
 )
 from deerflow.tools.types import Runtime
 
-from .client import RAGFlowAPIError, RAGFlowClient, RAGFlowConnectionError, RAGFlowProtocolError
+from .client import RAGFlowAPIError, RAGFlowClient, RAGFlowConnectionError, RAGFlowError, RAGFlowProtocolError
 from .formatting import CAPABILITIES, format_retrieval_result, format_retrieval_sources, normalize_retrieval_result
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,18 @@ class _RAGFlowRetrievalSettings(BaseModel):
     def _reject_url_userinfo(cls, value: AnyHttpUrl) -> AnyHttpUrl:
         return reject_url_userinfo(value)
 
+    @field_validator("page_size", "top_k", "max_chars_per_chunk", "max_total_chars", mode="before")
+    @classmethod
+    def _reject_boolean_integers(cls, value: object, info: ValidationInfo) -> object:
+        """Reject booleans before Pydantic coerces them to integers."""
+        return reject_boolean(value, info, kind="an integer")
+
+    @field_validator("timeout", "similarity_threshold", "vector_similarity_weight", mode="before")
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object, info: ValidationInfo) -> object:
+        """Reject booleans before Pydantic coerces them to numbers."""
+        return reject_boolean(value, info, kind="a number")
+
 
 def _api_key(settings: _RAGFlowRetrievalSettings) -> str | None:
     return resolve_api_key(settings.api_key)
@@ -151,6 +164,12 @@ def _tool_error(exc: Exception, settings: _RAGFlowRetrievalSettings) -> str:
 
     logger.warning("Unexpected RAGFlow read-only tool failure (%s)", type(exc).__name__)
     return "Error: An unexpected RAGFlow retrieval error occurred; try again later."
+
+
+def _http_status_artifact(exc: BaseException) -> dict[str, dict[str, int]] | None:
+    if isinstance(exc, RAGFlowError) and isinstance(exc.status_code, int) and not isinstance(exc.status_code, bool) and 400 <= exc.status_code <= 599:
+        return {"deerflow_http_response": {"status_code": exc.status_code}}
+    return None
 
 
 def _resolved_dataset(dataset: Mapping[str, object], *, expected_id: str | None = None) -> _ResolvedDataset | None:
@@ -322,15 +341,6 @@ async def resolve_ragflow_datasets(
 ) -> tuple[list[_ResolvedDataset] | None, str | None]:
     """Apply the operator allowlist and live RAGFlow dataset resolution."""
     return await _resolve_datasets(client, settings, requested_dataset_ids)
-
-
-def _group_searchable_datasets(datasets: list[_ResolvedDataset]) -> list[tuple[str, list[str]]]:
-    groups: dict[str, list[str]] = {}
-    for dataset in datasets:
-        if dataset.chunk_count == 0:
-            continue
-        groups.setdefault(dataset.embedding_model, []).append(dataset.dataset_id)
-    return sorted(groups.items())
 
 
 async def _validate_document_filters(
@@ -510,12 +520,22 @@ async def knowledge_search(
     *,
     knowledge_scope: object | None = None,
     runtime: Runtime | None = None,
-    _source_artifact: dict[str, Any] | None = None,
 ) -> str:
     """Search the configured RAGFlow scope, defaulting to every accessible dataset."""
+    content, _ = await _knowledge_search(query, knowledge_scope=knowledge_scope, runtime=runtime)
+    return content
+
+
+async def _knowledge_search(
+    query: str,
+    *,
+    knowledge_scope: object | None = None,
+    runtime: Runtime | None = None,
+    with_sources: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
     query = query.strip()
     if not query:
-        return "Error: query must not be empty."
+        return "Error: query must not be empty.", None
 
     scope_value = knowledge_scope if knowledge_scope is not None else _runtime_knowledge_scope(runtime)
     resolved_scope: dict[str, Any] | None = None
@@ -523,13 +543,14 @@ async def knowledge_search(
         try:
             resolved_scope = execution_scope(canonicalize_knowledge_scope(scope_value))
         except ValidationError:
-            return "Error: Invalid knowledge scope for this turn."
+            return "Error: Invalid knowledge scope for this turn.", None
         if resolved_scope["mode"] == "disabled":
-            return "Error: Knowledge search is disabled for this turn."
+            return "Error: Knowledge search is disabled for this turn.", None
 
-    settings, error = _settings_or_error()
+    # Config resolution stats and hashes the config files; keep it off the event loop.
+    settings, error = await asyncio.to_thread(_settings_or_error)
     if settings is None:
-        return error or "Error: Invalid RAGFlow settings for knowledge_search; check config.yaml."
+        return error or "Error: Invalid RAGFlow settings for knowledge_search; check config.yaml.", None
 
     client = _build_client(settings)
     try:
@@ -540,9 +561,9 @@ async def knowledge_search(
             requested_dataset_ids=selected_dataset_ids,
         )
         if resolution_error is not None:
-            return resolution_error
+            return resolution_error, None
         if not datasets:  # Defensive; both resolution paths return a non-empty scope.
-            return "Error: No RAGFlow datasets could be resolved; check knowledge_search in config.yaml."
+            return "Error: No RAGFlow datasets could be resolved; check knowledge_search in config.yaml.", None
 
         document_filters: dict[str, list[str]] = {}
         if resolved_scope is not None and resolved_scope["mode"] == "selected":
@@ -551,15 +572,15 @@ async def knowledge_search(
                 list(resolved_scope.get("document_filters") or []),
             )
             if filter_error is not None:
-                return filter_error
+                return filter_error, None
             document_filters = validated_filters or {}
         groups = _group_scoped_datasets(datasets, document_filters)
         if not groups:
-            return _NO_RELEVANT_CONTENT
+            return _NO_RELEVANT_CONTENT, None
 
         result = await _retrieve_dataset_groups(client, settings, query, groups)
         names_by_id = {dataset.dataset_id: dataset.name for dataset in datasets}
-        if _source_artifact is not None:
+        if with_sources:
             content, artifact = format_retrieval_sources(
                 result,
                 dataset_names_by_id=names_by_id,
@@ -570,9 +591,7 @@ async def knowledge_search(
             if artifact is None:
                 normalized = normalize_retrieval_result(redact_strings(result, _api_key(settings)), dataset_names_by_id=redact_strings(names_by_id, _api_key(settings)))
                 content, artifact = format_result(normalized, max_chars_per_chunk=settings.max_chars_per_chunk, max_total_chars=settings.max_total_chars)
-            if artifact is not None:
-                _source_artifact.update(artifact)
-            return content
+            return content, artifact
         formatted = format_retrieval_result(
             result,
             dataset_names_by_id=names_by_id,
@@ -581,30 +600,35 @@ async def knowledge_search(
         )
         # API-key redaction remains mandatory on success. UUID redaction is
         # deliberately error-only so valid checksums and trace IDs survive.
-        return redact_secret(formatted, _api_key(settings))
+        return redact_secret(formatted, _api_key(settings)), None
     except Exception as exc:
-        return _tool_error(exc, settings)
+        return _tool_error(exc, settings), _http_status_artifact(exc)
 
 
 async def list_knowledge_bases() -> str:
     """List accessible RAGFlow knowledge-base names without exposing UUIDs."""
-    settings, error = _settings_or_error()
+    content, _ = await _list_knowledge_bases()
+    return content
+
+
+async def _list_knowledge_bases() -> tuple[str, dict[str, Any] | None]:
+    settings, error = await asyncio.to_thread(_settings_or_error)
     if settings is None:
-        return error or "Error: Invalid RAGFlow settings for knowledge_search; check config.yaml."
+        return error or "Error: Invalid RAGFlow settings for knowledge_search; check config.yaml.", None
 
     client = _build_client(settings)
     try:
         datasets, resolution_error = await _resolve_datasets(client, settings)
         if resolution_error is not None:
-            return resolution_error
+            return resolution_error, None
         if not datasets:
-            return "No accessible RAGFlow datasets were found."
+            return "No accessible RAGFlow datasets were found.", None
         lines = ["Available knowledge bases:"]
         for dataset in datasets:
             lines.append(f"- {dataset.name}")
-        return redact_secret("\n".join(lines), _api_key(settings))
+        return redact_secret("\n".join(lines), _api_key(settings)), None
     except Exception as exc:
-        return _tool_error(exc, settings)
+        return _tool_error(exc, settings), _http_status_artifact(exc)
 
 
 def _tool_description() -> str:
@@ -622,9 +646,7 @@ async def _knowledge_search_entrypoint(query: str, runtime: Runtime) -> tuple[st
     Args:
         query: Specific question or search terms to retrieve from the configured private documents.
     """
-    artifact: dict[str, Any] = {}
-    content = await knowledge_search(query, runtime=runtime, _source_artifact=artifact)
-    return content, artifact or None
+    return await _knowledge_search(query, runtime=runtime, with_sources=True)
 
 
 knowledge_search_tool = StructuredTool.from_function(
@@ -637,17 +659,18 @@ knowledge_search_tool = StructuredTool.from_function(
 )
 
 
-async def _list_knowledge_bases_entrypoint() -> str:
+async def _list_knowledge_bases_entrypoint() -> tuple[str, dict[str, Any] | None]:
     """List the operator-approved RAGFlow knowledge bases by name.
 
     Dataset UUIDs and other provider metadata are intentionally omitted.
     """
-    return await list_knowledge_bases()
+    return await _list_knowledge_bases()
 
 
 list_knowledge_bases_tool = StructuredTool.from_function(
     coroutine=_list_knowledge_bases_entrypoint,
     name="list_knowledge_bases",
+    response_format="content_and_artifact",
     description="List the names of accessible RAGFlow knowledge bases without exposing dataset IDs.",
     parse_docstring=True,
 )

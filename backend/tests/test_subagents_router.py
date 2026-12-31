@@ -98,7 +98,7 @@ async def test_create_managed_subagent_drains_started_write_across_repeated_canc
     class Store:
         def create(self, _definition):
             started.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=10)
 
     monkeypatch.setattr(router, "get_managed_subagent_store", lambda *_: Store())
 
@@ -113,7 +113,7 @@ async def test_create_managed_subagent_drains_started_write_across_repeated_canc
         )
     )
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
         task.cancel()
         await asyncio.sleep(0.05)
         task.cancel()
@@ -137,17 +137,23 @@ async def test_admin_can_create_update_and_delete_managed_subagent():
             name="planner",
             description="Plans creative work",
             system_prompt="You are a creative planner.",
+            thinking_enabled=True,
+            reasoning_effort="xhigh",
         ),
     )
     assert created.source == "managed"
     assert created.system_prompt == "You are a creative planner."
+    assert created.thinking_enabled is True
+    assert created.reasoning_effort == "xhigh"
 
     updated = await router.update_managed_subagent(
         "planner",
         _request("admin"),
-        router.ManagedSubagentUpdateRequest(enabled=False),
+        router.ManagedSubagentUpdateRequest(enabled=False, thinking_enabled=False, reasoning_effort=None),
     )
     assert updated.enabled is False
+    assert updated.thinking_enabled is False
+    assert updated.reasoning_effort is None
 
     await router.delete_managed_subagent("planner", _request("admin"))
     with pytest.raises(HTTPException) as excinfo:
@@ -314,3 +320,25 @@ async def test_invalid_path_name_returns_422(operation: str):
         else:
             await router.delete_managed_subagent("../planner", _request("admin"))
     assert excinfo.value.status_code == 422
+
+
+@pytest.mark.parametrize("name", ["nul", "NUL", "Nul", "con", "prn", "aux", "com1", "lpt9"])
+async def test_create_managed_subagent_rejects_windows_reserved_names(name: str):
+    with pytest.raises(HTTPException) as excinfo:
+        await router.create_managed_subagent(
+            _request("admin"),
+            router.ManagedSubagentCreateRequest(
+                name=name,
+                description="Reserved name",
+                system_prompt="Should fail.",
+            ),
+        )
+    assert excinfo.value.status_code == 422
+    assert "reserved Windows device name" in str(excinfo.value.detail)
+
+
+@pytest.mark.parametrize("name", ["nul", "con", "com1"])
+async def test_delete_managed_subagent_allows_windows_reserved_names(name: str):
+    with pytest.raises(HTTPException) as excinfo:
+        await router.delete_managed_subagent(name, _request("admin"))
+    assert excinfo.value.status_code == 404

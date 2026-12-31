@@ -21,13 +21,18 @@ from typing import Any
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import (
     _convert_delta_to_message_chunk,
     _create_usage_metadata,
 )
 
-_THINK_TAG_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
+from deerflow.models.assistant_payload_replay import (
+    restore_assistant_payloads,
+    restore_reasoning_content,
+)
+from deerflow.models.openai_response import GuardedChatOpenAI
+
+_LEADING_THINK_TAG_RE = re.compile(r"^\s*<think>\s*(.*?)\s*</think>", re.DOTALL)
 
 
 def _extract_reasoning_text(
@@ -61,16 +66,11 @@ def _extract_reasoning_text(
 
 
 def _strip_inline_think_tags(content: str) -> tuple[str, str | None]:
-    reasoning_parts: list[str] = []
-
-    def _replace(match: re.Match[str]) -> str:
-        reasoning = match.group(1).strip()
-        if reasoning:
-            reasoning_parts.append(reasoning)
-        return ""
-
-    cleaned = _THINK_TAG_RE.sub(_replace, content).strip()
-    reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
+    match = _LEADING_THINK_TAG_RE.match(content)
+    if match is None:
+        return content, None
+    reasoning = match.group(1).strip() or None
+    cleaned = content[match.end() :].strip()
     return cleaned, reasoning
 
 
@@ -106,7 +106,7 @@ def _with_reasoning_content(
     return message.model_copy(update={"additional_kwargs": additional_kwargs})
 
 
-class PatchedChatMiniMax(ChatOpenAI):
+class PatchedChatMiniMax(GuardedChatOpenAI):
     """ChatOpenAI adapter that preserves MiniMax reasoning output."""
 
     def _get_request_payload(
@@ -116,6 +116,7 @@ class PatchedChatMiniMax(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict:
+        original_messages = self._convert_input(input_).to_messages()
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         # MiniMax's documented OpenAI-compatible API takes max_tokens. Stock
         # ChatOpenAI renames it to OpenAI's newer max_completion_tokens, which
@@ -131,6 +132,11 @@ class PatchedChatMiniMax(ChatOpenAI):
         else:
             payload["extra_body"] = {"reasoning_split": True}
         self._strip_user_message_names(payload)
+        restore_assistant_payloads(
+            payload.get("messages", []),
+            original_messages,
+            restore_reasoning_content,
+        )
         return payload
 
     @staticmethod
@@ -236,15 +242,18 @@ class PatchedChatMiniMax(ChatOpenAI):
             choice = choices[index] if index < len(choices) else {}
             message = generation.message
             if isinstance(message, AIMessage):
-                content = message.content if isinstance(message.content, str) else None
-                cleaned_content = content
-                inline_reasoning = None
-                if isinstance(content, str):
-                    cleaned_content, inline_reasoning = _strip_inline_think_tags(content)
-
                 choice_message = choice.get("message", {}) if isinstance(choice, Mapping) else {}
                 split_reasoning = _extract_reasoning_text(choice_message.get("reasoning_details"))
                 direct_reasoning = _extract_reasoning_text(choice_message.get("reasoning_content"))
+                existing_reasoning = _extract_reasoning_text(message.additional_kwargs.get("reasoning_content"))
+                has_split_reasoning = bool(split_reasoning or direct_reasoning or existing_reasoning)
+
+                content = message.content if isinstance(message.content, str) else None
+                cleaned_content = content
+                inline_reasoning = None
+                if isinstance(content, str) and not has_split_reasoning:
+                    cleaned_content, inline_reasoning = _strip_inline_think_tags(content)
+
                 merged_reasoning = _merge_reasoning(
                     split_reasoning,
                     direct_reasoning,

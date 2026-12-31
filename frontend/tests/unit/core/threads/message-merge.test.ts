@@ -3,6 +3,8 @@ import { expect, rs, test } from "@rstest/core";
 import { InfiniteQueryObserver, QueryClient } from "@tanstack/react-query";
 
 import { getMessageRunId } from "@/core/messages/run-duration";
+import { getMessageGroups } from "@/core/messages/utils";
+import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import {
   buildThreadMessagesPageUrl,
   buildVisibleHistoryMessages,
@@ -262,15 +264,15 @@ test("mergeMessages keeps live-only messages between shared anchors in place", (
   ]);
 });
 
-test("mergeMessages deduplicates tool messages by tool_call_id", () => {
+test("mergeMessages deduplicates copies of the same tool result by message id", () => {
   const oldTool = {
-    id: "tool-message-old",
+    id: "tool-message",
     type: "tool",
     tool_call_id: "call-1",
     content: "old",
   } as Message;
   const liveTool = {
-    id: "tool-message-live",
+    id: "tool-message",
     type: "tool",
     tool_call_id: "call-1",
     content: "live",
@@ -620,6 +622,100 @@ test("parseThreadMessagesPageResponse rejects an invalid pagination cursor", () 
       next_before_seq: null,
     }),
   ).toThrow("invalid next_before_seq");
+});
+
+test("parallel results arriving after Steer stay with their calls across history pages and checkpoint replay", () => {
+  const ids = ["spring", "summer", "autumn"];
+  const invocation: Message = {
+    type: "ai",
+    id: "invoke",
+    content: "",
+    tool_calls: ids.map((id) => ({
+      name: "task",
+      id,
+      args: { description: id },
+    })),
+  };
+  const pending = ids.map(
+    (id): Message => ({
+      type: "tool",
+      name: "task",
+      id: `result-${id}`,
+      tool_call_id: id,
+      content: "",
+      additional_kwargs: { run_id: "run-1", subagent_pending: true },
+    }),
+  );
+  const steer: Message = {
+    type: "human",
+    id: "steer",
+    content: "Ask me first",
+  };
+  const older = [
+    { ...runMessage(12), content: invocation },
+    ...pending.map((content, i) => ({ ...runMessage(14 + i), content })),
+    { ...runMessage(17), content: steer },
+  ];
+  const newer = pending.map((message, i) => ({
+    ...runMessage(19 + i),
+    content: {
+      ...message,
+      additional_kwargs: {
+        subagent_status: "completed",
+        subagent_token_usage: {
+          input_tokens: 10,
+          output_tokens: i + 1,
+          total_tokens: 11 + i,
+        },
+      },
+    },
+  }));
+  // Only one result has arrived while the other tasks are still running.
+  const partial = reconcileThreadHistoryRows(older, newer.slice(0, 1), false);
+  const active = mergeMessages(
+    buildVisibleHistoryMessages(partial, new Set()),
+    pending,
+    [],
+  );
+  function rendered(messages: Message[], loading: boolean) {
+    return collectRenderedSubtasks(
+      getMessageGroups(messages, { isCurrentTurnLoading: loading }),
+      { isLoading: loading, activeRunId: "run-1" },
+      "Failed",
+      "Task",
+    ).updates;
+  }
+  expect(rendered(active, true).map((task) => task.status)).toEqual([
+    "completed",
+    "in_progress",
+    "in_progress",
+  ]);
+
+  const rows = flattenThreadHistoryPages([
+    { data: newer, has_more: true, next_before_seq: 19 },
+    { data: older, has_more: false, next_before_seq: null },
+  ]);
+  const history = buildVisibleHistoryMessages(
+    reconcileThreadHistoryRows([], rows, true),
+    new Set(),
+  );
+  // Export builds visible history directly from the flattened pages.
+  const exported = buildVisibleHistoryMessages(rows, new Set());
+  expect(mergeMessages(exported, [], [])).toEqual(history);
+  for (const live of [[], pending]) {
+    const merged = mergeMessages(history, live, []);
+    expect(merged.map((m) => m.additional_kwargs?.deerflow_seq)).toEqual([
+      12, 14, 15, 16, 17,
+    ]);
+    const tasks = rendered(merged, false);
+    ids.forEach((id, i) => {
+      expect(tasks[i]).toMatchObject({
+        id: JSON.stringify(["invoke", id]),
+        status: "completed",
+        usage: { totalTokens: 11 + i },
+      });
+    });
+  }
 });
 
 test("flattenThreadHistoryPages prepends backward pages in global seq order", () => {
@@ -1674,7 +1770,7 @@ test("local turn order keeps an existing clarification card with its original tu
   const baselineIdentities = new Set([
     "message:previous-human",
     "message:previous-answer",
-    "tool:clarification-call",
+    "message:clarification-card",
   ]);
 
   // A live checkpoint tail can be woven after the newly persisted human
@@ -1738,7 +1834,7 @@ test("local turn order preserves relative order across displaced message sources
         currentStep,
       ],
       new Set(["message:previous-human", "message:baseline-answer"]),
-      new Set(["tool:history-only-call"]),
+      new Set(["message:history-only-card"]),
     ),
   ).toEqual([
     previousHuman,
@@ -1793,7 +1889,7 @@ test("current turn run id derivation selects only visible unconfirmed steps", ()
         confirmedHistoryStep,
       ],
       new Set(["message:baseline-step"]),
-      new Set(["tool:confirmed-history-call"]),
+      new Set(["message:confirmed-history-step"]),
     ),
   ).toEqual(new Set(["run-current"]));
   expect(
@@ -1823,7 +1919,7 @@ test("history-confirmed live cards are not derived as current-run steps", () => 
     run_id: "run-previous",
   } as Message;
   const baselineIdentities = new Set(["message:previous-human"]);
-  const historyIdentities = new Set(["tool:old-history-call"]);
+  const historyIdentities = new Set(["message:old-history-card"]);
   const currentTurnRunIds = getCurrentTurnRunIds(
     [oldHistoryCard],
     baselineIdentities,
@@ -1861,7 +1957,7 @@ test("local turn order repairs a displaced suffix when the human is first", () =
     restoreLocalTurnMessageOrder(
       [currentHuman, oldHistoryCard],
       new Set(),
-      new Set(["tool:old-history-call"]),
+      new Set(["message:old-history-card"]),
     ),
   ).toEqual([oldHistoryCard, currentHuman]);
 });
@@ -1986,7 +2082,7 @@ test("local turn order keeps the current run's persisted steps after the new hum
     "message:previous-human",
     "message:current-human",
     "message:current-step",
-    "tool:call-current",
+    "message:current-tool",
   ]);
 
   // The human already at its correct position, followed by its own steps.
@@ -2084,7 +2180,7 @@ test("local turn order restores a clarification card that only canonical history
   const historyIdentities = new Set([
     "message:previous-human",
     "message:previous-answer",
-    "tool:clarification-call",
+    "message:clarification-card",
   ]);
 
   // The merged list has the card woven after the new human (from history).
@@ -2143,6 +2239,15 @@ test("reconnected turn order moves same-run steps back behind the user message",
   expect(
     restoreReconnectedTurnMessageOrder([stepA1, stepA2, human, stepB1]),
   ).toEqual([human, stepA1, stepA2, stepB1]);
+
+  // An unreadable call list must not split narration from its tool result.
+  const truncated = {
+    ...stepA1,
+    tool_calls: '[{"id":"tc-a2"',
+  } as unknown as Message;
+  expect(
+    restoreReconnectedTurnMessageOrder([truncated, stepA2, human, stepB1]),
+  ).toEqual([human, truncated, stepA2, stepB1]);
 });
 
 test("reconnected turn order leaves a resent turn after an interrupted run untouched", () => {

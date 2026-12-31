@@ -4,20 +4,44 @@ In order to set this up, follow instructions at:
 https://docs.byteplus.com/en/docs/InfoQuest/What_is_Info_Quest
 """
 
+import asyncio
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Self
 
 import httpx
+from httpx import HTTPStatusError
 
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.url_safety import safe_public_result_url as _safe_public_url
+from deerflow.trace_context import ensure_trace_id
 
 logger = logging.getLogger(__name__)
 
 # httpx defaults to a 5s timeout. This bounds local connect/read inactivity;
 # fetch_timeout and fetch_navigation_timeout configure the remote crawl only.
 _REQUEST_TIMEOUT_SECONDS = 30
+
+
+class InfoQuestHTTPFailure(str):
+    """Carry the InfoQuest response status while preserving the client string contract."""
+
+    status_code: int
+
+    def __new__(cls, message: str, status_code: int) -> Self:
+        failure = super().__new__(cls, message)
+        failure.status_code = status_code
+        return failure
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.status_code
+
+    @classmethod
+    def forbidden(cls, tool: str, alternative: str) -> Self:
+        message = f"InfoQuest denied access (HTTP 403). Check account permissions and regional availability. The operator can switch {tool} to {alternative} in config.yaml."
+        logger.warning("%s | trace_id=%s", message, ensure_trace_id())
+        return cls(f"Error: {message}", 403)
 
 
 class InfoQuestResponseError(ValueError):
@@ -42,7 +66,7 @@ class InfoQuestClient:
         self.search_time_range = search_time_range
         self.image_search_time_range = image_search_time_range
         self.image_size = image_size
-        self.api_key_set = bool(os.getenv("INFOQUEST_API_KEY"))
+        self.api_key_set = resolve_api_key(os.getenv("INFOQUEST_API_KEY")) is not None
         if logger.isEnabledFor(logging.DEBUG):
             config_details = (
                 f"\n📋 Configuration Details:\n"
@@ -79,13 +103,17 @@ class InfoQuestClient:
 
         logger.debug("Sending crawl request to InfoQuest API")
         try:
-            async with httpx.AsyncClient(follow_redirects=True) as client:
+            async with await asyncio.to_thread(httpx.AsyncClient, follow_redirects=True) as client:
                 response = await client.post("https://reader.infoquest.bytepluses.com", headers=headers, json=data, timeout=_REQUEST_TIMEOUT_SECONDS)
 
             # Check if status code is not 200
             if response.status_code != 200:
+                if response.status_code == 403:
+                    return InfoQuestHTTPFailure.forbidden("web_fetch", "Jina AI Reader")
                 error_message = f"fetch API returned status {response.status_code}: {response.text}"
                 logger.debug("InfoQuest Crawler fetch API return status %d: %s for URL: %s", response.status_code, response.text, url)
+                if 400 <= response.status_code <= 599:
+                    return InfoQuestHTTPFailure(f"Error: {error_message}", response.status_code)
                 return f"Error: {error_message}"
 
             # Check for empty response
@@ -146,8 +174,9 @@ class InfoQuestClient:
         }
 
         # Add API key if available
-        if os.getenv("INFOQUEST_API_KEY"):
-            headers["Authorization"] = f"Bearer {os.getenv('INFOQUEST_API_KEY')}"
+        api_key = resolve_api_key(os.getenv("INFOQUEST_API_KEY"))
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
             logger.debug("API key added to request headers")
         else:
             logger.warning("InfoQuest API key is not set. Provide your own key for authentication.")
@@ -196,7 +225,7 @@ class InfoQuestClient:
         if site != "":
             params["site"] = site
 
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        async with await asyncio.to_thread(httpx.AsyncClient, follow_redirects=True) as client:
             response = await client.post("https://search.infoquest.bytepluses.com", headers=headers, json=params, timeout=_REQUEST_TIMEOUT_SECONDS)
         response.raise_for_status()
 
@@ -382,6 +411,14 @@ class InfoQuestClient:
 
         except InfoQuestResponseError:
             return "Error: InfoQuest returned an unexpected response format"
+        except HTTPStatusError as e:
+            if e.response.status_code == 403:
+                return InfoQuestHTTPFailure.forbidden("web_search", "DuckDuckGo")
+            error_message = f"InfoQuest Web-Search - Search tool execution failed | mode=asynchronous | error={str(e)}"
+            logger.error(error_message)
+            if 400 <= e.response.status_code <= 599:
+                return InfoQuestHTTPFailure(f"Error: {error_message}", e.response.status_code)
+            return f"Error: {error_message}"
         except Exception as e:
             error_message = f"InfoQuest Web-Search - Search tool execution failed | mode=asynchronous | error={str(e)}"
             logger.error(error_message)
@@ -440,7 +477,7 @@ class InfoQuestClient:
         elif self.image_size:
             logger.warning(f"image_size {self.image_size} is not valid, must be 'l', 'm', or 'i'")
 
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        async with await asyncio.to_thread(httpx.AsyncClient, follow_redirects=True) as client:
             response = await client.post("https://search.infoquest.bytepluses.com", headers=headers, json=params, timeout=_REQUEST_TIMEOUT_SECONDS)
         response.raise_for_status()
 
@@ -509,6 +546,14 @@ class InfoQuestClient:
 
         except InfoQuestResponseError:
             return "Error: InfoQuest returned an unexpected response format"
+        except HTTPStatusError as e:
+            if e.response.status_code == 403:
+                return InfoQuestHTTPFailure.forbidden("image_search", "DuckDuckGo")
+            error_message = f"InfoQuest Image Search - Image search tool execution failed | mode=asynchronous | error={str(e)}"
+            logger.error(error_message)
+            if 400 <= e.response.status_code <= 599:
+                return InfoQuestHTTPFailure(f"Error: {error_message}", e.response.status_code)
+            return f"Error: {error_message}"
         except Exception as e:
             error_message = f"InfoQuest Image Search - Image search tool execution failed | mode=asynchronous | error={str(e)}"
             logger.error(error_message)

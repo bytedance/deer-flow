@@ -6,12 +6,14 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 
+import type { ArtifactSelectionEdit } from "@/core/artifacts/selection";
 import {
   appendSidecarReference,
   buildMessageSidecarContext,
@@ -25,6 +27,9 @@ import type { ThreadStreamOptions } from "@/core/threads/hooks";
 export type SidecarReference = SidecarReferenceStateItem;
 
 type SidecarContextValue = {
+  artifactEdit: ArtifactSelectionEdit | null;
+  beginArtifactEdit: (edit: ArtifactSelectionEdit) => void;
+  clearArtifactEdit: (id?: string) => void;
   open: boolean;
   activeReferences: SidecarReference[];
   conversationQuotes: SidecarReference[];
@@ -34,9 +39,10 @@ type SidecarContextValue = {
   isMock?: boolean;
   sidecarThreadId: string | null;
   setSidecarThreadId: (threadId: string | null) => void;
+  /** Resolves to `undefined` when the parent chat was left before the answer. */
   restoreSidecarThread: (options?: {
     force?: boolean;
-  }) => Promise<string | null>;
+  }) => Promise<string | null | undefined>;
   addContextToConversation: (context: SidecarContext) => void;
   clearConversationQuotes: (ids?: number[]) => void;
   clearActiveReferences: () => void;
@@ -64,6 +70,20 @@ export function SidecarProvider({
   isMock?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [artifactEdit, setArtifactEdit] =
+    useState<ArtifactSelectionEdit | null>(null);
+  const clearArtifactEdit = useCallback(
+    (id?: string) => {
+      if (id && artifactEdit?.id !== id) return;
+      setArtifactEdit(null);
+      setActiveReferences((references) =>
+        references.filter(
+          (reference) => reference.context !== artifactEdit?.context,
+        ),
+      );
+    },
+    [artifactEdit],
+  );
   const [activeReferences, setActiveReferences] = useState<SidecarReference[]>(
     [],
   );
@@ -77,9 +97,17 @@ export function SidecarProvider({
   const parentThreadIdRef = useRef(parentThreadId);
   const sidecarThreadIdRef = useRef<string | null>(null);
   const restoreRequestRef = useRef<{
-    parentThreadId: string;
-    promise: Promise<string | null>;
+    controller: AbortController;
+    promise: Promise<string | null | undefined>;
   } | null>(null);
+
+  useLayoutEffect(
+    () => () => {
+      restoreRequestRef.current?.controller.abort();
+      restoreRequestRef.current = null;
+    },
+    [parentThreadId],
+  );
 
   const updateSidecarThreadId = useCallback((threadId: string | null) => {
     sidecarThreadIdRef.current = threadId;
@@ -104,6 +132,7 @@ export function SidecarProvider({
     setSidecarContext(context);
     updateSidecarThreadId(null);
     setConversationQuotes([]);
+    setArtifactEdit(null);
   }, [context, parentThreadId, updateSidecarThreadId]);
 
   const restoreSidecarThread = useCallback(
@@ -115,20 +144,22 @@ export function SidecarProvider({
         return sidecarThreadIdRef.current;
       }
 
-      const restoreRequest = restoreRequestRef.current;
-      if (restoreRequest?.parentThreadId === parentThreadId) {
-        return restoreRequest.promise;
+      if (restoreRequestRef.current) {
+        return restoreRequestRef.current.promise;
       }
 
+      const controller = new AbortController();
+      const { signal } = controller;
       const promise = findLatestSidecarThread({
         parentThreadId,
         isMock,
+        signal,
       })
         .then((thread) => {
-          const threadId = thread?.thread_id ?? null;
-          if (parentThreadIdRef.current !== parentThreadId) {
-            return null;
+          if (signal.aborted) {
+            return undefined;
           }
+          const threadId = thread?.thread_id ?? null;
           // Reconcile the cache with the backend: adopt a freshly found
           // thread, and on a forced refresh clear a stale id when the backend
           // no longer has a matching sidecar thread.
@@ -141,17 +172,14 @@ export function SidecarProvider({
           }
           return threadId;
         })
-        .catch(() => null)
+        .catch(() => (signal.aborted ? undefined : null))
         .finally(() => {
           if (restoreRequestRef.current?.promise === promise) {
             restoreRequestRef.current = null;
           }
         });
 
-      restoreRequestRef.current = {
-        parentThreadId,
-        promise,
-      };
+      restoreRequestRef.current = { controller, promise };
 
       return promise;
     },
@@ -188,6 +216,14 @@ export function SidecarProvider({
       );
     },
     [createReference],
+  );
+
+  const beginArtifactEdit = useCallback(
+    (edit: ArtifactSelectionEdit) => {
+      setArtifactEdit(edit);
+      openContext(edit.context);
+    },
+    [openContext],
   );
 
   const clearConversationQuotes = useCallback((ids?: number[]) => {
@@ -228,6 +264,9 @@ export function SidecarProvider({
 
   const value = useMemo<SidecarContextValue>(
     () => ({
+      artifactEdit,
+      beginArtifactEdit,
+      clearArtifactEdit,
       open,
       activeReferences,
       conversationQuotes,
@@ -247,6 +286,9 @@ export function SidecarProvider({
       close,
     }),
     [
+      artifactEdit,
+      beginArtifactEdit,
+      clearArtifactEdit,
       activeReferences,
       addContextToConversation,
       clearActiveReferences,

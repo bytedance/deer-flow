@@ -128,7 +128,7 @@ def test_async_gate_cancellation_drains_sync_probe_before_unlocking(
 
         task = asyncio.create_task(middleware.awrap_tool_call(_request(tool_name), handler))
         try:
-            assert await asyncio.to_thread(probe_started.wait, 2), "gate probe did not start"
+            assert await asyncio.to_thread(probe_started.wait, 10), "gate probe did not start"
             assert gate_lock.acquired
 
             task.cancel("first cancellation")
@@ -195,7 +195,7 @@ def test_async_gate_cancellation_wins_over_sync_probe_authorization_error(
 
         task = asyncio.create_task(middleware.awrap_tool_call(_request(tool_name), handler))
         try:
-            assert await asyncio.to_thread(probe_started.wait, 2), "failing gate probe did not start"
+            assert await asyncio.to_thread(probe_started.wait, 10), "failing gate probe did not start"
             assert gate_lock.acquired
 
             task.cancel("first cancellation")

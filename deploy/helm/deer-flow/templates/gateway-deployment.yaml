@@ -1,3 +1,4 @@
+{{- $pgRevision := include "deer-flow.externalPostgresRevision" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,7 +11,7 @@ spec:
   replicas: {{ .Values.gateway.replicas }}
   {{- with .Values.gateway.strategy }}
   strategy:
-    {{- toYaml . | nindent 4 }}
+    {{- include "deer-flow.strategy" . | nindent 4 }}
   {{- end }}
   selector:
     matchLabels:
@@ -26,6 +27,15 @@ spec:
         # get live updates, so without this a config-only upgrade is ignored).
         checksum/config: {{ include "deer-flow.configChecksum" . }}
         checksum/extensions: {{ include "deer-flow.extensionsChecksum" . }}
+        # Restart the Gateway to reload its Secret-backed URLs when a bundled Service is renamed.
+        {{- if .Values.postgresql.enabled }}
+        deerflow.tech/postgres-service: {{ include "deer-flow.postgresFullname" . | quote }}
+        {{- else if $pgRevision }}
+        deerflow.tech/postgres-revision: {{ $pgRevision | quote }}
+        {{- end }}
+        {{- if .Values.redis.enabled }}
+        deerflow.tech/redis-service: {{ include "deer-flow.redisFullname" . | quote }}
+        {{- end }}
     spec:
       {{- include "deer-flow.imagePullSecrets" . | nindent 6 }}
       # MUST exceed preStop sleep + uvicorn --timeout-graceful-shutdown + the
@@ -51,17 +61,19 @@ spec:
       # API updates land in the home volume (PVC or pod-local emptyDir).
       initContainers:
         - name: init-home
-          image: busybox:1.36
-          command: ["sh", "-c", "mkdir -p /home-pvc/deer-flow/data /home-pvc/deer-flow/extensions-config"]
+          image: {{ include "deer-flow.initImage" . }}
+          command: ["sh", "-c", "mkdir -p /home-pvc/deer-flow/data /home-pvc/deer-flow/extensions-config /home-pvc/deer-flow/extensions"]
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.gateway.initContainers.resources | nindent 12 }}
           volumeMounts:
             - name: home
               mountPath: /home-pvc
         - name: init-extensions
-          image: busybox:1.36
+          image: {{ include "deer-flow.initImage" . }}
           command: ["sh", "-c"]
           args:
             - |
@@ -73,6 +85,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.gateway.initContainers.resources | nindent 12 }}
           volumeMounts:
             - name: extensions-seed
               mountPath: /extensions-seed
@@ -126,6 +140,11 @@ spec:
               value: /app/backend/config.yaml
             - name: DEER_FLOW_EXTENSIONS_CONFIG_PATH
               value: /app/backend/.deer-flow/extensions-config/extensions_config.json
+            # Runtime extension installs (`deerflow extensions install` in this
+            # Pod) go to the extensions directory mounted below instead of the
+            # image's virtualenv or the read-only config.yaml ConfigMap.
+            - name: DEER_FLOW_EXTENSIONS_DIR
+              value: /var/lib/deer-flow/extensions
             - name: DEER_FLOW_CHANNELS_LANGGRAPH_URL
               value: http://gateway:8001/api
             - name: DEER_FLOW_CHANNELS_GATEWAY_URL
@@ -195,13 +214,13 @@ spec:
                   (bundled StatefulSet, external databaseUrl, or an existing
                   Secret). In sqlite/memory mode the env is omitted and
                   config.yaml's database.postgres_url is never read. */ -}}
-            {{- $pgConfigured := or .Values.postgresql.enabled .Values.postgresql.external.databaseUrl .Values.postgresql.external.existingSecret .Values.postgresql.existingSecret -}}
+            {{- $pgConfigured := or .Values.postgresql.enabled .Values.postgresql.external.databaseUrl (include "deer-flow.databaseUserSecret" .) -}}
             {{- if $pgConfigured }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ include "deer-flow.databaseUrlSecret" . }}
-                  key: database-url
+                  key: {{ include "deer-flow.databaseUrlKey" $pgRevision }}
             {{- end }}
             {{- /* Redis stream-bridge URL — only mounted when redis is configured
                   (bundled StatefulSet, external URL, or an existing Secret).
@@ -270,6 +289,13 @@ spec:
             - name: home
               mountPath: /app/backend/.deer-flow
               subPath: deer-flow
+            # Runtime-installed extensions, kept apart from the runtime data
+            # above. One replica only: an install must be followed by an
+            # explicit restart, and every Pod sharing this directory would see
+            # a half-published upgrade while one is in flight.
+            - name: home
+              mountPath: /var/lib/deer-flow/extensions
+              subPath: deer-flow/extensions
             # Pod-local home for DeerMem's rebuildable SQLite retrieval index
             # (config memory.backend_config.retrieval_index_path). SQLite WAL is
             # unsupported on network filesystems and peers must not rebuild or
@@ -291,6 +317,10 @@ spec:
           {{- else if .Values.skills.configMap }}
           configMap:
             name: {{ .Values.skills.configMap }}
+            {{- with .Values.skills.configMapItems }}
+            items:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
           {{- else }}
           emptyDir: {}
           {{- end }}

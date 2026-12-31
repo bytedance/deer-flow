@@ -28,7 +28,8 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import create_async_engine
+from alembic import command
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from support.postgres import asyncpg_test_url
 
 # Pre-import models so Base.metadata is populated before bootstrap reads it.
@@ -46,6 +47,7 @@ from deerflow.persistence.bootstrap import (
 )
 from deerflow.persistence.migrations._helpers import _normalize_default
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 
 # Mark only async tests via the decorator below; module-level pytestmark would
 # spuriously warn for the sync ``TestDecideState`` cases.
@@ -386,6 +388,58 @@ async def _drift_engine(tmp_path: Path, backend: str):
     return engine, schema
 
 
+@asyncio_test
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_scheduled_task_delegation_and_cron_cursor_upgrade_retry_and_downgrade(tmp_path, backend):
+    previous = "0062_mcp_agent_grants"
+    revision = "0072_scheduled_cron_cursor"
+    engine, schema = await _drift_engine(tmp_path, backend)
+    try:
+        cfg = _get_alembic_config(engine, postgres_schema=schema or None)
+        await asyncio.to_thread(command.upgrade, cfg, previous)
+        insert = sa.text(
+            "INSERT INTO scheduled_tasks "
+            "(id, user_id, context_mode, title, prompt, schedule_type, schedule_spec, timezone, status, "
+            "overlap_policy, run_count, last_occurrence_seq, created_at, updated_at) "
+            "VALUES ('existing', 'owner', 'fresh_thread_per_run', 'Report', 'Write report', 'cron', "
+            "'{}', 'UTC', 'paused', 'enqueue', 4, 4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        async with engine.begin() as conn:
+            await conn.execute(insert)
+
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        repo = ScheduledTaskRepository(async_sessionmaker(engine, expire_on_commit=False))
+        task = await repo.get("existing", user_id="owner")
+        assert task["subagent_enabled"] is False
+        assert task["run_count"] == 4
+        assert "cron_cursor_local" not in task
+        assert (await repo.get_internal("existing"))["cron_cursor_local"] is None
+
+        await repo.update("existing", user_id="owner", updates={"subagent_enabled": True})
+        await asyncio.to_thread(command.stamp, cfg, previous)
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        assert (await repo.get("existing", user_id="owner"))["subagent_enabled"] is True
+
+        await asyncio.to_thread(command.downgrade, cfg, previous)
+        async with engine.connect() as conn:
+            columns = await conn.run_sync(lambda sync: sa.inspect(sync).get_columns("scheduled_tasks"))
+            assert {"subagent_enabled", "cron_cursor_local"}.isdisjoint(column["name"] for column in columns)
+            row = (await conn.execute(sa.text("SELECT title, run_count FROM scheduled_tasks WHERE id = 'existing'"))).one()
+            assert row == ("Report", 4)
+
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        task = await repo.get("existing", user_id="owner")
+        assert task["subagent_enabled"] is False
+        assert task["run_count"] == 4
+    finally:
+        try:
+            if schema:
+                async with engine.begin() as conn:
+                    await conn.execute(sa.text(f'DROP SCHEMA "{schema}" CASCADE'))
+        finally:
+            await engine.dispose()
+
+
 def _seed_at_revision(revision: str, *, drop_version_row: bool):
     async def seed(engine, schema: str) -> None:
         await asyncio.to_thread(_upgrade, _get_alembic_config(engine, postgres_schema=schema), revision)
@@ -599,8 +653,15 @@ async def test_versioned_branch_is_noop_at_head(tmp_path: Path) -> None:
         # First bootstrap takes us through the empty branch.
         await bootstrap_schema(engine, backend="sqlite")
         cols_before = await _runs_columns(engine)
-        # Second call hits the versioned branch.
-        await bootstrap_schema(engine, backend="sqlite")
+        # Inspection, direct upgrades and Gateway startup at head are read-only.
+        async with engine.begin() as writer:
+            await writer.exec_driver_sql("BEGIN IMMEDIATE")
+            cfg = _get_alembic_config(engine)
+            await asyncio.to_thread(command.current, cfg)
+            await asyncio.to_thread(command.show, cfg, "current")
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+            await asyncio.to_thread(command.upgrade, cfg, "heads")
+            await bootstrap_schema(engine, backend="sqlite")
         cols_after = await _runs_columns(engine)
         assert cols_after == cols_before
         assert await _alembic_version(engine) == HEAD
@@ -1022,13 +1083,7 @@ async def test_legacy_backfill_duplicate_channel_connections_does_not_crash(
 
 class TestDecideState:
     def test_empty(self):
-        assert _decide_state({"has_alembic_version": False, "has_deerflow_tables": False}) == "empty"
-
-    def test_empty_with_unrelated_tables(self):
-        # LangGraph checkpointer tables present but DeerFlow has nothing yet.
-        # ``has_deerflow_tables`` is derived from the metadata intersection in
-        # production, so the only thing the decision function needs is the
-        # bool itself.
+        # A fresh DB and one with only unrelated tables both have no managed tables.
         assert _decide_state({"has_alembic_version": False, "has_deerflow_tables": False}) == "empty"
 
     def test_legacy(self):

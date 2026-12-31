@@ -85,4 +85,12 @@ const config = {
   },
 };
 
-export default withNextra(config);
+const nextConfig = withNextra(config);
+// Nextra shares this content loader between webpack and Turbopack.
+const [mdxLoader] = nextConfig.turbopack.rules["*.{md,mdx}"].loaders;
+mdxLoader.options = { ...mdxLoader.options, nextraLoader: mdxLoader.loader };
+mdxLoader.loader = fileURLToPath(
+  new URL("./src/core/blog/mdx-loader.cjs", import.meta.url),
+);
+
+export default nextConfig;

@@ -27,6 +27,22 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def is_local_sandbox_use(sandbox_use: object) -> bool:
+    """Whether *sandbox_use* selects an in-process local sandbox provider.
+
+    This is the wizard's conservative script-side check; it deliberately avoids
+    importing the harness catalog and is not exactly equivalent to
+    ``deerflow.config.sandbox_config.is_local_sandbox_use``. Non-string values
+    fail closed and return ``False``.
+    """
+    normalized = sandbox_use.strip() if isinstance(sandbox_use, str) else ""
+    return (
+        normalized == "local"
+        or normalized.endswith(":LocalSandboxProvider")
+        or normalized.startswith(("deerflow.sandbox.local:", "deerflow.sandbox.local."))
+    )
+
+
 # ── .env helpers ──────────────────────────────────────────────────────────────
 
 def read_env_file(env_path: Path) -> dict[str, str]:
@@ -189,7 +205,7 @@ def build_minimal_config(
     web_fetch_tool_name: str = "web_fetch",
     web_fetch_extra_config: dict | None = None,
     sandbox_use: str = "deerflow.sandbox.local:LocalSandboxProvider",
-    allow_host_bash: bool = False,
+    sandbox_env_vars: list[str] | tuple[str, ...] | None = None,
     include_bash_tool: bool = False,
     include_write_tools: bool = True,
     channel_connection_providers: list[str] | None = None,
@@ -210,8 +226,8 @@ def build_minimal_config(
     if env_var:
         model_entry[api_key_field] = f"${env_var}"
     extra_model_fields = dict(extra_model_config or {})
-    if "base_url" in extra_model_fields and not base_url:
-        base_url = extra_model_fields.pop("base_url")
+    configured_base_url = extra_model_fields.pop("base_url", None)
+    base_url = base_url or configured_base_url
     if base_url:
         model_entry["base_url"] = base_url
     if extra_model_fields:
@@ -231,16 +247,19 @@ def build_minimal_config(
         web_fetch_use=web_fetch_use,
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
-        include_bash_tool=include_bash_tool,
+        include_bash_tool=include_bash_tool and not is_local_sandbox_use(sandbox_use),
         include_write_tools=include_write_tools,
     )
     data["tools"] = tools
     sandbox_config = deepcopy(data.get("sandbox") if isinstance(data.get("sandbox"), dict) else {})
     sandbox_config["use"] = sandbox_use
-    if sandbox_use == "deerflow.sandbox.local:LocalSandboxProvider":
-        sandbox_config["allow_host_bash"] = allow_host_bash
-    else:
-        sandbox_config.pop("allow_host_bash", None)
+    sandbox_config.pop("allow_host_bash", None)
+    if sandbox_env_vars:
+        existing_env = sandbox_config.get("environment")
+        sandbox_env = dict(existing_env) if isinstance(existing_env, dict) else {}
+        for var_name in sandbox_env_vars:
+            sandbox_env[var_name] = f"${var_name}"
+        sandbox_config["environment"] = sandbox_env
     data["sandbox"] = sandbox_config
     if channel_connection_providers is not None:
         data["channel_connections"] = _build_channel_connections_config(channel_connection_providers)
@@ -272,7 +291,7 @@ def write_config_yaml(
     web_fetch_tool_name: str = "web_fetch",
     web_fetch_extra_config: dict | None = None,
     sandbox_use: str = "deerflow.sandbox.local:LocalSandboxProvider",
-    allow_host_bash: bool = False,
+    sandbox_env_vars: list[str] | tuple[str, ...] | None = None,
     include_bash_tool: bool = False,
     include_write_tools: bool = True,
     channel_connection_providers: list[str] | None = None,
@@ -307,7 +326,7 @@ def write_config_yaml(
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
         sandbox_use=sandbox_use,
-        allow_host_bash=allow_host_bash,
+        sandbox_env_vars=sandbox_env_vars,
         include_bash_tool=include_bash_tool,
         include_write_tools=include_write_tools,
         channel_connection_providers=channel_connection_providers,

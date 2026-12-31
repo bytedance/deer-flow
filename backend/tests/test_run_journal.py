@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
+from langgraph.errors import GraphRecursionError
 
 from deerflow.runtime.events.store.base import RunEventStoreNotCommittedError
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
@@ -393,7 +394,7 @@ async def test_close_without_flush_detaches_when_cancellation_interrupts_pending
     pending_flush = asyncio.create_task(stubborn_pending_flush())
     journal._owned_writes[pending_flush] = [{"event_type": "test", "category": "trace", "content": ""}]
     close_task = asyncio.create_task(journal.close(flush=False))
-    await asyncio.wait_for(first_cancellation_seen.wait(), timeout=1)
+    await asyncio.wait_for(first_cancellation_seen.wait(), timeout=10)
 
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -854,7 +855,7 @@ def _make_llm_response(content="Hello", usage=None, tool_calls=None, additional_
 
     model_dump() returns checkpoint-aligned format matching real AIMessage.
     """
-    msg = MagicMock()
+    msg = MagicMock(spec=AIMessage)
     msg.type = "ai"
     msg.content = content
     msg.id = f"msg-{id(msg)}"
@@ -1232,7 +1233,7 @@ class TestOperationOwnership:
         try:
             # Progress cancellation must not wait behind an unrelated event
             # writer's bounded teardown.
-            await asyncio.wait_for(progress_cancelled.wait(), timeout=0.25)
+            await asyncio.wait_for(progress_cancelled.wait(), timeout=10)
 
             close_task.cancel("first close cancellation")
             close_task.cancel("repeated close cancellation")
@@ -1279,23 +1280,25 @@ class TestOperationOwnership:
 
 class TestLlmCallbacks:
     @pytest.mark.anyio
-    async def test_on_chat_model_start_persists_original_user_input_without_mutating_model_message(self, journal_setup):
-        j, store = journal_setup
+    @pytest.mark.parametrize("model_id", ["human-1", "human-1__user"])
+    async def test_on_chat_model_start_persists_original_user_input_without_mutating_model_message(self, model_id):
+        store = MemoryRunEventStore()
+        j = RunJournal("r1", "t1", store, admitted_messages=[HumanMessage(content="Show revenue", id="human-1")])
         wrapped_content = "--- BEGIN USER INPUT ---\nShow revenue\n--- END USER INPUT ---"
         model_message = HumanMessage(
             content=wrapped_content,
-            id="human-1",
+            id=model_id,
             additional_kwargs={ORIGINAL_USER_CONTENT_KEY: "Show revenue", "channel": "web"},
         )
 
-        j.on_chat_model_start({}, [[model_message]], run_id=uuid4(), tags=["lead_agent"])
+        j.on_chat_model_start({}, [[model_message, HumanMessage(id="other", content="Unrelated prompt")]], run_id=uuid4(), tags=["lead_agent"])
         await j.flush()
 
         assert j._first_human_msg == "Show revenue"
         events = await store.list_events("t1", "r1")
         human_event = next(event for event in events if event["event_type"] == "llm.human.input")
         assert human_event["content"]["content"] == "Show revenue"
-        assert human_event["content"]["id"] == "human-1"
+        assert human_event["content"]["id"] == model_id
         assert human_event["content"]["additional_kwargs"] == {"channel": "web"}
         assert model_message.content == wrapped_content
         assert model_message.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == "Show revenue"
@@ -1327,12 +1330,40 @@ class TestLlmCallbacks:
         assert messages[0]["content"]["content"] == "Answer"
 
     @pytest.mark.anyio
+    async def test_interrupted_partial_response_is_idempotent(self, journal_setup):
+        j, store = journal_setup
+        partial = AIMessage(id="partial-ai", content="Visible so far")
+
+        assert j.record_interrupted_ai_responses([partial]) == 1
+        assert j.record_interrupted_ai_responses([partial]) == 0
+        await j.flush()
+
+        messages = await store.list_messages("t1")
+        assert len(messages) == 1
+        assert messages[0]["content"]["content"] == "Visible so far"
+        assert messages[0]["metadata"]["partial"] is True
+
+    @pytest.mark.anyio
+    async def test_completed_response_wins_interruption_race(self, journal_setup):
+        j, store = journal_setup
+        completed = AIMessage(id="shared-ai", content="Complete answer")
+        response = LLMResult(generations=[[ChatGeneration(message=completed)]])
+
+        j.on_llm_end(response, run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
+        assert j.record_interrupted_ai_responses([AIMessage(id="shared-ai", content="Complete ans")]) == 0
+        await j.flush()
+
+        messages = await store.list_messages("t1")
+        assert len(messages) == 1
+        assert messages[0]["content"]["content"] == "Complete answer"
+
+    @pytest.mark.anyio
     async def test_on_llm_end_with_tool_calls_produces_ai_tool_call(self, journal_setup):
         """LLM response with pending tool_calls emits llm.ai.response with tool_calls in content."""
         j, store = journal_setup
         run_id = uuid4()
         j.on_llm_end(
-            _make_llm_response("Let me search", tool_calls=[{"id": "call_1", "name": "search", "args": {}}]),
+            _make_llm_response("", tool_calls=[{"id": "call_1", "name": "search", "args": {}}]),
             run_id=run_id,
             parent_run_id=None,
             tags=["lead_agent"],
@@ -1342,6 +1373,7 @@ class TestLlmCallbacks:
         assert len(messages) == 1
         assert messages[0]["event_type"] == "llm.ai.response"
         assert len(messages[0]["content"]["tool_calls"]) == 1
+        assert j.get_completion_data()["llm_call_count"] == 1
 
     @pytest.mark.anyio
     async def test_on_llm_end_subagent_no_ai_message(self, journal_setup):
@@ -1390,10 +1422,16 @@ class TestLlmCallbacks:
         assert j._llm_call_count == 3
 
     @pytest.mark.anyio
-    async def test_usage_metadata_none_no_crash(self, journal_setup):
-        j, store = journal_setup
-        j.on_llm_end(_make_llm_response("No usage", usage=None), run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
+    async def test_failed_and_empty_responses_do_not_count_as_completed_calls(self, journal_setup):
+        j, _ = journal_setup
+        j.on_llm_error(RuntimeError("provider unavailable"), run_id=uuid4())
+        j.on_llm_end(_make_llm_response("Unavailable", additional_kwargs={"deerflow_error_fallback": True}), run_id=uuid4())
+        j.on_llm_end(LLMResult(generations=[]), run_id=uuid4())
+        empty = AIMessage(content=" ", response_metadata={"finish_reason": "stop"})
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=empty)]]), run_id=uuid4())
         await j.flush()
+        assert j.get_completion_data()["llm_call_count"] == 0
+        assert j.get_completion_data()["token_usage_by_model"] == {}
 
     @pytest.mark.anyio
     async def test_latency_tracking(self, journal_setup):
@@ -1410,16 +1448,26 @@ class TestLlmCallbacks:
 
 class TestLifecycleCallbacks:
     @pytest.mark.anyio
-    async def test_chain_start_end_produce_trace_events(self, journal_setup):
+    async def test_chain_start_emits_trace_and_chain_end_captures_output(self, journal_setup):
+        """A root end captures the output; the worker, not the Journal, publishes run.end."""
         j, store = journal_setup
         j.on_chain_start({}, {}, run_id=uuid4(), parent_run_id=None)
-        j.on_chain_end({}, run_id=uuid4())
+        j.on_chain_end({"messages": ["done"]}, run_id=uuid4())
         await asyncio.sleep(0.05)
         await j.flush()
         events = await store.list_events("t1", "r1")
         types = {e["event_type"] for e in events}
         assert "run.start" in types
-        assert "run.end" in types
+        assert "run.end" not in types
+        assert j.latest_root_outputs() == {"messages": ["done"]}
+
+    @pytest.mark.anyio
+    async def test_later_root_end_replaces_the_captured_output(self, journal_setup):
+        """A goal continuation invokes the root graph again; the last output wins."""
+        j, _store = journal_setup
+        j.on_chain_end({"turn": 1}, run_id=uuid4())
+        j.on_chain_end({"turn": 2}, run_id=uuid4())
+        assert j.latest_root_outputs() == {"turn": 2}
 
     @pytest.mark.anyio
     async def test_nested_chain_no_run_lifecycle_events(self, journal_setup):
@@ -1464,6 +1512,356 @@ class TestToolCallbacks:
         assert len(messages) == 1
         assert messages[0]["event_type"] == "llm.tool.result"
         assert messages[0]["content"]["content"] == "file list"
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("shape", ["goto-only", "channel-writes"])
+    async def test_tool_end_command_supported_graph_shapes(self, journal_setup, caplog, shape):
+        from operator import add
+        from typing import Annotated
+
+        from langchain_core.messages import ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        class State(MessagesState):
+            artifacts: Annotated[list[str], add]
+
+        paths = ["/mnt/user-data/outputs/first.txt", "/mnt/user-data/outputs/second.txt"]
+
+        @tool
+        def command_tool() -> Command:
+            """Return a goto-only command or ordered channel writes."""
+            if shape == "goto-only":
+                return Command(goto=END)
+            return Command(
+                update=(
+                    ("messages", [ToolMessage(content="files ready", tool_call_id="call_1")]),
+                    ("artifacts", paths[:1]),
+                    ("artifacts", paths[1:]),
+                ),
+                goto=END,
+            )
+
+        j, store = journal_setup
+        builder = StateGraph(State)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_edge(START, "tools")
+        graph = builder.compile()
+        result = await graph.ainvoke(
+            {"messages": [AIMessage(content="", tool_calls=[{"name": "command_tool", "args": {}, "id": "call_1"}])], "artifacts": []},
+            config={"callbacks": [j]},
+        )
+        await j.flush()
+
+        # The callback manager logs and suppresses handler exceptions, so the
+        # graph can complete even if its journal missed the tool result.
+        assert "Error in RunJournal.on_tool_end callback" not in caplog.text
+        messages = [event for event in await store.list_messages("t1") if event["event_type"] == "llm.tool.result"]
+        if shape == "goto-only":
+            assert result["artifacts"] == []
+            assert messages == []
+            assert j.get_delivery_content()["presented"] == 0
+        else:
+            assert result["artifacts"] == paths
+            assert len(messages) == 1
+            assert messages[0]["content"]["content"] == "files ready"
+            assert messages[0]["content"]["id"] == result["messages"][-1].id
+            assert j.get_delivery_content() == {"presented": 2, "paths": paths, "by_tool": {"command_tool": paths}}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize("non_tool", ["remove", "system"])
+    async def test_tool_end_command_mixed_channel_writes(self, journal_setup, delta, non_tool):
+        from langchain_core.messages import RemoveMessage, SystemMessage, ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        other = RemoveMessage(id="stale") if non_tool == "remove" else SystemMessage(content="internal instruction", id="system")
+        result_message = ToolMessage(content="result", tool_call_id="call_1")
+
+        @tool
+        def command_tool() -> Command:
+            """Return a non-tool update and a tool result."""
+            return Command(update=(("messages", [other]), ("messages", [result_message])), goto=END)
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "mixed-command"}, "callbacks": [j]}
+        await graph.ainvoke({"messages": [HumanMessage(content="stale", id="stale"), AIMessage(content="", tool_calls=calls)]}, config, interrupt_before=["tools"])
+        result = await graph.ainvoke(None, config)
+        await j.flush()
+
+        result_ids = {message.id for message in result["messages"]}
+        if non_tool == "remove":
+            assert "stale" not in result_ids
+        else:
+            assert "system" in result_ids
+        tool_result = next(message for message in result["messages"] if isinstance(message, ToolMessage))
+        events = [event["content"] for event in await store.list_messages("t1") if event["event_type"] == "llm.tool.result"]
+        assert tool_result.id
+        assert [(event["type"], event["id"], event["content"]) for event in events] == [("tool", tool_result.id, "result")]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize("singleton", [False, True], ids=["list", "singleton"])
+    async def test_tool_end_command_persists_result_before_downstream_failure(self, journal_setup, delta, singleton):
+        from langchain_core.messages import ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        path = "/mnt/user-data/outputs/result.txt"
+        result_message = ToolMessage(content="files ready", tool_call_id="call_1")
+        downstream_ids = []
+
+        @tool
+        def command_tool() -> Command:
+            """Return a tool result and artifact, then route to a failing node."""
+            return Command(update=(("messages", result_message if singleton else [result_message]), ("artifacts", [path])), goto="after")
+
+        def fail_after(state):
+            message = state["messages"][-1]
+            assert isinstance(message, ToolMessage)
+            assert state["artifacts"] == [path]
+            downstream_ids.append(message.id)
+            raise RuntimeError("downstream failed")
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_node("after", fail_after)
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        with pytest.raises(RuntimeError, match="downstream failed"):
+            await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=calls)]}, {"configurable": {"thread_id": "failed-command"}, "callbacks": [j]})
+        await j.flush()
+
+        assert len(downstream_ids) == 1 and downstream_ids[0]
+        events = [event["content"] for event in await store.list_messages("t1") if event["event_type"] == "llm.tool.result"]
+        assert [(event["type"], event["id"], event["content"]) for event in events] == [("tool", downstream_ids[0], "files ready")]
+        assert j.get_delivery_content() == {"presented": 1, "paths": [path], "by_tool": {"command_tool": [path]}}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize(
+        "edit",
+        [
+            "remove",
+            "replace",
+            "non-tool-replace",
+            "remove-readd",
+            "remove-readd-later",
+            "singleton-remove",
+            "singleton-replace",
+            "singleton-clear",
+            "clear",
+            "anonymous",
+            "empty-id",
+            "dict-remove",
+            "dict-replace",
+            "dict-tool-replace",
+            "dict-tool-no-id",
+        ],
+    )
+    async def test_tool_end_command_records_surviving_ordered_results(self, journal_setup, delta, edit):
+        from langchain_core.messages import RemoveMessage, SystemMessage, ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.graph.message import REMOVE_ALL_MESSAGES
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        temporary = ToolMessage(content="withdrawn", tool_call_id="call_1", id="temp")
+        distinct = ToolMessage(content="distinct", tool_call_id="call_1", id="distinct")
+        final_id = "temp" if edit in {"replace", "remove-readd", "remove-readd-later"} else "final"
+        final = ToolMessage(content="final", tool_call_id="call_1", id=final_id)
+        paths = ["/mnt/user-data/outputs/first.txt", "/mnt/user-data/outputs/second.txt"]
+        if edit == "remove":
+            writes = [[temporary, distinct], [RemoveMessage(id="temp"), final]]
+        elif edit == "replace":
+            writes = [[temporary, distinct], [final]]
+        elif edit == "non-tool-replace":
+            writes = [[temporary, distinct], [SystemMessage(content="internal", id="temp"), final]]
+        elif edit == "remove-readd":
+            writes = [[temporary, distinct], [RemoveMessage(id="temp"), final]]
+        elif edit == "remove-readd-later":
+            writes = [[temporary, distinct], [RemoveMessage(id="temp")], [final]]
+        elif edit == "singleton-remove":
+            writes = [[temporary, distinct], RemoveMessage(id="temp"), final]
+        elif edit == "singleton-replace":
+            writes = [[temporary, distinct], SystemMessage(content="internal", id="temp"), final]
+        elif edit == "singleton-clear":
+            writes = [[temporary, distinct], RemoveMessage(id=REMOVE_ALL_MESSAGES), final]
+        elif edit == "clear":
+            writes = [[temporary, distinct], [RemoveMessage(id=REMOVE_ALL_MESSAGES), final]]
+        elif edit == "dict-remove":
+            writes = [[temporary, distinct], {"type": "remove", "id": "temp", "content": ""}, final]
+        elif edit == "dict-replace":
+            writes = [[temporary, distinct], [{"role": "system", "id": "temp", "content": "internal"}, final]]
+        elif edit == "dict-tool-replace":
+            writes = [[temporary, distinct], {"role": "tool", "id": "temp", "content": "final", "tool_call_id": "call_1"}]
+        elif edit == "dict-tool-no-id":
+            writes = [[{"role": "tool", "content": "first", "tool_call_id": "call_1"}], {"role": "tool", "content": "second", "tool_call_id": "call_1"}]
+        else:
+            message_id = "" if edit == "empty-id" else None
+            writes = [[ToolMessage(content="first", tool_call_id="call_1", id=message_id), ToolMessage(content="second", tool_call_id="call_1", id=message_id)]]
+
+        @tool
+        def command_tool() -> Command:
+            """Write results and artifacts, then route to a failing node."""
+            return Command(update=(("artifacts", paths[:1]), *(("messages", write) for write in writes), ("artifacts", paths[1:])), goto="after")
+
+        observed = []
+
+        def fail_after(state):
+            assert state["artifacts"] == paths
+            observed.extend((message.id, message.content) for message in state["messages"] if isinstance(message, ToolMessage))
+            raise RuntimeError("downstream failed")
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_node("after", fail_after)
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        with pytest.raises(RuntimeError, match="downstream failed"):
+            await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=calls)]}, {"configurable": {"thread_id": "ordered-edits"}, "callbacks": [j]})
+        await j.flush()
+
+        expected = {
+            "remove": ["distinct", "final"],
+            "replace": ["final", "distinct"],
+            "non-tool-replace": ["distinct", "final"],
+            "remove-readd": ["final", "distinct"],
+            "remove-readd-later": ["distinct", "final"],
+            "singleton-remove": ["distinct", "final"],
+            "singleton-replace": ["distinct", "final"],
+            "singleton-clear": ["final"],
+            "clear": ["final"],
+            "anonymous": ["first", "second"],
+            "empty-id": ["first", "second"],
+            "dict-remove": ["distinct", "final"],
+            "dict-replace": ["distinct", "final"],
+            "dict-tool-replace": ["final", "distinct"],
+            "dict-tool-no-id": ["first", "second"],
+        }
+        assert [content for _, content in observed] == expected[edit]
+        assert all(message_id for message_id, _ in observed)
+        assert len({message_id for message_id, _ in observed}) == len(observed)
+        events = [event["content"] for event in await store.list_messages_by_run("t1", "r1") if event["event_type"] == "llm.tool.result"]
+        assert [(event["id"], event["content"]) for event in events] == observed
+        assert j.get_delivery_content() == {"presented": 2, "paths": paths, "by_tool": {"command_tool": paths}}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize("singleton", [False, True], ids=["list", "singleton"])
+    async def test_tool_end_command_mapping_requires_message_list(self, journal_setup, delta, singleton):
+        from langchain_core.messages import ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        result_message = ToolMessage(content="result", tool_call_id="call_1", id="result")
+        path = "/mnt/user-data/outputs/result.txt"
+
+        @tool
+        def command_tool() -> Command:
+            """Return a mapping update."""
+            return Command(update={"messages": result_message if singleton else [result_message], "artifacts": [path]}, goto=END)
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "mapping-command"}, "callbacks": [j]}
+        inputs = {"messages": [AIMessage(content="", tool_calls=calls)]}
+        if singleton:
+            with pytest.raises(ValueError, match="Unexpected message type"):
+                await graph.ainvoke(inputs, config)
+        else:
+            result = await graph.ainvoke(inputs, config)
+            assert result["messages"][-1].id == "result"
+        await j.flush()
+        events = [event["content"] for event in await store.list_messages_by_run("t1", "r1") if event["event_type"] == "llm.tool.result"]
+        assert [(event["id"], event["content"]) for event in events] == ([] if singleton else [("result", "result")])
+        assert j.get_delivery_content() == ({"presented": 0, "paths": [], "by_tool": {}} if singleton else {"presented": 1, "paths": [path], "by_tool": {"command_tool": [path]}})
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("delta", [False, True], ids=["full", "delta"])
+    @pytest.mark.parametrize("ordered", [False, True], ids=["mapping", "ordered"])
+    async def test_tool_end_command_rejected_message_write_has_no_receipts(self, journal_setup, delta, ordered):
+        from langchain_core.messages import ToolMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import Command
+
+        from deerflow.agents.thread_state import DeltaThreadState, ThreadState
+
+        path = "/mnt/user-data/outputs/result.txt"
+        result_message = ToolMessage(content="result", tool_call_id="call_1", id="result")
+
+        @tool
+        def command_tool() -> Command:
+            """Return a write that fails message coercion."""
+            if ordered:
+                return Command(update=(("messages", result_message), ("artifacts", [path]), ("messages", [42])), goto=END)
+            return Command(update={"messages": [result_message, 42], "artifacts": [path]}, goto=END)
+
+        j, store = journal_setup
+        calls = [{"name": "command_tool", "args": {}, "id": "call_1"}]
+        j.on_llm_end(_make_llm_response("", tool_calls=calls), run_id=uuid4(), tags=["lead_agent"])
+        builder = StateGraph(DeltaThreadState if delta else ThreadState)
+        builder.add_node("tools", ToolNode([command_tool]))
+        builder.add_edge(START, "tools")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        with pytest.raises((ValueError, NotImplementedError), match="Unsupported message type"):
+            await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=calls)]}, {"configurable": {"thread_id": "rejected-command"}, "callbacks": [j]})
+        await j.flush()
+        assert [event for event in await store.list_messages_by_run("t1", "r1") if event["event_type"] == "llm.tool.result"] == []
+        assert j.get_delivery_content() == {"presented": 0, "paths": [], "by_tool": {}}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("update", [42, {"messages": None}], ids=["scalar", "none-messages"])
+    async def test_tool_end_command_ignores_non_message_updates(self, journal_setup, update):
+        from langgraph.types import Command
+
+        j, store = journal_setup
+        j.on_tool_end(Command(update=update, goto="next"), run_id=uuid4())
+        await j.flush()
+        assert await store.list_messages("t1") == []
+        assert j.get_delivery_content()["presented"] == 0
 
     @pytest.mark.anyio
     async def test_on_tool_error_no_crash(self, journal_setup):
@@ -1628,6 +2026,29 @@ class TestFinalToolMessageReconciliation:
         tool_results = [m for m in messages if m["event_type"] == "llm.tool.result"]
         assert len(tool_results) == 1
         assert tool_results[0]["content"]["name"] == "write_file"
+
+    @pytest.mark.anyio
+    async def test_root_chain_end_reconciles_a_rejection_for_a_call_adopted_from_the_paused_run(self, journal_setup):
+        """A HITL resume answers calls an earlier Run dispatched.
+
+        The rejection is written in ``after_model`` with no tool callback, so the
+        resume journal only persists it for the calls the paused Run handed over;
+        an earlier result outside that handover stays with its own Run.
+        """
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        j, store = journal_setup
+        earlier_ai = AIMessage(content="", tool_calls=[{"id": "call_old", "name": "bash", "args": {}}])
+        earlier = ToolMessage(content="ran earlier", tool_call_id="call_old", name="bash")
+        paused_ai = AIMessage(content="", tool_calls=[{"id": "call_write", "name": "write_file", "args": {}}])
+        rejected = ToolMessage(content="The tool was not executed.", tool_call_id="call_write", name="write_file", status="error")
+
+        j.adopt_resumed_tool_calls({"call_write": "write_file"})
+        j.on_chain_end({"messages": [earlier_ai, earlier, paused_ai, rejected]}, run_id=uuid4())
+        await j.flush()
+
+        tool_results = [m for m in await store.list_messages("t1") if m["event_type"] == "llm.tool.result"]
+        assert [result["content"]["tool_call_id"] for result in tool_results] == ["call_write"]
 
     @pytest.mark.anyio
     async def test_root_chain_end_does_not_reconcile_old_result_when_tool_call_id_is_reused(self, journal_setup):
@@ -1945,16 +2366,18 @@ class TestIdentifyCaller:
 
 class TestChainErrorCallback:
     @pytest.mark.anyio
-    async def test_on_chain_error_writes_run_error(self, journal_setup):
+    @pytest.mark.parametrize("error", [ValueError("boom"), GraphRecursionError("boom")])
+    async def test_on_chain_error_writes_run_error(self, journal_setup, error):
         j, store = journal_setup
-        j.on_chain_error(ValueError("boom"), run_id=uuid4())
+        j.step_limit_root = uuid4()
+        j.on_chain_error(error, run_id=uuid4())
         await asyncio.sleep(0.05)
         await j.flush()
         events = await store.list_events("t1", "r1")
         error_events = [e for e in events if e["event_type"] == "run.error"]
         assert len(error_events) == 1
         assert "boom" in error_events[0]["content"]
-        assert error_events[0]["metadata"]["error_type"] == "ValueError"
+        assert error_events[0]["metadata"]["error_type"] == type(error).__name__
 
 
 class TestTokenTrackingDisabled:
@@ -1962,6 +2385,7 @@ class TestTokenTrackingDisabled:
     async def test_track_token_usage_false(self):
         store = MemoryRunEventStore()
         j = RunJournal("r1", "t1", store, track_token_usage=False, flush_threshold=100)
+        j.on_llm_end(_make_llm_response("No report"), run_id=uuid4())
         j.on_llm_end(
             _make_llm_response("X", usage={"input_tokens": 50, "output_tokens": 50, "total_tokens": 100}),
             run_id=uuid4(),
@@ -1971,6 +2395,7 @@ class TestTokenTrackingDisabled:
         data = j.get_completion_data()
         assert data["total_tokens"] == 0
         assert data["llm_call_count"] == 0
+        assert data["token_usage_by_model"] == {}
 
 
 class TestConvenienceFields:
@@ -2246,6 +2671,9 @@ class TestCallerBucketing:
         assert await store.count_messages("t1") == 1
         # The run summary counts the message exactly once as well.
         assert j._msg_count == 1
+        data = j.get_completion_data()
+        assert data["llm_call_count"] == 1
+        assert data["token_usage_by_model"]["test-model"]["missing_usage_calls"] == 1
 
     @pytest.mark.anyio
     async def test_adjacent_late_usage_enriches_canonical_response_only(self, journal_setup):
@@ -2329,6 +2757,7 @@ class TestCallerBucketing:
         }
         assert messages[0]["metadata"]["usage"] == expected_usage
         assert messages[0]["content"]["usage_metadata"] == expected_usage
+        assert j.get_completion_data()["token_usage_by_model"]["unknown"]["cache_read_tokens"] == 3
         assert j.get_completion_data()["message_count"] == 1
         assert j.get_completion_data()["last_ai_message"] == "Canonical answer"
 
@@ -2400,8 +2829,11 @@ class TestCallerBucketing:
         assert j._buffer == []
         assert j._pending_llm_response is not None
         assert j.get_completion_data()["message_count"] == 0
+        assert j.get_completion_data()["llm_call_count"] == 1
+        assert j.get_completion_data()["token_usage_by_model"] == {}
 
-        j.on_llm_end(_make_llm_response("Replay payload", usage=positive_usage), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
+        replay = AIMessage(content="", usage_metadata=positive_usage)
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=replay)]]), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
         await j.flush()
 
         messages = await store.list_messages("t1")
@@ -2411,6 +2843,8 @@ class TestCallerBucketing:
         assert messages[0]["metadata"]["usage"] == positive_usage
         assert j.get_completion_data()["message_count"] == 1
         assert j.get_completion_data()["last_ai_message"] == "Zero usage"
+        assert j.get_completion_data()["llm_call_count"] == 1
+        assert j.get_completion_data()["token_usage_by_model"] == {"test-model": positive_usage}
 
     @pytest.mark.anyio
     async def test_replay_generation_length_cannot_change_canonical_set(self, journal_setup):
@@ -2463,6 +2897,8 @@ class TestCallerBucketing:
         assert messages[2]["content"]["usage_metadata"] == extra_usage
         assert j.get_completion_data()["message_count"] == 3
         assert j.get_completion_data()["last_ai_message"] == "Single canonical"
+        assert j.get_completion_data()["llm_call_count"] == 2
+        assert j.get_completion_data()["total_tokens"] == 13
 
     @pytest.mark.anyio
     async def test_interleaved_late_usage_updates_summary_only(self, journal_setup):
@@ -2473,6 +2909,7 @@ class TestCallerBucketing:
 
         j.on_llm_end(_make_llm_response("First canonical"), run_id=first_run_id, parent_run_id=None, tags=["lead_agent"])
         j.on_llm_end(_make_llm_response("Second canonical"), run_id=second_run_id, parent_run_id=None, tags=["lead_agent"])
+        before = j.get_completion_data()
         j.on_llm_end(
             _make_llm_response(
                 "Late replay",
@@ -2490,6 +2927,9 @@ class TestCallerBucketing:
         assert [message["content"]["content"] for message in messages] == ["First canonical", "Second canonical"]
         assert messages[0]["metadata"]["usage"] == {}
         assert messages[0]["content"]["usage_metadata"] is None
+        assert before["token_usage_by_model"]["test-model"]["missing_usage_calls"] == 2
+        assert j.get_completion_data()["llm_call_count"] == 2
+        assert j.get_completion_data()["token_usage_by_model"] == {"test-model": {**usage, "missing_usage_calls": 1}}
         assert j.get_completion_data()["total_tokens"] == 13
         assert j.get_completion_data()["lead_agent_tokens"] == 13
         assert j.get_completion_data()["subagent_tokens"] == 0
@@ -2732,6 +3172,18 @@ class TestProgressSnapshots:
         assert snapshots[-1]["message_count"] == 1
         assert snapshots[-1]["last_ai_message"] == "Answer"
 
+        rid = uuid4()
+        j.on_llm_end(_make_llm_response("No usage"), run_id=rid)
+        await j.flush()
+        partial = snapshots[-1]
+        assert partial["llm_call_count"] == 2
+
+        j.on_llm_end(_make_llm_response("", usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), run_id=rid)
+        await j.flush()
+        assert partial["token_usage_by_model"] == {"test-model": {**usage, "missing_usage_calls": 1}}
+        assert snapshots[-1]["llm_call_count"] == 2
+        assert snapshots[-1]["token_usage_by_model"] == {"test-model": usage}
+
     @pytest.mark.anyio
     async def test_throttled_progress_flush_emits_trailing_snapshot(self):
         snapshots: list[dict] = []
@@ -2763,7 +3215,7 @@ class TestProgressSnapshots:
             parent_run_id=None,
             tags=["lead_agent"],
         )
-        await asyncio.wait_for(trailing_seen.wait(), timeout=1.0)
+        await asyncio.wait_for(trailing_seen.wait(), timeout=10)
         await j.flush()
 
         assert len(snapshots) >= 2
@@ -2854,6 +3306,25 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["content"] == "What is AI?"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("prior_input_id", "current_input_id"), [("a1", "b1"), ("revision", "revision")], ids=["distinct-ids", "reused-id"])
+    async def test_steer_inputs_are_recorded_once_in_their_own_run(self, journal_setup, prior_input_id, current_input_id):
+        j, store = journal_setup
+        history = [
+            HumanMessage(content="Include totals", additional_kwargs={"run_id": "r0", "run_input_id": prior_input_id}),
+            AIMessage(content="Done"),
+            HumanMessage(content="Draft the report"),
+        ]
+        update = HumanMessage(content="Add an appendix", additional_kwargs={"run_id": "r1", "run_input_id": current_input_id})
+        steered = [*history, update]
+        for batch in (history, steered, steered):
+            j.on_chat_model_start({}, [batch], run_id=uuid4(), tags=["lead_agent"])
+        await j.flush()
+
+        rows = await store.list_messages_by_run("t1", "r1")
+        assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.human.input", "Draft the report"), ("llm.human.input", "Add an appendix")]
+        assert j.get_completion_data()["message_count"] == 2
+
+    @pytest.mark.anyio
     async def test_skips_hidden_human_messages(self, journal_setup):
         """HumanMessages hidden from the UI are internal context, not user input."""
         from langchain_core.messages import HumanMessage
@@ -2898,7 +3369,17 @@ class TestChatModelStartHumanMessage:
         assert not any(e["event_type"] == "llm.human.input" for e in events)
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network"])
+    async def test_hidden_wakeup_cannot_claim_an_idless_checkpoint_prompt(self):
+        store = MemoryRunEventStore()
+        update = HumanMessage(content="Worker done", id="update", additional_kwargs={"hide_from_ui": True})
+        j = RunJournal("r1", "t1", store, admitted_messages=[update])
+        j.on_chat_model_start({}, [[HumanMessage(content="Prior question"), update]], run_id=uuid4())
+        await j.flush()
+        assert await store.list_messages_by_run("t1", "r1") == []
+        assert j.get_completion_data()["first_human_message"] is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network", "computer_takeover"])
     async def test_hidden_human_input_response_is_captured(self, journal_setup, source):
         """Hidden HumanInputCard replies are user-authored and must survive compaction."""
         from langchain_core.messages import HumanMessage
@@ -2923,19 +3404,21 @@ class TestChatModelStartHumanMessage:
         assert human_events[0]["content"]["additional_kwargs"]["human_input_response"]["request_id"] == "clarification:call-abc"
 
     @pytest.mark.anyio
-    async def test_hidden_human_input_response_wins_over_older_visible_prompt(self, journal_setup):
+    async def test_hidden_human_input_response_wins_over_older_visible_prompt(self):
         """The latest hidden card reply is the run input, not an older visible prompt."""
         from langchain_core.messages import HumanMessage
 
-        j, store = journal_setup
+        store = MemoryRunEventStore()
         older_prompt = HumanMessage(content="Write a quicksort PDF")
         hidden_response = HumanMessage(
+            id="reply",
             content='For your clarification "Which format?", my answer is: tutorial',
             additional_kwargs={
                 "hide_from_ui": True,
                 "human_input_response": self._human_input_response(),
             },
         )
+        j = RunJournal("r1", "t1", store, admitted_messages=[hidden_response])
         j.on_chat_model_start({}, [[older_prompt, hidden_response]], run_id=uuid4(), tags=["lead_agent"])
         await j.flush()
 

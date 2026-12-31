@@ -4,10 +4,14 @@ import asyncio
 import contextlib
 import hashlib
 import importlib
+import json
+import logging
 import os
 import stat
+import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -16,10 +20,12 @@ import pytest
 from _windows_acl_helpers import _windows_acl_owner_sid, _windows_acl_sids
 from pydantic import ValidationError
 
-from deerflow.config.paths import Paths, join_host_path
+from deerflow.config.paths import Paths, SkillSandboxScope, join_host_path
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 
 _LEGACY_COLLIDING_IDENTITIES = (
     ("user-9721", "thread-9721"),
@@ -104,10 +110,12 @@ def test_bash_command_timeout_rejects_non_finite_values(value):
         SandboxConfig(bash_command_timeout=value)
 
 
-def test_register_created_sandbox_forwards_configured_command_timeout(tmp_path):
+@pytest.mark.parametrize("bash_capacity", [1, 50])
+def test_register_created_sandbox_forwards_configured_command_timeout(tmp_path, bash_capacity):
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     provider = _make_provider(tmp_path)
     provider._config["command_timeout"] = 42
+    provider._config["max_bash_sessions"] = bash_capacity
     provider._warm_pool = {}
     provider._sandbox_infos = {}
     provider._thread_sandboxes = {}
@@ -123,7 +131,9 @@ def test_register_created_sandbox_forwards_configured_command_timeout(tmp_path):
         base_url="http://sandbox",
         request_headers=info.request_headers,
         default_command_timeout=42,
+        max_bash_sessions=bash_capacity,
         lark_cli_broker=False,
+        on_failure=provider._on_client_failure,
     )
 
 
@@ -176,10 +186,20 @@ def test_backend_checks_runtime_minimum_without_overriding_image_default(monkeyp
     monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
     backend = provider._create_backend()
     if remote:
-        payload = {"sandbox_id": "example", "sandbox_url": "http://sandbox:8080", "max_shell_sessions": persisted_capacity}
+        payload = {
+            "sandbox_id": "example",
+            "sandbox_url": "http://sandbox:8080",
+            "max_shell_sessions": persisted_capacity,
+            "max_bash_sessions": 50,
+            "container_id": "pod-a",
+            "service_pod_uid": "pod-a",
+            "status": "Running",
+            "pod_ready": True,
+            "sandbox_crash_looping": False,
+        }
 
         def get(url, **_kwargs):
-            data = {"sandboxes": [payload]} if url.endswith("/api/sandboxes") else payload
+            data = {"sandboxes": [payload], "count": 1} if url.endswith("/api/sandboxes") else payload
             return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: data)
 
         monkeypatch.setattr(remote_mod.requests, "get", get)
@@ -203,6 +223,214 @@ def test_backend_checks_runtime_minimum_without_overriding_image_default(monkeyp
     listed = backend.list_running()
     assert len(listed) == 1
     assert listed[0].requires_replacement is (persisted_capacity < 9)
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["docker", "provisioner"])
+def test_backend_generated_capacity_stays_out_of_the_forwarded_map(monkeypatch, remote):
+    """The provisioner scores its entry budget against operator keys, so owned keys stop at the provider."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            container_prefix="sandbox",
+            provisioner_url="http://provisioner:8002" if remote else None,
+            environment={"DISABLE_JUPYTER": "true"},
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=12),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+    assert provider._config["environment"]["AIO_BASH_MAX_SESSIONS"] == "50"
+    assert provider._config["environment"]["MAX_SHELL_SESSIONS"] == "13"
+
+    backend = provider._create_backend()
+
+    if remote:
+        assert backend._environment == {"DISABLE_JUPYTER": "true"}
+        assert backend._max_shell_sessions == 13
+    else:
+        assert backend._environment["MAX_SHELL_SESSIONS"] == "13"
+        assert backend._environment["AIO_BASH_MAX_SESSIONS"] == "50"
+
+
+def test_sandbox_config_declares_provisioner_url():
+    """A documented provisioner key must not live only in ``model_extra``."""
+    configured = SandboxConfig(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner:8002",
+    )
+
+    assert "provisioner_url" in SandboxConfig.model_fields
+    assert configured.provisioner_url == "http://provisioner:8002"
+    assert "provisioner_url" not in (configured.model_extra or {})
+
+
+@pytest.mark.parametrize("value", [False, 0, 123], ids=["bool", "int-zero", "int"])
+def test_sandbox_config_rejects_non_string_provisioner_url(value):
+    """Declaring the field rejects non-string scalars at load time.
+
+    Previously they stayed in ``model_extra`` and either selected local mode
+    (``False``/``0``) or failed later inside the remote backend.
+    """
+    with pytest.raises(ValidationError):
+        SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url=value,
+        )
+
+
+def _warned_about_missing_provisioner_url(caplog):
+    logger_name = "deerflow.community.aio_sandbox.aio_sandbox_provider"
+    return [record for record in caplog.records if record.name == logger_name and record.levelno == logging.WARNING and "provisioner_url is empty" in record.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"provisioner_uri": "http://provisioner:8002"}, {"provisioner_url": ""}],
+    ids=["misspelled-key", "explicit-empty-url"],
+)
+def test_create_backend_warns_when_provisioner_url_is_missing_or_misspelled(monkeypatch, caplog, overrides):
+    """A key without a usable URL usually means the URL key was misspelled."""
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_api_key="test-key",
+            **overrides,
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, local_mod.LocalContainerBackend)
+    warnings = _warned_about_missing_provisioner_url(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "provisioner_api_key" in message
+    assert "restart the Gateway" in message
+    assert "rerun the launcher" in message
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"provisioner_api_key": ""},
+        {"provisioner_api_key": "   "},
+        {"provisioner_api_key": "\n"},
+        {"provisioner_uri": "http://provisioner:8002"},
+    ],
+    ids=["no-key", "empty-key", "whitespace-key", "newline-key", "misspelled-key-without-api-key"],
+)
+def test_create_backend_does_not_warn_without_a_usable_api_key(monkeypatch, caplog, overrides):
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            **overrides,
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(local_mod.LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, local_mod.LocalContainerBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_create_backend_does_not_warn_when_provisioner_url_is_set(monkeypatch, caplog):
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url="http://provisioner:8002",
+            provisioner_api_key="test-key",
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_quoted_whitespace_provisioner_url_keeps_launcher_mode_parity(monkeypatch, caplog):
+    """The launcher treats any quoted string as nonempty, so the provider does too.
+
+    ``health.resolve_provisioner_url`` and ``lark_cli`` strip the value and
+    disagree instead. Normalizing here would make the provider diverge from the
+    launcher, which also decides whether to mount the Docker socket; that
+    known limitation is out of scope for this change.
+    """
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            provisioner_url="   ",
+            provisioner_api_key="test-key",
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        backend = provider._create_backend()
+
+    assert isinstance(backend, remote_mod.RemoteSandboxBackend)
+    assert not _warned_about_missing_provisioner_url(caplog)
+
+
+def test_provisioner_backend_rejects_an_unusable_environment_at_startup(monkeypatch):
+    """A map the provisioner would refuse must fail where the operator can see the setting name."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    app_config = SimpleNamespace(
+        sandbox=SandboxConfig(
+            use="deerflow.community.aio_sandbox:AioSandboxProvider",
+            container_prefix="sandbox",
+            provisioner_url="http://provisioner:8002",
+            environment={f"OPERATOR_{index}": "true" for index in range(33)},
+        ),
+        stream_bridge=None,
+        subagent_runtime=SimpleNamespace(max_running=3),
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: app_config)
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    provider._config = provider._load_config()
+
+    with pytest.raises(ValueError, match=r"sandbox\.environment carries 33 entries; the provisioner applies at most 32"):
+        provider._create_backend()
 
 
 def test_load_config_rejects_shell_capacity_below_subagent_runtime(monkeypatch):
@@ -284,9 +512,9 @@ def _make_provider(tmp_path):
     ``test_sandbox_orphan_reconciliation.py`` (shared store) and
     ``test_sandbox_ownership_store.py`` (store contract).
     """
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
     from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     with patch.object(aio_mod.AioSandboxProvider, "_start_idle_checker"):
@@ -538,6 +766,30 @@ def test_thread_skill_projection_uses_distinct_sandbox_identity(
     )
 
 
+def test_subagent_skill_scope_keeps_aio_data_mounts_on_the_parent_thread(tmp_path, monkeypatch):
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    paths = Paths(base_dir=tmp_path / "home")
+    monkeypatch.setattr(aio_mod, "get_paths", lambda: paths)
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: SimpleNamespace(skills=SimpleNamespace(container_path="/mnt/skills")))
+    provider = _make_provider(tmp_path)
+    thread_id = "thread-policy"
+    user_id = "alice"
+    scope = SkillSandboxScope(thread_id, {"specialist"})
+
+    with pytest.raises(aio_mod.SandboxRuntimeError, match="skill projection is missing"):
+        provider._get_skills_mounts(scope, user_id=user_id)
+
+    root = paths.thread_skills_view_dir(scope, user_id=user_id)
+    categories = ("public", "custom", "legacy", "integrations")
+    for category in categories:
+        (root / category).mkdir(parents=True)
+    paths.thread_skills_view_dir(thread_id, user_id=user_id).mkdir()
+
+    assert provider._sandbox_id_for_thread(scope, user_id) != provider._sandbox_id_for_thread(thread_id, user_id)
+    assert provider._get_thread_mounts(scope, user_id=user_id) == provider._get_thread_mounts(thread_id, user_id=user_id)
+    assert set(provider._get_skills_mounts(scope, user_id=user_id)) == {(str(root / category), f"/mnt/skills/{category}", True) for category in categories}
+
+
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(
     tmp_path,
     monkeypatch,
@@ -612,6 +864,7 @@ def test_cached_sandbox_is_replaced_when_expected_identity_changes(
     manager = get_sandbox_lease_manager(provider)
     try:
         if active_holder:
+            provider._active_sandbox_identity["stale-root-id"] = ("alice", "thread-shared")
             manager.retain("live-run", "stale-root-id", thread_id="thread-shared", user_id="alice")
             with pytest.raises(aio_mod.SandboxPolicyReplacementDeferredError, match="outdated skills identity"):
                 provider._reuse_in_process_sandbox("thread-shared", user_id="alice")
@@ -1002,7 +1255,7 @@ async def test_discover_or_create_with_lock_async_cancellation_aborts_flock_wait
         )
     )
     try:
-        assert await asyncio.to_thread(attempt_seen.wait, 2)
+        assert await asyncio.to_thread(attempt_seen.wait, 10)
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(owner, timeout=0.5)
@@ -1039,7 +1292,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
 
     def blocking_discover(_sandbox_id: str):
         discover_started.set()
-        assert allow_discover.wait(timeout=2)
+        assert allow_discover.wait(timeout=10)
         return None
 
     create_calls: list[tuple[str | None, str, str | None]] = []
@@ -1052,7 +1305,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1071,7 +1324,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
     )
     contender = None
     try:
-        assert await asyncio.to_thread(discover_started.wait, 2)
+        assert await asyncio.to_thread(discover_started.wait, 10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1082,7 +1335,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
         assert create_calls == []
     finally:
         allow_discover.set()
@@ -1130,7 +1383,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1149,7 +1402,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
     )
     contender = None
     try:
-        await asyncio.wait_for(create_started.wait(), timeout=2)
+        await asyncio.wait_for(create_started.wait(), timeout=10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1161,7 +1414,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
             await owner
 
         assert create_finished.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
     finally:
         allow_create.set()
         release_contender.set()
@@ -1210,7 +1463,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
     def create(*_args, **_kwargs):
         if blocked_step == "create":
             step_started.set()
-            assert allow_step.wait(timeout=2)
+            assert allow_step.wait(timeout=10)
             step_finished.set()
         return info
 
@@ -1218,7 +1471,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
         register_called.set()
         if blocked_step == "register":
             step_started.set()
-            assert allow_step.wait(timeout=2)
+            assert allow_step.wait(timeout=10)
             step_finished.set()
         return info.sandbox_id
 
@@ -1229,7 +1482,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1258,7 +1511,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
     )
     contender = None
     try:
-        assert await asyncio.to_thread(step_started.wait, 2)
+        assert await asyncio.to_thread(step_started.wait, 10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1271,7 +1524,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
 
         assert step_finished.is_set()
         assert register_called.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
     finally:
         allow_step.set()
         release_contender.set()
@@ -1430,7 +1683,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
         try:
             if call_number == 1:
                 first_started.set()
-                assert allow_first_finish.wait(timeout=2)
+                assert allow_first_finish.wait(timeout=10)
             else:
                 successor_started.set()
             return result
@@ -1454,7 +1707,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
     owner = asyncio.create_task(provider.acquire_async("thread-owned-worker", user_id="default"))
     successor = None
     try:
-        assert await asyncio.to_thread(first_started.wait, 2)
+        assert await asyncio.to_thread(first_started.wait, 10)
         owner.cancel()
         successor = asyncio.create_task(provider.acquire_async("thread-owned-worker", user_id="default"))
 
@@ -1465,7 +1718,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        assert await asyncio.to_thread(successor_started.wait, 2)
+        assert await asyncio.to_thread(successor_started.wait, 10)
         expected = "sandbox-reused" if blocked_step == "reuse" else "sandbox-reclaimed"
         assert await asyncio.wait_for(successor, timeout=1) == expected
         assert max_active == 1
@@ -1508,7 +1761,7 @@ async def test_acquire_async_cancellation_cancels_queued_reclaim_before_it_runs(
 
     def occupy_lifecycle_executor():
         blocker_started.set()
-        assert allow_blocker.wait(timeout=2)
+        assert allow_blocker.wait(timeout=10)
 
     def reuse(*_args, **_kwargs):
         # We are running on the owned-lifecycle executor. Queue the blocker
@@ -1540,8 +1793,8 @@ async def test_acquire_async_cancellation_cancels_queued_reclaim_before_it_runs(
 
     owner = asyncio.create_task(provider.acquire_async("thread-queued-reclaim", user_id="default"))
     try:
-        assert await asyncio.to_thread(blocker_started.wait, 2)
-        assert await asyncio.to_thread(reclaim_submitted.wait, 2)
+        assert await asyncio.to_thread(blocker_started.wait, 10)
+        assert await asyncio.to_thread(reclaim_submitted.wait, 10)
 
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1595,7 +1848,7 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
         projection_calls += 1
         if projection_calls == 1:
             projection_started.set()
-            assert allow_projection.wait(timeout=2)
+            assert allow_projection.wait(timeout=10)
 
     monkeypatch.setattr(executor, "submit", tracking_submit)
     monkeypatch.setattr(provider, "_ensure_skills_projection", ensure_projection)
@@ -1608,11 +1861,11 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
     owner = asyncio.create_task(provider.acquire_async("thread-holder-deadlock", user_id="default"))
     successors: list[asyncio.Task[str]] = []
     try:
-        assert await asyncio.to_thread(projection_started.wait, 2)
+        assert await asyncio.to_thread(projection_started.wait, 10)
         successors = [asyncio.create_task(provider.acquire_async("thread-holder-deadlock", user_id="default")) for _ in range(2)]
         # Submission 1 acquired the holder's key. Submissions 2 and 3 are now
         # both running in the bounded serializer pool, blocked on that same key.
-        assert await asyncio.to_thread(waiter_workers_started.wait, 2)
+        assert await asyncio.to_thread(waiter_workers_started.wait, 10)
 
         allow_projection.set()
         assert await asyncio.wait_for(owner, timeout=1) == "sandbox-cached"
@@ -1663,13 +1916,15 @@ def test_remote_backend_create_forwards_effective_user_id(monkeypatch):
     posted: dict = {}
 
     class _Response:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
         def json(self):
             return {"sandbox_url": "http://sandbox.local"}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1700,13 +1955,15 @@ def test_remote_backend_create_prefers_explicit_user_id(monkeypatch):
     posted: dict = {}
 
     class _Response:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
         def json(self):
             return {"sandbox_url": "http://sandbox.local"}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1729,13 +1986,15 @@ def test_remote_backend_forwards_shell_capacity_to_provisioner(monkeypatch):
     posted: dict = {}
 
     class _Response:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
         def json(self):
             return {"sandbox_url": "http://sandbox.local", "max_shell_sessions": 13}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1837,6 +2096,130 @@ def test_create_sandbox_skips_runtime_when_lark_absent(tmp_path, monkeypatch):
     assert captured["provision_lark_cli_broker"] is False
 
 
+def test_create_sandbox_uses_startup_lark_broker_settings_after_config_reload(tmp_path, monkeypatch):
+    """A config reload must not make a local-startup provider probe a newly configured endpoint."""
+    from deerflow.config import app_config as app_config_mod
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "replicas": 3,
+        "provisioner_url": "",
+        "provisioner_api_key": "",
+    }
+    provider._warm_pool = {}
+    provider._sandbox_infos = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._lock = aio_mod.threading.Lock()
+
+    reloaded_config = SimpleNamespace(
+        sandbox=SimpleNamespace(
+            use="aio",
+            provisioner_url="http://provisioner:8002",
+            provisioner_api_key="",
+        )
+    )
+    monkeypatch.setattr(app_config_mod, "get_app_config", lambda: reloaded_config)
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
+
+    def _must_not_probe(*_args, **_kwargs):
+        raise AssertionError("local-startup provider must not probe a reloaded provisioner")
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _must_not_probe)
+
+    created: list[tuple[str, bool]] = []
+
+    def _create(thread_id, sandbox_id, *, extra_mounts=None, user_id=None, provision_lark_cli_runtime=False, provision_lark_cli_broker=False):
+        created.append((thread_id, provision_lark_cli_broker))
+        return aio_mod.SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox")
+
+    provider._backend = SimpleNamespace(create=_create, destroy=MagicMock(), discover=MagicMock(return_value=None))
+    monkeypatch.setattr(aio_mod, "wait_for_sandbox_ready", lambda *_a, **_k: True)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_a, **_k: [])
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+    monkeypatch.setattr(provider, "_register_created_sandbox", lambda *a, **k: a[1] if len(a) > 1 else k["sandbox_id"])
+
+    provider._create_sandbox("thread-lark-reload-1", "sandbox-lark-reload-1", user_id="alice")
+    provider._create_sandbox("thread-lark-reload-2", "sandbox-lark-reload-2", user_id="alice")
+
+    assert created == [("thread-lark-reload-1", False), ("thread-lark-reload-2", False)]
+
+
+def test_lark_broker_active_uses_startup_remote_settings_after_config_reload(tmp_path, monkeypatch):
+    """A remote-startup provider must keep probing its startup provisioner after reload."""
+    from deerflow.config import app_config as app_config_mod
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "provisioner_url": "http://startup-provisioner:8002",
+        "provisioner_api_key": "startup-key",
+    }
+    reloaded_config = SimpleNamespace(
+        sandbox=SimpleNamespace(
+            use="aio",
+            provisioner_url="http://reloaded-provisioner:8002",
+            provisioner_api_key="reloaded-key",
+        )
+    )
+    monkeypatch.setattr(app_config_mod, "get_app_config", lambda: reloaded_config)
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
+    probed: list[tuple[str, str]] = []
+
+    def _probe(config, *, timeout=5.0):
+        probed.append(
+            (
+                lark_cli._sandbox_config_value(config, "provisioner_url"),
+                lark_cli._sandbox_config_value(config, "provisioner_api_key"),
+            )
+        )
+        return {"lark_cli_init_image": True, "lark_cli_broker_image": True}
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _probe)
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+
+    assert provider._lark_broker_active("alice") is True
+    assert probed == [("http://startup-provisioner:8002", "startup-key")]
+
+
+def test_lark_broker_active_uses_remote_backend_credentials_and_observed_mode(tmp_path, monkeypatch):
+    """Backend-only credentials and attested observed mode reach the broker policy."""
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "provisioner_url": "",
+        "provisioner_api_key": "",
+    }
+    provider._backend = aio_mod.RemoteSandboxBackend("http://provisioner:8002/", api_key=" backend-key ")
+    captured: dict[str, object] = {}
+
+    def _fake_broker_active(config, *, observed_mode=None):
+        captured["url"] = lark_cli._sandbox_config_value(config, "provisioner_url")
+        captured["api_key"] = lark_cli._sandbox_config_value(config, "provisioner_api_key")
+        captured["observed_mode"] = observed_mode
+        return True
+
+    monkeypatch.setattr(lark_cli, "sandbox_lark_broker_active", _fake_broker_active)
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda user_id=None: True)
+
+    assert provider._lark_broker_active("alice", observed_mode=True) is True
+    assert captured == {
+        "url": "http://provisioner:8002",
+        "api_key": "backend-key",
+        "observed_mode": True,
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_create", [False, True])
 async def test_unknown_broker_probe_stops_creation_before_mounts(tmp_path, monkeypatch, async_create):
@@ -1877,7 +2260,7 @@ def _make_provider_with_active_sandbox(tmp_path, sandbox_id: str):
     provider._acquire_inflight = {}
     provider._shutdown_called = False
     provider._idle_checker_thread = None
-    provider._backend = SimpleNamespace(destroy=MagicMock())
+    provider._backend = SimpleNamespace(destroy=MagicMock(), complete_absent_teardown=MagicMock(), retire_replaced_instance=MagicMock())
 
     sandbox = MagicMock()
     sandbox.id = sandbox_id
@@ -1920,6 +2303,321 @@ def failure_recovery_lifecycle(tmp_path, monkeypatch):
         sandbox.close()
         provider.reset()
         provider._ownership.close()
+
+
+@pytest.fixture
+def cold_pod(failure_recovery_lifecycle, monkeypatch):
+    """A different thread is discovering a remote Pod for the first time."""
+    import requests
+    from agent_sandbox import Sandbox as SdkClient
+
+    from deerflow.community.aio_sandbox import aio_sandbox
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+    from deerflow.sandbox import tools
+
+    provider, _, _, _ = failure_recovery_lifecycle
+    provider._backend = RemoteSandboxBackend("http://provisioner.test", api_key="control-only")
+    sid = "cold-pod"
+    monkeypatch.setattr(tools, "get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr(provider, "_sandbox_id_for_thread", lambda *_args: sid)
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda *_args: False)
+    pod = dict(sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", container_id="a", service_pod_uid="a", pod_ready=True, sandbox_crash_looping=False, lark_cli_broker=False)
+    state = SimpleNamespace(provider=provider, pod=pod, endpoint=200, probes=[], after_probe={}, sdk_requests=[], sdk_status=200)
+
+    def sdk_client(**kwargs):
+        generation = pod["container_id"]
+        direct = kwargs.pop("httpx_client", None)
+        if direct is not None:
+            direct.close()
+
+        def serve(request):
+            state.sdk_requests.append((generation, request.method, request.url.path))
+            assert "X-API-Key" not in request.headers
+            return httpx.Response(state.sdk_status, content=b"downloaded")
+
+        client = httpx.Client(transport=httpx.MockTransport(serve))
+        return SdkClient(**kwargs, httpx_client=client)
+
+    monkeypatch.setattr(aio_sandbox, "AioSandboxClient", sdk_client)
+
+    def get(url, **kwargs):
+        assert url == f"http://provisioner.test/api/sandboxes/{sid}"
+        assert kwargs["headers"] == {"X-API-Key": "control-only"}
+        return SimpleNamespace(status_code=200, json=lambda: dict(pod))
+
+    def probe(session, url, **kwargs):
+        assert url == state.pod["sandbox_url"] + "/v1/sandbox"
+        assert kwargs["allow_redirects"] is False
+        assert "X-API-Key" not in kwargs["headers"]
+        state.probes.append(pod["container_id"])
+        pod.update(state.after_probe)
+        return SimpleNamespace(status_code=state.endpoint)
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests.Session, "get", probe)
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: pytest.fail("unexpected creation"))
+    monkeypatch.setattr(requests, "delete", lambda *a, **kw: pytest.fail("unexpected deletion"))
+
+    # Keep the real authorization scope independent of the operator's sandbox policy.
+    push_current_app_config(AppConfig(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider")))
+    try:
+        yield state
+    finally:
+        pop_current_app_config()
+
+
+def test_cold_discovery_cannot_use_a_wildcard_quarantine_to_delete_a_pod(cold_pod, monkeypatch):
+    import requests
+
+    from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+
+    sid = cold_pod.pod["sandbox_id"]
+    cold_pod.provider._quarantine_store().mark(SandboxInfo(sid, ""))
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": True, "container_id": "b"}))
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        cold_pod.provider.acquire("new-thread", user_id="test-user-autouse")
+    assert cold_pod.provider.get(sid) is None
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["failed-pod", "successor"])
+def test_cold_recovery_targets_only_the_failed_generation(cold_pod, monkeypatch, changed):
+    import requests
+
+    state = cold_pod
+    sid = state.pod["sandbox_id"]
+    state.pod.update(status="Failed", pod_ready=False)
+    status_read = requests.get
+    deleted = []
+
+    def get(url, **kwargs):
+        if url.endswith("/presence"):
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": not deleted, "container_id": None if deleted else "a"})
+        if deleted:
+            return SimpleNamespace(status_code=404)
+        if changed and state.pod["status"] == "Failed":
+            snapshot = status_read(url, **kwargs).json()
+            state.pod.update(container_id="b", service_pod_uid="b", status="Running", pod_ready=True)
+            return SimpleNamespace(status_code=200, json=lambda: snapshot)
+        return status_read(url, **kwargs)
+
+    def delete(url, **kwargs):
+        assert url.endswith(f"/{sid}/recovery")
+        assert kwargs["params"] == {"pod_uid": "a"}
+        assert state.provider._ownership.owner(sid) == state.provider._owner_id
+        deleted.append("a")
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "delete", delete)
+    if changed:
+        assert state.provider.acquire("new-thread", user_id="test-user-autouse") == sid
+        assert deleted == []
+        assert state.probes == ["b"]
+    else:
+        # Stop at the first authorized create, after absence was confirmed.
+        monkeypatch.setattr(state.provider, "_get_extra_mounts", lambda *a, **kw: [])
+        monkeypatch.setattr("deerflow.community.aio_sandbox.remote_backend.user_should_see_legacy_skills", lambda *_: False)
+        monkeypatch.setattr(requests, "post", MagicMock(side_effect=requests.ConnectionError("offline create")))
+        with pytest.raises(RuntimeError, match="offline create"):
+            state.provider.acquire("new-thread", user_id="test-user-autouse")
+        assert deleted == ["a"]
+        assert state.provider.get(sid) is None
+
+
+@pytest.mark.parametrize("fence_successor", [False, True])
+def test_cold_recovery_verifies_a_successor_that_appears_during_deletion(cold_pod, monkeypatch, fence_successor):
+    import requests
+
+    from deerflow.community.aio_sandbox import remote_backend
+
+    state = cold_pod
+    sid = state.pod["sandbox_id"]
+    state.pod.update(status="Failed", pod_ready=False)
+    original_get = requests.get
+    deleted = []
+    sleeps = []
+    clock = iter(range(100))
+    monkeypatch.setattr(remote_backend, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=sleeps.append))
+
+    def get(url, **kwargs):
+        if url.endswith("/presence"):
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": True, "container_id": state.pod["container_id"]})
+        return original_get(url, **kwargs)
+
+    def delete(url, **kwargs):
+        assert url.endswith("/recovery")
+        assert kwargs["params"] == {"pod_uid": "a"}
+        deleted.append("a")
+        state.pod.update(container_id="b", service_pod_uid="b", status="Running", pod_ready=True)
+        if fence_successor:
+            from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+
+            state.provider._quarantine_store().mark(SandboxInfo(sid, "", container_id="b"))
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "delete", delete)
+
+    if fence_successor:
+        from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+
+        with pytest.raises(SandboxRecoveryDeferredError):
+            state.provider.acquire("new-thread", user_id="test-user-autouse")
+        assert state.provider._quarantine_store().contains_generation(SandboxInfo(sid, "", container_id="b"))
+        assert state.probes == []
+    else:
+        assert state.provider.acquire("new-thread", user_id="test-user-autouse") == sid
+        assert state.probes == ["b"]
+    assert deleted == ["a"]
+    assert sleeps == []
+    assert state.sdk_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True], ids=["direct", "lease"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("case", ["healthy", "Terminating", "Pending", "Failed", "unready", "unreachable", "successor", "changed-readiness", "changed-address", "changed-broker", "probe-redirect", "Succeeded", "crash-loop"])
+async def test_first_tool_requires_a_serving_pod(cold_pod, managed, asynchronous, case):
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.lease import ensure_sandbox_lease_owner
+
+    state = cold_pod
+    state.provider._config["auto_restart"] = False
+    context = {"thread_id": "new-thread", "user_id": "test-user-autouse"}
+    if managed:
+        ensure_sandbox_lease_owner(context)
+    runtime = SimpleNamespace(state={}, context=context, config={"configurable": dict(context)})
+    if case == "unready":
+        state.pod["pod_ready"] = False
+    elif case == "unreachable":
+        state.endpoint = 503
+    elif case == "successor":
+        state.after_probe.update(container_id="b", service_pod_uid="b")
+    elif case == "changed-readiness":
+        state.after_probe["pod_ready"] = False
+    elif case == "changed-address":
+        state.after_probe["sandbox_url"] = "http://other.test"
+    elif case == "changed-broker":
+        state.after_probe["lark_cli_broker"] = True
+    elif case == "probe-redirect":
+        state.endpoint = 302
+    elif case == "crash-loop":
+        state.pod["sandbox_crash_looping"] = True
+    elif case != "healthy":
+        state.pod["status"] = case
+
+    async def first_tool():
+        if asynchronous:
+            return await tools.ensure_sandbox_initialized_async(runtime)
+        return await asyncio.to_thread(tools.ensure_sandbox_initialized, runtime)
+
+    async with tools.sandbox_authorization_scope_async(runtime):
+        if case == "healthy":
+            client = await first_tool()
+            assert client is not None and client is state.provider.get("cold-pod")
+        else:
+            with pytest.raises(SandboxRecoveryDeferredError):
+                await first_tool()
+            assert state.provider.get("cold-pod") is None
+            assert state.provider._ownership.owner("cold-pod") is None
+        assert state.probes == (["a"] if case in ("healthy", "unreachable", "successor", "changed-readiness", "changed-address", "changed-broker", "probe-redirect") else [])
+        if case == "successor":
+            assert await first_tool() is state.provider.get("cold-pod")
+            assert state.probes == ["a", "b"]
+        assert state.sdk_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("managed", [False, True], ids=["direct", "lease"])
+async def test_cold_tools_wait_for_successor_after_service_disappears_and_returns(cold_pod, monkeypatch, provisioner_module, asynchronous, managed):
+    import requests
+
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.lease import ensure_sandbox_lease_owner
+
+    state = cold_pod
+    state.provider._config["auto_restart"] = False
+    context = {"thread_id": "new-thread", "user_id": "test-user-autouse"}
+    if managed:
+        ensure_sandbox_lease_owner(context)
+    runtime = SimpleNamespace(state={}, context=context, config={"configurable": dict(context)})
+    sid = state.pod["sandbox_id"]
+    state.pod.update(status="Terminating", sandbox_url="http://sandbox.test:8080")
+    mod = provisioner_module
+    monkeypatch.setattr(mod, "NODE_HOST", "sandbox.test")
+    monkeypatch.setattr(mod, "SANDBOX_SERVICE_TYPE", "NodePort")
+    service_present = False
+    event_loop_thread = threading.get_ident()
+
+    def read_service(*args):
+        assert threading.get_ident() != event_loop_thread
+        if not service_present:
+            raise mod.ApiException(status=404)
+        service = mod._build_service(sid, pod_uid=state.pod["container_id"])
+        service.spec.ports[0].node_port = 8080
+        return service
+
+    def read_pod(*args):
+        assert threading.get_ident() != event_loop_thread
+        return SimpleNamespace(
+            metadata=SimpleNamespace(uid=state.pod["container_id"], deletion_timestamp="now" if state.pod["status"] == "Terminating" else None, labels={"sandbox-id": sid}),
+            spec=SimpleNamespace(containers=[SimpleNamespace(name="sandbox")], init_containers=[]),
+            status=SimpleNamespace(
+                phase="Running" if state.pod["status"] == "Terminating" else state.pod["status"],
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[SimpleNamespace(name="sandbox", ready=True)],
+            ),
+        )
+
+    monkeypatch.setattr(mod, "core_v1", SimpleNamespace(read_namespaced_service=read_service, read_namespaced_pod=read_pod))
+
+    def get(url, **kwargs):
+        try:
+            result = mod.sandbox_presence(sid) if url.endswith("/presence") else mod.get_sandbox(sid)
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps(result.model_dump()).encode()
+        except mod.HTTPException as exc:
+            response = requests.Response()
+            response.status_code = exc.status_code
+            response._content = b"{}"
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+
+    async def acquire():
+        if asynchronous:
+            return await tools.ensure_sandbox_initialized_async(runtime)
+        return await asyncio.to_thread(tools.ensure_sandbox_initialized, runtime)
+
+    async with tools.sandbox_authorization_scope_async(runtime):
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await acquire()
+        service_present = True
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await acquire()
+        state.pod.update(container_id="b", service_pod_uid="b", status="Pending")
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await acquire()
+        assert state.sdk_requests == []
+        assert state.provider.get(sid) is None
+
+        state.pod["status"] = "Running"
+        client = await acquire()
+        assert client is not None and client is state.provider.get(sid)
+        assert state.probes == ["b"]
+        assert await asyncio.to_thread(client.download_file, "/mnt/user-data/outputs/result.txt") == b"downloaded"
+        assert state.sdk_requests == [("b", "GET", "/v1/file/download")]
+
+        state.sdk_status = 503
+        with pytest.raises(OSError):
+            await asyncio.to_thread(client.download_file, "/mnt/user-data/outputs/result.txt")
+        assert len(state.sdk_requests) == 2
+        await acquire()
+        assert len(state.sdk_requests) == 2
 
 
 @pytest.mark.parametrize(
@@ -2408,20 +3106,34 @@ def test_quarantined_runtime_retry_fails_closed_before_destroy(failure_recovery_
         assert old.sandbox_id not in provider._local_teardown
 
 
+def _absent_remote_sandbox(url, **kwargs):
+    import requests
+
+    response = requests.Response()
+    if url.endswith("/presence"):
+        response.status_code = 200
+        response._content = json.dumps({"sandbox_id": url.split("/")[-2], "exists": False}).encode()
+    else:
+        response.status_code = 404
+    return response
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("blocked_by", ["unowned", "peer-owned", "local-reservation"])
-@pytest.mark.parametrize("rejection", ["broker-mode", "missing-capacity", "insufficient-capacity"])
+@pytest.mark.parametrize("rejection", ["broker-mode", "missing-capacity", "insufficient-capacity", "malformed-body", "invalid-url", "invalid-host", "invalid-idna", "invalid-label"])
 async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_recovery_lifecycle, monkeypatch, async_acquire, blocked_by, rejection):
     import json
 
     import requests
 
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as provider_mod
     from deerflow.community.aio_sandbox import remote_backend as remote_mod
 
     provider, _, _, old = failure_recovery_lifecycle
     sid = "new-sandbox"
     provider._backend = remote_mod.RemoteSandboxBackend("http://provisioner:8002", max_shell_sessions=None if rejection == "broker-mode" else 13)
+    monkeypatch.setattr(provider_mod, "SANDBOX_LOCAL_PROVIDER_READY_TIMEOUT", 1)
     monkeypatch.setattr(provider, "_sandbox_id_for_thread", lambda *_args: sid)
     monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(provider, "_lark_integration_active", lambda *_args: rejection == "broker-mode")
@@ -2436,14 +3148,27 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
         result._content = json.dumps(payload).encode()
         return result
 
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response(404, {}))
+    monkeypatch.setattr(requests, "get", _absent_remote_sandbox)
     payload = {"sandbox_url": "http://sandbox", "container_id": "created-pod", "lark_cli_broker": False}
     if rejection == "insufficient-capacity":
         payload["max_shell_sessions"] = 10
+    elif rejection == "invalid-url":
+        payload["sandbox_url"] = "http://sandbox:99999"
+    elif rejection == "invalid-host":
+        payload["sandbox_url"] = "http://999.1.1.1:31001"
+    elif rejection == "invalid-idna":
+        payload["sandbox_url"] = "http://xn--a:31001"
+    elif rejection == "invalid-label":
+        payload["sandbox_url"] = "http://a..b:31001"
 
     def post(*_args, **_kwargs):
         if blocked_by == "local-reservation":
             provider._local_teardown.add(sid)
+        if rejection == "malformed-body":
+            malformed = requests.Response()
+            malformed.status_code = 200
+            malformed._content = b"<html>gateway error</html>"
+            return malformed
         return response(200, payload)
 
     monkeypatch.setattr(requests, "post", post)
@@ -2455,7 +3180,16 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
 
     monkeypatch.setattr(requests, "delete", delete)
 
-    message = {"broker-mode": "broker mode", "missing-capacity": "version skew", "insufficient-capacity": "insufficient shell-session capacity"}[rejection]
+    message = {
+        "broker-mode": "broker mode",
+        "missing-capacity": "version skew",
+        "insufficient-capacity": "insufficient shell-session capacity",
+        "malformed-body": "invalid JSON",
+        "invalid-url": "invalid sandbox_url",
+        "invalid-host": "invalid sandbox_url",
+        "invalid-idna": "invalid sandbox_url",
+        "invalid-label": "invalid sandbox_url",
+    }[rejection]
     with pytest.raises(RuntimeError, match=message):
         if async_acquire:
             await provider.acquire_async("new-thread", user_id="alice")
@@ -2466,6 +3200,47 @@ async def test_remote_creation_metadata_rejection_uses_fenced_cleanup(failure_re
     assert sid not in provider._sandboxes
     assert old.sandbox_id in provider._sandboxes
     provider._local_teardown.discard(sid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
+async def test_remote_creation_unconfirmed_status_skips_fenced_cleanup(failure_recovery_lifecycle, monkeypatch, async_acquire):
+    import json
+
+    import requests
+
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    provider = failure_recovery_lifecycle[0]
+    sid = "new-sandbox"
+    provider._backend = remote_mod.RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(provider, "_sandbox_id_for_thread", lambda *_args: sid)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda *_args: False)
+    monkeypatch.setattr(provider, "_lark_broker_active", lambda *_args: False)
+    monkeypatch.setattr(remote_mod, "user_should_see_legacy_skills", lambda _uid: False)
+
+    def response(status, payload):
+        result = requests.Response()
+        result.status_code = status
+        result._content = json.dumps(payload).encode()
+        return result
+
+    monkeypatch.setattr(requests, "get", _absent_remote_sandbox)
+    unconfirmed = requests.Response()
+    unconfirmed.status_code = 302
+    unconfirmed._content = b""
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: unconfirmed)
+    monkeypatch.setattr(requests, "delete", lambda *_args, **_kwargs: pytest.fail("an unconfirmed create must not reach fenced cleanup"))
+
+    with pytest.raises(RuntimeError, match="HTTP 302"):
+        if async_acquire:
+            await provider.acquire_async("new-thread", user_id="alice")
+        else:
+            await asyncio.to_thread(provider.acquire, "new-thread", user_id="alice")
+
+    assert sid not in provider._sandboxes
+    assert sid not in provider._local_teardown
 
 
 @pytest.mark.asyncio
@@ -2509,7 +3284,7 @@ async def test_cancelled_remote_creation_drains_metadata_rejection_cleanup(failu
         cleanup_finished.set()
         return response(200, {})
 
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response(404, {}))
+    monkeypatch.setattr(requests, "get", _absent_remote_sandbox)
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests, "delete", delete)
     task = asyncio.create_task(provider.acquire_async("new-thread", user_id="alice"))
@@ -2630,6 +3405,7 @@ def test_mode_mismatch_refreshes_capabilities_before_replacing_pod(failure_recov
     provider._backend.destroy = MagicMock()
     provider._backend.create = MagicMock()
     provider._backend.discover = MagicMock(return_value=info)
+    monkeypatch.setattr("requests.Session.get", lambda *a, **kw: SimpleNamespace(status_code=200))
     monkeypatch.setattr(type(provider), "_lark_integration_active", staticmethod(lambda *_args: True))
     monkeypatch.setattr(provider, "_check_tracked_sandbox_alive", lambda *_args: True)
     config = SimpleNamespace(sandbox=SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider", provisioner_url="http://provisioner:8002"))
@@ -2683,8 +3459,12 @@ def test_probe_recovery_cannot_readmit_non_broker_generation(failure_recovery_li
     def response(payload, status=200):
         return SimpleNamespace(status_code=status, ok=status == 200, json=lambda: payload, raise_for_status=lambda: None)
 
-    def get(*_args, **_kwargs):
-        return response({**info.to_dict(), "status": "Running"}, 200 if old_exists[0] else 404)
+    def get(url, **_kwargs):
+        if url.endswith("/presence"):
+            return response({"sandbox_id": info.sandbox_id, "exists": old_exists[0], "container_id": info.generation if old_exists[0] else None})
+        return response({**info.to_dict(), "status": "Running", "pod_ready": True, "service_pod_uid": info.generation, "sandbox_crash_looping": False}, 200 if old_exists[0] else 404)
+
+    monkeypatch.setattr(remote_mod.requests.Session, "get", lambda *a, **kw: response({}))
 
     def delete(*_args, **_kwargs):
         assert provider._ownership.owner(info.sandbox_id) == provider._owner_id
@@ -2783,7 +3563,7 @@ def test_uncertain_runtime_preserves_live_holders_until_final_release(failure_re
     provider, sandbox, _, info = failure_recovery_lifecycle
     manager = get_sandbox_lease_manager(provider)
     manager.retain("parent", info.sandbox_id, thread_id="thread-failure-recovery", user_id="alice")
-    manager.retain("fork", info.sandbox_id, thread_id="fork-thread", user_id="alice", release_on_last=False)
+    manager.reuse_or_acquire("fork", info.sandbox_id, thread_id="fork-thread", user_id="alice", release_on_last=False, allow_unscoped_borrow=True)
     sandbox._default_shell_corrupted = True
     try:
         provider.release(info.sandbox_id)
@@ -2954,6 +3734,8 @@ def test_reused_active_sandbox_requires_matching_releases(tmp_path):
     from deerflow.sandbox.lease import SandboxLeaseManager
 
     provider, sandbox, _ = _make_provider_with_active_sandbox(tmp_path, "sandbox-lease")
+    provider._active_sandbox_identity["sandbox-lease"] = ("owner-upload", "thread-lease")
+    provider._thread_sandboxes[("owner-upload", "thread-lease")] = "sandbox-lease"
     manager = SandboxLeaseManager(provider)
     try:
         for owner in ("active-run", "temporary-upload"):
@@ -3077,6 +3859,7 @@ def test_release_dirty_sandbox_branches_before_warm_pool(
         sandbox_id,
         *,
         still_reapable,
+        ref=None,
     ):
         observed["active_before_destroy"] = provider._sandboxes.get(sandbox_id) is sandbox
         observed["warm_before_destroy"] = sandbox_id in provider._warm_pool
@@ -3163,6 +3946,7 @@ def test_acquire_drops_dead_cached_sandbox(tmp_path, monkeypatch):
     provider._thread_sandboxes = {("default", "thread-dead"): "sandbox-dead"}
     provider._config = {"command_timeout": 600.0, "replicas": 3}
     provider._backend.is_alive = MagicMock(return_value=False)
+    provider._backend.probe_instance = MagicMock(return_value="gone")
     provider._backend.discover = MagicMock(return_value=None)
     provider._backend.create = MagicMock(
         return_value=aio_mod.SandboxInfo(
@@ -3181,8 +3965,8 @@ def test_acquire_drops_dead_cached_sandbox(tmp_path, monkeypatch):
     sandbox_id = provider.acquire("thread-dead", user_id="default")
 
     assert sandbox_id == "sandbox-dead"
-    sandbox.close.assert_called_once_with()
-    provider._backend.destroy.assert_called_once()
+    sandbox.close_transport.assert_called_once_with()
+    provider._backend.destroy.assert_not_called()
     provider._backend.create.assert_called_once()
     assert provider._thread_sandboxes[("default", "thread-dead")] == "sandbox-dead"
     assert provider._sandboxes["sandbox-dead"].base_url == "http://fresh-sandbox"
@@ -3194,12 +3978,571 @@ def test_acquire_keeps_cached_sandbox_when_health_check_errors(tmp_path):
     provider._thread_sandboxes = {("default", "thread-transient"): "sandbox-transient"}
     provider._backend.is_alive = MagicMock(side_effect=OSError("docker daemon busy"))
 
-    sandbox_id = provider.acquire("thread-transient", user_id="default")
+    provider._backend.probe_instance = MagicMock(return_value="unknown")
 
-    assert sandbox_id == "sandbox-transient"
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire("thread-transient", user_id="default")
+    assert provider.get("sandbox-transient") is None
     sandbox.close.assert_not_called()
     provider._backend.destroy.assert_not_called()
     assert provider._sandboxes["sandbox-transient"] is sandbox
+
+
+def test_indeterminate_provisioner_status_only_defers_after_reported_failure(failure_recovery_lifecycle, monkeypatch):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    backend = MagicMock(spec=RemoteSandboxBackend)
+    backend.probe_instance.return_value = "unknown"
+    provider._backend = backend
+    monkeypatch.setattr(provider, "_check_tracked_sandbox_alive", lambda *_args: None)
+
+    assert provider._check_reusable_instance(info) == (True, None)
+    assert provider.get(info.sandbox_id) is sandbox
+    backend.probe_instance.assert_not_called()
+
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+    info.requires_replacement = True
+    provider._quarantine_store().mark(info)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider._check_reusable_instance(info)
+    backend.probe_instance.assert_called_once_with(info)
+    backend.destroy.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_acquire", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("pod_state", ["same-generation", "replacement", "unknown-generation"])
+async def test_remote_acquire_retries_partial_crash_loop_teardown(failure_recovery_lifecycle, monkeypatch, async_acquire, pod_state):
+    import requests
+
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
+
+    provider, _, _, old = failure_recovery_lifecycle
+    provider._backend = remote_mod.RemoteSandboxBackend("http://provisioner.test")
+    provider_mod = importlib.import_module(type(provider).__module__)
+    monkeypatch.delattr(provider, "_check_tracked_sandbox_alive")
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda _uid: False)
+    monkeypatch.setattr(provider_mod, "wait_for_sandbox_ready", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(provider_mod, "wait_for_sandbox_ready_async", AsyncMock(return_value=True))
+    monkeypatch.setattr(remote_mod, "user_should_see_legacy_skills", lambda _uid: False)
+    sid = old.sandbox_id
+    store = provider._quarantine_store()
+    generation = old.generation
+    replacement = "replacement-pod"
+    service_exists = True
+    pod_exists = True
+    deleted = []
+
+    def response(status, payload):
+        result = requests.Response()
+        result.status_code = status
+        result._content = json.dumps(payload).encode()
+        return result
+
+    def get(url, **_kwargs):
+        if url.endswith("/presence"):
+            return response(200, {"sandbox_id": sid, "exists": pod_exists, "container_id": generation})
+        assert url.endswith(f"/api/sandboxes/{sid}")
+        if not service_exists:
+            return response(404, {})
+        return response(
+            200,
+            {
+                "sandbox_id": sid,
+                "container_id": generation,
+                "service_pod_uid": generation,
+                "sandbox_url": old.sandbox_url,
+                "status": "Running",
+                "pod_ready": generation == replacement,
+                "sandbox_crash_looping": generation != replacement,
+                "lark_cli_broker": False,
+            },
+        )
+
+    def delete(url, **_kwargs):
+        nonlocal service_exists, pod_exists, generation
+        assert url.endswith(f"/api/sandboxes/{sid}/recovery")
+        assert _kwargs["params"] == {"pod_uid": old.generation}
+        lease = provider._ownership._leases[sid]
+        assert lease.owner_id == provider._owner_id and lease.destroying
+        assert sid in provider._local_teardown and store.contains_generation(old)
+        assert generation == old.generation
+        deleted.append(generation)
+        service_exists = False
+        if len(deleted) == 1:
+            return response(500, {"detail": "Pod deletion temporarily failed"})
+        pod_exists = False
+        generation = None
+        return response(200, {})
+
+    def post(url, **_kwargs):
+        nonlocal generation
+        assert url.endswith("/api/sandboxes")
+        assert not pod_exists
+        assert not store.contains_generation(old)
+        generation = replacement
+        return response(200, {"sandbox_id": sid, "container_id": generation, "sandbox_url": old.sandbox_url, "lark_cli_broker": False})
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "delete", delete)
+    monkeypatch.setattr(requests, "post", post)
+
+    async def acquire():
+        if async_acquire:
+            return await provider.acquire_async("thread-failure-recovery", user_id="alice")
+        return await asyncio.to_thread(provider.acquire, "thread-failure-recovery", user_id="alice")
+
+    with pytest.raises(RuntimeError, match="Provisioner recovery delete failed"):
+        await acquire()
+    assert not service_exists and pod_exists
+    assert deleted == [old.generation]
+    assert provider._sandbox_infos[sid] is old
+    assert provider.get(sid) is None and store.contains_generation(old)
+
+    if pod_state == "unknown-generation":
+        generation = None
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await acquire()
+        assert deleted == [old.generation]
+        assert store.contains_generation(old)
+    else:
+        if pod_state == "replacement":
+            generation = replacement
+            # A successor without its Service must not be created over.
+            with pytest.raises(SandboxRecoveryDeferredError):
+                await acquire()
+            assert deleted == [old.generation]
+            service_exists = True
+            monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: response(200, {}))
+        assert await acquire() == sid
+        assert deleted == [old.generation] * (2 if pod_state == "same-generation" else 1)
+        assert provider._sandbox_infos[sid].generation == replacement
+        assert not store.contains_generation(old)
+
+
+def test_failed_health_retirement_keeps_the_generation_fenced(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    running = _observe_destroy_target(provider, info)
+    provider._backend.probe_instance = MagicMock(return_value="stopped")
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+    provider._backend.destroy.side_effect = OSError("runtime unavailable")
+
+    with pytest.raises(OSError, match="runtime unavailable"):
+        provider._drop_unhealthy_sandbox(info.sandbox_id, "stopped", expected_info=info)
+    assert provider.get(info.sandbox_id) is None
+    assert provider._quarantine_store().contains(info)
+
+    provider._backend.destroy.side_effect = lambda current: running.pop(current.sandbox_id)
+    provider._drop_unhealthy_sandbox(info.sandbox_id, "stopped", expected_info=info)
+    provider._drop_unhealthy_sandbox(info.sandbox_id, "stopped", expected_info=info)
+
+    assert provider.get(info.sandbox_id) is None
+    assert not provider._quarantine_store().contains(info)
+    assert provider._backend.destroy.call_count == 2
+
+
+@pytest.fixture
+def apple_recovery(failure_recovery_lifecycle, monkeypatch):
+    import requests
+
+    from deerflow.community.aio_sandbox import local_backend
+
+    provider, _, _, initial = failure_recovery_lifecycle
+    provider._remove_tracked_sandbox(initial.sandbox_id)
+    monkeypatch.setattr(local_backend.LocalContainerBackend, "_detect_runtime", lambda _self: "container")
+    monkeypatch.setattr(local_backend, "get_free_port", lambda start_port: start_port)
+    monkeypatch.setattr(local_backend, "release_port", lambda _port: None)
+    provider._backend = local_backend.LocalContainerBackend(image="aio-test", base_port=18080, container_prefix="test", config_mounts=[], environment={})
+    name = f"test-{initial.sandbox_id}"
+    # Apple Container 1.x emits the user-selected name in both id fields.
+    configuration = {
+        "id": name,
+        "creationDate": "2026-06-01T12:00:00Z",
+    }
+    entry = {"id": name, "configuration": configuration, "status": {"state": "running", "networks": []}}
+    present = False
+    stopped = []
+
+    def container(cmd, **_kwargs):
+        nonlocal present
+        if cmd[:2] == ["container", "run"]:
+            assert cmd[cmd.index("--name") + 1] == name
+            present = True
+            host, guest = cmd[cmd.index("-p") + 1].split(":")
+            configuration["publishedPorts"] = [{"hostPort": int(host), "containerPort": int(guest), "proto": "tcp", "count": 1}]
+            configuration["labels"] = dict(value.split("=", 1) for arg, value in zip(cmd, cmd[1:], strict=False) if arg == "--label")
+            return subprocess.CompletedProcess(cmd, 0, name + "\n", "")
+        if cmd == ["container", "stop", name]:
+            assert present
+            stopped.append(configuration["labels"].get("deerflow.generation"))
+            present = False
+            return subprocess.CompletedProcess(cmd, 0, name + "\n", "")
+        assert cmd == ["container", "inspect", name]
+        if not present:
+            return subprocess.CompletedProcess(cmd, 1, "", f'Error: notFound: "container not found: {name}"')
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([entry]), "")
+
+    monkeypatch.setattr(subprocess, "run", container)
+    health = MagicMock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(requests.Session, "get", health)
+    info = provider._backend.create("thread-failure-recovery", initial.sandbox_id)
+    return provider, info, configuration, health, stopped
+
+
+def test_apple_file_operation_failure_suspends_cached_client_until_confirmed_ready(apple_recovery, monkeypatch):
+    from agent_sandbox import Sandbox as RealClient
+
+    import deerflow.community.aio_sandbox.aio_sandbox as client_module
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+
+    provider, info, _, health, _ = apple_recovery
+    clock = 100.0
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock, time=time.time))
+    calls = []
+
+    def route(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=b"next read")
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as http:
+        monkeypatch.setattr(client_module, "AioSandboxClient", lambda **kwargs: RealClient(**{**kwargs, "httpx_client": http}))
+        provider._register_created_sandbox("thread-failure-recovery", info.sandbox_id, info, user_id="alice")
+        ref = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+        assert ref.sandbox.read_file("/mnt/user-data/workspace/report").startswith("Error:")
+        assert calls == ["/v1/file/download"]
+        assert provider.get_scoped(ref.sandbox_id, thread_id="thread-failure-recovery", user_id="alice") is None
+        health.return_value.status_code = 503
+        with pytest.raises(SandboxRecoveryDeferredError):
+            provider.acquire_instance("thread-failure-recovery", user_id="alice")
+        clock += 2.0
+        health.return_value.status_code = 200
+        recovered = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+        assert recovered == ref
+        assert [call.args for call in health.call_args_list] == [(f"{info.sandbox_url}/v1/sandbox",)] * 2
+        assert calls == ["/v1/file/download"]
+        assert recovered.sandbox.read_file("/mnt/user-data/workspace/report") == "next read"
+        assert calls == ["/v1/file/download"] * 2
+        provider.release_instance(ref)
+
+
+@pytest.mark.parametrize("during_health_request", [False, True], ids=["before-probe", "during-health-request"])
+def test_apple_recovery_retires_client_on_same_name_replacement(apple_recovery, during_health_request):
+    provider, info, _, health, stopped = apple_recovery
+    thread = "thread-failure-recovery"
+    provider._register_created_sandbox(thread, info.sandbox_id, info, user_id="alice")
+    original = provider.acquire_instance(thread, user_id="alice")
+    provider.report_failure(original, SandboxFailureEvidence.SUSPECT)
+
+    # A peer recreates the container with the same name, port and creation second.
+    if during_health_request:
+
+        def replace_before_reply(*_args, **_kwargs):
+            provider._backend.create(thread, info.sandbox_id)
+            health.side_effect = None
+            return health.return_value
+
+        health.side_effect = replace_before_reply
+    else:
+        provider._backend.create(thread, info.sandbox_id)
+
+    new = provider.acquire_instance(thread, user_id="alice")
+    assert new.sandbox_id == original.sandbox_id and new.sandbox is not original.sandbox
+    # Discovery always checks the new endpoint. The old probe may reach it only
+    # when the peer hasn't replaced the container at the time of its first inspect.
+    assert health.call_count == (2 if during_health_request else 1)
+    provider.report_failure(original, SandboxFailureEvidence.GONE)
+    provider.release_instance(original)
+    assert provider.get(new.sandbox_id) is new.sandbox
+    provider.report_failure(new, SandboxFailureEvidence.SUSPECT)
+    assert provider.acquire_instance(thread, user_id="alice") == new
+    assert not stopped
+
+
+def test_apple_recovery_defers_without_generation_evidence(apple_recovery):
+    provider, info, configuration, health, stopped = apple_recovery
+    thread = "thread-failure-recovery"
+    provider._register_created_sandbox(thread, info.sandbox_id, info, user_id="alice")
+    original = provider.acquire_instance(thread, user_id="alice")
+    provider.report_failure(original, SandboxFailureEvidence.SUSPECT)
+
+    configuration["labels"] = {}
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire_instance(thread, user_id="alice")
+    assert provider.get(original.sandbox_id) is None
+    health.assert_not_called()
+    assert not stopped
+
+
+def test_apple_quarantine_allows_discovery_of_same_name_replacement(apple_recovery):
+    provider, old, _, _, stopped = apple_recovery
+    thread = "thread-failure-recovery"
+    provider._quarantine_store().mark(old)
+    replacement = provider._backend.create(thread, old.sandbox_id)
+
+    ref = provider.acquire_instance(thread, user_id="alice")
+    assert provider._sandbox_infos[ref.sandbox_id].apple_generation == replacement.apple_generation
+    assert not stopped
+
+
+@pytest.mark.parametrize("legacy_record", ["name", "unknown"])
+@pytest.mark.parametrize("discoverable", [True, False], ids=["discovery", "retry"])
+def test_apple_legacy_quarantine_never_authorizes_stop(apple_recovery, legacy_record, discoverable):
+    from deerflow.community.aio_sandbox.aio_sandbox_provider import SandboxPolicyReplacementDeferredError
+
+    provider, current, configuration, _, stopped = apple_recovery
+    store = provider._quarantine_store()
+    legacy = type(current)(current.sandbox_id, "", container_id=current.container_name if legacy_record == "name" else None)
+    store.mark(legacy)
+    if not discoverable:
+        configuration["publishedPorts"] = []  # No usable endpoint. Creation retries the persisted cleanup.
+
+    error = SandboxPolicyReplacementDeferredError if discoverable else SandboxRecoveryDeferredError
+    with pytest.raises(error):
+        provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert not stopped
+    assert store.contains(current) and store.contains(legacy)
+    assert provider.get(current.sandbox_id) is None
+
+
+@pytest.mark.parametrize("discoverable", [True, False], ids=["discovery", "retry"])
+def test_apple_quarantine_recycles_exact_labeled_generation(apple_recovery, monkeypatch, discoverable):
+    provider, current, configuration, _, stopped = apple_recovery
+    store = provider._quarantine_store()
+    store.mark(current)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(type(provider), "_lark_integration_active", staticmethod(lambda *_args: False))
+    if not discoverable:
+        configuration["publishedPorts"] = []
+
+    ref = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert stopped == [current.apple_generation]
+    assert not store.contains(current)
+    assert provider._sandbox_infos[ref.sandbox_id].apple_generation != current.apple_generation
+
+
+def test_new_failure_during_ready_probe_is_preserved(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    ref = SandboxInstanceRef(info.sandbox_id, sandbox)
+    provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+
+    def fail_again(_info):
+        provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+        return "ready"
+
+    provider._backend.probe_instance = MagicMock(side_effect=fail_again)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    provider._backend.probe_instance.assert_called_once_with(info)
+    assert provider.get(ref.sandbox_id) is None
+    assert provider._sandbox_infos[ref.sandbox_id] is info
+
+
+@pytest.mark.anyio
+async def test_unknown_recovery_probe_is_throttled_and_off_loop(failure_recovery_lifecycle, monkeypatch):
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+
+    clock = [100.0]
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    ref = SandboxInstanceRef(info.sandbox_id, sandbox)
+    loop_thread = threading.get_ident()
+    workers = []
+
+    def probe(_info):
+        workers.append(threading.get_ident())
+        return "unknown"
+
+    provider._backend.probe_instance = probe
+    provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+    provider.release_instance(ref)
+    for _ in range(2):
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await provider.acquire_instance_async("thread-failure-recovery", user_id="alice")
+    assert len(workers) == 1 and workers[0] != loop_thread
+    assert provider._sandboxes[ref.sandbox_id] is sandbox
+    assert not provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+    clock[0] += 2.0
+    provider._backend.probe_instance = MagicMock(return_value="ready")
+    assert await provider.acquire_instance_async("thread-failure-recovery", user_id="alice") == ref
+    provider._backend.probe_instance.assert_called_once_with(info)
+
+
+def test_replacement_rejects_late_failure_and_exact_release(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    old = SandboxInstanceRef(info.sandbox_id, sandbox)
+    provider.report_failure(old, SandboxFailureEvidence.SUSPECT)
+    provider._backend.probe_instance = MagicMock(side_effect=["stopped", "replaced"])
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="second-generation")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    new = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert new.sandbox_id == old.sandbox_id and new.sandbox is not old.sandbox
+    provider._backend.destroy.assert_not_called()
+    provider._backend.retire_replaced_instance.assert_called_once_with(info)
+    provider.report_failure(old, SandboxFailureEvidence.GONE)
+    provider.release_instance(old)
+    assert provider.get(new.sandbox_id) is new.sandbox
+    provider.release_instance(new)
+    assert provider._warm_pool[new.sandbox_id][0] is replacement
+
+
+@pytest.mark.parametrize("after_drain", ["incompatible", "ready"])
+def test_incompatible_runtime_waits_for_existing_holders_then_replaces_it(failure_recovery_lifecycle, monkeypatch, after_drain):
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    manager = get_sandbox_lease_manager(provider)
+    manager.retain("holding", info.sandbox_id, thread_id="thread-failure-recovery", user_id="alice")
+    old = SandboxInstanceRef(info.sandbox_id, sandbox)
+    provider.report_failure(old, SandboxFailureEvidence.SUSPECT)
+    clock = [10.0]
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    running = _observe_destroy_target(provider, info)
+    provider._backend.probe_instance = MagicMock(return_value="incompatible")
+    provider._backend.destroy.side_effect = lambda observed: running.pop(observed.sandbox_id)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    provider._backend.destroy.assert_not_called()
+    assert provider.get(info.sandbox_id) is None
+    manager.release("holding")
+    provider._backend.probe_instance.return_value = after_drain
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="new")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    clock[0] += 2.0
+    new = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert new.sandbox is not old.sandbox
+    provider._backend.destroy.assert_called_once_with(info)
+
+
+def test_shutdown_can_retry_unknown_recovery_after_runtime_disappears(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+    provider._backend.probe_instance = MagicMock(side_effect=["unknown", "gone"])
+    with pytest.raises(RuntimeError, match="shutdown"):
+        provider.shutdown()
+    assert provider._sandbox_infos[info.sandbox_id] is info
+    provider._backend.destroy.assert_not_called()
+    provider.shutdown()
+    assert not provider._sandbox_infos
+    provider._backend.complete_absent_teardown.assert_called_once_with(info.sandbox_id)
+
+
+def test_concurrent_recovery_delivers_one_replacement(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    old = SandboxInstanceRef(info.sandbox_id, sandbox)
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="second")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    provider._backend.probe_instance = MagicMock(return_value="replaced")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def reacquire():
+        provider.report_failure(old, SandboxFailureEvidence.SUSPECT)
+        barrier.wait()
+        return provider.acquire_instance("thread-failure-recovery", user_id="alice")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(reacquire) for _ in range(2)]
+        first, second = [future.result(timeout=10) for future in futures]
+    assert first == second and first.sandbox is not old.sandbox
+    provider._backend.retire_replaced_instance.assert_called_once_with(info)
+    provider._backend.discover.assert_called_once_with(info.sandbox_id)
+
+
+def test_submitted_pty_disconnect_allows_same_execution_to_reacquire(failure_recovery_lifecycle):
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, sandbox, shell, info = failure_recovery_lifecycle
+    sandbox._on_failure = provider._on_client_failure
+    manager = get_sandbox_lease_manager(provider)
+    old = manager.acquire_ref("same-run", "thread-failure-recovery", user_id="alice")
+    shell.exec_command.side_effect = httpx.ReadError("lost accepted command response")
+    result = old.sandbox.execute_command("generate-report")
+    assert "unknown" in result and old.sandbox.requires_container_recycle
+    assert provider.get(old.sandbox_id) is None
+    provider._backend.probe_instance = MagicMock(return_value="ready")
+    running = _observe_destroy_target(provider, info)
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="new")
+    provider._backend.destroy.side_effect = lambda observed: running.pop(observed.sandbox_id)
+    provider._backend.discover = MagicMock(return_value=replacement)
+    new = manager.reuse_or_acquire_ref("same-run", old.sandbox_id, thread_id="thread-failure-recovery", user_id="alice")
+    assert new.sandbox_id == old.sandbox_id and new.sandbox is not old.sandbox
+    shell.exec_command.assert_called_once()
+    provider._backend.destroy.assert_called_once_with(info)
+    manager.release("same-run", expected_ref=old)
+    assert manager.binding_for("same-run") == new.sandbox_id
+    manager.release("same-run", expected_ref=new)
+
+
+def test_failed_quarantine_write_can_be_retried_on_exact_release(failure_recovery_lifecycle, monkeypatch):
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, sandbox, shell, info = failure_recovery_lifecycle
+    sandbox._on_failure = provider._on_client_failure
+    manager = get_sandbox_lease_manager(provider)
+    ref = manager.acquire_ref("same-run", "thread-failure-recovery", user_id="alice")
+    shell.exec_command.side_effect = httpx.ReadError("lost accepted command response")
+    assert "unknown" in ref.sandbox.execute_command("generate-report")
+    quarantine = provider._quarantine_store()
+    real_mark = quarantine.mark
+    attempts = []
+
+    def flaky_mark(observed):
+        attempts.append(observed)
+        if len(attempts) == 1:
+            raise OSError("disk temporarily unavailable")
+        real_mark(observed)
+
+    monkeypatch.setattr(quarantine, "mark", flaky_mark)
+    with pytest.raises(OSError, match="temporarily unavailable"):
+        manager.release("same-run", expected_ref=ref)
+    manager.release("same-run", expected_ref=ref)
+    assert attempts == [info, info]
+    assert quarantine.contains(info)
+    shell.exec_command.assert_called_once()
+
+
+@pytest.mark.parametrize("status", ["incompatible", "replaced"])
+def test_recovery_waits_for_unleased_sdk_operation_before_retiring(failure_recovery_lifecycle, monkeypatch, status):
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+
+    provider, sandbox, shell, info = failure_recovery_lifecycle
+    clock = [10.0]
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    entered, finish = threading.Event(), threading.Event()
+
+    def execute(**_kwargs):
+        entered.set()
+        assert finish.wait(timeout=5)
+        return SimpleNamespace(data=SimpleNamespace(output="finished", exit_code=0, status="completed"))
+
+    shell.exec_command.side_effect = execute
+    provider._backend.probe_instance = MagicMock(return_value=status)
+    running = _observe_destroy_target(provider, info)
+    provider._backend.destroy.side_effect = lambda observed: running.pop(observed.sandbox_id)
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="new")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        operation = pool.submit(sandbox.execute_command, "generate-report")
+        try:
+            assert entered.wait(timeout=5)
+            provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+            with pytest.raises(SandboxRecoveryDeferredError):
+                provider.acquire_instance("thread-failure-recovery", user_id="alice")
+            provider._backend.destroy.assert_not_called()
+            provider._backend.retire_replaced_instance.assert_not_called()
+            assert provider._sandboxes[info.sandbox_id] is sandbox
+        finally:
+            finish.set()
+        assert operation.result(timeout=5) == "finished"
+    clock[0] += 2.0
+    new = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert new.sandbox is not sandbox
+    shell.exec_command.assert_called_once()
 
 
 def test_drop_unhealthy_sandbox_skips_recreated_entry(tmp_path):
@@ -3248,6 +4591,8 @@ def test_acquire_skips_dead_warm_pool_sandbox(tmp_path, monkeypatch):
     provider._config = {"command_timeout": 600.0, "replicas": 3}
     provider._backend = SimpleNamespace(
         is_alive=MagicMock(return_value=False),
+        probe_instance=MagicMock(return_value="gone"),
+        complete_absent_teardown=MagicMock(),
         destroy=MagicMock(),
         discover=MagicMock(return_value=None),
         create=MagicMock(
@@ -3268,7 +4613,7 @@ def test_acquire_skips_dead_warm_pool_sandbox(tmp_path, monkeypatch):
     sandbox_id = provider.acquire("thread-warm-dead", user_id="default")
 
     assert sandbox_id == "sandbox-warm-dead"
-    provider._backend.destroy.assert_called_once()
+    provider._backend.destroy.assert_not_called()
     provider._backend.create.assert_called_once()
     assert provider._warm_pool == {}
     assert provider._thread_sandboxes[("default", "thread-warm-dead")] == "sandbox-warm-dead"
@@ -3293,6 +4638,275 @@ def _observe_destroy_target(provider, info):
     provider._backend.inspect_runtime = MagicMock(side_effect=running.get)
     provider._backend.complete_absent_teardown = MagicMock()
     return running
+
+
+@pytest.fixture
+def docker_recovery(failure_recovery_lifecycle, monkeypatch):
+    """Keep Docker authoritative while the live AIO endpoint times out."""
+    import requests
+
+    from deerflow.community.aio_sandbox.local_backend import LocalContainerBackend
+
+    provider, client, _, info = failure_recovery_lifecycle
+    monkeypatch.setattr(LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    backend = LocalContainerBackend(image="aio-test", base_port=8080, container_prefix="test", config_mounts=[], environment={})
+    provider._backend = backend
+    info.container_id = "a" * 64
+    info.container_name = f"test-{info.sandbox_id}"
+    containers = {info.container_id: info.sandbox_id}
+    stop = MagicMock(side_effect=containers.pop)
+
+    def docker(cmd, **_kwargs):
+        if cmd[:2] == ["docker", "stop"]:
+            stop(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["docker", "network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, "[]", f"Error: network {cmd[3]} not found")
+        by_id = cmd[:3] == ["docker", "container", "inspect"]
+        assert by_id or cmd[:2] == ["docker", "inspect"], cmd
+        names = cmd[3:] if by_id else cmd[2:]
+        entries = []
+        for container_id, sandbox_id in containers.items():
+            name = f"test-{sandbox_id}"
+            if (container_id if by_id else name) in names:
+                entries.append({"Id": container_id, "Name": f"/{name}", "State": {"Status": "running"}, "Config": {"Labels": {}}})
+        found = {entry["Id"] if by_id else entry["Name"][1:] for entry in entries}
+        missing = set(names) - found
+        errors = "\n".join(f"Error: No such container: {name}" for name in missing)
+        return subprocess.CompletedProcess(cmd, int(bool(missing)), json.dumps(entries), errors)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    health_get = MagicMock(side_effect=requests.ReadTimeout("AIO endpoint timeout"))
+    monkeypatch.setattr(requests.Session, "get", health_get)
+    assert backend.probe_instance(info) == "unknown"
+    assert health_get.call_args.args == (f"{info.sandbox_url}/v1/sandbox",)
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, client), SandboxFailureEvidence.SUSPECT)
+    yield provider, info, containers, stop
+    health_get.assert_called_once()  # Teardown must not wait on the timed-out AIO API.
+
+
+def test_docker_destroy_after_health_timeout(docker_recovery):
+    provider, info, containers, stop = docker_recovery
+    assert provider.destroy(info.sandbox_id)
+    stop.assert_called_once_with(info.container_id)
+    assert not containers and not provider._sandbox_infos
+    assert not provider._quarantine_store().pending_teardowns()
+
+
+def test_docker_shutdown_after_health_timeout_cleans_active_and_warm(docker_recovery):
+    provider, active, containers, stop = docker_recovery
+    warm = type(active)("warm", "http://warm", container_id="b" * 64)
+    warm.pending_recovery = active.pending_recovery
+    provider._warm_pool[warm.sandbox_id] = (warm, time.monotonic())
+    containers[warm.container_id] = warm.sandbox_id
+
+    provider.shutdown()
+    assert {call.args[0] for call in stop.call_args_list} == {active.container_id, warm.container_id}
+    assert not containers and not provider._sandboxes and not provider._warm_pool
+    assert not provider._quarantine_store().pending_teardowns()
+
+
+def test_docker_shutdown_drains_then_detaches_peer_owned_client(docker_recovery, failure_recovery_lifecycle, monkeypatch):
+    provider, info, containers, stop = docker_recovery
+    _, client, shell, _ = failure_recovery_lifecycle
+    claim = MagicMock(return_value=False)
+    monkeypatch.setattr(provider._ownership, "claim", claim)
+    monkeypatch.setattr(provider._ownership, "owner", lambda _sid: "other-worker")
+
+    with client._admit_operation() as admitted:
+        assert admitted
+        with pytest.raises(RuntimeError, match="shutdown"):
+            provider.shutdown()
+        assert provider._sandboxes[info.sandbox_id] is client
+        claim.assert_not_called()
+    provider.shutdown()
+    claim.assert_called_once_with(info.sandbox_id, for_destroy=False)
+    assert not provider._sandboxes
+    with pytest.raises(SandboxRecoveryDeferredError):
+        client.execute_command("late command")
+    shell.exec_command.assert_not_called()
+    stop.assert_not_called()
+    assert containers == {info.container_id: info.sandbox_id}
+    assert not provider._quarantine_store().pending_teardowns()
+
+
+@pytest.mark.parametrize("lifecycle", ["destroy", "shutdown"])
+def test_docker_retry_after_lost_stop_reply_preserves_replacement(docker_recovery, lifecycle):
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, old, containers, stop = docker_recovery
+    store = provider._quarantine_store()
+    sid = old.sandbox_id
+
+    def stop_then_lose_reply(container_id):
+        (record,) = store.pending_teardowns(sid)
+        assert record.container_id == container_id and record.resources_captured
+        containers.pop(container_id)
+        raise subprocess.TimeoutExpired(["docker", "stop", container_id], 120)
+
+    stop.side_effect = stop_then_lose_reply
+    if lifecycle == "shutdown":
+        with pytest.raises(RuntimeError, match="shutdown"):
+            provider.shutdown()
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError):
+            provider.destroy(sid)
+
+    assert not containers and len(store.pending_teardowns(sid)) == 1
+    new = type(old)(sid, "http://replacement", container_id="b" * 64)
+    containers[new.container_id] = sid
+    if lifecycle == "shutdown":
+        # Another owner can create B after the closing provider detached A.
+        provider.shutdown()
+    else:
+        provider._register_discovered_sandbox("thread-failure-recovery", new, user_id="alice")
+        manager = get_sandbox_lease_manager(provider)
+        manager.retain("running-on-B", sid, thread_id="thread-failure-recovery", user_id="alice", release_on_last=False)
+        client = provider.get(sid)
+        assert client is not None
+        lease = provider._ownership._leases[sid]
+        assert provider.destroy(sid)  # No ID: the outstanding intent identifies A.
+        assert not store.pending_teardowns(sid)
+        assert provider.destroy(sid, expected_container_id=old.container_id)
+        assert provider.get(sid) is client
+        assert provider._ownership._leases[sid] is lease
+        assert manager.binding_for("running-on-B") == sid
+        manager.release("running-on-B")
+    stop.assert_called_once_with(old.container_id)
+    assert containers == {new.container_id: sid}
+    assert not store.pending_teardowns(sid)
+
+
+@pytest.mark.parametrize("physical_id", [None, "a" * 12])
+def test_docker_destroy_without_full_tracked_id_defers(docker_recovery, physical_id):
+    provider, info, containers, stop = docker_recovery
+    old_id = info.container_id
+    info.container_id = physical_id
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.destroy(info.sandbox_id)
+    stop.assert_not_called()
+    assert provider._sandbox_infos[info.sandbox_id] is info
+    assert containers == {old_id: info.sandbox_id}
+
+
+def test_docker_destroy_with_multiple_saved_targets_requires_expected_id(docker_recovery):
+    from deerflow.community.aio_sandbox.quarantine import DockerTeardownTarget
+
+    provider, active, containers, stop = docker_recovery
+    store = provider._quarantine_store()
+    old = DockerTeardownTarget(active.sandbox_id, "c" * 64, resources_captured=True)
+    current = DockerTeardownTarget(active.sandbox_id, active.container_id, resources_captured=True)
+    store.save_teardown(old)
+    store.save_teardown(current)
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.destroy(active.sandbox_id)
+    assert set(store.pending_teardowns(active.sandbox_id)) == {old, current}
+    assert provider.destroy(active.sandbox_id, expected_container_id=old.container_id)
+    assert store.pending_teardowns(active.sandbox_id) == [current]
+    stop.assert_not_called()
+    assert containers == {active.container_id: active.sandbox_id}
+
+
+def test_docker_destroy_waits_for_direct_operation(docker_recovery, failure_recovery_lifecycle):
+    provider, info, containers, stop = docker_recovery
+    _, client, shell, _ = failure_recovery_lifecycle
+    started, finish = threading.Event(), threading.Event()
+
+    def execute(**_kwargs):
+        started.set()
+        assert finish.wait(timeout=5)
+        return SimpleNamespace(data=SimpleNamespace(output="finished", exit_code=0, status="completed"))
+
+    shell.exec_command.side_effect = execute
+    assert provider._ownership.take(info.sandbox_id)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        operation = pool.submit(client.execute_command, "generate-report")
+        try:
+            assert started.wait(timeout=5)
+            assert provider.destroy(info.sandbox_id) is False
+            assert provider._ownership.owner(info.sandbox_id) == provider._owner_id
+            assert provider._sandboxes[info.sandbox_id] is client
+            stop.assert_not_called()
+        finally:
+            finish.set()
+        assert operation.result(timeout=5) == "finished"
+    assert provider.destroy(info.sandbox_id)
+    assert not containers
+    shell.exec_command.assert_called_once()
+
+
+def test_docker_destroy_keeps_ownership_when_first_record_cannot_be_saved(docker_recovery, monkeypatch):
+    provider, info, containers, stop = docker_recovery
+    sid = info.sandbox_id
+    client = provider._sandboxes[sid]
+    assert provider._ownership.take(sid)
+    store = provider._quarantine_store()
+    with monkeypatch.context() as patcher:
+        failed_write = MagicMock(side_effect=OSError("disk full"))
+        patcher.setattr(store, "save_teardown", failed_write)
+        with pytest.raises(SandboxRecoveryDeferredError):
+            provider.destroy(sid)
+        failed_write.assert_called_once()
+    assert provider._sandbox_infos[sid] is info
+    assert provider._ownership.owner(sid) == provider._owner_id
+    assert not store.pending_teardowns(sid)
+    stop.assert_not_called()
+    assert client.execute_command("printf retained") == "next-turn"
+    assert provider.destroy(sid)
+    assert not containers
+
+
+def test_docker_destroy_fences_client_when_teardown_lease_is_refused_after_save(docker_recovery, failure_recovery_lifecycle, monkeypatch):
+    provider, info, containers, stop = docker_recovery
+    _, client, shell, _ = failure_recovery_lifecycle
+    sid = info.sandbox_id
+    claim = provider._ownership.claim
+
+    def refuse_teardown(sandbox_id, *, for_destroy=False):
+        if for_destroy:
+            (saved,) = provider._quarantine_store().pending_teardowns(sid)
+            assert saved.container_id == info.container_id
+            return False
+        return claim(sandbox_id)
+
+    with monkeypatch.context() as patcher:
+        patched_claim = MagicMock(side_effect=refuse_teardown)
+        patcher.setattr(provider._ownership, "claim", patched_claim)
+        assert provider.destroy(sid) is False
+        patched_claim.assert_any_call(sid, for_destroy=True)
+    assert sid not in provider._sandboxes
+    with pytest.raises(SandboxRecoveryDeferredError):
+        client.execute_command("late command")
+    shell.exec_command.assert_not_called()
+    stop.assert_not_called()
+    assert containers == {info.container_id: sid}
+    assert provider.destroy(sid)
+    stop.assert_called_once_with(info.container_id)
+    assert not containers
+
+
+@pytest.mark.parametrize("retry", ["destroy", "shutdown"])
+def test_docker_restart_can_finish_saved_teardown(tmp_path, docker_recovery, retry):
+    provider, old, containers, stop = docker_recovery
+    stop.side_effect = OSError("Docker unavailable")
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.destroy(old.sandbox_id)
+    assert containers == {old.container_id: old.sandbox_id}
+
+    fresh, _, _ = _make_provider_with_active_sandbox(tmp_path, old.sandbox_id)
+    fresh._remove_tracked_sandbox(old.sandbox_id)
+    fresh._backend = provider._backend
+    stop.side_effect = containers.pop
+    try:
+        if retry == "destroy":
+            assert fresh.destroy(old.sandbox_id)
+        else:
+            fresh.shutdown()
+        assert not containers and not fresh._quarantine_store().pending_teardowns()
+        assert [call.args for call in stop.call_args_list] == [(old.container_id,), (old.container_id,)]
+    finally:
+        fresh.reset()
 
 
 def test_destroy_failure_keeps_durable_runtime_target_for_cleanup_retry(tmp_path):
@@ -3638,6 +5252,8 @@ def test_shutdown_retry_still_closes_unfinished_executions(tmp_path):
     info.container_id = "generation-one"
     running = _observe_destroy_target(provider, info)
     manager = get_sandbox_lease_manager(provider)
+    provider._active_sandbox_identity["unfinished"] = ("alice", "thread")
+    provider._thread_sandboxes[("alice", "thread")] = "unfinished"
     manager.retain("unfinished-run", info.sandbox_id, thread_id="thread", user_id="alice")
 
     def stop(target):
@@ -3767,6 +5383,120 @@ def test_signal_handler_forwards_original_signal_when_shutdown_fails(tmp_path, m
     provider.shutdown.assert_called_once_with()
     forwarded.assert_called_once_with(aio_mod.signal.SIGTERM, None)
     assert "Sandbox shutdown failed while handling signal" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("host_owned", "expected"),
+    [(False, {"SIGTERM", "SIGINT", "SIGHUP"}), (True, {"SIGHUP"})],
+    ids=["standalone", "host-owned"],
+)
+def test_signal_handlers_leave_stop_signals_to_a_host_that_owns_shutdown(tmp_path, monkeypatch, host_owned, expected):
+    """The Gateway drains runs before sandbox shutdown; only SIGHUP, which uvicorn ignores, keeps the fallback."""
+    from deerflow.sandbox import sandbox_provider as registry
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    if not hasattr(aio_mod.signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+    provider = _make_provider(tmp_path)
+    provider.shutdown = MagicMock()
+    forwarded = MagicMock()
+    installed = {}
+    monkeypatch.setattr(aio_mod.signal, "getsignal", lambda _signum: forwarded)
+    monkeypatch.setattr(aio_mod.signal, "signal", lambda signum, handler: installed.__setitem__(signum, handler))
+
+    with registry.hold_sandbox_shutdown_ownership() if host_owned else contextlib.nullcontext():
+        provider._register_signal_handlers()
+
+    assert {aio_mod.signal.Signals(signum).name for signum in installed} == expected
+    installed[aio_mod.signal.SIGHUP](aio_mod.signal.SIGHUP, None)
+    provider.shutdown.assert_called_once_with()
+    forwarded.assert_called_once_with(aio_mod.signal.SIGHUP, None)
+
+
+def test_acquire_refuses_once_shutdown_began_even_after_a_failed_teardown(tmp_path):
+    """A retryable shutdown failure reopens shutdown, not admission."""
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+    provider = _make_provider(tmp_path)
+    provider._lock = threading.Lock()
+    provider._warm_pool = {}
+    provider._shutdown_called = False
+    provider._stop_idle_checker = MagicMock(side_effect=RuntimeError("reaper still alive"))
+    provider._ensure_skills_projection = MagicMock()
+
+    with pytest.raises(RuntimeError, match="reaper still alive"):
+        provider.shutdown()
+    assert provider._shutdown_called is False
+
+    with pytest.raises(SandboxCapacityExceededError) as sync_exc:
+        provider.acquire("thread-late", user_id="alice")
+    assert sync_exc.value.reason == "shutdown"
+    with pytest.raises(SandboxCapacityExceededError) as async_exc:
+        asyncio.run(provider.acquire_async("thread-late", user_id="alice"))
+    assert async_exc.value.reason == "shutdown"
+    # A caller already queued on the per-thread serializer rechecks after its wait.
+    with pytest.raises(SandboxCapacityExceededError):
+        provider._acquire_internal("thread-late", user_id="alice")
+    with pytest.raises(SandboxCapacityExceededError):
+        asyncio.run(provider._acquire_internal_async("thread-late", user_id="alice"))
+    provider._ensure_skills_projection.assert_not_called()
+    provider.reset()
+
+
+def test_sandbox_created_after_shutdown_began_is_rolled_back_not_tracked(tmp_path):
+    """An in-flight create that finishes after shutdown's snapshot must not leak its container."""
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._lock = threading.Lock()
+    provider._warm_pool = {}
+    provider._sandbox_infos = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._publish_ownership = MagicMock()
+    provider._destroy_unready_sandbox = MagicMock()
+    provider._admission_closed = True
+    info = aio_mod.SandboxInfo(sandbox_id="sandbox-late", sandbox_url="http://sandbox-late")
+
+    with pytest.raises(SandboxCapacityExceededError):
+        provider._register_created_sandbox("thread-late", "sandbox-late", info, user_id="alice")
+
+    provider._destroy_unready_sandbox.assert_called_once_with("sandbox-late", info)
+    assert "sandbox-late" not in provider._sandboxes
+    provider.reset()
+
+
+@pytest.mark.parametrize("path", ["warm-reclaim", "discovered"])
+def test_shutdown_starting_during_ownership_publish_blocks_activation(tmp_path, path):
+    """Shutdown that begins during the store round trip must leave nothing active behind."""
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._lock = threading.Lock()
+    provider._sandbox_infos = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._check_sandbox_reuse_policy = MagicMock()
+    provider._check_tracked_sandbox_alive = MagicMock(return_value=True)
+    provider._publish_ownership = MagicMock(side_effect=lambda _sandbox_id: setattr(provider, "_admission_closed", True))
+    info = aio_mod.SandboxInfo(sandbox_id="sandbox-late", sandbox_url="http://sandbox-late")
+    provider._warm_pool = {"sandbox-late": (info, 1.0)} if path == "warm-reclaim" else {}
+
+    with pytest.raises(SandboxCapacityExceededError), patch.object(aio_mod, "AioSandbox") as sandbox_cls:
+        if path == "warm-reclaim":
+            provider._reclaim_warm_pool_sandbox("thread-late", "sandbox-late", user_id="alice")
+        else:
+            provider._register_discovered_sandbox("thread-late", info, user_id="alice")
+
+    assert provider._sandboxes == {} and provider._thread_sandboxes == {}
+    if path == "warm-reclaim":
+        # Still warm, so shutdown's warm-pool pass destroys it.
+        assert provider._warm_pool == {"sandbox-late": (info, 1.0)}
+    else:
+        sandbox_cls.return_value.close.assert_called_once_with()
+    provider.reset()
 
 
 def test_cleanup_idle_sandboxes_keeps_active_cleanup_and_delegates_warm_expiry(tmp_path):
@@ -3940,11 +5670,11 @@ def test_aio_forced_collision_never_overwrites_active_tenant(
 
 
 def _make_unready_destroy_provider(tmp_path, *, sandbox_id, base_url, monkeypatch, aio_mod):
-    """Provider wired so ``_create_sandbox`` reaches the readiness-timeout branch.
+    """Provider wired with an empty warm pool and a mock backend.
 
-    ``wait_for_sandbox_ready`` always returns False; the backend records what the
-    destroy path did. Mirrors the fixtures used by the warm-replica eviction
-    test, minus the warm pool.
+    Most callers drive ``_create_sandbox`` into the readiness-timeout branch;
+    the reconcile tests use the same wiring directly. Mirrors the fixtures used
+    by the warm-replica eviction test, minus the warm pool.
     """
     provider = _make_provider(tmp_path)
     provider._lock = aio_mod.threading.Lock()

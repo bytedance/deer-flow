@@ -117,6 +117,15 @@ _MCP_CLOSED_STREAM_ERRORS = (
     anyio.EndOfStream,
 )
 
+_MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS = 5.0
+
+# Process-wide strong references to detached teardown reapers, keyed by target
+# task so registration is idempotent per owner on its owning loop. Keeping
+# pending reapers reachable outside the pool instance prevents GC from
+# collecting a retired singleton's teardown before ``__aexit__`` completes.
+_teardown_reapers_lock = threading.Lock()
+_detached_teardown_reapers: dict[asyncio.Task[Any], asyncio.Task[Any]] = {}
+
 
 def _is_mcp_transport_disconnect(error: Exception) -> bool:
     if isinstance(error, _MCP_CLOSED_STREAM_ERRORS):
@@ -124,14 +133,38 @@ def _is_mcp_transport_disconnect(error: Exception) -> bool:
     return isinstance(error, McpError) and error.error.code == CONNECTION_CLOSED and error.error.message == "Connection closed"
 
 
-async def _finish_session_cleanup(cleanup: asyncio.Task[Any], server_name: str) -> bool:
-    """Wait for cleanup despite cancellation and report whether it was requested."""
+async def _finish_session_cleanup(
+    cleanup: asyncio.Task[Any],
+    server_name: str,
+    *,
+    timeout_seconds: float,
+) -> bool:
+    """Wait for cleanup up to a bound despite cancellation and report caller cancellation."""
     cancelled = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout_seconds)
     while not cleanup.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.warning(
+                "Timed out waiting for disconnected MCP session cleanup for server '%s' after %.1fs; teardown remains supervised",
+                server_name,
+                timeout_seconds,
+            )
+            cleanup.cancel()
+            return cancelled
         try:
-            await asyncio.shield(cleanup)
+            await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
         except asyncio.CancelledError:
             cancelled = True
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for disconnected MCP session cleanup for server '%s' after %.1fs; teardown remains supervised",
+                server_name,
+                timeout_seconds,
+            )
+            cleanup.cancel()
+            return cancelled
         except Exception:
             logger.warning(
                 "Failed to close disconnected MCP session for server '%s'",
@@ -174,8 +207,12 @@ async def call_pooled_session_tool(
         except Exception as error:
             if _is_mcp_transport_disconnect(error):
                 cleanup_call = pool.close_session_if_current(server_name, scope_key, session) if domain == "deployment" else pool.close_session_if_current(server_name, scope_key, session, domain=domain)
-                cleanup = asyncio.create_task(cleanup_call)
-                if await _finish_session_cleanup(cleanup, server_name):
+                cleanup = asyncio.create_task(cleanup_call, name=f"mcp-disconnect-cleanup:{server_name}")
+                pool._track_owner_teardown(cleanup)
+                timeout_seconds = getattr(pool, "SESSION_CLOSE_TIMEOUT", None)
+                if type(timeout_seconds) not in (int, float):
+                    timeout_seconds = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS
+                if await _finish_session_cleanup(cleanup, server_name, timeout_seconds=float(timeout_seconds)):
                     raise asyncio.CancelledError
             raise
 
@@ -184,7 +221,7 @@ class MCPSessionPool:
     """Manages persistent MCP sessions scoped by ``(server_name, scope_key, owning_loop, ownership_domain)``."""
 
     MAX_SESSIONS = 256
-    SESSION_CLOSE_TIMEOUT = 5.0  # seconds to wait when closing a session on a foreign loop
+    SESSION_CLOSE_TIMEOUT = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS  # disconnect + synchronous foreign-loop close bound
 
     def __init__(self) -> None:
         # Each entry: (session, owning_loop, owner_task, close_event).
@@ -586,15 +623,37 @@ class MCPSessionPool:
                 close_evt = asyncio.Event()
                 task = current_loop.create_task(self._run_session(key, connection, ready, close_evt, expected_binding))
                 self._inflight[key] = (current_loop, ready, task, close_evt)
-                task.add_done_callback(lambda owner: self._discard_owner(key, owner))
 
-        for loop, _ent_task, ent_close in evicted:
+                def owner_done(owner: asyncio.Task[Any]) -> None:
+                    self._discard_owner(key, owner)
+                    # A same-loop close can cancel the task before _run_session
+                    # starts. The pool may already have detached this creation.
+                    if owner.cancelled() and not ready.done():
+                        if self._binding_is_current(expected_binding):
+                            ready.cancel()
+                        else:
+                            ready.set_exception(StaleMCPBindingError(server_name))
+                            # All waiters may have cancelled their shields. Observe the
+                            # error here without changing what remaining waiters receive.
+                            ready.exception()
+
+                task.add_done_callback(owner_done)
+
+        for loop, ent_task, ent_close in evicted:
+            if loop is not current_loop:
+                self._track_detached_owner(loop, ent_task)
             self._signal_close(loop, ent_close)
+        evict_idx = 0
         try:
-            for loop, ent_task, ent_close in evicted:
+            while evict_idx < len(evicted):
+                loop, ent_task, ent_close = evicted[evict_idx]
+                evict_idx += 1
                 if loop is current_loop and not loop.is_closed():
                     await self._shutdown(ent_close, ent_task)
         except BaseException:
+            for rem_loop, rem_task, _rem_close in evicted[evict_idx:]:
+                if rem_loop is current_loop:
+                    self._track_detached_owner(rem_loop, rem_task)
             if task is not None and not self._creation_committed(ready):
                 assert ready is not None and close_evt is not None
                 try:
@@ -621,14 +680,10 @@ class MCPSessionPool:
             session = await asyncio.shield(ready)
         except BaseException:
             if not self._creation_committed(ready):
-                owner_already_failed = ready.done() and not ready.cancelled() and ready.exception() is not None
-                if not owner_already_failed:
-                    close_evt.set()
-                    task.cancel()
                 try:
-                    await asyncio.shield(task)
+                    await self._shutdown(close_evt, task, cancel=True, ready=ready)
                 except BaseException:
-                    logger.debug("Owner task ended during get_session unwind", exc_info=True)
+                    logger.debug("Owner teardown interrupted during get_session unwind", exc_info=True)
                 with self._lock:
                     if self._inflight.get(key) == (current_loop, ready, task, close_evt):
                         self._inflight.pop(key)
@@ -742,25 +797,73 @@ class MCPSessionPool:
 
         The awaiter unwinds, but the owner still has to finish ``__aexit__`` in
         its own task; the reaper awaits that completion so exceptions are
-        retrieved and the teardown stays observable instead of dangling. The
-        reaper is strongly retained in ``_teardown_tasks`` until it finishes —
-        the loop only keeps weak task references, so an unheld reaper (and
-        transitively the owner mid-``__aexit__``) could be garbage-collected
-        before the exit completes (#5008 review).
+        retrieved and the teardown stays observable instead of dangling.
+
+        Registration is idempotent per target task on its owning loop so
+        overlapping cancellation and fallback paths never schedule duplicate
+        reapers. Each reaper is strongly retained in both ``_teardown_tasks``
+        and module-level ``_detached_teardown_reapers`` until it finishes — the
+        event loop only keeps weak task references, and ``reset_session_pool()``
+        may drop the retired pool before teardown completes.
         """
+        if task.done():
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug(
+                        "Owner task ended during detached teardown",
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if task.get_loop() is not loop:
+            return
+
+        with _teardown_reapers_lock:
+            existing = _detached_teardown_reapers.get(task)
+            if existing is not None and not existing.done():
+                return
+
+        pool_teardown_tasks = self._teardown_tasks
+
+        def _cleanup_reaper(done_reaper: asyncio.Task[Any]) -> None:
+            with _teardown_reapers_lock:
+                if _detached_teardown_reapers.get(task) is done_reaper:
+                    _detached_teardown_reapers.pop(task, None)
+                pool_teardown_tasks.discard(done_reaper)
 
         async def _reap() -> None:
             try:
                 await task
             except BaseException:
                 logger.debug("Owner task ended during detached teardown", exc_info=True)
+            finally:
+                # Release before the reaper finishes so an immediate loop.close()
+                # after teardown completes (which discards queued done callbacks)
+                # cannot retain completed tasks and closed loops in the registry.
+                current = asyncio.current_task()
+                if current is not None:
+                    current.remove_done_callback(_cleanup_reaper)
+                    _cleanup_reaper(current)
 
+        coro = _reap()
         try:
-            reaper = asyncio.get_running_loop().create_task(_reap(), name=f"mcp-session-owner-reap:{task.get_name()}")
+            reaper = loop.create_task(coro, name=f"mcp-session-owner-reap:{task.get_name()}")
         except RuntimeError:
+            coro.close()
             return
-        self._teardown_tasks.add(reaper)
-        reaper.add_done_callback(self._teardown_tasks.discard)
+
+        with _teardown_reapers_lock:
+            _detached_teardown_reapers[task] = reaper
+            pool_teardown_tasks.add(reaper)
+
+        # Fallback if the reaper is cancelled before its first step (before _reap
+        # enters try/finally).
+        reaper.add_done_callback(_cleanup_reaper)
 
     async def _shutdown(
         self,
@@ -850,18 +953,28 @@ class MCPSessionPool:
         a cancellation of the close call can never strand an owner that is no
         longer reachable through the registries: each has its close event (and,
         for in-flight creations, its guarded cancel) in hand and tears down in
-        its own task regardless. The awaiting phase adds best-effort
-        determinism on top; skipping the remaining awaits on unwind is safe.
+        its own task regardless. If the close call is cancelled mid-loop, the
+        interrupted and remaining detached owners are handed to
+        ``_track_detached_owner`` so their teardown stays strongly retained in
+        ``_teardown_tasks``.
         """
         for _session, loop, ent_task, ent_close in entries:
             self._signal_close(loop, ent_close)
         for loop, ent_ready, ent_task, ent_close in inflight:
             self._signal_close(loop, ent_close)
             self._cancel_owner(loop, ent_task, ent_ready)
-        for _session, loop, ent_task, ent_close in entries:
-            await self._shutdown_entry(loop, ent_task, ent_close)
-        for loop, ent_ready, ent_task, ent_close in inflight:
-            await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+        targets: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event, asyncio.Future[ClientSession] | None]] = [(loop, ent_task, ent_close, None) for _session, loop, ent_task, ent_close in entries]
+        targets.extend((loop, ent_task, ent_close, ent_ready) for loop, ent_ready, ent_task, ent_close in inflight)
+        idx = 0
+        try:
+            while idx < len(targets):
+                loop, ent_task, ent_close, ent_ready = targets[idx]
+                idx += 1
+                await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+        except BaseException:
+            for rem_loop, rem_task, _rem_close, _rem_ready in targets[max(idx - 1, 0) :]:
+                self._track_detached_owner(rem_loop, rem_task)
+            raise
 
     async def close_scope(self, scope_key: str) -> None:
         """Close all sessions for a scope across ownership domains."""
@@ -962,13 +1075,17 @@ class MCPSessionPool:
         Closing semantics differ by where the owning loop runs:
 
         * Owning loop is idle, or running on another thread — this call blocks
-          until teardown completes (or ``SESSION_CLOSE_TIMEOUT`` elapses).
+          until teardown completes (or ``SESSION_CLOSE_TIMEOUT`` elapses). If
+          the wait times out, fails, or is interrupted, detached owners still
+          running teardown are strongly retained in ``_teardown_tasks`` on their
+          owning loops.
         * Owning loop is the one currently running on *this* thread — we cannot
           block on it without deadlocking, so teardown is only *signalled* here
-          and completes asynchronously once control returns to that loop. The
-          caller must therefore keep that loop running afterwards; if it stops
-          the loop immediately, the owner task's ``__aexit__`` may not run. When
-          a deterministic close is required from inside a running loop, ``await
+          and strongly retained in ``_teardown_tasks`` so GC cannot destroy the
+          pending owner before control returns to that loop. The caller must
+          therefore keep that loop running afterwards; if it stops the loop
+          immediately, the owner task's ``__aexit__`` may not run. When a
+          deterministic close is required from inside a running loop, ``await
           close_all()`` instead.
         """
         with self._lock:
@@ -988,29 +1105,66 @@ class MCPSessionPool:
             current_running_loop = asyncio.get_running_loop()
         except RuntimeError:
             current_running_loop = None
-        for loop, task, close_evt, cancel, ent_ready in owners:
-            if loop.is_closed():
-                continue
-            try:
-                if loop is current_running_loop:
-                    # We are executing inside this loop's thread, so synchronously
-                    # waiting on run_coroutine_threadsafe(...).result() would
-                    # deadlock until timeout. Signal the owner task directly and
-                    # let it finish once this synchronous call returns control to
-                    # the running loop. Same-thread, no yield between the guard
-                    # and the cancel, so the check is atomic here.
-                    close_evt.set()
-                    if cancel and not self._owner_unwinding_after_failure(ent_ready):
-                        task.cancel()
-                elif loop.is_running():
-                    # Schedule the shutdown on the owning loop from this thread;
-                    # _shutdown applies the failure guard on that loop.
-                    future = asyncio.run_coroutine_threadsafe(self._shutdown(close_evt, task, cancel, ready=ent_ready), loop)
-                    future.result(timeout=self.SESSION_CLOSE_TIMEOUT)
-                else:
-                    loop.run_until_complete(self._shutdown(close_evt, task, cancel, ready=ent_ready))
-            except Exception:
-                logger.debug("Error closing MCP session during sync close", exc_info=True)
+
+        # Signal every detached owner before any blocking wait so a slow or
+        # interrupted shutdown on one loop cannot delay signals to others.
+        # Current-loop owners cannot be awaited synchronously without
+        # deadlocking, so retain their teardown immediately on this loop.
+        idx = 0
+        try:
+            for loop, task, close_evt, cancel, ent_ready in owners:
+                if loop.is_closed():
+                    continue
+                try:
+                    if loop is current_running_loop:
+                        # Same-thread, no yield between the guard and cancel, so
+                        # the check is atomic and fires before an unstarted owner runs.
+                        close_evt.set()
+                        if cancel and not self._owner_unwinding_after_failure(ent_ready):
+                            task.cancel()
+                        if not task.done():
+                            self._track_owner_teardown(task)
+                    else:
+                        self._signal_close(loop, close_evt)
+                        if cancel:
+                            self._cancel_owner(loop, task, ent_ready)
+                except Exception:
+                    if not task.done():
+                        self._track_detached_owner(loop, task)
+                    logger.debug("Error signalling MCP session during sync close", exc_info=True)
+
+            while idx < len(owners):
+                loop, task, close_evt, _cancel, ent_ready = owners[idx]
+                idx += 1
+                if loop.is_closed() or loop is current_running_loop:
+                    continue
+                try:
+                    if loop.is_running():
+                        # Phase 1 already queued any guarded cancel on the owning
+                        # loop; omit cancel here so an unwinding in-flight owner
+                        # is never cancelled twice.
+                        future = asyncio.run_coroutine_threadsafe(self._shutdown(close_evt, task, ready=ent_ready), loop)
+                        try:
+                            future.result(timeout=self.SESSION_CLOSE_TIMEOUT)
+                        except BaseException:
+                            future.cancel()
+                            raise
+                    elif current_running_loop is not None:
+                        # Cannot call run_until_complete() while another loop is
+                        # running on this thread; Phase 1 already queued signals.
+                        if not task.done():
+                            self._track_detached_owner(loop, task)
+                    else:
+                        loop.run_until_complete(self._shutdown(close_evt, task, ready=ent_ready))
+                except Exception:
+                    if not task.done():
+                        self._track_detached_owner(loop, task)
+                    logger.debug("Error closing MCP session during sync close", exc_info=True)
+        except BaseException:
+            for rem_loop, rem_task, _rem_close, _rem_cancel, _rem_ready in owners[max(idx - 1, 0) :]:
+                if rem_loop is not current_running_loop and not rem_task.done():
+                    self._track_detached_owner(rem_loop, rem_task)
+            raise
 
 
 # ------------------------------------------------------------------

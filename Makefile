@@ -1,6 +1,6 @@
 # DeerFlow - Unified Development Environment
 
-.PHONY: help config config-upgrade check check-agent-guidance install extension-install extension-upgrade extension-list extension-enable extension-disable extension-remove setup doctor support-bundle detect-thread-boundaries detect-blocking-io dev dev-daemon dev-multi dev-multi-check dev-multi-down start start-daemon nginx stop up down prod-logs clean docker-init docker-start docker-stop docker-logs docker-logs-frontend docker-logs-gateway docker-logs-redis setup-sandbox
+.PHONY: help config config-upgrade test-config-version check check-agent-guidance install extension-install extension-upgrade extension-list extension-enable extension-disable extension-config extension-remove setup doctor support-bundle detect-thread-boundaries detect-blocking-io dev dev-daemon dev-multi dev-multi-check dev-multi-down start start-daemon nginx stop up down prod-logs clean docker-init docker-start docker-start-nightly docker-stop-nightly docker-stop docker-logs docker-logs-frontend docker-logs-gateway docker-logs-redis setup-sandbox
 
 BASH ?= bash
 BACKEND_UV_RUN = cd backend && uv run
@@ -30,6 +30,7 @@ help:
 	@echo "  make support-bundle  - Create a redacted issue summary, AI draft, and evidence bundle"
 	@echo "  make config          - Generate local config files (aborts if config already exists)"
 	@echo "  make config-upgrade  - Merge new fields from config.example.yaml into config.yaml"
+	@echo "  make test-config-version - Run config upgrade tests with the public uv index"
 	@echo "  make check           - Check if all required tools are installed"
 	@echo "  make check-agent-guidance - Validate scoped AGENTS.md file and chain budgets"
 	@echo "  make detect-thread-boundaries - Inventory backend executor/thread/event-loop boundaries"
@@ -40,6 +41,7 @@ help:
 	@echo "  make extension-list              - List configured Python extensions"
 	@echo "  make extension-enable NAME=...   - Enable an installed extension"
 	@echo "  make extension-disable NAME=...  - Disable an extension without uninstalling it"
+	@echo "  make extension-config NAME=... CONFIG=<json> - Replace one extension's private config (JSON object)"
 	@echo "  make extension-remove NAME=...   - Uninstall a managed extension"
 	@echo "  make setup-sandbox   - Pre-pull sandbox container image (recommended)"
 	@echo "  make dev             - Start all services in development mode (with hot-reloading)"
@@ -61,6 +63,8 @@ help:
 	@echo "Docker Development Commands:"
 	@echo "  make docker-init     - Pull the sandbox image"
 	@echo "  make docker-start    - Start Docker services (mode-aware from config.yaml, localhost:2026)"
+	@echo "  make docker-start-nightly - Pull and start upstream nightly Docker images"
+	@echo "  make docker-stop-nightly  - Stop the nightly production stack"
 	@echo "  make docker-stop     - Stop Docker development services"
 	@echo "  make docker-logs     - View Docker development logs"
 	@echo "  make docker-logs-frontend - View Docker frontend logs"
@@ -88,6 +92,9 @@ config:
 
 config-upgrade:
 	@$(RUN_SHELL_SCRIPT) ./scripts/config-upgrade.sh
+
+test-config-version:
+	@$(RUN_SHELL_SCRIPT) ./scripts/test-config-version.sh
 
 # Check required tools
 check:
@@ -137,6 +144,13 @@ extension-disable: export DEER_FLOW_EXTENSION_NAME := $(value NAME)
 extension-disable:
 	$(if $(and $(filter command line,$(origin NAME)),$(strip $(value NAME))),,$(error usage: make extension-disable NAME=<extension>))
 	@cd backend && uv run --frozen --no-group extensions deerflow extensions disable --name-env __deerflow_extension_name__
+
+extension-config: export DEER_FLOW_EXTENSION_NAME := $(value NAME)
+extension-config: export DEER_FLOW_EXTENSION_CONFIG := $(value CONFIG)
+extension-config:
+	$(if $(and $(filter command line,$(origin NAME)),$(strip $(value NAME))),,$(error usage: make extension-config NAME=<extension> CONFIG='{"key":"value"}'))
+	$(if $(and $(filter command line,$(origin CONFIG)),$(strip $(value CONFIG))),,$(error usage: make extension-config NAME=<extension> CONFIG='{"key":"value"}'))
+	@cd backend && uv run --frozen --no-group extensions deerflow extensions config --name-env --config-env __deerflow_extension_name__ __deerflow_extension_config__
 
 extension-remove: export DEER_FLOW_EXTENSION_NAME := $(value NAME)
 extension-remove:
@@ -232,6 +246,11 @@ docker-logs-redis:
 # Build and start production services
 up:
 	@$(RUN_SHELL_SCRIPT) ./scripts/deploy.sh
+
+docker-start-nightly:
+	@$(RUN_SHELL_SCRIPT) ./scripts/deploy.sh start-nightly
+
+docker-stop-nightly: down
 
 # Stop and remove production containers
 down:

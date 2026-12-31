@@ -19,6 +19,7 @@
 #   DEER_FLOW_HOME                   — runtime data dir, default .deer-flow under $DEER_FLOW_PROJECT_ROOT (or cwd)
 #   DEER_FLOW_CONFIG_PATH            — path to config.yaml
 #   DEER_FLOW_EXTENSIONS_CONFIG_PATH — path to extensions_config.json
+#   DEER_FLOW_EXTENSIONS_DIR          — persistent directory for runtime-installed extensions (see the gateway service)
 #   DEER_FLOW_SKILLS_PATH            — skills dir, default $DEER_FLOW_PROJECT_ROOT/skills
 #   DEER_FLOW_DOCKER_SOCKET          — Docker socket path for aio/DooD mode, default /var/run/docker.sock (used only by the opt-in docker-compose.dood.yaml overlay)
 #   DEER_FLOW_REPO_ROOT              — repo root (used for skills host path in DooD)
@@ -50,7 +51,13 @@ services:
 
   # ── Reverse Proxy ──────────────────────────────────────────────────────────
   nginx:
-    image: nginx:alpine
+    # Pinned tag, not `nginx:alpine`: from 1.31.3 the alpine builds ship musl
+    # 1.2.6, whose pwrite() issues pwritev2(RWF_NOAPPEND) — seccomp profiles
+    # on older Docker/EOL kernels reject that syscall and the master dies in a
+    # restart loop with `pwrite() "/run/nginx.pid" failed (1: Operation not
+    # permitted)` (#7615, nginx/docker-nginx#1059). 1.31.2 is the last musl
+    # 1.2.5 (pwrite64) alpine build.
+    image: nginx:1.31.2-alpine
     container_name: deer-flow-nginx
     # Loopback-only by default: DeerFlow's agent can execute commands, so the
     # documented default deployment is a local trusted environment. A bare
@@ -152,6 +159,10 @@ services:
       - ${DEER_FLOW_EXTENSIONS_CONFIG_PATH}:/app/backend/extensions_config.json
       - ../skills:/app/skills:ro
       - ${DEER_FLOW_HOME}:/app/backend/.deer-flow
+      # Runtime-installed extensions live on their own volume (see
+      # DEER_FLOW_EXTENSIONS_DIR below): recreating or replacing the container
+      # keeps them, and removing the volume uninstalls them.
+      - gateway-extensions:/var/lib/deer-flow/extensions
       # DooD: the host Docker socket is NOT mounted by default. It is added only
       # for aio (pure-DooD) sandbox mode via the opt-in docker-compose.dood.yaml
       # overlay (appended by scripts/deploy.sh). See backend/docs/CONFIGURATION.md
@@ -170,6 +181,11 @@ services:
       - DEER_FLOW_HOME=/app/backend/.deer-flow
       - DEER_FLOW_CONFIG_PATH=/app/backend/config.yaml
       - DEER_FLOW_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
+      # `deerflow extensions install` in this container writes only to the
+      # extensions volume above, never to the image's virtualenv or to
+      # config.yaml. The Gateway loads the overlay manifest after the
+      # config.yaml plugins list, so a container recreate keeps the extension.
+      - DEER_FLOW_EXTENSIONS_DIR=/var/lib/deer-flow/extensions
       - DEER_FLOW_STREAM_BRIDGE_REDIS_URL=${DEER_FLOW_STREAM_BRIDGE_REDIS_URL:-redis://redis:6379/0}
       - DEER_FLOW_CHANNELS_LANGGRAPH_URL=${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}
       - DEER_FLOW_CHANNELS_GATEWAY_URL=${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}
@@ -188,12 +204,12 @@ services:
       # request arrives through it, so direct mode would only bring back the
       # shared lockout. Set another list in .env to change whom to trust.
       - AUTH_TRUSTED_PROXIES=${AUTH_TRUSTED_PROXIES:-nginx}
-      # Proxy values (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) are inherited from ../.env via env_file.
+      # Proxy values (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) are inherited from the selected root dotenv file.
       # Only NO_PROXY is declared here so internal service hostnames are always exempt from the proxy.
       - NO_PROXY=${NO_PROXY:-}${NO_PROXY:+,}localhost,127.0.0.1,::1,gateway,frontend,nginx,provisioner,openviking,host.docker.internal
       - no_proxy=${no_proxy:-}${no_proxy:+,}localhost,127.0.0.1,::1,gateway,frontend,nginx,provisioner,openviking,host.docker.internal
     env_file:
-      - path: ../.env
+      - path: ${DEER_FLOW_COMPOSE_ENV_FILE:-../.env}
         required: false
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -243,7 +259,7 @@ services:
       - NODE_HOST=host.docker.internal
       - K8S_API_SERVER=https://host.docker.internal:26443
     env_file:
-      - path: ../.env
+      - path: ${DEER_FLOW_COMPOSE_ENV_FILE:-../.env}
         required: false
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -257,6 +273,7 @@ services:
       retries: 6
 volumes:
   redis-data:
+  gateway-extensions:
 
 networks:
   deer-flow:

@@ -6,7 +6,7 @@ Search-only providers need no knowledge management service, resource store,
 catalog, or scope-filter implementation. Scope admission, the read-only catalog
 and selection UI consume the same operation-level capabilities. LightRAG still
 does not advertise dataset/document filters. The phase 3
-[WeKnora extension](../../examples/deerflow-extension-weknora/README.md) implements
+[WeKnora extension](https://github.com/deer-flow/deerflow-extension-weknora#readme) implements
 all six read-only operations against the v0.8.3 API.
 
 ## Provider registration and optional operations
@@ -14,8 +14,9 @@ all six read-only operations against the v0.8.3 API.
 An operator-installed extension calls
 `registry.knowledge_provider(name, provider)` during `install()`. The method
 returns `False` on older hosts and is supported by extension-api **0.2.7**.
-The provider implements the existing `RetrievalProvider.search(query)` and
-advertises `KnowledgeCapabilities`. Registration validates each advertised
+The provider advertises `KnowledgeCapabilities` and implements its retrieval
+operations: the existing `RetrievalProvider.search(query)`, or one of the
+optional entry/relation methods described below. Registration validates each advertised
 operation, rejects duplicate/reserved names, and participates in source
 attribution and positional install rollback. Connection settings, response
 mapping and credentials belong to that extension's `plugins[].config`.
@@ -24,7 +25,7 @@ The contract package remains dependency-free; providers use the published
 
 | Operation | Optional interface | Behavior |
 | --- | --- | --- |
-| `search` | `RetrievalProvider.search` | Required; returns `RetrievalResult` |
+| `search` | `RetrievalProvider.search` | Document retrieval; returns `RetrievalResult` |
 | `sources` | Existing result/source models | Advertises attributable evidence |
 | `catalog` | `RetrievalCatalogProvider.catalog` | Paginated accessible datasets |
 | `documents` | `RetrievalDocumentsProvider.documents` | Paginated documents in an accessible dataset |
@@ -50,6 +51,32 @@ may retain `search(query)` when it uses an operator-owned connection with a
 fixed resource visibility. User/tenant mappings and resource authorization
 remain provider responsibilities; DeerFlow does not infer tenants from client
 metadata or create a second ACL store.
+The optional `authenticated_user_id` field carries separate host authentication
+provenance and defaults to `None`. Gateway binds it only for verified sessions
+and PATs, never internal-service or auth-disabled synthetic identities. Generic
+retrieval tools and catalog routes read it from a dedicated task-local binding;
+client flags, runtime `user_id`, saved assistant configuration and storage owner
+restoration cannot create it. Child tasks, threads and ordinary isolated
+subagents launched from an authenticated execution inherit its proof; a
+lost/fresh context denies shared access. Durable batch items are launched from
+the Gateway's startup poller and do not inherit the submitting request's proof,
+even within the same process. Like scheduled-task and IM-channel runs, they
+cannot use authenticated shared retrieval merely by carrying an owner `user_id`.
+Trusted embedding hosts may use `bind_authenticated_user()` from
+`deerflow.runtime.user_context` only after authenticating the end user, and must
+bind `None` for non-user callers.
+The bound value must be exactly the same nonempty string that
+`resolve_runtime_user_id()` returns for the execution. LangGraph Server
+identities from `runtime.server_info.user.identity` or
+`configurable.langgraph_auth_user_id` take precedence over runtime context and
+are normalized with `make_safe_user_id()`. A trusted embedding host must bind
+that same resolved ID after authentication, rather than a raw identity such as
+an email address. Binding a different representation denies shared access;
+providers must not normalize the two values independently to bypass the mismatch.
+Providers opting into shared access must require a nonempty exact match with
+`context.user_id` and still enforce their connection/resource/Agent policy.
+The WeKnora extension's explicit `access_mode: authenticated` uses this field
+for dynamic-user shared retrieval; its default exact-user mode is unchanged.
 `agent_name` identifies the current executor: the selected assistant name,
 defaulting to `lead_agent`, or the executing subagent's configured name from
 its server runtime `agent_id`. It does not identify the parent assistant.
@@ -90,7 +117,7 @@ in dataset IDs used as path segments. Traversal and encoded URL delimiters
 are rejected before any document-list request, for both browsing and scope
 validation. Other providers retain their own opaque-ID syntax.
 
-See [the packaged synthetic Provider example](../../examples/deerflow-extension-knowledge/README.md)
+See [the packaged synthetic Provider example](https://github.com/deer-flow/deerflow-extension-knowledge#readme)
 for an offline catalog → selected document → retrieval → captured source flow.
 The existing `ModelTool(response_format="content_and_artifact")` and
 `PluginToolResult` channel from #6861 is unchanged. Custom ModelTools can still
@@ -199,11 +226,47 @@ Inline shared references accept both the raw `#knowledge-source-ID` and the
 sanitized `#user-content-knowledge-source-ID`; the sanitizer's DOM-clobbering
 protection stays enabled. Missing or malformed references render inert labels.
 
-`format_result` budgets chunk text and source evidence together: a cited hit
-that cannot fit is omitted as a whole. Results display at most 100 hits, matching
-the bounded artifact readers. Only displayed excerpts enter artifacts.
-The global tool-output budget prunes evidence removed by truncation or
-externalization and replaces complete orphan citations with their labels.
+`format_result` budgets chunk text and source evidence together: a hit
+that cannot fit is omitted as a whole, and later fitting hits remain eligible.
+It examines only the first 100 input hits in provider order, including skipped
+hits. Per-chunk truncation precedes packing; the remaining total budget does
+not shorten a retained excerpt or change its source ID. Only displayed excerpts
+enter artifacts. Omission notices use leftover space rather than displacing
+complete evidence that fits.
+
+A provider can declare a hit's required evidence with `RetrievalHit.depends_on`.
+Use unique, positive integer positions in the original result, counting from
+one. Each position must precede the dependent hit. The formatter keeps the
+original numbering and emits the dependent hit only when all its evidence is
+visible and backed by valid source records in the same artifact. It reserves
+space for the complete evidence reference line within the per-hit character
+budget before truncating the body. A hit that loses a dependency or cannot fit
+with a usable body is omitted as a whole, and later hits remain eligible.
+Empty dependencies are omitted from serialized retrieval results.
+
+The global tool-output budget keeps complete entries when truncating a result
+with evidence dependencies or previewing it after saving the full output.
+A dependent entry stays visible only when all of its cited excerpts and source
+records fit in the same output. File-backed previews reserve space for a complete
+`read_file` notice during initial budgeting and history replay, omitting the notice
+if it exceeds the cap. Replay keeps the stored blob reference. Inline citations
+whose evidence was omitted or changed become plain labels; affected source IDs
+and entry offsets are rebuilt so replay validates the displayed excerpts.
+Candidate entries are reconsidered when cleanup frees space. Entries that
+cannot fit even with every citation destination removed are excluded first;
+the remaining valid group is retained in full when it fits. Otherwise, each
+proposed addition includes its declared dependencies and, when needed, the
+source records supporting its inline citations. It rechecks the entire
+selection from its original excerpts, including
+the cost of citations that become valid again. It is accepted only if the
+existing entries and their dependencies remain valid and the complete selection
+fits. Accepted positions only grow, so repeated consideration terminates.
+Projected entries keep their layout for replay even when no dependent relation
+survives. The layout records omissions so replay can still show a truncation
+marker when an earlier budget left room for only part of it. File notices
+retain their reserved space, and truncation markers use the leftover space.
+Oversized dependency-aware history is projected off the async event loop.
+Other results use the existing citation pruning.
 Subagents accumulate at most 100 validated sources across values frames before
 terminal publication, surviving compaction. Ordinary `task` forwards only
 sources whose handles appear in the child report, with a bounded evidence
@@ -256,7 +319,7 @@ citation against the real returned chunk evidence.
 
 ## WeKnora read-only extension
 
-The independently packaged `examples/deerflow-extension-weknora` registers
+The independently packaged [WeKnora extension](https://github.com/deer-flow/deerflow-extension-weknora#readme) registers
 `weknora` through the existing registry. Its operator configuration binds exact
 host users (and optionally current executor names) to credential environment
 variables, endpoint, tenant and optional base allowlist. No automatic tenant
@@ -277,5 +340,68 @@ See the extension README for immutable API references, installation, limits and
 opt-in real-provider verification. Offline synthetic responses exercise the
 actual registry, Gateway catalog, ToolNode, shared evidence and replay path.
 Live validation needs an indexed instance and is not implied by offline passes.
-The extension's [validation record](../../examples/deerflow-extension-weknora/VALIDATION.md)
+The extension's [validation record](https://github.com/deer-flow/deerflow-extension-weknora/blob/main/VALIDATION.md)
 documents the local v0.8.3 / Ollama bge-m3 run.
+
+## New Phase 1: three independently configurable retrieval tools
+
+This is the follow-up plan in #6269 comments 6281785410 and 6282389387, distinct
+from the completed original three phases. Existing `tools`, `tool_groups`,
+`tools[].provider` and the registry remain the only configuration mechanism;
+there is no `retrieval_channels` or per-tool `enabled` switch.
+
+| Tool | Optional provider method | Filter capability names |
+| --- | --- | --- |
+| `knowledge_search` | existing `search` / `search_scoped` | `dataset_filter`, `document_filter` |
+| `knowledge_entries_search` | `entries_search(query, *, context)` | `entries_dataset_filter`, `entries_document_filter` |
+| `entity_relations_search` | `relations_search(query, *, context)` | `relations_dataset_filter`, `relations_document_filter` |
+
+Tool paths are `deerflow.knowledge.tools:<tool_name>_tool`. All methods return
+`RetrievalResult`; optional methods always receive `KnowledgeRequestContext`,
+including all-scope requests. Registration checks advertised async methods.
+An entry-only or relation-only provider needs no document `search` method.
+Add/remove any combination of the three tool entries, including all absent.
+Tool group and normal authorization admission remain unchanged.
+
+Core contains the generic dispatch and operation-level capability projection;
+provider API calls and mapping stay in packaged extensions. The catalog and
+admission expose the **intersection** of configured operations' scope support.
+Different registered providers cannot share selected IDs: combinations across
+providers support all/disabled only. This conservative rule also applies during
+runtime revalidation, resume and regeneration; it never drops filters or retries
+unrestricted. Single-operation deployments do not need document search enabled.
+The disabled-scope middleware hides and blocks all three tools.
+
+The WeKnora adapter advertises entries plus base filtering, using published Wiki
+pages on bases reporting `capabilities.wiki`. It rejects document filtering:
+its Wiki API cannot constrain a page to selected documents. It has no entity
+relation HTTP adapter; the pinned release's graph query is an internal Agent
+Tool and `/wiki/graph` is a page-link graph.
+
+The optional LightRAG plugin implements entity/relationship retrieval against
+`/query/data`, with explicit user/agent credential bindings. It maps returned
+one-edge paths and joins their `source_id` values to actual retrieved chunks.
+It does not invent multi-hop paths or treat graph summaries as document quotes.
+Graph facts are unattributed text hits; their corresponding document chunks
+are separate attributable hits. The v1 source wire model, ID hashing, evidence
+validation, budgets, ordinary delegation and replay readers are unchanged.
+No graph UI or new graph-source schema is introduced in this phase.
+
+The shared trusted context currently carries user, executing agent and scope;
+connections and upstream tenancy remain operator-owned plugin configuration.
+Later space/authorization/trace work must extend that contract deliberately,
+not infer user authority from labels or treat synthetic tests as a live trace.
+
+Tests: `test_knowledge_retrieval_tools.py` covers all eight configurations,
+real ToolNode calls, shared sources, replay, delegation and budget pruning;
+provider tests exercise API-shaped synthetic responses, access denial,
+unsupported filters and evidence joins. The [WeKnora](https://github.com/deer-flow/deerflow-extension-weknora) and
+[LightRAG](https://github.com/deer-flow/deerflow-extension-lightrag) repositories own their provider integration tests.
+See the [live validation record](https://github.com/deer-flow/deerflow-extension-lightrag/blob/main/VALIDATION.md)
+for exact coverage, reproduction and limits; this is not browser-chat acceptance.
+
+Configured generic retrieval tools must resolve to a registered provider advertising
+that tool's operation. Capability resolution rejects an invalid pair and logs the
+tool name, provider registration name and missing operation for the operator;
+it does not silently intersect it into an empty capability set. Model-visible
+errors remain generic so provider details are not exposed in tool results.

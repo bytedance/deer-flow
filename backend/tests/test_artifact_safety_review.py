@@ -4,15 +4,20 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Overwrite
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
+from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
 from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware, build_lead_runtime_middlewares
@@ -23,11 +28,50 @@ from deerflow.config.guardrails_config import GuardrailProviderConfig, Guardrail
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.guardrails.middleware import GuardrailMiddleware
 from deerflow.guardrails.provider import GuardrailDecision
-from deerflow.tools.artifact_registry import extract_artifacts_from_result, render_artifact_registry
+from deerflow.tools.artifact_registry import ARTIFACT_RENDER_UPDATE_HEADING, extract_artifacts_from_result, parse_rendered_artifact_rows, render_artifact_registry, render_artifact_registry_update
 
 
 def entry(ref="/mnt/user-data/outputs/report.md", handle="art_1234abcd"):
     return {"handle": handle, "tool_name": "mcp_tool", "tool_call_id": "make", "call_index": 0, "artifact_type": "file", "display_name": "report.md", "real_ref": ref, "created_at": "now"}
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [
+        pytest.param({**entry(handle="art_bad"), "display_name": None}, id="null-display-name"),
+        pytest.param({**entry(handle="art_bad"), "tool_name": 7}, id="numeric-tool-name"),
+        pytest.param({**entry(handle="art_bad"), "artifact_type": []}, id="list-artifact-type"),
+        pytest.param(None, id="non-object"),
+        pytest.param([list(item) for item in entry(handle="art_bad").items()], id="key-value-pairs"),
+        pytest.param({"display_name": "invalid-artifact.md", "real_ref": "/mnt/user-data/outputs/legacy.md"}, id="missing-handle"),
+        pytest.param({**entry(handle=""), "display_name": "invalid-artifact.md"}, id="empty-handle"),
+    ],
+)
+def test_resumed_agent_omits_unusable_artifact_rows(unusable):
+    stored = [entry(handle="art_valid"), unusable]
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "chatcmpl-artifact", "object": "chat.completion", "model": "offline", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done"}, "finish_reason": "stop"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        model = ChatOpenAI(model="offline", api_key="offline-placeholder", http_client=transport, use_responses_api=False)
+        agent = create_agent(model, tools=[], middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-labels"}}
+        # State-update routes use Overwrite for reducer-backed channels, so
+        # stored integration/legacy rows are restored without merging.
+        agent.update_state(config, {"tool_artifacts": Overwrite(stored)})
+        assert agent.get_state(config).values["tool_artifacts"] == stored
+        result = agent.invoke({"messages": [HumanMessage("Hello")]}, config=config)
+        assert result["messages"][-1].content == "Done"
+        assert agent.get_state(config).values["tool_artifacts"] == stored
+
+    assert len(requests) == 1
+    visible = json.dumps(requests[0]["messages"])
+    assert "art_valid" in visible
+    assert "art_bad" not in visible
+    assert "invalid-artifact.md" not in visible
 
 
 def request(args, entries=()):
@@ -185,9 +229,10 @@ def test_structured_fallback_keeps_complete_json_within_utf8_budget():
     assert json.loads(captured["real_ref"]) == result.artifact["structured_content"]
 
 
-def test_render_shows_omitted_count_without_exceeding_budget():
+@pytest.mark.parametrize("unusable", [[], [None, {**entry(), "display_name": None}, {"display_name": "missing handle"}, entry(handle="")]])
+def test_render_shows_omitted_count_without_exceeding_budget(unusable):
     entries = [entry(handle=f"art_{i:08x}") for i in range(20)]
-    rendered = render_artifact_registry(entries, max_chars=600)
+    rendered = render_artifact_registry([*unusable, *entries, *unusable], max_chars=600)
     shown = sum(e["handle"] in rendered for e in entries)
     assert 0 < shown < len(entries)
     assert f"{len(entries) - shown} more artifact handles not shown" in rendered
@@ -221,3 +266,95 @@ def test_excessive_structured_depth_and_escaping_are_rejected():
     for value in (nested, {"custom": "\n" * 3000}):
         result = ToolMessage(content="done", tool_call_id="make", artifact={"structured_content": value})
         assert extract_artifacts_from_result(result, thread_id="t") == []
+
+
+def _delta_entry(handle, *, name=None, consumed=False):
+    entry = {
+        "handle": handle,
+        "tool_name": "write_file",
+        "tool_call_id": "make",
+        "call_index": 0,
+        "artifact_type": "file",
+        "display_name": name or f"{handle}.txt",
+        "real_ref": f"/mnt/user-data/outputs/{handle}.txt",
+        "created_at": "now",
+    }
+    if consumed:
+        entry["consumed_by"] = ["call-1"]
+    return entry
+
+
+def test_registry_update_lists_only_added_and_changed_rows():
+    first = render_artifact_registry([_delta_entry("art_00000001", name="a.txt")])
+    second = render_artifact_registry([_delta_entry("art_00000001", name="a.txt"), _delta_entry("art_00000002", name="b.txt")])
+
+    update = render_artifact_registry_update(first, second)
+
+    assert update is not None and len(update) < len(second)
+    assert update.startswith(f"{ARTIFACT_RENDER_UPDATE_HEADING}\n")
+    # The replacement rule lives once in the authority contract; the update
+    # itself carries only its heading and the changed rows.
+    assert all(line.startswith("- `") for line in update.splitlines()[1:])
+    assert "`art_00000002`" in update and "`art_00000001`" not in update
+
+    consumed = render_artifact_registry([_delta_entry("art_00000001", name="a.txt", consumed=True), _delta_entry("art_00000002", name="b.txt")])
+    changed = render_artifact_registry_update(second, consumed)
+
+    assert changed is not None and len(changed) < len(consumed)
+    assert "`art_00000001`" in changed and "[consumed]" in changed and "`art_00000002`" not in changed
+
+
+def test_registry_update_falls_back_on_deletion_reorder_or_truncation():
+    a = _delta_entry("art_00000001", name="a.txt")
+    b = _delta_entry("art_00000002", name="b.txt")
+    ab = render_artifact_registry([a, b])
+
+    assert render_artifact_registry_update(ab, render_artifact_registry([a])) is None
+    assert render_artifact_registry_update(ab, render_artifact_registry([b, a])) is None
+    truncated = render_artifact_registry([_delta_entry(f"art_{i:08x}", name=f"report-{i}.txt") for i in range(20)], max_chars=600)
+    assert "more artifact handles not shown" in truncated
+    assert parse_rendered_artifact_rows(truncated) is None
+    assert render_artifact_registry_update(truncated, truncated + "\n- `art_99999999` -> file: late.txt [available] (from write_file)") is None
+    # A full section as the baseline with a truncated update also falls back.
+    assert render_artifact_registry_update(ab, truncated) is None
+
+
+def test_registry_update_rejects_unverified_text_and_no_op():
+    a = _delta_entry("art_00000001", name="a.txt")
+    b = _delta_entry("art_00000002", name="b.txt")
+    second = render_artifact_registry([a, b])
+
+    assert render_artifact_registry_update("", second) is None
+    assert render_artifact_registry_update(second, second) is None
+    assert parse_rendered_artifact_rows("legacy artifact text") is None
+    duplicated = second + "\n" + second.splitlines()[-1]
+    assert parse_rendered_artifact_rows(duplicated) is None
+    assert parse_rendered_artifact_rows(second + "\nnot a row") is None
+    assert render_artifact_registry_update(second + "\nnot a row", second) is None
+
+
+def test_registry_update_falls_back_on_malformed_handles():
+    a = _delta_entry("art_00000001", name="a.txt")
+    valid = render_artifact_registry([a])
+    short = render_artifact_registry([a, _delta_entry("art_1234", name="short.txt")])
+    spaced = render_artifact_registry([a, _delta_entry("art_00000001 ", name="dup.txt")])
+
+    assert parse_rendered_artifact_rows(short) is None
+    assert parse_rendered_artifact_rows(spaced) is None
+    assert render_artifact_registry_update(valid, short) is None
+    assert render_artifact_registry_update(valid, spaced) is None
+    assert render_artifact_registry_update(short, valid) is None
+    assert render_artifact_registry_update(spaced, valid) is None
+
+
+def test_registry_update_keeps_row_bytes_as_the_renderer_escaping_authority():
+    a = _delta_entry("art_00000001", name="a<b>.txt")
+    b = _delta_entry("art_00000002", name="b.txt")
+    first = render_artifact_registry([a])
+    second = render_artifact_registry([a, b])
+
+    update = render_artifact_registry_update(first, second)
+
+    assert update is not None
+    assert parse_rendered_artifact_rows(second)["art_00000002"] in update
+    assert "a&lt;b&gt;" in first

@@ -20,10 +20,11 @@ dependency-free style.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Iterator
 from itertools import islice
 from typing import Any
+
+from .word_runs import iter_word_runs
 
 try:
     import jieba
@@ -32,7 +33,6 @@ try:
 except ImportError:  # pragma: no cover - exercised via the tokenizer fallback
     _jieba_available = False
 
-_WORD_RE = re.compile(r"[a-zA-Z0-9_]+|[\u3400-\u4dbf\u4e00-\u9fff]+")
 
 #: A token pair overlaps when the tokens are equal or one is a prefix of the
 #: other (minimum 4 characters so short words do not over-match).
@@ -47,6 +47,31 @@ def warm_tokenizer() -> None:
     """Load the optional segmenter's dictionary off the first-request path."""
     if _jieba_available:
         jieba.initialize()
+
+
+def cjk_token(part: str) -> list[str]:
+    """Character-level tokens for one unsegmented CJK run.
+
+    Single characters stay single; longer runs become character bigrams.
+    Shared with the FTS5 retrieval index so both strategies agree on Chinese.
+    """
+    if len(part) == 1:
+        return [part]
+    return [part[index : index + 2] for index in range(len(part) - 1)]
+
+
+def iter_fallback_tokens(text: str) -> Iterator[str]:
+    """Split text into words and CJK bigrams without jieba.
+
+    Words of any script stay whole (accented Latin, Cyrillic, Hangul, Devanagari
+    with its vowel marks, ...); a change of script ends a word, so a Latin
+    identifier next to kana or Hangul is still its own token.
+    """
+    for is_cjk, run in iter_word_runs(text):
+        if is_cjk:
+            yield from cjk_token(run)
+        else:
+            yield run
 
 
 def tokenize(text: str) -> list[str]:
@@ -65,20 +90,7 @@ def tokenize(text: str) -> list[str]:
         # fallback does so they neither count as matches nor eat the budget.
         tokens = (token for token in jieba.cut(lowered) if any(char.isalnum() for char in token))
         return list(islice(tokens, _SIMILARITY_TOKEN_BUDGET))
-
-    def fallback_tokens() -> Iterator[str]:
-        for match in _WORD_RE.finditer(lowered):
-            part = match.group()
-            if "\u3400" <= part[0] <= "\u9fff":
-                if len(part) == 1:
-                    yield part
-                else:
-                    for index in range(len(part) - 1):
-                        yield part[index : index + 2]
-            else:
-                yield part
-
-    return list(islice(fallback_tokens(), _SIMILARITY_TOKEN_BUDGET))
+    return list(islice(iter_fallback_tokens(lowered), _SIMILARITY_TOKEN_BUDGET))
 
 
 def build_idf(corpus: list[list[str]]) -> dict[str, float]:
@@ -151,7 +163,7 @@ def _coerce_confidence(fact: dict[str, Any]) -> float:
         value = float(fact.get("confidence"))
         if not math.isfinite(value):
             raise ValueError
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return min(1.0, max(0.0, value))
 

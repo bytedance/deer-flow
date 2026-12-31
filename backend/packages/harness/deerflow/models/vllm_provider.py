@@ -23,7 +23,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, cast
 
 import openai
@@ -31,19 +31,23 @@ from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
+    BaseMessage,
     BaseMessageChunk,
     ChatMessageChunk,
     FunctionMessageChunk,
     HumanMessageChunk,
+    MessageLikeRepresentation,
     SystemMessageChunk,
     ToolMessageChunk,
+    convert_to_messages,
 )
 from langchain_core.messages.ai import UsageMetadata, subtract_usage
 from langchain_core.messages.tool import tool_call_chunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import _create_usage_metadata
 from pydantic import Field, PrivateAttr
+
+from deerflow.models.openai_response import GuardedChatOpenAI
 
 _CUMULATIVE_USAGE_TRACKER_CAPACITY = 1024
 _CUMULATIVE_USAGE_TRACKER_IDLE_SECONDS = 60 * 60
@@ -109,6 +113,29 @@ def _pick_reasoning(fields: Mapping[str, Any]) -> Any:
     """Prefer non-null ``reasoning`` (including empty strings) over the legacy field."""
     reasoning = fields.get("reasoning")
     return fields.get("reasoning_content") if reasoning is None else reasoning
+
+
+def count_tokens_with_replayed_reasoning(
+    messages: Iterable[MessageLikeRepresentation],
+    *,
+    token_counter: Callable[[Iterable[MessageLikeRepresentation]], int],
+    pick_reasoning: Callable[[Mapping[str, Any]], Any] = _pick_reasoning,
+) -> int:
+    counted: list[BaseMessage] = []
+    for message in convert_to_messages(messages):
+        if isinstance(message, AIMessage):
+            reasoning = pick_reasoning(message.additional_kwargs)
+            text = _reasoning_to_text(reasoning) if reasoning is not None else ""
+            if isinstance(message.content, list):
+                # Chat Completions strips v1 reasoning blocks before replay.
+                content = [block for block in message.content if not (isinstance(block, dict) and block.get("type") == "reasoning")]
+                if text:
+                    content.append(text)
+                message = message.model_copy(update={"content": content})
+            elif text:
+                message = message.model_copy(update={"content": message.content + text})
+        counted.append(message)
+    return token_counter(counted)
 
 
 def _convert_delta_to_message_chunk_with_reasoning(_dict: Mapping[str, Any], default_class: type[BaseMessageChunk]) -> BaseMessageChunk:
@@ -187,7 +214,7 @@ def _get_completion_id(chunk: Mapping[str, Any]) -> str | None:
     return None
 
 
-class VllmChatModel(ChatOpenAI):
+class VllmChatModel(GuardedChatOpenAI):
     """ChatOpenAI variant that preserves vLLM reasoning fields across turns."""
 
     model_config = {"arbitrary_types_allowed": True}
@@ -202,6 +229,9 @@ class VllmChatModel(ChatOpenAI):
     @property
     def _llm_type(self) -> str:
         return "vllm-openai-compatible"
+
+    def replays_reasoning(self, **kwargs: Any) -> bool:
+        return not self._use_responses_api({**self._default_params, **kwargs})  # Chat Completions only.
 
     def _usage_delta(self, completion_id: str, usage: UsageMetadata, *, terminal: bool) -> UsageMetadata:
         """Convert a completion's cumulative usage snapshot into a delta."""

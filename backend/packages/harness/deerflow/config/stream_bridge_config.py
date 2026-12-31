@@ -26,7 +26,7 @@ class StreamBridgeConfig(BaseModel):
     queue_maxsize: int = Field(
         default=256,
         ge=1,
-        description="Maximum number of events retained per run (memory bridge queue size / redis stream MAXLEN).",
+        description="Maximum number of events retained per run (memory bridge queue size / redis stream MAXLEN). The redis bridge also bounds the per-run queue of message frames awaiting a batched write with it.",
     )
     heartbeat_interval_seconds: float = Field(
         default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -52,6 +52,14 @@ class StreamBridgeConfig(BaseModel):
             "Rolling Redis stream key TTL in seconds. The redis bridge refreshes this TTL after "
             "each publish and publish_end so retained SSE replay buffers are eventually reclaimed "
             "even if cleanup never runs. Set to 0 to disable. Only applies to the redis bridge."
+        ),
+    )
+    legacy_end_scan_enabled: bool = Field(
+        default=True,
+        description=(
+            "Scan retained Redis history when END is not the tail, including first END publication. "
+            "Disable only after all old writers stop and all legacy replay buffers expire or are removed. "
+            "Disabling makes END detection tail-only. Restart every Gateway after changing; Redis only."
         ),
     )
     producer_lease_recovery_enabled: bool = Field(

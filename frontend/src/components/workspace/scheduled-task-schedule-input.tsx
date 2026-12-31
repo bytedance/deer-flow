@@ -25,31 +25,37 @@ import {
   serializeCron,
   utcToZonedLocalInput,
   WEEKDAYS,
-  validZonedLocalToUtcIso,
   type CronParts,
   type CronPreset,
   type IntervalUnit,
   type ScheduleLocale,
+  type ScheduleSpec,
   type ScheduleType,
   type Weekday,
 } from "@/core/scheduled-tasks/cron";
 import { browserTimeZone } from "@/core/scheduled-tasks/format";
+import { timezoneOptions } from "@/core/scheduled-tasks/timezones";
 
 export type ScheduleValue = {
   schedule_type: ScheduleType;
-  schedule_spec: { cron?: string; run_at?: string; every_seconds?: number };
+  schedule_spec: ScheduleSpec;
   timezone: string;
+  /** The user entered a wall time, even if it matches an old offset-free definition. */
+  onceEdited?: boolean;
 };
 
-function parseInitialInterval(spec: { every_seconds?: number }): {
-  amount: number;
+function parseInitialInterval(initial: ScheduleValue): {
+  amount: number | null;
   unit: IntervalUnit;
 } {
-  const raw = spec.every_seconds;
+  const raw = initial.schedule_spec.every_seconds;
   if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
     return secondsToInterval(raw);
   }
-  return { amount: 60, unit: "minutes" };
+  return {
+    amount: initial.schedule_type === "interval" ? null : 60,
+    unit: "minutes",
+  };
 }
 
 const PRESETS: CronPreset[] = [
@@ -60,41 +66,21 @@ const PRESETS: CronPreset[] = [
   "custom",
 ];
 
-const FALLBACK_TIMEZONES = [
-  "UTC",
-  "Asia/Shanghai",
-  "Asia/Tokyo",
-  "Asia/Singapore",
-  "Europe/London",
-  "Europe/Berlin",
-  "America/New_York",
-  "America/Chicago",
-  "America/Los_Angeles",
-];
-
-function timezoneOptions(): string[] {
-  const supported = (
-    Intl as unknown as {
-      supportedValuesOf?: (key: string) => string[] | undefined;
-    }
-  ).supportedValuesOf?.("timeZone");
-  if (Array.isArray(supported) && supported.length > 0) {
-    return supported;
-  }
-  return FALLBACK_TIMEZONES;
-}
-
-const TIMEZONE_OPTIONS = timezoneOptions();
-
 export function ScheduledTaskScheduleInput({
   initial,
+  initialRunAtLocal,
+  invalidOnceTime = false,
   onChange,
   scheduleTypeLocked = false,
+  timezoneUnavailable = false,
   minIntervalSeconds,
 }: {
   initial: ScheduleValue;
+  initialRunAtLocal?: string;
+  invalidOnceTime?: boolean;
   onChange: (value: ScheduleValue) => void;
   scheduleTypeLocked?: boolean;
+  timezoneUnavailable?: boolean;
   /** Server floor for intervals (`/api/features`); the default when unknown. */
   minIntervalSeconds?: number;
 }) {
@@ -105,21 +91,30 @@ export function ScheduledTaskScheduleInput({
   const [scheduleType, setScheduleType] = useState<ScheduleType>(
     initial.schedule_type,
   );
+  const initialCron =
+    initial.schedule_spec.cron ??
+    (initial.schedule_type === "cron" ? "" : "0 9 * * *");
   const [preset, setPreset] = useState<CronPreset>(
-    () => parseCron(initial.schedule_spec.cron ?? "0 9 * * *").preset,
+    () => parseCron(initialCron).preset,
   );
   const [parts, setParts] = useState<CronParts>(
-    () => parseCron(initial.schedule_spec.cron ?? "0 9 * * *").parts,
+    () => parseCron(initialCron).parts,
   );
   const [timezone, setTimezone] = useState<string>(
     () => initial.timezone || browserTimeZone(),
   );
-  const [runAtLocal, setRunAtLocal] = useState<string>(
+  // Retain the saved spelling even after switching to another zone.
+  const [timezones] = useState(() =>
+    timezoneUnavailable ? null : timezoneOptions(timezone),
+  );
+  const [runAtLocal, setRunAtLocal] = useState(() =>
     initial.schedule_type === "once" && initial.schedule_spec.run_at
-      ? utcToZonedLocalInput(
+      ? (initialRunAtLocal ??
+        utcToZonedLocalInput(
           onceRunAtInstant(initial.schedule_spec.run_at, timezone),
           timezone,
-        )
+        ) ??
+        "")
       : "",
   );
 
@@ -136,20 +131,15 @@ export function ScheduledTaskScheduleInput({
         }
       : null,
   );
-  const initialInterval = parseInitialInterval(initial.schedule_spec);
+  const initialInterval = parseInitialInterval(initial);
   const [intervalAmount, setIntervalAmount] = useState(initialInterval.amount);
   const [intervalAmountText, setIntervalAmountText] = useState(
-    String(initialInterval.amount),
+    initialInterval.amount === null ? "" : String(initialInterval.amount),
   );
   const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>(
     initialInterval.unit,
   );
   const [intervalEdited, setIntervalEdited] = useState(false);
-
-  const onceRunAt = runAtLocal
-    ? validZonedLocalToUtcIso(runAtLocal, timezone)
-    : null;
-  const invalidOnceTime = scheduleType === "once" && !!runAtLocal && !onceRunAt;
 
   // Hold the latest onChange in a ref so the effect below does not depend on
   // it. This avoids a re-render loop: if the parent passes an inline
@@ -165,15 +155,25 @@ export function ScheduledTaskScheduleInput({
     if (scheduleType === "once") {
       const unchanged =
         runAtLocal === initialOnce?.local && timezone === initialOnce.timezone;
-      const runAt = unchanged ? initialOnce.runAt : onceRunAt;
+      // The form asks the Gateway to resolve new wall times in this zone.
+      const runAt = unchanged ? initialOnce.runAt : runAtLocal;
       onChangeRef.current({
         schedule_type: "once",
         schedule_spec: runAt ? { run_at: runAt } : {},
+        ...(!unchanged && runAt ? { onceEdited: true } : {}),
         timezone,
       });
       return;
     }
     if (scheduleType === "interval") {
+      if (intervalAmount === null) {
+        onChangeRef.current({
+          schedule_type: "interval",
+          schedule_spec: {},
+          timezone,
+        });
+        return;
+      }
       // Existing API-approved intervals may be below the default UI floor.
       // Preserve their cadence on edit/duplicate until the amount or unit is
       // explicitly changed; the server owns the configurable minimum.
@@ -200,7 +200,6 @@ export function ScheduledTaskScheduleInput({
     scheduleType,
     preset,
     parts,
-    onceRunAt,
     runAtLocal,
     timezone,
     initialOnce,
@@ -253,7 +252,7 @@ export function ScheduledTaskScheduleInput({
       preset,
       parts,
       runAtLocal,
-      intervalAmount,
+      intervalAmount: intervalAmount ?? undefined,
       intervalUnit,
       timezone,
     },
@@ -275,6 +274,7 @@ export function ScheduledTaskScheduleInput({
           <Button
             variant={scheduleType === "once" ? "default" : "outline"}
             size="sm"
+            disabled={timezoneUnavailable}
             aria-pressed={scheduleType === "once"}
             onClick={() => setScheduleType("once")}
           >
@@ -412,7 +412,11 @@ export function ScheduledTaskScheduleInput({
               setIntervalAmount(next);
             }}
             onBlur={() => {
-              if (!intervalEdited) return;
+              if (
+                !intervalEdited ||
+                (intervalAmount === null && !intervalAmountText)
+              )
+                return;
               const next = clampIntervalAmount(
                 Number(intervalAmountText),
                 intervalUnit,
@@ -429,6 +433,7 @@ export function ScheduledTaskScheduleInput({
               const unit = value as IntervalUnit;
               setIntervalEdited(true);
               setIntervalUnit(unit);
+              if (intervalAmount === null) return;
               const next = clampIntervalAmount(
                 intervalAmount,
                 unit,
@@ -468,33 +473,32 @@ export function ScheduledTaskScheduleInput({
         />
       )}
 
-      <Select value={timezone} onValueChange={setTimezone}>
-        <SelectTrigger
-          aria-label={labels.fields.timezone}
-          className="w-full"
-          data-testid="schedule-timezone"
-        >
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {TIMEZONE_OPTIONS.map((tzOption) => (
-            <SelectItem key={tzOption} value={tzOption}>
-              {tzOption}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-
-      {invalidOnceTime && (
-        <p role="alert" className="text-destructive text-sm">
-          {labels.fields.invalidRunAt}
-        </p>
+      {timezones && (
+        <Select value={timezone} onValueChange={setTimezone}>
+          <SelectTrigger
+            aria-label={labels.fields.timezone}
+            className="w-full"
+            data-testid="schedule-timezone"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {timezones.map((tzOption) => (
+              <SelectItem key={tzOption} value={tzOption}>
+                {tzOption}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       )}
+
       <div
         className="text-muted-foreground text-sm"
         data-testid="schedule-preview"
       >
-        {preview}
+        {scheduleType === "interval" && intervalAmount === null
+          ? labels.apiErrors.invalidSchedule
+          : preview}
       </div>
       {scheduleType === "interval" &&
         (intervalUnit === "seconds" ||

@@ -1,0 +1,76 @@
+{
+  "deerflow-extension-bookmarks": {
+    "schema_version": 1,
+    "id": "community.bookmarks",
+    "category": "workspace",
+    "icon": "bookmark",
+    "locales": {
+      "zh-CN": {
+        "title": "会话书签",
+        "description": "收藏有用的回答，在独立页面查找与整理自己的书签。",
+        "usage": [
+          {
+            "title": "收藏有用的回答",
+            "description": "在已有回答的会话菜单中，选择“书签 → 保存最后一条回答”。"
+          },
+          {
+            "title": "查找与整理",
+            "description": "打开“我的书签”，按文字搜索、修改名称，或回到原会话查看上下文。"
+          }
+        ]
+      },
+      "en-US": {
+        "title": "Bookmarks",
+        "description": "Save useful answers and find and organize your own bookmarks on a dedicated page.",
+        "usage": [
+          {
+            "title": "Save a useful answer",
+            "description": "In a conversation with an answer, choose Bookmarks → Save last answer from its menu."
+          },
+          {
+            "title": "Find and organize",
+            "description": "Open My bookmarks to search saved text, rename entries or return to their source conversations."
+          }
+        ]
+      }
+    },
+    "docs_url": "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-bookmarks#readme"
+  },
+  "deerflow-extension-example": {
+    "schema_version": 1,
+    "id": "catalog/example",
+    "category": "examples",
+    "icon": "code-2",
+    "locales": {
+      "zh-CN": {
+        "title": "扩展开发示例",
+        "description": "演示中间件、任务生命周期、模型观察器、服务和 HTTP 路由的扩展方式。",
+        "usage": [
+          {
+            "title": "安装到开发环境",
+            "description": "参考包内文档安装示例，配置并重启 Gateway。它用于演示扩展开发接口。"
+          },
+          {
+            "title": "运行任务并检查统计",
+            "description": "执行包含工具调用的任务，再通过示例统计 API 查看调用次数、结果类型与耗时。"
+          }
+        ]
+      },
+      "en-US": {
+        "title": "Extension development example",
+        "description": "Explore middleware, task lifecycle, model observers, services and HTTP route contributions.",
+        "usage": [
+          {
+            "title": "Install in a development environment",
+            "description": "Follow the package guide to install, configure and restart Gateway. This package demonstrates extension development contracts."
+          },
+          {
+            "title": "Run a task and inspect statistics",
+            "description": "Run a task that uses tools, then inspect call counts, outcome types and durations through the example statistics API."
+          }
+        ]
+      }
+    },
+    "docs_url": "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-example#readme"
+  }
+}

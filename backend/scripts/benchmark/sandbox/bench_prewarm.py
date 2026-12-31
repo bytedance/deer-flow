@@ -37,6 +37,7 @@ from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddlew
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config import get_app_config
 from deerflow.sandbox import tools as sandbox_tools
+from deerflow.sandbox.catalog import resolve_sandbox_descriptor
 from deerflow.sandbox.lease import get_sandbox_lease_manager, register_sandbox_prewarm_cleanup, release_sandbox_execution_lease_async, sandbox_lease_owner
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.sandbox_provider import set_sandbox_provider, shutdown_sandbox_provider
@@ -94,7 +95,10 @@ def observe_provider(provider):
         if trace is None:
             return await acquire(*args, **kwargs)
         trace.mark("acquire_started")
-        entry = {"started": time.monotonic(), "sandbox_id": None}
+        # Record tool-request precedence as event state: coarse monotonic clocks
+        # (Windows) can timestamp a genuine prewarm acquire inside the same tick
+        # as the tool request, which a strict `<` comparison misclassifies.
+        entry = {"started": time.monotonic(), "sandbox_id": None, "precedes_tool_request": not trace.tool_requested.is_set()}
         trace.acquisitions.append(entry)
         try:
             sid = await acquire(*args, **kwargs)
@@ -220,8 +224,7 @@ async def run_case(provider, app_config, *, case: str, prewarm: bool, model_dela
     tool_valid = len(tool_messages) == 1 and str(tool_messages[0].content).strip() == COMMAND_MARKER
     owner = sandbox_lease_owner(context)
     lease_remaining = owner is not None and get_sandbox_lease_manager(provider).binding_for(owner) is not None
-    requested = trace.timestamps.get("tool_requested", float("inf"))
-    speculative = [entry for entry in trace.acquisitions if entry["started"] < requested and entry["sandbox_id"] is not None]
+    speculative = [entry for entry in trace.acquisitions if entry["precedes_tool_request"] and entry["sandbox_id"] is not None]
 
     def duration(start: str, end: str) -> float | None:
         stamps = trace.timestamps
@@ -336,8 +339,9 @@ def main(argv=None) -> int:
         parser.error("resource interval must be finite and positive")
     args.run_id = uuid.uuid4().hex[:12]
     config = get_app_config().model_copy(deep=True)
-    if not config.sandbox.use.endswith(":AioSandboxProvider"):
-        parser.error("AIO prewarm comparison requires an AioSandboxProvider config; refusing a silently disabled treatment")
+    descriptor = resolve_sandbox_descriptor(config.sandbox.use)
+    if descriptor is None or descriptor.id != "aio":
+        parser.error("AIO prewarm comparison requires a built-in AIO sandbox config; refusing a silently disabled treatment")
     config.sandbox.prewarm_max_concurrent = args.prewarm_max_concurrent
     prefix = f"deerflow-bench-{args.run_id}"
     revision = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()

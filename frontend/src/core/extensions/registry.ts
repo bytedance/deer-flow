@@ -1,10 +1,28 @@
 import {
+  ActivityIcon,
   BellIcon,
   BookmarkIcon,
+  BookOpenIcon,
+  Code2Icon,
+  DatabaseIcon,
   DownloadIcon,
   FileJsonIcon,
+  FileSearchIcon,
   FileTextIcon,
+  FileUpIcon,
+  FlaskConicalIcon,
+  FolderTreeIcon,
+  GitBranchIcon,
+  PenLineIcon,
   PuzzleIcon,
+  ScissorsIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  SparklesIcon,
+  TagsIcon,
+  UsersIcon,
+  WaypointsIcon,
+  WrenchIcon,
   type LucideIcon,
 } from "lucide-react";
 
@@ -14,15 +32,37 @@ import { getBackendBaseURL } from "@/core/config";
 import { importAssetModule } from "./asset-module";
 import type { FrontendContribution, FrontendExtension } from "./contracts";
 
+export const EXTENSION_ICONS: Record<string, LucideIcon> = {
+  activity: ActivityIcon,
+  bell: BellIcon,
+  "book-open": BookOpenIcon,
+  bookmark: BookmarkIcon,
+  "code-2": Code2Icon,
+  database: DatabaseIcon,
+  download: DownloadIcon,
+  "file-json": FileJsonIcon,
+  "file-search": FileSearchIcon,
+  "file-text": FileTextIcon,
+  "file-up": FileUpIcon,
+  "flask-conical": FlaskConicalIcon,
+  "folder-tree": FolderTreeIcon,
+  "git-branch": GitBranchIcon,
+  "pen-line": PenLineIcon,
+  puzzle: PuzzleIcon,
+  scissors: ScissorsIcon,
+  search: SearchIcon,
+  "shield-alert": ShieldAlertIcon,
+  sparkles: SparklesIcon,
+  tags: TagsIcon,
+  users: UsersIcon,
+  waypoints: WaypointsIcon,
+  wrench: WrenchIcon,
+};
+
 export function extensionIcon(name?: string): LucideIcon {
-  const icons: Record<string, LucideIcon> = {
-    bell: BellIcon,
-    bookmark: BookmarkIcon,
-    download: DownloadIcon,
-    "file-json": FileJsonIcon,
-    "file-text": FileTextIcon,
-  };
-  return name && Object.hasOwn(icons, name) ? icons[name]! : PuzzleIcon;
+  return name && Object.hasOwn(EXTENSION_ICONS, name)
+    ? EXTENSION_ICONS[name]!
+    : PuzzleIcon;
 }
 export type LoadedContribution = FrontendContribution & {
   extension?: FrontendExtension;
@@ -87,6 +127,32 @@ export async function loadFrontendExtensions(
             typeof loadedModule.conversationActions !== "function")
         )
           throw new Error("Incompatible browser extension");
+        if (loadedModule.artifactPreviews !== undefined) {
+          const seen = new Set<string>();
+          if (
+            !Array.isArray(loadedModule.artifactPreviews) ||
+            loadedModule.artifactPreviews.length > 16
+          )
+            throw new Error("Invalid artifact previews");
+          for (const renderer of loadedModule.artifactPreviews) {
+            if (
+              !renderer ||
+              typeof renderer.id !== "string" ||
+              !/^[a-z][a-z0-9-]{0,63}$/.test(renderer.id) ||
+              seen.has(renderer.id) ||
+              typeof renderer.mount !== "function" ||
+              !Array.isArray(renderer.extensions) ||
+              renderer.extensions.length === 0 ||
+              renderer.extensions.length > 32 ||
+              renderer.extensions.some(
+                (ext) =>
+                  typeof ext !== "string" || !/^[a-z0-9]{1,16}$/.test(ext),
+              )
+            )
+              throw new Error("Invalid artifact preview renderer");
+            seen.add(renderer.id);
+          }
+        }
         if (loadedModule.mentionProviders !== undefined) {
           const seen = new Set<string>();
           if (

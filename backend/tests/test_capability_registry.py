@@ -18,6 +18,8 @@ def test_catalog_has_separate_transport_auth_and_contributions():
     assert github.version
     assert github.config_schema["type"] == "object"
     assert next(entry for entry in catalog if entry.id == "lark").adapter == "lark"
+    computer_use = next(entry for entry in catalog if entry.id == "computer-use")
+    assert computer_use.adapter == "computer_use"
 
 
 def test_installation_identity_ignores_display_and_credentials():

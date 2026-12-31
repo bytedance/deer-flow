@@ -11,13 +11,14 @@ import logging
 import re
 import unicodedata
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from deerflow.config.paths import get_paths
 from deerflow.knowledge_scope import KnowledgeScope
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.host_paths import windows_incompatible_segment
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,21 @@ def _blank_to_none(value: str | None) -> str | None:
     return stripped or None
 
 
+DEFAULT_GITHUB_AUTHOR_ASSOCIATIONS: tuple[str, ...] = ("OWNER", "MEMBER", "COLLABORATOR")
+VALID_GITHUB_AUTHOR_ASSOCIATIONS: frozenset[str] = frozenset(
+    {
+        "OWNER",
+        "MEMBER",
+        "COLLABORATOR",
+        "CONTRIBUTOR",
+        "FIRST_TIME_CONTRIBUTOR",
+        "FIRST_TIMER",
+        "MANNEQUIN",
+        "NONE",
+    }
+)
+
+
 class GitHubTriggerConfig(BaseModel):
     """Per-event trigger filter inside a :class:`GitHubBinding`."""
 
@@ -69,9 +85,17 @@ class GitHubTriggerConfig(BaseModel):
     # If True, comment events only fire when the bot login is @-mentioned in
     # the comment body. Ignored on non-comment events.
     require_mention: bool = False
-    # GitHub logins whose events bypass require_mention. Lets a repo owner
-    # talk to the bot without typing the handle every time.
+    # GitHub logins explicitly authorized to trigger this agent. Case-insensitive.
     allow_authors: list[str] = Field(default_factory=list)
+    # Whether logins in allow_authors bypass require_mention. Defaults to True
+    # for backward compatibility; set to False to use allow_authors strictly as
+    # an authorization allowlist while still requiring an @mention.
+    allow_authors_bypass_mention: bool = True
+    # GitHub author_association values authorized to trigger this agent when
+    # the webhook sender is not listed in allow_authors. Defaults to
+    # repository owners, org members, and collaborators (fail-closed for
+    # external users). Set to [] to require an explicit allow_authors match.
+    allow_author_associations: list[str] = Field(default_factory=lambda: list(DEFAULT_GITHUB_AUTHOR_ASSOCIATIONS))
     # Override the global default bot mention login for this trigger only.
     # Useful when one agent answers as @bot-a and another as @bot-b. A
     # whitespace-only value is normalized to None (see ``_blank_to_none``) so
@@ -83,6 +107,34 @@ class GitHubTriggerConfig(BaseModel):
     @classmethod
     def _normalize_mention_login(cls, value: str | None) -> str | None:
         return _blank_to_none(value)
+
+    @field_validator("allow_authors", mode="before")
+    @classmethod
+    def _coerce_null_allow_authors(cls, value: object) -> object:
+        return [] if value is None else value
+
+    @field_validator("allow_authors")
+    @classmethod
+    def _normalize_allow_authors(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            stripped = entry.strip()
+            if stripped:
+                normalized.append(stripped)
+        return normalized
+
+    @field_validator("allow_author_associations")
+    @classmethod
+    def _normalize_allow_author_associations(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            association = entry.strip().upper()
+            if association not in VALID_GITHUB_AUTHOR_ASSOCIATIONS:
+                valid = ", ".join(sorted(VALID_GITHUB_AUTHOR_ASSOCIATIONS))
+                raise ValueError(f"Unknown GitHub author_association {entry!r}; expected one of: {valid}")
+            if association not in normalized:
+                normalized.append(association)
+        return normalized
 
 
 class GitHubBinding(BaseModel):
@@ -98,14 +150,7 @@ class GitHubBinding(BaseModel):
 class GitHubAgentConfig(BaseModel):
     """Top-level ``github:`` block on a custom agent's ``config.yaml``."""
 
-    # GitHub App installation id used to mint per-repo access tokens. The
-    # ``ChannelManager`` mints a 1h installation token from this and injects it
-    # into ``run_context["github_token"]``, which the ``bash`` tool exposes to
-    # the agent's sandbox as ``GH_TOKEN`` / ``GITHUB_TOKEN``. The agent then
-    # uses ``gh`` to read repo state, push branches, and post comments itself.
-    # None means no token is minted: the agent still runs but cannot push or
-    # post (effectively read-only via unauthenticated ``gh`` for public repos,
-    # or fully blind for private ones).
+    # Optional installation identifier retained for existing bindings and metadata.
     installation_id: int | None = None
     # GitHub App login this agent posts as (e.g. ``llm-gateway-ai`` for the
     # ``llm-gateway-ai[bot]`` App identity, without the ``[bot]`` suffix).
@@ -161,14 +206,26 @@ class GitHubAgentConfig(BaseModel):
         return self
 
 
-def validate_agent_name(name: str | None) -> str | None:
-    """Validate a custom agent name before using it in filesystem paths."""
+def validate_agent_name(name: str | None, *, for_creation: bool = False) -> str | None:
+    """Validate a custom agent name before using it in filesystem paths.
+
+    ``for_creation`` also refuses names that cannot be created as a host path
+    component. The character class admits Windows reserved device names
+    (``NUL``, ``CON``, ``COM1``, ...), and a custom agent name is a directory
+    under ``{base_dir}/users/{user_id}/agents/{name}/``. Reads, updates and
+    deletes of a name an older POSIX release already stored stay permissive so
+    that legacy agent remains reachable.
+    """
     if name is None:
         return None
     if not isinstance(name, str):
         raise ValueError("Invalid agent name. Expected a string or None.")
     if not AGENT_NAME_PATTERN.fullmatch(name):
         raise ValueError(f"Invalid agent name '{name}'. Must match pattern: {AGENT_NAME_PATTERN.pattern}")
+    if for_creation:
+        reason = windows_incompatible_segment(name)
+        if reason is not None:
+            raise ValueError(f"Invalid agent name '{name}'. Contains a {reason}.")
     return name
 
 
@@ -329,18 +386,47 @@ def resolve_agent_dir(name: str, *, user_id: str | None = None) -> Path:
     return user_path
 
 
+class AgentDefinition(NamedTuple):
+    """An agent's config and SOUL, resolved together.
+
+    Resolving a name again can reach another owner's agent once a share changes.
+    A caller that needs more than one part takes them from one definition.
+    """
+
+    config: AgentConfig
+    soul: str | None = None
+    shared: bool = False  # the user has it through a group share
+
+
+def load_agent_definition(name: str | None, *, user_id: str | None = None) -> AgentDefinition | None:
+    """Load an agent like :func:`load_agent_config`, with the SOUL of the same agent."""
+    if name is None:
+        return None
+    from deerflow.persistence.agents import get_agent_store
+
+    store = get_agent_store()
+    try:
+        return store.get_definition(name, user_id=user_id)
+    except FileNotFoundError:
+        shared = store.get_shared(name, user_id=user_id)
+        if shared is None:
+            raise
+        return shared
+
+
 def load_agent_config(name: str | None, *, user_id: str | None = None) -> AgentConfig | None:
     """Load the custom or default agent's config.
 
     Dispatches to the configured agent store (``agent_storage.backend``): the
     ``file`` backend reads the per-user layout first and falls back to the legacy
-    shared layout; the ``db`` backend reads the shared ``agents`` table. Behaviour
-    and error semantics are unchanged from the historical file-only loader.
+    shared layout; the ``db`` backend reads the shared ``agents`` table. An agent
+    that an admin shared with one of the user's groups loads like an own agent,
+    unless the user owns one of that name.
 
     Args:
         name: The agent name.
-        user_id: Owner of the agent. Defaults to the effective user from the
-            current request context.
+        user_id: User the agent runs for. Defaults to the effective user from
+            the current request context.
 
     Returns:
         AgentConfig instance, or ``None`` if ``name`` is ``None``.
@@ -354,7 +440,14 @@ def load_agent_config(name: str | None, *, user_id: str | None = None) -> AgentC
     # Lazy import: the store package imports back from this module.
     from deerflow.persistence.agents import get_agent_store
 
-    return get_agent_store().get(name, user_id=user_id)
+    store = get_agent_store()
+    try:
+        return store.get(name, user_id=user_id)
+    except FileNotFoundError:
+        shared = store.get_shared(name, user_id=user_id)
+        if shared is None:
+            raise
+    return shared.config
 
 
 def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> str | None:
@@ -386,7 +479,24 @@ def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> st
         return content or None
     from deerflow.persistence.agents import get_agent_store
 
-    return get_agent_store().get_soul(agent_name, user_id=user_id)
+    store = get_agent_store()
+    soul = store.get_soul(agent_name, user_id=user_id)
+    # ``None`` is also an own agent without a SOUL. ``get_shared`` then returns
+    # None, so that agent never picks up the SOUL of a shared one.
+    if soul is None and (shared := store.get_shared(agent_name, user_id=user_id)) is not None:
+        return shared.soul
+    return soul
+
+
+def shared_agent_owner(name: str, *, user_id: str | None = None) -> str | None:
+    """Return who shares ``name`` with the user, or ``None`` if it is not a shared agent.
+
+    Surfaces that change an agent use it to explain why the user cannot. What
+    keeps an edit from creating a private copy is ``must_exist`` on the store.
+    """
+    from deerflow.persistence.agents import get_agent_store
+
+    return get_agent_store().shared_owner(name, user_id=user_id)
 
 
 def list_custom_agents(*, user_id: str | None = None) -> list[AgentConfig]:
@@ -395,10 +505,10 @@ def list_custom_agents(*, user_id: str | None = None) -> list[AgentConfig]:
     Dispatches to the configured agent store. The ``file`` backend returns the
     union of the per-user layout and the legacy shared layout (per-user entries
     shadow legacy entries with the same name); the ``db`` backend returns the
-    user's rows. Sorted by name.
+    user's rows and the agents shared with the user's groups. Sorted by name.
 
     Args:
-        user_id: Owner whose agents to list. Defaults to the effective user
+        user_id: User whose agents to list. Defaults to the effective user
             from the current request context.
 
     Returns:
@@ -406,4 +516,17 @@ def list_custom_agents(*, user_id: str | None = None) -> list[AgentConfig]:
     """
     from deerflow.persistence.agents import get_agent_store
 
-    return get_agent_store().list(user_id=user_id)
+    store = get_agent_store()
+    own = store.list(user_id=user_id)
+    names = {config.name for config in own}
+    return sorted([*own, *(agent.config for agent in store.list_shared(user_id=user_id) if agent.config.name not in names)], key=lambda config: config.name)
+
+
+def list_agent_definitions(*, user_id: str | None = None) -> list[AgentDefinition]:
+    """Return the agents of :func:`list_custom_agents`, each with its own SOUL."""
+    from deerflow.persistence.agents import get_agent_store
+
+    store = get_agent_store()
+    own = store.list_definitions(user_id=user_id)
+    names = {agent.config.name for agent in own}
+    return sorted([*own, *(agent for agent in store.list_shared(user_id=user_id) if agent.config.name not in names)], key=lambda agent: agent.config.name)

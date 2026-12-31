@@ -113,6 +113,10 @@ class MemoryManagerError(RuntimeError):
     """Backend-neutral base error exposed at the MemoryManager boundary."""
 
 
+class MemoryDuplicateFactIdError(ValueError):
+    """A memory import contains more than one record for the same fact ID."""
+
+
 class MemoryReadError(MemoryManagerError):
     """A required memory read failed, so callers must not continue without it."""
 
@@ -302,6 +306,14 @@ class MemoryManager(BaseModel):
         the returned string is injected verbatim by call sites. Format
         parameters are the backend's own private config (received via
         ``backend_config`` at construction), NOT a host config on this method.
+
+        The returned text lands in element-text position of the lead-agent
+        ``<memory>`` block, so implementations must HTML-escape ``<``, ``>`` and
+        ``&`` in any stored/remote value they render (e.g.
+        ``html.escape(value, quote=False)``); otherwise a value like
+        ``</memory>`` closes the block. DeerMem does this in
+        ``deermem/core/prompt.py`` (see #4097); the bundled remote backends do it
+        in their own formatters.
 
         Backends configured to tolerate read failures return an empty string.
         Backends configured to require memory context raise
@@ -765,11 +777,15 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
     """
 
     def __init__(self, *, extensions=None) -> None:
-        if extensions is None:
-            from deerflow.extensions import get_loaded_extensions
+        self._explicit_extensions = extensions
 
-            extensions = get_loaded_extensions()
-        self._extensions = extensions
+    @property
+    def _extensions(self):
+        if self._explicit_extensions is not None:
+            return self._explicit_extensions
+        from deerflow.extensions import get_loaded_extensions
+
+        return get_loaded_extensions()
 
     def on_memory_llm_call(
         self,
@@ -802,7 +818,7 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
         duration_ms: float,
         model_name: str | None,
     ) -> None:
-        """Forward a DeerMem provider result using the captured snapshot."""
+        """Forward a DeerMem provider result using the explicit snapshot or currently loaded extensions."""
         extensions = self._extensions
         if not extensions.has_system_model_observers:
             return
@@ -989,9 +1005,13 @@ def _collect_host_hooks() -> dict[str, Any]:
     silently degrading on the first batch: it can decide whether a call happens,
     so a half-configured one must not run.
     """
+    from deerflow.projects.memory import prepare_project_extraction
+    from deerflow.projects.rule_proposals import merge_project_captures
     from deerflow.trace_context import ensure_trace_context
 
     return {
+        "project_memory": prepare_project_extraction,
+        "merge_queue_messages": merge_project_captures,
         "callbacks": LangfuseMemoryCallbacks(),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,

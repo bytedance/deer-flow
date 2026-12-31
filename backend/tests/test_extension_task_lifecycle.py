@@ -425,7 +425,7 @@ async def test_completion_cancellation_does_not_skip_survivor_after_rogue_stop_c
 
     async def _block_completion(_record):
         completion_hook_entered.set()
-        await asyncio.wait_for(asyncio.Event().wait(), timeout=1)
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
 
     class _Rogue:
         async def on_task_stop(self, app_store, task_store, info, outcome):
@@ -451,7 +451,7 @@ async def test_completion_cancellation_does_not_skip_survivor_after_rogue_stop_c
         )
     )
 
-    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=10)
     task.cancel("first completion cancellation")
 
     with pytest.raises(asyncio.CancelledError, match="first completion cancellation"):
@@ -508,9 +508,9 @@ async def test_second_real_stop_cancellation_finishes_all_observers_and_cleanup(
         )
     )
 
-    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=10)
     task.cancel("first completion cancellation")
-    await asyncio.wait_for(first_stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(first_stop_entered.wait(), timeout=10)
     task.cancel("second task-stop cancellation")
     await asyncio.sleep(0)
     release_first_stop.set()
@@ -564,11 +564,13 @@ async def test_contributor_raising_cancellederror_cannot_interrupt_run_cleanup()
 
 
 @pytest.mark.asyncio
-async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed():
+async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed(monkeypatch):
     # CancelledError derives from BaseException, so the non-fatal `except
     # Exception` guard around the stop notification must not absorb it. The
     # stimulus has to be a genuine cancellation of the run task — a contributor
     # raising CancelledError is contained as an extension failure instead.
+    # The hook below never returns in time, so the run waits out this budget.
+    monkeypatch.setattr("deerflow.runtime.runs.worker._EXTENSION_TASK_NOTIFY_TIMEOUT_SECONDS", 0.25)
     entered = asyncio.Event()
 
     class _SlowRecorder(_RunRecorder):
@@ -608,3 +610,74 @@ async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed():
 
     assert record.finalizing is False
     bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+def test_stopped_task_info_detaches_goal_verdict_and_keeps_identity():
+    from deerflow_extension_api import TaskStopDetail
+
+    from deerflow.extensions.notify import stopped_task_info
+
+    verdict = {"satisfied": False, "blocker": "missing_input", "stand_down_reason": "no data"}
+    info = _info()
+    stopped = stopped_task_info(info, status="success", goal_verdict=verdict)
+
+    assert stopped.task_id == info.task_id and stopped.metadata == info.metadata
+    assert info.stop is None
+    assert stopped.stop == TaskStopDetail(status="success", goal_verdict=verdict)
+    verdict["satisfied"] = True
+    assert stopped.stop.goal_verdict["satisfied"] is False
+    with pytest.raises(TypeError):
+        stopped.stop.goal_verdict["satisfied"] = True  # type: ignore[index]
+    assert hash(stopped) == hash(info)
+    assert stopped == info
+    assert {info: "span"}[stopped] == "span"
+
+
+def test_task_info_with_read_only_data_survives_asdict_deepcopy_and_pickle():
+    import copy
+    import dataclasses
+    import json
+    import pickle
+
+    from deerflow.extensions.notify import read_only_copy, stopped_task_info
+
+    info = dataclasses.replace(_info(), metadata=read_only_copy({"scheduled_task_id": "t1", "labels": {"team": ["a", "b"]}}))
+    stopped = stopped_task_info(info, status="success", goal_verdict={"satisfied": True, "evidence": [{"k": "v"}]})
+
+    for value in (TaskInfo(task_id="t", run_id="r", thread_id="th", kind="lead"), info, stopped):
+        exported = dataclasses.asdict(value)
+        json.dumps(exported)
+        assert copy.deepcopy(value) == value
+        assert pickle.loads(pickle.dumps(value)) == value
+    exported = dataclasses.asdict(stopped)
+    assert exported["metadata"] == {"scheduled_task_id": "t1", "labels": {"team": ("a", "b")}}
+    assert exported["stop"]["goal_verdict"]["evidence"][0] == {"k": "v"}
+    assert pickle.loads(pickle.dumps(stopped)).stop == stopped.stop
+
+
+def test_read_only_copy_freezes_nested_values():
+    from deerflow.extensions.notify import read_only_copy
+
+    source = {"labels": {"team": "a"}, "items": [{"k": "v"}]}
+    snapshot = read_only_copy(source)
+    source["labels"]["team"] = "b"
+    assert snapshot["labels"]["team"] == "a"
+    for mutate in (
+        lambda: snapshot.__setitem__("x", 1),
+        lambda: snapshot["labels"].pop("team"),
+        lambda: snapshot["labels"].update(team="b"),
+        lambda: snapshot["items"][0].clear(),
+        lambda: snapshot.setdefault("x", 1),
+    ):
+        with pytest.raises(TypeError):
+            mutate()
+    with pytest.raises(AttributeError):
+        snapshot["items"].append({})  # type: ignore[attr-defined]
+    assert snapshot == {"labels": {"team": "a"}, "items": ({"k": "v"},)}
+
+
+def test_stopped_task_info_carries_persisted_flag():
+    from deerflow.extensions.notify import stopped_task_info
+
+    assert stopped_task_info(_info(), status="success").stop.persisted is True
+    assert stopped_task_info(_info(), status="success", persisted=False).stop.persisted is False

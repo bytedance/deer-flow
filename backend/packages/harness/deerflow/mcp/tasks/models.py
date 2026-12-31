@@ -124,6 +124,8 @@ class TaskSubmitRequest:
     driver_data: dict[str, Any] = field(default_factory=dict)
     local_task_id: str | None = None
     thread_incarnation: str | None = None
+    # Live submit only. Keep the request context out of driver_data and durable references.
+    submit_runtime: Any | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _validate_storage_text(

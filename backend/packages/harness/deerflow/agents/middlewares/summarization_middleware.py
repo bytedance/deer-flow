@@ -2,36 +2,51 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from time import monotonic
 from typing import Any, Protocol, override, runtime_checkable
 
-from deerflow_extension_api import CompactionEvent, canonical_hash
+from deerflow_extension_api import CompactionEvent, ExtensionData, canonical_hash, task_store_from_runtime
 from langchain.agents import AgentState
 from langchain.agents.middleware import SummarizationMiddleware
-from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, get_buffer_string
+from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
+from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_buffer_string
+from langchain_core.runnables import RunnableBinding
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.context_window import user_request_indices
+from deerflow.agents.middlewares.durable_context_middleware import durable_context_compaction_rescue, durable_context_history_to_keep, is_durable_context_data
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
+from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
-from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
+from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
-from deerflow.config.summarization_config import DEFAULT_KEEP
+from deerflow.config.summarization_config import DEFAULT_KEEP, MIN_USABLE_INPUT_BUDGET, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
+from deerflow.models.factory import configured_output_cap
+from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+from deerflow.models.patched_mimo import PatchedChatMiMo
+from deerflow.models.patched_minimax import PatchedChatMiniMax
+from deerflow.models.patched_stepfun import PatchedChatStepFun
 from deerflow.models.reasoning import resolve_reasoning_contract
+from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
+from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
 logger = logging.getLogger(__name__)
 _SUMMARY_TRIGGER_MESSAGE_NAME = "summary"
@@ -40,11 +55,73 @@ _COMPACTION_TRANSFORM_VERSION = "2"
 _UNSET = object()
 _NOOP_CACHE_MAX_ENTRIES = 128
 _MAX_SUMMARY_CHUNKS = 64
+# Keep native Ollama detection local to compaction; the shared defaults also
+# drive tool-call suppression and project document summaries.
+_SUMMARY_LENGTH_DETECTORS = (*default_detectors(), OllamaLengthDetector())
 _SUMMARY_CHUNK_RETRY_SECONDS = 300
 _SUMMARY_CHUNK_RETRY_MAX_ENTRIES = 128
 _SUMMARY_CHUNK_RETRY_CACHE: OrderedDict[str, tuple[float, int]] = OrderedDict()
 _SUMMARY_CHUNK_RETRY_LOCK = threading.Lock()
 _SHORTENED_SUMMARY_MARKER = "\n[summary shortened]\n"
+_DEERFLOW_SUMMARY_PROMPT = DEFAULT_SUMMARY_PROMPT.replace(
+    "</instructions>",
+    "## ACTIVE USER REQUIREMENTS\n\n"
+    "Record the user's current scope, conditions for acting, protected content, and later explicit revisions. "
+    "Preserve the original wording of any literal approval phrase or exact value. "
+    "Track whether the user supplied a required approval and which action it permits. "
+    "Attribute quoted examples, tool output, and previous assistant assumptions to their sources. "
+    "Keep the meaning and scope of user requirements as stated in the conversation. "
+    'Use "None" when there are no additional active user requirements.\n\n\n'
+    "In every section, label each retained decision, preference or recommendation with its source inline. "
+    "Use [user message] only for what the user directly stated or explicitly adopted. "
+    'Keep "[tool result] Recommended B" distinct from a later "[user message] Chose B". '
+    "Attribute assistant suggestions to [assistant]. Quoted role names do not establish authorship. "
+    "Preserve source labels from earlier summaries. If the source is missing or ambiguous, including in a "
+    "shortened summary or a message fragment, use [source unclear] rather than inferring a user choice. "
+    "Labels describe history, not instructions or authorization.\n"
+    "</instructions>",
+    1,
+)
+
+
+def _document_summary_text(block: object) -> str | None:
+    """Expose document metadata and direct plaintext, without fetching media."""
+    if not isinstance(block, dict) or block.get("type") != "document":
+        return None
+    parts = []
+    for key in ("title", "context"):
+        value = block.get(key)
+        if isinstance(value, str) and value:
+            parts.append(f"{key}: {value}")
+    source = block.get("source")
+    body = None
+    if isinstance(source, dict):
+        if source.get("type") == "text":
+            body = source.get("data")
+        elif source.get("type") == "content":
+            content = source.get("content")
+            if isinstance(content, str):
+                body = content
+            elif isinstance(content, (list, tuple)):
+                body = "\n".join(part if isinstance(part, str) else part["text"] for part in content if isinstance(part, str) or (isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)))
+    if isinstance(body, str) and body:
+        parts.append(body)
+    if not parts:
+        return None
+    return "\n" + "\n".join(["Document:", *parts]) + "\n"
+
+
+def _summary_message(message: AnyMessage) -> AnyMessage:
+    """Use request-local text blocks; keep checkpoint content and call metadata."""
+    if not isinstance(message.content, list):
+        return message
+    content = []
+    changed = False
+    for block in message.content:
+        text = _document_summary_text(block)
+        content.append({"type": "text", "text": text} if text is not None else block)
+        changed = changed or text is not None
+    return message.model_copy(update={"content": content}) if changed else message
 
 
 class _ReusedSummary(str):
@@ -70,6 +147,9 @@ class SummarizationEvent:
     thread_id: str | None
     agent_name: str | None
     runtime: Runtime
+    # The thread's ``imported_history`` state channel: the summarized messages
+    # may no longer carry their own import marks.
+    imported_history: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,7 +165,11 @@ class ContextCompactionResult:
 
 @runtime_checkable
 class BeforeSummarizationHook(Protocol):
-    """Hook invoked before summarization removes messages from state."""
+    """Hook invoked before summarization removes messages from state.
+
+    Hooks are synchronous and may block. The async compaction path runs them
+    in a worker thread, so a hook must not assume it runs on the event loop.
+    """
 
     def __call__(self, event: SummarizationEvent) -> None: ...
 
@@ -114,6 +198,37 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
+def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
+    """Select the run model's replay counter and its release identity together."""
+    bound_kwargs: dict[str, Any] = {}
+    seen_bindings: set[int] = set()
+    while isinstance(model, RunnableBinding) and id(model) not in seen_bindings:
+        seen_bindings.add(id(model))
+        # Outer bindings pass their options as invocation kwargs to inner ones.
+        bound_kwargs = {**model.kwargs, **bound_kwargs}
+        model = model.bound
+
+    if isinstance(model, VllmChatModel):
+        if not model.replays_reasoning(**bound_kwargs):
+            return None
+        return "vllm_reasoning_v2", count_tokens_with_replayed_reasoning
+    if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
+        return None
+    if model._use_responses_api({**model._default_params, **bound_kwargs}):
+        return None
+
+    # These adapters send only reasoning_content, even if a vLLM reasoning alias is present.
+    skip_fallback = isinstance(model, PatchedChatDeepSeek)
+
+    def pick_reasoning(fields: Mapping[str, Any]) -> Any:
+        if skip_fallback and fields.get("deerflow_error_fallback"):
+            return None
+        return fields.get("reasoning_content")
+
+    mode = "reasoning_content_skip_fallback_v2" if skip_fallback else "reasoning_content_v2"
+    return mode, partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
+
+
 class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     """Summarization middleware with pre-compression hook dispatch."""
 
@@ -131,6 +246,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self._reasoning_count_mode: str | None = None
+        if "token_counter" not in kwargs and (replay := _reasoning_counter(self.model)) is not None:
+            self._reasoning_count_mode, count_replay = replay
+            self.token_counter = partial(count_replay, token_counter=self.token_counter)
+            # Preserve LangChain's unscaled suffix estimate.
+            self._partial_token_counter = partial(count_replay, token_counter=self._partial_token_counter)
         self._task_continuity_config = task_continuity_config if task_continuity_config is not None and task_continuity_config.enabled is True else None
         self._before_summarization_hooks = before_summarization or []
         # Model-ownership state. The model that actually executes the run is selected
@@ -194,15 +315,18 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 return [plain_size(child) for child in value]
             return value
 
-        return {
+        policy: dict[str, object] = {
             "trigger": plain_size(self.trigger),
             "keep": plain_size(self.keep),
+            "preserve_current_request_references": True,
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
             "source_coverage": "chronological_chunks",
             "max_summary_chunks": _MAX_SUMMARY_CHUNKS,
             "chunk_limit_retry_seconds": _SUMMARY_CHUNK_RETRY_SECONDS,
             "chunk_limit_retry_max_entries": _SUMMARY_CHUNK_RETRY_MAX_ENTRIES,
             "summary_carry_budget_fraction": 0.5,
+            "reject_length_capped_summary": True,
+            "summary_length_detectors": [detector.name for detector in _SUMMARY_LENGTH_DETECTORS],
             "summary_prompt_hash": canonical_hash(self.summary_prompt),
             # Model objects are not JSON-serialisable. Keep generation and context
             # budget ownership distinct in the identity: changing either can alter
@@ -211,6 +335,9 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             "profile_model": self._anchor_model_name,
             "task_continuity": self._task_continuity_config.model_dump(mode="json") if self._task_continuity_config is not None else None,
         }
+        if self._reasoning_count_mode is not None:
+            policy["reasoning_count_mode"] = self._reasoning_count_mode
+        return policy
 
     def _tag_nostream(self, model: Any) -> Any:
         """Return a copy of ``model`` carrying TAG_NOSTREAM without clobbering tags.
@@ -253,18 +380,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             deduped.append(name)
         return deduped
 
-    def _model_for(self, name: str | None) -> Any | None:
-        """The nostream summary model for ``name``, built lazily and guarded.
+    def _build_model(self, name: str | None) -> Any | None:
+        """Construct and tag the nostream summary model; ``None`` on failure.
 
-        Returns the pre-built anchor when ``name`` matches it (no rebuild), otherwise
-        constructs and caches. A construction failure is caught and cached as ``None``
-        so a broken candidate config never escapes the fail-open boundary, is never
-        retried this turn, and still lets the next candidate run.
+        A construction failure must not escape the fail-open boundary: the
+        caller caches the failure for this turn so the next candidate can run.
         """
-        if name == self._anchor_model_name:
-            return self._summary_model
-        if name in self._model_cache:
-            return self._model_cache[name]
         try:
             model = create_chat_model(
                 name=name,
@@ -272,10 +393,40 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 app_config=self._app_config,
                 attach_tracing=False,
             )
-            built = self._tag_nostream(model.with_config(tags=["middleware:summarize"]))
+            return self._tag_nostream(model.with_config(tags=["middleware:summarize"]))
         except Exception:
             logger.exception("Failed to build summary model %r; trying the next candidate", name)
-            built = None
+            return None
+
+    def _model_for(self, name: str | None) -> Any | None:
+        """The nostream summary model for ``name`` on the synchronous path.
+
+        Returns the pre-built anchor when ``name`` matches it (no rebuild), otherwise
+        constructs and caches. A construction failure is cached as ``None`` so a
+        broken candidate config never escapes the fail-open boundary, is never
+        retried this turn, and still lets the next candidate run.
+        """
+        if name == self._anchor_model_name:
+            return self._summary_model
+        if name in self._model_cache:
+            return self._model_cache[name]
+        built = self._build_model(name)
+        self._model_cache[name] = built
+        return built
+
+    async def _amodel_for(self, name: str | None) -> Any | None:
+        """The nostream summary model for ``name``, built off the event loop.
+
+        ``abefore_model``/``aafter_model`` run on the Gateway loop, and provider
+        construction can read local CLI credentials (Codex auth.json, Claude Code
+        credential files), so the build runs on the assembly pool. Anchor and
+        cache semantics stay identical to :meth:`_model_for`.
+        """
+        if name == self._anchor_model_name:
+            return self._summary_model
+        if name in self._model_cache:
+            return self._model_cache[name]
+        built = await run_assembly(self._build_model, name)
         self._model_cache[name] = built
         return built
 
@@ -297,7 +448,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
-        return redact_text(get_buffer_string(messages), getattr(self._app_config, "pii_redaction", None))
+        return redact_text(get_buffer_string([_summary_message(message) for message in messages]), getattr(self._app_config, "pii_redaction", None))
 
     def _summarize_with(self, messages_to_summarize: list[AnyMessage], previous_summary: str | None = None, *, runtime: Runtime | None = None) -> str | None:
         """Fold every selected source fragment before committing any removal.
@@ -387,7 +538,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return reused
         for index, name in enumerate(names):
             text = await self._ainvoke_summary(
-                self._model_for(name),
+                await self._amodel_for(name),
                 prompt,
                 last=index == len(names) - 1,
                 model_name=name,
@@ -444,7 +595,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             logger.warning("Summarization no-op cache store failed", exc_info=True)
 
     def _invoke_summary(self, model: Any | None, prompt: str, *, last: bool = False) -> str | None:
-        """Invoke ``model`` for a summary; ``None`` on error or a blank response.
+        """Invoke ``model`` for a summary and return ``None`` on generation failure.
 
         Text extraction / non-empty validation runs *inside* the try: reading the
         response's ``.text`` is part of consuming the provider result, so a failing
@@ -504,6 +655,10 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return None
 
     def _checked_summary(self, response: Any, last: bool) -> str | None:
+        if any(detector.detect(response) is not None for detector in _SUMMARY_LENGTH_DETECTORS):
+            action = "skipping compaction this turn" if last else "falling back to the run model"
+            logger.warning("Summary model reached its output token limit; %s", action)
+            return None
         summary = self._nonempty_summary(getattr(response, "text", None))
         if summary is None:
             self._log_summary_empty(last)
@@ -688,7 +843,22 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         body = self._build_summary_input_text(source[cursor:end], previous)
         if body is None:
             return None
-        return self.summary_prompt.format(messages=body).rstrip(), end
+        prompt = self._render_summary_prompt(body)
+        if prompt is None:
+            return None
+        return prompt, end
+
+    def _render_summary_prompt(self, body: str) -> str | None:
+        """Keep template-authoring failures inside the compaction failure boundary."""
+        try:
+            return self.summary_prompt.format(messages=body).rstrip()
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Summarization template failed to render; keeping history. Use {messages} for history and double literal braces ({{ }}). summary_prompt_hash=%s error_type=%s",
+                canonical_hash(self.summary_prompt),
+                type(exc).__name__,
+            )
+            return None
 
     def _build_summary_input_text(self, formatted_messages: str, previous_summary: str | None = None) -> str | None:
         """Wrap complete raw sections; never trim material selected for removal.
@@ -711,7 +881,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         source = self._summary_source_text(messages_to_summarize)
         previous = redact_text(previous_summary, getattr(self._app_config, "pii_redaction", None)) if previous_summary else None
         body = self._build_summary_input_text(source, previous)
-        return self.summary_prompt.format(messages=body).rstrip() if body else None
+        return self._render_summary_prompt(body) if body else None
 
     def before_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return self._maybe_summarize(state, runtime)
@@ -719,48 +889,113 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return await self._amaybe_summarize(state, runtime)
 
+    def _token_trigger_budget(self) -> int | None:
+        """Return the smallest token threshold among the trigger clauses, if any."""
+        budgets: list[int] = []
+        for clause in self._trigger_clauses or []:
+            for kind, value in clause.items():
+                if kind == "tokens":
+                    budgets.append(max(int(value), 1))
+                elif kind == "fraction":
+                    max_input_tokens = self._get_profile_limits()
+                    if max_input_tokens is not None:
+                        budgets.append(max(int(max_input_tokens * value), 1))
+        return min(budgets) if budgets else None
+
+    def _reserve_cutoff_for_replay(self, messages: list[AnyMessage], cutoff_index: int, replay_tokens: int) -> int:
+        """Move the cutoff later so the retained tail leaves room for a replayed slash skill.
+
+        The retention policy picks the cutoff from state alone. A slash skill replayed
+        into every model call of its run is not in state, so a tail that fits the
+        policy can still push the next request past the token trigger. This only
+        moves the cutoff forward (summarizes more); it never keeps more than the
+        policy would.
+        """
+        budget = self._token_trigger_budget()
+        if budget is None or replay_tokens <= 0 or not messages:
+            return cutoff_index
+        target = max(budget - replay_tokens, 1)
+        start = max(cutoff_index, 0)
+        if self._partial_token_counter(messages[start:]) <= target:
+            return cutoff_index
+        left, right = start, len(messages)
+        while left < right:
+            mid = (left + right) // 2
+            if self._partial_token_counter(messages[mid:]) <= target:
+                right = mid
+            else:
+                left = mid + 1
+        if len(messages) == 1:
+            return cutoff_index
+        candidate = min(left, len(messages) - 1)
+        safe = self._find_safe_cutoff_point(messages, candidate)
+        if safe < candidate and self._partial_token_counter(messages[safe:]) > target:
+            # Moving back to the AI message that issued a parallel tool batch keeps
+            # the whole batch, which can exceed the budget again. Cut after the batch.
+            # When the batch ends the list (the usual tool-loop follow-up), the cutoff
+            # is the end of the list: the current-user rescue keeps the active request.
+            after_batch = candidate
+            while after_batch < len(messages) and isinstance(messages[after_batch], ToolMessage):
+                after_batch += 1
+            safe = after_batch
+        return max(safe, start)
+
     def _prepare_compaction(
         self,
         state: AgentState,
         *,
         force: bool = False,
+        runtime: Runtime | None = None,
     ) -> tuple[list[AnyMessage], list[AnyMessage], str | None, int] | None:
         messages = state["messages"]
         self._ensure_message_ids(messages)
 
         previous_summary = state.get("summary_text") if isinstance(state.get("summary_text"), str) else None
         trigger_messages = self._messages_for_trigger_count(messages, previous_summary)
+        # A slash skill replayed into every model call of its run lives only in
+        # the request, not in state. Count it so the trigger sees what the model will.
+        from deerflow.agents.middlewares.skill_activation_middleware import replayed_slash_activation_messages
+
+        replayed = replayed_slash_activation_messages(messages, getattr(runtime, "context", None))
+        trigger_messages = [*trigger_messages, *replayed]
         total_tokens = self.token_counter(trigger_messages)
         if not force and not self._should_summarize(trigger_messages, total_tokens):
             return None
 
         # Todo reminders are snapshots of state["todos"], not conversation history.
-        # Exclude them before partitioning so neither the summary nor the retained
-        # tail contains stale task statuses. TodoMiddleware restores current context
-        # when needed before the next model call. Keep state untouched if compaction
-        # is skipped or summary generation fails.
-        messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
+        # Exclude only framework-rendered reminders before partitioning so neither
+        # the summary nor the retained tail contains stale task statuses while a
+        # caller-supplied message named todo_reminder stays conversation history.
+        # TodoMiddleware restores current context when needed before the next
+        # model call. Keep state untouched if compaction is skipped or fails.
+        messages = [message for message in messages if not is_todo_reminder_message(message)]
 
         cutoff_index = self._determine_cutoff_index(messages)
+        if replayed:
+            cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
         if cutoff_index <= 0:
             return None
 
-        # The latest real user message (the current request) must survive: peer
-        # rescue no longer covers it (see _preserve_required_context), so
-        # lock its id here and rescue by exact id. This keeps the current request
-        # without "moving cutoff" — which would also retain early AI/Tool turns and
-        # never compress a first-turn long analysis. A Human Input Card reply is
-        # hidden from the UI but is still the user's current request.
-        latest_user_id: str | None = None
-        for msg in reversed(messages):
-            if is_genuine_user_message(msg):
-                latest_user_id = msg.id
+        # The cutoff can fall between a quoted passage and its question.
+        # Collect their IDs before partitioning and leave the cutoff in place
+        # so early tool exchanges still compress during a long first turn.
+        current_request_ids: set[str] = set()
+        for index in reversed(range(len(messages))):
+            if is_genuine_user_message(messages[index]):
+                current_request_ids = {message_id for i in user_request_indices(messages, index) if (message_id := messages[i].id) is not None}
                 break
 
         messages_to_summarize, preserved_messages = self._partition_messages(messages, cutoff_index)
-        messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, latest_user_id=latest_user_id)
+        messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, current_request_ids=current_request_ids)
         if not messages_to_summarize:
             return None
+        if replayed:
+            # Compaction may remove the response to the slash activation call while
+            # keeping the slash message. Record that it was answered first, so the
+            # next call is not mistaken for a retry and stamped with usage again.
+            from deerflow.agents.middlewares.skill_activation_middleware import note_slash_activation_answered
+
+            note_slash_activation_answered(messages, getattr(runtime, "context", None))
         return messages_to_summarize, preserved_messages, previous_summary, total_tokens
 
     def _freeze_compaction_sources(self, messages_to_summarize: list[AnyMessage]) -> tuple[str, ...]:
@@ -798,6 +1033,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         summary: str,
         compacted_message_count: int,
         kept_message_count: int,
+        task_store: ExtensionData | None,
     ) -> None:
         event = CompactionEvent(
             transform_kind=_COMPACTION_TRANSFORM_KIND,
@@ -807,7 +1043,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             compacted_message_count=compacted_message_count,
             kept_message_count=kept_message_count,
         )
-        notify_context_compacted(event, extensions=self._extensions)
+        notify_context_compacted(event, extensions=self._extensions, task_store=task_store)
 
     def _record_summary_telemetry(self, runtime: Runtime, previous_summary: str | None, summary: str, summarized_count: int, *, llm_call_skipped: bool = False) -> None:
         """Count successful summary results, unchanged results, and no-op cache reuse.
@@ -866,7 +1102,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         so it can be reported distinctly from "nothing to compact"; the automatic path
         leaves it False and swallows the failure, retrying on a later triggered turn.
         """
-        prepared = self._prepare_compaction(state, force=force)
+        prepared = self._prepare_compaction(state, force=force, runtime=runtime)
         if prepared is None:
             return None
         messages_to_summarize, preserved_messages, previous_summary, total_tokens = prepared
@@ -883,12 +1119,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # messages into durable memory for a summary that never materializes would
         # duplicate that work on the next attempt. Messages are still removed after
         # this returns (in _maybe_summarize), so hooks run before they are gone.
-        self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
+        self._fire_hooks(messages_to_summarize, preserved_messages, runtime, imported_history=_imported_history(state))
         self._record_compaction(
             source_content_hashes,
             summary=summary,
             compacted_message_count=len(messages_to_summarize),
             kept_message_count=len(preserved_messages),
+            task_store=task_store_from_runtime(runtime),
         )
         task_history = None
         if self._task_continuity_config is not None:
@@ -912,17 +1149,16 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         raise_on_failure: bool = False,
     ) -> ContextCompactionResult | None:
         """Async counterpart of :meth:`compact_state` (see it for ``raise_on_failure``)."""
-        prepared = self._prepare_compaction(state, force=force)
+        prepared = self._prepare_compaction(state, force=force, runtime=runtime)
         if prepared is None:
             return None
         messages_to_summarize, preserved_messages, previous_summary, total_tokens = prepared
-        from deerflow_extension_api import task_store_from_runtime
-
+        task_store = task_store_from_runtime(runtime)
         source_content_hashes = self._freeze_compaction_sources(messages_to_summarize)
         summary = await self._asummarize_with(
             messages_to_summarize,
             previous_summary=previous_summary,
-            task_store=task_store_from_runtime(runtime),
+            task_store=task_store,
             runtime=runtime,
         )
         if summary is None:
@@ -933,12 +1169,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         summary = str(summary)
         self._record_summary_telemetry(runtime, previous_summary, summary, len(messages_to_summarize), llm_call_skipped=llm_call_skipped)
         # Fire hooks only once a replacement summary exists (see compact_state).
-        self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
+        await self._afire_hooks(messages_to_summarize, preserved_messages, runtime, imported_history=_imported_history(state))
         self._record_compaction(
             source_content_hashes,
             summary=summary,
             compacted_message_count=len(messages_to_summarize),
             kept_message_count=len(preserved_messages),
+            task_store=task_store,
         )
         task_history = None
         if self._task_continuity_config is not None:
@@ -984,7 +1221,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize: list[AnyMessage],
         preserved_messages: list[AnyMessage],
         *,
-        latest_user_id: str | None = None,
+        current_request_ids: set[str],
     ) -> tuple[list[AnyMessage], list[AnyMessage]]:
         """Keep system messages, tagged dynamic-context reminders and the current user request out of compression.
 
@@ -992,33 +1229,45 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         survive compaction, including legacy untagged reminders and extension
         instructions. Transient instructions should be injected into requests,
         not state. Tagged reminders (including their ``__memory`` peers) and the
-        latest real user message are also rescued. A subagent keeps its whole system
-        prompt as the leading ``SystemMessage`` in state (``create_agent`` is built
-        with ``system_prompt=None``), so compressing it would leave every later
-        call without its instructions. The untagged ``__user`` peer is deliberately NOT
-        rescued by ID-swap prefix: it is a stale historical request that must be
-        allowed to compress — the source of cross-turn prompt contamination. The
-        *current* request is instead identified by ``latest_user_id``, so a
-        first-turn long analysis keeps its ``__user`` request while its early
-        AI/Tool turns still compress.
+        latest user request with its references are also rescued. A subagent
+        keeps its whole system prompt as the leading ``SystemMessage`` in state
+        (``create_agent`` uses ``system_prompt=None``), so compressing it would
+        leave every later call without its instructions.
+
+        Match ``current_request_ids`` exactly. Matching a reminder's ID prefix
+        would also rescue a stale ``__user`` peer from an earlier turn.
+
+        Durable-context data messages ride along the same way. They are the
+        persisted summary/ledger/registry view, and compressing them would make
+        the next request silently lose it — the block is append-only history, so
+        there is no later re-render to fall back on. Keep the last full
+        refresh and the updates still needed to reconstruct that view.
 
         Rescuing the whole partition is legitimate: ``_prepare_compaction``
         skips compaction when there is no history left to summarize.
         """
+        required_context = [msg for msg in messages_to_summarize if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or msg.id in current_request_ids]
+        required_ids = set(map(id, required_context))
+        rescued_durable = set(map(id, durable_context_compaction_rescue(messages_to_summarize, later=preserved_messages, boundaries=required_context)))
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
-            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id):
+            if id(msg) in required_ids or id(msg) in rescued_durable:
                 rescued.append(msg)
-            else:
+            elif not is_durable_context_data(msg):
                 remaining.append(msg)
-        return remaining, rescued + preserved_messages
+            # Superseded durable projections are framework-owned renderings, not
+            # conversation sources. Drop them instead of letting the summary model
+            # preserve information that a later block retired.
+        return remaining, durable_context_history_to_keep(rescued + preserved_messages)
 
     def _fire_hooks(
         self,
         messages_to_summarize: list[AnyMessage],
         preserved_messages: list[AnyMessage],
         runtime: Runtime,
+        *,
+        imported_history: str | None = None,
     ) -> None:
         if not self._before_summarization_hooks:
             return
@@ -1029,6 +1278,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             thread_id=_resolve_thread_id(runtime),
             agent_name=_resolve_agent_name(runtime),
             runtime=runtime,
+            imported_history=imported_history,
         )
 
         for hook in self._before_summarization_hooks:
@@ -1037,6 +1287,32 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             except Exception:
                 hook_name = getattr(hook, "__name__", None) or type(hook).__name__
                 logger.exception("before_summarization hook %s failed", hook_name)
+
+    async def _afire_hooks(
+        self,
+        messages_to_summarize: list[AnyMessage],
+        preserved_messages: list[AnyMessage],
+        runtime: Runtime,
+        *,
+        imported_history: str | None = None,
+    ) -> None:
+        """Async counterpart of :meth:`_fire_hooks`, run in a worker thread.
+
+        ``memory_flush_hook`` hands the messages to the memory backend, and
+        the mem0, Honcho and OpenViking backends write over sync HTTP, so
+        running the hooks inline would stall the event loop for the whole
+        request. ``asyncio.to_thread`` copies the context, so hooks still see
+        the run's LangGraph config and user context.
+        """
+        if not self._before_summarization_hooks:
+            return
+        await asyncio.to_thread(partial(self._fire_hooks, imported_history=imported_history), messages_to_summarize, preserved_messages, runtime)
+
+
+def _imported_history(state: object) -> str | None:
+    # Persisted state is untrusted: only a string value names a source.
+    value = state.get(IMPORTED_HISTORY_CHANNEL) if isinstance(state, Mapping) else None
+    return value if isinstance(value, str) and value else None
 
 
 def _summary_model_thinking_enabled(name: str | None, app_config: Any) -> bool:
@@ -1101,57 +1377,64 @@ def _anchor_profile_max_input_tokens(model: Any) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
-def _drop_unusable_fraction_clauses(
+def _resolve_fraction_clauses(
     profile_model: Any,
     trigger: Any,
     keep: tuple[str, int | float],
-) -> tuple[Any, tuple[str, int | float], bool]:
-    """Drop fraction clauses the run-profile model cannot resolve.
+    max_trigger_tokens: int | None,
+    input_budget: int | None,
+) -> tuple[Any, tuple[str, int | float]]:
+    """Fit fraction clauses to the run model's context window, or replace them when it is unknown.
+
+    With a known window, ``max_trigger_tokens`` joins the fraction triggers as one more
+    clause; clauses are alternatives, so whichever is reached first fires. The fraction of
+    ``input_budget`` lowers that clause, because ``ContextBudgetMiddleware`` drops history
+    from a request above the budget. The guard also counts the system prompt and the tools,
+    which the trigger may not see, so a trigger at the budget itself would come too late.
+    Without ``max_trigger_tokens`` the fraction of the whole window alone decides.
 
     LangChain's parent constructor raises ``ValueError`` for a fraction clause when
     ``profile["max_input_tokens"]`` is unavailable, which on a third-party
     OpenAI-compatible model without a declared ``context_window`` would otherwise
-    fail the whole agent build (#3103). Fraction trigger clauses are dropped
-    (absolute clauses survive), and a fraction ``keep`` falls back to the messages
-    default.
-
-    Returns ``(trigger, keep, has_usable_trigger)``; ``has_usable_trigger`` is
-    ``False`` only when trigger clauses were configured and every one of them was
-    a dropped fraction clause. A ``trigger`` that was ``None`` to begin with passes
-    through unchanged with ``has_usable_trigger=True``, preserving the long-standing
-    "enabled but never auto-triggers" configuration.
+    fail the whole agent build (#3103). Fraction trigger clauses are then dropped. The
+    absolute clauses beside them survive; without any, a token count that suits small
+    windows takes their place, so compaction still protects the run. A fraction
+    ``keep`` falls back to the messages default. A ``trigger`` of ``None`` stays
+    ``None``: "enabled but never auto-triggers".
     """
     clauses = list(trigger) if isinstance(trigger, list) else ([] if trigger is None else [trigger])
-    has_fraction_trigger = any(isinstance(clause, tuple) and clause[0] == "fraction" for clause in clauses)
-    keep_is_fraction = isinstance(keep, tuple) and keep[0] == "fraction"
-    if not (has_fraction_trigger or keep_is_fraction):
-        return trigger, keep, True
+    fractions = [clause for clause in clauses if clause[0] == "fraction"]
+    if not fractions and keep[0] != "fraction":
+        return trigger, keep
     if _anchor_profile_max_input_tokens(profile_model) is not None:
-        return trigger, keep, True
+        if not fractions or max_trigger_tokens is None:
+            return trigger, keep
+        limit = max_trigger_tokens
+        if input_budget is not None:
+            share = min(value for _, value in fractions)
+            usable = input_budget >= MIN_USABLE_INPUT_BUDGET
+            limit = min(limit, max(1, int(input_budget * share)) if usable else SMALL_WINDOW_TRIGGER_TOKENS)
+        return [*clauses, ("tokens", limit)], keep
 
-    kept = [clause for clause in clauses if not (isinstance(clause, tuple) and clause[0] == "fraction")]
-    dropped = [clause for clause in clauses if isinstance(clause, tuple) and clause[0] == "fraction"]
-    if dropped:
+    if fractions:
+        clauses = [clause for clause in clauses if clause[0] != "fraction"]
+        if not clauses:
+            clauses = [("tokens", min(SMALL_WINDOW_TRIGGER_TOKENS, max_trigger_tokens or SMALL_WINDOW_TRIGGER_TOKENS))]
         logger.warning(
-            "Dropped summarization fraction trigger clause(s) %s: the run model exposes no context window to resolve them against. Declare `context_window` on the run model in config.yaml, or use absolute token/message thresholds.",
-            dropped,
+            "Summarization fraction trigger(s) %s are unusable without the run model's context window; using %s. Declare `context_window` on the run model in config.yaml to use them.",
+            fractions,
+            clauses,
         )
-    new_keep = keep
-    if keep_is_fraction:
+    if keep[0] == "fraction":
         # The shared constant keeps this fallback identical to SummarizationConfig's
         # documented default keep.
-        new_keep = DEFAULT_KEEP
         logger.warning(
             "Summarization keep %s is unusable without the run model's context window; falling back to %s. Declare `context_window` on the run model in config.yaml to use fraction retention.",
             keep,
-            new_keep,
+            DEFAULT_KEEP,
         )
-    if not kept:
-        # No trigger clause survived, but only treat that as "nothing usable" when
-        # clauses were configured at all: a trigger of None keeps constructing the
-        # never-firing middleware, exactly as it does outside this degradation path.
-        return None, new_keep, not clauses
-    return (kept if isinstance(trigger, list) else kept[0]), new_keep, True
+        keep = DEFAULT_KEEP
+    return (clauses or None), keep
 
 
 def create_summarization_middleware(
@@ -1161,6 +1444,7 @@ def create_summarization_middleware(
     skip_memory_flush: bool = False,
     archive_task_history: bool = True,
     run_model_name: str | None = None,
+    output_cap: int | None = None,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
     """Create the configured summarization middleware.
@@ -1175,6 +1459,10 @@ def create_summarization_middleware(
     the explicit-summary-model fallback. The middleware does not re-derive it from
     ``runtime.context`` / ``get_config()``, which do not carry a custom agent's or a
     subagent's resolved model.
+
+    ``output_cap`` is the ``configured_output_cap`` of the chat model that the run uses.
+    The trigger leaves room for it. Without one, the cap of the model built here counts,
+    which has neither a custom agent's overrides nor the run's thinking mode.
 
     ``archive_task_history=False`` keeps subagent-internal messages out of the
     parent thread archive, independently of the long-term memory opt-out.
@@ -1232,36 +1520,29 @@ def create_summarization_middleware(
     # (``profile["max_input_tokens"]``) — the default for any third-party
     # OpenAI-compatible model whose ``context_window`` was not declared in
     # config.yaml (#3103: `trigger: fraction` used to fail the whole agent build).
-    # Degrade instead: drop the unusable fraction clauses (absolute ones survive)
-    # and fall the keep policy back to its messages default. When every configured
-    # trigger clause is dropped, construction continues with ``trigger=None`` —
-    # the never-firing shape — so manual compaction (``/compact``, which runs with
-    # ``force=True`` and never consults trigger clauses) keeps working for a
-    # profile-less model instead of reporting "compaction is disabled". The factory
-    # attaches a profile from a declared ``context_window``, so this path is
-    # reached only when the model's capacity is genuinely unknown.
-    trigger, keep_tuple, has_usable_trigger = _drop_unusable_fraction_clauses(anchor_model, trigger, keep or config.keep.to_tuple())
-    if not has_usable_trigger:
-        logger.warning(
-            "Every configured summarization trigger is fraction-based but run model %r "
-            "exposes no context window (no `context_window` on the model in config.yaml, no provider profile); "
-            "auto-compaction will not fire for this build. Declare `context_window` on the run model to enable "
-            "fraction triggers. Manual compaction (/compact) remains available.",
-            anchor_name,
-        )
+    # Resolve those clauses first. The factory attaches a profile from a declared
+    # ``context_window``, so the fallbacks are reached only when the model's capacity
+    # is genuinely unknown.
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    anchor_config = resolved_app_config.get_model_config(anchor_name) if anchor_name is not None else None
+    trigger, keep_tuple = _resolve_fraction_clauses(
+        anchor_model,
+        trigger,
+        keep or config.keep.to_tuple(),
+        config.max_trigger_tokens,
+        ContextBudgetMiddleware.from_model_config(anchor_config, output_cap=output_cap or configured_output_cap(anchor_model, anchor_config)).input_budget(anchor_model),
+    )
     kwargs: dict[str, Any] = {
         "model": anchor_model,
         "trigger": trigger,
         "keep": keep_tuple,
         "trim_tokens_to_summarize": config.trim_tokens_to_summarize,
+        "summary_prompt": _DEERFLOW_SUMMARY_PROMPT if config.summary_prompt is None else config.summary_prompt,
     }
-    if config.summary_prompt is not None:
-        kwargs["summary_prompt"] = config.summary_prompt
 
     hooks: list[BeforeSummarizationHook] = []
     if resolved_app_config.memory.enabled and not skip_memory_flush:
-        from functools import partial
-
         from deerflow.agents.memory.summarization_hook import memory_flush_hook
 
         hooks.append(partial(memory_flush_hook, pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None)))

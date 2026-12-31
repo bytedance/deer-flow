@@ -16,13 +16,13 @@ import hashlib
 from datetime import UTC
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.gateway.auth.models import User
 from app.gateway.auth.repositories.base import LastActiveAdminError, LastAdminRemainsError, UserNotFoundError, UserRepository
-from deerflow.persistence.user.model import OAUTH_IDENTITY_INDEX_NAME, UserRow
+from deerflow.persistence.user.model import OAUTH_IDENTITY_INDEX_NAME, UserGroupRow, UserRow
 
 # ``email`` is ``mapped_column(unique=True, index=True)``, which SQLAlchemy
 # (and 0001_baseline) realise as a single UNIQUE INDEX -- not a named UNIQUE
@@ -316,11 +316,12 @@ class SQLiteUserRepository(UserRepository):
             row = await session.get(UserRow, user_id)
             if row is None:
                 raise UserNotFoundError(f"User {user_id} no longer exists")
-            if row.system_role == "admin" and system_role != "admin":
+            if row.system_role == "admin" and not row.disabled and system_role != "admin":
                 # Count ACTIVE admins only: a disabled admin cannot
                 # authenticate, so counting them would let "disable B, then
                 # demote self" (or a combined role+disable request) strand
                 # the deployment with zero usable management credentials.
+                # Demoting an already disabled admin removes no active admin.
                 active_admins = await session.scalar(select(func.count()).select_from(UserRow).where(UserRow.system_role == "admin", UserRow.disabled.is_(False)))
                 if active_admins is None or active_admins <= 1:
                     raise LastAdminRemainsError("cannot demote the last remaining admin")
@@ -405,7 +406,16 @@ class SQLiteUserRepository(UserRepository):
             row.oauth_id = user.oauth_id
             row.needs_setup = user.needs_setup
             row.token_version = user.token_version
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                # The caller's email pre-check cannot see an insert or update
+                # of the same address that commits before this one. Report the
+                # lost race the way create_user does; any other violation
+                # propagates unchanged.
+                if _is_email_violation(exc):
+                    raise ValueError(f"Email already registered: {user.email}") from exc
+                raise
         return user
 
     async def count_users(self) -> int:
@@ -436,3 +446,20 @@ class SQLiteUserRepository(UserRepository):
             result = await session.execute(stmt)
             row = result.scalar_one_or_none()
             return self._row_to_user(row) if row is not None else None
+
+    async def replace_groups(self, user_id: str, provider: str, groups: frozenset[str]) -> None:
+        wanted = {(provider, group) for group in groups}
+        async with self._sf() as session:
+            # Overlapping logins of one user replace the groups one after the
+            # other. Without the lock both read the same stored groups, and their
+            # inserts add up to a set that neither login supplied.
+            if session.get_bind().dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            else:
+                await session.execute(select(UserRow.id).where(UserRow.id == user_id).with_for_update())
+            rows = (await session.execute(select(UserGroupRow).where(UserGroupRow.user_id == user_id))).scalars().all()
+            stored = {(row.provider, row.group_name) for row in rows}
+            for row_provider, group in stored - wanted:
+                await session.execute(delete(UserGroupRow).where(UserGroupRow.user_id == user_id, UserGroupRow.provider == row_provider, UserGroupRow.group_name == group))
+            session.add_all(UserGroupRow(user_id=user_id, provider=row_provider, group_name=group) for row_provider, group in wanted - stored)
+            await session.commit()

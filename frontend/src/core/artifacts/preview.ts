@@ -1,3 +1,7 @@
+import { getToolCalls } from "@/core/messages/tool-calls";
+
+import { indexToolResults } from "../messages/tool-result";
+
 export function getTabularDelimiter(
   language: string | null,
 ): "," | "\t" | null {
@@ -68,7 +72,7 @@ function findToolResult(
   return undefined;
 }
 
-function parseWriteFileArtifact(filepath: string) {
+export function parseWriteFileArtifact(filepath: string) {
   if (!isWriteFileArtifact(filepath)) {
     return undefined;
   }
@@ -98,13 +102,14 @@ export function buildWriteFileDraftContent({
 
   let draft = "";
   let hasDraft = false;
+  const toolResults = indexToolResults(messages);
 
-  for (const message of messages) {
+  for (const [messageIndex, message] of messages.entries()) {
     if (message.type !== "ai") {
       continue;
     }
 
-    for (const toolCall of message.tool_calls ?? []) {
+    for (const toolCall of getToolCalls(message)) {
       const args = toolCall.args ?? {};
       if (
         toolCall.name !== "write_file" ||
@@ -116,7 +121,7 @@ export function buildWriteFileDraftContent({
 
       const toolCallId = toolCall.id;
       const toolResult = toolCallId
-        ? findToolResult(toolCallId, messages)
+        ? findToolResult(toolCallId, toolResults.get(messageIndex) ?? [])
         : undefined;
       const isSelected =
         toolCallId === target.toolCallId &&
@@ -184,7 +189,7 @@ export function appendHtmlPreviewBaseHref(
     // Template contents are inert: parse tags without running scripts or loading assets.
     const template = document.createElement("template");
     template.innerHTML = content;
-    if (template.content.querySelector("base")) {
+    if (template.content.querySelector("base[href]")) {
       return content;
     }
   }

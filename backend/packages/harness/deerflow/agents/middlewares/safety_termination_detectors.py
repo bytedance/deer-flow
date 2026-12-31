@@ -2,7 +2,7 @@
 
 Different LLM providers signal "I stopped this response for safety reasons"
 through different fields with different values. This module defines a small
-strategy interface and three built-in detectors that cover the major
+strategy interface and built-in detectors that cover the major
 providers DeerFlow supports today. New providers (Wenxin, Hunyuan, Bedrock
 adapters, in-house gateways, ...) can be added by implementing
 ``SafetyTerminationDetector`` and wiring it through
@@ -119,6 +119,25 @@ class OpenAICompatibleContentFilterDetector:
         )
 
 
+class OpenAIResponsesContentFilterDetector:
+    """Native Responses safety termination, distinct from token exhaustion."""
+
+    name = "openai_responses_content_filter"
+
+    def detect(self, message: AIMessage) -> SafetyTermination | None:
+        for metadata in (message.response_metadata, message.additional_kwargs):
+            if not isinstance(metadata, dict) or metadata.get("status") != "incomplete":
+                continue
+            details = metadata.get("incomplete_details")
+            if isinstance(details, dict) and details.get("reason") == "content_filter":
+                return SafetyTermination(
+                    detector=self.name,
+                    reason_field="incomplete_details.reason",
+                    reason_value="content_filter",
+                )
+        return None
+
+
 class AnthropicRefusalDetector:
     """Anthropic ``stop_reason == "refusal"`` signal.
 
@@ -141,6 +160,31 @@ class AnthropicRefusalDetector:
             detector=self.name,
             reason_field="stop_reason",
             reason_value=value,
+        )
+
+
+class CodexRefusalDetector:
+    """Codex Responses refusal content signal.
+
+    ``CodexChatModel`` keeps the refusal explanation in
+    ``additional_kwargs["refusal"]`` and marks the message with
+    ``finish_reason="refusal"``. Treat it as a safety termination so any
+    tool calls returned in the same frame are not executed.
+    """
+
+    name = "codex_refusal"
+
+    def detect(self, message: AIMessage) -> SafetyTermination | None:
+        finish_reason = _get_metadata_value(message, "finish_reason")
+        refusal = _get_metadata_value(message, "refusal")
+        if finish_reason is None or finish_reason.lower() != "refusal":
+            return None
+        if refusal is None or not refusal.strip():
+            return None
+        return SafetyTermination(
+            detector=self.name,
+            reason_field="finish_reason",
+            reason_value=finish_reason,
         )
 
 
@@ -222,15 +266,19 @@ def default_detectors() -> list[SafetyTerminationDetector]:
     """Built-in detector set used when no custom detectors are configured."""
     return [
         OpenAICompatibleContentFilterDetector(),
+        OpenAIResponsesContentFilterDetector(),
         AnthropicRefusalDetector(),
+        CodexRefusalDetector(),
         GeminiSafetyDetector(),
     ]
 
 
 __all__ = [
     "AnthropicRefusalDetector",
+    "CodexRefusalDetector",
     "GeminiSafetyDetector",
     "OpenAICompatibleContentFilterDetector",
+    "OpenAIResponsesContentFilterDetector",
     "SafetyTermination",
     "SafetyTerminationDetector",
     "default_detectors",

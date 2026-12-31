@@ -3,14 +3,20 @@
 Uses a temp SQLite DB to test ORM-backed CRUD operations.
 """
 
+import contextlib
+import copy
+import os
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import DropSchema
 
 from deerflow.persistence.run import RunRepository
 from deerflow.runtime import CancelOutcome, RunManager, RunStatus, ThreadOperationKind
-from deerflow.runtime.runs.manager import ConflictError
+from deerflow.runtime.runs.manager import ConflictError, RunIdempotencyKeyMismatch
 from deerflow.runtime.runs.store.base import RunStore
 
 
@@ -242,6 +248,115 @@ class TestRunRepository:
         assert updated is True
         assert row["status"] == "running"
         await _cleanup()
+
+    @pytest.mark.anyio
+    async def test_answer_approval_is_single_winner_and_restores_exact_pause(self, tmp_path):
+        repo = await _make_repo(tmp_path)
+        original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
+        answered_metadata = {"retained": True}
+        answered_updated_at = "2026-01-02T03:04:05.123456+00:00"
+        # Completion can be the first durable write if the status update failed.
+        manager = RunManager(store=repo)
+        paused = await manager.create_or_reject("t1", run_id="paused-run", metadata=answered_metadata)
+        paused.metadata = original_metadata
+        await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
+        await manager.update_run_completion(paused.run_id, status="waiting_for_input")
+        assert (await repo.get(paused.run_id))["metadata"] == original_metadata
+
+        assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-0") is False
+        assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is True
+        assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is False
+        row = await repo.get("paused-run")
+        assert row["status"] == "success"
+        assert row["metadata"] == answered_metadata
+        assert row["updated_at"] == answered_updated_at
+
+        assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at="2026-01-02T03:04:05.123455+00:00") is False
+        assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at=answered_updated_at) is True
+        assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at=answered_updated_at) is False
+        restored = await repo.get("paused-run")
+        assert restored["status"] == "waiting_for_input"
+        assert restored["metadata"] == original_metadata
+        await _cleanup()
+
+    @pytest.mark.anyio
+    async def test_approval_cas_compiles_without_postgres_json_equality(self):
+        captured = []
+
+        class FakeResult:
+            rowcount = 1
+
+        class FakeSession:
+            async def execute(self, stmt):
+                captured.append(stmt)
+                return FakeResult()
+
+            async def commit(self):
+                return None
+
+        class FakeSessionContext:
+            async def __aenter__(self):
+                return FakeSession()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return None
+
+        repo = RunRepository(lambda: FakeSessionContext())
+        repo._next_change_seq = AsyncMock(return_value=1)
+        await repo.answer_approval(
+            "paused-run",
+            metadata={"retained": True},
+            answered_updated_at="2026-01-02T03:04:05.123456+00:00",
+            expected_request_id="approval-1",
+        )
+        await repo.restore_approval(
+            "paused-run",
+            metadata={"hitl_approval": {"request_id": "approval-1"}},
+            expected_updated_at="2026-01-02T03:04:05.123456+00:00",
+        )
+
+        answer_where = str(captured[0].compile(dialect=postgresql.dialect())).split(" WHERE ", 1)[1]
+        restore_where = str(captured[1].compile(dialect=postgresql.dialect())).split(" WHERE ", 1)[1]
+        assert "metadata_json" in answer_where
+        assert "->>" in answer_where
+        assert "metadata_json =" not in answer_where
+        assert "updated_at =" in restore_where
+        assert "metadata_json =" not in restore_where
+
+    @pytest.mark.anyio
+    async def test_answer_and_restore_approval_on_postgres(self):
+        uri = os.environ.get("TEST_POSTGRES_URI") or os.environ.get("DEERFLOW_TEST_POSTGRES_URL")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI or DEERFLOW_TEST_POSTGRES_URL")
+
+        from support.postgres import asyncpg_test_url
+
+        from deerflow.config.database_config import DatabaseConfig
+        from deerflow.persistence.engine import get_engine, get_session_factory, init_engine_from_config
+
+        schema = f"approval_cas_{uuid4().hex}"
+        config = DatabaseConfig(backend="postgres", postgres_url=asyncpg_test_url(uri), postgres_schema=schema)
+        await init_engine_from_config(config)
+        try:
+            repo = RunRepository(get_session_factory())
+            original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
+            answered_updated_at = "2026-01-02T03:04:05.123456+00:00"
+            lease = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+            await repo.put("paused-run", thread_id="t1", status="running", owner_worker_id="worker", lease_expires_at=lease)
+            rejected = await repo.finalize_if_not_cancelled("paused-run", status="waiting_for_input", owner_worker_id="peer", pause_metadata=original_metadata)
+            assert not rejected.finalized
+            assert "hitl_approval" not in (await repo.get("paused-run"))["metadata"]
+            result = await repo.finalize_if_not_cancelled("paused-run", status="waiting_for_input", owner_worker_id="worker", pause_metadata=original_metadata)
+            assert result.finalized
+            assert (await repo.get("paused-run"))["metadata"] == original_metadata
+            assert await repo.answer_approval("paused-run", metadata={"retained": True}, answered_updated_at=answered_updated_at, expected_request_id="approval-0") is False
+            assert await repo.answer_approval("paused-run", metadata={"retained": True}, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is True
+            assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at="2026-01-02T03:04:05.123455+00:00") is False
+            assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at=answered_updated_at) is True
+        finally:
+            async with get_engine().begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True))
+            await _cleanup()
 
     @pytest.mark.anyio
     async def test_update_status_returns_false_for_missing_row(self, tmp_path):
@@ -973,9 +1088,21 @@ class TestRunRepository:
         assert len(await repo.list_by_thread("thread-T", user_id="user-1")) == 1
         await _cleanup()
 
+    @pytest.fixture(params=["sqlite", "memory"])
+    async def replay_store(self, request, tmp_path):
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        if request.param == "memory":
+            yield MemoryRunStore()
+            return
+        try:
+            yield await _make_repo(tmp_path)
+        finally:
+            await _cleanup()
+
     @pytest.mark.anyio
-    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, tmp_path):
-        repo = await _make_repo(tmp_path)
+    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, replay_store):
+        repo = replay_store
         owner = RunManager(store=repo, worker_id="worker-a")
         peer = RunManager(store=repo, worker_id="worker-b")
         first = await owner.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
@@ -984,20 +1111,60 @@ class TestRunRepository:
         await owner.set_status(first.run_id, RunStatus.success)
         await owner.cleanup(first.run_id, delay=0)
 
-        # Keyed retries resolve through the terminal row's idempotency conflict,
-        # on the peer and on the owner after its local record is cleaned up.
-        # They run before the follow-up: a key retry does not win over a
-        # different run already active on the same worker.
-        for manager in (peer, owner):
-            retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
+        async def check_replay(manager, strategy="reject"):
+            retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key=first.idempotency_key, multitask_strategy=strategy)
             assert retried.run_id == first.run_id
             assert retried.store_only is True
             assert retried.idempotency_reused is True
             assert retried.status == RunStatus.success
-        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
 
+        await check_replay(peer)
+        await check_replay(owner)
+        async with peer.reserve_thread_operation("thread-T", kind=ThreadOperationKind.artifact_archive, user_id="user-1"):
+            for strategy in ("interrupt", "rollback"):
+                await check_replay(peer, strategy)
+                with pytest.raises(ConflictError):
+                    await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key", multitask_strategy=strategy)
+        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
         assert follow_up.run_id != first.run_id
-        await _cleanup()
+        # The peer sees the follow-up locally, the owner only in the store.
+        for strategy in ("reject", "interrupt", "rollback"):
+            await check_replay(peer, strategy)
+        await check_replay(owner)
+        with pytest.raises(ConflictError, match="already has an active run"):
+            await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key")
+        assert [row["run_id"] for row in await repo.list_inflight()] == [follow_up.run_id]
+        if isinstance(repo, RunRepository):
+            from deerflow_extension_api import ExecutionFence
+
+            # A fenced request cannot take the read-only replay path.
+            with pytest.raises(ConflictError, match="already has an active run"):
+                await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key=first.idempotency_key, execution_fence=ExecutionFence("test", "workflow", "owner", 1))
+
+    @pytest.mark.anyio
+    async def test_redelivery_after_thread_change_is_key_mismatch_even_when_busy(self, replay_store):
+        """An IM redelivery after /new still belongs to the original thread."""
+        old = RunManager(store=replay_store)
+        key = "internal-run:message"
+        first = await old.create_or_reject("old", user_id="owner", idempotency_key=key)
+        await old.set_status(first.run_id, RunStatus.success)
+        restarted = RunManager(store=replay_store)
+        active = await restarted.create_or_reject("new", user_id="owner")
+        with pytest.raises(RunIdempotencyKeyMismatch):
+            await restarted.create_or_reject("new", user_id="owner", idempotency_key=key)
+        assert [row["run_id"] for row in await replay_store.list_inflight()] == [active.run_id]
+
+    @pytest.mark.anyio
+    @pytest.mark.no_auto_user
+    async def test_idempotent_lookup_requires_exact_owner_including_none(self, replay_store):
+        manager = RunManager(store=replay_store)
+        for owner, other in (("owner", None), (None, "owner")):
+            key = f"lookup-{owner}"
+            first = await manager.create_or_reject(key, user_id=owner, idempotency_key=key)
+            row = await replay_store.find_idempotent_run(key, user_id=owner)
+            assert row["run_id"] == first.run_id
+            assert await replay_store.find_idempotent_run(key, user_id=other) is None
+            assert await replay_store.find_idempotent_run(key, user_id="another-owner") is None
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("admit", ["create", "create_or_reject"])
@@ -1499,3 +1666,101 @@ class TestMemoryRunStoreDeleteByThread:
         # list_by_thread is run-scoped, so the surviving reservation is not listed
         # even though the row is still tracked.
         assert await store.list_by_thread("t1", user_id="alice") == []
+
+
+class TestMergeOwnedMetadata:
+    """Both stores merge metadata only for the live owner of an active row."""
+
+    @staticmethod
+    @contextlib.asynccontextmanager
+    async def _store(kind, tmp_path):
+        if kind == "memory":
+            from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+            yield MemoryRunStore()
+            return
+        if kind == "sqlite":
+            try:
+                yield await _make_repo(tmp_path)
+            finally:
+                await _cleanup()
+            return
+        uri = os.environ.get("TEST_POSTGRES_URI") or os.environ.get("DEERFLOW_TEST_POSTGRES_URL")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI or DEERFLOW_TEST_POSTGRES_URL")
+
+        from support.postgres import asyncpg_test_url
+
+        from deerflow.config.database_config import DatabaseConfig
+        from deerflow.persistence.engine import get_engine, get_session_factory, init_engine_from_config
+
+        schema = f"owned_metadata_{uuid4().hex}"
+        await init_engine_from_config(DatabaseConfig(backend="postgres", postgres_url=asyncpg_test_url(uri), postgres_schema=schema))
+        try:
+            yield RunRepository(get_session_factory())
+        finally:
+            async with get_engine().begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True))
+            await _cleanup()
+
+    @staticmethod
+    async def _put_owned(store, *, status="running", lease_delta=timedelta(seconds=30)):
+        lease = (datetime.now(UTC) + lease_delta).isoformat()
+        await store.put(
+            "run-1",
+            thread_id="t1",
+            status=status,
+            owner_worker_id="worker-a",
+            lease_expires_at=lease,
+            error="kept",
+            metadata={"existing": 1},
+        )
+        # MemoryRunStore.get returns its live row; compare against a copy.
+        return copy.deepcopy(await store.get("run-1"))
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("kind", ["memory", "sqlite", "postgresql"])
+    @pytest.mark.parametrize("status", ["pending", "running"])
+    async def test_live_owner_merges_only_metadata(self, kind, status, tmp_path):
+        async with self._store(kind, tmp_path) as store:
+            before = await self._put_owned(store, status=status)
+
+            assert await store.merge_owned_metadata("run-1", {"evidence": {"v": 1}}, owner_worker_id="worker-a") is True
+
+            after = await store.get("run-1")
+            assert after["metadata"] == {"existing": 1, "evidence": {"v": 1}}
+            for key in ("status", "owner_worker_id", "lease_expires_at", "error", "stop_reason"):
+                assert after[key] == before[key]
+            assert after["change_seq"] > before["change_seq"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("kind", ["memory", "sqlite", "postgresql"])
+    @pytest.mark.parametrize("case", ["foreign-owner", "expired-lease", "terminal-row", "peer-takeover"])
+    async def test_rejects_write_without_live_ownership(self, kind, case, tmp_path):
+        async with self._store(kind, tmp_path) as store:
+            owner = "worker-a"
+            if case == "foreign-owner":
+                await self._put_owned(store)
+                owner = "worker-b"
+            elif case == "expired-lease":
+                await self._put_owned(store, lease_delta=timedelta(seconds=-5))
+            elif case == "terminal-row":
+                await self._put_owned(store, status="success")
+            else:
+                await self._put_owned(store, lease_delta=timedelta(seconds=-60))
+                assert await store.claim_for_takeover("run-1", grace_seconds=10, error="reclaimed", stop_reason="orphan_recovered") is True
+            before = copy.deepcopy(await store.get("run-1"))
+
+            assert await store.merge_owned_metadata("run-1", {"evidence": {"v": 1}}, owner_worker_id=owner) is False
+
+            after = await store.get("run-1")
+            for key in ("status", "metadata", "owner_worker_id", "lease_expires_at", "error", "stop_reason"):
+                assert after[key] == before[key]
+
+    @pytest.mark.anyio
+    async def test_missing_row_is_rejected(self, tmp_path):
+        repo = await _make_repo(tmp_path)
+        try:
+            assert await repo.merge_owned_metadata("missing", {"evidence": {}}, owner_worker_id="worker-a") is False
+        finally:
+            await _cleanup()
