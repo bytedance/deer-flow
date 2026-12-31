@@ -22,6 +22,9 @@ from deerflow.config.app_config import AppConfig
 
 _BRACE_TEMPLATE = 'Summarize as JSON: {"summary": "..."} {messages}'
 _INVALID_TEMPLATES = [
+    pytest.param("Summarize the conversation", id="missing-history"),
+    pytest.param("Summarize {{messages}}", id="escaped-history"),
+    pytest.param("{messages:.20}", id="truncated-history"),
     pytest.param(_BRACE_TEMPLATE, id="literal-braces"),
     pytest.param("{messages} {nope}", id="unknown-name"),
     pytest.param("{}", id="positional-field"),
@@ -181,7 +184,7 @@ def test_render_warning_logs_error_type_without_exception_text(caplog, template,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("summary_prompt", ["{messages.foo}", "{messages[missing]}"])
+@pytest.mark.parametrize("summary_prompt", ["{messages.foo}", "{messages[missing]}", "Summarize {{messages}}"])
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_configured_agent_keeps_history_and_recovers_after_template_repair(monkeypatch, caplog, summary_prompt, asynchronous):
     summary_model = _StaticChatModel(text="SUMMARY")

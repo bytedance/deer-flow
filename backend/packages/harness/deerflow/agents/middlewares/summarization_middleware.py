@@ -851,10 +851,15 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     def _render_summary_prompt(self, body: str) -> str | None:
         """Keep template-authoring failures inside the compaction failure boundary."""
         try:
-            return self.summary_prompt.format(messages=body).rstrip()
+            prompt = self.summary_prompt.format(messages=body).rstrip()
+            # Formatting can succeed while omitting ({{messages}}) or truncating
+            # ({messages:.20}) the history this summary would replace.
+            if body not in prompt:
+                raise ValueError("Summary template must include the complete history")
+            return prompt
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
             logger.warning(
-                "Summarization template failed to render; keeping history. Use {messages} for history and double literal braces ({{ }}). summary_prompt_hash=%s error_type=%s",
+                "Summarization template failed to render; keeping history. Use {messages} for the complete history and double literal braces ({{ }}). summary_prompt_hash=%s error_type=%s",
                 canonical_hash(self.summary_prompt),
                 type(exc).__name__,
             )
