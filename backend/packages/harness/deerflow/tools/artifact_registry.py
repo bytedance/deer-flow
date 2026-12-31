@@ -15,9 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
 from langchain_core.messages import ToolMessage
 from markdown_it.helpers import parseLinkDestination
@@ -98,6 +99,15 @@ _ARTIFACT_RENDER_OMISSION_FRAGMENT = "more artifact handles not shown"
 _ARTIFACT_RENDER_ROW = re.compile(r"^- `(?P<handle>[^`]+)` -> ")
 # Same shape the resolution middleware recognizes: ``art_`` + 8 lowercase hex.
 _ARTIFACT_HANDLE_RE = re.compile(r"art_[0-9a-f]{8}\Z")
+ArtifactListingType = Literal["file", "image"]
+ARTIFACT_LIST_RESULT_KEY = "deerflow_artifact_list_result"
+_ARTIFACT_LIST_CURSOR_PREFIX = {None: "a", "file": "f", "image": "i"}
+_ARTIFACT_LIST_CURSOR_RE = re.compile(r"[afi]\.[0-9a-f]{8}")
+_ARTIFACT_LIST_MAX_ROWS = 20
+_ARTIFACT_LIST_MAX_CHARS = 3000
+# Even if every character needs a 12-character JSON surrogate pair, a row fits.
+_ARTIFACT_LIST_NAME_CHARS = 120
+_ARTIFACT_LIST_TOOL_CHARS = 80
 _STRUCTURED_DATA_MAX_BYTES = 4096
 _STRUCTURED_MAX_NODES = 1024
 _STRUCTURED_MAX_DEPTH = 32
@@ -637,6 +647,89 @@ def extract_artifacts_from_result(
     return entries
 
 
+def _is_displayable_artifact_entry(entry: object) -> bool:
+    return isinstance(entry, dict) and isinstance(entry.get("handle"), str) and bool(entry["handle"]) and all(isinstance(entry.get(key, ""), str) for key in ("artifact_type", "display_name", "tool_name"))
+
+
+def project_artifact_labels(entry: ArtifactEntry, redact: Callable[[str], str | None]) -> ArtifactEntry:
+    """Copy a row and redact its presentation fields before rendering or encoding."""
+    projected = entry.copy()
+    for field in ("display_name", "artifact_type", "tool_name", "mime_type"):
+        if isinstance(projected.get(field), str):
+            projected[field] = redact(projected[field])
+    return projected
+
+
+def _listing_name(label: str) -> str:
+    # Strip URL suffixes before splitting, since a signature or fragment can contain slashes.
+    if "://" in label or label.startswith("//"):
+        try:
+            url = urlsplit(label)
+        except ValueError:
+            return ""
+        if not (url.scheme or url.netloc):
+            return ""
+        label = unquote(url.path)
+    path = label.partition("?")[0].partition("#")[0].replace("\\", "/").rstrip("/")
+    return path.rsplit("/", 1)[-1]
+
+
+def list_artifact_page(
+    entries: list[ArtifactEntry] | None,
+    *,
+    artifact_type: ArtifactListingType | None = None,
+    cursor: str | None = None,
+    redact: Callable[[str], str | None] = str,
+) -> str:
+    """Encode a bounded page of current, referenceable file and image handles."""
+    prefix = _ARTIFACT_LIST_CURSOR_PREFIX[artifact_type]
+    if cursor is not None and (_ARTIFACT_LIST_CURSOR_RE.fullmatch(cursor) is None or cursor[0] != prefix):
+        return json.dumps({"error": "invalid_cursor", "message": "Use the previous page's next_cursor with the same type filter, or omit cursor to restart."})
+
+    by_handle = {
+        entry["handle"]: entry
+        for entry in (entries if isinstance(entries, list) else [])
+        if _is_displayable_artifact_entry(entry)
+        and _ARTIFACT_HANDLE_RE.fullmatch(entry["handle"])
+        and entry.get("artifact_type") in ("file", "image")
+        and (artifact_type is None or entry["artifact_type"] == artifact_type)
+        and isinstance(ref := entry.get("real_ref"), str)
+        and _is_referenceable_url(ref)
+    }
+    newest_first = list(reversed(by_handle))
+    if cursor is not None:
+        anchor = f"{_HANDLE_PREFIX}{cursor[2:]}"
+        if anchor not in by_handle:
+            return json.dumps({"error": "stale_cursor", "message": "This position is no longer retained. Omit cursor to restart."})
+        newest_first = newest_first[newest_first.index(anchor) + 1 :]
+
+    rows: list[dict[str, str]] = []
+    content = '{"artifacts":[],"next_cursor":null}'
+    for index, handle in enumerate(newest_first[:_ARTIFACT_LIST_MAX_ROWS]):
+        entry = by_handle[handle]
+        ref = entry["real_ref"]
+        # Older remote labels could have been derived from a slash in the query or fragment.
+        name = ref if ref.startswith(_HTTP_URL_PREFIXES) else entry.get("display_name", "")
+        projected = project_artifact_labels({**entry, "display_name": _listing_name(name) or "artifact", "tool_name": _listing_name(entry.get("tool_name", ""))}, redact)
+        rows.append(
+            {
+                "handle": handle,
+                "display_name": (projected["display_name"] or "")[:_ARTIFACT_LIST_NAME_CHARS],
+                "type": entry["artifact_type"],
+                "source_tool": (projected.get("tool_name") or "")[:_ARTIFACT_LIST_TOOL_CHARS],
+                "status": "consumed" if entry.get("consumed_by") else "available",
+            }
+        )
+        next_cursor = f"{prefix}.{handle[len(_HANDLE_PREFIX) :]}" if index + 1 < len(newest_first) else None
+        candidate = json.dumps({"artifacts": rows, "next_cursor": next_cursor}, separators=(",", ":"))
+        # Keep framework-looking HTML tags inert without changing the decoded JSON fields.
+        candidate = candidate.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
+        if len(candidate) > _ARTIFACT_LIST_MAX_CHARS:
+            break
+        content = candidate
+    return content
+
+
 def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str:
     """Render the artifact registry as model-visible context.
 
@@ -646,7 +739,7 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     """
     # Checkpoints can contain legacy or integration-written presentation values.
     # Omit unusable rows from this projection without rewriting stored artifacts.
-    entries = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("handle"), str) and entry["handle"] and all(isinstance(entry.get(key, ""), str) for key in ("artifact_type", "display_name", "tool_name"))]
+    entries = [entry for entry in entries if _is_displayable_artifact_entry(entry)]
     if not entries:
         return ""
 

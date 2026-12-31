@@ -1205,6 +1205,7 @@ def _assemble_lead_agent(
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
+    from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
 
@@ -1645,6 +1646,9 @@ def _assemble_lead_agent(
         _append_memory_tools_without_name_conflicts(authorization_candidates)
     _append_project_document_tools_if_pinned(authorization_candidates, cfg)
     append_task_continuity_tools(authorization_candidates, resolved_app_config)
+    artifact_config = resolved_app_config.tool_artifacts
+    if not cfg.get("is_subagent") and artifact_config.enabled and artifact_config.inject_model_context and artifact_config.resolve_handles_in_args:
+        _append_named_tools_without_conflicts(authorization_candidates, [make_list_tool_artifacts_tool(resolved_app_config.pii_redaction)], kind="Built-in")
     configured_tool_ids = {id(tool) for tool in configured_tools}
     authorized_tools, _authz_provider = apply_tool_authorization(
         authorization_candidates,

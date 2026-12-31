@@ -40,6 +40,7 @@ import posixpath
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import replace
+from functools import partial
 from html import escape, unescape
 from itertools import chain
 from typing import TypeGuard, override
@@ -1021,16 +1022,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             active_result_refs = {ref for message in messages if isinstance(message, ToolMessage) for ref in (message.id, message.tool_call_id) if ref}
         artifacts = []
         if self._inject_tool_artifacts:
-            for entry in state.get("tool_artifacts") or []:
-                if not isinstance(entry, dict):
-                    continue
-                # Redact raw labels before HTML escaping; state and real_ref
-                # remain intact for server-side resolution. Handles are generated.
-                projected = dict(entry)
-                for field in ("display_name", "artifact_type", "tool_name", "mime_type"):
-                    if isinstance(projected.get(field), str):
-                        projected[field] = redact_text(projected[field], self._pii_redaction_config)
-                artifacts.append(projected)
+            redact = partial(redact_text, config=self._pii_redaction_config)
+            artifacts = [artifact_registry.project_artifact_labels(entry, redact) for entry in state.get("tool_artifacts") or [] if isinstance(entry, dict)]
         return _render_durable_sections(
             redact_text(state.get("summary_text"), self._pii_redaction_config),
             state.get("delegations") or [],

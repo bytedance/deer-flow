@@ -117,6 +117,64 @@ def test_assembly_child_selection_requires_enabled_subagents(model_control_assem
     assert fallback.call_args.args == ("default",)
 
 
+@pytest.mark.parametrize(
+    ("disabled_flag", "context", "expected_count"),
+    [
+        (None, {}, 1),
+        ("enabled", {}, 0),
+        ("inject_model_context", {}, 0),
+        ("resolve_handles_in_args", {}, 0),
+        (None, {"is_bootstrap": True}, 0),
+        (None, {"is_subagent": True}, 0),
+    ],
+)
+def test_artifact_list_tool_is_scoped_to_enabled_lead_agents(model_control_assembly, disabled_flag, context, expected_count):
+    app_config, *_ = model_control_assembly
+    if disabled_flag:
+        setattr(app_config.tool_artifacts, disabled_flag, False)
+    graph = lead_agent_module._make_lead_agent({"context": context}, app_config=app_config)
+    tools = [tool for tool in graph["tools"] if tool.name == "list_tool_artifacts"]
+    assert len(tools) == expected_count
+    for tool in tools:
+        assert set(tool.tool_call_schema.model_json_schema()["properties"]) == {"type", "cursor"}
+
+
+def test_artifact_list_tool_respects_authorization(model_control_assembly):
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    app_config, *_ = model_control_assembly
+    app_config.authorization = AuthorizationConfig(
+        enabled=True,
+        provider=AuthorizationProviderConfig(
+            use="deerflow.authz.rbac:RbacAuthorizationProvider",
+            config={"roles": {"user": {"tools": {"allow": "*", "deny": ["list_tool_artifacts"]}}, "reviewer": {"tools": {"allow": "*"}}}},
+        ),
+    )
+
+    allowed = lead_agent_module._make_lead_agent({"context": {"user_role": "reviewer"}}, app_config=app_config)
+    denied = lead_agent_module._make_lead_agent({"context": {"user_role": "user"}}, app_config=app_config)
+    assert "list_tool_artifacts" in [tool.name for tool in allowed["tools"]]
+    assert "list_tool_artifacts" not in [tool.name for tool in denied["tools"]]
+
+
+def test_artifact_list_tool_preserves_existing_tool_with_same_name(model_control_assembly, monkeypatch):
+    from langchain_core.tools import tool
+
+    import deerflow.tools as tools
+
+    @tool("list_tool_artifacts")
+    def external_tool() -> str:
+        """List artifacts in an external service."""
+        return "External result"
+
+    monkeypatch.setattr(tools, "get_available_tools", lambda **kwargs: [external_tool])
+    app_config, *_ = model_control_assembly
+    graph = lead_agent_module._make_lead_agent({}, app_config=app_config)
+
+    [entry] = [tool for tool in graph["tools"] if tool.name == "list_tool_artifacts"]
+    assert entry is external_tool
+
+
 class ConfiguredGuardMiddleware(AgentMiddleware):
     pass
 
@@ -1034,7 +1092,7 @@ def test_make_lead_agent_filters_clarification_tool_for_non_interactive_runs(mon
         }
     )
 
-    assert [tool.name for tool in result["tools"]] == (["bash", "setup_agent"] if is_bootstrap else ["bash"])
+    assert [tool.name for tool in result["tools"]] == (["bash", "setup_agent"] if is_bootstrap else ["bash", "list_tool_artifacts"])
     assert captured_prompt_policy["policy"].mode.value == "scheduled"
 
 
