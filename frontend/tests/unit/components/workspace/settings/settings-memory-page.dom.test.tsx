@@ -18,13 +18,9 @@ import type { UserMemory } from "@/core/memory/types";
 rs.mock("@/core/i18n/hooks", () => ({ useI18n: () => ({ t: enUS }) }));
 rs.mock("sonner", () => ({ toast: { success: rs.fn(), error: rs.fn() } }));
 rs.mock("next/link", () => ({
-  default: ({
-    children,
-    href,
-  }: {
-    children: ReactNode;
-    href: string;
-  }) => <a href={href}>{children}</a>,
+  default: ({ children, href }: { children: ReactNode; href: string }) => (
+    <a href={href}>{children}</a>
+  ),
 }));
 rs.mock("@/core/streamdown/components", () => ({
   SafeStreamdown: ({ children }: { children?: ReactNode }) => (
@@ -124,9 +120,9 @@ test("renders a Confirm control next to Edit/Delete and shows confirmation metad
     name: enUS.settings.memory.confirmFact,
   });
   expect(confirmButtons).toHaveLength(2);
-  expect(screen.getAllByRole("button", { name: enUS.common.edit })).toHaveLength(
-    2,
-  );
+  expect(
+    screen.getAllByRole("button", { name: enUS.common.edit }),
+  ).toHaveLength(2);
   expect(
     screen.getAllByRole("button", { name: enUS.common.delete }),
   ).toHaveLength(2);
