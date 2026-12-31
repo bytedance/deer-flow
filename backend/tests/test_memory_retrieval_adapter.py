@@ -656,13 +656,16 @@ def test_dotted_query_field_falls_back_to_tokenized_search(tmp_path: Path) -> No
         engine.close()
 
 
-def test_dotted_query_field_fallback_filters_metadata_before_top_k(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "query",
+    ['"notes.category":alpha OR beta', "beta AND"],
+    ids=["missing-dotted-column", "syntax-error"],
+)
+def test_dotted_query_field_fallback_filters_metadata_before_top_k(tmp_path: Path, query: str) -> None:
     engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
     try:
         engine.index_fact("higher-score", "beta", confidence=1.0, fact_data={"source": "other"})
         engine.index_fact("wanted", "beta", confidence=0.5, fact_data={"source": "wanted"})
-        query = '"notes.category":alpha OR beta'
-
         assert [item["id"] for item in engine.search(query, top_k=1)] == ["higher-score"]
         results = engine.search(query, top_k=1, fact_filters={"source": "wanted"})
 
