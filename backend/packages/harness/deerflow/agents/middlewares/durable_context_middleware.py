@@ -38,12 +38,12 @@ import hashlib
 import json
 import posixpath
 import re
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from html import escape, unescape
 from itertools import chain
-from typing import TypeGuard, override
+from typing import Any, TypeGuard, override
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
@@ -73,6 +73,7 @@ _DURABLE_CONTEXT_DATA_KEY = "durable_context_data"
 # message's record, so a compaction that drops the earlier messages re-triggers
 # a full refresh instead of silently losing the updates they carried.
 _DURABLE_CONTEXT_SECTIONS_KEY = "durable_context_sections"
+_SUMMARY_SOURCE_DIGEST_KEY = "durable_context_summary_source_digest"
 # Digest of the exact bytes this message carried on the model-bound request the
 # last time it was emitted. A stored artifact-only update keeps the full list as
 # its checkpoint form but is projected to a delta on the wire; the provider that
@@ -184,30 +185,70 @@ def _positive_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _model_profile_context_window(model: object) -> int | None:
+    profile = getattr(model, "profile", None)
+    if isinstance(profile, Mapping):
+        return _positive_int(profile.get("max_input_tokens"))
+    return None
+
+
 def _summary_omission_notice(omitted_chars: int, *, task_continuity_enabled: bool) -> str:
     recovery = "use history_search or history_read to recover missing details." if task_continuity_enabled else "check available retrieval tools or re-verify if a detail is missing."
     return f"\n\n[... {omitted_chars} chars omitted from the middle due to context budget. Do not assume omitted details are absent; {recovery}]\n\n"
 
 
-def _bound_summary_text(text: str, cap: int, *, task_continuity_enabled: bool = False) -> str:
-    """Keep the full summary within *cap*; otherwise elide the middle with an explicit notice."""
-    if len(text) <= cap:
-        return text
-    if cap <= 0:
+def _escaped_slice(text: str, budget: int, *, tail: bool = False) -> str:
+    """Fit whole source characters, never partial HTML entities, into a wire budget."""
+    if budget <= 0:
         return ""
-    # Reserve space using the widest possible omitted-count width so the
-    # bounded output never exceeds *cap*.
+    candidate = text[-budget:] if tail else text[:budget]
+    if len(escape(candidate, quote=False)) <= budget:
+        return candidate
+    used = 0
+    for index, char in enumerate(reversed(candidate) if tail else candidate):
+        used += len(escape(char, quote=False))
+        if used > budget:
+            return candidate[len(candidate) - index :] if tail else candidate[:index]
+    return candidate
+
+
+def _bound_summary_text(text: str, cap: int, *, task_continuity_enabled: bool = False) -> str:
+    """Bound the escaped body while counting omitted characters in the source."""
+    if len(text) <= cap and len(escape(text, quote=False)) <= cap:
+        return text
     worst_notice = _summary_omission_notice(len(text), task_continuity_enabled=task_continuity_enabled)
     available = cap - len(worst_notice)
     if available < 2:
-        return _bound_text(text, cap)
-    head = available * 2 // 3
-    tail = available - head
-    if tail <= 0:
-        return _bound_text(text, cap)
-    omitted_chars = len(text) - head - tail
-    notice = _summary_omission_notice(omitted_chars, task_continuity_enabled=task_continuity_enabled)
-    return f"{text[:head]}{notice}{text[-tail:]}"
+        return _escaped_slice(text, cap)
+    head_budget = available * 2 // 3
+    head = _escaped_slice(text, head_budget)
+    tail = _escaped_slice(text, available - head_budget, tail=True)
+    notice = _summary_omission_notice(len(text) - len(head) - len(tail), task_continuity_enabled=task_continuity_enabled)
+    return f"{head}{notice}{tail}"
+
+
+def _summary_projection(messages: Iterable[HumanMessage], current: str | None, budget: int) -> tuple[HumanMessage | None, bool]:
+    """Find the actual summary carrier, not an update merely inheriting its digest.
+
+    Retain the cached prefix when all versions fit. On overflow keep only the
+    active rendering, leaving the other fields and durable wrappers in place.
+    """
+    latest = None
+    latest_size = 0
+    total = 0
+    for message in messages:
+        digests = _recorded_section_digests(message)
+        if "summary" not in digests:
+            continue
+        parsed = _rendered_block_sections(_durable_message_text(message), digests)
+        if parsed is None or "summary" not in parsed[1]:
+            continue
+        latest = message
+        latest_size = len(parsed[1]["summary"].partition("\n")[2])
+        total += latest_size
+    if current is None:
+        return None, total > budget
+    return latest, total - latest_size + len(current.partition("\n")[2]) > budget
 
 
 def _active_goal_objective(goal: object) -> str | None:
@@ -380,6 +421,8 @@ def _project_durable_text(
     pii_redaction_config: PiiRedactionConfig | None,
     previous_artifacts: str | None,
     artifact_deltas: bool,
+    *,
+    active_summary: str | None = None,
 ) -> tuple[str, str | None]:
     """Project one durable block and track the artifact list the model can see.
 
@@ -406,6 +449,8 @@ def _project_durable_text(
     replace, sections = parsed
     listed = set(sections)
     _apply_visibility_projection(sections, hidden_sections, visible_skill_entries)
+    if "summary" in sections and active_summary is not None:
+        sections["summary"] = active_summary
     full_artifacts = sections.get("artifacts")
     redacted_artifacts = redact_text(full_artifacts, pii_redaction_config) if isinstance(full_artifacts, str) else None
     if artifact_deltas and redacted_artifacts and not replace and listed == {"artifacts"} and previous_artifacts is not None:
@@ -426,19 +471,48 @@ def _project_durable_content(
     pii_redaction_config: PiiRedactionConfig | None,
     previous_artifacts: str | None,
     artifact_deltas: bool,
+    *,
+    active_summary: str | None = None,
 ) -> tuple[object, str | None]:
     if isinstance(content, str):
-        return _project_durable_text(content, digests, hidden_sections, visible_skill_entries, pii_redaction_config, previous_artifacts, artifact_deltas)
+        return _project_durable_text(
+            content,
+            digests,
+            hidden_sections,
+            visible_skill_entries,
+            pii_redaction_config,
+            previous_artifacts,
+            artifact_deltas,
+            active_summary=active_summary,
+        )
     if not isinstance(content, list):
         return content, None
     projected = []
     visible_artifacts = previous_artifacts
     for block in content:
         if isinstance(block, str):
-            text, visible_artifacts = _project_durable_text(block, digests, hidden_sections, visible_skill_entries, pii_redaction_config, visible_artifacts, artifact_deltas)
+            text, visible_artifacts = _project_durable_text(
+                block,
+                digests,
+                hidden_sections,
+                visible_skill_entries,
+                pii_redaction_config,
+                visible_artifacts,
+                artifact_deltas,
+                active_summary=active_summary,
+            )
             projected.append(text)
         elif isinstance(block, dict) and isinstance(block.get("text"), str):
-            text, visible_artifacts = _project_durable_text(block["text"], digests, hidden_sections, visible_skill_entries, pii_redaction_config, visible_artifacts, artifact_deltas)
+            text, visible_artifacts = _project_durable_text(
+                block["text"],
+                digests,
+                hidden_sections,
+                visible_skill_entries,
+                pii_redaction_config,
+                visible_artifacts,
+                artifact_deltas,
+                active_summary=active_summary,
+            )
             projected.append({**block, "text": text} if text != block["text"] else block)
         else:
             projected.append(block)
@@ -681,16 +755,20 @@ def _with_persisted_messages(response, pending: list[AnyMessage], anchor_write: 
     A replay only persists those refreshes when its reply carries a usable
     response id; otherwise the reply is marked stale and the refreshes are
     dropped so the next request replays instead of chaining to older history.
-    The frozen snapshot rides a command — it is not history, just the stable
+    An anchor digest refresh, unlike initial snapshot creation, also requires
+    a usable reply id. The frozen snapshot rides a command — it is not history, just the stable
     copy the request re-sends.
     """
     if not isinstance(response, (AIMessage, ModelResponse, ExtendedModelResponse)):
         # Duck-typed handler results (tests, simple wrappers): nothing to fold
         # into; the request itself already carries the messages.
         return response
-    if replayed and not _response_establishes_chain(response):
-        wire_refreshes = ()
-        response = _mark_response_chain_stale(response)
+    if not _response_establishes_chain(response):
+        if anchor_write is not None and _DURABLE_CONTEXT_WIRE_DIGEST_KEY in anchor_write:
+            anchor_write = None
+        if replayed:
+            wire_refreshes = ()
+            response = _mark_response_chain_stale(response)
     writes = [*wire_refreshes, *pending]
     if writes:
         if isinstance(response, AIMessage):
@@ -945,6 +1023,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         skill_authorization=None,
         entry_decisions_owner_token: str | None = None,
         context_window: int | None = None,
+        fallback_models: Sequence[Any] = (),
     ) -> None:
         super().__init__()
         self._task_continuity_enabled = task_continuity_enabled
@@ -955,6 +1034,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         self._skill_authorization = skill_authorization
         self._entry_decisions_owner_token = entry_decisions_owner_token
         self._context_window = _positive_int(context_window)
+        self._fallback_models = tuple(fallback_models)
+        self._fallback_windows = tuple((getattr(fallback, "model", None), _positive_int(getattr(fallback, "context_window", None))) for fallback in self._fallback_models)
 
     def release_policy_parameters(self) -> dict[str, object]:
         """Describe the normalized inputs that govern capture and injection."""
@@ -966,14 +1047,31 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             "pii_redaction_enabled": bool(self._pii_redaction_config and self._pii_redaction_config.enabled),
             "skill_entry_render_filter": bool(self._skill_authorization),
             "context_window": self._context_window,
+            "fallback_context_windows": [
+                {
+                    "name": getattr(fallback, "name", None),
+                    "context_window": getattr(fallback, "context_window", None),
+                }
+                for fallback in self._fallback_models
+            ],
         }
 
+    def _resolve_context_window(self, model: object = None) -> int | None:
+        if model is not None:
+            for fallback_model, fallback_window in self._fallback_windows:
+                if fallback_model is model:
+                    if fallback_window is not None:
+                        return fallback_window
+                    return _model_profile_context_window(model)
+            profile_window = _model_profile_context_window(model)
+            if self._context_window is not None and profile_window is not None:
+                return min(self._context_window, profile_window)
+            if profile_window is not None:
+                return profile_window
+        return self._context_window
+
     def _resolve_summary_render_char_budget(self, model: object = None) -> int:
-        window = self._context_window
-        if window is None and model is not None:
-            profile = getattr(model, "profile", None)
-            if isinstance(profile, Mapping):
-                window = _positive_int(profile.get("max_input_tokens"))
+        window = self._resolve_context_window(model)
         if window is None:
             return _DEFAULT_SUMMARY_RENDER_CHAR_BUDGET
         return max(1, int(window * _SUMMARY_CONTEXT_WINDOW_SHARE * _SUMMARY_CHARS_PER_TOKEN))
@@ -1051,7 +1149,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             updates["skill_context"] = skills
         return updates or None
 
-    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage], *, model: object = None) -> dict[str, str]:
+    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage], summary_char_budget: int) -> tuple[dict[str, str], str | None]:
         active_result_refs = None
         if state.get("summary_text") and state.get("delegations"):
             # result_ref uses the tool message id, falling back to the provider call id.
@@ -1060,8 +1158,9 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         if self._inject_tool_artifacts:
             redact = partial(redact_text, config=self._pii_redaction_config)
             artifacts = [artifact_registry.project_artifact_labels(entry, redact) for entry in state.get("tool_artifacts") or [] if isinstance(entry, dict)]
-        return _render_durable_sections(
-            redact_text(state.get("summary_text"), self._pii_redaction_config),
+        summary = redact_text(state.get("summary_text"), self._pii_redaction_config)
+        sections = _render_durable_sections(
+            summary,
             state.get("delegations") or [],
             self._renderable_skills(runtime, state.get("skill_context") or []),
             (state.get("task_notes") or {}) if self._task_continuity_enabled else None,
@@ -1070,11 +1169,20 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             goal_objective=redact_text(_active_goal_objective(state.get("goal")), self._pii_redaction_config),
             active_result_refs=active_result_refs,
             pii_redaction_config=self._pii_redaction_config,
-            summary_char_budget=self._resolve_summary_render_char_budget(model),
+            summary_char_budget=summary_char_budget,
             task_continuity_enabled=self._task_continuity_enabled,
         )
+        source_digest = _section_digest(f"{_SUMMARY_HEADING}\n{escape(str(summary), quote=False)}") if summary else None
+        return sections, source_digest
 
-    def _plan_emission(self, state: AgentState, messages: list[AnyMessage], runtime: Runtime | None, *, model: object = None) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
+    def _plan_emission(
+        self,
+        state: AgentState,
+        messages: list[AnyMessage],
+        runtime: Runtime | None,
+        *,
+        rendered: tuple[dict[str, str], str | None] | None = None,
+    ) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
         """Return (frozen block for the request, snapshot write, appended updates).
 
         The frozen block is rendered once per session, then projected under the
@@ -1085,8 +1193,13 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         that prefix. Anything that changes afterwards is a new hidden message
         appended after the whole latest turn, so the request stream keeps
         growing instead of diverging.
+
+        The source digest identifies the full redacted summary independently
+        of the model window. Section digests still identify exact stored bytes:
+        an artifact-only update inherits the last stored summary digest. Older
+        full summaries already have the source digest as their section digest.
         """
-        sections = self._durable_sections(state, runtime, messages, model=model)
+        sections, source_digest = rendered or self._durable_sections(state, runtime, messages, self._resolve_summary_render_char_budget())
         digests = {name: _section_digest(text) for name, text in sections.items()}
         snapshot = state.get("durable_context_snapshot")
         anchor_write: dict | None = None
@@ -1098,6 +1211,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             or not (snapshot.get(_ARTIFACT_UPDATES_KEY) is None or isinstance(snapshot.get(_ARTIFACT_UPDATES_KEY), str))
         ):
             snapshot = {"content": _render_data_block(sections, replace=True) if sections else "", "sections": digests}
+            if source_digest is not None:
+                snapshot[_SUMMARY_SOURCE_DIGEST_KEY] = source_digest
             anchor_write = snapshot
         anchor_message = None
         if snapshot.get("content"):
@@ -1112,7 +1227,11 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             )
         last_data = _last_durable_data_message(messages)
         visible = _recorded_section_digests(last_data) if last_data is not None else dict(snapshot.get("sections") or {})
+        metadata = last_data.additional_kwargs if last_data is not None else snapshot
+        previous_source = metadata.get(_SUMMARY_SOURCE_DIGEST_KEY, visible.get("summary"))
         changed = [name for name in sections if digests[name] != visible.get(name)]
+        if "summary" in changed and "summary" in visible and source_digest == previous_source:
+            changed.remove("summary")
         removed = [name for name in visible if name not in sections]
         pending: list[AnyMessage] = []
         if (changed or removed) and (sections or removed):
@@ -1128,12 +1247,15 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             consolidate = len(tail_updates) >= _UPDATE_CONSOLIDATION_LIMIT or tail_bytes >= _UPDATE_CONSOLIDATION_BYTES
             replace = bool(removed) or (last_data is None and not snapshot.get("content")) or consolidate
             names = list(sections) if replace else changed
+            if "summary" in sections and "summary" not in names:
+                digests["summary"] = visible["summary"]
             data_message = HumanMessage(
                 content=_render_data_block(sections, names, replace=replace),
                 additional_kwargs={
                     "hide_from_ui": True,
                     _DURABLE_CONTEXT_DATA_KEY: True,
                     _DURABLE_CONTEXT_SECTIONS_KEY: digests,
+                    **({_SUMMARY_SOURCE_DIGEST_KEY: source_digest} if source_digest is not None else {}),
                     **provenance_kwargs(ContentKind.DURABLE_CONTEXT, "durable_context_data"),
                 },
             )
@@ -1178,10 +1300,19 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         skill decisions) before it is rendered. The returned update messages are
         prepended to the model's own state write so the persisted history keeps
         the same order the request showed — the update, then the model turn.
+        A full refresh supersedes the anchor. If the provider already saw an
+        empty anchor, keep it empty instead of restoring obsolete fields when
+        a policy is re-enabled; the new update supplies the current values.
         """
         state = request.state or {}
         history = list(request.messages)
-        anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime, model=getattr(request, "model", None))
+        active_model = getattr(request, "model", None)
+        summary_char_budget = self._resolve_summary_render_char_budget(active_model)
+        rendered = self._durable_sections(state, request.runtime, history, summary_char_budget)
+        anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime, rendered=rendered)
+        current_summary = rendered[0].get("summary")
+        carriers = (message for message in chain((anchor,), history, pending) if is_durable_context_data(message))
+        latest_summary, collapse = _summary_projection(carriers, current_summary, summary_char_budget)
         if anchor_write is not None:
             # Only a snapshot created while the delta contract actually rides
             # this request may use handle-level deltas: a chained continuation
@@ -1201,7 +1332,16 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
 
         def project(message: HumanMessage, previous_artifacts: str | None) -> tuple[HumanMessage, str | None]:
             digests = _recorded_section_digests(message)
-            content, visible_artifacts = _project_durable_content(message.content, digests, hidden_sections, visible_skill_entries, self._pii_redaction_config, previous_artifacts, artifact_deltas)
+            content, visible_artifacts = _project_durable_content(
+                message.content,
+                digests,
+                hidden_sections | {"summary"} if collapse and message is not latest_summary else hidden_sections,
+                visible_skill_entries,
+                self._pii_redaction_config,
+                previous_artifacts,
+                artifact_deltas,
+                active_summary=current_summary if message is latest_summary else None,
+            )
             content = redact_content(content, self._pii_redaction_config)
             projected = message.model_copy(update={"content": content}) if content != message.content else message
             return projected, visible_artifacts
@@ -1214,7 +1354,11 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         visible_artifacts: str | None = None
         projected_anchor = None
         if anchor is not None:
-            projected_anchor, visible_artifacts = project(anchor, visible_artifacts)
+            empty_block = _render_data_block({}, replace=True)
+            if snapshot.get(_DURABLE_CONTEXT_WIRE_DIGEST_KEY) == _content_digest(empty_block) and any(is_durable_context_refresh(message) for message in history):
+                projected_anchor = anchor.model_copy(update={"content": empty_block})
+            else:
+                projected_anchor, visible_artifacts = project(anchor, visible_artifacts)
         projected_history = []
         for message in history:
             if is_durable_context_data(message):
@@ -1230,8 +1374,16 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         # or a compaction that drops an update changes the bytes and still replays.
         had_response_chain = _has_response_chain(projected_history)
         stale_chain = _has_stale_response_chain(projected_history)
-        rewrote_history = stale_chain or (anchor_write is None and projected_anchor is not anchor)
-        if not rewrote_history and anchor_write is not None and anchor is not None and had_response_chain:
+        rewrote_history = stale_chain
+        if anchor_write is None and anchor is not None and projected_anchor is not None:
+            recorded = snapshot.get(_DURABLE_CONTEXT_WIRE_DIGEST_KEY)
+            if not isinstance(recorded, str):
+                recorded = _content_digest(anchor.content)
+            digest = _content_digest(projected_anchor.content)
+            if digest != recorded:
+                rewrote_history = True
+                anchor_write = {**snapshot, _DURABLE_CONTEXT_WIRE_DIGEST_KEY: digest}
+        elif anchor is not None and had_response_chain:
             # A newly built (or rebuilt) anchor over an existing provider chain
             # would land after the system prompt but before the chained reply,
             # so the adapter that resumes from the last response id would never

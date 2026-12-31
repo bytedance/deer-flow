@@ -372,6 +372,28 @@ def test_responses_api_replays_projected_durable_context(artifact_turn):
     assert "sample-artifact-handle" not in json.dumps(replay["input"])
 
 
+def test_responses_api_chains_only_across_identical_summary_anchor_projections():
+    payloads = []
+    config = {"configurable": {"thread_id": "summary-anchor-replay"}}
+    saver = InMemorySaver()
+    summary = "a" * 20_000
+    with httpx.Client(transport=_responses_transport(payloads), trust_env=False) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        for turn, window in enumerate((32_000, 4_000, 4_000, 32_000)):
+            agent = create_agent(model, tools=[], middleware=[DurableContextMiddleware(context_window=window)], state_schema=ThreadState, checkpointer=saver)
+            state = {"messages": [HumanMessage(content=f"Turn {turn}")]}
+            if not turn:
+                state["summary_text"] = summary
+            result = agent.invoke(state, config)
+            assert summary in result["durable_context_snapshot"]["content"]
+
+    assert [payload.get("previous_response_id") for payload in payloads] == [None, None, "resp_2", None]
+    assert summary in json.dumps(payloads[0]["input"])
+    assert "chars omitted" in json.dumps(payloads[1]["input"])
+    assert "<durable_context_data>" not in json.dumps(payloads[2]["input"])
+    assert summary in json.dumps(payloads[3]["input"])
+
+
 def test_responses_api_receives_changed_artifact_rows_while_the_checkpoint_keeps_the_full_list():
     payloads = []
 

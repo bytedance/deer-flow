@@ -662,6 +662,7 @@ def build_middlewares(
             skill_authorization=skill_authorization,
             entry_decisions_owner_token=slash_source_owner_token,
             context_window=getattr(resolved_app_config.get_model_config(model_name), "context_window", None) if model_name else None,
+            fallback_models=model_fallbacks,
         )
     )
 

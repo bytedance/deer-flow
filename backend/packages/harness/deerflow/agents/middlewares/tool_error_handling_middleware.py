@@ -901,6 +901,7 @@ def build_subagent_runtime_middlewares(
             skill_authorization=skill_authorization,
             entry_decisions_owner_token=slash_source_owner_token,
             context_window=getattr(model_config, "context_window", None),
+            fallback_models=model_fallbacks,
         )
     )
 
