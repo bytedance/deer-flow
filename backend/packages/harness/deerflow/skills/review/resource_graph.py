@@ -115,13 +115,11 @@ def _quoted_title_end(content: str, terminator: int) -> int:
 
 def _extract_references(content: str) -> set[str]:
     refs: set[str] = set()
-    # Markdown link syntax fixes URL semantics: the query after '?' and the
-    # fragment after '#' are never part of the resource filename
-    # — a link to a file literally named "faq.md#pricing" would have to
-    # percent-encode it. So links strip queries and fragments, and their full
-    # construct is blanked out of the residual text: the code-span and
-    # bare-path passes below are literal-path contexts where '#' may be
-    # part of a real filename, and they must never see link-internal text.
+    # Markdown link targets use URL semantics: queries and fragments are
+    # stripped, and percent escapes are not decoded here. Use literal code
+    # spans or bare paths for filenames containing '#'; code-span extraction
+    # also preserves literal '?'. Blank the full link construct out of the
+    # residual text so these literal-path passes never see link-internal text.
     # Trailing sentence punctuation is still stripped here (#5739).
     #
     # The link scan is opener-driven instead of a regex: `finditer` over
