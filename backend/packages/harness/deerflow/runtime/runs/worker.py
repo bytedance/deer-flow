@@ -1662,6 +1662,7 @@ async def run_agent(
         if hitl_resume_escape:
             agent_app_config = hitl_app_config.model_copy(deep=True)
             agent_app_config.hitl_approval.enabled = True
+            agent_app_config.hitl_approval._reject_only = True
         runtime_ctx = _build_runtime_context(
             thread_id,
             run_id,

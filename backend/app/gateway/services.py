@@ -2975,10 +2975,14 @@ async def start_run_reporting_reuse(
         merge_run_context_overrides(config, getattr(body, "context", None), internal=is_internal_caller)
         from deerflow.approvals.policy import resolve_mode
 
-        try:
-            resolve_mode(app_config.hitl_approval, config.get("context") or {})
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
+        # The mode only steers an enabled gate, and clients hide the selector
+        # while it is off, so a mode saved under an earlier policy must not
+        # reject the run. The all-reject escape ignores the mode as well.
+        if app_config.hitl_approval.enabled:
+            try:
+                resolve_mode(app_config.hitl_approval, config.get("context") or {})
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
         if not is_internal_caller:
             # ``body.config`` is free-form and copied verbatim by
             # ``build_run_config``; scrub internal-only keys smuggled there.

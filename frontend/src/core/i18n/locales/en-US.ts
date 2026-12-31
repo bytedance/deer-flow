@@ -2316,6 +2316,8 @@ export const enUS: Translations = {
         "The approval could not be submitted. Review your decisions and try again.",
       submitTimeout:
         "The approval submission timed out and was stopped. Review your decisions and try again.",
+      modeNotAllowed:
+        "The selected tool permission mode is no longer allowed. Check Tool permissions, then send again.",
       featureDisabled:
         "Tool approval is now disabled. You can still reject all and finish safely.",
       noPending:

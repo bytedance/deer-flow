@@ -1864,10 +1864,16 @@ class TestArtifactDeltaProjection:
         assert section.startswith(ARTIFACT_RENDER_HEADING)
         assert "`art_00000001`" in section and "`art_00000003`" in section
 
-    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self):
+    @pytest.mark.parametrize("compact", [False, True], ids=["manual-removal", "summarizer"])
+    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self, compact):
         a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
-        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
-        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        model = RecordingFakeModel(responses=[AIMessage(content="ok", id=f"reply-{i}") for i in range(4)])
+        middleware = [DurableContextMiddleware()]
+        if compact:
+            # Trigger on resume, with both stored updates before the cutoff.
+            summary = FakeToolCallingModel(responses=[AIMessage(content="compressed")])
+            middleware.append(DeerFlowSummarizationMiddleware(model=summary, trigger=("messages", 8), keep=("messages", 2), token_counter=len))
+        agent = create_agent(model=model, tools=[], middleware=middleware, state_schema=ThreadState, checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": "artifact-delta-compaction"}}
         agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
         agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
@@ -1875,8 +1881,12 @@ class TestArtifactDeltaProjection:
         ab_update = next(
             message for message in agent.get_state(config).values["messages"] if message.additional_kwargs.get("durable_context_data") and "`art_00000002`" in str(message.content) and "`art_00000003`" not in str(message.content)
         )
-        agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
-        agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+        if not compact:
+            agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
+        result = agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+        if compact:
+            assert result["summary_text"] == "compressed"
+        assert all(message.id != ab_update.id for message in result["messages"])
 
         request = model.received[-1]
         sections = _durable_artifact_sections(request)

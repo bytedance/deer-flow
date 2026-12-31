@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 try:
@@ -1513,20 +1514,35 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             logger.warning(f"Could not determine Lark integration state: {e}")
             return False
 
-    @staticmethod
-    def _lark_broker_active(user_id: str | None = None, *, observed_mode: bool | None = None) -> bool:
+    def _lark_broker_active(self, user_id: str | None = None, *, observed_mode: bool | None = None) -> bool:
         """Whether this user's sandbox should use the lark-cli broker (Pattern B).
 
         True only when the Lark pack is installed AND the remote provisioner
         reports a configured broker image. When true, the provisioner keeps the
         credentials in a sidecar and the sandbox gets only a shim, so the
         Gateway-side credential-mount overlay must not run either.
+
+        The check uses this provider's startup sandbox settings rather than the
+        current global config, so a config hot reload cannot probe an endpoint
+        that the already-created backend is not serving.
         """
-        if not AioSandboxProvider._lark_integration_active(user_id):
+        if not self._lark_integration_active(user_id):
             return False
         from deerflow.integrations.lark_cli import sandbox_lark_broker_active
 
-        return sandbox_lark_broker_active(observed_mode=observed_mode) if observed_mode is not None else sandbox_lark_broker_active()
+        provisioner_url = self._config.get("provisioner_url") or ""
+        provisioner_api_key = self._config.get("provisioner_api_key") or ""
+        if isinstance(self._backend, RemoteSandboxBackend):
+            provisioner_url = provisioner_url or self._backend.provisioner_url
+            provisioner_api_key = provisioner_api_key or self._backend.api_key
+        config = SimpleNamespace(
+            sandbox=SimpleNamespace(
+                use="aio",
+                provisioner_url=provisioner_url,
+                provisioner_api_key=provisioner_api_key,
+            )
+        )
+        return sandbox_lark_broker_active(config, observed_mode=observed_mode) if observed_mode is not None else sandbox_lark_broker_active(config)
 
     def _quarantine_store(self) -> SandboxQuarantine:
         store = getattr(self, "_quarantine", None)
