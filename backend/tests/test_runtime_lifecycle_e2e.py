@@ -911,6 +911,78 @@ def test_static_breakpoint_resumes_with_null_input(isolated_app, checkpoint_mode
         assert "failed to project MCP task state" not in caplog.text
 
 
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+def test_final_response_schema_is_scoped_to_the_completed_root_turn(isolated_app, checkpoint_mode):
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+
+    get_app_config().database.checkpoint_channel_mode = checkpoint_mode
+    result = {"message": "x" * 2200 + "<think>literal</think>"}
+    model = build_single_tool_call_model(tool_name="ask_clarification", tool_args={"question": "Which one?", "clarification_type": "missing_info"}, final_text=json.dumps(result))
+    model.responses.append(AIMessage(content="Unrelated answer"))
+    schema = {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}}
+    with (
+        patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model),
+        patch("deerflow.utils.oneshot_llm.create_chat_model") as extra_model,
+        TestClient(isolated_app) as client,
+    ):
+        token = _register_user(client)
+        headers = {"X-CSRF-Token": token}
+        root = f"/api/threads/{_create_thread(client, token)}"
+        body = _run_body(context={"thinking_enabled": False, "final_response_schema": schema})
+        question = client.post(f"{root}/runs/wait", json=body, headers=headers).raise_for_status().json()
+        assert question["output_status"] == "needs_input" and "structured_response" not in question
+
+        answer = {**body, "input": {"messages": [{"role": "user", "content": "The first."}]}}
+        keyed = {**headers, "Idempotency-Key": "answer"}
+        response = client.post(f"{root}/runs/stream", json=answer, headers=keyed).raise_for_status()
+        assert '"structured_response"' not in response.text and '"final_response_schema"' not in response.text
+        location = response.headers["content-location"]
+        detail = client.get(location).raise_for_status().json()
+        assert detail["status"] == "success" and detail["output_status"] == "ready"
+        assert detail["structured_response"] == result
+        cursor = next(line.removeprefix("id: ") for line in response.text.splitlines() if line.startswith("id: "))
+        replay = client.get(f"{location}/stream", headers={"Last-Event-ID": cursor}).raise_for_status()
+        assert "event: end" in replay.text and '"structured_response"' not in replay.text
+        assert '"final_response_schema"' not in json.dumps(detail["kwargs"])
+        assert all("structured_response" not in item for item in client.get(f"{root}/runs").json())
+
+        later = client.post(f"{root}/runs/wait", json=_run_body(), headers=headers).raise_for_status().json()
+        assert "output_status" not in later and "structured_response" not in later
+        assert later["messages"][-1]["content"] == "Unrelated answer"
+        retry = client.post(f"{root}/runs/wait", json=answer, headers=keyed).raise_for_status().json()
+        assert retry["structured_response"] == result and "messages" not in retry
+        extra_model.assert_not_called()
+
+
+def test_structured_output_survives_gateway_restart(isolated_app):
+    from starlette.testclient import TestClient
+
+    model = FakeToolCallingModel(responses=[AIMessage(content="Created r-42.")])
+    formatted = FakeToolCallingModel(responses=[AIMessage(content='{"id":"r-42"}')])
+    body = _run_body(context={"final_response_schema": {"type": "object", "required": ["id"]}})
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), patch("deerflow.utils.oneshot_llm.create_chat_model", return_value=formatted) as formatter:
+        with TestClient(isolated_app) as client:
+            csrf = _register_user(client)
+            thread = _create_thread(client, csrf)
+            path = f"/api/threads/{thread}/runs"
+            headers = {"X-CSRF-Token": csrf, "Idempotency-Key": "create-resource"}
+            rid = client.post(path, json=body, headers=headers).raise_for_status().json()["run_id"]
+            detail = _wait_for_status(client, thread, rid, "success", timeout=15)
+            assert detail["output_status"] == "ready" and detail["structured_response"] == {"id": "r-42"}
+            cookies = dict(client.cookies)
+        with TestClient(isolated_app) as restarted:
+            restarted.cookies.update(cookies)
+            assert restarted.get(f"{path}/{rid}").raise_for_status().json()["structured_response"] == {"id": "r-42"}
+            retry = restarted.post(f"{path}/wait", json=body, headers=headers).raise_for_status().json()
+            assert retry == {"status": "success", "error": None, "output_status": "ready", "structured_response": {"id": "r-42"}}
+            state = restarted.get(f"/api/threads/{thread}/state").raise_for_status().json()["values"]
+            assert state["messages"][-1]["content"] == "Created r-42."
+            assert "structured_response" not in state
+        formatter.assert_called_once()
+
+
 @pytest.mark.parametrize("route", ["thread", "stateless"])
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
 def test_wait_returns_own_checkpoint_after_next_run(isolated_app, monkeypatch, route, checkpoint_mode):
