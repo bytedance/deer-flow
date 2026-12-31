@@ -9,8 +9,10 @@ import {
   within,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 
 import { MemorySettingsPage } from "@/components/workspace/settings/memory-settings-page";
+import { GatewayApiError } from "@/core/api/errors";
 import { enUS } from "@/core/i18n/locales/en-US";
 import * as api from "@/core/memory/api";
 import type { UserMemory } from "@/core/memory/types";
@@ -160,6 +162,7 @@ test("clicking Confirm posts the fact id and refreshes confirmation status", asy
       confidence: 0.8,
       createdAt: "2026-03-18T00:00:00Z",
       source: "manual",
+      revision: 1,
     },
   ]);
   const after = memory([
@@ -181,9 +184,74 @@ test("clicking Confirm posts the fact id and refreshes confirmation status", asy
   );
 
   await waitFor(() => {
-    expect(api.confirmMemoryFact).toHaveBeenCalledWith("fact_edit");
+    expect(api.confirmMemoryFact).toHaveBeenCalledWith("fact_edit", {
+      expectedRevision: 1,
+      expectedContent: "User prefers tabs",
+    });
   });
   await screen.findByText(/Confirmed/);
   expect(screen.getByText(/Confirmations/)).toBeTruthy();
   expect(screen.getByText("1")).toBeTruthy();
+});
+
+test("a stale confirm refreshes the fact and does not retry the unseen version", async () => {
+  const before = memory([
+    {
+      id: "fact_edit",
+      content: "Use tabs",
+      category: "preference",
+      confidence: 0.8,
+      createdAt: "2026-03-18T00:00:00Z",
+      source: "manual",
+      revision: 1,
+    },
+  ]);
+  const refreshed = memory([
+    {
+      id: "fact_edit",
+      content: "Use spaces",
+      category: "preference",
+      confidence: 0.8,
+      createdAt: "2026-03-18T00:00:00Z",
+      source: "manual",
+      revision: 2,
+    },
+  ]);
+  rs.mocked(api.loadMemory)
+    .mockResolvedValueOnce(before)
+    .mockResolvedValue(refreshed);
+  rs.mocked(api.confirmMemoryFact).mockRejectedValue(
+    new GatewayApiError({
+      message: "Memory changed concurrently; reload and retry.",
+      status: 409,
+      code: null,
+      params: {},
+      rawMessage: "Memory changed concurrently; reload and retry.",
+    }),
+  );
+
+  mount();
+  await screen.findByText("Use tabs");
+
+  fireEvent.click(
+    screen.getByRole("button", { name: enUS.settings.memory.confirmFact }),
+  );
+
+  await waitFor(() => {
+    expect(api.confirmMemoryFact).toHaveBeenCalledTimes(1);
+  });
+  expect(api.confirmMemoryFact).toHaveBeenCalledWith("fact_edit", {
+    expectedRevision: 1,
+    expectedContent: "Use tabs",
+  });
+  await screen.findByText("Use spaces");
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledWith(
+      enUS.settings.memory.confirmFactStale,
+    );
+  });
+  expect(api.confirmMemoryFact).toHaveBeenCalledTimes(1);
+  expect(
+    screen.queryByText(enUS.settings.memory.confirmFactSuccess),
+  ).toBeNull();
 });

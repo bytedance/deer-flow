@@ -4379,6 +4379,20 @@ class TestMemoryManagement:
             mock_mgr.confirm_fact.assert_called_once_with("fact_123", user_id=ANY)
         assert result == data
 
+    def test_confirm_memory_fact_forwards_displayed_identity(self, client):
+        data = {"version": "1.0", "facts": []}
+        mock_mgr = MagicMock()
+        mock_mgr.confirm_fact.return_value = data
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            result = client.confirm_memory_fact("fact_123", expected_revision=1, expected_content="Use tabs")
+            mock_mgr.confirm_fact.assert_called_once_with(
+                "fact_123",
+                user_id=ANY,
+                expected_revision=1,
+                expected_content="Use tabs",
+            )
+        assert result == data
+
     def test_get_memory_config(self, client):
         config = MagicMock()
         config.enabled = True

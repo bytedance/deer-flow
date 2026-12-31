@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { createMarkdownLinkComponent } from "@/components/workspace/messages/markdown-link";
+import { GatewayApiError } from "@/core/api/errors";
 import { useI18n } from "@/core/i18n/hooks";
 import { exportMemory } from "@/core/memory/api";
 import {
@@ -281,6 +282,9 @@ export function MemorySettingsPage() {
   const confirmFactLabel = t.settings.memory.confirmFact ?? "Confirm";
   const confirmFactSuccess =
     t.settings.memory.confirmFactSuccess ?? "Fact confirmed";
+  const confirmFactStale =
+    t.settings.memory.confirmFactStale ??
+    "This fact changed since you last viewed it. Review the updated version before confirming.";
   const addFactLabel = t.settings.memory.addFact;
   const addFactTitle = t.settings.memory.addFactTitle;
   const editFactTitle = t.settings.memory.editFactTitle;
@@ -436,9 +440,22 @@ export function MemorySettingsPage() {
 
   async function handleConfirmFact(fact: MemoryFact) {
     try {
-      await confirmMemoryFact.mutateAsync(fact.id);
+      await confirmMemoryFact.mutateAsync({
+        factId: fact.id,
+        expectedRevision:
+          typeof fact.revision === "number" &&
+          Number.isInteger(fact.revision) &&
+          fact.revision >= 1
+            ? fact.revision
+            : undefined,
+        expectedContent: fact.content,
+      });
       toast.success(confirmFactSuccess);
     } catch (err) {
+      if (err instanceof GatewayApiError && err.status === 409) {
+        toast.error(confirmFactStale);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : String(err));
     }
   }

@@ -70,6 +70,37 @@ def context_query_kwargs(get_context: Callable[..., str], query: str | None) -> 
     return {}
 
 
+def confirm_expectation_kwargs(
+    confirm_fact: Callable[..., Any],
+    *,
+    expected_revision: int | None = None,
+    expected_content: str | None = None,
+) -> dict[str, Any]:
+    """Pass displayed fact identity only when the backend accepts those keywords.
+
+    Older plugins and embedded callers that omit the fields keep the previous
+    ID-only confirm contract. An uninspectable callable is called the old way.
+    """
+    candidates: dict[str, Any] = {}
+    if expected_revision is not None:
+        candidates["expected_revision"] = expected_revision
+    if expected_content is not None:
+        candidates["expected_content"] = expected_content
+    if not candidates:
+        return {}
+    try:
+        parameters = inspect.signature(confirm_fact).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts_var_keyword = any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+    kwargs: dict[str, Any] = {}
+    for name, value in candidates.items():
+        parameter = parameters.get(name)
+        if accepts_var_keyword or (parameter is not None and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)):
+            kwargs[name] = value
+    return kwargs
+
+
 class MemoryCallbacks:
     """Observability hooks for memory backends. Default implementations are
     no-ops; override the ones you need. The pre-LLM-call hook
@@ -555,12 +586,17 @@ class MemoryManager(BaseModel):
         *,
         agent_name: str | None = None,
         user_id: str | None = None,
+        expected_revision: int | None = None,
+        expected_content: str | None = None,
     ) -> dict[str, Any]:
         """Record an explicit human confirmation of one fact.
 
         Implementations stamp ``lastConfirmedAt`` to now and increment
         ``confirmationCount`` (at least 1) while preserving content, category,
-        and confidence. Default: unsupported.
+        and confidence. When ``expected_revision`` or ``expected_content`` is
+        supplied, a mismatch with the stored fact is a conflict and the fact is
+        left unchanged. Omitting both keeps the previous ID-only contract.
+        Default: unsupported.
         """
         raise NotImplementedError(f"confirm_fact not supported by {type(self).__name__}")
 

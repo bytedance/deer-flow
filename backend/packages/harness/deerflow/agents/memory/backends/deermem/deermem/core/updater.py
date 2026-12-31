@@ -70,6 +70,20 @@ def _validate_confidence(confidence: float) -> float:
     return confidence
 
 
+def _matches_displayed_confirmation(
+    fact: dict[str, Any],
+    *,
+    expected_revision: int | None,
+    expected_content: str | None,
+) -> bool:
+    """Return whether ``fact`` is still the version the caller displayed."""
+    if expected_revision is not None and int(fact.get("revision") or 1) != expected_revision:
+        return False
+    if expected_content is not None and fact.get("content") != expected_content:
+        return False
+    return True
+
+
 def _coerce_source_confidence(fact: dict[str, Any]) -> float:
     """Return a stored fact's confidence as a finite float in [0, 1], defaulting to 0.5.
 
@@ -1469,13 +1483,24 @@ class MemoryUpdater:
                 raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during update")
         raise AssertionError("bounded fact update retry did not return or raise")
 
-    def confirm_memory_fact(self, fact_id: str, agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
+    def confirm_memory_fact(
+        self,
+        fact_id: str,
+        agent_name: str | None = None,
+        *,
+        user_id: str | None = None,
+        expected_revision: int | None = None,
+        expected_content: str | None = None,
+    ) -> dict[str, Any]:
         """Stamp ``lastConfirmedAt`` to now and increment ``confirmationCount``.
 
         Preserves content, category, and confidence. A missing fact id raises
         ``KeyError``. Concurrent fact-revision races raise
         ``MemoryFactRevisionConflict`` (HTTP 409 at the Gateway). Re-confirming
         is allowed: each call refreshes the timestamp and increments the count.
+        When ``expected_revision`` or ``expected_content`` is supplied, the stored
+        fact must still match what the caller displayed; a mismatch raises
+        ``MemoryFactRevisionConflict`` and does not write.
         """
         if agent_name is None:
             raise ValueError("agent_name")
@@ -1488,6 +1513,8 @@ class MemoryUpdater:
             original = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
         if original is None:
             raise KeyError(fact_id)
+        if not _matches_displayed_confirmation(original, expected_revision=expected_revision, expected_content=expected_content):
+            raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during confirm")
 
         updated_fact = dict(original)
         updated_fact["lastConfirmedAt"] = utc_now_iso_z()
@@ -1496,6 +1523,7 @@ class MemoryUpdater:
             updated_fact["confirmationCount"] = 1
         else:
             updated_fact["confirmationCount"] = prior_count + 1
+        cas_revision = expected_revision if expected_revision is not None else int(original.get("revision") or 1)
 
         for attempt in range(3):
             revision = int(memory_data.get("revision") or 0)
@@ -1509,7 +1537,7 @@ class MemoryUpdater:
             else:
                 try:
                     self._storage.apply_changes(
-                        {"upserts": [updated_fact], "upsertRevisions": {fact_id: int(original.get("revision") or 1)}},
+                        {"upserts": [updated_fact], "upsertRevisions": {fact_id: cas_revision}},
                         agent_name=agent_name,
                         user_id=user_id,
                         expected_manifest_revision=revision,
@@ -1523,7 +1551,7 @@ class MemoryUpdater:
 
             memory_data = self.reload_memory_data(agent_name, user_id=user_id)
             current = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
-            if current != original:
+            if current is None or current != original or not _matches_displayed_confirmation(current, expected_revision=expected_revision, expected_content=expected_content):
                 raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during confirm")
         raise AssertionError("bounded fact confirm retry did not return or raise")
 

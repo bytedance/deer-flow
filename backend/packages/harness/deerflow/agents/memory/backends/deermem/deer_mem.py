@@ -712,12 +712,16 @@ class DeerMem(MemoryManager):
         *,
         agent_name: str | None = None,
         user_id: str | None = None,
+        expected_revision: int | None = None,
+        expected_content: str | None = None,
     ) -> dict[str, Any]:
         memory_data = _call_backend(
             lambda: self._updater.confirm_memory_fact(
                 fact_id,
                 agent_name=_resolve_agent_name(agent_name),
                 user_id=user_id,
+                expected_revision=expected_revision,
+                expected_content=expected_content,
             )
         )
         return _compat_document(memory_data)

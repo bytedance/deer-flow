@@ -2474,6 +2474,8 @@ export const zhCN: Translations = {
       factDeleteSuccess: "事实已删除",
       confirmFact: "确认",
       confirmFactSuccess: "事实已确认",
+      confirmFactStale:
+        "该事实在你查看之后已被修改。请先查看更新后的内容再确认。",
       factConfirmed: "已确认",
       factConfirmationCount: "确认次数",
       factContentLabel: "内容",

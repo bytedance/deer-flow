@@ -2635,6 +2635,8 @@ export const enUS: Translations = {
       factDeleteSuccess: "Fact deleted",
       confirmFact: "Confirm",
       confirmFactSuccess: "Fact confirmed",
+      confirmFactStale:
+        "This fact changed since you last viewed it. Review the updated version before confirming.",
       factConfirmed: "Confirmed",
       factConfirmationCount: "Confirmations",
       factContentLabel: "Content",

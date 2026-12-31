@@ -892,6 +892,61 @@ def test_confirm_memory_fact_route_maps_conflict_to_409() -> None:
     assert response.json()["detail"] == "Memory changed concurrently; reload and retry."
 
 
+def test_confirm_memory_fact_route_forwards_displayed_identity() -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    mock_mgr = MagicMock()
+    mock_mgr.confirm_fact.return_value = _sample_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "User prefers tabs",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-20T00:00:00Z",
+                "source": "manual",
+                "lastConfirmedAt": "2026-08-13T12:00:00Z",
+                "confirmationCount": 1,
+            }
+        ]
+    )
+    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/memory/facts/fact_edit/confirm",
+                json={"expected_revision": 1, "expected_content": "User prefers tabs"},
+            )
+    assert response.status_code == 200
+    assert mock_mgr.confirm_fact.call_args.kwargs["expected_revision"] == 1
+    assert mock_mgr.confirm_fact.call_args.kwargs["expected_content"] == "User prefers tabs"
+
+
+def test_confirm_memory_fact_route_returns_409_for_stale_displayed_identity(tmp_path) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        created = client.post("/api/memory/facts", json={"content": "Use tabs", "category": "preference", "confidence": 0.8})
+        assert created.status_code == 200
+        fact = created.json()["facts"][0]
+        updated = client.patch(f"/api/memory/facts/{fact['id']}", json={"content": "Use spaces"})
+        assert updated.status_code == 200
+        confirmed = client.post(
+            f"/api/memory/facts/{fact['id']}/confirm",
+            json={"expected_revision": fact["revision"], "expected_content": fact["content"]},
+        )
+        assert confirmed.status_code == 409
+        fetched = client.get("/api/memory")
+    stored = fetched.json()["facts"][0]
+    assert stored["content"] == "Use spaces"
+    assert "confirmationCount" not in stored
+    assert "lastConfirmedAt" not in stored
+
+
 def test_confirm_memory_fact_route_returns_501_for_noop_backend() -> None:
     app = make_authed_test_app()
     app.include_router(memory.router)

@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { GatewayApiError } from "../api/errors";
+
 import {
   clearMemory,
   confirmMemoryFact,
@@ -10,6 +12,7 @@ import {
   updateMemoryFact,
 } from "./api";
 import type {
+  MemoryFactConfirmInput,
   MemoryFactInput,
   MemoryFactPatchInput,
   UserMemory,
@@ -93,10 +96,23 @@ export function useConfirmMemoryFact() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (factId: string) => confirmMemoryFact(factId),
+    mutationFn: ({
+      factId,
+      ...input
+    }: { factId: string } & MemoryFactConfirmInput) =>
+      confirmMemoryFact(factId, input),
+    retry: false,
     onSuccess: async (memory) => {
       await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
       queryClient.setQueryData<UserMemory>(["memory"], memory);
+    },
+    onError: async (error) => {
+      if (error instanceof GatewayApiError && error.status === 409) {
+        await queryClient.invalidateQueries({
+          queryKey: ["memory"],
+          exact: true,
+        });
+      }
     },
   });
 }

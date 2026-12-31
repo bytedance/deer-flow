@@ -1115,6 +1115,69 @@ def test_confirm_memory_fact_raises_for_unknown_id() -> None:
         raise AssertionError("Expected KeyError for missing fact id")
 
 
+def test_confirm_memory_fact_accepts_matching_displayed_identity() -> None:
+    current_memory = _make_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "User prefers tabs",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-18T00:00:00Z",
+                "source": "manual",
+                "revision": 1,
+            },
+        ]
+    )
+    updater = _make_updater(memory=current_memory)
+    with patch(
+        "deerflow.agents.memory.backends.deermem.deermem.core.updater.utc_now_iso_z",
+        return_value="2026-08-13T12:00:00Z",
+    ):
+        result = updater.confirm_memory_fact(
+            fact_id="fact_edit",
+            agent_name="researcher",
+            expected_revision=1,
+            expected_content="User prefers tabs",
+        )
+
+    fact = result["facts"][0]
+    assert fact["content"] == "User prefers tabs"
+    assert fact["lastConfirmedAt"] == "2026-08-13T12:00:00Z"
+    assert fact["confirmationCount"] == 1
+
+
+def test_confirm_memory_fact_rejects_stale_displayed_identity() -> None:
+    current_memory = _make_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "Use spaces",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-18T00:00:00Z",
+                "source": "manual",
+                "revision": 2,
+            },
+        ]
+    )
+    storage = _MemoryStorage(current_memory)
+    updater = _make_updater(storage=storage)
+    with pytest.raises(MemoryFactRevisionConflict, match="changed during confirm"):
+        updater.confirm_memory_fact(
+            fact_id="fact_edit",
+            agent_name="researcher",
+            expected_revision=1,
+            expected_content="Use tabs",
+        )
+
+    stored = storage.memory["facts"][0]
+    assert stored["content"] == "Use spaces"
+    assert "lastConfirmedAt" not in stored
+    assert "confirmationCount" not in stored
+    assert storage.save_calls == []
+
+
 def test_confirm_memory_fact_concurrent_revision_conflicts(tmp_path: Path) -> None:
     config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
     scope = {"user_id": "alice", "agent_name": "researcher"}
@@ -1136,6 +1199,80 @@ def test_confirm_memory_fact_concurrent_revision_conflicts(tmp_path: Path) -> No
         assert peer.reload_memory(**scope) == committed
         assert committed["facts"][0]["confirmationCount"] == 1
         assert committed["facts"][0]["content"] == "User prefers SQLite"
+
+
+def test_confirm_memory_fact_rejects_stale_displayed_revision_after_peer_edit(tmp_path: Path) -> None:
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with (
+        closing(DeerMem(backend_config=config)) as reader,
+        closing(DeerMem(backend_config=config)) as editor,
+    ):
+        _, fact_id = reader.create_fact("Use tabs", **scope)
+        displayed = next(fact for fact in reader.get_memory(**scope)["facts"] if fact["id"] == fact_id)
+        edited = editor.update_fact(fact_id, content="Use spaces", **scope)
+        with pytest.raises(MemoryConflictError) as exc:
+            reader.confirm_fact(
+                fact_id,
+                expected_revision=displayed["revision"],
+                expected_content=displayed["content"],
+                **scope,
+            )
+        assert isinstance(exc.value.__cause__, MemoryFactRevisionConflict)
+        stored = reader.reload_memory(**scope)
+        assert stored["facts"][0]["content"] == "Use spaces"
+        assert stored["facts"][0]["revision"] == edited["facts"][0]["revision"]
+        assert "confirmationCount" not in stored["facts"][0]
+        assert "lastConfirmedAt" not in stored["facts"][0]
+
+
+def test_confirm_memory_fact_rejects_concurrent_edit_of_displayed_revision(tmp_path: Path) -> None:
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with (
+        closing(DeerMem(backend_config=config)) as peer,
+        closing(DeerMem(backend_config={**config, "storage_class": f"{__name__}._PausedFileStorage"})) as writer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        _, fact_id = peer.create_fact("Use tabs", **scope)
+        displayed = next(fact for fact in peer.get_memory(**scope)["facts"] if fact["id"] == fact_id)
+        pending = pool.submit(
+            writer.confirm_fact,
+            fact_id,
+            expected_revision=displayed["revision"],
+            expected_content=displayed["content"],
+            **scope,
+        )
+        try:
+            assert writer._storage.ready.wait(timeout=10)
+            committed = peer.update_fact(fact_id, content="Use spaces", **scope)
+        finally:
+            writer._storage.resume.set()
+        with pytest.raises(MemoryConflictError) as exc:
+            pending.result()
+        assert isinstance(exc.value.__cause__, MemoryFactRevisionConflict)
+        stored = peer.reload_memory(**scope)
+        assert stored["facts"][0]["content"] == "Use spaces"
+        assert stored["facts"][0]["revision"] == committed["facts"][0]["revision"]
+        assert "confirmationCount" not in stored["facts"][0]
+        assert "lastConfirmedAt" not in stored["facts"][0]
+
+
+def test_confirm_memory_fact_matching_displayed_identity_on_live_storage(tmp_path: Path) -> None:
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with closing(DeerMem(backend_config=config)) as manager:
+        _, fact_id = manager.create_fact("Use tabs", **scope)
+        displayed = next(fact for fact in manager.get_memory(**scope)["facts"] if fact["id"] == fact_id)
+        confirmed = manager.confirm_fact(
+            fact_id,
+            expected_revision=displayed["revision"],
+            expected_content=displayed["content"],
+            **scope,
+        )
+    assert confirmed["facts"][0]["content"] == "Use tabs"
+    assert confirmed["facts"][0]["confirmationCount"] == 1
+    assert confirmed["facts"][0]["lastConfirmedAt"]
 
 
 def test_update_memory_fact_rejects_invalid_confidence() -> None:

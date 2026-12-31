@@ -27,7 +27,7 @@ from deerflow.agents.memory import (
     memory_read_failures_are_fatal,
     reset_memory_manager,
 )
-from deerflow.agents.memory.manager import MemoryCallbacks
+from deerflow.agents.memory.manager import MemoryCallbacks, confirm_expectation_kwargs
 from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
 
 
@@ -110,6 +110,18 @@ def test_minimal_backend_onboards_via_factory_with_only_add_get_context():
         manager.update_fact("x", user_id="u")
     with pytest.raises(NotImplementedError):
         manager.confirm_fact("x", user_id="u")
+
+
+def test_confirm_expectation_kwargs_omits_fields_for_legacy_signatures() -> None:
+    def legacy_confirm(fact_id: str, *, user_id: str) -> dict:
+        return {}
+
+    assert confirm_expectation_kwargs(legacy_confirm, expected_revision=1, expected_content="Use tabs") == {}
+    assert confirm_expectation_kwargs(MemoryManager.confirm_fact, expected_revision=1, expected_content="Use tabs") == {
+        "expected_revision": 1,
+        "expected_content": "Use tabs",
+    }
+    assert confirm_expectation_kwargs(MemoryManager.confirm_fact) == {}
 
 
 def test_tier1_abstract_enforcement():

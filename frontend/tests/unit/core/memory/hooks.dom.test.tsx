@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
+import { GatewayApiError } from "@/core/api/errors";
 import * as api from "@/core/memory/api";
 import {
   useClearMemory,
@@ -151,7 +152,10 @@ for (const { action, contents } of cases) {
           });
           break;
         case "confirm":
-          await result.current.confirm.mutateAsync("old fact");
+          await result.current.confirm.mutateAsync({
+            factId: "old fact",
+            expectedContent: "old fact",
+          });
           break;
       }
     });
@@ -210,4 +214,57 @@ test("a failed clear preserves the cache and allows an in-flight read to finish"
     delayedRead.resolve(refreshed);
   });
   await waitFor(() => expect(result.current.query.memory).toEqual(refreshed));
+});
+
+test("a stale confirm refreshes memory and does not retry confirmation", async () => {
+  const before = memory(["Use tabs"], 1);
+  before.facts[0]!.revision = 1;
+  const refreshed = memory(["Use spaces"], 2);
+  refreshed.facts[0]!.revision = 2;
+  rs.mocked(api.loadMemory)
+    .mockResolvedValueOnce(before)
+    .mockResolvedValueOnce(refreshed);
+  rs.mocked(api.confirmMemoryFact).mockRejectedValue(
+    new GatewayApiError({
+      message: "Memory changed concurrently; reload and retry.",
+      status: 409,
+      code: null,
+      params: {},
+      rawMessage: "Memory changed concurrently; reload and retry.",
+    }),
+  );
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: Infinity },
+      mutations: { retry: false, gcTime: Infinity },
+    },
+  });
+  clients.push(client);
+  function wrapper({ children }: { children: ReactNode }) {
+    return (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+  }
+  const { result } = renderHook(
+    () => ({ query: useMemory(), confirm: useConfirmMemoryFact() }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.query.memory).toEqual(before));
+
+  await act(async () => {
+    await expect(
+      result.current.confirm.mutateAsync({
+        factId: "Use tabs",
+        expectedRevision: 1,
+        expectedContent: "Use tabs",
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  await waitFor(() => expect(result.current.query.memory).toEqual(refreshed));
+  expect(api.confirmMemoryFact).toHaveBeenCalledTimes(1);
+  expect(api.confirmMemoryFact).toHaveBeenCalledWith("Use tabs", {
+    expectedRevision: 1,
+    expectedContent: "Use tabs",
+  });
 });
