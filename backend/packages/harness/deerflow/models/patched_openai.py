@@ -398,10 +398,8 @@ def _sanitize_chunk_for_super(
             has_indexed_func_payload = has_func_dict and (raw_func.get("name") is not None or raw_func.get("arguments") is not None)
             has_unindexed_func_payload = has_func_dict and (_as_non_empty_str(raw_func.get("name")) is not None or _as_non_empty_str(raw_func.get("arguments")) is not None)
 
-            is_metadata_for_unique_unindexed = (
-                has_index and has_id and not has_unindexed_func_payload and stream_state is not None and call_id not in stream_state.indexed_slots_by_id and stream_state.unindexed_call_counts.get(call_id, 0) == 1
-            )
-            should_forward = False if is_metadata_for_unique_unindexed else ((has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload)
+            is_metadata_for_unindexed = has_index and has_id and not has_unindexed_func_payload and stream_state is not None and call_id not in stream_state.indexed_slots_by_id and stream_state.unindexed_call_counts.get(call_id, 0) > 0
+            should_forward = False if is_metadata_for_unindexed else ((has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload)
             if not should_forward:
                 # Pure signature/metadata-only delta (including unindexed or
                 # post-unindexed id+signature updates with no function payload):
@@ -755,12 +753,12 @@ def sync_openai_tool_signature_metadata(
             rec_idx = None
         if rec_idx is None:
             rec_idx = next(
-                (idx for idx, rec in enumerate(records) if idx not in used_records and _compatible(rec, r_tc) and _args_match(rec, r_tc)),
+                (idx for idx, rec in enumerate(records) if idx not in used_records and idx not in used_rec_for_orig and _compatible(rec, r_tc) and _args_match(rec, r_tc)),
                 None,
             )
         if rec_idx is None:
             rec_idx = next(
-                (idx for idx, rec in enumerate(records) if idx not in used_records and _compatible(rec, r_tc)),
+                (idx for idx, rec in enumerate(records) if idx not in used_records and idx not in used_rec_for_orig and _compatible(rec, r_tc)),
                 None,
             )
 
@@ -867,9 +865,18 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
             matched_idx = name_filtered[0]
         elif len(name_filtered) > 1:
             if p_args is not _UNPARSED_ARGS:
-                args_filtered = [idx for idx in name_filtered if records[idx].args_text is not None and _safe_equal(_canonical_args(records[idx].args_text), p_args)]
+                # Records with no captured args text (empty/None arguments on the
+                # wire) serialize as `{}`, so compare them as an empty object.
+                args_filtered = [idx for idx in name_filtered if _safe_equal({} if records[idx].args_text is None else _canonical_args(records[idx].args_text), p_args)]
                 if args_filtered:
                     matched_idx = args_filtered[0]
+                else:
+                    # Keep valid JSON-object calls apart from malformed raw
+                    # arguments when both share the same id and name.
+                    is_object_args = isinstance(p_args, dict)
+                    kind_filtered = [idx for idx in name_filtered if _is_valid_json_object_args(records[idx].args_text) == is_object_args]
+                    if kind_filtered:
+                        matched_idx = kind_filtered[0]
             if matched_idx is None:
                 matched_idx = name_filtered[0]
 
