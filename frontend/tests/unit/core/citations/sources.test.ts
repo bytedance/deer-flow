@@ -100,6 +100,33 @@ describe("extractCitationSources", () => {
     });
   });
 
+  it("keeps sources whose titles contain brackets", () => {
+    const markdown = [
+      "Transformers [citation:[1706.03762] Attention Is All You Need](https://arxiv.org/abs/1706.03762).",
+      "Escaped [citation:\\[2005.14165\\] Language Models](https://arxiv.org/abs/2005.14165).",
+      "Trailing [citation:Release Notes [PDF]](https://example.com/notes.pdf).",
+    ].join("\n");
+
+    expect(
+      extractCitationSources(markdown).map(({ title, url }) => [title, url]),
+    ).toEqual([
+      [
+        "[1706.03762] Attention Is All You Need",
+        "https://arxiv.org/abs/1706.03762",
+      ],
+      ["[2005.14165] Language Models", "https://arxiv.org/abs/2005.14165"],
+      ["Release Notes [PDF]", "https://example.com/notes.pdf"],
+    ]);
+  });
+
+  it("ignores a citation label that contains another link", () => {
+    // Links cannot nest, so only the inner one renders and there is no badge.
+    const markdown =
+      "[citation:See [paper](https://example.com/paper)](https://example.com/a)";
+
+    expect(extractCitationSources(markdown)).toEqual([]);
+  });
+
   it("ignores citations inside inline code spans", () => {
     const markdown =
       "Example: `[citation:X](https://x.com/inline)` then real [citation:Real](https://example.com/real).";

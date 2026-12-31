@@ -124,11 +124,13 @@ export function readKnowledgeSources(
 
 // Uses a non-consuming lookbehind (?<!!) to skip image links (![citation:…])
 // without eating the boundary char, so back-to-back citations both match. The
-// URL sub-pattern consumes either non-paren chars or a balanced (…) group, so
-// disambiguation URLs like .../Foo_(a)_(b) survive rather than truncating at
-// the first inner paren.
+// title may hold escaped brackets or a balanced […] group, as in arXiv page
+// titles ("[1706.03762] Attention Is All You Need"), but not a nested link:
+// Markdown then renders only the inner one. The URL sub-pattern consumes either
+// non-paren chars or a balanced (…) group, so disambiguation URLs like
+// .../Foo_(a)_(b) survive rather than truncating at the first inner paren.
 const CITATION_LINK_RE =
-  /(?<!!)\[citation:\s*([^\]]+?)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/gi;
+  /(?<!!)\[citation:\s*((?:\\.|\[(?:\\.|[^[\]\\])*\](?!\()|[^[\]\\])+?)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/gi;
 
 const GENERIC_CITATION_TITLES = new Set(["source", "来源"]);
 
@@ -216,7 +218,10 @@ export function formatCitationMarkdownReference(
 }
 
 function normalizeTitle(title: string, domain: string): string {
-  const compact = title.replace(/\s+/g, " ").trim();
+  const compact = title
+    .replace(/\\([\\[\]])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!compact || GENERIC_CITATION_TITLES.has(compact.toLowerCase())) {
     return domain;
   }
