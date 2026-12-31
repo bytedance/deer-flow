@@ -669,6 +669,10 @@ For example, a resource-creation caller could require an ID on success.
 Use a Draft 2020-12 schema with an explicit root `"type": "object"` and no
 references. The shared validator reserves `$ref`, `$dynamicRef` and
 `$recursiveRef` throughout the schema, including property names.
+The validator treats `format` as an annotation only. For example, a string
+can pass `"format": "email"` even if it lacks an `@`. Use `pattern` to
+enforce a specific rule or validate the address in your application.
+
 The canonical schema and answer each have a 64 KiB UTF-8 limit
 and a nesting limit of 32. Invalid schemas, including explicit null, return
 422 before execution. Temporary validator unavailability returns 503.

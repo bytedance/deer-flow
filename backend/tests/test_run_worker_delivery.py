@@ -112,6 +112,15 @@ def test_final_response_skips_unfinished_or_unowned_answers():
 
 
 @pytest.mark.anyio
+async def test_final_response_treats_format_as_annotation_only():
+    schema = await structured_output.validate_final_response_schema({"type": "object", "properties": {"contact": {"type": "string", "format": "email"}}})
+    output = await structured_output.format_final_response(schema, '{"contact":"no-at-sign"}', app_config=None, model_name=None, thread_id="t", journal=None)
+    assert output == {"output_status": "ready", "structured_response": {"contact": "no-at-sign"}}
+    wrong_type = await structured_output.format_final_response(schema, '{"contact":42}', app_config=None, model_name=None, thread_id="t", journal=None)
+    assert wrong_type == {"output_status": "invalid"}
+
+
+@pytest.mark.anyio
 async def test_concurrent_final_responses_wait_for_validation_capacity():
     schema = await structured_output.validate_final_response_schema({"type": "object", "required": ["id"]})
     calls = [structured_output.format_final_response(schema, '{"id":42}', app_config=None, model_name=None, thread_id=str(i), journal=None) for i in range(5)]
