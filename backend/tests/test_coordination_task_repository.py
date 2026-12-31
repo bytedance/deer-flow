@@ -31,8 +31,10 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0071_scheduled_traceparent"
-GROUP_SHARING_REVISION = "0070_group_shared_agents"
+HEAD = "0073_scheduled_traceparent"
+SCHEDULED_CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
+BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
+GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 BATCH_RECOVERY_REVISION = "0069_batch_recovery"
 COORDINATION_REVISION = "0068_coordination_parent_thread"
 
@@ -89,29 +91,30 @@ async def _finish(repo, task, *, covered_input_seq=None, outcome=TaskStatus.SUCC
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, "worker-error"])
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_channel_completion_obeys_preference_at_settlement(repo, outcome, enabled):
+async def test_channel_completion_obeys_preference_at_settlement(repo, outcome):
     workers = CoordinationWorkerRepository(repo._sessions)
     preferences = ImNotificationPreferencesRepository(repo._sessions)
-    task = await workers.create("alice", request_id="feishu", objective="Review", coordinator=True, channel_origin=_FEISHU_ORIGIN)
-    task_id = task["id"]
-    await preferences.patch("alice", {"feishu": enabled})
-    if outcome == "worker-error":
-        _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
-        assert await workers.settle("alice", task_id, execution["id"], None, "error", [])
-        outcome = TaskStatus.FAILED
-    elif outcome == TaskStatus.CANCELLED:
-        cancelling = await workers.request_cancel("alice", task_id, expected_revision=task["revision"])
-        await workers.confirm_cancel("alice", task_id, execution_epoch=cancelling["execution_epoch"])
-    else:
-        running = await workers.start("alice", task_id, expected_revision=task["revision"])
-        await _finish(workers, running, outcome=outcome)
-    await preferences.patch("alice", {"feishu": True})
+    expected = TaskStatus.FAILED if outcome == "worker-error" else outcome
+    # Opted out first: enabling notifications later must not announce that task.
+    for enabled in (False, True):
+        task = await workers.create("alice", request_id=f"feishu-{enabled}", objective="Review", coordinator=True, channel_origin=_FEISHU_ORIGIN)
+        task_id = task["id"]
+        await preferences.patch("alice", {"feishu": enabled})
+        if outcome == "worker-error":
+            _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
+            assert await workers.settle("alice", task_id, execution["id"], None, "error", [])
+        elif outcome == TaskStatus.CANCELLED:
+            cancelling = await workers.request_cancel("alice", task_id, expected_revision=task["revision"])
+            await workers.confirm_cancel("alice", task_id, execution_epoch=cancelling["execution_epoch"])
+        else:
+            running = await workers.start("alice", task_id, expected_revision=task["revision"])
+            await _finish(workers, running, outcome=outcome)
+        await preferences.patch("alice", {"feishu": True})
 
-    assert (await workers.get("alice", task_id))["status"] == outcome
-    async with repo._sessions() as session:
-        rows = (await session.scalars(select(NotificationDeliveryRow))).all()
-    assert [(row.source_key, row.event, row.status) for row in rows] == ([(task_id, outcome, "pending")] if enabled else [])
+        assert (await workers.get("alice", task_id))["status"] == expected
+        async with repo._sessions() as session:
+            rows = (await session.scalars(select(NotificationDeliveryRow))).all()
+        assert [(row.source_key, row.event, row.status) for row in rows] == ([(task_id, expected, "pending")] if enabled else [])
 
 
 @pytest.mark.asyncio
@@ -398,8 +401,10 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == GROUP_SHARING_REVISION
-    assert script.get_revision(GROUP_SHARING_REVISION).down_revision == BATCH_RECOVERY_REVISION
+    assert script.get_revision(HEAD).down_revision == SCHEDULED_CRON_CURSOR_REVISION
+    assert script.get_revision(SCHEDULED_CRON_CURSOR_REVISION).down_revision == BATCH_CLAIM_ORDER_REVISION
+    assert script.get_revision(BATCH_CLAIM_ORDER_REVISION).down_revision == GROUP_SHARED_AGENTS_REVISION
+    assert script.get_revision(GROUP_SHARED_AGENTS_REVISION).down_revision == BATCH_RECOVERY_REVISION
     assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_REVISION
     assert script.get_revision(COORDINATION_REVISION).down_revision == provider_backoff_revision
     assert script.get_revision(provider_backoff_revision).down_revision == task_list_index_revision

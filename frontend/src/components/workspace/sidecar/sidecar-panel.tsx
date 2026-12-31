@@ -99,6 +99,7 @@ import {
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
+import { isAbortError } from "../input-box-helpers";
 import { MessageList, MESSAGE_LIST_DEFAULT_PADDING_BOTTOM } from "../messages";
 import { useThread as useParentThread } from "../messages/context";
 import { ModeHoverGuide } from "../mode-hover-guide";
@@ -333,6 +334,9 @@ export function SidecarPanel({ className }: { className?: string }) {
         return sidecar.sidecarThreadId;
       }
       const restoredThreadId = await sidecar.restoreSidecarThread();
+      if (restoredThreadId === undefined) {
+        throw new DOMException("The parent chat was left.", "AbortError");
+      }
       if (restoredThreadId) {
         return restoredThreadId;
       }
@@ -528,9 +532,11 @@ export function SidecarPanel({ className }: { className?: string }) {
           onSent,
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : t.sidecar.sendFailed,
-        );
+        if (!isAbortError(error)) {
+          toast.error(
+            error instanceof Error ? error.message : t.sidecar.sendFailed,
+          );
+        }
         // Reject so PromptInput keeps the draft and attachments for a retry.
         throw error;
       }

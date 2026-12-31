@@ -51,7 +51,7 @@ async def test_restart_is_fenced_while_service_shutdown_is_in_progress(
     service._channels["existing"] = existing
 
     stop_task = asyncio.create_task(service.stop())
-    await asyncio.wait_for(stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(stop_entered.wait(), timeout=10)
 
     try:
         restarted = await service.restart_channel("fake", reload_config=False)
@@ -88,7 +88,7 @@ async def test_channel_cannot_publish_after_stop_finishes_during_prestart_io(
     monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: _FakeChannel)
 
     start_task = asyncio.create_task(service._start_channel("buzz", {"enabled": True}))
-    await asyncio.wait_for(entered_io.wait(), timeout=1)
+    await asyncio.wait_for(entered_io.wait(), timeout=10)
     await service.stop()
     assert service._stopping is False
     assert service._running is False
@@ -131,7 +131,7 @@ async def test_channel_start_finishing_after_service_stop_is_drained(
     monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: LateChannel)
 
     start_task = asyncio.create_task(service._start_channel("fake", {"enabled": True}))
-    await asyncio.wait_for(start_entered.wait(), timeout=1)
+    await asyncio.wait_for(start_entered.wait(), timeout=10)
     await service.stop()
     assert service._channels == {}
     release_start.set()

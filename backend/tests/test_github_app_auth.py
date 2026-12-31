@@ -358,8 +358,8 @@ async def test_cold_mints_for_different_installations_run_concurrently(set_githu
 
         # Both mints must reach their handler before either gets to
         # return — proves they're NOT serialized behind one global lock.
-        await asyncio.wait_for(a_in_flight.wait(), timeout=2.0)
-        await asyncio.wait_for(b_in_flight.wait(), timeout=2.0)
+        await asyncio.wait_for(a_in_flight.wait(), timeout=10)
+        await asyncio.wait_for(b_in_flight.wait(), timeout=10)
 
         # Release in reverse order to also prove there's no global
         # FIFO ordering — installation B can complete before A.

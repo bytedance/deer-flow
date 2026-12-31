@@ -4515,3 +4515,124 @@ class TestPrewarmIntegration:
             await release_sandbox_execution_lease_async(context)
             reset_sandbox_provider()
             provider.shutdown()
+
+
+def test_vefaas_config_warns_about_unknown_top_level_fields_once_when_bound(tmp_path, monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    app_cfg = _make_app_config(tmp_path, sandbox_overrides={"unexpected_top_field": True})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: app_cfg)
+    provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+    try:
+        with caplog.at_level("WARNING"):
+            bind_sandbox_config(app_cfg.sandbox)
+        assert sum("unexpected_top_field" in record.getMessage() for record in caplog.records) == 1
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" not in caplog.text
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_vefaas_config_warns_about_unknown_top_level_fields_when_unbound(tmp_path, monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    reset_sandbox_provider()
+    app_cfg = _make_app_config(tmp_path, sandbox_overrides={"unexpected_top_field": True})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: app_cfg)
+    provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+    try:
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "unexpected_top_field" in caplog.text
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_vefaas_config_warns_for_different_same_provider_config_than_bound(tmp_path, monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    validated_app_cfg = _make_app_config(tmp_path)
+    typo_app_cfg = _make_app_config(tmp_path, sandbox_overrides={"unexpected_top_field": True})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: typo_app_cfg)
+    provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+    try:
+        bind_sandbox_config(validated_app_cfg.sandbox)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "unexpected_top_field" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_vefaas_config_warns_when_another_provider_is_bound(tmp_path, monkeypatch, caplog):
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    app_cfg = _make_app_config(tmp_path, sandbox_overrides={"unexpected_top_field": True})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: app_cfg)
+    provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "unexpected_top_field" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_vefaas_unbound_cold_start_warns_about_unknown_fields_once(tmp_path, monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+
+    app_cfg = _make_app_config(tmp_path, sandbox_overrides={"unexpected_top_field": True})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: app_cfg)
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_cfg)
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert sum("unexpected_top_field" in record.getMessage() for record in caplog.records) == 1
+        assert "VeFaaSSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_vefaas_config_warns_about_nested_unknown_fields_with_or_without_binding(tmp_path, monkeypatch, caplog, bound):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    app_cfg = _make_app_config(tmp_path, sandbox_overrides={"vefaas": {"unknown_nested_field": True}})
+    monkeypatch.setattr(provider_mod, "get_app_config", lambda: app_cfg)
+    provider = VeFaaSSandboxProvider.__new__(VeFaaSSandboxProvider)
+    try:
+        with caplog.at_level("WARNING"):
+            if bound:
+                bind_sandbox_config(app_cfg.sandbox)
+            caplog.clear()
+            provider._load_config()
+        assert "VeFaaSSandboxProvider: unknown sandbox.vefaas config fields" in caplog.text
+        assert "unknown_nested_field" in caplog.text
+    finally:
+        reset_sandbox_provider()

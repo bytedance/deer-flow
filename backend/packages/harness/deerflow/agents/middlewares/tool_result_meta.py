@@ -17,6 +17,8 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform, read_tool_transforms
 from deerflow.utils.bash_exit import BASH_TOOL_NAMES, bash_exit_status
 
+APPROVED_ARGS_KEY = "deerflow_approval_edit"
+EDIT_DETAIL_BYTES = 1024
 TOOL_META_KEY = "deerflow_tool_meta"
 PROGRESS_GUARD_ERROR_TYPE = "blocked_by_progress_guard"
 
@@ -51,32 +53,50 @@ class _ModelToolResultText(str):
     """Request-local encoding marker; copied or persisted text is never trusted."""
 
 
-def tool_result_for_model(message: ToolMessage) -> ToolMessage:
-    """Expose reported execution status separately from textual result data.
+def approval_notice(kwargs: dict, *, redact: bool = False) -> str | None:
+    edit = kwargs.get(APPROVED_ARGS_KEY)
+    if not isinstance(edit, dict) or not isinstance(edit.get("changes"), list) or not isinstance(edit.get("omitted"), bool):
+        return None
+    notice = "The recorded call is the agent's original proposal. A reviewer changed the arguments before submission."
+    if not redact and edit["changes"]:
+        details = json.dumps(edit["changes"], ensure_ascii=False, separators=(",", ":"))
+        notice += f" Approved changes: {details}"
+        if not edit["omitted"]:
+            return notice
+    return notice + " Some or all approved values are omitted."
 
-    Provider serializers drop additional_kwargs (and often ToolMessage.status).
-    Project only validated status/source fields, never arbitrary metadata or
-    artifacts. Keep the original message for checkpoints, UI and receipt hashes.
-    Legacy content-analysis stamps and native multimodal blocks pass through.
-    """
-    if not isinstance(message.content, str) or isinstance(message.content, _ModelToolResultText):
+
+def tool_result_for_model(message: ToolMessage, *, redact: bool = False) -> ToolMessage:
+    """Keep raw output in state. Show an approval edit even for errors without a structured status."""
+    if isinstance(message.content, _ModelToolResultText):
         return message
-    meta = (message.additional_kwargs or {}).get(TOOL_META_KEY)
-    if not isinstance(meta, dict):
+    kwargs = dict(message.additional_kwargs or {})
+    notice = approval_notice(kwargs, redact=redact)
+    kwargs.pop(APPROVED_ARGS_KEY, None)
+    if isinstance(message.content, list):
+        if not notice:
+            return message
+        block = {"type": "text", "text": notice}
+        append_tool_transform(kwargs, "structured_tool_result", by="ToolErrorHandlingMiddleware")
+        return message.model_copy(update={"content": [block, *message.content], "additional_kwargs": kwargs})
+    meta = kwargs.get(TOOL_META_KEY)
+    status = meta.get("status") if isinstance(meta, dict) else None
+    source = meta.get("source") if isinstance(meta, dict) else None
+    envelope: dict[str, object] = {"reviewer_edit": notice} if notice else {}
+    if isinstance(status, str) and status in get_args(ToolResultStatus) and isinstance(source, str) and source in {"tool_return", "exception", "progress_middleware"}:
+        envelope[TOOL_META_KEY] = {"status": status, "source": source}
+    elif not notice:
         return message
-    status, source = meta.get("status"), meta.get("source")
-    if not isinstance(status, str) or status not in get_args(ToolResultStatus):
-        return message
-    if not isinstance(source, str) or source not in {"tool_return", "exception", "progress_middleware"}:
-        return message
-    envelope = {TOOL_META_KEY: {"status": status, "source": source}, "content": message.content}
+    elif message.status == "error":
+        # Chat Completions omits ToolMessage.status from the wire payload.
+        envelope["status"] = "error"
+    envelope["content"] = message.content
     # A successful invocation can subsequently have its visible text shortened
     # by a budget wrapper. Expose that fact separately from execution status.
     transforms = [entry["kind"] for entry in read_tool_transforms(message) if entry["kind"] in {"truncated", "externalized"}]
     if transforms:
         envelope["content_transforms"] = list(dict.fromkeys(transforms))
     content = _ModelToolResultText(json.dumps(envelope, ensure_ascii=False))
-    kwargs = dict(message.additional_kwargs or {})
     append_tool_transform(kwargs, "structured_tool_result", by="ToolErrorHandlingMiddleware")
     return message.model_copy(update={"content": content, "additional_kwargs": kwargs})
 

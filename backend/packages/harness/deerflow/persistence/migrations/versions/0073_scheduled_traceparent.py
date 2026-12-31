@@ -2,8 +2,8 @@
 
 import sqlalchemy as sa
 
-revision = "0071_scheduled_traceparent"
-down_revision = "0070_group_shared_agents"
+revision = "0073_scheduled_traceparent"
+down_revision = "0072_scheduled_cron_cursor"
 branch_labels = None
 depends_on = None
 

@@ -390,9 +390,9 @@ async def _drift_engine(tmp_path: Path, backend: str):
 
 @asyncio_test
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, backend):
+async def test_scheduled_task_delegation_and_cron_cursor_upgrade_retry_and_downgrade(tmp_path, backend):
     previous = "0062_mcp_agent_grants"
-    revision = "0063_scheduled_task_subagents"
+    revision = "0072_scheduled_cron_cursor"
     engine, schema = await _drift_engine(tmp_path, backend)
     try:
         cfg = _get_alembic_config(engine, postgres_schema=schema or None)
@@ -412,6 +412,8 @@ async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, b
         task = await repo.get("existing", user_id="owner")
         assert task["subagent_enabled"] is False
         assert task["run_count"] == 4
+        assert "cron_cursor_local" not in task
+        assert (await repo.get_internal("existing"))["cron_cursor_local"] is None
 
         await repo.update("existing", user_id="owner", updates={"subagent_enabled": True})
         await asyncio.to_thread(command.stamp, cfg, previous)
@@ -421,7 +423,7 @@ async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, b
         await asyncio.to_thread(command.downgrade, cfg, previous)
         async with engine.connect() as conn:
             columns = await conn.run_sync(lambda sync: sa.inspect(sync).get_columns("scheduled_tasks"))
-            assert "subagent_enabled" not in {column["name"] for column in columns}
+            assert {"subagent_enabled", "cron_cursor_local"}.isdisjoint(column["name"] for column in columns)
             row = (await conn.execute(sa.text("SELECT title, run_count FROM scheduled_tasks WHERE id = 'existing'"))).one()
             assert row == ("Report", 4)
 
@@ -429,6 +431,50 @@ async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, b
         task = await repo.get("existing", user_id="owner")
         assert task["subagent_enabled"] is False
         assert task["run_count"] == 4
+    finally:
+        try:
+            if schema:
+                async with engine.begin() as conn:
+                    await conn.execute(sa.text(f'DROP SCHEMA "{schema}" CASCADE'))
+        finally:
+            await engine.dispose()
+
+
+@asyncio_test
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_scheduled_traceparent_migration_chains_after_cron_cursor(tmp_path, backend):
+    previous = "0072_scheduled_cron_cursor"
+    revision = "0073_scheduled_traceparent"
+    engine, schema = await _drift_engine(tmp_path, backend)
+    try:
+        cfg = _get_alembic_config(engine, postgres_schema=schema or None)
+
+        async def columns(table):
+            async with engine.connect() as conn:
+                return await conn.run_sync(lambda sync: {entry["name"]: entry for entry in sa.inspect(sync).get_columns(table)})
+
+        await asyncio.to_thread(command.upgrade, cfg, previous)
+        prior_runs = await columns("scheduled_task_runs")
+        prior_tasks = await columns("scheduled_tasks")
+        assert "traceparent" not in prior_runs
+        assert "cron_cursor_local" in prior_tasks
+
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        new_runs = await columns("scheduled_task_runs")
+        assert set(new_runs) == set(prior_runs) | {"traceparent"}
+        assert new_runs["traceparent"]["nullable"] is True
+        assert new_runs["traceparent"]["default"] is None
+        assert set(await columns("scheduled_tasks")) == set(prior_tasks)
+
+        # The same upgrade can be retried after DDL but before the version stamp.
+        await asyncio.to_thread(command.stamp, cfg, previous)
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        assert set(await columns("scheduled_task_runs")) == set(new_runs)
+        await asyncio.to_thread(command.downgrade, cfg, previous)
+        assert set(await columns("scheduled_task_runs")) == set(prior_runs)
+        assert set(await columns("scheduled_tasks")) == set(prior_tasks)
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        assert "traceparent" in await columns("scheduled_task_runs")
     finally:
         try:
             if schema:

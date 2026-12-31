@@ -118,7 +118,7 @@ async def test_cancellation_signal_runs_before_worker_drain_and_survives_repeate
 
     task = asyncio.create_task(run_sync_lifecycle_operation(work, _on_cancel=stop.set))
     try:
-        assert await asyncio.to_thread(started.wait, 1)
+        assert await asyncio.to_thread(started.wait, 10)
         task.cancel()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

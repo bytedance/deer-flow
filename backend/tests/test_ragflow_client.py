@@ -232,10 +232,11 @@ async def test_retrieve_sends_nonempty_document_filter_and_rejects_empty_filter(
 
 
 @pytest.mark.anyio
-async def test_nonzero_api_code_is_normalized_and_redacts_api_key() -> None:
+@pytest.mark.parametrize("status", [200, 401, 503])
+async def test_nonzero_api_code_is_normalized_and_redacts_api_key(status: int) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            200,
+            status,
             json={"code": 102, "message": "invalid credential ragflow-secret"},
         )
 
@@ -249,15 +250,17 @@ async def test_nonzero_api_code_is_normalized_and_redacts_api_key() -> None:
         await client.list_datasets(dataset_id="dataset-1")
 
     assert exc_info.value.code == 102
+    assert exc_info.value.status_code == (status if status >= 400 else None)
     assert "invalid credential" in str(exc_info.value)
     assert "ragflow-secret" not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
 
 
 @pytest.mark.anyio
-async def test_timeout_is_english_and_does_not_leak_api_key(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("error_type", [httpx.ReadTimeout, httpx.ConnectError])
+async def test_connection_failure_is_english_and_does_not_leak_api_key(caplog: pytest.LogCaptureFixture, error_type: type[httpx.RequestError]) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("timed out with ragflow-secret", request=request)
+        raise error_type("failed with ragflow-secret", request=request)
 
     client = RAGFlowClient(
         base_url="http://ragflow.test",
@@ -269,15 +272,18 @@ async def test_timeout_is_english_and_does_not_leak_api_key(caplog: pytest.LogCa
     with pytest.raises(RAGFlowConnectionError) as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
 
-    assert str(exc_info.value) == "RAGFlow request timed out after 2 seconds."
+    assert exc_info.value.status_code is None
+    expected = "RAGFlow request timed out after 2 seconds." if error_type is httpx.ReadTimeout else "ConnectError: failed with [REDACTED]"
+    assert str(exc_info.value) == expected
     assert "ragflow-secret" not in str(exc_info.value)
     assert "ragflow-secret" not in caplog.text
 
 
 @pytest.mark.anyio
-async def test_http_error_body_cannot_echo_api_key() -> None:
+@pytest.mark.parametrize("status", [401, 503])
+async def test_http_error_body_cannot_echo_api_key(status: int) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, text="unauthorized: ragflow-secret")
+        return httpx.Response(status, text="unauthorized: ragflow-secret")
 
     client = RAGFlowClient(
         base_url="http://ragflow.test",
@@ -288,7 +294,8 @@ async def test_http_error_body_cannot_echo_api_key() -> None:
     with pytest.raises(RAGFlowProtocolError) as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
 
-    assert str(exc_info.value) == "RAGFlow request failed (HTTP 401)."
+    assert exc_info.value.status_code == status
+    assert str(exc_info.value) == f"RAGFlow request failed (HTTP {status})."
     assert "ragflow-secret" not in str(exc_info.value)
 
 
@@ -303,8 +310,9 @@ async def test_invalid_json_response_is_normalized_in_english() -> None:
         transport=httpx.MockTransport(handler),
     )
 
-    with pytest.raises(RAGFlowProtocolError, match="RAGFlow returned invalid JSON"):
+    with pytest.raises(RAGFlowProtocolError, match="RAGFlow returned invalid JSON") as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
+    assert exc_info.value.status_code is None
 
 
 @pytest.mark.anyio
@@ -318,5 +326,6 @@ async def test_list_datasets_rejects_unexpected_data_shape_in_english() -> None:
         transport=httpx.MockTransport(handler),
     )
 
-    with pytest.raises(RAGFlowProtocolError, match="invalid dataset list"):
+    with pytest.raises(RAGFlowProtocolError, match="invalid dataset list") as exc_info:
         await client.list_datasets(dataset_id="dataset-1")
+    assert exc_info.value.status_code is None
