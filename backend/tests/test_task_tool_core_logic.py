@@ -4415,7 +4415,6 @@ def test_parallel_task_choices_do_not_mutate_parent_or_shared_config(monkeypatch
 def _preflight(**overrides):
     kwargs = {
         "subagent_type": "general-purpose",
-        "context_mode": "isolated",
         "runtime_app_config": None,
         "allowed_subagents": None,
     }
@@ -4423,20 +4422,24 @@ def _preflight(**overrides):
     return task_tool_module._preflight_delegation_checks(**kwargs)
 
 
-def test_preflight_resolves_catalog_after_guards(monkeypatch):
-    """Illegal context_mode must short-circuit before the catalog store lookup.
+@pytest.mark.parametrize("missing", [False, True])
+def test_invalid_context_mode_precedes_config_resolution(tmp_path, monkeypatch, missing):
+    from deerflow.config.app_config import reset_app_config
 
-    This guards against the regression where catalog discovery was hoisted out
-    of the helper and ran before any guard, so a typo in context_mode could
-    hit the managed-subagent store instead of returning failed."""
+    if missing:
+        monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing.yaml"))
+        reset_app_config()
     get_names = MagicMock(return_value=["general-purpose"])
+    get_config = MagicMock()
     monkeypatch.setattr(task_tool_module, "get_available_subagent_names", get_names)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", get_config)
 
-    config, error = _preflight(context_mode="thread")
-
-    assert config is None
-    assert error == "Unknown context_mode 'thread'. Use isolated or snapshot."
+    result = _run_task_tool(runtime=_make_runtime(), prompt="lookup", subagent_type="general-purpose", tool_call_id="bad-mode", context_mode="thread")
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == "Unknown context_mode 'thread'. Use isolated or snapshot."
     get_names.assert_not_called()
+    get_config.assert_not_called()
 
 
 def test_preflight_returns_the_resolved_config_on_success(monkeypatch):
@@ -4448,18 +4451,6 @@ def test_preflight_returns_the_resolved_config_on_success(monkeypatch):
 
     assert error is None
     assert config is resolved
-
-
-def test_preflight_rejects_unknown_context_mode(monkeypatch):
-    get_config = MagicMock()
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", get_config)
-
-    config, error = _preflight(context_mode="thread")
-
-    assert config is None
-    assert error == "Unknown context_mode 'thread'. Use isolated or snapshot."
-    # The cheapest guard must fail before any registry lookup.
-    get_config.assert_not_called()
 
 
 def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):

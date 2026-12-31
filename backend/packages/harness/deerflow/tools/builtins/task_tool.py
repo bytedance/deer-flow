@@ -111,13 +111,12 @@ _explicit_execution_capacity: ContextVar[SubagentExecutionCapacity | None] = Con
 def _preflight_delegation_checks(
     *,
     subagent_type: str,
-    context_mode: str,
     runtime_app_config: Any | None,
     allowed_subagents: Any | None,
 ) -> tuple[SubagentConfig, None] | tuple[None, str]:
     """Read-only preflight (validate-then-mutate).
 
-    Runs every precondition check in one pass before any side-effecting
+    Checks policy and the catalog after input validation, before any side-effecting
     delegation work (tool assembly, SubagentExecutor creation, background task
     registration) is triggered.
 
@@ -141,14 +140,9 @@ def _preflight_delegation_checks(
     after all checks pass, so a rejected recovery request does not consume the
     source task (see issue #7633).
     """
-    if context_mode not in {"isolated", "snapshot"}:
-        return None, f"Unknown context_mode '{context_mode}'. Use isolated or snapshot."
-
     if subagent_type == "bash" and not is_host_bash_allowed(runtime_app_config):
         return None, LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
 
-    # Catalog discovery only after the cheapest guards pass: an invalid
-    # context_mode must not reach the managed-subagent store lookup.
     available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents)
     config = get_subagent_config(subagent_type, app_config=runtime_app_config)
     if config is None or subagent_type not in available_subagent_names:
@@ -1163,18 +1157,16 @@ async def _delegate_task(
     input_control = run_input_control(parent_context)
     input_gate = input_control.child(tool_call_id, dispatch_message_id=dispatch_message_id) if input_control is not None else None
     result_command = partial(_task_result_command, message_id=input_gate.result_id) if input_gate is not None else _task_result_command
+    # Direct coroutine calls can bypass schema validation. Return the input
+    # error even when the host has no usable configuration.
+    if context_mode not in {"isolated", "snapshot"}:
+        return result_command(tool_call_id=tool_call_id, status="failed", error=f"Unknown context_mode '{context_mode}'. Use isolated or snapshot.")
+
     runtime_app_config = app_config if app_config is not None else await resolve_task_app_config(parent_context)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
     allowed_subagents = metadata.get("allowed_subagents")
     mcp_plugins, independent_mcp = task_mcp_selection(subagent_type, runtime_app_config, parent_context, metadata)
 
-    # Preflight: read-only checks with zero side effects. Complete every
-    # precondition check in one pass before any side-effecting delegation work
-    # (tool assembly, executor creation, background task registration). Return
-    # immediately on failure; the helper's internal state is unchanged, so the
-    # caller can retry safely. The context_mode guard is the first branch
-    # executed inside the helper, and catalog discovery was moved after the
-    # guard so an invalid mode never triggers a managed-subagent store access.
     # The helper sweeps the managed-definition store for its signature (file
     # stats, or a SQL query) on every TTL miss, and the sandbox-policy check
     # may read config files, so it resolves on the assembly pool like every
@@ -1182,7 +1174,6 @@ async def _delegate_task(
     preflight_config, preflight_error = await run_assembly(
         _preflight_delegation_checks,
         subagent_type=subagent_type,
-        context_mode=context_mode,
         runtime_app_config=runtime_app_config,
         allowed_subagents=allowed_subagents,
     )
