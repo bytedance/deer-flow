@@ -31,6 +31,10 @@
 如果 `ask_clarification` 参数解析失败，且没有可执行的澄清调用和可见文字，
 本轮也会返回上述错误提示。
 
+若工具名混入 XML 结束标签，且有对应的失败回执，`DanglingToolCallMiddleware`
+仅在下一次模型请求的副本中把该名称替换为 `unknown_tool`，避免错误回执再次带回参数片段。
+同一条助手消息中调用编号重复时跳过此处理。检查点保留原始调用和回执。
+
 ## 执行流程
 
 LangChain `create_agent` 的规则：

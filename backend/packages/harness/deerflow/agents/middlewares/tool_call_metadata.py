@@ -51,6 +51,35 @@ def _tool_call_block_id_keys(block: Any) -> tuple[str, ...] | None:
     return _CONTENT_TOOL_CALL_ID_KEYS.get(block_type) if isinstance(block_type, str) else None
 
 
+def mask_rejected_tool_names(message: AIMessage, rejected: dict[str, str], replacement: str) -> AIMessage:
+    """Keep provider copies of a rejected name in sync within one assistant turn."""
+
+    def mask(entry: dict, call_id: object) -> dict:
+        if isinstance(call_id, str) and call_id in rejected and entry.get("name") == rejected[call_id]:
+            return {**entry, "name": replacement}
+        return entry
+
+    update = {}
+    for field in ("tool_calls", "invalid_tool_calls", "tool_call_chunks"):
+        calls = getattr(message, field, None)
+        if isinstance(calls, list) and calls:
+            update[field] = [mask(call, call.get("id")) if isinstance(call, dict) else call for call in calls]
+
+    raw = (message.additional_kwargs or {}).get("tool_calls")
+    if isinstance(raw, list):
+        # The caller already removed malformed raw entries before pairing results.
+        rewritten = [{**mask(call, call.get("id")), "function": mask(call["function"], call.get("id"))} for call in raw]
+        update["additional_kwargs"] = {**message.additional_kwargs, "tool_calls": rewritten}
+
+    if isinstance(message.content, list):
+        blocks = []
+        for block in message.content:
+            keys = _tool_call_block_id_keys(block)
+            blocks.append(mask(block, _content_block_call_id(block, keys)) if keys else block)
+        update["content"] = blocks
+    return message.model_copy(update=update)
+
+
 def _sync_content_tool_call_blocks(content: Any, retained_calls: list[dict[str, Any]]) -> Any:
     """Drop content tool-call blocks whose call is no longer on the message.
 
