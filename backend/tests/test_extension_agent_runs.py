@@ -3079,6 +3079,7 @@ async def test_coordinator_redacts_user_text_in_both_planning_calls(worker_gatew
         ("rate-limit", False, True, 2),
         ("missing-tool-call", False, True, 2),
         ("invalid-arguments", True, True, 3),
+        ("forward-dependency", False, True, 2),
         ("rate-limit", False, False, 2),
         ("invalid-credentials", False, False, 1),
     ],
@@ -3098,6 +3099,10 @@ async def test_coordinator_bounds_retries_before_committing_a_decision(worker_ga
         "rate-limit": RateLimitError("Rate limited", response=httpx.Response(429, request=request), body=None),
         "missing-tool-call": AIMessage(content="Plan without a tool call."),
         "invalid-arguments": AIMessage(content="", tool_calls=[{"name": "submit_task_decision", "id": "empty", "args": {"tasks": []}}]),
+        "forward-dependency": AIMessage(
+            content="",
+            tool_calls=[{"name": "submit_task_decision", "id": "forward", "args": {"tasks": [{"key": "edit", "objective": "Edit", "depends_on": ["draft"]}, {"key": "draft", "objective": "Write a draft"}]}}],
+        ),
         "invalid-credentials": AuthenticationError("Invalid credentials", response=httpx.Response(401, request=request), body=None),
     }
     decision = AIMessage(content="", tool_calls=[{"name": "submit_task_decision", "id": "decision", "args": {"tasks": [{"key": "draft", "objective": "Write a draft"}]}}])
@@ -3124,26 +3129,32 @@ async def test_coordinator_bounds_retries_before_committing_a_decision(worker_ga
 @pytest.mark.asyncio
 @pytest.mark.parametrize("inspect_first", [False, True])
 @pytest.mark.parametrize(
-    ("source", "depends_on"),
-    [("quote", []), ("missing", ["missing"]), ("total", ["total"])],
-    ids=["unrelated", "missing", "self"],
+    "invalid",
+    [
+        pytest.param({"depends_on": []}, id="unrelated"),
+        pytest.param({"source": "missing", "depends_on": ["missing"]}, id="missing"),
+        pytest.param({"source": "total", "depends_on": ["total"]}, id="self"),
+        pytest.param({"producer_keys": ["quote", "quote"]}, id="duplicate-producers"),
+        pytest.param({"consumer_key": "quote"}, id="duplicate-consumer"),
+        pytest.param({"depends_on": ["quote", "missing"]}, id="extra-missing-dependency"),
+    ],
 )
-async def test_coordinator_retries_invalid_artifact_source_before_committing_one_plan(worker_gateway, monkeypatch, inspect_first, source, depends_on):
+async def test_coordinator_retries_invalid_artifact_plan_before_committing_one_plan(worker_gateway, monkeypatch, inspect_first, invalid):
     from langchain_core.messages import AIMessage
     from sqlalchemy import select
 
+    from app.gateway import coordinator_agent
     from deerflow.persistence.coordination.model import CoordinationExecutionRow
 
     client, runs, state, _, _ = worker_gateway
+    monkeypatch.setattr(coordinator_agent, "_PLANNER_RETRY", coordinator_agent._PLANNER_RETRY._replace(initial_interval=0.01, jitter=False))
 
-    def decision(source, depends_on):
-        tasks = [
-            {"key": "quote", "objective": "Deliver items.csv"},
-            {"key": "total", "objective": "Sum the amounts", "depends_on": depends_on, "artifact_from": source},
-        ]
-        return AIMessage(content="", tool_calls=[{"name": "submit_task_decision", "id": f"from-{source}", "args": {"tasks": tasks}}])
+    def decision(call_id, *, producer_keys=("quote",), consumer_key="total", source="quote", depends_on=("quote",)):
+        tasks = [{"key": key, "objective": "Deliver items.csv"} for key in producer_keys]
+        tasks.append({"key": consumer_key, "objective": "Sum the amounts", "depends_on": list(depends_on), "artifact_from": source})
+        return AIMessage(content="", tool_calls=[{"name": "submit_task_decision", "id": call_id, "args": {"tasks": tasks}}])
 
-    replies = [decision(source, depends_on), decision("quote", ["quote"])]
+    replies = [decision("invalid", **invalid), decision("corrected")]
     if inspect_first:
         replies.insert(0, AIMessage(content="", tool_calls=[{"name": "inspect_task", "id": "inspect", "args": {}}]))
     model = Mock()

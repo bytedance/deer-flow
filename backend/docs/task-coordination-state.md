@@ -240,8 +240,10 @@ child tasks in dependency order. The planner uses the default configured
 model. The requested assistant is the default Worker for the plan.
 The planner applies the configured PII redaction to user text before each
 model call. Planned child Tasks inherit the root's saved Worker run settings.
-Each planning step retries once after a temporary provider error or a malformed
-tool call. A second failure ends that planning step with an error.
+Before submission, the planner checks that each task key is unique and every
+entry in `depends_on` names an earlier task in the plan. Each planning step
+retries once after an invalid plan, a malformed tool call or a temporary
+provider error. A second failure ends that planning step with an error.
 
 The Gateway binds the decision to the planner's Run, the root revision and
 the covered input sequence. It checks the root and the current grant under
