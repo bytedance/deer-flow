@@ -973,7 +973,7 @@ def _insert_hitl_approval_middleware(middlewares: list, final_tools: list, app_c
     # Authorization remains inside this wrapper so edited arguments are checked
     # by the same mandatory guardrails before reaching the bound tool.
     index = next((i + 1 for i, middleware in enumerate(middlewares) if type(middleware).__name__ == "ArtifactResolutionMiddleware"), 0)
-    middlewares.insert(index, ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name))
+    middlewares.insert(index, ToolApprovalMiddleware(hitl_config, app_config=app_config, supports_resume=supports_resume, model_name=model_name, shared_task_policy=True))
 
 
 def _load_enabled_available_skills(

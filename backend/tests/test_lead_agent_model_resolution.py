@@ -786,8 +786,12 @@ def test_sync_sdk_parent_approves_before_worker_dispatch(standalone_mcp_config, 
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
 @pytest.mark.parametrize("independent", [False, True], ids=["off", "on"])
-@pytest.mark.parametrize("parent,worker", [(True, False), (False, True), (True, True), (False, False)], ids=["outer", "inner", "both", "neither"])
-async def test_sdk_task_approval_boundaries(standalone_mcp_config, direct_mcp_task, agent_mcp_transport, independent, parent, worker):
+@pytest.mark.parametrize(
+    "parent,worker,supplied",
+    [(True, False, None), (False, True, None), (True, True, None), (False, False, None), (True, True, "assembled"), (True, True, "selected")],
+    ids=["outer", "inner", "both", "neither", "assembled", "selected"],
+)
+async def test_sdk_task_approval_boundaries(standalone_mcp_config, direct_mcp_task, agent_mcp_transport, independent, parent, worker, supplied):
     """An SDK host's approval of delegation and the child's approval of search are independent."""
     import threading
 
@@ -807,6 +811,16 @@ async def test_sdk_task_approval_boundaries(standalone_mcp_config, direct_mcp_ta
     app.subagents = SubagentsAppConfig(independent_mcp_enabled=independent, agents={"general-purpose": {"mcp_plugins": ["desk"]}})
     app.hitl_approval = HitlApprovalConfig(enabled=worker, allowed_modes=["ask", "full"])
     runtime = SubagentRuntime.from_app_config(app)
+    tools = []
+    if supplied:
+        from deerflow.models.selection import bind_selected_task_model
+        from deerflow.tools import get_available_tools
+
+        available = await asyncio.to_thread(get_available_tools, app_config=app, subagent_enabled=True, include_mcp=False, model_name="safe-model")
+        tools = [tool for tool in available if tool.name == "task"]
+        assert len(tools) == 1
+        if supplied == "selected":
+            tools = bind_selected_task_model(tools, "safe-model")
     _, catalogs, outcomes = direct_mcp_task
     calls = agent_mcp_transport.calls
     scope = ("alice", "approval", "incarnation")
@@ -820,8 +834,9 @@ async def test_sdk_task_approval_boundaries(standalone_mcp_config, direct_mcp_ta
         start = len(calls)
         assembled = len(catalogs)
         lead = build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"}, tool_call_id=f"task-{attempt}")
-        middleware = [ToolApprovalMiddleware(HitlApprovalConfig(enabled=True), app_config=app)] if parent and not free else []
-        graph = create_deerflow_agent(lead, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime, extra_middleware=middleware, checkpointer=InMemorySaver())
+        policy = app.hitl_approval if supplied else HitlApprovalConfig(enabled=True)
+        middleware = [ToolApprovalMiddleware(policy, app_config=app)] if parent and not free else []
+        graph = create_deerflow_agent(lead, tools=tools, features=RuntimeFeatures(subagent=True), subagent_runtime=runtime, extra_middleware=middleware, checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": "approval"}, "metadata": {"model_name": "safe-model", "mcp_plugins": ["desk"]}}
         bridge = ApprovalRuntime(store, scope=scope, run_id=str(attempt), mode="full" if free else "ask", timeout=10, record=record)
         context = {"thread_id": "approval", "user_id": "alice", "__tool_approval_runtime": bridge}
@@ -913,9 +928,11 @@ def test_direct_task_approval(standalone_mcp_config, direct_mcp_task, agent_mcp_
         ("mapping", ["desk"], [], True),
         ("process", ["desk"], [], True),
         ("process", ["desk"], ["desk"], False),
+        ("unbound", ["desk"], [], True),
+        ("pinned", ["desk"], [], False),
         ("lead", ["desk", "other", "desk"], ["other", "desk"], False),
     ],
-    ids=["removed", "added", "unchanged", "in-flight", "inherited", "explicit", "inherit", "parent", "runtime", "runtime-same", "reviewer", "context", "mapping", "process", "process-same", "reordered"],
+    ids=["removed", "added", "unchanged", "in-flight", "inherited", "explicit", "inherit", "parent", "runtime", "runtime-same", "reviewer", "context", "mapping", "process", "process-same", "unbound", "pinned", "reordered"],
 )
 def test_direct_task_approval_resume(tmp_path, standalone_mcp_config, direct_mcp_task, agent_mcp_transport, source, before, after, cancelled):
     import yaml
@@ -941,11 +958,11 @@ def test_direct_task_approval_resume(tmp_path, standalone_mcp_config, direct_mcp
     saver = InMemorySaver()
 
     def assemble(current):
-        if source in {"sdk", "context", "mapping", "process", "reviewer"}:
+        if source in {"sdk", "context", "mapping", "process", "reviewer", "unbound", "pinned"}:
             # The SDK can supply policy and execution configuration separately.
             policy_config = current if source == "reviewer" else app
             runtime = None
-            if source in {"sdk", "reviewer"}:
+            if source in {"sdk", "reviewer", "pinned"}:
                 runtime = SubagentRuntime.from_app_config(app if source == "reviewer" else current)
             elif source in {"context", "mapping"}:
                 context["app_config"] = current
@@ -978,7 +995,7 @@ def test_direct_task_approval_resume(tmp_path, standalone_mcp_config, direct_mcp
     replacement.subagents.agents["bash"] = app.subagents.agents["general-purpose"].model_copy(update={"mcp_plugins": []})
     if source not in {"context", "mapping", "sdk", "reviewer"}:
         set_app_config(replacement)
-    if source != "same-graph":
+    if source not in {"same-graph", "unbound", "pinned"}:
         graph = assemble(replacement)
     response = {"responses": [{"tool_call_id": action["tool_call_id"], "request_id": action["request_id"], "option_id": "approve"}]}
     result = graph.invoke(Command(resume=response), config=config, context=context)

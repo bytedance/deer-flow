@@ -234,15 +234,16 @@ def test_task_approval_recognizes_the_host_callable_pair_across_schema_copies():
     assert selected.args_schema is not bound.args_schema
     assert selected.args_schema.model_fields["model_name"].default == "child"
     for host in (bound, selected):
-        assert is_routine_tool(tool_descriptor(host), host, policy=app.hitl_approval)
-        assert not is_routine_tool(tool_descriptor(host), host, policy=HitlApprovalConfig(enabled=True, deny_tools=["work_search"]))
+        assert not is_routine_tool(tool_descriptor(host), host)
+        assert is_routine_tool(tool_descriptor(host), host, shared_task_policy=app.hitl_approval)
+        assert not is_routine_tool(tool_descriptor(host), host, shared_task_policy=HitlApprovalConfig(enabled=True, deny_tools=["work_search"]))
     sdk = bind_task_tool(SubagentRuntime().execution_capacity, app_config=app)
     for host in (task_tool, sdk, bind_selected_task_model([sdk], "child")[0]):
-        assert not is_routine_tool(tool_descriptor(host), host, policy=app.hitl_approval)
+        assert not is_routine_tool(tool_descriptor(host), host, shared_task_policy=app.hitl_approval)
     other = bind_task_tool()
     for entry in ("func", "coroutine"):
         mixed = bound.model_copy(update={entry: getattr(other, entry)})
-        assert not is_routine_tool(tool_descriptor(mixed), mixed, policy=app.hitl_approval)
+        assert not is_routine_tool(tool_descriptor(mixed), mixed, shared_task_policy=app.hitl_approval)
 
 
 def test_remote_read_hint_and_forged_function_name_do_not_exempt_tools():

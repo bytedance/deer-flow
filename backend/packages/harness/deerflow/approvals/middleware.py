@@ -161,8 +161,9 @@ class ToolApprovalMiddleware(AgentMiddleware):
     an entire delegated task to obtain a decision.
     """
 
-    def __init__(self, policy, *, app_config, reviewer=None, supports_resume=True, model_name=None):
+    def __init__(self, policy, *, app_config, reviewer=None, supports_resume=True, model_name=None, shared_task_policy: bool = False):
         self.policy = policy.model_copy(deep=True)
+        self._shared_task_policy = self.policy if shared_task_policy else None
         self.app_config = app_config
         self.reviewer = reviewer
         self.supports_resume = supports_resume
@@ -204,8 +205,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
 
         if not is_host_task_tool(request.tool):
             return request
-        # The SDK can supply reviewer and execution settings independently.
-        # Keep the execution snapshot local to this call, including its handler.
+        # Pin the execution snapshot for this invocation, independently of the reviewer.
         context = task_context(request.runtime)
         if not context.get("is_subagent"):
             config = await resolve_task_app_config(context, tool=request.tool)
@@ -268,7 +268,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
                 return {**plan, "outcome": "allow", "reason": "The operator explicitly allows unattended operations."}
         if mode == "full" or name in self.policy.allow_tools:
             return {**plan, "outcome": "allow", "reason": "Allowed by the selected permission mode or operator rule."}
-        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool, policy=self.policy):
+        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool, shared_task_policy=self._shared_task_policy):
             return {**plan, "outcome": "allow", "reason": "Trusted host read or navigation tool."}
         if not self.policy.review_unknown_tools and name not in self.policy.tools:
             return {**plan, "outcome": "allow", "reason": "The operator limits review to explicitly selected tools."}

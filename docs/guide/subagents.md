@@ -633,10 +633,16 @@ apply. If you set `tools`, include the exact MCP tool names there too.
 `disallowed_tools` takes precedence.
 
 In a direct SDK graph built with `create_deerflow_agent`, an injected Ask
-policy reviews delegation before the worker starts, even if the worker has
-approvals disabled. Approving delegation does not approve the worker’s own
+policy reviews delegation before the worker starts. This includes a native
+task supplied through `tools`, even if its worker uses the same policy or has
+approvals disabled. Approving delegation does not approve the worker's own
 tool calls. In a normally assembled lead, the native task keeps its routine
 status under the shared policy unless the operator requires review of `task`.
+
+Resuming a paused SDK graph starts a new invocation. A bound runtime keeps
+its configuration. Without a binding or request configuration, the SDK
+reads the process defaults again. If the effective installation IDs have
+changed, the previous approval no longer authorizes the task.
 
 This setting applies to direct `task` calls for built-in and YAML-defined
 subagents. Managed definitions, nested calls and `batch_task` keep their
