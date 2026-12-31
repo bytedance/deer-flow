@@ -10,7 +10,7 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
 
 from deerflow.agents.middlewares.summarization_middleware import _DEERFLOW_SUMMARY_PROMPT, DeerFlowSummarizationMiddleware
-from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, TOOL_META_KEY
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 
 _PATH = "/mnt/user-data/uploads/log.txt"
@@ -230,3 +230,30 @@ def test_text_block_projection_keeps_mixed_media_on_existing_path():
 
     assert "deerflow_tool_meta" not in source
     assert source == get_buffer_string([result])
+
+
+@pytest.mark.parametrize("blocks", [False, True], ids=["string", "text-blocks"])
+def test_summary_projection_honors_current_approval_redaction_policy(blocks: bool):
+    edited_value = "reviewer-secret-value-42"
+    edit = {"changes": [{"field": "path", "before": "/old", "after": edited_value}], "omitted": False}
+    result = ToolMessage(
+        content=[{"type": "text", "text": _DIAGNOSTIC}] if blocks else _DIAGNOSTIC,
+        name="read_file",
+        tool_call_id="read-1",
+        status="error",
+        additional_kwargs={
+            TOOL_META_KEY: {"status": "error", "source": "tool_return"},
+            APPROVED_ARGS_KEY: edit,
+        },
+    )
+
+    # Checkpoint saved before PII filtering was enabled.
+    without_filtering = _middleware(PiiRedactionConfig(enabled=False))._summary_source_text([result])
+    assert edited_value in without_filtering
+
+    # Same stored checkpoint reopened after the setting changed.
+    with_filtering = _middleware(PiiRedactionConfig(enabled=True, token_secret="summarization-tool-status-secret"))._summary_source_text([result])
+    assert edited_value not in with_filtering
+    assert "Some or all approved values are omitted." in with_filtering
+    assert '"status": "error"' in with_filtering
+    assert result.additional_kwargs[APPROVED_ARGS_KEY] == edit
