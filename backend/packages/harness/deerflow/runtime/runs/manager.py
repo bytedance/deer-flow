@@ -1295,6 +1295,11 @@ class RunManager:
         logger.info("Run created: run_id=%s thread_id=%s", run_id, thread_id)
         return record
 
+    def _fenced_schema_run(self, record: RunRecord) -> bool:
+        # A terminal write may have committed before its acknowledgement was lost.
+        # Read a detached snapshot without giving the fenced worker a commit proof.
+        return self._store is not None and record.ownership_lost and "schema_sha256" in (record.idempotency_request or {})
+
     async def get(
         self,
         run_id: str,
@@ -1313,7 +1318,7 @@ class RunManager:
         async with self._run_registry_lock(run_id):
             record = self._runs.get(run_id)
         # A peer can delete the thread while this worker still caches the result.
-        if record is not None and not record.evicted and (record.final_output is None or self._store is None):
+        if record is not None and not record.evicted and (record.final_output is None or self._store is None) and not self._fenced_schema_run(record):
             return record
         # A hidden record is authoritative for "this run is deleted", so never
         # resurrect it from a stale store read. Settle that before any store call
@@ -1333,13 +1338,14 @@ class RunManager:
         # in-memory record while the store call was in flight.
         async with self._run_registry_lock(run_id):
             record = self._runs.get(run_id)
-        if record is not None and not record.evicted and record.final_output is None:
+        if record is not None and not record.evicted and record.final_output is None and not self._fenced_schema_run(record):
             return record
         if (record is not None and record.evicted) or row is None:
             return None
         # Keep local stream and task handles only for the same durable run.
         if (
             record is not None
+            and not record.ownership_lost
             and row.get("thread_id") == record.thread_id
             and row.get("user_id") == record.user_id
             and row.get("run_incarnation") == record.run_incarnation
@@ -1421,6 +1427,7 @@ class RunManager:
                 for record in self._thread_records_locked(thread_id)
                 if record.operation_kind == ThreadOperationKind.run
                 and not record.evicted
+                and not self._fenced_schema_run(record)
                 and run_is_before_cursor(
                     record.created_at,
                     record.run_id,
@@ -1668,7 +1675,7 @@ class RunManager:
             records_by_id = {
                 record.run_id: record
                 for record in self._thread_records_locked(thread_id)
-                if record.operation_kind == ThreadOperationKind.run and not record.evicted and record.run_id in run_ids and (resolved_user_id is None or record.user_id == resolved_user_id)
+                if record.operation_kind == ThreadOperationKind.run and not record.evicted and not self._fenced_schema_run(record) and record.run_id in run_ids and (resolved_user_id is None or record.user_id == resolved_user_id)
             }
         if self._store is None:
             return records_by_id
@@ -2724,7 +2731,7 @@ class RunManager:
                             continue
                         if existing.thread_id != thread_id or existing.user_id != user_id:
                             raise RunIdempotencyKeyMismatch("Run idempotency key resolved to a different thread or user")
-                        if existing.final_output is not None and self._store is not None:
+                        if self._store is not None and (existing.final_output is not None or self._fenced_schema_run(existing)):
                             verify_cached_output = True
                             break
                         existing.idempotency_reused = True

@@ -13,6 +13,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.model_response import finish_reason, has_tool_call_intent
+from deerflow.agents.middlewares.tool_call_metadata import _tool_call_block_id_keys
 from deerflow.runtime.goal import _goal_evaluator_usage_record
 from deerflow.utils.model_schema import validate_model_schema
 from deerflow.utils.oneshot_llm import run_oneshot_llm_detailed
@@ -96,6 +97,7 @@ def is_complete_answer(message: AIMessage) -> bool:
     """A provider can report truncation without triggering a run-level stop."""
     return (
         not has_tool_call_intent(message)
+        and not (isinstance(message.content, list) and any(_tool_call_block_id_keys(block) for block in message.content))
         and finish_reason(message) in (None, "stop", "end_turn")
         and not message.additional_kwargs.get("refusal")
         and not message.additional_kwargs.get("deerflow_error_fallback")
@@ -124,6 +126,7 @@ async def _format_once(schema_json: str, answer: str, *, app_config: AppConfig, 
                 system_instruction=_INSTRUCTION,
                 user_content=user_content,
                 run_name="final_response_formatter",
+                attach_tracing=False,
                 app_config=app_config,
                 model_name=model_name,
                 thread_id=thread_id,

@@ -80,6 +80,7 @@ async def test_final_response_formats_once_without_graph_callbacks(monkeypatch, 
     assert "<system>" not in data.content and "user@example.com" not in data.content
     assert factory.call_args.kwargs["name"] == "selected" and factory.call_args.kwargs["app_config"] is config
     assert factory.call_args.kwargs["model_overrides"]["max_retries"] == 0
+    assert factory.call_args.kwargs["attach_tracing"] is False
     assert usage["llm_call_count"] == 1
     assert await events.list_messages("thread") == []
     if getattr(reply, "usage_metadata", None):
@@ -102,6 +103,8 @@ def test_final_response_skips_unfinished_or_unowned_answers():
         {"additional_kwargs": {"refusal": "no"}},
         {"additional_kwargs": {"hide_from_ui": True}},
         {"tool_calls": [{"name": "write", "args": {}, "id": "tool"}]},
+        {"content": [{"type": "text", "text": answer.content}, {"type": "tool_use", "name": "write", "id": "tool", "input": {}}]},
+        {"content": [{"type": "output_text", "text": answer.content}, {"type": "function_call", "name": "write"}]},
     ):
         last = answer.model_copy(update=fields)
         assert _final_run_answer([answer, last], set(), {}) is None

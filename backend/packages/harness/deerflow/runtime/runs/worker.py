@@ -2804,11 +2804,9 @@ async def run_agent(
                         # let lease recovery rewrite it as an error with a synthetic
                         # zero receipt.
                         if record.abort_event.is_set():
-                            if scheduled_goal is not None or record.status == RunStatus.success:
-                                # A cancel may arrive while receipt or scheduled
-                                # cleanup is awaiting I/O. Apply the accepted action
-                                # to a still-staged success, including
-                                # rollback, before committing any terminal outcome.
+                            if scheduled_goal is not None or record.status == RunStatus.success or (final_response_schema is not None and record.status == RunStatus.waiting_for_input):
+                                # Heartbeat may have observed a cancellation during
+                                # receipt or scheduled cleanup, before the terminal CAS.
                                 await _finish_cancellation(record.abort_action, restore_checkpoint=not checkpoint_rollback_completed)
                             await run_manager.persist_current_status(run_id)
                         else:
