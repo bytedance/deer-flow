@@ -495,3 +495,129 @@ async def test_run_agent_skips_metadata_when_langfuse_disabled(monkeypatch):
     assert "langfuse_session_id" not in metadata
     assert "langfuse_user_id" not in metadata
     assert "langfuse_trace_name" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_coordinator_agent_attaches_root_tracing_callbacks_for_worker_runs(monkeypatch):
+    """Coordinator graphs pass ``attach_tracing=False`` on ``create_chat_model``
+    and therefore must attach root tracing callbacks in ``build_coordinator_factory``
+    just like ``_make_lead_agent``, so worker-injected Langfuse metadata and nested
+    planner model spans are recorded under one graph trace."""
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from app.gateway import coordinator_agent
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.tracing_config import reset_tracing_config
+    from deerflow.tracing import factory as tracing_factory
+
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    reset_tracing_config()
+
+    chain_starts: list[dict] = []
+    model_starts: list[dict] = []
+
+    class _RecordingHandler(BaseCallbackHandler):
+        def on_chain_start(self, serialized, inputs, *, run_id, parent_run_id=None, metadata=None, **kwargs):
+            chain_starts.append({"run_id": run_id, "parent_run_id": parent_run_id, "metadata": dict(metadata or {})})
+
+        def on_chat_model_start(self, serialized, messages, *, run_id, parent_run_id=None, metadata=None, **kwargs):
+            model_starts.append({"run_id": run_id, "parent_run_id": parent_run_id, "metadata": dict(metadata or {})})
+
+    handler = _RecordingHandler()
+    monkeypatch.setattr(tracing_factory, "_create_langfuse_handler", lambda _cfg: handler)
+
+    class _PlannerChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "fake-planner"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            reply = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_task_decision",
+                        "id": "call_plan_1",
+                        "args": {"tasks": [{"key": "step1", "objective": "Deliver result"}]},
+                    }
+                ],
+            )
+            return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    create_calls: list[dict] = []
+
+    def _fake_create_chat_model(**kwargs):
+        create_calls.append(kwargs)
+        return _PlannerChatModel()
+
+    monkeypatch.setattr(coordinator_agent, "create_chat_model", _fake_create_chat_model)
+
+    submitted_plans: list[list[dict]] = []
+
+    class _FakeWorkers:
+        async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, plan):
+            submitted_plans.append(plan)
+            return ["child-task-1"]
+
+        async def view(self, owner, task_id):
+            return {"task": {"status": "running"}, "children": []}
+
+    async def _allow_model(_app_config):
+        return None
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="planner-model", model="planner-model", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+    )
+    coordinator_factory = coordinator_agent.build_coordinator_factory(
+        _FakeWorkers(),
+        "test-user-autouse",
+        "task-coord-1",
+        "exec-coord-1",
+        "grant-coord-1",
+        "worker-assistant",
+        _allow_model,
+    )
+
+    record = RunRecord(
+        run_id="run-coord-1",
+        thread_id="thread-coord",
+        assistant_id="coordinator-assistant",
+        status=RunStatus.pending,
+        on_disconnect=DisconnectMode.cancel,
+        model_name="planner-model",
+    )
+    record.abort_event = asyncio.Event()
+
+    with request_trace_context("coord-trace-1"):
+        await run_agent(
+            _FakeBridge(),
+            _FakeRunManager(),
+            record,
+            ctx=RunContext(checkpointer=None, app_config=app_config),
+            agent_factory=coordinator_factory,
+            graph_input={"messages": [HumanMessage(content="Plan the task")]},
+            config={"configurable": {"thread_id": "thread-coord"}},
+        )
+
+    assert len(submitted_plans) == 1
+    assert create_calls and create_calls[0]["attach_tracing"] is False
+    root_chains = [event for event in chain_starts if event["parent_run_id"] is None]
+    assert len(root_chains) == 1
+    root_meta = root_chains[0]["metadata"]
+    assert root_meta["langfuse_session_id"] == "thread-coord"
+    assert root_meta["langfuse_user_id"] == "test-user-autouse"
+    assert root_meta["langfuse_trace_name"] == "coordinator-assistant"
+    assert root_meta[DEERFLOW_TRACE_METADATA_KEY] == "coord-trace-1"
+    assert len(model_starts) == 1
+    assert model_starts[0]["parent_run_id"] is not None

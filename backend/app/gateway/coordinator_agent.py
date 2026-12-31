@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_message_content
 from deerflow.models.factory import create_chat_model
+from deerflow.tracing import build_tracing_callbacks
 
 TaskKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 TaskObjective = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16384)]
@@ -67,6 +68,18 @@ _PLANNING_PROMPT = SystemMessage(
 
 def build_coordinator_factory(workers, owner, task_id, execution_id, grant_id, assistant_id, check_model_access):
     def factory(*, config, app_config):
+        # Attach tracing callbacks at the graph invocation root to match the
+        # lead agent pattern: ``invoke_plan`` passes ``attach_tracing=False``
+        # on ``create_chat_model`` so model spans nest under one graph trace
+        # and Langfuse lifts the metadata that ``worker.run_agent`` injects.
+        if config is not None:
+            tracing_callbacks = build_tracing_callbacks()
+            if tracing_callbacks:
+                existing = config.get("callbacks") or []
+                if not isinstance(existing, list):
+                    existing = list(existing)
+                config["callbacks"] = [*existing, *tracing_callbacks]
+
         async def submit_task_decision(tasks: list[PlannedTask], *, run_id: str):
             """Commit subtasks and their dependencies as one decision."""
             normalized = TaskDecision(tasks=tasks).model_dump(mode="json")

@@ -6,12 +6,14 @@ import asyncio
 import json
 import logging
 import math
+import os
 import subprocess
 import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from deerflow_extension_api import (
     ModelInvocationError,
@@ -27,6 +29,9 @@ from deerflow_extension_api import (
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from deerflow.models import create_chat_model
+from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.trace_context import ensure_trace_context
+from deerflow.tracing import inject_langfuse_metadata
 
 logger = logging.getLogger(__name__)
 _MESSAGE_TYPES = {"system": SystemMessage, "user": HumanMessage, "assistant": AIMessage}
@@ -185,13 +190,30 @@ class HostModelInvoker:
     async def _provider_call(self, name, messages, role, purpose, call):
         # Neither to_thread construction nor a sync-backed ainvoke is cancellable.
         # The caller may leave, but the real work keeps its admission/slot until done.
-        model = await asyncio.to_thread(create_chat_model, name, app_config=self._app_config)
-        if self._closed or call.abandoned:
-            raise ModelInvocationUnavailable("Model invocation capability has stopped")
-        return await model.ainvoke(
-            messages,
-            config={"run_name": "extension_model_invocation", "metadata": {"extension_source": self._source, "extension_model_role": role, "extension_purpose": purpose}},
-        )
+        with ensure_trace_context():
+            model = await asyncio.to_thread(create_chat_model, name, app_config=self._app_config)
+            if self._closed or call.abandoned:
+                raise ModelInvocationUnavailable("Model invocation capability has stopped")
+            invoke_config: dict[str, Any] = {
+                "run_name": "extension_model_invocation",
+                "metadata": {
+                    "extension_source": self._source,
+                    "extension_model_role": role,
+                    "extension_purpose": purpose,
+                },
+            }
+            # Standalone model calls attach model-level callbacks via
+            # ``create_chat_model`` (``attach_tracing=True``), so they own the
+            # trace root and must inject Langfuse attribution here.
+            inject_langfuse_metadata(
+                invoke_config,
+                thread_id=None,
+                user_id=get_effective_user_id(),
+                assistant_id="extension_model_invocation",
+                model_name=name,
+                environment=os.environ.get("DEER_FLOW_ENV") or os.environ.get("ENVIRONMENT"),
+            )
+            return await model.ainvoke(messages, config=invoke_config)
 
     async def _invoke(self, request, call):
         role = request.model_role if request.model_role is not None else "default"
