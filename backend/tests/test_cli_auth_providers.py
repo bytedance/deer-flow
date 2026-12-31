@@ -201,8 +201,9 @@ class _FakeResponseStream:
     def raise_for_status(self):
         return None
 
-    def iter_lines(self):
-        yield from self._lines
+    def iter_bytes(self):
+        for line in self._lines:
+            yield f"{line}\n\n".encode()
 
 
 class _FakeHttpxClient:
