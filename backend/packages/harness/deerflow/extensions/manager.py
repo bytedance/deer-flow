@@ -210,6 +210,8 @@ class ExtensionManager:
         source_path = source_argument.resolve()
         managed_source: Path | None = None
         metadata: tuple[str, str, str] | None = None
+        remote_distribution: str | None = None
+        stale_source: str | None = None
         uv_source = source
         if source_path.is_dir():
             _validate_local_snapshot(source_path)
@@ -228,15 +230,14 @@ class ExtensionManager:
         else:
             if source_argument.exists():
                 raise ValueError("local extension sources must be directories so they can be snapshotted for deployment")
-            _validate_remote_source(source)
+            requirement = _validate_remote_source(source)
             if replace:
-                try:
-                    remote_distribution = _normalize_distribution(Requirement(source).name)
-                except InvalidRequirement:
-                    remote_distribution = None
-                if remote_distribution is not None:
+                if requirement is not None:
+                    remote_distribution = _normalize_distribution(requirement.name)
                     if remote_distribution not in _extension_dependency_names(self.pyproject_path):
                         raise ValueError(f"extension {remote_distribution!r} is not installed; use install")
+                    if requirement.url is None:
+                        stale_source = _overriding_source(remote_distribution, self.pyproject_path)
                 elif _installed_git_distribution(source, self.pyproject_path) is None:
                     # Bare git+ URLs are not named Requirements; resolve them
                     # against the already-installed extensions group instead.
@@ -276,6 +277,13 @@ class ExtensionManager:
                 )
             uv_attempted = True
             try:
+                if stale_source is not None:
+                    # uv add keeps the source entry of a plain requirement, so
+                    # the old Git, URL or path source would still be installed.
+                    _run_uv(
+                        ["uv", "remove", "--project", str(self.backend_dir), "--group", "extensions", "--frozen", "--", stale_source],
+                        self.backend_dir,
+                    )
                 _run_uv(
                     [
                         "uv",
@@ -298,10 +306,12 @@ class ExtensionManager:
                 managed_dependency_contents = tuple(_read_optional_bytes(snapshot.path) for snapshot in dependency_snapshots)
                 raise
             managed_dependency_contents = tuple(_read_optional_bytes(snapshot.path) for snapshot in dependency_snapshots)
+            if stale_source is not None and _overriding_source(stale_source, self.pyproject_path) is not None:
+                raise ValueError(f"another dependency group still uses the old source of {stale_source!r}; remove it from [tool.uv.sources] first")
             _validate_locked_local_sources(self.backend_dir / "uv.lock", self.backend_dir)
             _sync_environment(self.project_root, self.backend_dir, self.config_path)
             if metadata is None:
-                distribution = _identify_uv_added_distribution(
+                distribution = remote_distribution or _identify_uv_added_distribution(
                     self.pyproject_path,
                     specs_before=specs_before,
                     sources_before=sources_before,
@@ -726,14 +736,15 @@ def _is_link_like(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def _validate_remote_source(source: str) -> None:
+def _validate_remote_source(source: str) -> Requirement | None:
+    """Reject a source that is not deployable. Return its requirement, or None for a bare URL."""
     raw_source = source.strip()
     try:
         requirement = Requirement(raw_source)
     except InvalidRequirement:
         requirement = None
     if requirement is not None and requirement.url is None:
-        return
+        return requirement
 
     candidate = _strip_git_prefix(requirement.url if requirement is not None else raw_source)
     parsed = urllib.parse.urlsplit(candidate)
@@ -755,6 +766,7 @@ def _validate_remote_source(source: str) -> None:
         raise ValueError("remote extension sources must use HTTPS")
     if parsed.password is not None or (parsed.username is not None and scheme != "ssh"):
         raise ValueError("extension source URLs cannot contain embedded credentials")
+    return requirement
 
 
 def _strip_git_prefix(reference: str) -> str:
@@ -813,6 +825,19 @@ def _uv_sources(pyproject: Path) -> dict[str, Any]:
         document = tomllib.load(stream)
     sources = document.get("tool", {}).get("uv", {}).get("sources", {})
     return sources if isinstance(sources, dict) else {}
+
+
+def _overriding_source(distribution: str, pyproject: Path) -> str | None:
+    """Return the source entry that would override a plain package requirement.
+
+    An ``index`` entry only selects the package index, so it still applies.
+    """
+    for name, declared in _uv_sources(pyproject).items():
+        if _normalize_distribution(name) != _normalize_distribution(distribution):
+            continue
+        if any("index" not in entry for entry in (declared if isinstance(declared, list) else [declared])):
+            return name
+    return None
 
 
 def _distribution_name_from_spec(spec: str) -> str | None:

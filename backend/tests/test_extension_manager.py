@@ -476,14 +476,16 @@ def test_upgrade_repins_an_installed_git_source_and_preserves_private_config(tmp
     ]
 
 
+@pytest.mark.parametrize("previous", ["requirement", "git", "git-with-new-version", "directory"])
 def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
     tmp_path: Path,
     monkeypatch,
+    previous: str,
 ) -> None:
-    """Re-pinning ==2.0.0 to ==3.0.0 keeps the same distribution name.
+    """The source entry of a Git or directory install must not outlive the upgrade.
 
-    added_names is empty; identification must take the added_specs fallback so
-    private config/required/enabled survive the lock re-pin.
+    uv add keeps that entry, so the old code would stay installed. Private
+    config/required/enabled survive the change of source.
     """
     root = tmp_path / "deer-flow"
     simple_root = tmp_path / "simple"
@@ -503,16 +505,53 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
         encoding="utf-8",
     )
 
+    source = tmp_path / "demo-source"
+    source.mkdir()
+    _write_local_extension(source)
+
     with _serve_directory(simple_root) as index_url:
-        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
         manager = ExtensionManager(root)
-        manager.install("deerflow-extension-demo==2.0.0", yes=True)
+        if previous == "requirement":
+            monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
+            manager.install("deerflow-extension-demo==2.0.0", yes=True)
+        elif previous.startswith("git"):
+            revision = _commit_local_extension(source)
+            bare_repository = simple_root / "demo.git"
+            subprocess.run(["git", "clone", "-q", "--bare", str(source), str(bare_repository)], check=True)
+            subprocess.run(["git", "--git-dir", str(bare_repository), "update-server-info"], check=True)
+            manager.install(f"git+{index_url}/demo.git@{revision}", yes=True)
+            if previous == "git-with-new-version":
+                # Earlier managers changed the version but left the Git source.
+                project = root / "backend" / "pyproject.toml"
+                project.write_text(project.read_text(encoding="utf-8").replace('"deerflow-extension-demo"', '"deerflow-extension-demo==3.0.0"'), encoding="utf-8")
+        else:
+            manager.install(str(source), yes=True)
+        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
         config_path = root / "config.yaml"
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         config["plugins"][0]["required"] = True
         config["plugins"][0]["config"] = {"label": "keep-this"}
         config["plugins"][0]["enabled"] = False
         config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+        dependency_files = [root / "backend" / name for name in ("pyproject.toml", "uv.lock")]
+        before = [path.read_bytes() for path in dependency_files]
+        with pytest.raises(subprocess.CalledProcessError):
+            manager.upgrade("deerflow-extension-demo==9.0.0", yes=True)
+        assert [path.read_bytes() for path in dependency_files] == before
+        _assert_demo_entry_point_loads(root / "backend")
+
+        if previous == "git":
+            shared = dependency_files[0].read_text(encoding="utf-8").replace("[dependency-groups]\n", '[dependency-groups]\nother = ["deerflow-extension-demo"]\n')
+            dependency_files[0].write_text(shared, encoding="utf-8")
+            subprocess.run(["uv", "lock"], cwd=root / "backend", check=True)
+            locked = dependency_files[1].read_bytes()
+            with pytest.raises(ValueError, match="another dependency group"):
+                manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+            assert dependency_files[0].read_text(encoding="utf-8") == shared
+            assert dependency_files[1].read_bytes() == locked
+            for path, content in zip(dependency_files, before, strict=True):
+                path.write_bytes(content)
 
         result = manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
 
@@ -535,7 +574,8 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
     assert "deerflow-extension-demo==3.0.0" in pyproject
     assert "deerflow-extension-demo==2.0.0" not in pyproject
     assert re.search(r'name = "deerflow-extension-demo"\s+version = "3.0.0"', lock) is not None
-    assert not (root / "backend" / "extensions" / "sources" / "deerflow-extension-demo").exists()
+    assert "deerflow-extension-demo" not in tomllib.loads(pyproject)["tool"]["uv"].get("sources", {})
+    assert previous == "directory" or not (root / "backend" / "extensions" / "sources" / "deerflow-extension-demo").exists()
     plugins = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))["plugins"]
     assert plugins == [
         {
