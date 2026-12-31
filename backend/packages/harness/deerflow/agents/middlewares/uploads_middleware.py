@@ -16,6 +16,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import run_in_executor
 from langgraph.runtime import Runtime
 
+from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -251,10 +252,16 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
         # Server-appended synthetic hints (e.g. the conversation-references
         # notice) are hide_from_ui HumanMessages placed after the user's
         # message; they must not shadow it, or current uploads are missed.
+        # Genuine hidden replies also set hide_from_ui but carry a valid
+        # human_input_response; those are a hard boundary, never skipped.
         last_message_index = len(messages) - 1
         while last_message_index >= 0:
             candidate = messages[last_message_index]
-            if isinstance(candidate, HumanMessage) and (candidate.additional_kwargs or {}).get("hide_from_ui"):
+            if (
+                isinstance(candidate, HumanMessage)
+                and (candidate.additional_kwargs or {}).get("hide_from_ui")
+                and read_human_input_response(candidate.additional_kwargs) is None
+            ):
                 last_message_index -= 1
                 continue
             break
