@@ -1526,7 +1526,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         current global config, so a config hot reload cannot probe an endpoint
         that the already-created backend is not serving.
         """
-        if not AioSandboxProvider._lark_integration_active(user_id):
+        if not self._lark_integration_active(user_id):
             return False
         from deerflow.integrations.lark_cli import sandbox_lark_broker_active
 

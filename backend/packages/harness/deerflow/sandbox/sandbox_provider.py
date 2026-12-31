@@ -473,6 +473,8 @@ def _sandbox_config_already_validated_for(provider_id: str, sandbox_config: obje
     validated, so a hot reload during provider construction still warns about
     newly introduced unknown keys.
     """
+    if sandbox_config is None:
+        return False
     with _provider_lock:
         binding = _active_sandbox_binding
         binding_token = _active_binding_token
@@ -482,7 +484,7 @@ def _sandbox_config_already_validated_for(provider_id: str, sandbox_config: obje
     if pending is None:
         return False
     pending_spec, validated_sandbox_config = pending
-    return pending_spec.provider_id == provider_id and validated_sandbox_config is not None and validated_sandbox_config is sandbox_config
+    return pending_spec.provider_id == provider_id and validated_sandbox_config is sandbox_config
 
 
 _AIO_SHELL_SESSION_HEADROOM = 1

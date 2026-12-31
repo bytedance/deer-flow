@@ -2210,7 +2210,7 @@ def test_lark_broker_active_uses_remote_backend_credentials_and_observed_mode(tm
         return True
 
     monkeypatch.setattr(lark_cli, "sandbox_lark_broker_active", _fake_broker_active)
-    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda user_id=None: True)
 
     assert provider._lark_broker_active("alice", observed_mode=True) is True
     assert captured == {

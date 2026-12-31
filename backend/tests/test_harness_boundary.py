@@ -8,18 +8,23 @@ This test scans all Python files in the harness package and fails if any
 """
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
 HARNESS_ROOT = Path(__file__).parent.parent / "packages" / "harness" / "deerflow"
 BACKEND_ROOT = Path(__file__).parent.parent
+APP_ROOT = BACKEND_ROOT / "app"
+COMMUNITY_ROOT = HARNESS_ROOT / "community"
+SANDBOX_ROOT = HARNESS_ROOT / "sandbox"
+SANDBOX_CATALOG_PATH = SANDBOX_ROOT / "catalog.py"
+_BACKEND_ROOT_RESOLVED = BACKEND_ROOT.resolve()
+_HARNESS_PKG_ROOT_RESOLVED = (BACKEND_ROOT / "packages" / "harness").resolve()
+_COMMUNITY_ROOT_RESOLVED = COMMUNITY_ROOT.resolve()
 
 BANNED_PREFIXES = ("app.",)
 
-SANDBOX_CONTROL_PLANE_MODULES = (
-    "packages/harness/deerflow/sandbox/prewarm.py",
-    "packages/harness/deerflow/sandbox/sandbox_provider.py",
-    "packages/harness/deerflow/sandbox/config_validation.py",
-    "packages/harness/deerflow/sandbox/security.py",
+SANDBOX_CONTROL_PLANE_STATIC_MODULES = (
+    "packages/harness/deerflow/client.py",
     "packages/harness/deerflow/integrations/lark_cli.py",
     "app/gateway/app.py",
     "app/gateway/deps.py",
@@ -104,10 +109,11 @@ def _docstring_constant_ids(tree: ast.AST) -> set[int]:
     return docstrings
 
 
+@lru_cache(maxsize=2048)
 def _module_name_for_file(filepath: Path) -> tuple[str, bool] | None:
     """Return (module_name, is_package) for *filepath* so relative imports can be resolved."""
     resolved = filepath.resolve()
-    for root in (BACKEND_ROOT / "packages" / "harness", BACKEND_ROOT):
+    for root in (_HARNESS_PKG_ROOT_RESOLVED, _BACKEND_ROOT_RESOLVED):
         try:
             relative = resolved.relative_to(root)
         except ValueError:
@@ -148,70 +154,82 @@ def _resolve_import_from_base(filepath: Path, node: ast.ImportFrom) -> str | Non
     return ".".join(base_parts)
 
 
-def _imported_module_aliases(filepath: Path, tree: ast.AST) -> dict[str, str]:
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    aliases[alias.asname] = alias.name
-                else:
-                    root = alias.name.split(".")[0]
-                    aliases[root] = root
-        elif isinstance(node, ast.ImportFrom):
-            base = _resolve_import_from_base(filepath, node)
-            if base is None:
-                continue
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                target = f"{base}.{alias.name}" if base else alias.name
-                aliases[alias.asname or alias.name] = target
-    return aliases
+def _display_path(filepath: Path) -> str:
+    try:
+        return filepath.resolve().relative_to(_BACKEND_ROOT_RESOLVED).as_posix()
+    except ValueError:
+        return filepath.name
 
 
-def _attribute_chain_path(node: ast.Attribute, aliases: dict[str, str]) -> str | None:
+def _attribute_chain_paths(node: ast.Attribute, aliases: dict[str, set[str]]) -> list[str]:
     attributes: list[str] = []
     current: ast.AST = node
     while isinstance(current, ast.Attribute):
         attributes.append(current.attr)
         current = current.value
     if not isinstance(current, ast.Name):
-        return None
-    root = aliases.get(current.id, current.id)
-    return ".".join([root, *reversed(attributes)])
+        return []
+    roots = sorted(aliases.get(current.id, {current.id}))
+    suffix = list(reversed(attributes))
+    return [".".join([root, *suffix]) for root in roots]
 
 
-def _hardcoded_sandbox_provider_violations(filepath: Path) -> list[str]:
-    source = filepath.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(filepath))
+def _community_sandbox_import_violations(filepath: Path, tree: ast.AST | None = None) -> list[str]:
+    if tree is None:
+        source = filepath.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(filepath))
+    label = _display_path(filepath)
     violations: list[str] = []
+    aliases: dict[str, set[str]] = {}
+    attribute_nodes: list[ast.Attribute] = []
+    nested_attribute_ids: set[int] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
+                if alias.asname:
+                    aliases.setdefault(alias.asname, set()).add(alias.name)
+                else:
+                    root = alias.name.split(".")[0]
+                    aliases.setdefault(root, set()).add(root)
                 if _matches_banned_community_sandbox_module(alias.name):
-                    violations.append(f"  {filepath.name}:{node.lineno}  imports {alias.name}")
+                    violations.append(f"  {label}:{node.lineno}  imports {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             base = _resolve_import_from_base(filepath, node)
             if base is None:
                 continue
             candidates = [base] if base else []
-            candidates.extend(f"{base}.{alias.name}" if base else alias.name for alias in node.names)
+            for alias in node.names:
+                target = f"{base}.{alias.name}" if base else alias.name
+                candidates.append(target)
+                if alias.name != "*":
+                    aliases.setdefault(alias.asname or alias.name, set()).add(target)
             for candidate in dict.fromkeys(candidates):
                 if candidate and _matches_banned_community_sandbox_module(candidate):
-                    violations.append(f"  {filepath.name}:{node.lineno}  imports {candidate}")
+                    violations.append(f"  {label}:{node.lineno}  imports {candidate}")
                     break
+        elif isinstance(node, ast.Attribute):
+            attribute_nodes.append(node)
+            if isinstance(node.value, ast.Attribute):
+                nested_attribute_ids.add(id(node.value))
 
-    aliases = _imported_module_aliases(filepath, tree)
-    attribute_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)]
-    nested_attribute_ids = {id(node.value) for node in attribute_nodes if isinstance(node.value, ast.Attribute)}
     for node in attribute_nodes:
         if id(node) in nested_attribute_ids:
             continue
-        path = _attribute_chain_path(node, aliases)
-        if path is not None and _matches_banned_community_sandbox_module(path):
-            violations.append(f"  {filepath.name}:{node.lineno}  references {path}")
+        for path in _attribute_chain_paths(node, aliases):
+            if _matches_banned_community_sandbox_module(path):
+                violations.append(f"  {label}:{node.lineno}  references {path}")
+                break
+
+    return violations
+
+
+def _hardcoded_sandbox_provider_literal_violations(filepath: Path, tree: ast.AST | None = None) -> list[str]:
+    if tree is None:
+        source = filepath.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(filepath))
+    label = _display_path(filepath)
+    violations: list[str] = []
 
     docstrings = _docstring_constant_ids(tree)
     normalized_markers = tuple(marker.lower() for marker in BANNED_SANDBOX_PROVIDER_STRINGS)
@@ -223,16 +241,45 @@ def _hardcoded_sandbox_provider_violations(filepath: Path) -> list[str]:
         lowered = node.value.lower()
         for marker, normalized in zip(BANNED_SANDBOX_PROVIDER_STRINGS, normalized_markers):
             if normalized in lowered:
-                violations.append(f"  {filepath.name}:{node.lineno}  contains {marker!r}")
+                violations.append(f"  {label}:{node.lineno}  contains {marker!r}")
                 break
 
     return violations
 
 
-def test_sandbox_control_plane_modules_do_not_hardcode_community_sandbox_providers():
+def _hardcoded_sandbox_provider_violations(filepath: Path) -> list[str]:
+    source = filepath.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(filepath))
+    return _community_sandbox_import_violations(filepath, tree) + _hardcoded_sandbox_provider_literal_violations(filepath, tree)
+
+
+def _sandbox_control_plane_files() -> list[Path]:
+    files = [BACKEND_ROOT / relative_path for relative_path in SANDBOX_CONTROL_PLANE_STATIC_MODULES]
+    sandbox_files = [path for path in sorted(SANDBOX_ROOT.rglob("*.py")) if path.resolve() != SANDBOX_CATALOG_PATH.resolve()]
+    return sorted({path.resolve(): path for path in [*files, *sandbox_files]}.values())
+
+
+def _non_community_backend_files() -> list[Path]:
+    harness_files = [path for path in sorted(HARNESS_ROOT.rglob("*.py")) if _COMMUNITY_ROOT_RESOLVED not in path.resolve().parents]
+    app_files = sorted(APP_ROOT.rglob("*.py"))
+    return [*harness_files, *app_files]
+
+
+def test_core_and_app_modules_do_not_import_community_sandbox_providers():
+    files = _non_community_backend_files()
+    assert files
     violations: list[str] = []
-    for relative_path in SANDBOX_CONTROL_PLANE_MODULES:
-        filepath = BACKEND_ROOT / relative_path
+    for filepath in files:
+        violations.extend(_community_sandbox_import_violations(filepath))
+
+    assert not violations, "Core harness (outside community/) and app modules must not import or reference community sandbox provider packages directly:\n" + "\n".join(violations)
+
+
+def test_sandbox_control_plane_modules_do_not_hardcode_community_sandbox_providers():
+    files = _sandbox_control_plane_files()
+    assert files
+    violations: list[str] = []
+    for filepath in files:
         assert filepath.is_file(), filepath
         violations.extend(_hardcoded_sandbox_provider_violations(filepath))
 
@@ -287,6 +334,14 @@ def test_sandbox_provider_hardcoding_guard_flags_alias_imports_and_literals(tmp_
     violations = _hardcoded_sandbox_provider_violations(attribute_chain)
     assert any("deerflow.community.aio_sandbox" in violation for violation in violations)
     assert any("deerflow.community.e2b_sandbox" in violation for violation in violations)
+
+    shadowed_alias = tmp_path / "shadowed_alias.py"
+    shadowed_alias.write_text(
+        "def first():\n    from deerflow import community as pkg\n    return pkg.tenki.TenkiSandboxProvider\n\ndef second():\n    from deerflow import config as pkg\n    return pkg.sandbox_config\n",
+        encoding="utf-8",
+    )
+    violations = _community_sandbox_import_violations(shadowed_alias)
+    assert any("deerflow.community.tenki" in violation for violation in violations)
 
     boxlite_literal = tmp_path / "boxlite_literal.py"
     boxlite_literal.write_text('PROVIDER = "BoxliteProvider"\n', encoding="utf-8")
