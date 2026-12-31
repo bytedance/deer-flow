@@ -918,7 +918,7 @@ def test_final_response_schema_is_scoped_to_the_completed_root_turn(isolated_app
     from deerflow.config.app_config import get_app_config
 
     get_app_config().database.checkpoint_channel_mode = checkpoint_mode
-    result = {"message": "x" * 2200 + "<think>literal</think>"}
+    result = {"message": "x" * 2200 + "<think>literal</think>", "id": 9007199254740993, "score": 0.1}
     model = build_single_tool_call_model(tool_name="ask_clarification", tool_args={"question": "Which one?", "clarification_type": "missing_info"}, final_text=json.dumps(result))
     model.responses.append(AIMessage(content="Unrelated answer"))
     schema = {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}}
@@ -954,6 +954,33 @@ def test_final_response_schema_is_scoped_to_the_completed_root_turn(isolated_app
         retry = client.post(f"{root}/runs/wait", json=answer, headers=keyed).raise_for_status().json()
         assert retry["structured_response"] == result and "messages" not in retry
         extra_model.assert_not_called()
+
+
+@pytest.mark.parametrize(("token", "rounded"), [("9007199254740993.0", 9007199254740992), ("1e23", 99999999999999991611392)])
+def test_structured_output_rejects_rounding_in_schema_and_answer(isolated_app, token, rounded):
+    from starlette.testclient import TestClient
+
+    answer = f'{{"id":{token}}}'
+    model = FakeToolCallingModel(responses=[AIMessage(content=answer)])
+    schema = {"type": "object", "properties": {"id": {"const": rounded}}}
+    body = _run_body(context={"final_response_schema": schema})
+    with (
+        patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model),
+        patch("deerflow.utils.oneshot_llm.create_chat_model") as formatter,
+        TestClient(isolated_app) as client,
+    ):
+        csrf = _register_user(client)
+        path = f"/api/threads/{_create_thread(client, csrf)}/runs/wait"
+        headers = {"X-CSRF-Token": csrf, "Idempotency-Key": "numeric-id", "Content-Type": "application/json"}
+        # Send the literal token before the HTTP client can round it to the other ID.
+        raw = json.dumps(body).replace(str(rounded), token)
+        assert client.post(path, content=raw, headers=headers).status_code == 422
+        result = client.post(path, json=body, headers=headers).raise_for_status().json()
+        assert result["messages"][-1]["content"] == answer
+        retry = client.post(path, json=body, headers=headers).raise_for_status().json()
+        assert retry == {"status": "success", "error": None, "output_status": "invalid"}
+        assert result["output_status"] == "invalid" and "structured_response" not in result
+        formatter.assert_not_called()
 
 
 def test_structured_output_survives_gateway_restart(isolated_app):

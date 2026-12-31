@@ -1,6 +1,7 @@
 """Worker-level regression tests for the terminal run.delivery event (#4272 slice 1)."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -108,6 +109,24 @@ def test_final_response_skips_unfinished_or_unowned_answers():
     ):
         last = answer.model_copy(update=fields)
         assert _final_run_answer([answer, last], set(), {}) is None
+
+
+@pytest.mark.anyio
+async def test_concurrent_final_responses_wait_for_validation_capacity():
+    schema = await structured_output.validate_final_response_schema({"type": "object", "required": ["id"]})
+    calls = [structured_output.format_final_response(schema, '{"id":42}', app_config=None, model_name=None, thread_id=str(i), journal=None) for i in range(5)]
+    outputs = await asyncio.gather(*calls)
+    assert outputs == [{"output_status": "ready", "structured_response": {"id": 42}}] * 5
+
+
+@pytest.mark.anyio
+async def test_validation_capacity_wait_is_cancellable_and_only_for_admitted_runs(monkeypatch):
+    monkeypatch.setattr(structured_output, "_VALIDATION_SLOTS", threading.BoundedSemaphore(0))
+    with pytest.raises(RuntimeError, match="at capacity"):
+        await structured_output.validate_final_response_schema({"type": "object"})
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await structured_output.format_final_response('{"type":"object"}', "{}", app_config=None, model_name=None, thread_id="t", journal=None)
 
 
 @pytest.mark.anyio

@@ -672,6 +672,10 @@ references. The shared validator reserves `$ref`, `$dynamicRef` and
 The canonical schema and answer each have a 64 KiB UTF-8 limit
 and a nesting limit of 32. Invalid schemas, including explicit null, return
 422 before execution. Temporary validator unavailability returns 503.
+Admitted runs wait for a validation slot within the validation timeout.
+If a decimal loses precision during validation or serialization, the Gateway rejects the
+schema with 422 or the worker marks the answer `invalid`. Use JSON integers
+or strings for large identifiers.
 Stateless requests, managed worker runs and schemas passed via `config`
 are unsupported.
 

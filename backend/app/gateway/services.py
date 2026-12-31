@@ -112,7 +112,7 @@ from deerflow.runtime.keyed_lock import KeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
 from deerflow.runtime.runs.naming import resolve_root_run_name
 from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS
-from deerflow.runtime.runs.structured_output import validate_final_response_schema
+from deerflow.runtime.runs.structured_output import parse_output_float, validate_final_response_schema
 from deerflow.runtime.secret_context import (
     LegacyRunMetadataSecretError,
     redact_config_secrets,
@@ -2873,7 +2873,11 @@ async def start_run_reporting_reuse(
             raise HTTPException(422, "final_response_schema requires a thread-scoped run")
         body_context = dict(body_context)
         try:
-            final_response_schema = await validate_final_response_schema(body_context.pop("final_response_schema"))
+            schema = body_context.pop("final_response_schema")
+            if isinstance(request, Request):
+                # FastAPI has already rounded floating-point tokens in the parsed body.
+                schema = json.loads(await request.body(), parse_float=parse_output_float)["context"]["final_response_schema"]
+            final_response_schema = await validate_final_response_schema(schema)
         except ValueError as exc:
             raise HTTPException(422, "Invalid or unsupported context.final_response_schema") from exc
         except RuntimeError as exc:

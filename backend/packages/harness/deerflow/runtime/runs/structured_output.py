@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -36,6 +37,19 @@ _INSTRUCTION = (
 )
 
 
+def parse_output_float(token: str) -> float | Decimal:
+    """Leave lossy numbers as Decimal so _check_shape rejects them only within the schema or answer."""
+    try:
+        original = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError("Invalid JSON number") from exc
+    number = float(token)
+    # A float such as 1e23 prints unchanged but compares equal to a different integer.
+    if number.is_integer() and number != original:
+        return original
+    return number if Decimal(str(number)) == original else original
+
+
 def _check_shape(value: object, remaining: int = _MAX_BYTES, depth: int = 0) -> int:
     """Bound traversal before sorting a caller's keys or copying a result into storage."""
     if remaining <= 0 or depth > _MAX_DEPTH:
@@ -59,15 +73,18 @@ def _check_shape(value: object, remaining: int = _MAX_BYTES, depth: int = 0) -> 
 
 
 async def _validate(schema_json: str, content: str | None = None) -> bool:
-    if not _VALIDATION_SLOTS.acquire(blocking=False):
-        raise RuntimeError("Schema validation at capacity")
     try:
         async with asyncio.timeout(_VALIDATION_TIMEOUT):
-            return await validate_model_schema(schema_json, content)
+            while not _VALIDATION_SLOTS.acquire(blocking=False):
+                if content is None:
+                    raise RuntimeError("Schema validation at capacity")
+                await asyncio.sleep(0.05)
+            try:
+                return await validate_model_schema(schema_json, content)
+            finally:
+                _VALIDATION_SLOTS.release()
     except TimeoutError:
         raise RuntimeError("Schema validation timed out") from None
-    finally:
-        _VALIDATION_SLOTS.release()
 
 
 async def validate_final_response_schema(value: object) -> str:
@@ -86,7 +103,7 @@ async def _validated_object(schema_json: str, content: str) -> dict[str, Any] | 
         raise ValueError("Answer exceeds output limit")
     if not await _validate(schema_json, content):
         return None
-    result = json.loads(content)
+    result = json.loads(content, parse_float=parse_output_float)
     _check_shape(result)
     # Escaped lone surrogates cannot round-trip through the database or the HTTP response.
     json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
