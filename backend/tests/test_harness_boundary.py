@@ -1,11 +1,4 @@
-"""Boundary check: harness layer must not import from app layer.
-
-The deerflow-harness package (packages/harness/deerflow/) is a standalone,
-publishable agent framework. It must never depend on the app layer (app/).
-
-This test scans all Python files in the harness package and fails if any
-``from app.`` or ``import app.`` statement is found.
-"""
+"""Static import boundaries for the standalone harness and the backend."""
 
 import ast
 from functools import lru_cache
@@ -14,6 +7,7 @@ from pathlib import Path
 HARNESS_ROOT = Path(__file__).parent.parent / "packages" / "harness" / "deerflow"
 BACKEND_ROOT = Path(__file__).parent.parent
 APP_ROOT = BACKEND_ROOT / "app"
+EXTENSION_API_ROOT = BACKEND_ROOT / "packages" / "extension-api" / "deerflow_extension_api"
 COMMUNITY_ROOT = HARNESS_ROOT / "community"
 SANDBOX_ROOT = HARNESS_ROOT / "sandbox"
 SANDBOX_CATALOG_PATH = SANDBOX_ROOT / "catalog.py"
@@ -22,6 +16,37 @@ _HARNESS_PKG_ROOT_RESOLVED = (BACKEND_ROOT / "packages" / "harness").resolve()
 _COMMUNITY_ROOT_RESOLVED = COMMUNITY_ROOT.resolve()
 
 BANNED_PREFIXES = ("app.",)
+
+# RFC #10115: prune each dependency as its caller moves to a public API.
+PRIVATE_FRAMEWORK_IMPORTS = {
+    ("app/channels/manager.py", "langgraph_sdk._async.LangGraphClient"),
+    ("app/gateway/hitl_approval.py", "langgraph._internal._constants.NULL_TASK_ID"),
+    ("packages/harness/deerflow/models/assistant_payload_replay.py", "langchain_openai.chat_models.base._format_message_content"),
+    ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils"),
+    ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._AsyncHttpxClientWrapper"),
+    ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._DEFAULT_CONNECTION_LIMITS"),
+    ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._resolve_socket_options"),
+    ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._should_bypass_socket_options_for_proxy_env"),
+    ("packages/harness/deerflow/models/patched_minimax.py", "langchain_openai.chat_models.base._convert_delta_to_message_chunk"),
+    ("packages/harness/deerflow/models/patched_minimax.py", "langchain_openai.chat_models.base._create_usage_metadata"),
+    ("packages/harness/deerflow/models/vllm_provider.py", "langchain_openai.chat_models.base._create_usage_metadata"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph._internal._constants.CONFIG_KEY_CHECKPOINTER"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph._internal._constants.NS_END"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph._internal._constants.NS_SEP"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph._internal._constants.NULL_TASK_ID"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph._internal._constants.RESERVED"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph._internal._constants.RESUME"),
+    ("packages/harness/deerflow/runtime/checkpoint_state.py", "langgraph.pregel._task_status.read_task_statuses"),
+    ("packages/harness/deerflow/runtime/context_compaction.py", "langgraph._internal._constants.ERROR"),
+    ("packages/harness/deerflow/runtime/context_compaction.py", "langgraph._internal._constants.ERROR_SOURCE_NODE"),
+    ("packages/harness/deerflow/runtime/context_compaction.py", "langgraph._internal._constants.INTERRUPT"),
+    ("packages/harness/deerflow/runtime/context_compaction.py", "langgraph._internal._constants.NULL_TASK_ID"),
+    ("packages/harness/deerflow/runtime/context_compaction.py", "langgraph._internal._constants.RESUME"),
+    ("packages/harness/deerflow/runtime/context_compaction.py", "langgraph._internal._constants.TASKS"),
+    ("packages/harness/deerflow/sandbox/lease.py", "langgraph._internal._constants.CONFIG_KEY_CALL"),
+    ("packages/harness/deerflow/subagents/checkpoints.py", "langgraph._internal._constants.CONFIG_KEY_CHECKPOINTER"),
+    ("packages/harness/deerflow/subagents/checkpoints.py", "langgraph._internal._constants.NS_SEP"),
+}
 
 SANDBOX_CONTROL_PLANE_STATIC_MODULES = (
     "packages/harness/deerflow/client.py",
@@ -161,7 +186,7 @@ def _display_path(filepath: Path) -> str:
         return filepath.name
 
 
-def _attribute_chain_paths(node: ast.Attribute, aliases: dict[str, set[str]]) -> list[str]:
+def _attribute_chain_paths(node: ast.expr, aliases: dict[str, set[str]], *, require_import: bool = False) -> list[str]:
     attributes: list[str] = []
     current: ast.AST = node
     while isinstance(current, ast.Attribute):
@@ -169,9 +194,165 @@ def _attribute_chain_paths(node: ast.Attribute, aliases: dict[str, set[str]]) ->
         current = current.value
     if not isinstance(current, ast.Name):
         return []
-    roots = sorted(aliases.get(current.id, {current.id}))
+    roots = sorted(aliases.get(current.id, set() if require_import else {current.id}))
     suffix = list(reversed(attributes))
     return [".".join([root, *suffix]) for root in roots]
+
+
+def _is_private_segment(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _is_framework_package(root: str) -> bool:
+    return root in ("langchain", "langgraph") or root.startswith(("langchain_", "langgraph_"))
+
+
+def _resolve_dynamic_import_target(name: str, package: str | None) -> str:
+    if not name.startswith(".") or not package:
+        return name
+    dots = len(name) - len(name.lstrip("."))
+    tail = name[dots:]
+    pkg_parts = package.split(".")
+    ascents = dots - 1
+    if ascents > len(pkg_parts):
+        return name
+    base_parts = pkg_parts[: len(pkg_parts) - ascents]
+    if tail:
+        base_parts.extend(tail.split("."))
+    return ".".join(base_parts)
+
+
+def _private_framework_imports(filepath: Path) -> dict[str, int]:
+    tree = ast.parse(filepath.read_text(encoding="utf-8"), filename=str(filepath))
+    aliases: dict[str, set[str]] = {}
+    targets: dict[str, int] = {}
+
+    def record(target: str, lineno: int) -> None:
+        parts = target.split(".")
+        if _is_framework_package(parts[0]) and any(_is_private_segment(part) for part in parts[1:]):
+            targets.setdefault(target, lineno)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                record(alias.name, alias.lineno)
+                root = alias.name.partition(".")[0]
+                aliases.setdefault(alias.asname or root, set()).add(alias.name if alias.asname else root)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            for alias in node.names:
+                target = f"{node.module}.{alias.name}"
+                record(target, alias.lineno)
+                # A from-import can bind a class such as BaseTool. Only follow module-style names.
+                if alias.name.islower():
+                    aliases.setdefault(alias.asname or alias.name, set()).add(target)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _is_private_segment(node.attr):
+            for target in _attribute_chain_paths(node, aliases, require_import=True):
+                record(target, node.lineno)
+        elif isinstance(node, ast.Call):
+            name = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                func_paths = _attribute_chain_paths(node.func, aliases)
+                if "importlib.import_module" in func_paths:
+                    pkg_node = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "package"), None)
+                    package = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else None
+                    record(_resolve_dynamic_import_target(name.value, package), node.lineno)
+                elif any(path in ("__import__", "builtins.__import__") for path in func_paths):
+                    record(name.value, node.lineno)
+    return targets
+
+
+def _private_framework_violations(files: list[Path], allowlist: set[tuple[str, str]]) -> list[str]:
+    found = {(_display_path(path), target): line for path in files for target, line in _private_framework_imports(path).items()}
+    violations = [f"  {path}:{found[path, target]}  new private dependency: {target}" for path, target in sorted(found.keys() - allowlist)]
+    violations.extend(f"  {path}  stale allowlist entry — please prune it: {target}" for path, target in sorted(allowlist - found.keys()))
+    return violations
+
+
+def test_backend_does_not_add_private_framework_imports():
+    files = [path for root in (HARNESS_ROOT, APP_ROOT, EXTENSION_API_ROOT) for path in root.rglob("*.py")]
+    assert files
+    violations = _private_framework_violations(files, PRIVATE_FRAMEWORK_IMPORTS)
+    assert not violations, "RFC #10115: use public LangChain and LangGraph APIs and prune removed private dependencies.\n" + "\n".join(violations)
+
+
+def test_private_framework_guard_allows_public_imports_and_instance_attributes(tmp_path):
+    allowed = tmp_path / "allowed.py"
+    allowed.write_text(
+        "import langgraph_sdk as sdk\n"
+        "import langgrapher\n"
+        "from langgraph_sdk import __version__ as version\n"
+        "from langchain_core.tools import BaseTool\n"
+        "from .langgraph_adapter import _helper\n"
+        "client = sdk.get_client()\n"
+        "client._transport, sdk.__version__, BaseTool._to_args_and_kwargs.__code__, langgrapher._helper\n"
+        "getattr(client, '_client', None)\n"
+        "langgraph_client._state\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(allowed) == {}
+
+
+def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
+    source = tmp_path / "imports.py"
+    source.write_text(
+        "import langgraph._internal._constants\n"
+        "from langgraph.pregel._task_status import read_task_statuses\n"
+        "from langchain_openai.chat_models.base import _create_usage_metadata as usage\n"
+        "import langgraph_sdk as sdk\n"
+        "sdk._async.LangGraphClient\n"
+        "from langchain_core import messages as msg\n"
+        "msg.utils._convert()\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(source) == {
+        "langgraph._internal._constants": 1,
+        "langgraph.pregel._task_status.read_task_statuses": 2,
+        "langchain_openai.chat_models.base._create_usage_metadata": 3,
+        "langgraph_sdk._async": 5,
+        "langchain_core.messages.utils._convert": 7,
+    }
+
+
+def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
+    source = tmp_path / "dynamic.py"
+    source.write_text(
+        "import importlib\n"
+        "from builtins import __import__ as dyn_import\n"
+        "from importlib import import_module as load\n"
+        'importlib.import_module("langgraph._internal._constants")\n'
+        'load(name="langgraph_sdk._async")\n'
+        'load("._internal", package="langgraph")\n'
+        '__import__("langchain_extra._private")\n'
+        'dyn_import("langgraph.pregel._task_status")\n'
+        'importlib.import_module("langchain_core.messages")\n'
+        'other.import_module("langgraph._private")\n',
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(source) == {
+        "langgraph._internal._constants": 4,
+        "langgraph_sdk._async": 5,
+        "langgraph._internal": 6,
+        "langchain_extra._private": 7,
+        "langgraph.pregel._task_status": 8,
+    }
+
+
+def test_private_framework_allowlist_matches_file_and_symbol_and_detects_removals(tmp_path):
+    source = tmp_path / "existing.py"
+    other = tmp_path / "other.py"
+    allowed = {("existing.py", "langgraph._internal._constants.RESUME")}
+    source.write_text("from langgraph._internal._constants import RESUME\n", encoding="utf-8")
+    assert _private_framework_violations([source], allowed) == []
+
+    source.write_text("from langgraph._internal._constants import TASKS\n", encoding="utf-8")
+    other.write_text("from langgraph._internal._constants import RESUME\n", encoding="utf-8")
+    violations = _private_framework_violations([source, other], allowed)
+    assert len(violations) == 3
+    assert any("existing.py:1" in issue and "TASKS" in issue for issue in violations)
+    assert any("other.py:1" in issue and "RESUME" in issue for issue in violations)
+    assert any("stale allowlist entry" in issue and "existing.py" in issue and "RESUME" in issue for issue in violations)
 
 
 def _community_sandbox_import_violations(filepath: Path, tree: ast.AST | None = None) -> list[str]:
