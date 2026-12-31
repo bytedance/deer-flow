@@ -14,8 +14,12 @@
 
 https://github.com/user-attachments/assets/a8bcadc4-e040-4cf2-8fda-dd768b999c18
 
+</div>
+
 > [!NOTE]
 > &rlm;**DeerFlow 2.0 إعادة كتابة كاملة من الصفر.** لا يتشارك أي كود مع الإصدار الأول. إذا كنت تبحث عن إطار عمل البحث العميق الأصلي (Deep Research)، فستجده في [الفرع `1.x`](https://github.com/bytedance/deer-flow/tree/main-1.x)، وصيانته مستمرة — والمساهمات هناك ما زالت مرحَّبًا بها. أما التطوير النشط فقد انتقل إلى الإصدار 2.0.
+
+<div dir="rtl">
 
 ## الموقع الرسمي
 
