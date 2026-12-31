@@ -490,6 +490,21 @@ def test_app_config_stays_read_only() -> None:
     assert "ro" in _mount_options(mount), f"no API writes {APP_CONFIG_TARGET}; it must stay read-only: {mount}"
 
 
+EXTENSIONS_OVERLAY_TARGET = "/var/lib/deer-flow/extensions"
+
+
+def test_runtime_extensions_live_on_their_own_named_volume() -> None:
+    compose = yaml.safe_load(PROD_COMPOSE.read_text(encoding="utf-8"))
+    mount = _gateway_volume_for(EXTENSIONS_OVERLAY_TARGET)
+    assert mount.split(":")[0] == "gateway-extensions", f"runtime extension installs must survive a container recreate: {mount}"
+    assert "ro" not in _mount_options(mount), f"the extension CLI writes {EXTENSIONS_OVERLAY_TARGET}: {mount}"
+    assert "gateway-extensions" in compose["volumes"], "the named volume must be declared so Compose creates it"
+
+    environment = compose["services"]["gateway"]["environment"]
+    entries = [entry for entry in environment if str(entry).startswith("DEER_FLOW_EXTENSIONS_DIR=")]
+    assert entries == [f"DEER_FLOW_EXTENSIONS_DIR={EXTENSIONS_OVERLAY_TARGET}"], f"the Gateway and the extension CLI must agree on the overlay directory: {entries}"
+
+
 # --- test_compose_nginx_image_pin ---
 
 EXACT_TAG = re.compile(r"^[^:]+:\d+\.\d+\.\d+(-[a-z]+)?$")
