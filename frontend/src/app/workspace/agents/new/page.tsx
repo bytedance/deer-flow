@@ -38,6 +38,7 @@ import {
   getAgent,
 } from "@/core/agents/api";
 import { useAuth } from "@/core/auth/AuthProvider";
+import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   buildHumanInputResponseText,
@@ -101,7 +102,8 @@ export default function NewAgentPage() {
   );
 
   const threadId = useMemo(() => uuid(), []);
-  const { refreshUser } = useAuth();
+  const { user, refreshUser } = useAuth();
+  const canCreateRuns = hasPermission(user, PERMISSIONS.RUNS_CREATE);
 
   const { thread, sendMessage } = useThreadStream({
     threadId: undefined,
@@ -239,14 +241,14 @@ export default function NewAgentPage() {
   const handleChatSubmit = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || thread.isLoading) return;
+      if (!trimmed || thread.isLoading || !canCreateRuns) return;
       await sendMessage(
         threadId,
         { text: trimmed, files: [] },
         { agent_name: agentName },
       );
     },
-    [agentName, sendMessage, thread.isLoading, threadId],
+    [agentName, canCreateRuns, sendMessage, thread.isLoading, threadId],
   );
 
   const handleSubmitHumanInput = useCallback(
@@ -433,7 +435,9 @@ export default function NewAgentPage() {
                 threadId={threadId}
                 thread={thread}
                 onSubmitHumanInput={
-                  agentName ? handleSubmitHumanInput : undefined
+                  agentName && canCreateRuns
+                    ? handleSubmitHumanInput
+                    : undefined
                 }
               />
             </div>
@@ -464,16 +468,18 @@ export default function NewAgentPage() {
                   </div>
                 ) : (
                   <PromptInput
-                    disabled={thread.isLoading}
+                    disabled={thread.isLoading || !canCreateRuns}
                     onSubmit={({ text }) => void handleChatSubmit(text)}
                   >
                     <PromptInputTextarea
                       autoFocus
                       placeholder={t.agents.createPageSubtitle}
-                      disabled={thread.isLoading}
+                      disabled={thread.isLoading || !canCreateRuns}
                     />
                     <PromptInputFooter className="justify-end">
-                      <PromptInputSubmit disabled={thread.isLoading} />
+                      <PromptInputSubmit
+                        disabled={thread.isLoading || !canCreateRuns}
+                      />
                     </PromptInputFooter>
                   </PromptInput>
                 )}
