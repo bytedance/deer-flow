@@ -6,9 +6,11 @@ import json
 import logging
 import ssl
 import threading
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 
@@ -20,6 +22,39 @@ def public_dns():
         return_value=[ipaddress.ip_address("93.184.216.34")],
     ):
         yield
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("public_dns")
+@pytest.mark.parametrize(
+    ("name", "status", "error_type"),
+    [
+        ("web_search", 401, "auth"),
+        ("web_fetch", 429, "rate_limited"),
+        ("web_search", 503, "transient"),
+        ("web_search", 200, "unknown"),
+        ("web_fetch", 200, "unknown"),
+    ],
+)
+async def test_firecrawl_error_uses_provider_status_not_prose(monkeypatch, name, status, error_type):
+    from firecrawl.v2.utils import http_client_async
+
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+    from deerflow.community.firecrawl import tools
+
+    respond = Mock(return_value=httpx.Response(status, json={"success": False, "error": "HTTP 403 in response text"}))
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(http_client_async, "httpx", SimpleNamespace(AsyncClient=client, Limits=httpx.Limits, HTTPError=httpx.HTTPError))
+    monkeypatch.setattr(tools, "_get_tool_config_extra", lambda _: {"api_key": "offline-test-key"})
+    tool, args = (tools.web_search_tool, {"query": "test"}) if name == "web_search" else (tools.web_fetch_tool, {"url": "https://example.com"})
+    message = await tool.ainvoke({"type": "tool_call", "name": name, "id": "fc-1", "args": args})
+
+    respond.assert_called_once()
+    assert message.content.startswith("Error:")
+    assert message.artifact == ({"deerflow_http_response": {"status_code": status}} if status >= 400 else None)
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert meta["status"] == "error"
+    assert meta["error_type"] == error_type
 
 
 class TestWebSearchTool:
