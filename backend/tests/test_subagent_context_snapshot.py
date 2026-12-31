@@ -471,3 +471,101 @@ def test_snapshot_keeps_only_result_paired_calls_in_mixed_dispatch(tool_name, re
 @pytest.mark.parametrize("state", [{}, {"messages": [], "summary_text": ""}, {"messages": [SystemMessage(content="system only")]}])
 def test_empty_context_has_no_snapshot(state):
     assert ParentContextSnapshot.from_state(state) is None
+
+
+@pytest.mark.parametrize("payload_kind", ["bytes", "bytearray", "circular"])
+def test_snapshot_omits_unserializable_tool_call_without_losing_sibling_or_history(caplog, payload_kind):
+    if payload_kind == "bytes":
+        payload = b"PRIVATE_TOOL_PAYLOAD"
+    elif payload_kind == "bytearray":
+        payload = bytearray(b"PRIVATE_TOOL_PAYLOAD")
+    else:
+        payload = {}
+        payload["loop"] = payload
+
+    messages = [
+        HumanMessage(content="BEFORE"),
+        AIMessage(
+            content="Running two tools.",
+            tool_calls=[
+                {"name": "read_file", "args": {"path": "README.md"}, "id": "good-call"},
+                {"name": "custom_tool", "args": {"payload": payload}, "id": "bad-call"},
+            ],
+        ),
+        ToolMessage(content="readme body", tool_call_id="good-call", name="read_file"),
+        ToolMessage(content="custom ok", tool_call_id="bad-call", name="custom_tool"),
+        HumanMessage(content="AFTER"),
+    ]
+    before_payload = messages[1].tool_calls[1]["args"]["payload"]
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.subagents.context_snapshot"):
+        snapshot = ParentContextSnapshot.from_state({"summary_text": "KEEP_SUMMARY", "messages": messages})
+
+    assert snapshot is not None
+    text = message_content_to_text(snapshot.to_message().content)
+    for expected in ("KEEP_SUMMARY", "BEFORE", "AFTER", "README.md", "Historical tool call omitted"):
+        assert expected in text
+    assert "PRIVATE_TOOL_PAYLOAD" not in snapshot.content_json
+    assert any(record.name == "deerflow.subagents.context_snapshot" and "custom_tool" in record.getMessage() for record in caplog.records)
+    assert messages[1].tool_calls[1]["args"]["payload"] is before_payload
+
+
+def test_snapshot_with_only_unserializable_tool_call_keeps_omission_notice_and_text(caplog):
+    messages = [
+        AIMessage(
+            content="I ran the tool",
+            tool_calls=[{"name": "custom_tool", "args": {"payload": b"PRIVATE_ONLY"}, "id": "bad-only"}],
+        ),
+        ToolMessage(content="ok", tool_call_id="bad-only", name="custom_tool"),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.subagents.context_snapshot"):
+        snapshot = ParentContextSnapshot.from_state({"messages": messages})
+
+    assert snapshot is not None
+    text = message_content_to_text(snapshot.to_message().content)
+    for expected in ("I ran the tool", "ok", "Historical tool call omitted"):
+        assert expected in text
+    assert "PRIVATE_ONLY" not in snapshot.content_json
+    assert any(record.name == "deerflow.subagents.context_snapshot" and "custom_tool" in record.getMessage() for record in caplog.records)
+
+
+def test_snapshot_ignores_missing_and_blank_tool_call_ids_without_false_pairing():
+    messages = [
+        AIMessage(
+            content="Mixed call ids",
+            tool_calls=[
+                {"name": "bash", "args": {"cmd": "NULL_ID"}, "id": None},
+                {"name": "bash", "args": {"cmd": "BLANK_ID"}, "id": ""},
+                {"name": "read_file", "args": {"path": "VALID_ID"}, "id": "valid-1"},
+            ],
+        ),
+        ToolMessage(content="blank result", tool_call_id=""),
+        ToolMessage(content="valid result", tool_call_id="valid-1"),
+    ]
+
+    snapshot = ParentContextSnapshot.from_state({"messages": messages})
+
+    assert snapshot is not None
+    text = message_content_to_text(snapshot.to_message().content)
+    assert "VALID_ID" in text
+    assert "NULL_ID" not in text
+    assert "BLANK_ID" not in text
+
+
+def test_snapshot_skips_non_dict_content_block_with_warning(caplog):
+    malformed = AIMessage.model_construct(
+        content=[None, 123, {"type": "text", "text": "SURVIVING_TEXT"}],
+        tool_calls=[],
+        additional_kwargs={},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.subagents.context_snapshot"):
+        snapshot = ParentContextSnapshot.from_state({"messages": [malformed]})
+
+    assert snapshot is not None
+    text = message_content_to_text(snapshot.to_message().content)
+    assert "SURVIVING_TEXT" in text
+    warnings = [record for record in caplog.records if record.name == "deerflow.subagents.context_snapshot"]
+    assert len(warnings) == 2
+    assert all("non-dict" in record.getMessage() for record in warnings)
