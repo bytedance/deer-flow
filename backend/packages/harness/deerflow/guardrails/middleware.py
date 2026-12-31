@@ -15,6 +15,7 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.audit_context import GUARDRAIL_RECORDER_CONTEXT_KEY, resolve_audit_recorder
 from deerflow.authz.outcome import AuthorizationOutcome, put_authorization_outcome
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.guardrails.oap_adapter import adapt_guardrail_provider
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason, GuardrailRequest
 from deerflow.runtime.events.catalog import MIDDLEWARE_GUARDRAIL_TAG
 from deerflow.runtime.user_context import resolve_runtime_owner
@@ -46,7 +47,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
     """
 
     def __init__(self, provider: GuardrailProvider, *, fail_closed: bool = True, passport: str | None = None):
-        self.provider = provider
+        self.provider = adapt_guardrail_provider(provider)
         self.fail_closed = fail_closed
         self.passport = passport
 

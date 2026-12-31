@@ -1097,3 +1097,215 @@ class TestMalformedDecisionAllowValidation:
         assert res_adp.status == "error" and "authz.denied" in res_adp.content
         outcome = pop_authorization_outcome(req_adp_deny.runtime.context, "c-adp-bool-deny")
         assert outcome is not None and outcome.decision == "denied" and outcome.reason_codes == ("authz.denied",)
+
+
+class TestOAPGuardrailProviderAdapter:
+    """Regression tests for APort's documented OAPGuardrailProvider (_ProviderResult)."""
+
+    @staticmethod
+    def _make_aport_types():
+        class _Reason:
+            __slots__ = ("code", "message")
+
+            def __init__(self, code: str, message: str = ""):
+                self.code = code
+                self.message = message
+
+        class _ProviderResult:
+            __slots__ = ("allow", "reasons", "policy_id", "metadata")
+
+            def __init__(self, allow, reasons=None, policy_id=None, metadata=None):
+                self.allow = allow
+                self.reasons = reasons if reasons is not None else []
+                self.policy_id = policy_id
+                self.metadata = metadata if metadata is not None else {}
+
+        return _Reason, _ProviderResult
+
+    @staticmethod
+    def _make_aport_provider(result_or_factory, *, framework_kwarg: bool = False):
+        def _init(self, framework: str = "generic"):
+            self.framework = framework
+
+        def _evaluate(self, request):
+            return result_or_factory(request) if callable(result_or_factory) else result_or_factory
+
+        async def _aevaluate(self, request):
+            return _evaluate(self, request)
+
+        attrs = {
+            "__module__": "aport_guardrails.providers.generic",
+            "name": "aport",
+            "evaluate": _evaluate,
+            "aevaluate": _aevaluate,
+        }
+        if framework_kwarg:
+            attrs["__init__"] = _init
+        cls = type("OAPGuardrailProvider", (), attrs)
+        return cls
+
+    def test_adapter_converts_allow_result_sync_and_async(self):
+        from deerflow.guardrails.oap_adapter import OAPGuardrailProviderAdapter
+
+        _Reason, _ProviderResult = self._make_aport_types()
+        result = _ProviderResult(
+            allow=True,
+            reasons=[_Reason("oap.allowed", "permitted")],
+            policy_id="system.command.execute",
+            metadata={"enforcement_mode": "enforce"},
+        )
+        provider_cls = self._make_aport_provider(result)
+        mw = GuardrailMiddleware(OAPGuardrailProviderAdapter(provider_cls()), fail_closed=True)
+
+        req_sync = _make_tool_call_request("bash", call_id="c-aport-allow-sync")
+        expected = MagicMock()
+        assert mw.wrap_tool_call(req_sync, MagicMock(return_value=expected)) is expected
+        outcome = pop_authorization_outcome(req_sync.runtime.context, "c-aport-allow-sync")
+        assert outcome is not None and outcome.decision == "allowed"
+        assert outcome.policy_id == "system.command.execute"
+        assert outcome.reason_codes == ("oap.allowed",)
+
+        req_async = _make_tool_call_request("bash", call_id="c-aport-allow-async")
+
+        async def async_handler(_r):
+            return expected
+
+        assert asyncio.run(mw.awrap_tool_call(req_async, async_handler)) is expected
+        outcome = pop_authorization_outcome(req_async.runtime.context, "c-aport-allow-async")
+        assert outcome is not None and outcome.decision == "allowed"
+        assert outcome.policy_id == "system.command.execute"
+
+    def test_adapter_converts_deny_result_sync_and_async(self):
+        from deerflow.guardrails.oap_adapter import OAPGuardrailProviderAdapter
+
+        _Reason, _ProviderResult = self._make_aport_types()
+        result = _ProviderResult(
+            allow=False,
+            reasons=[_Reason("oap.blocked_pattern", "Command contains blocked pattern: rm -rf")],
+            policy_id="system.command.execute",
+            metadata={"enforcement_mode": "enforce"},
+        )
+        provider_cls = self._make_aport_provider(result)
+        mw = GuardrailMiddleware(OAPGuardrailProviderAdapter(provider_cls()), fail_closed=True)
+
+        journal = _FakeJournal()
+        req_sync = _make_tool_call_request("bash", call_id="c-aport-deny-sync", context={"__run_journal": journal})
+        handler = MagicMock()
+        res_sync = mw.wrap_tool_call(req_sync, handler)
+        handler.assert_not_called()
+        assert res_sync.status == "error"
+        assert "oap.blocked_pattern" in res_sync.content
+        assert "rm -rf" in res_sync.content
+        outcome = pop_authorization_outcome(req_sync.runtime.context, "c-aport-deny-sync")
+        assert outcome is not None and outcome.decision == "denied"
+        assert outcome.policy_id == "system.command.execute"
+        assert journal.calls[-1]["action"] == "deny_tool_call"
+        assert journal.calls[-1]["changes"]["provider_error"] is False
+
+        req_async = _make_tool_call_request("bash", call_id="c-aport-deny-async")
+
+        async def async_handler(_r):
+            raise AssertionError("handler must not be called")
+
+        res_async = asyncio.run(mw.awrap_tool_call(req_async, async_handler))
+        assert res_async.status == "error"
+        assert "oap.blocked_pattern" in res_async.content
+
+    @pytest.mark.parametrize("malformed_allow", ["false", "deny", 1, 0, None])
+    def test_adapter_retains_strict_bool_validation(self, malformed_allow):
+        from deerflow.guardrails.oap_adapter import OAPGuardrailProviderAdapter
+
+        _Reason, _ProviderResult = self._make_aport_types()
+        provider = self._make_aport_provider(_ProviderResult(allow=malformed_allow, reasons=[_Reason("oap.allowed")]))()
+        adapter = OAPGuardrailProviderAdapter(provider)
+        gr = GuardrailRequest(tool_name="bash", tool_input={}, tool_call_id="c-aport-bad")
+
+        with pytest.raises(TypeError):
+            adapter.evaluate(gr)
+        with pytest.raises(TypeError):
+            asyncio.run(adapter.aevaluate(gr))
+
+        mw_closed = GuardrailMiddleware(adapter, fail_closed=True)
+        req_closed = _make_tool_call_request("bash", call_id="c-aport-bad-closed")
+        handler = MagicMock()
+        res = mw_closed.wrap_tool_call(req_closed, handler)
+        handler.assert_not_called()
+        assert res.status == "error" and "oap.evaluator_error" in res.content
+
+        journal = _FakeJournal()
+        mw_open = GuardrailMiddleware(adapter, fail_closed=False)
+        req_open = _make_tool_call_request("bash", call_id="c-aport-bad-open", context={"__run_journal": journal})
+        expected = MagicMock()
+        assert mw_open.wrap_tool_call(req_open, MagicMock(return_value=expected)) is expected
+        assert journal.calls[-1]["changes"]["provider_error"] is True
+
+    @pytest.mark.parametrize("bad_result", [SimpleNamespace(allow=True), None])
+    def test_adapter_rejects_non_oap_result_objects(self, bad_result):
+        from deerflow.guardrails.oap_adapter import OAPGuardrailProviderAdapter
+
+        adapter = OAPGuardrailProviderAdapter(self._make_aport_provider(bad_result)())
+        gr = GuardrailRequest(tool_name="bash", tool_input={}, tool_call_id="c-aport-non-oap")
+
+        with pytest.raises(TypeError):
+            adapter.evaluate(gr)
+        with pytest.raises(TypeError):
+            asyncio.run(adapter.aevaluate(gr))
+
+    def test_guardrail_middleware_auto_wraps_direct_aport_provider(self):
+        from deerflow.guardrails.oap_adapter import OAPGuardrailProviderAdapter
+
+        _Reason, _ProviderResult = self._make_aport_types()
+        aport_instance = self._make_aport_provider(_ProviderResult(allow=True, reasons=[_Reason("oap.allowed")], policy_id="p1"))()
+        mw = GuardrailMiddleware(aport_instance, fail_closed=True)
+        assert isinstance(mw.provider, OAPGuardrailProviderAdapter)
+
+        expected = MagicMock()
+        assert mw.wrap_tool_call(_make_tool_call_request("bash", call_id="c-auto-sync"), MagicMock(return_value=expected)) is expected
+
+        async def async_handler(_r):
+            return expected
+
+        assert asyncio.run(mw.awrap_tool_call(_make_tool_call_request("bash", call_id="c-auto-async"), async_handler)) is expected
+
+    @pytest.mark.parametrize("builder_name", ["build_lead_runtime_middlewares", "build_subagent_runtime_middlewares"])
+    def test_config_wiring_wraps_documented_aport_provider(self, monkeypatch, builder_name):
+        from deerflow.agents.middlewares import tool_error_handling_middleware as middleware_module
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.guardrails_config import GuardrailProviderConfig, GuardrailsConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+        from deerflow.guardrails.oap_adapter import APORT_OAP_PROVIDER_USE, OAPGuardrailProviderAdapter
+
+        _Reason, _ProviderResult = self._make_aport_types()
+        current = {"result": _ProviderResult(allow=True, reasons=[_Reason("oap.allowed")], policy_id="aport.policy")}
+        fake_cls = self._make_aport_provider(lambda _req: current["result"], framework_kwarg=True)
+        monkeypatch.setattr("deerflow.reflection.resolve_variable", lambda path: fake_cls if path == APORT_OAP_PROVIDER_USE else None)
+
+        config = AppConfig(
+            models=[],
+            sandbox=SandboxConfig(use="test"),
+            guardrails=GuardrailsConfig(
+                enabled=True,
+                fail_closed=True,
+                provider=GuardrailProviderConfig(use=APORT_OAP_PROVIDER_USE),
+            ),
+        )
+        builder = getattr(middleware_module, builder_name)
+        middlewares = builder(app_config=config)
+        guardrail_mw = next(m for m in middlewares if isinstance(m, GuardrailMiddleware))
+        assert isinstance(guardrail_mw.provider, OAPGuardrailProviderAdapter)
+
+        expected = MagicMock()
+        assert guardrail_mw.wrap_tool_call(_make_tool_call_request("bash", call_id="c-cfg-allow"), MagicMock(return_value=expected)) is expected
+
+        async def async_allow(_r):
+            return expected
+
+        assert asyncio.run(guardrail_mw.awrap_tool_call(_make_tool_call_request("bash", call_id="c-cfg-allow-a"), async_allow)) is expected
+
+        current["result"] = _ProviderResult(allow=False, reasons=[_Reason("oap.denied", "blocked")], policy_id="aport.policy")
+        denied = guardrail_mw.wrap_tool_call(_make_tool_call_request("bash", call_id="c-cfg-deny"), MagicMock())
+        assert denied.status == "error" and "oap.denied" in denied.content
+
+        current["result"] = _ProviderResult(allow="false", reasons=[_Reason("oap.allowed")], policy_id="aport.policy")
+        blocked = guardrail_mw.wrap_tool_call(_make_tool_call_request("bash", call_id="c-cfg-bad"), MagicMock())
+        assert blocked.status == "error" and "oap.evaluator_error" in blocked.content
