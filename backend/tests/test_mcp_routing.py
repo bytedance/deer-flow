@@ -501,10 +501,28 @@ def test_off_mode_and_empty_keywords_are_excluded():
         [
             _routed_tool("postgres_query", priority=100, keywords=["订单"], mode="off"),
             _routed_tool("metrics_query", priority=90, keywords=[]),
+            _routed_tool("blank_query", priority=80, keywords=[" ", "\t"]),
+            tag_mcp_routing(tag_mcp_tool(_tool("invalid_query")), {"mode": "prefer", "keywords": "SQL"}),
         ]
     )
 
     assert section == ""
+
+
+def test_routing_hints_trim_keywords_before_escaping():
+    routed = _routed_tool("search", priority=1, keywords=["  订单 ", "", "  R&D "])
+
+    assert "Capability hints for 订单, or R&amp;D:" in get_mcp_routing_hints_prompt_section([routed])
+
+
+def test_routing_hints_treat_invalid_priority_as_zero():
+    routed = tag_mcp_routing(tag_mcp_tool(_tool("search")), {"mode": "prefer", "priority": None, "keywords": ["search"]})
+    higher = _routed_tool("top_tool", priority=1, keywords=["top"])
+    tied = _routed_tool("z_tool", priority=0, keywords=["z"])
+
+    section = get_mcp_routing_hints_prompt_section([routed, tied, higher])
+
+    assert section.index("`top_tool`") < section.index("`search`") < section.index("`z_tool`")
 
 
 def test_routing_hints_are_ordered_by_priority_then_name():

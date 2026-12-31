@@ -423,10 +423,11 @@ def get_mcp_routing_hints_prompt_section(tools: Iterable[BaseTool], *, deferred_
         routing = get_mcp_routing(candidate)
         if routing is None or routing.get("mode") != "prefer":
             continue
-        keywords = routing.get("keywords") or []
+        keywords = _routing_keywords(routing.get("keywords"))
         if not keywords:
             continue
-        hints.append((int(routing.get("priority", 0)), candidate.name, [html.escape(str(keyword), quote=False) for keyword in keywords]))
+        priority = _routing_priority(routing.get("priority", 0))
+        hints.append((priority, candidate.name, [html.escape(keyword, quote=False) for keyword in keywords]))
 
     if not hints:
         return ""
