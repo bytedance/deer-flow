@@ -1040,6 +1040,7 @@ export default function ChatPage() {
                     isManagedWorkerThread ? undefined : handleEditAndRegenerate
                   }
                   activeHumanInputRequestId={activeRequestId}
+                  allowFileUploads={!isManagedWorkerThread}
                   onSubmitHumanInput={
                     !canCreateRuns ||
                     (isManagedWorkerThread && !activeRequestId) ||

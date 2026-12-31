@@ -259,6 +259,13 @@ class TestFormPayload:
             {"name": "note", "type": "textarea"},
         ]
 
+    def test_file_field_filters_are_bounded_and_normalized(self, middleware):
+        fields = [{"name": "orders", "type": "file", "required": True, "accept": [" .JSON ", ".json"]}]
+        assert middleware._normalize_fields(fields) == [{"name": "orders", "label": "orders", "type": "file", "required": True, "accept": [".json"]}]
+        for invalid in [[".exe"], ["*/*"], [None], ".json", [".json"] * 25]:
+            assert middleware._normalize_fields([{**fields[0], "accept": invalid}]) == []
+        assert "accept" not in middleware._normalize_fields([{"name": "note", "accept": [".txt"]}])[0]
+
     def test_form_payload_with_native_fields(self, middleware):
         payload = middleware._build_human_input_payload(
             {
@@ -634,8 +641,9 @@ class TestClarificationToolSchema:
         items = parameters["properties"]["fields"]["anyOf"][0]["items"]
 
         assert items["required"] == ["name"]
-        assert sorted(items["properties"].keys()) == ["label", "name", "options", "placeholder", "required", "type"]
-        assert items["properties"]["type"]["enum"] == ["text", "textarea", "number", "select", "multi_select", "checkbox", "date"]
+        assert sorted(items["properties"].keys()) == ["accept", "label", "name", "options", "placeholder", "required", "type"]
+        assert items["properties"]["accept"]["items"]["type"] == "string"
+        assert items["properties"]["type"]["enum"] == ["text", "textarea", "number", "select", "multi_select", "checkbox", "date", "file"]
 
 
 class TestClarificationCommandIdempotency:

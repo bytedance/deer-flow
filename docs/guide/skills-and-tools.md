@@ -116,6 +116,41 @@ establish that a package is valid or readable. The scope note remains visible
 even when there are no YAML warnings; check Gateway logs for other load failures.
 Parsing remains strict and invalid skills stay unavailable to agents.
 
+## Request a file in Web chat
+
+If an agent needs a missing file, it can call `ask_clarification` with a
+`file` field. For example, an order-processing skill can ask for its input
+after the user has already started a conversation.
+
+```json
+{
+  "question": "Please upload the orders JSON file.",
+  "clarification_type": "missing_info",
+  "fields": [
+    {
+      "name": "orders",
+      "label": "Orders JSON",
+      "type": "file",
+      "required": true,
+      "accept": [".json"]
+    }
+  ]
+}
+```
+
+Choose or drop one file per field. Wait for the card to show **Uploaded**,
+then select **Submit**. You can cancel an upload in progress or choose a
+replacement. Removing an attachment from the card leaves any completed
+upload in the thread. Uploading alone never resumes the agent.
+
+The Gateway accepts UTF-8 JSON, CSV, Markdown and plain text, PDF, PNG,
+JPEG, DOCX and XLSX. Use `accept` to narrow that list. The thread's upload
+limits apply across the submitted fields. The agent receives ordinary
+thread attachments and their stored filenames, so it can distinguish
+`orders_1.json` from an earlier `orders.json`. If the conversation has
+moved on, ask for a fresh card. File fields are available in regular Web
+chat. Managed workers and messaging channels keep their existing input flows.
+
 ## Read-only knowledge sources
 
 Three retrieval tools can be configured independently in `tools[]`: document

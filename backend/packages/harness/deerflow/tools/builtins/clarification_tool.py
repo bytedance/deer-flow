@@ -13,7 +13,8 @@ class ClarificationFormField(TypedDict, total=False):
 
     name: Required[str]
     label: str
-    type: Literal["text", "textarea", "number", "select", "multi_select", "checkbox", "date"]
+    type: Literal["text", "textarea", "number", "select", "multi_select", "checkbox", "date", "file"]
+    accept: list[str]
     required: bool
     options: list[str]
     placeholder: str
@@ -57,6 +58,8 @@ def ask_clarification_tool(
     - One open question -> just `question` (free text input)
     - Pick exactly one option -> `options`
     - Pick several options -> a single `fields` entry of type `multi_select`
+    - Request a missing attachment in Web chat -> a required `file` field.
+      Use the exact stored filename returned with the answer.
     - Collect several values at once (e.g. a set of parameters for one action) ->
       `fields`, which renders a single structured form instead of several
       sequential questions. Prefer one form over asking field-by-field.
@@ -81,8 +84,10 @@ def ask_clarification_tool(
         fields: Optional form field definitions for collecting multiple values in one card; takes precedence over `options`.
             Each field is an object with `name` (unique identifier, required; avoid JavaScript prototype names like
             `constructor` or `toString`), `label` (display text, defaults to name), `type` (one of: text, textarea,
-            number, select, multi_select, checkbox, date; defaults to text), `required` (boolean, defaults to false),
+            number, select, multi_select, checkbox, date, file; defaults to text), `required` (boolean, defaults to false),
             `options` (list of strings, required for select/multi_select types), and `placeholder` (optional hint text).
+            A file field takes one upload. Optional `accept` narrows the supported extensions (.json, .csv, .txt,
+            .md, .pdf, .png, .jpg, .jpeg, .xlsx, .docx), e.g. [".json"].
             A `checkbox` field is a boolean that defaults to "no"; set `required` on a checkbox only for
             must-agree/consent semantics (the user has to tick it to submit). Keep forms bounded: at most 16 fields,
             24 options per field, and 200 characters per name/label/option/placeholder — exceeding a limit degrades

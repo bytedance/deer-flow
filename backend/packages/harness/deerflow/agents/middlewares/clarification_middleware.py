@@ -15,6 +15,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from deerflow.agents.human_input import CLARIFICATION_EXTENSIONS, FILE_CLARIFICATION_PREFIX
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 
@@ -24,7 +25,7 @@ ASK_CLARIFICATION_TOOL_NAME = "ask_clarification"
 
 # Whitelisted form field types; anything else degrades to "text" so a bad
 # model-provided type can never produce an unrenderable card.
-FORM_FIELD_TYPES = frozenset({"text", "textarea", "number", "select", "multi_select", "checkbox", "date"})
+FORM_FIELD_TYPES = frozenset({"text", "textarea", "number", "select", "multi_select", "checkbox", "date", "file"})
 _OPTION_FIELD_TYPES = frozenset({"select", "multi_select"})
 
 # Field names that collide with JavaScript Object.prototype properties. The
@@ -255,6 +256,13 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
                 "type": field_type,
                 "required": self._normalize_bool(entry.get("required")),
             }
+            if field_type == "file":
+                accept = entry.get("accept", [])
+                if not isinstance(accept, list) or len(accept) > MAX_FIELD_OPTIONS:
+                    return []
+                if any(not isinstance(ext, str) or ext.strip().lower() not in CLARIFICATION_EXTENSIONS for ext in accept):
+                    return []
+                field["accept"] = list(dict.fromkeys(ext.strip().lower() for ext in accept)) or sorted(CLARIFICATION_EXTENSIONS)
             if field_type in _OPTION_FIELD_TYPES:
                 field["options"] = [
                     {
@@ -531,6 +539,10 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
         tool_call_id = request.tool_call.get("id", "")
 
         request_id = self._stable_message_id(tool_call_id, formatted_message, self._issuing_message_id(request))
+        if any(field["type"] == "file" for field in fields):
+            # Distinguish file forms even if the caller omits every upload.
+            identity = json.dumps([request_id, fields], sort_keys=True).encode()
+            request_id = FILE_CLARIFICATION_PREFIX + sha256(identity).hexdigest()
         human_input_payload = self._build_human_input_payload(args, tool_call_id=tool_call_id, request_id=request_id, fields=fields)
 
         # Create a ToolMessage with the formatted question

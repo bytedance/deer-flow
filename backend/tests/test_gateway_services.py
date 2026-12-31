@@ -9,6 +9,7 @@ from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 
 from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
@@ -58,6 +59,145 @@ def _run_create_request(content="hello", **kwargs):
         input={"messages": [{"role": "user", "content": content}]},
         **kwargs,
     )
+
+
+@pytest_asyncio.fixture
+async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
+    """Real thread storage, checkpoint, upload and run routes, with a local agent reader."""
+    from unittest.mock import MagicMock
+
+    from _router_auth_helpers import make_authed_test_app
+    from httpx import ASGITransport, AsyncClient
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    from app.gateway import services
+    from app.gateway.auth.models import User
+    from app.gateway.routers import thread_runs, uploads
+    from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
+    from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
+    from deerflow.config import paths
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+    from deerflow.runtime.user_context import get_effective_user_id
+
+    user = User(email="orders@example.com")
+    app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
+    app.include_router(uploads.router)
+    app.include_router(thread_runs.router)
+    state = _make_start_run_request(RunManager(store=MemoryRunStore())).app.state
+    for key, value in vars(state).items():
+        setattr(app.state, key, value)
+    monkeypatch.setattr(paths, "_paths", paths.Paths(tmp_path))
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: MagicMock(uses_thread_data_mounts=True))
+    monkeypatch.setattr("app.gateway.auth.config.get_auth_config", lambda: SimpleNamespace(jwt_secret="test-secret"))
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda *_: object())
+
+    fields = [{"name": name, "type": "file", "required": name == "orders", "accept": [".json"]} for name in ("orders", "extra")]
+    tool = {"id": "call-orders", "name": "ask_clarification", "args": {"question": "Upload orders", "fields": fields}}
+    messages = [HumanMessage(content="Process the order"), AIMessage(content="", id="ask-orders", tool_calls=[tool])]
+    call = SimpleNamespace(tool_call=tool, state={"messages": messages})
+    card = ClarificationMiddleware().wrap_tool_call(call, lambda _: pytest.fail()).update["messages"][0]
+    messages.append(card)
+    data = b'[{"order":42}]'
+    reads = []
+
+    async def checkpoint(thread="orders", step=1):
+        if step == 1:
+            await state.thread_store.create(thread, user_id=str(user.id))
+        head = empty_checkpoint()
+        head.update(channel_values={"messages": messages if step == 1 else [*messages, HumanMessage(content="moved on")]}, channel_versions={"messages": step})
+        await state.checkpointer.aput({"configurable": {"thread_id": thread, "checkpoint_ns": ""}}, head, {"step": step, "source": "loop", "parents": {}}, {"messages": step})
+
+    async def read_orders(*_, **kwargs):
+        graph = kwargs["graph_input"]
+        runtime = SimpleNamespace(context={"thread_id": "orders", "user_id": get_effective_user_id()})
+        (attachment,) = UploadsMiddleware().before_agent(graph, runtime)["uploaded_files"]
+        reads.append(json.loads((uploads.get_uploads_dir("orders") / attachment["filename"]).read_bytes()))
+
+    monkeypatch.setattr(services, "run_agent", read_orders)
+    await checkpoint()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/threads/") as client:
+
+        async def upload(name="orders.json", content=data, field="orders", thread="orders"):
+            params = {"clarification_id": card.id, "clarification_field": field}
+            return await client.post(f"{thread}/uploads", params=params, files={"files": (name, content, "application/json")})
+
+        async def submit(refs, thread="orders", **kwargs):
+            reply = {"version": 1, "kind": "human_input_response", "source": "ask_clarification", "request_id": card.id, "response_kind": "text", "value": "Orders", "uploads": refs}
+            meta = {"human_input_response": reply, "hide_from_ui": True, "files": [{"filename": "forged", "size": 1}]}
+            body = {"input": {"messages": [{"type": "human", "content": "Orders", "additional_kwargs": meta}]}}
+            return await client.post(f"{thread}/runs", json=body, **kwargs)
+
+        yield SimpleNamespace(client=client, upload=upload, submit=submit, reads=reads, data=data, checkpoint=checkpoint, directory=uploads.ensure_uploads_dir("orders", user_id=str(user.id)), card=card, user=user)
+
+
+def _file_reference(response):
+    assert response.is_success, response.text
+    stored = response.json()["files"][0]
+    return {"filename": stored["filename"], "receipt": stored["clarification_receipt"]}
+
+
+@pytest.mark.asyncio
+async def test_file_clarification_orders_round_trip(orders_chat):
+    chat = orders_chat
+    original = await chat.client.post("orders/uploads", files={"files": ("orders.json", b"[]")})
+    assert "clarification_receipt" not in original.json()["files"][0]
+    ref = _file_reference(await chat.upload())
+    assert ref["filename"] == "orders_1.json"
+    assert chat.reads == []
+    first, second = await asyncio.gather(chat.submit({"orders": ref}), chat.submit({"orders": ref}, headers={"Idempotency-Key": "another-key"}))
+    assert first.is_success and second.is_success, (first.text, second.text)
+    assert first.json()["run_id"] == second.json()["run_id"]
+    meta = first.json()["kwargs"]["input"]["messages"][0]["additional_kwargs"]
+    assert meta["files"] == [{"filename": "orders_1.json", "size": len(chat.data), "path": "/mnt/user-data/uploads/orders_1.json", "status": "uploaded"}]
+    assert meta["human_input_response"]["request_id"] == chat.card.id
+    assert meta["human_input_response"]["uploads"] == {"orders": "orders_1.json"}
+    assert ref["receipt"] not in first.text
+    assert chat.reads == [[{"order": 42}]]
+
+
+@pytest.mark.asyncio
+async def test_file_clarification_rejects_invalid_or_excess_files(orders_chat, monkeypatch):
+    from app.gateway.routers import uploads
+
+    chat = orders_chat
+    for name, content in [("orders.csv", chat.data), ("orders.json", b"invalid"), ("orders.json", b""), ("orders.json", b"NaN")]:
+        assert (await chat.upload(name, content)).status_code == 422
+    ref = _file_reference(await chat.upload())
+    extra = _file_reference(await chat.upload("extra.json", field="extra"))
+    for bad in [{}, {"orders": {**ref, "receipt": "forged"}}, {"other": ref}, {"orders": ref, "extra": ref}]:
+        assert (await chat.submit(bad)).status_code in (409, 422)
+    get_limits = uploads._get_upload_limits
+    for limits in [{"max_files": 1}, {"max_total_size": len(chat.data)}, {"max_file_size": 1}]:
+        monkeypatch.setattr(uploads, "_get_upload_limits", lambda _, limits=limits: get_limits(SimpleNamespace(uploads=limits)))
+        assert (await chat.submit({"orders": ref, "extra": extra})).status_code == 413
+    assert (await chat.upload()).status_code == 413
+    assert chat.reads == []
+
+
+@pytest.mark.asyncio
+async def test_file_clarification_rejects_stale_or_foreign_receipts(orders_chat, monkeypatch):
+    from app.gateway import clarification_uploads
+
+    chat = orders_chat
+    ref = _file_reference(await chat.upload())
+    await chat.checkpoint(thread="other")
+    other = _file_reference(await chat.upload(thread="other"))
+    assert other["filename"] == ref["filename"]
+    assert (await chat.submit({"orders": ref}, thread="other")).status_code == 409
+    with monkeypatch.context() as scoped:
+        # Even shared storage with identical bytes must not authorize a different user.
+        scoped.setattr(clarification_uploads, "get_effective_user_id", lambda: "other-user")
+        scoped.setattr(clarification_uploads, "get_uploads_dir", lambda *a, **kw: chat.directory)
+        assert (await chat.submit({"orders": ref})).status_code == 409
+    (chat.directory / ref["filename"]).write_bytes(chat.data.replace(b"42", b"43"))
+    assert (await chat.submit({"orders": ref})).status_code == 409
+    (chat.directory / ref["filename"]).write_bytes(chat.data)
+    await chat.checkpoint(step=2)
+    assert (await chat.upload()).status_code == 409
+    assert (await chat.submit({"orders": ref})).status_code == 409
+    assert chat.reads == []
 
 
 def test_format_sse_basic():

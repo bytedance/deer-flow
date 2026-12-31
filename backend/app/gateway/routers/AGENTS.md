@@ -16,6 +16,9 @@ make test-blocking-io                            # after adding any file, config
 - **Authorize first.** Check the session, role or permission before the handler
   reads credentials, parses an upload or makes an outbound request. An
   unauthorized caller must not be able to trigger that work.
+- **File clarifications.** Issue receipts for the stored upload name and verify
+  them against the caller's thread when resuming. Recheck the pending card
+  after acquiring the run slot because a concurrent turn can answer it first.
 - **Fixed text in 5xx responses.** Exceptions from storage, config loading and
   subprocesses contain host paths. Log the exception on the server and return a
   fixed detail string.

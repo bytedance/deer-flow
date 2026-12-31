@@ -32,6 +32,7 @@ from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
 from app.gateway.checkpoint_lineage import checkpoint_configurable, checkpoint_exists, checkpoint_messages
+from app.gateway.clarification_uploads import admit_file_reply, pending_fields
 from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
@@ -2866,6 +2867,9 @@ async def start_run_reporting_reuse(
         # Validate even when resume takes precedence, so ignored input cannot
         # appear to have been admitted or persist as unchecked run audit data.
         normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
+        file_reply_key = await admit_file_reply(request, thread_id, body, normalized_input, app_config)
+        if file_reply_key:
+            idempotency_key = file_reply_key
         # Cold resolution imports the lead-agent stack. Use the assembly pool
         # so import-lock waiters cannot starve unrelated default-executor work.
         # Keep this before admission so import failures cannot create a run.
@@ -3574,9 +3578,12 @@ async def start_run_reporting_reuse(
                     else:
                         return RunStart(record, created=False, reused=True)
                 check_queue = getattr(request.state, "check_queued_run", None)
-                if is_replay or check_queue:
+                if is_replay or check_queue or file_reply_key:
                     # The durable slot now excludes competing turns, including on other Gateway workers.
                     try:
+                        if file_reply_key:
+                            assert current_human_message is not None
+                            await pending_fields(request, thread_id, current_human_message.additional_kwargs["human_input_response"]["request_id"])
                         if is_replay:
                             # A key that disappeared after the lookup must never
                             # turn a retry into an unvalidated new replay.

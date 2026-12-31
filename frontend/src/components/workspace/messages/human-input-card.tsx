@@ -8,7 +8,7 @@ import {
   ShieldCheckIcon,
   XIcon,
 } from "lucide-react";
-import { useId, useMemo, useState, type KeyboardEvent } from "react";
+import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,6 +43,10 @@ import {
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
+import {
+  ClarificationFileInput,
+  type FileSelection,
+} from "./clarification-file-input";
 import { MarkdownContent } from "./markdown-content";
 import { createMarkdownLinkComponent } from "./markdown-link";
 import { ToolCallDetails } from "./tool-call-details";
@@ -229,6 +233,7 @@ export function HumanInputCard({
   pending = false,
   answeredResponse = null,
   threadId,
+  allowFileUploads = false,
   onSubmit,
 }: {
   request: HumanInputRequest;
@@ -236,6 +241,7 @@ export function HumanInputCard({
   pending?: boolean;
   answeredResponse?: HumanInputResponse | null;
   threadId?: string;
+  allowFileUploads?: boolean;
   onSubmit?: (
     response: HumanInputResponse,
   ) => HumanInputSubmitResult | Promise<HumanInputSubmitResult>;
@@ -264,6 +270,18 @@ export function HumanInputCard({
     request.input_mode === "choice_with_other";
   const options = request.options ?? [];
   const fields = request.fields ?? [];
+  const [selections, setSelections] = useState<Record<string, FileSelection>>(
+    {},
+  );
+  const submittingFiles = useRef(false);
+  const fileFields = fields.filter((field) => field.type === "file");
+  const canUpload = Boolean(allowFileUploads && threadId);
+  const filesBlocked = fileFields.some(({ name, required }) => {
+    const selection = selections[name];
+    return (
+      !canUpload || (selection ? selection.status !== "uploaded" : required)
+    );
+  });
   const readOnly = !onSubmit;
   const isDisabled =
     disabled || pending || Boolean(answeredResponse) || readOnly;
@@ -304,7 +322,20 @@ export function HumanInputCard({
 
   const handleFormSubmit = (event: { preventDefault(): void }) => {
     event.preventDefault();
-    const missing = findMissingRequiredFields(fields, formValues);
+    if (isDisabled || filesBlocked || submittingFiles.current) return;
+    const values = { ...formValues };
+    const uploads: Record<string, { filename: string; receipt: string }> = {};
+    for (const field of fileFields) {
+      const selection = selections[field.name];
+      if (selection?.status === "uploaded") {
+        values[field.name] = selection.filename;
+        uploads[field.name] = {
+          filename: selection.filename,
+          receipt: selection.receipt,
+        };
+      }
+    }
+    const missing = findMissingRequiredFields(fields, values);
     if (missing.length > 0) {
       setInvalidFieldNames(new Set(missing.map((field) => field.name)));
       setError(t.humanInput.requiredError);
@@ -314,16 +345,21 @@ export function HumanInputCard({
     // a readable v1 text response — no structured response kind is introduced.
     // The submitted value carries a JSON block keyed by stable field names so
     // the model can reconstruct the mapping unambiguously.
-    if (!buildHumanInputFormSummary(request, formValues).trim()) {
+    if (!buildHumanInputFormSummary(request, values).trim()) {
       setError(t.humanInput.emptyError);
       return;
     }
-    void submitResponse(
-      createHumanInputTextResponse(
-        request,
-        buildHumanInputFormSubmissionValue(request, formValues),
-      ),
+    const response = createHumanInputTextResponse(
+      request,
+      buildHumanInputFormSubmissionValue(request, values),
     );
+    if (fileFields.length && response.response_kind === "text") {
+      response.uploads = uploads;
+      submittingFiles.current = true;
+    }
+    void submitResponse(response).finally(() => {
+      submittingFiles.current = false;
+    });
   };
 
   const handleTextSubmit = (event: { preventDefault(): void }) => {
@@ -363,7 +399,7 @@ export function HumanInputCard({
       )}
       <Button
         className="min-w-24"
-        disabled={isDisabled}
+        disabled={isDisabled || filesBlocked}
         type="submit"
         variant="secondary"
       >
@@ -501,19 +537,42 @@ export function HumanInputCard({
                         </>
                       ) : null}
                     </label>
-                    <FormFieldInput
-                      controlId={controlId}
-                      disabled={isDisabled}
-                      errorId={formErrorId}
-                      field={field}
-                      invalid={invalid}
-                      labelId={labelId}
-                      selectPlaceholder={t.humanInput.selectPlaceholder}
-                      value={fieldValue}
-                      onChange={(value) =>
-                        handleFormValueChange(field.name, value)
-                      }
-                    />
+                    {field.type === "file" ? (
+                      canUpload && threadId ? (
+                        <ClarificationFileInput
+                          controlId={controlId}
+                          field={field}
+                          requestId={request.request_id}
+                          threadId={threadId}
+                          disabled={isDisabled}
+                          selection={selections[field.name]}
+                          onChange={(selection) =>
+                            setSelections((previous) => ({
+                              ...previous,
+                              [field.name]: selection,
+                            }))
+                          }
+                        />
+                      ) : (
+                        <p className="text-muted-foreground text-sm">
+                          {t.humanInput.fileUnavailable}
+                        </p>
+                      )
+                    ) : (
+                      <FormFieldInput
+                        controlId={controlId}
+                        disabled={isDisabled}
+                        errorId={formErrorId}
+                        field={field}
+                        invalid={invalid}
+                        labelId={labelId}
+                        selectPlaceholder={t.humanInput.selectPlaceholder}
+                        value={fieldValue}
+                        onChange={(value) =>
+                          handleFormValueChange(field.name, value)
+                        }
+                      />
+                    )}
                   </div>
                 );
               })}
