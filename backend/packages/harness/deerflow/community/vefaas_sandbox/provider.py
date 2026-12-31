@@ -33,17 +33,11 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
-from deerflow.community.provider_credentials import redact_secret, resolve_api_key
 from deerflow.config import get_app_config
 from deerflow.sandbox.acquire_serialization import AcquireSerializer, AcquireSerializerClosed
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT
 from deerflow.sandbox.identity import derive_sandbox_scope_token
-from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
-
-from ..aio_sandbox.aio_sandbox import AioSandbox
-from ..aio_sandbox.backend import wait_for_sandbox_ready
-from ..aio_sandbox.ownership import (
+from deerflow.sandbox.ownership import (
     OwnershipBackendError,
     RenewOutcome,
     SandboxOwnershipStore,
@@ -51,7 +45,13 @@ from ..aio_sandbox.ownership import (
     make_sandbox_ownership_store,
     resolve_ownership_config,
 )
-from ..warm_pool_lifecycle import WarmPoolLifecycleMixin
+from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
+from deerflow.sandbox.sandbox_provider import SandboxProvider, _sandbox_config_already_validated_for, host_owns_sandbox_shutdown
+from deerflow.sandbox.warm_pool import WarmPoolLifecycleMixin
+from deerflow.utils.provider_credentials import redact_secret, resolve_api_key
+
+from ..aio_sandbox.aio_sandbox import AioSandbox
+from ..aio_sandbox.backend import wait_for_sandbox_ready
 from .client import (
     DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_VEFAAS_REGION,
@@ -400,7 +400,11 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         sandbox_config = app_config.sandbox
         model_extra = dict(getattr(sandbox_config, "model_extra", None) or {})
         unknown_top = sorted(set(model_extra) - VEFAAS_EXTRA_CONFIG_KEYS)
-        if unknown_top:
+        # Unified startup validation already warned on top-level unknown keys,
+        # including during an in-flight unbound cold start. Suppress only for
+        # the exact validated startup config or its construction snapshot, so a
+        # different hot-reloaded sandbox.* config still reports unknown keys.
+        if unknown_top and not _sandbox_config_already_validated_for("vefaas", sandbox_config):
             logger.warning("VeFaaSSandboxProvider: unknown sandbox config fields: %s", ", ".join(unknown_top))
 
         nested = model_extra.get("vefaas")

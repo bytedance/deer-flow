@@ -58,14 +58,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { ConfettiButton } from "@/components/ui/confetti-button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   DropdownMenuGroup,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -110,7 +102,9 @@ import {
   useStagedProjectAttachments,
 } from "@/core/projects/composer-attach";
 import {
+  getSavedContextSnapshot,
   getThreadEffortOverride,
+  getThreadModelSnapshot,
   reconcileThreadEffort,
   subscribe,
 } from "@/core/settings/store";
@@ -120,7 +114,7 @@ import {
 } from "@/core/sidecar";
 import { parseSlashSkillReference } from "@/core/skills";
 import { useSkills } from "@/core/skills/hooks";
-import { DEFAULT_MAX_SUGGESTIONS } from "@/core/suggestions/api";
+import { requestSuggestion } from "@/core/suggestions/api";
 import { useSuggestionsConfig } from "@/core/suggestions/hooks";
 import {
   moveSuggestionTemplatePlaceholder,
@@ -134,12 +128,14 @@ import {
   buildComposerDraftKey,
   clearComposerDraft,
   getSessionComposerDraftStorage,
+  onWorkerDraftReceipt,
   readComposerDraft,
   resolveComposerDraft,
   retireSentComposerDraft,
   type ComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
+import type { SendMessageOptions } from "@/core/threads/hooks";
 import type { RunInputMode } from "@/core/threads/run-inputs";
 import {
   threadTokenUsageQueryKey,
@@ -155,6 +151,7 @@ import {
   type UploadLimitViolation,
 } from "@/core/uploads";
 import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
+import { uuid } from "@/core/utils/uuid";
 import { appendVoiceTranscript } from "@/core/voice-input/api";
 import { useVoiceInputCapability } from "@/core/voice-input/capability";
 import { useVoiceInput } from "@/core/voice-input/use-voice-input";
@@ -191,6 +188,7 @@ import {
   MAX_GOAL_OBJECTIVE_CHARS,
   readGoalResponseError,
   type SlashCommandSuggestion,
+  startsRun,
 } from "./input-box-helpers";
 import {
   extensionMentionMetadata,
@@ -287,13 +285,8 @@ function escapeXmlAttribute(value: string) {
     .replace(/>/g, "&gt;");
 }
 
-export type InputBoxSubmitOptions = {
-  attachmentUploads?: AttachmentUploadSession;
-  additionalKwargs?: Record<string, unknown>;
-  additionalInputMessages?: Message[];
-  /** Thread IDs attached through the conversation picker; sent as run context. */
-  conversationReferences?: string[];
-  onSent?: () => void;
+export type InputBoxSubmitOptions = SendMessageOptions & {
+  workerRequestId?: string;
 };
 
 function buildHiddenConversationQuoteMessage({
@@ -361,7 +354,6 @@ export function InputBox({
   knowledgeScopeControl,
   initialValue,
   onContextChange,
-  onFollowupsVisibilityChange,
   onGoalChange,
   onPrepareThread,
   onReferenceFileAttached,
@@ -372,6 +364,7 @@ export function InputBox({
   canCreateRuns = true,
   inputLocked = false,
   managedWorkerMode = false,
+  workerTaskId,
   agentSkillNames,
   agentSkillsLoading = false,
   contextUsageBreakdown = null,
@@ -385,6 +378,7 @@ export function InputBox({
   /** Prevent new input while retaining cancellation of a live run. */
   inputLocked?: boolean;
   managedWorkerMode?: boolean;
+  workerTaskId?: string;
   context: Omit<
     AgentThreadContext,
     "thread_id" | "is_plan_mode" | "thinking_enabled" | "subagent_enabled"
@@ -431,7 +425,6 @@ export function InputBox({
     >,
     options?: { automatic: boolean },
   ) => void;
-  onFollowupsVisibilityChange?: (visible: boolean) => void;
   onGoalChange?: (goal: GoalState | null, kind: GoalChangeKind) => void;
   /**
    * Prepare a not-yet-materialized thread before a builtin command creates
@@ -557,6 +550,7 @@ export function InputBox({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inlineSkillTextRef = useRef<HTMLSpanElement | null>(null);
   const inlineSkillComposingRef = useRef(false);
+  const textareaComposing = useRef(false);
   const suggestionPlaceholderRef = useRef<{
     draft: string;
     placeholder: SuggestionTemplatePlaceholder;
@@ -778,14 +772,8 @@ export function InputBox({
   // the composer that sent it shows another conversation or is gone.
   const composerLifetimeRef = useRef(0);
 
-  const [followups, setFollowups] = useState<string[]>([]);
   const { data: suggestionsConfig } = useSuggestionsConfig();
-  const suggestionsConfigLoaded = suggestionsConfig !== undefined;
   const suggestionsEnabled = suggestionsConfig?.enabled;
-  const maxFollowupSuggestions =
-    suggestionsConfig?.max_suggestions ?? DEFAULT_MAX_SUGGESTIONS;
-  const [followupsHidden, setFollowupsHidden] = useState(false);
-  const [followupsLoading, setFollowupsLoading] = useState(false);
   const [polishingInput, setPolishingInput] = useState(false);
   const [inputPolishUndo, setInputPolishUndo] = useState<{
     originalText: string;
@@ -797,13 +785,16 @@ export function InputBox({
   const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
   const [dismissedCommandSuggestionValue, setDismissedCommandSuggestionValue] =
     useState<string | null>(null);
-  const lastGeneratedForAiIdRef = useRef<string | null>(null);
-  const pendingFollowupIdRef = useRef<string | null>(null);
+  const [candidate, setCandidate] = useState<string>();
+  const suggestionTurn = useRef<{
+    id: string;
+    request?: { controller: AbortController; modelName: string | undefined };
+  } | null>(null);
+  const generatedTurns = useRef(new Set<string>());
   const wasStreamingRef = useRef(false);
   // Set when the user stops a streaming turn. Such a turn ends on a
   // half-finished response, so we must NOT generate follow-up suggestions for it.
   const stoppedByUserRef = useRef(false);
-  const messagesRef = useRef(thread.messages);
 
   const voiceCapability = useVoiceInputCapability(
     user?.id,
@@ -845,10 +836,6 @@ export function InputBox({
       abortVoiceInput();
   }, [abortVoiceInput, textInput.value, voiceListening]);
 
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [pendingSuggestion, setPendingSuggestion] = useState<string | null>(
-    null,
-  );
   const builtinSlashCommands = useMemo<SlashCommandSuggestion[]>(
     () => [
       {
@@ -928,65 +915,68 @@ export function InputBox({
     () => getThreadEffortOverride(threadId),
     () => undefined,
   );
-  useEffect(() => {
-    if (managedWorkerMode || models.length === 0) {
-      return;
-    }
-    const currentModel = models.find((m) => m.name === context.model_name);
-    // Prefer the active agent's configured default model over models[0] as the
-    // auto-selection fallback, so an agent chat respects the agent's own
-    // default instead of snapping to the first model (issue #4336).
-    const agentDefaultModel = defaultModelName
-      ? models.find((m) => m.name === defaultModelName)
-      : undefined;
-    const fallbackModel = currentModel ?? agentDefaultModel ?? models[0]!;
-    if (threadEffort && typeof context.model_name === "string") {
-      reconcileThreadEffort(threadId, context.model_name, fallbackModel);
-    }
-    const nextModelName = fallbackModel.name;
-    const nextMode = getResolvedMode(context.mode, fallbackModel);
-    // A remembered effort may not exist in this model's contract (issue #5073);
-    // map it through the aliases / default instead of sending it verbatim.
-    const nextEffort = resolveReasoningEffort(
-      fallbackModel,
-      context.reasoning_effort,
-    );
+  const isCustomAgentChat = Boolean(draftAgentName);
+  // The shared context can still contain the previous chat's automatic
+  // model. Only explicit choices take precedence over this chat's defaults.
+  const threadModelName = useSyncExternalStore(
+    subscribe,
+    () => getThreadModelSnapshot(threadId),
+    () => undefined,
+  );
+  const savedContext = useSyncExternalStore(
+    subscribe,
+    getSavedContextSnapshot,
+    () => undefined,
+  );
+  const savedModelName = savedContext?.model_name;
+  const selectedModel = useMemo(() => {
+    const preferred =
+      models.find((model) => model.name === threadModelName) ??
+      models.find((model) => model.name === savedModelName);
+    if (preferred || agentSkillsLoading) return preferred;
+    return models.find((model) => model.name === defaultModelName) ?? models[0];
+  }, [
+    models,
+    threadModelName,
+    savedModelName,
+    agentSkillsLoading,
+    defaultModelName,
+  ]);
+  const agentModelUnavailable =
+    !managedWorkerMode && isCustomAgentChat && !selectedModel;
 
+  // Resolve from the user's choices, never from the previous model's limits.
+  // The effect and an early submit must apply the same mode and effort.
+  const pendingSelection = useMemo(() => {
+    if (managedWorkerMode || !selectedModel) return;
+    const mode = getResolvedMode(savedContext?.mode, selectedModel);
+    const effort = resolveReasoningEffort(
+      selectedModel,
+      savedContext?.reasoning_effort,
+    );
     if (
-      context.model_name === nextModelName &&
-      context.mode === nextMode &&
-      context.reasoning_effort === nextEffort
+      context.model_name === selectedModel.name &&
+      context.mode === mode &&
+      context.reasoning_effort === effort
     ) {
       return;
     }
+    return { model_name: selectedModel.name, mode, reasoning_effort: effort };
+  }, [context, managedWorkerMode, savedContext, selectedModel]);
 
-    onContextChange?.(
-      {
-        ...context,
-        model_name: nextModelName,
-        mode: nextMode,
-        reasoning_effort: nextEffort,
-      },
-      { automatic: true },
-    );
+  useEffect(() => {
+    if (managedWorkerMode || !selectedModel) return;
+    if (threadEffort) reconcileThreadEffort(threadId, selectedModel);
+    if (pendingSelection)
+      onContextChange?.(pendingSelection, { automatic: true });
   }, [
-    context,
-    models,
-    defaultModelName,
     managedWorkerMode,
     onContextChange,
+    pendingSelection,
+    selectedModel,
     threadId,
     threadEffort,
   ]);
-
-  const selectedModel = useMemo(() => {
-    if (models.length === 0) {
-      return undefined;
-    }
-    return models.find((m) => m.name === context.model_name) ?? models[0];
-  }, [context.model_name, models]);
-
-  const resolvedModelName = selectedModel?.name;
 
   const supportThinking = useMemo(
     () => modelSupportsThinking(selectedModel),
@@ -1176,6 +1166,14 @@ export function InputBox({
               reconciled.edits,
             )),
       };
+      const previous = latestDraftRef.current;
+      if (
+        previous?.key === key &&
+        previous.draft.text.trim() === draft.text.trim() &&
+        previous.draft.workerInput
+      ) {
+        draft.workerInput = previous.draft.workerInput;
+      }
       latestDraftRef.current = { key, draft };
       cancelDraftSaveTimer();
       draftSaveGenerationRef.current += 1;
@@ -1250,6 +1248,8 @@ export function InputBox({
 
   useLayoutEffect(() => {
     composerLifetimeRef.current += 1;
+    runInputInFlight.current = false;
+    setRunInputSending(false);
     setSuggestionPlaceholder("");
     promptHistoryIndexRef.current = null;
     promptHistoryDraftRef.current = "";
@@ -1282,6 +1282,37 @@ export function InputBox({
   ]);
 
   useLayoutEffect(() => {
+    return onWorkerDraftReceipt(({ key, sentTexts, workerInput }) => {
+      const latest = latestDraftRef.current;
+      if (
+        key !== draftKey ||
+        latest?.key !== key ||
+        (workerTaskId && workerTaskId !== workerInput.taskId) ||
+        latest.draft.workerInput?.taskId !== workerInput.taskId ||
+        latest.draft.workerInput.requestId !== workerInput.requestId ||
+        !sentTexts.includes(latest.draft.text) ||
+        latest.draft.text !== textInput.value
+      )
+        return;
+      invalidateDraftSaveTimer();
+      acceptedDraftRef.current = {
+        key,
+        text: latest.draft.text,
+        skillName: null,
+      };
+      pendingDraftSubmissionRef.current = null;
+      latestDraftRef.current = null;
+      setTextInput("");
+    });
+  }, [
+    draftKey,
+    invalidateDraftSaveTimer,
+    setTextInput,
+    textInput.value,
+    workerTaskId,
+  ]);
+
+  useLayoutEffect(() => {
     const handlePageHide = () => flushLatestDraft();
     window.addEventListener("pagehide", handlePageHide);
     return () => window.removeEventListener("pagehide", handlePageHide);
@@ -1304,6 +1335,8 @@ export function InputBox({
       return;
     }
 
+    if (savedDraft.workerInput)
+      latestDraftRef.current = { key: draftKey, draft: savedDraft };
     const resolvedDraft = resolveComposerDraft(savedDraft, enabledSkillNames);
     const restoredText =
       resolvedDraft.skillName &&
@@ -1421,25 +1454,12 @@ export function InputBox({
       if (disabled || polishingInput) {
         return;
       }
-      const model = models.find((m) => m.name === model_name);
-      if (!model) {
-        return;
-      }
-      const mode = getResolvedMode(context.mode, model);
-      const reasoning_effort = resolveReasoningEffort(
-        model,
-        context.reasoning_effort,
-      );
-      onContextChange?.({
-        model_name,
-        ...(mode !== context.mode ? { mode } : {}),
-        ...(reasoning_effort !== context.reasoning_effort
-          ? { reasoning_effort }
-          : {}),
-      });
+      if (!models.some((model) => model.name === model_name)) return;
+      // The selected model's limits apply only to the resolved run context.
+      onContextChange?.({ model_name });
       setModelDialogOpen(false);
     },
-    [disabled, onContextChange, context, models, polishingInput],
+    [disabled, onContextChange, models, polishingInput],
   );
 
   const handleModeSelect = useCallback(
@@ -1617,9 +1637,6 @@ export function InputBox({
       textInput.setInput("");
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
-      setFollowups([]);
-      setFollowupsHidden(false);
-      setFollowupsLoading(false);
 
       void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
       void queryClient.invalidateQueries({
@@ -1669,9 +1686,6 @@ export function InputBox({
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
       setInputPolishUndo(null);
-      setFollowups([]);
-      setFollowupsHidden(false);
-      setFollowupsLoading(false);
       const quotes = sidecar?.conversationQuotes ?? [];
       const quoteIds = quotes.map((quote) => quote.id);
       const quoteContexts = quotes.map((quote) => quote.context);
@@ -1760,8 +1774,34 @@ export function InputBox({
           : {}),
         ...(stagedFiles.length > 0 ? { files: stagedFiles } : {}),
       };
+      // Save before dispatch, including when Queue is clicked before the
+      // debounced draft write. Only this tab, user, thread and task may retry it.
+      let workerInput: ComposerDraft["workerInput"];
+      if (workerTaskId) {
+        const previous = latestDraftRef.current;
+        const saved =
+          previous?.key === draftKey &&
+          previous.draft.text.trim() === message.text
+            ? previous.draft.workerInput
+            : undefined;
+        workerInput =
+          saved?.taskId === workerTaskId
+            ? saved
+            : { taskId: workerTaskId, requestId: uuid() };
+        invalidateDraftSaveTimer();
+        const draft = {
+          text: textInput.value,
+          skillName: null,
+          workerInput,
+        };
+        latestDraftRef.current = { key: draftKey, draft };
+        writeComposerDraft(getSessionComposerDraftStorage(), draftKey, draft);
+      }
       const submitOptions: InputBoxSubmitOptions = {
+        ...(workerInput ? { workerRequestId: workerInput.requestId } : {}),
         attachmentUploads,
+        // Enter can precede the effect that updates the chat's run context.
+        resolvedSelection: pendingSelection,
         ...(Object.keys(additionalKwargs).length ? { additionalKwargs } : {}),
         ...(quotes.length
           ? {
@@ -1788,6 +1828,7 @@ export function InputBox({
               getSessionComposerDraftStorage(),
               draftKey,
               sentDraftTexts,
+              workerInput,
             );
             retireProjectAttachments(threadId, projectAttachments);
             return;
@@ -1814,47 +1855,20 @@ export function InputBox({
           );
         },
       };
-      const submit = () => onSubmit?.(message, submitOptions);
-
-      // Guard against submitting before the initial model auto-selection
-      // effect has flushed thread settings to storage/state.
-      if (
-        !managedWorkerMode &&
-        resolvedModelName &&
-        context.model_name !== resolvedModelName
-      ) {
-        onContextChange?.(
-          {
-            ...context,
-            model_name: resolvedModelName,
-            mode: getResolvedMode(context.mode, selectedModel),
-          },
-          { automatic: true },
-        );
-        return new Promise<void>((resolve, reject) => {
-          setTimeout(() => {
-            Promise.resolve(submit()).then(resolve).catch(reject);
-          }, 0);
-        });
-      }
-
-      return submit();
+      return onSubmit?.(message, submitOptions);
     },
     [
-      context,
       textInput.value,
       conversationReferences,
       draftKey,
-      managedWorkerMode,
+      workerTaskId,
       attachmentUploads,
       invalidateDraftSaveTimer,
-      onContextChange,
       onSubmit,
       projectAttachments,
       setProjectAttachments,
       reportUploadLimitViolations,
-      resolvedModelName,
-      selectedModel,
+      pendingSelection,
       sidecar,
       t.inputBox.mentionMultipleSkills,
       t.inputBox.mentionExtensionsLimit,
@@ -1879,11 +1893,24 @@ export function InputBox({
     // Mark the in-progress turn as user-interrupted so the next
     // streaming->ready transition does not suggest follow-ups for it.
     stoppedByUserRef.current = true;
-    setFollowups([]);
-    setFollowupsHidden(true);
-    setFollowupsLoading(false);
     onStop?.();
   }, [canStopStreaming, onStop]);
+
+  // Staged files and references travel with a message just like uploads.
+  // A command with any of them attached starts a run.
+  const stagedCount =
+    projectAttachments.length +
+    conversationReferences.length +
+    inlineRefs.length;
+  const classifySubmit = useCallback(
+    (text: string, fileCount: number) =>
+      getInputSubmitAction({
+        text,
+        fileCount: fileCount + stagedCount,
+        status,
+      }),
+    [stagedCount, status],
+  );
 
   const handleSubmit = useCallback(
     async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
@@ -1954,14 +1981,20 @@ export function InputBox({
           }
           if (unfinishedSuggestion) rejectUnfinishedSuggestion(draftText);
           abortVoiceInput();
+          const lifetime = composerLifetimeRef.current;
           runInputInFlight.current = true;
           setRunInputSending(true);
           try {
-            await onBusySubmit(message.text, runInputMode, files);
+            // Run Inputs scopes its IDs to a run. Worker Queue and Send must
+            // use the same task endpoint even when streaming changes mid-retry.
+            if (managedWorkerMode) await submitThreadMessage(message);
+            else await onBusySubmit(message.text, runInputMode, files);
             return;
           } finally {
-            runInputInFlight.current = false;
-            setRunInputSending(false);
+            if (lifetime === composerLifetimeRef.current) {
+              runInputInFlight.current = false;
+              setRunInputSending(false);
+            }
           }
         }
         toast.info(t.inputBox.pleaseWaitStreaming);
@@ -1973,31 +2006,18 @@ export function InputBox({
         return;
       }
       message = { ...message, text: readableReferences(message.text) };
-      const submitAction = getInputSubmitAction({
-        text: message.text,
-        // Staged project-shelf attachments count exactly like uploaded
-        // files: submitThreadMessage maps them into the outgoing message's
-        // ``additional_kwargs.files``, so an attachment-only submit must not
-        // read as empty, and /goal or /compact must not intercept while an
-        // attach chip or explicit conversation reference is present.
-        fileCount:
-          message.files.length +
-          projectAttachments.length +
-          conversationReferences.length +
-          inlineRefs.length,
-        status,
-      });
-      // Check run-starting actions before goal preparation or persistence:
-      // saving a goal also clears the draft and announces success. Status,
-      // clear, and compact commands do not start runs and keep their own gates.
-      const startsRun =
-        submitAction.kind === "message" ||
-        (submitAction.kind === "goal" && submitAction.command.kind === "set");
-      if (startsRun && !canCreateRuns) {
+      const submitAction = classifySubmit(message.text, message.files.length);
+      // Check before goal preparation or persistence, which can clear the draft.
+      const willStartRun = startsRun(submitAction);
+      if (willStartRun && !canCreateRuns) {
         toast.info(t.inputBox.startTurnUnavailable);
         return Promise.reject(new Error("runs-create-denied"));
       }
-      if (startsRun && unfinishedSuggestion) {
+      if (willStartRun && agentModelUnavailable) {
+        // Enter can submit the form directly. Reject to preserve the draft.
+        return Promise.reject(new Error("Agent model unavailable"));
+      }
+      if (willStartRun && unfinishedSuggestion) {
         rejectUnfinishedSuggestion(draftText);
       }
       if (submitAction.kind === "goal") {
@@ -2045,9 +2065,6 @@ export function InputBox({
         }
         promptHistoryIndexRef.current = null;
         promptHistoryDraftRef.current = "";
-        setFollowups([]);
-        setFollowupsHidden(false);
-        setFollowupsLoading(false);
         const result = await handleGoalCommand(submitAction.command);
         if (result !== "saved") {
           // Reject so PromptInput leaves the composer alone: a failed command
@@ -2089,6 +2106,8 @@ export function InputBox({
       rejectUnfinishedSuggestion,
       voiceListening,
       canCreateRuns,
+      agentModelUnavailable,
+      classifySubmit,
       canSendBusyInput,
       onBusySubmit,
       runInputMode,
@@ -2115,63 +2134,6 @@ export function InputBox({
       t.inputBox.startTurnUnavailable,
       t.uploads.notReady,
       uploadLimits,
-    ],
-  );
-
-  const requestFormSubmit = useCallback(() => {
-    const form = promptRootRef.current?.querySelector("form");
-    form?.requestSubmit();
-  }, []);
-
-  const handleFollowupClick = useCallback(
-    (suggestion: string) => {
-      if (status === "streaming") {
-        return;
-      }
-      const current = (textInput.value ?? "").trim();
-      if (current) {
-        setPendingSuggestion(suggestion);
-        setConfirmOpen(true);
-        return;
-      }
-      textInput.setInput(suggestion);
-      setFollowupsHidden(true);
-      setTimeout(() => requestFormSubmit(), 0);
-    },
-    [requestFormSubmit, status, textInput],
-  );
-
-  const confirmFollowupSend = useCallback(
-    (mode: "append" | "replace") => {
-      setConfirmOpen(false);
-      if (!pendingSuggestion) return;
-
-      const draft = textInput.value;
-      const current = mode === "append" ? draft.trim() : "";
-      const leadingWhitespace = draft.length - draft.trimStart().length;
-      const next = current
-        ? `${current}\n${pendingSuggestion}`
-        : pendingSuggestion;
-      setSuggestionPlaceholder(
-        next,
-        current
-          ? moveSuggestionTemplatePlaceholderThroughEdits(
-              suggestionPlaceholderFor(draft),
-              [{ start: 0, end: leadingWhitespace, delta: -leadingWhitespace }],
-            )
-          : undefined,
-      );
-      textInput.setInput(next);
-      setFollowupsHidden(true);
-      setPendingSuggestion(null);
-      setTimeout(() => requestFormSubmit(), 0);
-    },
-    [
-      pendingSuggestion,
-      requestFormSubmit,
-      setSuggestionPlaceholder,
-      suggestionPlaceholderFor,
-      textInput,
     ],
   );
 
@@ -2623,6 +2585,17 @@ export function InputBox({
   // the stop affordance (gated above), so the send denial only applies to
   // the send state.
   const sendDenied = status !== "streaming" && !canCreateRuns;
+  // Enter checks the button before submitting, so allow commands that can
+  // run without a model even while the catalog is unavailable.
+  const draftAction = agentModelUnavailable
+    ? classifySubmit(
+        readableReferences(textInput.value),
+        attachmentParts.length,
+      )
+    : undefined;
+  const modelBlocksSubmit =
+    draftAction !== undefined &&
+    (draftAction.kind === "empty" || startsRun(draftAction));
   const submitTitle = stopDenied
     ? t.inputBox.stopStreamingUnavailable
     : sendDenied
@@ -2999,6 +2972,64 @@ export function InputBox({
     [promptHistory, setPromptHistoryValue, textInput.value],
   );
 
+  const canSuggest =
+    status === "ready" &&
+    !managedWorkerMode &&
+    !isMockThread &&
+    canCreateRuns &&
+    !composerLocked &&
+    !voiceListening &&
+    !showMentions &&
+    textInput.value === "" &&
+    !sidecar?.conversationQuotes.length &&
+    attachmentParts.length === 0 &&
+    stagedCount === 0;
+  const draftReady = hydratedDraftKey === draftKey;
+  const inlineSuggestion =
+    canSuggest && draftReady && suggestionsEnabled ? candidate : undefined;
+
+  const dismissInlineSuggestion = useCallback(() => {
+    suggestionTurn.current?.request?.controller.abort();
+    suggestionTurn.current = null;
+    setCandidate(undefined);
+  }, []);
+
+  const acceptInlineSuggestion = useCallback(() => {
+    if (
+      !inlineSuggestion ||
+      !suggestionTurn.current ||
+      textareaComposing.current ||
+      inlineSkillComposingRef.current ||
+      textareaRef.current?.value ||
+      inlineSkillTextRef.current?.textContent
+    )
+      return;
+    flushSync(() => {
+      dismissInlineSuggestion();
+      textInput.setInput(inlineSuggestion);
+    });
+    focusComposerAt(inlineSuggestion.length);
+  }, [dismissInlineSuggestion, focusComposerAt, inlineSuggestion, textInput]);
+
+  const handleInlineSuggestionKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLElement>) => {
+      if (
+        !inlineSuggestion ||
+        event.defaultPrevented ||
+        event.shiftKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.ctrlKey ||
+        (event.key !== "Tab" && event.key !== "Escape")
+      )
+        return;
+      event.preventDefault();
+      if (event.key === "Tab") acceptInlineSuggestion();
+      else dismissInlineSuggestion();
+    },
+    [acceptInlineSuggestion, dismissInlineSuggestion, inlineSuggestion],
+  );
+
   const handlePromptTextareaKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
       // Same rule as the inline-skill editor: the catalog's navigation keys must
@@ -3006,10 +3037,11 @@ export function InputBox({
       // to the IME candidate rather than the list. Safari's confirming Enter
       // carries neither composition flag; PromptInputTextarea drops it before
       // this handler runs.
-      if (!isIMEComposing(event)) {
+      if (!isIMEComposing(event, textareaComposing.current)) {
         if (showMentions) mentionPickerRef.current?.onKeyDown(event);
         if (event.defaultPrevented) return;
         handleCommandSuggestionKeyDown(event);
+        handleInlineSuggestionKeyDown(event);
         if (event.defaultPrevented) {
           return;
         }
@@ -3019,7 +3051,12 @@ export function InputBox({
       }
       handlePromptHistoryKeyDown(event);
     },
-    [showMentions, handlePromptHistoryKeyDown, handleCommandSuggestionKeyDown],
+    [
+      showMentions,
+      handlePromptHistoryKeyDown,
+      handleCommandSuggestionKeyDown,
+      handleInlineSuggestionKeyDown,
+    ],
   );
 
   const handlePromptTextareaChange = useCallback(
@@ -3222,6 +3259,7 @@ export function InputBox({
         if (showMentions) mentionPickerRef.current?.onKeyDown(event);
         if (event.defaultPrevented) return;
         handleCommandSuggestionKeyDown(event);
+        handleInlineSuggestionKeyDown(event);
         if (event.defaultPrevented) {
           return;
         }
@@ -3252,62 +3290,34 @@ export function InputBox({
       showMentions,
       handlePromptHistoryKeyDown,
       handleCommandSuggestionKeyDown,
+      handleInlineSuggestionKeyDown,
       insertInlineSkillText,
     ],
   );
 
-  const showFollowups =
-    !disabled &&
-    !isWelcomeMode &&
-    !showCommandSuggestions &&
-    !showMentions &&
-    !followupsHidden &&
-    status === "ready" &&
-    (followupsLoading || followups.length > 0);
-
-  useEffect(() => {
-    onFollowupsVisibilityChange?.(showFollowups);
-  }, [onFollowupsVisibilityChange, showFollowups]);
-
-  useEffect(() => {
-    return () => onFollowupsVisibilityChange?.(false);
-  }, [onFollowupsVisibilityChange]);
-
+  // The display thread survives creation of the SDK thread and draft migration.
   useLayoutEffect(() => {
     wasStreamingRef.current = false;
     stoppedByUserRef.current = false;
-    pendingFollowupIdRef.current = null;
-    lastGeneratedForAiIdRef.current = null;
-    setFollowups([]);
-    setFollowupsLoading(false);
-  }, [threadId, user?.id]);
+    generatedTurns.current.clear();
+    dismissInlineSuggestion();
+    return () => suggestionTurn.current?.request?.controller.abort();
+  }, [dismissInlineSuggestion, threadId, user?.id]);
 
-  useEffect(() => {
-    messagesRef.current = thread.messages;
-  }, [thread.messages]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wasStreaming = wasStreamingRef.current;
     wasStreamingRef.current = status === "streaming";
     const stopped = stoppedByUserRef.current;
     if (status !== "streaming") stoppedByUserRef.current = false;
 
-    const pendingId = pendingFollowupIdRef.current;
-    pendingFollowupIdRef.current = null;
-    if (
-      status !== "ready" ||
-      stopped ||
-      disabled ||
-      isMock ||
-      (suggestionsConfigLoaded && !suggestionsEnabled)
-    ) {
-      setFollowups([]);
+    if (!wasStreaming && !suggestionTurn.current) return;
+    if (stopped || !canSuggest || suggestionsEnabled === false) {
+      dismissInlineSuggestion();
       return;
     }
-    if (!wasStreaming && !pendingId) return;
 
     // A turn without an answer must not reuse an earlier turn's reply.
-    const last = [...messagesRef.current]
+    const last = [...thread.messages]
       .reverse()
       .find(
         (m) =>
@@ -3316,91 +3326,68 @@ export function InputBox({
             !isHiddenFromUIMessage(m) &&
             textOfMessage(m)?.trim()),
       );
-    const lastAiId = last?.type === "ai" ? last.id : null;
+    const answerId = last?.type === "ai" ? last.id : undefined;
     if (
-      !lastAiId ||
-      lastAiId === lastGeneratedForAiIdRef.current ||
-      (pendingId && pendingId !== lastAiId)
+      !answerId ||
+      (suggestionTurn.current && suggestionTurn.current.id !== answerId)
     ) {
+      dismissInlineSuggestion();
       return;
     }
-    if (!suggestionsConfigLoaded) {
-      // Only this completed reply can resume when the config query resolves.
-      pendingFollowupIdRef.current = lastAiId;
-      return;
-    }
-    lastGeneratedForAiIdRef.current = lastAiId;
 
-    const recent = messagesRef.current
+    // Only this completed reply may resume once config and the draft load.
+    if (wasStreaming && !generatedTurns.current.has(answerId)) {
+      suggestionTurn.current = { id: answerId };
+    }
+    const turn = suggestionTurn.current;
+    if (!turn) return;
+    const modelName =
+      typeof context.model_name === "string" ? context.model_name : undefined;
+    if (turn.request) {
+      if (turn.request.modelName !== modelName) dismissInlineSuggestion();
+      return;
+    }
+    if (!suggestionsEnabled || !draftReady) return;
+    generatedTurns.current.add(answerId);
+    const controller = new AbortController();
+    turn.request = { controller, modelName };
+    const recent = thread.messages
       .filter((m) => m.type === "human" || m.type === "ai")
       .filter((m) => !isHiddenFromUIMessage(m))
-      .map((m) => {
-        const role = m.type === "human" ? "user" : "assistant";
-        const content = textOfMessage(m) ?? "";
-        return { role, content };
-      })
+      .map((m) => ({
+        role: m.type === "human" ? "user" : "assistant",
+        content: textOfMessage(m) ?? "",
+      }))
       .filter((m) => m.content.trim().length > 0)
       .slice(-6);
 
-    const controller = new AbortController();
-    setFollowupsHidden(false);
-    setFollowupsLoading(true);
-    setFollowups([]);
-
-    fetch(`${getBackendBaseURL()}/api/threads/${threadId}/suggestions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        messages: recent,
-        n: maxFollowupSuggestions,
-        model_name: context.model_name ?? undefined,
-      }),
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          return { suggestions: [] as string[] };
+    void requestSuggestion(threadId, recent, modelName, controller.signal)
+      .then((suggestion) => {
+        if (
+          !controller.signal.aborted &&
+          suggestion &&
+          !suggestion.startsWith("/") &&
+          !inlineReferences(suggestion).length
+        ) {
+          setCandidate(suggestion);
         }
-        return (await res.json()) as { suggestions?: string[] };
-      })
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        const suggestions = (data.suggestions ?? [])
-          .map((s) => (typeof s === "string" ? s.trim() : ""))
-          .filter((s) => s.length > 0)
-          .slice(0, maxFollowupSuggestions);
-        setFollowups(suggestions);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setFollowups([]);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setFollowupsLoading(false);
+        // Suggestions are optional. Keep the ordinary placeholder on failure.
       });
-
-    return () => {
-      controller.abort();
-      setFollowupsLoading(false);
-    };
   }, [
+    canSuggest,
     context.model_name,
-    disabled,
-    isMock,
-    maxFollowupSuggestions,
+    dismissInlineSuggestion,
+    draftReady,
     status,
-    suggestionsConfigLoaded,
     suggestionsEnabled,
+    thread.messages,
     threadId,
     user?.id,
   ]);
 
   const handleSuggestionEdit = (event: FormEvent<HTMLDivElement>) => {
-    const tracked = suggestionPlaceholderRef.current;
-    let entry = suggestionEditHistoryRef.current;
-    const selectionBefore = beforeSuggestionEditRef.current;
-    beforeSuggestionEditRef.current = undefined;
-    if (!tracked && !entry) return;
-
     const textarea = textareaRef.current;
     const inlineEditor = inlineSkillTextRef.current;
     const editor = event.target;
@@ -3409,6 +3396,14 @@ export function InputBox({
       (editor !== textarea && editor !== inlineEditor)
     )
       return;
+
+    dismissInlineSuggestion();
+    const tracked = suggestionPlaceholderRef.current;
+    let entry = suggestionEditHistoryRef.current;
+    const selectionBefore = beforeSuggestionEditRef.current;
+    beforeSuggestionEditRef.current = undefined;
+    if (!tracked && !entry) return;
+
     const text =
       editor === textarea ? textarea.value : readReferenceEditor(editor);
     if (entry?.editor !== editor) {
@@ -3531,38 +3526,6 @@ export function InputBox({
         isWelcomeMode ? "gap-4" : "gap-2",
       )}
     >
-      {showFollowups && (
-        <div className="flex items-center justify-center pb-1">
-          <div className="flex items-center gap-2">
-            {followupsLoading ? (
-              <div className="text-muted-foreground bg-background/80 rounded-full border px-4 py-1.5 text-xs backdrop-blur-sm">
-                {t.inputBox.followupLoading}
-              </div>
-            ) : (
-              <Suggestions className="w-fit items-center">
-                {followups.map((s) => (
-                  <Suggestion
-                    key={s}
-                    className="py-1.5"
-                    suggestion={s}
-                    onClick={() => handleFollowupClick(s)}
-                  />
-                ))}
-                <Button
-                  aria-label={t.common.close}
-                  className="text-muted-foreground h-auto cursor-pointer rounded-full px-2.5 py-1.5 text-xs font-normal"
-                  variant="outline"
-                  size="sm"
-                  type="button"
-                  onClick={() => setFollowupsHidden(true)}
-                >
-                  <XIcon className="size-4" />
-                </Button>
-              </Suggestions>
-            )}
-          </div>
-        </div>
-      )}
       {showMentions && (
         <div
           className={cn(
@@ -3753,7 +3716,7 @@ export function InputBox({
             />
           )}
         </PromptInputHeader>
-        <div className="min-h-16 w-full min-w-0 px-3 py-3">
+        <div className="flex min-h-16 w-full min-w-0 items-start gap-2 px-3 py-3">
           {hasInlineReferences || inlineEditorActive ? (
             <div
               className="max-h-48 min-h-6 w-full min-w-0 cursor-text overflow-y-auto text-base leading-7 break-words whitespace-pre-wrap md:text-sm"
@@ -3768,7 +3731,7 @@ export function InputBox({
                 aria-multiline="true"
                 contentEditable={!composerLocked}
                 data-empty={textInput.value.length === 0}
-                data-placeholder={t.inputBox.placeholder}
+                data-placeholder={inlineSuggestion ?? t.inputBox.placeholder}
                 data-slot="input-group-control"
                 onBlur={() => setTextareaFocused(false)}
                 onCompositionEnd={() => {
@@ -3807,7 +3770,7 @@ export function InputBox({
                 onInput={handleInlineSkillInput}
                 onKeyDown={handleInlineSkillKeyDown}
                 onPaste={handleInlineSkillPaste}
-                aria-placeholder={t.inputBox.placeholder}
+                aria-placeholder={inlineSuggestion ?? t.inputBox.placeholder}
                 ref={inlineSkillTextRef}
                 role="textbox"
                 suppressContentEditableWarning
@@ -3825,13 +3788,24 @@ export function InputBox({
               className="min-h-6! w-full min-w-0 p-0! leading-6!"
               disabled={composerLocked}
               aria-label={
-                managedWorkerMode ? t.coordinationTasks.followUp : undefined
+                managedWorkerMode
+                  ? t.coordinationTasks.followUp
+                  : t.inputBox.placeholder
               }
-              placeholder={t.inputBox.placeholder}
+              placeholder={inlineSuggestion ?? t.inputBox.placeholder}
               maxLength={managedWorkerMode ? 16384 : undefined}
               autoFocus={autoFocus}
               defaultValue={initialValue}
-              onBlur={() => setTextareaFocused(false)}
+              onCompositionStartCapture={() => {
+                textareaComposing.current = true;
+              }}
+              onCompositionEndCapture={() => {
+                textareaComposing.current = false;
+              }}
+              onBlur={() => {
+                textareaComposing.current = false;
+                setTextareaFocused(false);
+              }}
               aria-controls={showMentions ? mentionListId : undefined}
               aria-activedescendant={
                 showMentions ? activeMentionOption : undefined
@@ -3856,6 +3830,23 @@ export function InputBox({
               onKeyDown={handlePromptTextareaKeyDown}
               ref={textareaRef}
             />
+          )}
+          {inlineSuggestion && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="min-h-11 shrink-0 md:min-h-8"
+              onClick={acceptInlineSuggestion}
+            >
+              {t.inputBox.acceptSuggestion}
+              <kbd
+                aria-hidden="true"
+                className="text-muted-foreground hidden md:inline"
+              >
+                Tab
+              </kbd>
+            </Button>
           )}
         </div>
         <VoiceInputStatus phase={voicePhase} onCancel={cancelVoiceInput} />
@@ -4197,7 +4188,9 @@ export function InputBox({
                   >
                     <div className="flex min-w-0 flex-col text-left">
                       <span className="flex-1 truncate text-left text-xs font-normal">
-                        {selectedModel?.display_name}
+                        {agentModelUnavailable
+                          ? t.modelPicker.title
+                          : selectedModel?.display_name}
                       </span>
                     </div>
                   </PromptInputButton>
@@ -4302,7 +4295,8 @@ export function InputBox({
                   : composerLocked || voiceListening) ||
                 stopDenied ||
                 sendDenied ||
-                (status !== "streaming" && conversationReferencesUnavailable)
+                (status !== "streaming" &&
+                  (modelBlocksSubmit || conversationReferencesUnavailable))
               }
               variant="outline"
               status={status}
@@ -4339,31 +4333,6 @@ export function InputBox({
       >
         {t.inputBox.disclaimer}
       </p>
-
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t.inputBox.followupConfirmTitle}</DialogTitle>
-            <DialogDescription>
-              {t.inputBox.followupConfirmDescription}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <Button
-              variant="secondary"
-              onClick={() => confirmFollowupSend("append")}
-            >
-              {t.inputBox.followupConfirmAppend}
-            </Button>
-            <Button onClick={() => confirmFollowupSend("replace")}>
-              {t.inputBox.followupConfirmReplace}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

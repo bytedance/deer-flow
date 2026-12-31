@@ -1,12 +1,19 @@
 "use client";
 
+import type { Message } from "@langchain/langgraph-sdk";
 import {
   Client as LangGraphClient,
   RunsClient,
 } from "@langchain/langgraph-sdk/client";
 
 import { getLangGraphBaseURL } from "../config";
+import { isHiddenFromUIMessage } from "../messages/utils";
 import { isStaticWebsiteOnly } from "../static-mode";
+import {
+  messageIdentity,
+  trustedMessageSeq,
+  withRecoveredInputSeq,
+} from "../threads/message-order";
 import {
   loadStaticDemoThread,
   loadStaticDemoThreads,
@@ -113,6 +120,49 @@ function streamOptionSignal(options: unknown): AbortSignal | undefined {
   return signal instanceof AbortSignal ? signal : undefined;
 }
 
+function visibleHumanIdentity(
+  message: Message | undefined,
+): string | undefined {
+  return message?.type === "human" && !isHiddenFromUIMessage(message)
+    ? messageIdentity(message)
+    : undefined;
+}
+
+function mergeReconnectInput(durable: Message[], input: Message[]): Message[] {
+  const messages = [...durable];
+  const positions = new Map<string, number>();
+  const visibleHumanIds = new Set<string>();
+  for (const [index, message] of messages.entries()) {
+    if (typeof message?.id === "string" && message.id) {
+      positions.set(message.id, index);
+    }
+    const identity = visibleHumanIdentity(message);
+    if (identity) visibleHumanIds.add(identity);
+  }
+
+  for (const message of input) {
+    const id = typeof message?.id === "string" ? message.id : undefined;
+    const identity = visibleHumanIdentity(message);
+    if (identity && visibleHumanIds.has(identity)) continue;
+
+    const index = id ? positions.get(id) : undefined;
+    if (index === undefined) {
+      if (id) positions.set(id, messages.length);
+      messages.push(message);
+    } else if (identity && isHiddenFromUIMessage(messages[index]!)) {
+      // Dynamic context can leave the input's ID on a hidden message while
+      // its visible echo is still missing. Restore the input at that position.
+      const seq = trustedMessageSeq(messages[index]!);
+      messages[index] =
+        seq === undefined ? message : withRecoveredInputSeq(message, seq);
+    } else {
+      continue;
+    }
+    if (identity) visibleHumanIds.add(identity);
+  }
+  return messages;
+}
+
 /**
  * Recover the submitted input before replaying an active run. The incremental
  * chat stream intentionally omits `values`, so a page reload can otherwise
@@ -163,31 +213,12 @@ async function loadReconnectInputSnapshot(
     const durableMessages = Array.isArray(
       Reflect.get(normalizedDurableValues, "messages"),
     )
-      ? (Reflect.get(normalizedDurableValues, "messages") as unknown[])
+      ? (Reflect.get(normalizedDurableValues, "messages") as Message[])
       : [];
-    const seenIds = new Set(
-      durableMessages.flatMap((message) => {
-        const id =
-          typeof message === "object" && message !== null
-            ? Reflect.get(message, "id")
-            : undefined;
-        return typeof id === "string" && id.length > 0 ? [id] : [];
-      }),
-    );
-    const messages = [
-      ...durableMessages,
-      ...inputMessages.filter((message) => {
-        const id =
-          typeof message === "object" && message !== null
-            ? Reflect.get(message, "id")
-            : undefined;
-        if (typeof id !== "string" || id.length === 0) return true;
-        if (seenIds.has(id)) return false;
-        seenIds.add(id);
-        return true;
-      }),
-    ];
-    return { ...normalizedDurableValues, messages } as ReconnectInputSnapshot;
+    return {
+      ...normalizedDurableValues,
+      messages: mergeReconnectInput(durableMessages, inputMessages),
+    };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
@@ -472,6 +503,38 @@ class StreamRecoveryClient extends RunsClient {
   }
 }
 
+const failedResponseSignals = new WeakMap<Response, AbortSignal>();
+
+// The SDK retries an aborted request with backoff, and keeps its queue slot,
+// unless the error message starts with "AbortError".
+async function fetchWithoutAbortRetries(
+  ...args: Parameters<typeof fetch>
+): Promise<Response> {
+  try {
+    const response = await fetch(...args);
+    if (!response.ok && args[1]?.signal) {
+      failedResponseSignals.set(response, args[1].signal);
+    }
+    return response;
+  } catch (error) {
+    const stopsRetries =
+      error instanceof Error && error.message.startsWith("AbortError");
+    if (args[1]?.signal?.aborted && !stopsRetries) {
+      throw new DOMException("AbortError", "AbortError");
+    }
+    throw error;
+  }
+}
+
+// The SDK calls this after it has read the body of a failed response and before
+// it waits for the next attempt. The request can be aborted while it reads.
+async function stopRetriesAfterAbort(response?: Response): Promise<boolean> {
+  if (response && failedResponseSignals.get(response)?.aborted) {
+    throw new DOMException("AbortError", "AbortError");
+  }
+  return true;
+}
+
 function createCompatibleClient(isMock?: boolean): LangGraphClient {
   if (isStaticWebsiteOnly()) {
     return createStaticClient();
@@ -480,6 +543,10 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
   const apiUrl = getLangGraphBaseURL(isMock);
   const client = new LangGraphClient({
     apiUrl,
+    callerOptions: {
+      fetch: fetchWithoutAbortRetries,
+      onFailedResponseHook: stopRetriesAfterAbort,
+    },
     onRequest: withGatewaySession,
   });
 

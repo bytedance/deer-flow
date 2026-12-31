@@ -16,12 +16,15 @@ These tests pin three things the extraction must not silently give back:
    retargeting the owner's marker changes all of them, which a private copy
    would not — while each provider keeps its own wording and its own policy on a
    missing key (LightRAG accepts one, RAGFlow refuses it);
-3. a source census over ``community/``: no provider package may restate the
-   marker, the userinfo rejection, or the ``SecretStr`` unwrap. It is a
-   source-pattern gate over provider code, not a repo-wide proof about
-   arbitrary credential code. Two neighbours are out of scope on purpose:
-   ``community/search_filters.py::matches_domain_scope`` also inspects URL
-   userinfo, but it is source selection that declines a match, not a
+3. a source census over ``community/``: no file there — the compatibility shim
+   included — may restate the marker, the userinfo rejection, or the
+   ``SecretStr`` unwrap. The single owner is
+   ``deerflow.utils.provider_credentials``; ``community/provider_credentials``
+   is a pure re-export shim, and the shim tests below pin that it stays one.
+   The census is a source-pattern gate over provider code, not a repo-wide
+   proof about arbitrary credential code. Two neighbours are out of scope on
+   purpose: ``community/search_filters.py::matches_domain_scope`` also inspects
+   URL userinfo, but it is source selection that declines a match, not a
    configuration rule that refuses to load; and model-layer ``get_secret_value``
    readers (``config/managed_models.py``, ``models/claude_provider.py``) unwrap
    for other reasons.
@@ -39,9 +42,14 @@ from pydantic import AnyHttpUrl, SecretStr, TypeAdapter, ValidationError
 
 import deerflow.community.lightrag.client as lightrag_client
 import deerflow.community.lightrag.tools as lightrag_tools
-import deerflow.community.provider_credentials as owner
+import deerflow.community.provider_credentials as shim
 import deerflow.community.ragflow.client as ragflow_client
 import deerflow.community.ragflow.tools as ragflow_tools
+import deerflow.utils.provider_credentials as owner
+
+# The owner is the utils module, not the shim: the helpers read REDACTION_MARKER
+# from their defining module's globals, so monkeypatching the owner only
+# propagates when ``owner`` is that defining module.
 
 COMMUNITY_ROOT = Path(lightrag_tools.__file__).resolve().parent.parent
 PROVIDER_KEY = "sekret-key-42"
@@ -279,7 +287,9 @@ def test_ragflow_keeps_dataset_masking_layered_over_credential_redaction() -> No
 
 
 def _provider_files() -> list[Path]:
-    return sorted(p for p in COMMUNITY_ROOT.rglob("*.py") if p.name != "provider_credentials.py")
+    # The shim at community/provider_credentials.py is included on purpose:
+    # a pure re-export passes every census, and a restated rule fails here.
+    return sorted(COMMUNITY_ROOT.rglob("*.py"))
 
 
 @pytest.mark.parametrize(
@@ -320,12 +330,55 @@ def test_no_provider_package_grows_a_second_userinfo_validator() -> None:
 
 
 def test_owner_holds_each_rule_exactly_once() -> None:
-    src = (COMMUNITY_ROOT / "provider_credentials.py").read_text(encoding="utf-8")
+    src = Path(owner.__file__).resolve().read_text(encoding="utf-8")
     tree = ast.parse(src)
     assert src.count('"[REDACTED]"') == 1
     assert src.count("get_secret_value()") == 1
     assert sum(1 for node in _code_nodes(tree) if isinstance(node, ast.Attribute) and node.attr == "password") == 1
     assert {f.name for f in _functions(tree)} == {"is_template_placeholder", "resolve_api_key", "redact_secret", "reject_url_userinfo"}
+
+
+def test_community_path_is_a_pure_reexport_shim() -> None:
+    """The old import path must stay a shim: same objects, no restated rule.
+
+    ``is`` identity for the functions and the placeholder set proves both paths
+    route to one implementation; a copied constant or helper would pass value
+    equality but drift on the next hardening fix. The expected names are pinned
+    independently of the two ``__all__`` lists so both lists shrinking together
+    cannot silently drop a legacy export.
+    """
+    expected_exports = {
+        "ENV_TEMPLATE_PLACEHOLDERS",
+        "REDACTION_MARKER",
+        "URL_USERINFO_ERROR",
+        "is_template_placeholder",
+        "redact_secret",
+        "reject_url_userinfo",
+        "resolve_api_key",
+    }
+    assert set(owner.__all__) == expected_exports
+    assert set(shim.__all__) == expected_exports
+    assert shim.__all__ == owner.__all__
+    for name in expected_exports:
+        assert getattr(shim, name) is getattr(owner, name), f"shim.{name} must be the owner's object"
+
+    src = (COMMUNITY_ROOT / "provider_credentials.py").read_text(encoding="utf-8")
+    assert src.count('"[REDACTED]"') == 0
+    assert src.count("get_secret_value()") == 0
+    assert src.count('"base_url must not contain username or password information"') == 0
+    assert _functions(ast.parse(src)) == [], "the shim must not define helpers"
+
+
+def test_both_import_paths_produce_identical_results() -> None:
+    """Every public rule answers the same through the shim and the owner."""
+    for raw in (SecretStr(f"  {PROVIDER_KEY}\n"), "your-jina-api-key", "  ", None):
+        assert shim.resolve_api_key(raw) == owner.resolve_api_key(raw)
+    assert shim.is_template_placeholder("your-tavily-api-key") == owner.is_template_placeholder("your-tavily-api-key")
+    assert shim.redact_secret(f"leaked {PROVIDER_KEY}", PROVIDER_KEY) == owner.redact_secret(f"leaked {PROVIDER_KEY}", PROVIDER_KEY)
+    dirty = TypeAdapter(AnyHttpUrl).validate_python("http://user:email@example.com")
+    for module in (shim, owner):
+        with pytest.raises(ValueError, match="username or password"):
+            module.reject_url_userinfo(dirty)
 
 
 _CREDENTIAL_ENV_NAME = re.compile(r"_(?:API_?KEY|TOKEN|SECRET)$")

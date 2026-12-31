@@ -32,6 +32,8 @@ class ComputerErrorCode(StrEnum):
     DRIVER_NOT_INSTALLED = "DRIVER_NOT_INSTALLED"
     INSTALL_REFUSED = "INSTALL_REFUSED"
     INSTALL_FAILED = "INSTALL_FAILED"
+    SECRET_REF_UNKNOWN = "SECRET_REF_UNKNOWN"
+    SECRET_UNAVAILABLE = "SECRET_UNAVAILABLE"
     INTERNAL = "INTERNAL"
 
 
@@ -62,6 +64,8 @@ COMPUTER_ERROR_MESSAGES: dict[ComputerErrorCode, str] = {
     ComputerErrorCode.DRIVER_NOT_INSTALLED: "The cua-driver runtime is not installed.",
     ComputerErrorCode.INSTALL_REFUSED: "Host installation is not allowed in this deployment. Ask an administrator to configure the remote desktop backend.",
     ComputerErrorCode.INSTALL_FAILED: "Installing the cua-driver runtime failed.",
+    ComputerErrorCode.SECRET_REF_UNKNOWN: "The secret reference is not configured.",
+    ComputerErrorCode.SECRET_UNAVAILABLE: "The secret reference has no value in the Gateway environment.",
     ComputerErrorCode.INTERNAL: "Computer Use failed unexpectedly.",
 }
 

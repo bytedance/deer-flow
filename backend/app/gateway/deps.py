@@ -21,8 +21,10 @@ import asyncio
 import logging
 import os
 import tempfile
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -36,7 +38,15 @@ from deerflow.config.channel_leader_lease_config import CHANNEL_LEADER_LEASE_FIE
 from deerflow.config.credentials_key import CREDENTIALS_KEY_ENV_VAR, CREDENTIALS_KEY_FILENAME, GENERATE_KEY_COMMAND, CredentialsKeyError, parse_credentials_keys
 from deerflow.config.deployment_config import multi_instance_declaration
 from deerflow.persistence.feedback import FeedbackRepository
-from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, RunContext, RunManager, StreamBridge
+from deerflow.runtime import (
+    ORPHAN_RECOVERY_STOP_REASON,
+    STARTUP_ORPHAN_RECOVERY_ERROR,
+    ConflictError,
+    RunContext,
+    RunManager,
+    StreamBridge,
+    ThreadOperationKind,
+)
 from deerflow.runtime.events.store.base import RunEventStore
 from deerflow.runtime.runs.store.base import RunStore
 from deerflow.utils.file_io import await_drained
@@ -58,6 +68,7 @@ _RUN_DRAIN_TIMEOUT_SECONDS = 5.0
 # its first seconds; the bound only fails a stuck startup instead of leaving
 # unattended recovery hanging, and per-record failures keep manual recovery.
 _EXTENSION_RESTORE_READY_TIMEOUT_SECONDS = 60.0
+_PERIODIC_RECOVERED_THREAD_RETRY_SECONDS = 0.1
 
 
 async def _agent_runs_host_after_install(app, installed: asyncio.Event):
@@ -306,6 +317,43 @@ def multi_process_deployment(config: AppConfig) -> bool:
     return _multi_process_signal(config) is not None
 
 
+def _validate_checkpoint_lease_storage(config: AppConfig) -> None:
+    """Keep PostgreSQL checkpoint writes in the run lease database."""
+    ownership = getattr(config, "run_ownership", None)
+    if ownership is None or not ownership.heartbeat_enabled:
+        return
+    checkpointer = getattr(config, "checkpointer", None)
+    database = config.database
+    if database.backend != "postgres":
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires database.backend='postgres'.")
+    if checkpointer is None:
+        return
+    if checkpointer.type != "postgres":
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires checkpointer.type='postgres'.")
+    if checkpointer.postgres_schema != database.postgres_schema:
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires one schema for database and checkpointer.")
+
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    def identity(raw: str):
+        if not isinstance(raw, str) or not raw:
+            raise SystemExit("PostgreSQL checkpoint lease fencing requires valid database URLs.")
+        try:
+            url = make_url(raw)
+        except (ArgumentError, TypeError, ValueError):
+            raise SystemExit("PostgreSQL checkpoint lease fencing requires valid database URLs.") from None
+        if url.drivername not in {"postgres", "postgresql", "postgresql+asyncpg", "postgresql+psycopg"}:
+            raise SystemExit("PostgreSQL checkpoint lease fencing requires PostgreSQL database URLs.")
+        return (
+            url.set(drivername="postgresql", port=url.port or 5432, query={}),
+            tuple(sorted(url.query.items())),
+        )
+
+    if identity(checkpointer.connection_string) != identity(database.postgres_url):
+        raise SystemExit("PostgreSQL checkpoint lease fencing requires one database URL for database and checkpointer.")
+
+
 def _channel_leader_lease(config: AppConfig) -> ChannelLeaderLeaseConfig:
     """Parse ``channels.leader_lease``; a malformed block exits with the dotted path in the message."""
     try:
@@ -419,31 +467,244 @@ def _validate_agent_storage(config: AppConfig) -> None:
         )
 
 
-def _validate_provisioner_environment(config: AppConfig) -> None:
-    """Refuse a ``sandbox.environment`` map the provisioner would reject.
+if TYPE_CHECKING:
+    from deerflow.sandbox.config_validation import EffectiveSandboxBindingSpec, SandboxConfigValidationError
 
-    The sandbox provider is built lazily, so the map used to pass startup and
-    fail on the first sandbox create instead: no Pod appeared, the upload path
-    turned the resulting ``ValueError`` into a 400 against a request that was
-    fine, and ``/health/ready`` still reported ready. The limits checked here
-    are the provisioner's own, applied to the same filtered map the backend
-    forwards, and sandbox allocation itself stays lazy.
+
+class _DeferredStartupExit(Exception):
+    """Carry a ``SystemExit`` cleanly across ``asyncio.to_thread()`` worker boundaries."""
+
+    def __init__(self, exit_exc: SystemExit) -> None:
+        super().__init__(str(exit_exc))
+        self.exit_exc = exit_exc
+
+
+def _validate_gateway_startup_gates(config: AppConfig) -> None:
+    """Run synchronous, side-effect-free Gateway startup gates against *config*."""
+    from deerflow.runtime.checkpoint_mode import check_checkpoint_config_compatible
+
+    check_checkpoint_config_compatible(config)
+    _enforce_postgres_for_multi_worker(config)
+    _validate_checkpoint_lease_storage(config)
+    _enforce_credentials_key(config)
+    _validate_agent_storage(config)
+
+
+@dataclass
+class _GatewaySandboxBindState:
+    binding: EffectiveSandboxBindingSpec | None = None
+    installed_here: bool = False
+    adopted_here: bool = False
+    completed: bool = False
+    runtime_entered: bool = False
+    startup_gates_validated: bool = False
+    startup_committed: bool = False
+
+
+def _format_sandbox_startup_exit(exc: SandboxConfigValidationError) -> SystemExit:
+    message = str(exc)
+    if "sandbox.environment" in message and "config.yaml" not in message:
+        return SystemExit(f"{message}. Correct sandbox.environment in config.yaml, or remove it to use the image defaults.")
+    if "config.yaml" not in message:
+        return SystemExit(f"{message} Correct sandbox configuration in config.yaml.")
+    return SystemExit(message)
+
+
+async def _load_and_bind_gateway_startup_config(
+    app: FastAPI,
+    *,
+    load_config: Callable[[], AppConfig],
+    state: _GatewaySandboxBindState,
+) -> AppConfig:
+    """Load Gateway startup config and bind its sandbox settings off the event loop.
+
+    Validates and binds the candidate sandbox configuration inside
+    ``validate_app_config_before_commit()`` so conflicts or invalid sandbox
+    settings abort startup *before* ``AppConfig`` singletons or the cached
+    config are published. When *load_config* returns a cached or mocked config
+    without reloading from disk, binds that config before returning so conflicts
+    still abort before downstream startup state (such as subagent capacity) is
+    mutated.
     """
-    from app.gateway.health import resolve_provisioner_url
+    from deerflow.config.app_config import validate_app_config_before_commit
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError, _is_mock_object
+    from deerflow.sandbox.sandbox_provider import (
+        _bind_sandbox_config_with_ownership,
+        _release_sandbox_binding_adoption,
+        _rollback_sandbox_binding,
+        extract_bindable_sandbox_config,
+    )
 
-    sandbox = getattr(config, "sandbox", None)
-    if resolve_provisioner_url(config) is None or not str(getattr(sandbox, "use", "")).endswith(":AioSandboxProvider"):
-        return
-    environment = dict(getattr(sandbox, "environment", None) or {})
-    if not environment:
-        return
+    def _run_load_and_bind() -> AppConfig:
+        bound_in_commit = False
 
-    from deerflow.community.aio_sandbox.remote_backend import check_provisioner_environment, operator_provisioner_environment
+        def _bind_candidate(cfg: Any) -> None:
+            nonlocal bound_in_commit
+            # Validate pure Gateway startup gates (multi-worker Postgres,
+            # checkpoint lease storage, credentials key, agent storage) before
+            # committing AppConfig singletons, mutating shared capacity, or
+            # adopting/installing a sandbox binding. Skip for lightweight test
+            # stubs that omit full AppConfig sections.
+            if isinstance(cfg, AppConfig) and not _is_mock_object(cfg):
+                _validate_gateway_startup_gates(cfg)
+                state.startup_gates_validated = True
+            bindable = extract_bindable_sandbox_config(cfg)
+            if bindable is not None:
+                binding, installed_here = _bind_sandbox_config_with_ownership(
+                    bindable,
+                    app_config=cfg,
+                    provisional_reuse=True,
+                )
+                state.binding = binding
+                if installed_here:
+                    state.installed_here = True
+                else:
+                    state.adopted_here = True
+            bound_in_commit = True
+
+        def _rollback_uncommitted(_cfg: Any) -> None:
+            if state.installed_here and state.binding is not None:
+                binding = state.binding
+                state.installed_here = False
+                state.binding = None
+                _rollback_sandbox_binding(binding)
+            elif state.adopted_here and state.binding is not None:
+                binding = state.binding
+                state.adopted_here = False
+                state.binding = None
+                _release_sandbox_binding_adoption(binding)
+
+        try:
+            with validate_app_config_before_commit(_bind_candidate, on_commit_error=_rollback_uncommitted):
+                startup_config = load_config()
+
+            if not bound_in_commit:
+                _bind_candidate(startup_config)
+        except SystemExit as exc:
+            raise _DeferredStartupExit(exc) from None
+
+        state.completed = True
+        return startup_config
 
     try:
-        check_provisioner_environment(operator_provisioner_environment(environment))
-    except ValueError as exc:
-        raise SystemExit(f"{exc}. Correct sandbox.environment in config.yaml, or remove it to use the image defaults.") from None
+        startup_config = await await_drained(asyncio.to_thread(_run_load_and_bind))
+    except _DeferredStartupExit as exc:
+        raise exc.exit_exc from None
+    except SandboxConfigValidationError as exc:
+        raise _format_sandbox_startup_exit(exc) from None
+
+    if state.binding is not None:
+        app.state.sandbox_binding = state.binding
+        try:
+            app.state._sandbox_binding_source = weakref.ref(startup_config)
+        except TypeError:
+            app.state._sandbox_binding_source = None
+    else:
+        app.state.sandbox_binding = None
+        app.state._sandbox_binding_source = None
+    if state.startup_gates_validated:
+        try:
+            app.state._startup_gates_validated_source = weakref.ref(startup_config)
+        except TypeError:
+            app.state._startup_gates_validated_source = None
+    else:
+        app.state._startup_gates_validated_source = None
+    return startup_config
+
+
+async def _bind_gateway_sandbox_config(
+    app: FastAPI,
+    startup_config: AppConfig,
+    *,
+    state: _GatewaySandboxBindState | None = None,
+    provisional_reuse: bool = False,
+) -> tuple[EffectiveSandboxBindingSpec | None, bool]:
+    """Validate and bind startup sandbox config off the event loop and record it on ``app.state``."""
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError
+    from deerflow.sandbox.sandbox_provider import (
+        _bind_sandbox_config_with_ownership,
+        extract_bindable_sandbox_config,
+    )
+
+    bindable = extract_bindable_sandbox_config(startup_config)
+    if bindable is None:
+        app.state.sandbox_binding = None
+        app.state._sandbox_binding_source = None
+        if state is not None:
+            state.completed = True
+        return None, False
+
+    def _run_bind() -> tuple[EffectiveSandboxBindingSpec, bool]:
+        binding, installed_here = _bind_sandbox_config_with_ownership(
+            bindable,
+            app_config=startup_config,
+            provisional_reuse=provisional_reuse,
+        )
+        if state is not None:
+            state.binding = binding
+            state.installed_here = installed_here
+            if not installed_here and provisional_reuse:
+                state.adopted_here = True
+        return binding, installed_here
+
+    try:
+        binding, installed_here = await await_drained(asyncio.to_thread(_run_bind))
+    except SandboxConfigValidationError as exc:
+        raise _format_sandbox_startup_exit(exc) from None
+
+    app.state.sandbox_binding = binding
+    try:
+        app.state._sandbox_binding_source = weakref.ref(startup_config)
+    except TypeError:
+        app.state._sandbox_binding_source = None
+    if state is not None:
+        state.completed = True
+    return binding, installed_here
+
+
+async def _rollback_gateway_sandbox_bind(app: FastAPI, state: _GatewaySandboxBindState) -> None:
+    if state.installed_here and state.binding is not None:
+        from deerflow.sandbox.sandbox_provider import _rollback_sandbox_binding, get_active_sandbox_binding
+
+        binding = state.binding
+        state.installed_here = False
+        try:
+            await await_drained(asyncio.to_thread(_rollback_sandbox_binding, binding))
+        finally:
+            if getattr(app.state, "sandbox_binding", None) is binding and get_active_sandbox_binding() is not binding:
+                app.state.sandbox_binding = None
+                app.state._sandbox_binding_source = None
+    elif state.adopted_here and state.binding is not None:
+        from deerflow.sandbox.sandbox_provider import _release_sandbox_binding_adoption
+
+        binding = state.binding
+        state.adopted_here = False
+        try:
+            await await_drained(asyncio.to_thread(_release_sandbox_binding_adoption, binding))
+        finally:
+            if getattr(app.state, "sandbox_binding", None) is binding:
+                app.state.sandbox_binding = None
+                app.state._sandbox_binding_source = None
+
+
+def _validate_provisioner_environment(config: AppConfig) -> None:
+    """Validate startup sandbox configuration, refusing invalid provisioner settings.
+
+    The sandbox provider is built lazily, so an invalid configuration would
+    otherwise pass startup and fail on the first sandbox create instead.
+    Delegates to ``resolve_and_validate_sandbox_config()`` without mutating the
+    process-wide binding so direct unit tests keep a pure validation entry point.
+    """
+    from deerflow.sandbox.config_validation import SandboxConfigValidationError, resolve_and_validate_sandbox_config
+    from deerflow.sandbox.sandbox_provider import extract_bindable_sandbox_config
+
+    bindable = extract_bindable_sandbox_config(config)
+    if bindable is None:
+        return
+    try:
+        resolve_and_validate_sandbox_config(bindable)
+    except SandboxConfigValidationError as exc:
+        raise _format_sandbox_startup_exit(exc) from None
 
 
 def _probe_managed_subagent_file_storage() -> None:
@@ -809,6 +1070,131 @@ async def _mark_latest_startup_recovered_threads_error(
             logger.warning("Failed to mark thread %s as error during run reconciliation", thread_id, exc_info=True)
 
 
+def _merge_periodic_recovered_thread_runs(
+    pending: dict[tuple[str, str | None], set[str]],
+    recovered_runs: list[RunRecord],
+) -> None:
+    for record in recovered_runs:
+        if record.operation_kind != ThreadOperationKind.run:
+            continue
+        pending.setdefault((record.thread_id, record.user_id), set()).add(record.run_id)
+
+
+async def _project_periodic_recovered_thread_statuses(
+    run_manager: RunManager,
+    thread_store: ThreadMetaStore,
+    pending: dict[tuple[str, str | None], set[str]],
+) -> None:
+    """Project pending periodic recoveries under the durable thread gate."""
+    for (thread_id, user_id), recovered_run_ids in list(pending.items()):
+        resolved = False
+        try:
+            async with run_manager.reserve_thread_operation(
+                thread_id,
+                kind=ThreadOperationKind.checkpoint_write,
+                user_id=user_id,
+            ):
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+                if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
+                    resolved = True
+                else:
+                    thread = await thread_store.get(thread_id, user_id=user_id)
+                    if thread is None or thread.get("status") != "running":
+                        resolved = True
+                    else:
+                        await thread_store.update_status(thread_id, "error", user_id=user_id)
+                        resolved = True
+        except ConflictError:
+            try:
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+            except Exception:
+                logger.warning(
+                    "Failed to recheck latest run after periodic thread projection conflict for %s",
+                    thread_id,
+                    exc_info=True,
+                )
+            else:
+                if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
+                    resolved = True
+                else:
+                    logger.debug(
+                        "Deferred periodic thread status projection for %s because another thread operation owns it",
+                        thread_id,
+                    )
+        except Exception:
+            logger.warning(
+                "Failed to mark thread %s as error during periodic run reconciliation",
+                thread_id,
+                exc_info=True,
+            )
+            resolved = True
+
+        if resolved:
+            pending.pop((thread_id, user_id), None)
+
+
+class _PeriodicRecoveredThreadProjector:
+    """Retain periodic recovery projections until the durable gate is available."""
+
+    def __init__(
+        self,
+        run_manager: RunManager,
+        thread_store: ThreadMetaStore,
+        *,
+        retry_delay: float = _PERIODIC_RECOVERED_THREAD_RETRY_SECONDS,
+    ) -> None:
+        self._run_manager = run_manager
+        self._thread_store = thread_store
+        self._retry_delay = max(0.0, retry_delay)
+        self._pending: dict[tuple[str, str | None], set[str]] = {}
+        self._lock = asyncio.Lock()
+        self._retry_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def project(self, recovered_runs: list[RunRecord]) -> None:
+        if self._closed:
+            return
+        _merge_periodic_recovered_thread_runs(self._pending, recovered_runs)
+        async with self._lock:
+            await _project_periodic_recovered_thread_statuses(
+                self._run_manager,
+                self._thread_store,
+                self._pending,
+            )
+        self._ensure_retry_task()
+
+    async def _retry_pending(self) -> None:
+        try:
+            while not self._closed and self._pending:
+                await asyncio.sleep(self._retry_delay)
+                async with self._lock:
+                    await _project_periodic_recovered_thread_statuses(
+                        self._run_manager,
+                        self._thread_store,
+                        self._pending,
+                    )
+        finally:
+            self._retry_task = None
+
+    def _ensure_retry_task(self) -> None:
+        if self._closed or not self._pending:
+            return
+        task = self._retry_task
+        if task is None or task.done():
+            self._retry_task = asyncio.create_task(
+                self._retry_pending(),
+                name="gateway-periodic-thread-projection",
+            )
+
+    async def close(self) -> None:
+        self._closed = True
+        task = self._retry_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._retry_task = None
+
+
 async def _terminalize_recovered_runs(
     bridge: StreamBridge,
     recovered_runs: list[RunRecord],
@@ -892,36 +1278,52 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     from deerflow.runtime import make_store, make_stream_bridge
     from deerflow.runtime.checkpoint_mode import freeze_checkpoint_channel_mode, freeze_checkpoint_snapshot_frequency
     from deerflow.runtime.checkpointer.async_provider import make_checkpointer
-    from deerflow.runtime.events.store import make_run_event_store
+    from deerflow.runtime.events.store import MemoryRunEventStore, make_run_event_store
 
     # ------------------------------------------------------------------
     # Multi-worker safety gate: reject SQLite when GATEWAY_WORKERS > 1.
     # SQLite write-locks cannot support concurrent multi-process access.
+    # Skip re-running when `_load_and_bind_gateway_startup_config` already
+    # validated this exact startup_config so warnings are not emitted twice.
     # ------------------------------------------------------------------
-    _enforce_postgres_for_multi_worker(startup_config)
-    # Reject a malformed DEER_FLOW_CREDENTIALS_KEY, or a missing one where
-    # declared instances store credentials but cannot share the generated file.
-    _enforce_credentials_key(startup_config)
-    # Reject agent_storage.backend='db' on a non-durable database, and warn on
-    # node-divergent file storage under multi-worker Postgres.
-    _validate_agent_storage(startup_config)
-    # Reject a sandbox.environment map the provisioner cannot accept while the
-    # provider is still unbuilt, so the failure lands on the setting upstream of
-    # the first sandbox create instead of on a request that did nothing wrong.
-    _validate_provisioner_environment(startup_config)
-    if getattr(getattr(startup_config, "agent_storage", None), "backend", None) == "file":
-        await asyncio.to_thread(_probe_managed_subagent_file_storage)
-    # Warn when login lockouts stay per-process under several Gateway processes.
-    _validate_login_throttle_storage(startup_config)
-    # IM chat-to-thread bindings need no companion warning: ``resolve_channel_store``
-    # keeps them in the shared ``channel_thread_bindings`` table for every
-    # sqlite/postgres database, and the gate above already refuses a memory
-    # database -- the only JSON-file case -- under any multi-process signal.
-    # Warn when a declared multi-instance deployment shares DeerMem's SQLite
-    # retrieval index across instances through the memory volume.
-    _validate_memory_retrieval_index(startup_config)
+    validated_gates_ref = getattr(app.state, "_startup_gates_validated_source", None)
+    if validated_gates_ref is None or validated_gates_ref() is not startup_config:
+        _validate_gateway_startup_gates(startup_config)
+
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    sandbox_bind_state = _GatewaySandboxBindState()
+    try:
+        # Validate and bind the startup sandbox configuration off the event loop
+        # while the provider is still unbuilt. When entered from
+        # ``_runtime_with_mcp_pool_shutdown``, ``app.state.sandbox_binding`` is
+        # already bound to the active spec, so skip re-running descriptor hooks.
+        existing_app_binding = getattr(app.state, "sandbox_binding", None)
+        existing_source_ref = getattr(app.state, "_sandbox_binding_source", None)
+        source_matches = existing_source_ref is None or existing_source_ref() is startup_config
+        active_binding = get_active_sandbox_binding()
+        if existing_app_binding is not None and existing_app_binding == active_binding and source_matches:
+            sandbox_bind_state.binding = existing_app_binding
+        else:
+            await _bind_gateway_sandbox_config(app, startup_config, state=sandbox_bind_state)
+        if getattr(getattr(startup_config, "agent_storage", None), "backend", None) == "file":
+            await asyncio.to_thread(_probe_managed_subagent_file_storage)
+        # Warn when login lockouts stay per-process under several Gateway processes.
+        _validate_login_throttle_storage(startup_config)
+        # IM chat-to-thread bindings need no companion warning: ``resolve_channel_store``
+        # keeps them in the shared ``channel_thread_bindings`` table for every
+        # sqlite/postgres database, and the gate above already refuses a memory
+        # database -- the only JSON-file case -- under any multi-process signal.
+        # Warn when a declared multi-instance deployment shares DeerMem's SQLite
+        # retrieval index across instances through the memory volume.
+        _validate_memory_retrieval_index(startup_config)
+    except BaseException:
+        await _rollback_gateway_sandbox_bind(app, sandbox_bind_state)
+        raise
 
     async with AsyncExitStack() as stack:
+        if sandbox_bind_state.installed_here and sandbox_bind_state.binding is not None:
+            stack.push_async_callback(_rollback_gateway_sandbox_bind, app, sandbox_bind_state)
         # Lifecycle and system-model hooks can originate on isolated subagent
         # loops. Bind them to the Gateway's serving loop before any runtime
         # dependency starts, then reset the binding last through the exit
@@ -961,7 +1363,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         config = startup_config
         # Retained files may need cleanup before the first sandbox acquire.
         # Bind that cold path to the same configuration as the Gateway startup.
-        app.state.thread_workspace_config = config if getattr(getattr(config, "sandbox", None), "thread_workspace", None) is not None else None
+        sandbox_binding = getattr(app.state, "sandbox_binding", None) or get_active_sandbox_binding()
+        has_thread_workspace = getattr(getattr(config, "sandbox", None), "thread_workspace", None) is not None or (sandbox_binding is not None and sandbox_binding.effective_options.get("thread_workspace") is not None)
+        app.state.thread_workspace_config = config if has_thread_workspace else None
         app.state.checkpoint_channel_mode = freeze_checkpoint_channel_mode(config.database.checkpoint_channel_mode)
         app.state.checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(config.database.checkpoint_delta.snapshot_frequency)
 
@@ -1044,6 +1448,15 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             failed = sorted({d.source for d in getattr(app.state, "extension_diagnostics", None) or () if d.level == "error"})
             detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
             raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
+        # A db event store also resolves to memory when there is no SQL engine.
+        if isinstance(app.state.run_event_store, MemoryRunEventStore):
+            logger.warning(
+                "The Gateway keeps chat history and execution traces only in memory (run_events.backend=%s, database.backend=%s). "
+                "A restart will discard these events. Export any chats you need before restarting. "
+                "To persist future events, use run_events.backend=db with database.backend=sqlite or postgres.",
+                getattr(run_events_config, "backend", "db"),
+                config.database.backend,
+            )
         if sf is not None:
             from deerflow.persistence.run.producer import validate_producer_fencing
 
@@ -1089,8 +1502,14 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         await host_capabilities.start()
         attempted_services: list[tuple[str, Any]] = []
 
+        def _record_host_extension_diagnostics(diagnostics: list[Any]) -> None:
+            if getattr(app.state, "_extensions_pending_publish", False):
+                app.state.extension_diagnostics.extend(diagnostics)
+            else:
+                record_runtime_diagnostics(diagnostics)
+
         async def stop_extension_services() -> None:
-            record_runtime_diagnostics(
+            _record_host_extension_diagnostics(
                 await await_drained(
                     stop_services(
                         extensions,
@@ -1109,7 +1528,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             host = await _agent_runs_host_after_install(app, agent_runs_host_installed)
             return await host.restore_delegated_authority(user_id=user_id, grant=grant, validator=validator, plugin_namespace=plugin_namespace)
 
-        record_runtime_diagnostics(
+        _record_host_extension_diagnostics(
             await start_services(
                 extensions,
                 config,
@@ -1175,6 +1594,8 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             recovered_stream_cleanup_tasks[task] = run_id
             task.add_done_callback(lambda completed: recovered_stream_cleanup_tasks.pop(completed, None))
 
+        recovered_thread_projection: Callable[[list[RunRecord]], Awaitable[None]] | None = None
+
         async def terminalize_recovered_runs(recovered_runs: list[RunRecord]) -> None:
             await _cleanup_recovered_scheduled_goals(recovered_runs, run_manager=app.state.run_manager, checkpointer=app.state.checkpointer)
             await _terminalize_recovered_runs(
@@ -1183,6 +1604,8 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 cleanup_delay=cleanup_delay,
                 on_cleanup_scheduled=track_recovered_stream_cleanup,
             )
+            if recovered_thread_projection is not None:
+                await recovered_thread_projection(recovered_runs)
 
         app.state.run_manager = RunManager(
             store=app.state.run_store,
@@ -1191,6 +1614,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             recovery_terminal_publisher=app.state.recovery_terminal_publisher,
             on_orphans_recovered=terminalize_recovered_runs,
         )
+
         # Startup recovery: mark inflight runs whose lease has expired as error.
         # In single-worker mode (SQLite / backend=memory), no run has a lease, so
         # all inflight rows are reclaimed (unchanged behaviour). In multi-worker
@@ -1209,6 +1633,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             app.state.thread_store,
             recovered_runs,
         )
+        recovered_thread_projector = _PeriodicRecoveredThreadProjector(
+            app.state.run_manager,
+            app.state.thread_store,
+        )
+        stack.push_async_callback(recovered_thread_projector.close)
+        recovered_thread_projection = recovered_thread_projector.project
 
         from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
         from app.gateway.extension_agent_runs import GatewayAgentRunsHost
@@ -1237,6 +1667,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 return
             # Claim the single drain budget before awaiting, even on cancellation.
             drained = True
+            await recovered_thread_projector.close()
             app.state.agent_runs_host.close()
             # Drain in-flight run tasks BEFORE the AsyncExitStack tears down the
             # checkpointer (and its connection pool). A run still mid-graph would
@@ -1390,7 +1821,12 @@ def _run_admission_hook(*, checkpointer: Any):
     async def handle(record: Any, config: dict[str, Any]) -> None:
         try:
             from app.gateway.checkpoint_retention import enforce_completed_run_retention
+            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA
 
+            # A worker pinned to its original pause still needs the latest
+            # history cache if assembly fails or the reply resumes below it.
+            if (getattr(record, "metadata", None) or {}).get(RUN_GRANT_METADATA) and config.get("configurable", {}).get("checkpoint_id"):
+                return
             await enforce_completed_run_retention(
                 checkpointer=checkpointer,
                 thread_id=record.thread_id,

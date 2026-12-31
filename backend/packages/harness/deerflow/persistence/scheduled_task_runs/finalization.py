@@ -11,8 +11,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, advance_schedule, can_project, finish_schedule, once_run_still_scheduled, pause_unschedulable
+from deerflow.scheduler.schedules import should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -166,7 +166,7 @@ async def finalize_occurrence(
         # A manual recurring run is an extra trial. Keep the task's existing
         # cadence; only scheduled runs and once-task boundary logic advance it.
         if should_advance_schedule_cursor(task.schedule_type, trigger=occurrence.trigger):
-            task.next_run_at, schedule_error = stored_next_run_at(task.schedule_type, task.schedule_spec, task.timezone, now=launched_at)
+            schedule_error = await advance_schedule(task, occurrence, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         if task.schedule_type != "once" and task.status == "running":
@@ -187,7 +187,7 @@ async def finalize_occurrence(
                 events += ("task_finished",)
     elif await end_condition_reached(session, task, now=finished_at):
         task.status = "completed"
-        task.next_run_at = None
+        finish_schedule(task)
         if previous_status in LIVE_TASK_STATUSES:
             events += ("task_finished",)
     elif occurrence.stop_requested_run_id is not None and occurrence.stop_requested_run_id == run_id:
@@ -232,7 +232,7 @@ async def finish_task_at_end_condition(
 
     previous_status = task.status
     task.status = "completed"
-    task.next_run_at = None
+    finish_schedule(task)
     task.lease_owner = None
     task.lease_expires_at = None
     task.updated_at = now

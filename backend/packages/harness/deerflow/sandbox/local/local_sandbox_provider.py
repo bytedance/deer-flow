@@ -72,6 +72,7 @@ class LocalSandboxProvider(SandboxProvider):
 
     uses_thread_data_mounts = True
     needs_upload_permission_adjustment = False
+    supports_isolated_bash = False
 
     @property
     def supports_agent_skill_isolation(self) -> bool:

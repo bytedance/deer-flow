@@ -502,7 +502,8 @@ def get_project_memory_repository() -> ProjectMemoryRepository:
     from deerflow.config.app_config import get_app_config
     from deerflow.persistence.agents.sql import get_sync_sessionmaker
 
-    return ProjectMemoryRepository(get_sync_sessionmaker(get_app_config().database.app_sync_sqlalchemy_url))
+    database = get_app_config().database
+    return ProjectMemoryRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url, sqlite_synchronous=database.sqlite_synchronous))
 
 
 def prepare_project_extraction(messages: list, thread_id: str | None, user_id: str | None, *, repo=None):

@@ -195,6 +195,7 @@ export default function AgentChatPage() {
 
   const {
     thread,
+    isStreamActive,
     pendingUsageMessages,
     sendMessage,
     sendInput,
@@ -247,6 +248,7 @@ export default function AgentChatPage() {
     restInterrupts: threadMetadata.data?.interrupts,
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
+    restInterruptsUpdatedAt: threadMetadata.dataUpdatedAt,
   });
 
   useMarkOpenSidebarResult(
@@ -299,7 +301,11 @@ export default function AgentChatPage() {
       const choice = await prepareModelControl(message.text);
       if (submissionEpochRef.current !== submissionEpoch)
         throw new Error("thread-submission-stale");
-      const modelInput = modelTaskInput(message.text, choice);
+      const modelInput = modelTaskInput(
+        message.text,
+        choice,
+        options?.additionalKwargs,
+      );
       const runContext: Record<string, unknown> = { agent_name };
       if (
         choice?.scope === "conversation" &&
@@ -313,7 +319,10 @@ export default function AgentChatPage() {
       }
       if (choice?.model_name) {
         if (choice.scope === "task") {
-          if (settings.context.mode !== "ultra") {
+          if (
+            (options?.resolvedSelection?.mode ?? settings.context.mode) !==
+            "ultra"
+          ) {
             toast.error(
               locale.startsWith("zh")
                 ? "当前未启用子任务，请先启用 Ultra 模式。"
@@ -587,7 +596,8 @@ export default function AgentChatPage() {
                 </Tooltip>
                 {tokenUsageEnabled ? (
                   <TokenUsageIndicator
-                    threadId={isNewThread ? undefined : threadId}
+                    threadId={isNewThread || isMock ? undefined : threadId}
+                    isStreamActive={isStreamActive}
                     backendUsage={backendTokenUsage}
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}

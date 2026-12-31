@@ -29,6 +29,14 @@ logger = logging.getLogger(__name__)
 
 try:
     import duckdb
+
+    # Capture these before callers (and tests) can substitute the module name.
+    _duckdb_extract_statements = getattr(duckdb, "extract_statements", None)
+    _DuckDBStatementType = getattr(duckdb, "StatementType", None)
+    # DuckDB 2.x con.sql() returns a relation for every statement (including
+    # DDL/DML counts and RETURNING); 1.x returns None for statements without a
+    # query result.
+    _DUCKDB_COMMAND_RELATIONS = int(duckdb.__version__.split(".", 1)[0]) >= 2
 except ImportError:
     raise SystemExit(
         "Missing duckdb. Prepare this Python environment with: python -m pip install duckdb openpyxl"
@@ -43,6 +51,10 @@ except ImportError:
 
 # Cache directory for persistent DuckDB databases
 CACHE_DIR = os.path.join(tempfile.gettempdir(), ".data-analysis-cache")
+INCOMPLETE_IMPORT = (
+    "Incomplete Excel import. SQL table names may change on retry. "
+    "Run inspect again after fixing the input or with only readable files."
+)
 
 
 class ExportOverInputError(ValueError):
@@ -59,11 +71,11 @@ def compute_files_hash(files: list[str]) -> str:
         hasher.update(name)
         extension = os.path.splitext(file_path)[1].lower()
         if extension == ".csv":
-            # Older generations may contain rows from a glob-matched neighbor.
-            hasher.update(b"literal-csv-path\0")
-        elif extension == ".xls":
-            # Rebuild legacy caches that might have dropped a mixed-type sheet.
-            hasher.update(b"legacy-xls-v2\0")
+            # Older imports could take rows from a glob match or values from Hive paths.
+            hasher.update(b"literal-csv-path-v2\0")
+        elif extension in (".xls", ".xlsx"):
+            # Older Excel generations could include only the sheets that succeeded.
+            hasher.update(b"complete-excel-v1\0")
         file_hasher = hashlib.sha256()
         try:
             with open(file_path, "rb") as f:
@@ -167,8 +179,8 @@ def _prepare_cache_manifest(
 
 
 @contextmanager
-def open_analysis_cache(files: list[str]):
-    """Own a read-only analysis connection backed by an immutable generation."""
+def open_analysis_cache(files: list[str], *, require_complete: bool = False):
+    """Yield a read-only connection, its table map and whether all inputs loaded."""
     files_hash = compute_files_hash(files)
     root = Path(CACHE_DIR) / "generations-v1"
     root.mkdir(parents=True, exist_ok=True)
@@ -177,7 +189,7 @@ def open_analysis_cache(files: list[str]):
         con, table_map = cached
         logger.info("Cache hit! Using complete cached generation")
         try:
-            yield con, table_map
+            yield con, table_map, True
         finally:
             con.close()
         return
@@ -191,15 +203,25 @@ def open_analysis_cache(files: list[str]):
     try:
         logger.info("Loading files into a private cache generation...")
         con = duckdb.connect(str(database))
-        table_map = load_files(con, files)
+        table_map, complete = load_files(con, files)
         if not table_map:
             logger.error("No tables were loaded. Check file paths and formats.")
             raise SystemExit(1)
+        if require_complete and not complete:
+            # A recovered sheet can claim a SQL name assigned to a later input.
+            raise ValueError(INCOMPLETE_IMPORT)
         con.close()
         con = None
         # Never expose a database still owned by a writer, including the first
         # invocation's analysis action. Other processes may already be readers.
         con = duckdb.connect(str(database), read_only=True)
+        if not complete:
+            # Keep the readable tables for this action. The next call must
+            # retry failed sheets even if the input bytes have not changed.
+            logger.warning("Skipping cache publication after an Excel import failure.")
+            yield con, table_map, False
+            return
+
         destination = root / f"{files_hash}.json"
         with _prepare_cache_manifest(root, generation, table_map) as temporary:
             # Replacement may succeed before an interruption reaches Python.
@@ -213,7 +235,7 @@ def open_analysis_cache(files: list[str]):
                     possibly_published = False
                 raise
         logger.info("Loaded %s table(s): %s", len(table_map), ", ".join(table_map))
-        yield con, table_map
+        yield con, table_map, True
     finally:
         if con is not None:
             con.close()
@@ -248,13 +270,12 @@ def _allocate_table_names(name: str, table_map: dict[str, str]) -> tuple[str, st
     return alias, table_name
 
 
-def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, str]:
-    """
-    Load Excel/CSV files into DuckDB tables.
-
-    Returns unique lookup aliases mapped to their canonical SQL table names.
-    """
+def load_files(
+    con: duckdb.DuckDBPyConnection, files: list[str]
+) -> tuple[dict[str, str], bool]:
+    """Return the alias-to-table map and whether all inputs loaded successfully."""
     table_map: dict[str, str] = {}
+    complete = True
 
     for file_path in files:
         if not os.path.exists(file_path):
@@ -263,22 +284,22 @@ def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, st
         ext = os.path.splitext(file_path)[1].lower()
 
         if ext in (".xlsx", ".xls"):
-            _load_excel(con, file_path, table_map)
+            if not _load_excel(con, file_path, table_map):
+                complete = False
         elif ext == ".csv":
             _load_csv(con, file_path, table_map)
         else:
             raise ValueError(f"Unsupported file format: {ext} ({file_path})")
 
-    return table_map
+    return table_map, complete
 
 
 def _load_excel(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
-) -> None:
-    """Load all sheets from an Excel file into DuckDB tables."""
+) -> bool:
+    """Load the workbook's sheets and return True if all imports succeeded."""
     if os.path.splitext(file_path)[1].lower() == ".xls":
-        _load_legacy_excel(con, file_path, table_map)
-        return
+        return _load_legacy_excel(con, file_path, table_map)
 
     con.execute("INSTALL spatial; LOAD spatial;")
     import openpyxl
@@ -287,6 +308,7 @@ def _load_excel(
     sheet_names = wb.sheetnames
     wb.close()
 
+    complete = True
     for sheet_name in sheet_names:
         alias, table_name = _allocate_table_names(sheet_name, table_map)
 
@@ -306,16 +328,16 @@ def _load_excel(
             row_count = con.execute(
                 f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"
             ).fetchone()[0]
-            logger.info(
-                f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({row_count} rows)"
-            )
+            logger.info(f"  Loaded sheet '{sheet_name}' ({row_count} rows)")
         except Exception as e:
+            complete = False
             logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
+    return complete
 
 
 def _load_legacy_excel(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
-) -> None:
+) -> bool:
     """Read BIFF workbooks with xlrd through pandas, preserving inferred types."""
     try:
         import pandas
@@ -330,8 +352,9 @@ def _load_legacy_excel(
         workbook = pandas.ExcelFile(file_path, engine="xlrd")
     except Exception as exc:
         logger.warning(f"  Failed to load workbook '{file_path}': {exc}")
-        return
+        return False
 
+    complete = True
     with workbook:
         for sheet_name in workbook.sheet_names:
             alias, table_name = _allocate_table_names(sheet_name, table_map)
@@ -363,11 +386,11 @@ def _load_legacy_excel(
                 finally:
                     con.execute("SET pandas_analyze_sample = ?", [original_sample])
                 table_map[alias] = table_name
-                logger.info(
-                    f"  Loaded sheet '{sheet_name}' -> table '{table_name}' ({len(frame)} rows)"
-                )
+                logger.info(f"  Loaded sheet '{sheet_name}' ({len(frame)} rows)")
             except Exception as e:
+                complete = False
                 logger.warning(f"  Failed to load sheet '{sheet_name}': {e}")
+    return complete
 
 
 @contextmanager
@@ -410,9 +433,7 @@ def _load_csv(
         row_count = con.execute(
             f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"
         ).fetchone()[0]
-        logger.info(
-            f"  Loaded CSV '{base_name}' -> table '{table_name}' ({row_count} rows)"
-        )
+        logger.info(f"  Loaded CSV '{base_name}' ({row_count} rows)")
     except (duckdb.Error, OSError) as e:
         reason = str(e).strip().split("\n", 1)[0]
         # DuckDB's wording differs between versions, so decode the bytes instead.
@@ -440,13 +461,22 @@ def _is_readable_non_utf8(file_path: str) -> bool:
     return False
 
 
+_CONSOLE_ESCAPES = str.maketrans({"\r": r"\r", "\n": r"\n"})
+
+
+def _console_text(text: str) -> str:
+    return text.translate(_CONSOLE_ESCAPES)
+
+
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
     """Inspect the schema of all loaded tables."""
     output_parts = []
 
     for original_name, table_name in table_map.items():
         output_parts.append(f"\n{'=' * 60}")
-        output_parts.append(f'Table: {original_name} (SQL name: "{table_name}")')
+        output_parts.append(
+            f'Table: {_console_text(original_name)} (SQL name: "{_console_text(table_name)}")'
+        )
         output_parts.append(f"{'=' * 60}")
 
         # Get row count
@@ -462,7 +492,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
         output_parts.append(f"{'-' * 30} {'-' * 15} {'-' * 8}")
         for col in columns:
             col_name, col_type, nullable = col[0], col[1], col[2]
-            output_parts.append(f"{col_name:<30} {col_type:<15} {nullable}")
+            output_parts.append(f"{_console_text(col_name):<30} {col_type:<15} {nullable}")
 
         # Get non-null counts per column
         col_names = [col[0] for col in columns]
@@ -476,7 +506,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             non_null_counts = con.execute(non_null_sql).fetchone()
             output_parts.append("\nNon-null counts:")
             for i, c in enumerate(col_names):
-                output_parts.append(f"  {c}: {non_null_counts[i]} / {row_count}")
+                output_parts.append(f"  {_console_text(c)}: {non_null_counts[i]} / {row_count}")
         except Exception:
             pass
 
@@ -491,14 +521,23 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             sample = con.execute(
                 f"SELECT * FROM {_quote_identifier(table_name)} LIMIT 5"
             ).fetchall()
-            header = [col[0] for col in columns]
+            header = [_console_text(col[0]) for col in columns]
             output_parts.append("  " + " | ".join(header))
             for row in sample:
-                output_parts.append("  " + " | ".join(str(v) for v in row))
+                output_parts.append("  " + " | ".join(_console_text(str(v)) for v in row))
 
     result = "\n".join(output_parts)
     print(result)
     return result
+
+
+def _raise_sql_query_error(error: Exception, con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> None:
+    error_msg = f"SQL Error: {error}\n\nAvailable tables:\n"
+    for orig, tbl in table_map.items():
+        cols = con.execute(f"DESCRIBE {_quote_identifier(tbl)}").fetchall()
+        col_names = [c[0] for c in cols]
+        error_msg += f'  "{tbl}" ({orig}): {", ".join(col_names)}\n'
+    raise ValueError(error_msg.rstrip("\n")) from error
 
 
 def action_query(
@@ -508,9 +547,16 @@ def action_query(
     output_file: str | None = None,
     *,
     input_files: Sequence[str] = (),
+    complete: bool = True,
 ) -> str:
     """Execute a SQL query and return/export results."""
+    relation = None
+    result = None
+    rows = None
     try:
+        # A previous unfinished result would make con.sql fail while binding a
+        # relation; clear it on this connection before running the query.
+        con.execute("SELECT 1").fetchall()
         # Let DuckDB resolve identifiers without rewriting SQL literals, column
         # names, comments, or CTEs. Temporary views also work on read-only caches.
         for original_name, table_name in table_map.items():
@@ -519,18 +565,86 @@ def action_query(
                     f"CREATE OR REPLACE TEMP VIEW {_quote_identifier(original_name)} "
                     f"AS SELECT * FROM main.{_quote_identifier(table_name)}"
                 )
-        result = con.execute(sql)
-        columns = [desc[0] for desc in result.description]
-        column_types = [desc[1] for desc in result.description]
-        rows = result.fetchall()
+        statements = (
+            list(_duckdb_extract_statements(sql))
+            if _duckdb_extract_statements is not None
+            and _DuckDBStatementType is not None
+            else None
+        )
+        query = sql
+        use_relation = _DUCKDB_COMMAND_RELATIONS
+        if statements is not None:
+            if len(statements) > 1:
+                # Run every leading statement once, then validate and fetch the
+                # final statement through the relation path below. Let DuckDB
+                # execute and discard prefix results internally; a trailing
+                # trivial SELECT keeps Python from converting or allocating
+                # their rows.
+                prefix_sql = ";\n".join(statement.query for statement in statements[:-1])
+                con.execute(f"{prefix_sql};\nSELECT 1 WHERE FALSE").fetchall()
+            if statements:
+                final_statement = statements[-1]
+                query = final_statement.query
+                use_relation = _DUCKDB_COMMAND_RELATIONS or (
+                    final_statement.type == _DuckDBStatementType.SELECT
+                )
+        if use_relation:
+            relation = con.sql(query)
+            if relation is None:
+                raise ValueError("SQL statement produced no result relation")
+            columns = [desc[0] for desc in relation.description]
+            column_types = [desc[1] for desc in relation.description]
+        else:
+            # DuckDB 1.x con.sql() returns None for commands and most non-SELECT
+            # statements after executing them; use the cursor path so COPY/CREATE
+            # keep their Count result and the statement runs once.
+            result = con.execute(query)
+            columns = [desc[0] for desc in result.description]
+            column_types = [desc[1] for desc in result.description]
     except Exception as e:
-        error_msg = f"SQL Error: {e}\n\nAvailable tables:\n"
-        for orig, tbl in table_map.items():
-            cols = con.execute(f"DESCRIBE {_quote_identifier(tbl)}").fetchall()
-            col_names = [c[0] for c in cols]
-            error_msg += f'  "{tbl}" ({orig}): {", ".join(col_names)}\n'
-        print(error_msg)
-        return error_msg
+        if not complete:
+            # DuckDB's own error can suggest a name from the partial import.
+            raise ValueError(
+                f"SQL Error ({type(e).__name__}). {INCOMPLETE_IMPORT}"
+            ) from None
+        _raise_sql_query_error(e, con, table_map)
+
+    try:
+        if relation is not None:
+            if (
+                output_file
+                and os.path.splitext(output_file)[1].lower() == ".json"
+                and len(set(columns)) == len(columns)
+            ):
+                rows = _fetch_rows_with_infinite_map_check(
+                    con, relation, columns, column_types
+                )
+            else:
+                rows = relation.fetchall()
+        else:
+            if (
+                output_file
+                and os.path.splitext(output_file)[1].lower() == ".json"
+                and len(set(columns)) == len(columns)
+                and any(_infinite_map_key_type(t) for t in column_types)
+            ):
+                # DuckDB 1.x cannot probe a non-SELECT cursor result without
+                # re-executing the statement; fail closed before fetching it.
+                raise ValueError(
+                    "JSON export cannot verify infinite MAP keys for this "
+                    "statement result before fetching on DuckDB 1.x. "
+                    "Use map_entries(<column>) or CAST the MAP keys to VARCHAR."
+                )
+            rows = result.fetchall()
+    except ValueError:
+        raise
+    except Exception as e:
+        if not complete:
+            # DuckDB's own error can suggest a name from the partial import.
+            raise ValueError(
+                f"SQL Error ({type(e).__name__}). {INCOMPLETE_IMPORT}"
+            ) from None
+        _raise_sql_query_error(e, con, table_map)
 
     # Format output
     if output_file:
@@ -554,10 +668,9 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         return msg
 
     # Keep each console row on one line and measure the visible escapes.
-    escapes = str.maketrans({"\r": r"\r", "\n": r"\n"})
-    columns = [str(c).translate(escapes) for c in columns]
+    columns = [_console_text(str(c)) for c in columns]
     rows = [
-        ["NULL" if v is None else _text_cell(v).translate(escapes) for v in row]
+        ["NULL" if v is None else _console_text(_text_cell(v)) for v in row]
         for row in rows
     ]
 
@@ -676,21 +789,196 @@ def _json_default(value: object) -> object:
     return str(value)
 
 
+_NESTED_TYPE_IDS = ("map", "list", "array", "struct", "tuple", "union")
+
+
+def _type_children(column_type: object) -> list[tuple[str, object]]:
+    try:
+        return list(column_type.children)
+    except Exception:
+        return []
+
+
 def _lossy_map_key_type(column_type: object) -> str | None:
     """Return a MAP key type, at any depth, whose entries fetchall() can merge."""
     type_id = getattr(column_type, "id", None)
-    if type_id not in ("map", "list", "array", "struct", "union"):
+    if type_id not in _NESTED_TYPE_IDS:
         return None
-    children = list(column_type.children)
+    children = _type_children(column_type)
     # UNION keys that DuckDB keeps apart (1.50 and 1.5) become one equal Python
     # key, and so do TIMESTAMP_NS keys within a microsecond.
-    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns"):
+    # Python also compares TIMETZ keys like 12:00+01 and 11:00+00 as equal.
+    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns", "time with time zone"):
         return str(children[0][1])
     for _, child in children:
         found = _lossy_map_key_type(child)
         if found:
             return found
     return None
+
+
+_INFINITE_MAP_KEY_TYPES = frozenset(
+    {"date", "timestamp", "timestamp_s", "timestamp_ms", "timestamp with time zone"}
+)
+
+
+def _infinite_map_key_type(column_type: object) -> str | None:
+    """Return a non-lossy MAP key type whose infinity collides with a boundary."""
+    type_id = getattr(column_type, "id", None)
+    if type_id not in _NESTED_TYPE_IDS:
+        return None
+    children = _type_children(column_type)
+    if type_id == "map":
+        key_type = children[0][1]
+        if getattr(key_type, "id", None) in _INFINITE_MAP_KEY_TYPES:
+            return str(key_type)
+    for _, child in children:
+        found = _infinite_map_key_type(child)
+        if found:
+            return found
+    return None
+
+
+def _quote_sql_string(value: object) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+class _InfiniteMapKeyProbeSQL:
+    """Build a typed DuckDB predicate for infinite DATE/TIMESTAMP MAP keys."""
+
+    def __init__(self) -> None:
+        self._next_variable = 0
+
+    def _variable(self, prefix: str) -> str:
+        self._next_variable += 1
+        return f"{prefix}_{self._next_variable}"
+
+    def predicate(self, expression: str, column_type: object) -> str | None:
+        type_id = getattr(column_type, "id", None)
+        children = _type_children(column_type)
+        if type_id == "map":
+            key_type, value_type = children[0][1], children[1][1]
+            parts: list[str] = []
+            if getattr(key_type, "id", None) in _INFINITE_MAP_KEY_TYPES:
+                key = self._variable("__key")
+                parts.append(
+                    f"coalesce(list_count(list_filter(map_keys({expression}), "
+                    f"lambda {key}: coalesce(isinf({key}), false))), 0) > 0"
+                )
+            else:
+                key = self._variable("__key")
+                key_predicate = self.predicate(key, key_type)
+                if key_predicate:
+                    parts.append(
+                        f"coalesce(list_count(list_filter(map_keys({expression}), "
+                        f"lambda {key}: coalesce({key_predicate}, false))), 0) > 0"
+                    )
+            value = self._variable("__value")
+            value_predicate = self.predicate(value, value_type)
+            if value_predicate:
+                parts.append(
+                    f"coalesce(list_count(list_filter(map_values({expression}), "
+                    f"lambda {value}: coalesce({value_predicate}, false))), 0) > 0"
+                )
+            if not parts:
+                return None
+            return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        if type_id in ("list", "array"):
+            child_type = children[0][1]
+            item = self._variable("__item")
+            item_predicate = self.predicate(item, child_type)
+            if not item_predicate:
+                return None
+            return (
+                f"coalesce(list_count(list_filter({expression}, "
+                f"lambda {item}: coalesce({item_predicate}, false))), 0) > 0"
+            )
+        if type_id in ("struct", "tuple"):
+            parts = []
+            for index, (name, field_type) in enumerate(children, start=1):
+                if name:
+                    field_expression = (
+                        f"struct_extract({expression}, {_quote_sql_string(name)})"
+                    )
+                else:
+                    field_expression = f"struct_extract({expression}, {index})"
+                field_predicate = self.predicate(field_expression, field_type)
+                if field_predicate:
+                    parts.append(f"coalesce({field_predicate}, false)")
+            if not parts:
+                return None
+            return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        if type_id == "union":
+            parts = []
+            for name, member_type in children:
+                if not name:
+                    continue
+                member_expression = (
+                    f"union_extract({expression}, {_quote_sql_string(name)})"
+                )
+                member_predicate = self.predicate(member_expression, member_type)
+                if member_predicate:
+                    parts.append(
+                        f"(CASE WHEN union_tag({expression}) = {_quote_sql_string(name)} "
+                        f"THEN coalesce({member_predicate}, false) ELSE false END)"
+                    )
+            if not parts:
+                return None
+            return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        return None
+
+
+def _fetch_rows_with_infinite_map_check(
+    con: duckdb.DuckDBPyConnection,
+    relation: object,
+    columns: list[str],
+    column_types: Sequence[object],
+) -> list[tuple]:
+    """Fetch a query once, rejecting JSON exports with infinite MAP keys.
+
+    DuckDB checks each typed key predicate in the same projection that supplies
+    the exported rows, so a volatile query executes once and Python never sees
+    a dict whose keys collided. The predicate walks MAP keys and values, lists,
+    named and unnamed struct fields by position, and active UNION members.
+    """
+    risky: dict[int, tuple[str, object, str]] = {}
+    for position, (col, column_type) in enumerate(zip(columns, column_types), start=1):
+        if _lossy_map_key_type(column_type) is not None:
+            continue
+        key_type = _infinite_map_key_type(column_type)
+        if key_type:
+            risky[position] = (col, column_type, key_type)
+    if not risky:
+        return relation.fetchall()
+
+    probe = _InfiniteMapKeyProbeSQL()
+    projections: list[str] = []
+    for position, (col, column_type) in enumerate(zip(columns, column_types), start=1):
+        expression = f"#{position}"
+        if position in risky:
+            col, column_type, key_type = risky[position]
+            predicate = probe.predicate(expression, column_type)
+            if predicate is None:
+                raise ValueError(
+                    "JSON export cannot verify MAP keys losslessly: "
+                    f"column {col!r} has an unsupported nested MAP shape. "
+                    f"Use map_entries({_quote_identifier(col)}) in SQL to export "
+                    "key-value pairs as a list, or CAST the keys to VARCHAR."
+                )
+            hint = f"map_entries({_quote_identifier(col)})"
+            message = (
+                "JSON export cannot preserve infinite MAP keys: "
+                f"column {col!r} has {key_type} keys whose infinity values "
+                "collide with finite boundary keys during fetch. "
+                f"Use {hint} in SQL to export key-value pairs as a list, "
+                "or CAST the keys to VARCHAR."
+            )
+            expression = (
+                f"CASE WHEN coalesce({predicate}, false) "
+                f"THEN error({_quote_sql_string(message)}) ELSE {expression} END"
+            )
+        projections.append(f"{expression} AS {_quote_identifier(col)}")
+    return relation.project(", ".join(projections)).fetchall()
 
 
 def _json_key(key: object, column: str) -> str:
@@ -772,9 +1060,8 @@ def _export_results(
                 hint = f"map_entries({_quote_identifier(col)})"
                 raise ValueError(
                     "JSON export requires MAP keys that Python keeps apart; "
-                    f"column {col!r} has keys of type {key_type}, where keys such "
-                    "as 1.50 and 1.5 in a UNION, or timestamps a nanosecond apart, "
-                    f"merge and lose entries. Use {hint} in SQL to export "
+                    f"column {col!r} has keys of type {key_type}, which can merge "
+                    f"and lose entries during fetch. Use {hint} in SQL to export "
                     "key-value pairs as a list, or CAST the keys to one plain "
                     "type, such as VARCHAR."
                 )
@@ -816,6 +1103,8 @@ def action_summary(
     con: duckdb.DuckDBPyConnection,
     table_name: str,
     table_map: dict[str, str],
+    *,
+    complete: bool = True,
 ) -> str:
     """Generate statistical summary for a table."""
     # Resolve table name
@@ -824,6 +1113,8 @@ def action_summary(
     try:
         columns = con.execute(f"DESCRIBE {resolved}").fetchall()
     except Exception:
+        if not complete:
+            raise ValueError(INCOMPLETE_IMPORT) from None
         available = ", ".join(f'"{t}" ({o})' for o, t in table_map.items())
         msg = f"Table '{table_name}' not found. Available tables: {available}"
         print(msg)
@@ -832,7 +1123,7 @@ def action_summary(
     row_count = con.execute(f"SELECT COUNT(*) FROM {resolved}").fetchone()[0]
 
     output_parts = []
-    output_parts.append(f"\nStatistical Summary: {table_name}")
+    output_parts.append(f"\nStatistical Summary: {_console_text(table_name)}")
     output_parts.append(f"Total rows: {row_count}")
     output_parts.append(f"{'=' * 70}")
 
@@ -852,7 +1143,7 @@ def action_summary(
     for col in columns:
         col_name, col_type = col[0], col[1].upper()
         quoted_col = _quote_identifier(col_name)
-        output_parts.append(f"\n--- {col_name} ({col[1]}) ---")
+        output_parts.append(f"\n--- {_console_text(col_name)} ({col[1]}) ---")
 
         # Check base type (strip parameterized parts)
         base_type = re.sub(r"\(.*\)", "", col_type).strip()
@@ -902,7 +1193,7 @@ def action_summary(
                 """).fetchone()
                 output_parts.append(f"  count   : {stats[0]}")
                 output_parts.append(f"  unique  : {stats[1]}")
-                output_parts.append(f"  top     : {stats[2]}")
+                output_parts.append(f"  top     : {_console_text(str(stats[2]))}")
                 output_parts.append(f"  nulls   : {stats[3]}")
 
                 # Show top 5 values
@@ -918,7 +1209,9 @@ def action_summary(
                     output_parts.append("  top values:")
                     for val, freq in top_vals:
                         pct = (freq / row_count * 100) if row_count > 0 else 0
-                        output_parts.append(f"    {val}: {freq} ({pct:.1f}%)")
+                        output_parts.append(
+                            f"    {_console_text(str(val))}: {freq} ({pct:.1f}%)"
+                        )
             except Exception as e:
                 output_parts.append(f"  Error computing stats: {e}")
 
@@ -971,15 +1264,22 @@ def main():
         if args.action == "query" and args.output_file:
             _validate_export_target(args.output_file, args.files)
 
-        with open_analysis_cache(args.files) as (con, table_map):
+        with open_analysis_cache(
+            args.files, require_complete=args.action == "inspect"
+        ) as (con, table_map, complete):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
                 action_query(
-                    con, args.sql, table_map, args.output_file, input_files=args.files
+                    con,
+                    args.sql,
+                    table_map,
+                    args.output_file,
+                    input_files=args.files,
+                    complete=complete,
                 )
             elif args.action == "summary":
-                action_summary(con, args.table, table_map)
+                action_summary(con, args.table, table_map, complete=complete)
     except ExportOverInputError as exc:
         parser.error(str(exc))
     except ValueError as exc:
@@ -988,4 +1288,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # A Windows pipe may not support a cell value or the path of a completed export.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="backslashreplace")
     main()

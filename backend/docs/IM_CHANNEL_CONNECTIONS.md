@@ -224,6 +224,8 @@ For the special GitHub case (`fire_and_forget=True` channel policy), the manager
 
 ## Attachment delivery feedback
 
+If `present_files` rejects a batch, the channel skips the entire batch for both uploads and the file list it appends to the reply. A successful retry can still deliver any of those files. If the stream breaks, the channel keeps files with a successful tool result and skips pending or ambiguous presentations.
+
 The shared channel outbound path sends text before uploading attachments. Channels inheriting the default, unsupported `send_file` implementation explain the limitation in that first reply instead of attempting uploads. Supported channels continue trying the other attachments after an individual failure, then send one combined notice listing only unsent files. Successful uploads need no additional confirmation.
 
 The notice stays in the original conversation, preserves connection/owner routing, and carries no attachments or clarification-card payload. Built-in IM outbounds do not currently populate `metadata.locale`, so their notices choose Chinese or English from the first non-empty response line. This path does not read user language preferences; an explicitly supplied locale still overrides the heuristic. Files stay in the original DeerFlow conversation for download. If the platform no longer accepts the notice, the upload failures and notice failure remain in the logs; no proactive notification, regeneration, or new upload retry is started.
@@ -905,11 +907,38 @@ but lost the claim adopts the winner's thread and deletes its own, empty one;
 ## Proactive notification settings
 
 The shared outbox sends scheduled result/lifecycle notices to bound private
-identities on WeCom, Feishu/Lark, WeChat and QQ. **Settings → Notifications → IM
+identities on WeCom, Feishu/Lark, WeChat, QQ and DingTalk (private chat only). **Settings → Notifications → IM
 notifications** lists connected, push-capable apps with the same per-provider
 control. The setting is durable and owner-scoped, and also works in local
 `DEER_FLOW_AUTH_DISABLED=1` mode. It does not disable chatting, disconnect an
 account or stop a scheduled task. Browser notifications have a separate switch.
+
+DingTalk starts with push off. In **Settings → Channels**, request a binding code
+and send `/connect <code>` in a private chat with the current robot. Use a new
+code for an older binding or after switching robots. Then enable DingTalk in
+**Settings → Notifications**. A running local bot or a group chat alone cannot
+receive these updates. The robot's `allowed_users` filter still applies. An
+account can complete `/connect` without being on that list; Settings then says
+the administrator restricts it and offers no notification switch.
+Ordinary task and goal notices also require the corresponding event switch.
+DeerFlow rechecks the owner's private binding and robot immediately before
+posting each notice. Every notice records the binding and robot it was queued
+for. Disconnecting or switching robots ends delivery of the notices already
+waiting, even if the same account is linked again. If the
+lookup is unavailable, delivery waits without consuming a send attempt.
+Once DingTalk responds, a client cleanup error cannot change the result.
+If the robot accepts a message but its acknowledgement is lost, the outbox
+may send the message again when it retries.
+
+Gateway workers recheck the delivery time before claiming a notice.
+During a rolling upgrade, older workers can still retry a notice early.
+Parking a notice preserves its retry budget.
+
+When shutdown cancels a notification batch, the worker tries to return
+unstarted notices to the queue for the next poll without using a retry.
+The interrupted notice may already have reached the recipient. It stays
+subject to the normal ten-minute recovery timeout, as do any notices the
+worker could not return before shutdown.
 
 Opting out stops new enqueueing and permanently closes pending/retrying notices
 for that owner/provider, including any selected group. Re-enabling does

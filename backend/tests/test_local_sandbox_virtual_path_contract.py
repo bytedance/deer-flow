@@ -415,7 +415,9 @@ def test_agent_written_paths_per_thread_isolation(provider):
     sid_b = provider.acquire("beta")
     sbx_a = provider.get(sid_a)
     sbx_b = provider.get(sid_b)
-    sbx_a.write_file("/mnt/user-data/workspace/in-a.txt", "marker")
+    sbx_a.write_file("/mnt/user-data/workspace/in-a.sh", "marker\n")
+    # Script writes are translated and therefore tracked; verbatim document
+    # writes are intentionally not tracked (review P2 on PR #9460).
     assert sbx_a._agent_written_paths
     assert not sbx_b._agent_written_paths
 

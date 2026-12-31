@@ -1,5 +1,7 @@
 """Integration tests for ``main`` dispatch (headless paths), with a fake session."""
 
+import errno
+import io
 import json
 import os
 from contextlib import suppress
@@ -81,6 +83,19 @@ def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
     monkeypatch.setattr(cli.sys, "stdin", StringIO(" \t\n"))
     assert cli.main([mode]) == 2
     assert "No message provided." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_undecodable_piped_message_reports_a_headless_error(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8"))
+    monkeypatch.setattr(cli, "_make_session", lambda: pytest.fail("invalid input should not start a session"))
+    assert cli.main([mode]) == 1
+    captured = capsys.readouterr()
+    assert "utf-8" in captured.err and "Traceback" not in captured.err
+    if mode == "--json":
+        assert json.loads(captured.out) == {"type": "error", "data": {"message": captured.err.removeprefix("Error: ").strip()}}
+    else:
+        assert captured.out == ""
 
 
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
@@ -257,6 +272,31 @@ def test_main_json_broken_pipe_error_record_fails_silently(monkeypatch):
     assert rc == 1
 
 
+class _EinvalStdout(_BrokenStdout):
+    """Windows can report a closed pipe as EINVAL."""
+
+    def write(self, *_args, **_kwargs):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+
+def test_main_print_einval_is_a_closed_pipe_on_windows(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    assert cli.main(["--print", "hello"]) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_main_print_einval_still_raises_elsewhere(monkeypatch):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    with pytest.raises(OSError, match="Invalid argument"):
+        cli.main(["--print", "hello"])
+
+
 # --------------------------------------------------------------------------- #
 # Headless exit status: an LLM error fallback is a failed run, not an answer.
 # --------------------------------------------------------------------------- #
@@ -266,6 +306,11 @@ def _ai(msg_id, content, **additional_kwargs):
     data = {"type": "ai", "content": content, "id": msg_id}
     if additional_kwargs:
         data["additional_kwargs"] = additional_kwargs
+    return StreamEvent(type="messages-tuple", data=data)
+
+
+def _tool(name, content, msg_id="tool-1"):
+    data = {"type": "tool", "content": content, "name": name, "tool_call_id": "call-1", "id": msg_id}
     return StreamEvent(type="messages-tuple", data=data)
 
 
@@ -337,9 +382,79 @@ def test_headless_exits_zero_on_normal_answer(mode, run_headless, capsys):
     assert capsys.readouterr().err == ""
 
 
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_headless_output_survives_a_stdout_that_is_not_utf8(mode, run_headless, monkeypatch):
+    # Redirected or piped, stdout on Windows uses the ANSI code page, not UTF-8.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252", newline="\n"))
+    assert run_headless([mode, "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    out = raw.getvalue().decode("cp1252")
+    if mode == "--json":
+        assert json.loads(out.splitlines()[0])["data"]["content"] == "✅ 完成"
+    else:
+        assert out == "? ??\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless, monkeypatch):
+    # json.loads reads escaped and raw text alike, so check the bytes: UTF-8 output is not escaped.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert run_headless(["--json", "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    assert "✅ 完成" in raw.getvalue().decode(encoding).splitlines()[0]
+
+
 def test_print_outputs_only_last_ai_message(run_headless, capsys):
     assert run_headless(["--print", "hello"], [_ai("m1", "draft"), _ai("m2", "fi"), _ai("m2", "nal")]) == 0
     assert capsys.readouterr().out == "final\n"
+
+
+def test_print_outputs_clarification_question_instead_of_an_empty_line(run_headless, capsys):
+    events = [_ai("m1", ""), _ai("m2", ""), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n"
+
+
+def test_print_clarification_question_supersedes_earlier_ai_text(run_headless, capsys):
+    events = [_ai("m1", "Let me check."), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n"
+
+
+def test_print_joins_multiple_clarification_questions_in_order(run_headless, capsys):
+    events = [
+        _ai("m1", ""),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_deduplicates_repeated_clarification_message_ids(run_headless, capsys):
+    events = [
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_ignores_other_tool_results(run_headless, capsys):
+    assert run_headless(["--print", "hello"], [_tool("bash", "command output")]) == 0
+    assert capsys.readouterr().out == "\n"
+
+
+def test_json_still_emits_the_clarification_tool_event(run_headless, capsys):
+    events = [_ai("m1", ""), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--json", "Plan a trip."], events) == 0
+    payloads = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert payloads[-1]["data"]["name"] == "ask_clarification"
+    assert payloads[-1]["data"]["content"] == "❓ Which city?"
 
 
 @pytest.mark.parametrize("mode", ["--print", "--json"])
@@ -393,6 +508,16 @@ def test_main_threads_list_prints_ids_titles_and_update_times(monkeypatch, capsy
     assert "thread-bbbb" in lines[2]
     assert "(untitled)" in lines[2]
     assert session.calls == [(20, "updated_at")]
+
+
+@pytest.mark.parametrize(("encoding", "expected"), [("gbk", "进展 ?"), ("utf-8", "进展 📊")])
+def test_main_threads_list_replaces_only_unencodable_title_characters(monkeypatch, encoding, expected):
+    document = {"thread_list": [{"thread_id": "work", "title": "进展 📊"}]}
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert cli.main(["threads", "list"]) == 0
+    assert raw.getvalue().decode(encoding).splitlines()[1].endswith(expected)
 
 
 def test_main_help_advertises_thread_listing(capsys):

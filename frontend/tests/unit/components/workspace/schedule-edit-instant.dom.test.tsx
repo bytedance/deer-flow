@@ -111,7 +111,7 @@ test("parent feedback and title-only rerenders retain the original instant", () 
   fireEvent.change(ui.getByLabelText("Run at"), {
     target: { value: "2026-11-01T03:30" },
   });
-  expect(ui.getByRole("status").textContent).toBe("2026-11-01T08:30:00+00:00");
+  expect(ui.getByRole("status").textContent).toBe("2026-11-01T03:30");
   // Returning to the original fields must use the original snapshot, not the
   // latest value passed back through initial by the parent.
   fireEvent.change(ui.getByLabelText("Run at"), {
@@ -137,14 +137,15 @@ test("a stored skipped midnight opens at the scheduler's time without rewriting 
   expect(onChange).toHaveBeenLastCalledWith(initial);
 
   fireEvent.change(input, { target: { value: "2026-09-06T02:00" } });
-  expect(onChange).toHaveBeenLastCalledWith(
-    once("2026-09-06T05:00:00+00:00", "America/Santiago"),
-  );
+  expect(onChange).toHaveBeenLastCalledWith({
+    ...once("2026-09-06T02:00", "America/Santiago"),
+    onceEdited: true,
+  });
   fireEvent.change(input, { target: { value: "2026-09-06T01:00" } });
   expect(onChange).toHaveBeenLastCalledWith(initial);
 });
 
-test("changing timezone recomputes the instant and reverting restores seconds", () => {
+test("changing timezone keeps the wall time and reverting restores seconds", () => {
   const initial = once("2027-06-01T12:30:45Z");
   const onChange = rs.fn();
   const ui = render(
@@ -157,9 +158,10 @@ test("changing timezone recomputes the instant and reverting restores seconds", 
   fireEvent.change(ui.getByRole("combobox"), {
     target: { value: "Asia/Shanghai" },
   });
-  expect(onChange).toHaveBeenLastCalledWith(
-    once("2027-06-01T00:30:00+00:00", "Asia/Shanghai"),
-  );
+  expect(onChange).toHaveBeenLastCalledWith({
+    ...once("2027-06-01T08:30", "Asia/Shanghai"),
+    onceEdited: true,
+  });
   fireEvent.change(ui.getByRole("combobox"), {
     target: { value: "America/New_York" },
   });
@@ -183,7 +185,7 @@ test("clearing the date removes run_at", () => {
   });
 });
 
-test("empty create form converts a newly entered date", () => {
+test("empty create form leaves a newly entered date for the Gateway", () => {
   const onChange = rs.fn();
   const ui = render(
     <ScheduledTaskScheduleInput
@@ -203,9 +205,10 @@ test("empty create form converts a newly entered date", () => {
   fireEvent.change(ui.getByLabelText("Run at"), {
     target: { value: "2027-06-01T09:30" },
   });
-  expect(onChange).toHaveBeenLastCalledWith(
-    once("2027-06-01T01:30:00+00:00", "Asia/Shanghai"),
-  );
+  expect(onChange).toHaveBeenLastCalledWith({
+    ...once("2027-06-01T09:30", "Asia/Shanghai"),
+    onceEdited: true,
+  });
 });
 
 test("switching schedule type preserves cron behavior and an unchanged once value", () => {
@@ -276,7 +279,7 @@ test.each([
   ["2026-11-01T06:30:00Z", "2026-11-01T01:30"],
   ["2027-06-01T12:30:45.123Z", "2027-06-01T08:30"],
 ])(
-  "rejects a gap edit and restores the exact original instant: %s",
+  "passes a possible gap to the Gateway and restores the exact original instant: %s",
   (runAt, local) => {
     const initial = once(runAt);
     const onChange = rs.fn();
@@ -289,12 +292,10 @@ test.each([
     );
     const input = ui.getByLabelText("Run at");
     fireEvent.change(input, { target: { value: "2027-03-14T02:30" } });
-    expect(ui.getByRole("alert").textContent).toContain(
-      "This local time does not exist",
-    );
     expect(onChange).toHaveBeenLastCalledWith({
       ...initial,
-      schedule_spec: {},
+      schedule_spec: { run_at: "2027-03-14T02:30" },
+      onceEdited: true,
     });
     fireEvent.change(input, { target: { value: local } });
     expect(ui.queryByRole("alert")).toBeNull();

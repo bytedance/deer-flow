@@ -3,12 +3,14 @@
 import asyncio
 import json
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
 import yaml
-from httpx import AsyncClient as RealAsyncClient
+from langchain_core.messages import ToolCall, ToolMessage
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 
 
 @pytest.fixture
@@ -20,15 +22,35 @@ def webz(monkeypatch):
     monkeypatch.delenv("WEBZ_API_KEY", raising=False)
     requests = []
     response = {"results": []}
-    status = [200]
-    client_class = httpx.AsyncClient
+    reply = SimpleNamespace(status_code=200, exception=None, text=None)
 
     async def handler(request):
         requests.append(request)
-        return httpx.Response(status[0], json=response)
+        if reply.exception is not None:
+            raise reply.exception
+        if reply.text is not None:
+            return httpx.Response(reply.status_code, text=reply.text)
+        return httpx.Response(reply.status_code, json=response)
 
-    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: client_class(transport=httpx.MockTransport(handler), **kwargs))
-    return module, options, requests, response, status
+    monkeypatch.setattr(
+        module,
+        "httpx",
+        SimpleNamespace(
+            AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs),
+            HTTPStatusError=httpx.HTTPStatusError,
+            TimeoutException=httpx.TimeoutException,
+            RequestError=httpx.RequestError,
+        ),
+    )
+    return module, options, requests, response, reply
+
+
+async def _invoke_tool_call(module: ModuleType, **args: object) -> ToolMessage:
+    call = ToolCall(type="tool_call", name="web_search", id="webz-1", args=args)
+    message = await module.web_search_tool.ainvoke(call)
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == call["id"]
+    return normalize_tool_message(message)
 
 
 @pytest.mark.asyncio
@@ -95,7 +117,9 @@ async def test_environment_key_configured_count_and_no_implicit_filters(webz, mo
     module, options, requests, _, _ = webz
     options.update(api_key=" ", max_results="1000")
     monkeypatch.setenv("WEBZ_API_KEY", " env-key ")
-    assert json.loads(await module.web_search_tool.ainvoke({"query": " news "})) == {"query": "news", "returned_results": 0, "results": []}
+    result = await module.web_search_tool.ainvoke({"query": " news "})
+    assert isinstance(result, str)
+    assert json.loads(result) == {"query": "news", "returned_results": 0, "results": []}
     assert requests[0].headers["authorization"] == "Bearer env-key"
     assert json.loads(requests[0].content) == {"query": "news", "k": 100}
 
@@ -104,7 +128,10 @@ async def test_environment_key_configured_count_and_no_implicit_filters(webz, mo
 async def test_missing_key_never_makes_request(webz):
     module, options, requests, _, _ = webz
     options.clear()
-    assert "WEBZ_API_KEY" in json.loads(await module.web_search_tool.ainvoke({"query": "news"}))["error"]
+    message = await _invoke_tool_call(module, query="news")
+    assert message.content == await module.web_search_tool.ainvoke({"query": "news"})
+    assert "WEBZ_API_KEY" in json.loads(message.content)["error"]
+    assert message.artifact is None
     assert not requests
 
 
@@ -126,19 +153,43 @@ async def test_env_template_placeholder_is_not_sent_as_a_key(webz, monkeypatch):
 @pytest.mark.parametrize("arguments", [{"query": " "}, {"query": "x" * 751}, {"query": "word " * 101}, {"query": "news", "published_from": "yesterday"}, {"query": "news", "published_from": "2026-09-20", "published_to": "2026-09-01"}])
 async def test_invalid_input_never_makes_request(webz, arguments):
     module, _, requests, _, _ = webz
-    assert "error" in json.loads(await module.web_search_tool.ainvoke(arguments))
+    message = await _invoke_tool_call(module, **arguments)
+    assert message.content == await module.web_search_tool.ainvoke(arguments)
+    assert "error" in json.loads(message.content)
+    assert message.artifact is None
     assert not requests
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [302, 401, 429, 500])
-async def test_http_errors_do_not_echo_provider_body_or_credentials(webz, status_code, caplog):
-    module, _, requests, response, status = webz
-    response.update(error="synthetic-key")
-    status[0] = status_code
+@pytest.mark.parametrize(("status_code", "category"), [(302, "unknown"), (401, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")])
+async def test_http_errors_report_only_provider_status(webz, status_code, category, caplog):
+    module, _, requests, response, reply = webz
+    response.update(error="private provider body")
+    reply.status_code = status_code
+    message = await _invoke_tool_call(module, query="news")
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", category)
+    assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
+    assert message.content == json.dumps({"error": f"Webz request failed (HTTP {status_code})"})
+    assert len(requests) == 1
+
     result = await module.web_search_tool.ainvoke({"query": "news"})
-    assert str(status_code) in json.loads(result)["error"]
-    assert "synthetic-key" not in result + caplog.text
+    assert isinstance(result, str) and result == message.content
+    assert len(requests) == 2
+    assert "synthetic-key" not in repr(message) + caplog.text
+    assert "private provider body" not in repr(message) + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("titles", [[], ["Webz request failed (HTTP 429)"]])
+async def test_search_results_do_not_signal_http_errors(webz, titles):
+    module, _, requests, response, _ = webz
+    response["results"] = [{"article": {"title": title}} for title in titles]
+    message = await _invoke_tool_call(module, query="news")
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("success", None)
+    assert message.artifact is None
+    assert [item["title"] for item in json.loads(message.content)["results"]] == titles
     assert len(requests) == 1
 
 
@@ -153,13 +204,9 @@ async def test_malformed_payload_is_an_error(webz, payload, caplog):
 
 
 @pytest.mark.asyncio
-async def test_cancellation_propagates(webz, monkeypatch):
-    module, _, _, _, _ = webz
-
-    async def cancelled(*args, **kwargs):
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(RealAsyncClient, "post", cancelled)
+async def test_cancellation_propagates(webz):
+    module, _, _, _, reply = webz
+    reply.exception = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await module.web_search_tool.ainvoke({"query": "news"})
 
@@ -175,17 +222,16 @@ def test_setup_wizard_offers_webz_with_env_key():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exception", [httpx.ReadTimeout("synthetic-key"), httpx.ConnectError("synthetic-key")])
-async def test_transport_failures_are_sanitized(webz, monkeypatch, exception):
-    module, _, _, _, _ = webz
-
-    async def fail(*args, **kwargs):
-        raise exception
-
-    monkeypatch.setattr(RealAsyncClient, "post", fail)
-    result = await module.web_search_tool.ainvoke({"query": "news"})
-    assert "error" in json.loads(result)
-    assert "synthetic-key" not in result
+@pytest.mark.parametrize(("exception", "error"), [(httpx.ReadTimeout("synthetic-key"), "Webz request timed out"), (httpx.ConnectError("synthetic-key"), "Webz request failed")])
+async def test_transport_failures_are_sanitized(webz, exception, error):
+    module, _, requests, _, reply = webz
+    reply.exception = exception
+    message = await _invoke_tool_call(module, query="news")
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+    assert message.artifact is None
+    assert json.loads(message.content) == {"error": error}
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio
@@ -255,13 +301,9 @@ async def test_malformed_item_preserves_valid_neighbors(webz, bad_item, caplog):
 
 
 @pytest.mark.asyncio
-async def test_invalid_json_is_logged_without_response_body(webz, monkeypatch, caplog):
-    module, _, _, _, _ = webz
-
-    async def invalid_json(*args, **kwargs):
-        return httpx.Response(200, text="synthetic-key", request=httpx.Request("POST", "https://api.webz.io/api/news/context"))
-
-    monkeypatch.setattr(RealAsyncClient, "post", invalid_json)
+async def test_invalid_json_is_logged_without_response_body(webz, caplog):
+    module, _, _, _, reply = webz
+    reply.text = "synthetic-key"
     result = await module.web_search_tool.ainvoke({"query": "news"})
     assert "unexpected response" in json.loads(result)["error"]
     assert "Webz returned an unexpected response" in caplog.text

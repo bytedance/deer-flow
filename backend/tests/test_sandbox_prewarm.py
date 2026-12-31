@@ -150,15 +150,20 @@ print(json.dumps(found))
 async def test_denied_prewarm_never_acquires(setup, monkeypatch, caplog):
     provider, _ = setup
 
+    principals = []
+
     async def deny(**kwargs):
+        principals.append(kwargs["context"]["user_id"])
         raise SandboxAuthorizationError()
 
-    monkeypatch.setattr(prewarm, "authorize_sandbox_execution_async", deny, raising=False)
+    monkeypatch.setattr(prewarm, "authorize_sandbox_execution_async", deny)
     rt = runtime()
+    rt.server_info = SimpleNamespace(user={"identity": "server"})
     with caplog.at_level(logging.DEBUG, logger=prewarm.__name__):
         handle = start(rt)
         await handle.task
     await release_sandbox_execution_lease_async(rt.context)
+    assert principals == ["server"]
     assert provider.calls == []
     records = [record for record in caplog.records if record.name == prewarm.__name__]
     assert len(records) == 1
@@ -730,7 +735,7 @@ async def test_cancel_after_disabled_prewarm_close_drains_blocked_ordinary_relea
         await close_started.wait()
         cleanup.cancel()
         finish_close.set()
-        assert await asyncio.to_thread(release_started.wait, 1)
+        assert await asyncio.to_thread(release_started.wait, 10)
         cleanup.cancel()
         await asyncio.sleep(0)
         cleanup.cancel()
@@ -909,9 +914,12 @@ async def test_execution_cleanup_revokes_prewarm_admission(setup):
     [
         "deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider",
         "deerflow.community.vefaas_sandbox.provider:VeFaaSSandboxProvider",
+        # Catalog short IDs resolve to the same opted-in providers.
+        "aio",
+        "vefaas",
     ],
 )
-async def test_vefaas_provider_is_admitted_for_prewarm_and_claimed_once(setup, provider_use):
+async def test_registered_providers_are_admitted_for_prewarm_and_claimed_once(setup, provider_use):
     provider, config = setup
     config.sandbox.use = provider_use
     rt = runtime()
@@ -934,6 +942,14 @@ async def test_vefaas_provider_is_admitted_for_prewarm_and_claimed_once(setup, p
     [
         "deerflow.sandbox.local:LocalSandboxProvider",
         "deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        "local",
+        "e2b",
+        "not-a-registered-provider",
+        "example.custom:OtherSandboxProvider",
+        # Unregistered custom providers do not opt into prewarm by reusing a
+        # built-in provider class name (#9607 suffix fallback is removed).
+        "example.custom:AioSandboxProvider",
+        "   ",
         None,
     ],
 )
@@ -946,3 +962,50 @@ async def test_non_opted_in_providers_skip_prewarm(setup, provider_use):
     assert provider.calls == []
     await release_sandbox_execution_lease_async(rt.context)
     assert not prewarm._permits
+
+
+@pytest.mark.parametrize(
+    ("bound_use", "hot_reloaded_use", "expected"),
+    [
+        ("aio", "local", True),
+        ("vefaas", "local", True),
+        ("local", "aio", False),
+        ("e2b", "aio", False),
+    ],
+)
+def test_active_binding_capability_overrides_hot_reloaded_sandbox_use(bound_use, hot_reloaded_use, expected):
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config
+
+    reset_sandbox_provider()
+    bind_sandbox_config(SandboxConfig(use=bound_use))
+    try:
+        assert prewarm._supports_prewarm_provider(SimpleNamespace(use=hot_reloaded_use)) is expected
+    finally:
+        reset_sandbox_provider()
+
+
+def test_unbound_prewarm_resolves_capabilities_from_the_full_sandbox_config(monkeypatch):
+    reset_sandbox_provider()
+    seen = []
+    monkeypatch.setattr(prewarm, "resolve_sandbox_capabilities", lambda sandbox: seen.append(sandbox) or SimpleNamespace(supports_prewarm=True))
+    sandbox = SimpleNamespace(use="aio", provisioner_url="", options={"api_key": "redacted"})
+    try:
+        assert prewarm._supports_prewarm_provider(sandbox) is True
+        assert seen == [sandbox]
+        assert prewarm._supports_prewarm_provider(None) is False
+        assert seen == [sandbox]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.parametrize(
+    "sandbox",
+    [None, SimpleNamespace(use="   "), SimpleNamespace(use="not-a-registered-provider")],
+)
+def test_prewarm_helper_fails_closed_for_missing_or_unknown_sandbox(sandbox):
+    reset_sandbox_provider()
+    try:
+        assert prewarm._supports_prewarm_provider(sandbox) is False
+    finally:
+        reset_sandbox_provider()

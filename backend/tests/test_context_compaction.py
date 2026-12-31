@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph._internal._constants import NULL_TASK_ID
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.message import add_messages
 from langgraph.types import Overwrite
@@ -830,3 +831,495 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
     assert captured["skip_memory_flush"] is expected_skip
     if checkpoint_metadata == {}:
         assert "checkpoint carries no agent binding" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "off_head_parallel_partial",
+        "head_only_sequential_interrupt",
+        "cross_checkpoint_partial_resume",
+        "prior_error_before_fresh_interrupt",
+        "error_before_consuming_resume",
+        "errored_resume",
+        "unresolved_interrupt_on_input_checkpoint",
+        "off_head_interrupt_hidden_by_metadata_only_update",
+        "copied_paused_checkpoint_branch_trigger",
+        "copied_paused_checkpoint_join_trigger",
+        "copied_paused_checkpoint_join_with_plus_node_name",
+        "copied_paused_checkpoint_deferred_join_trigger",
+        "static_breakpoint_branch_trigger_without_error",
+        "exhausted_history_window_parent_lookup",
+    ],
+)
+@pytest.mark.asyncio
+async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_writes(monkeypatch, scenario):
+    """Control writes (``__resume__``, ``__error__``) must not settle an interrupt without a non-control output write."""
+    messages = [HumanMessage(content="question"), AIMessage(content="answer")]
+    qa = SimpleNamespace(value={"branch": "a"})
+    qb = SimpleNamespace(value={"branch": "b"})
+    q2 = SimpleNamespace(value={"step": 2})
+
+    accessor = _FakeAccessor({"messages": messages})
+    if scenario == "head_only_sequential_interrupt":
+        head = SimpleNamespace(
+            checkpoint={"channel_values": {"messages": messages}},
+            pending_writes=(
+                (NULL_TASK_ID, "__resume__", "one"),
+                ("task-1", "__resume__", ["one"]),
+                ("task-1", "__interrupt__", q2),
+            ),
+        )
+        accessor.checkpointer = None
+        accessor.aget_tuple = AsyncMock(return_value=head)
+    else:
+        if scenario == "off_head_parallel_partial":
+            tuples = (
+                SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=()),
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        ("task-1", "__resume__", ["a"]),
+                        ("task-1", "__interrupt__", qa),
+                        ("task-1", "messages", []),
+                        ("task-2", "__interrupt__", qb),
+                    ),
+                ),
+            )
+        elif scenario == "prior_error_before_fresh_interrupt":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        ("task-1", "__error__", "transient failure"),
+                        ("task-1", "__interrupt__", qa),
+                    ),
+                ),
+            )
+        elif scenario == "error_before_consuming_resume":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        (NULL_TASK_ID, "__resume__", "yes"),
+                        ("task-1", "__error__", "boom"),
+                        ("task-1", "__interrupt__", qa),
+                    ),
+                ),
+            )
+        elif scenario == "errored_resume":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        (NULL_TASK_ID, "__resume__", "yes"),
+                        ("task-1", "__resume__", ["yes"]),
+                        ("task-1", "__interrupt__", qa),
+                        ("task-1", "__error__", "boom"),
+                    ),
+                ),
+            )
+        elif scenario == "unresolved_interrupt_on_input_checkpoint":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "input", "step": 1},
+                    pending_writes=(("task-1", "__interrupt__", qa),),
+                ),
+            )
+        elif scenario == "off_head_interrupt_hidden_by_metadata_only_update":
+            tuples = (
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "update", "step": 1},
+                    pending_writes=(),
+                ),
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "loop", "step": 0},
+                    pending_writes=(("task-1", "__interrupt__", qa),),
+                ),
+            )
+        elif scenario == "copied_paused_checkpoint_branch_trigger":
+            tuples = (
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+                    parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                    checkpoint={
+                        "channel_values": {"messages": messages, "branch:to:pause": None},
+                        "channel_versions": {"branch:to:pause": "2"},
+                        "versions_seen": {"__start__": {"__start__": "1"}},
+                    },
+                    metadata={"source": "fork", "step": 1},
+                    pending_writes=(),
+                ),
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-paused"}},
+                    parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "loop", "step": 0},
+                    pending_writes=(("task-1", "__interrupt__", qa),),
+                ),
+            )
+        elif scenario == "copied_paused_checkpoint_join_trigger":
+            tuples = (
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+                    parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                    checkpoint={
+                        "channel_values": {"messages": messages, "join:a+b:c": {"a", "b"}},
+                        "channel_versions": {"join:a+b:c": "3"},
+                        "versions_seen": {},
+                    },
+                    metadata={"source": "fork", "step": 2},
+                    pending_writes=(),
+                ),
+            )
+        elif scenario == "copied_paused_checkpoint_join_with_plus_node_name":
+            tuples = (
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+                    parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                    checkpoint={
+                        "channel_values": {"messages": messages, "join:fetch+parse+rank:joiner": {"fetch+parse", "rank"}},
+                        "channel_versions": {"join:fetch+parse+rank:joiner": "3"},
+                        "versions_seen": {},
+                    },
+                    metadata={"source": "fork", "step": 2},
+                    pending_writes=(),
+                ),
+            )
+        elif scenario == "copied_paused_checkpoint_deferred_join_trigger":
+            tuples = (
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+                    parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                    checkpoint={
+                        "channel_values": {"messages": messages, "join:a+b:joiner": [{"a", "b"}, True]},
+                        "channel_versions": {"join:a+b:joiner": "3"},
+                        "versions_seen": {},
+                    },
+                    metadata={"source": "fork", "step": 2},
+                    pending_writes=(),
+                ),
+            )
+        elif scenario == "static_breakpoint_branch_trigger_without_error":
+            tuples = (
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-break"}},
+                    parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                    checkpoint={
+                        "channel_values": {"messages": messages, "branch:to:step2": None},
+                        "channel_versions": {"branch:to:step2": "2"},
+                        "versions_seen": {"step1": {"branch:to:step1": "1"}},
+                    },
+                    metadata={"source": "loop", "step": 1},
+                    pending_writes=(),
+                ),
+            )
+        elif scenario == "exhausted_history_window_parent_lookup":
+            tuples = tuple(
+                SimpleNamespace(
+                    config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": f"ckpt-u-{i}"}},
+                    parent_config={
+                        "configurable": {
+                            "thread_id": "thread-1",
+                            "checkpoint_ns": "",
+                            "checkpoint_id": f"ckpt-u-{i + 1}" if i < 19 else "ckpt-0",
+                        }
+                    },
+                    checkpoint={"channel_values": {"messages": messages}},
+                    metadata={"source": "update", "step": 20 - i},
+                    pending_writes=(),
+                )
+                for i in range(20)
+            )
+            older_parent = SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-0"}},
+                parent_config=None,
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 0},
+                pending_writes=(("task-1", "__interrupt__", qa),),
+            )
+        else:
+            tuples = (
+                SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=(("task-1", "__resume__", "a"),)),
+                SimpleNamespace(
+                    checkpoint={"channel_values": {"messages": messages}},
+                    pending_writes=(
+                        ("task-1", "__interrupt__", qa),
+                        ("task-2", "__interrupt__", qb),
+                    ),
+                ),
+            )
+
+        lookup_by_id = {cfg_id: item for item in tuples if (cfg_id := (getattr(item, "config", None) or {}).get("configurable", {}).get("checkpoint_id"))}
+        if scenario == "exhausted_history_window_parent_lookup":
+            lookup_by_id["ckpt-0"] = older_parent
+
+        class _HistorySaver:
+            async def alist(self, *args, **kwargs):
+                for item in tuples:
+                    yield item
+
+            async def aget_tuple(self, config):
+                ckpt_id = (config or {}).get("configurable", {}).get("checkpoint_id")
+                return lookup_by_id.get(ckpt_id)
+
+        accessor.checkpointer = _HistorySaver()
+        if scenario in {
+            "copied_paused_checkpoint_branch_trigger",
+            "copied_paused_checkpoint_join_trigger",
+            "copied_paused_checkpoint_join_with_plus_node_name",
+            "copied_paused_checkpoint_deferred_join_trigger",
+            "static_breakpoint_branch_trigger_without_error",
+            "exhausted_history_window_parent_lookup",
+        }:
+            accessor.aget_tuple = AsyncMock(return_value=tuples[0])
+
+    create_middleware = MagicMock(return_value=_FakeCompactionMiddleware())
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", create_middleware)
+
+    with pytest.raises(ContextCompactionPendingWork, match="resumable pending execution"):
+        await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+
+    create_middleware.assert_not_called()
+    assert accessor.update_args is None
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "no_writes_completion",
+        "superseded_by_fresh_input",
+        "legacy_no_writes_committed_loop_successor",
+        "copied_completed_checkpoint_skips_paused_sibling",
+        "copied_completed_checkpoint_with_empty_join_barrier",
+        "terminal_error_with_unseen_branch_trigger",
+        "terminal_error_under_metadata_update_with_unseen_branch_trigger",
+        "completed_deferred_join_barrier",
+        "partial_join_with_plus_node_name",
+    ],
+)
+@pytest.mark.asyncio
+async def test_compact_thread_context_allows_settled_interrupt_writes(monkeypatch, scenario):
+    """Tasks settled by ``__no_writes__``, a committed ``source="loop"`` step, a fresh ``source="input"`` turn, or an idle ``source="fork"`` copy are not pending interrupts."""
+    messages = [HumanMessage(content="question"), AIMessage(content="answer")]
+    q1 = SimpleNamespace(value={"question": "continue?"})
+    if scenario == "no_writes_completion":
+        tuples = (
+            SimpleNamespace(checkpoint={"channel_values": {"messages": messages}}, pending_writes=()),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                pending_writes=(
+                    (NULL_TASK_ID, "__resume__", "yes"),
+                    ("task-1", "__resume__", ["yes"]),
+                    ("task-1", "__interrupt__", q1),
+                    ("task-1", "__no_writes__", None),
+                ),
+            ),
+        )
+    elif scenario == "legacy_no_writes_committed_loop_successor":
+        tuples = (
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 1},
+                pending_writes=(),
+            ),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 0},
+                pending_writes=(
+                    (NULL_TASK_ID, "__resume__", "yes"),
+                    ("task-1", "__resume__", ["yes"]),
+                    ("task-1", "__interrupt__", q1),
+                ),
+            ),
+        )
+    elif scenario == "copied_completed_checkpoint_skips_paused_sibling":
+        tuples = (
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "fork", "step": 3},
+                pending_writes=(),
+            ),
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-paused"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 2},
+                pending_writes=(("task-1", "__interrupt__", q1),),
+            ),
+        )
+    elif scenario == "copied_completed_checkpoint_with_empty_join_barrier":
+        tuples = (
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                checkpoint={"channel_values": {"messages": messages, "join:a+b:c": set()}},
+                metadata={"source": "fork", "step": 3},
+                pending_writes=(),
+            ),
+        )
+    elif scenario == "terminal_error_with_unseen_branch_trigger":
+        tuples = (
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-err"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                checkpoint={
+                    "channel_values": {"messages": messages, "branch:to:model": None},
+                    "channel_versions": {"branch:to:model": "5"},
+                    "versions_seen": {"model": {"branch:to:model": "2"}},
+                },
+                metadata={"source": "loop", "step": 3},
+                pending_writes=(("task-1", "__error__", "RuntimeError('boom')"),),
+            ),
+        )
+    elif scenario == "terminal_error_under_metadata_update_with_unseen_branch_trigger":
+        tuples = (
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-meta"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-err"}},
+                checkpoint={
+                    "channel_values": {"messages": messages, "branch:to:model": None},
+                    "channel_versions": {"branch:to:model": "5"},
+                    "versions_seen": {"model": {"branch:to:model": "2"}},
+                },
+                metadata={"source": "update", "step": 4},
+                pending_writes=(),
+            ),
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-err"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+                checkpoint={
+                    "channel_values": {"messages": messages, "branch:to:model": None},
+                    "channel_versions": {"branch:to:model": "5"},
+                    "versions_seen": {"model": {"branch:to:model": "2"}},
+                },
+                metadata={"source": "loop", "step": 3},
+                pending_writes=(("task-1", "__error__", "RuntimeError('boom')"),),
+            ),
+        )
+    elif scenario == "completed_deferred_join_barrier":
+        tuples = (
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-done"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-prev"}},
+                checkpoint={
+                    "channel_values": {"messages": messages, "join:a+b:joiner": [set(), False]},
+                    "channel_versions": {"join:a+b:joiner": "4"},
+                    "versions_seen": {},
+                },
+                metadata={"source": "loop", "step": 2},
+                pending_writes=(),
+            ),
+        )
+    elif scenario == "partial_join_with_plus_node_name":
+        tuples = (
+            SimpleNamespace(
+                config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-partial"}},
+                parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-prev"}},
+                checkpoint={
+                    "channel_values": {"messages": messages, "join:fetch+parse+rank:joiner": {"fetch+parse"}},
+                    "channel_versions": {"join:fetch+parse+rank:joiner": "3"},
+                    "versions_seen": {},
+                },
+                metadata={"source": "fork", "step": 2},
+                pending_writes=(),
+            ),
+        )
+    else:
+        tuples = (
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "update", "step": 2},
+                pending_writes=(),
+            ),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "input", "step": 1},
+                pending_writes=(("input-task", "messages", []),),
+            ),
+            SimpleNamespace(
+                checkpoint={"channel_values": {"messages": messages}},
+                metadata={"source": "loop", "step": 0},
+                pending_writes=(
+                    (NULL_TASK_ID, "__resume__", "one"),
+                    ("task-1", "__resume__", ["one"]),
+                    ("task-1", "__interrupt__", q1),
+                ),
+            ),
+        )
+
+    class _HistorySaver:
+        async def alist(self, *args, **kwargs):
+            for item in tuples:
+                yield item
+
+    accessor = _FakeAccessor({"messages": messages})
+    accessor.checkpointer = _HistorySaver()
+    if scenario in {
+        "copied_completed_checkpoint_skips_paused_sibling",
+        "copied_completed_checkpoint_with_empty_join_barrier",
+        "terminal_error_with_unseen_branch_trigger",
+        "terminal_error_under_metadata_update_with_unseen_branch_trigger",
+        "completed_deferred_join_barrier",
+        "partial_join_with_plus_node_name",
+    }:
+        accessor.aget_tuple = AsyncMock(return_value=tuples[0])
+    middleware = _FakeCompactionMiddleware()
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", lambda **_kwargs: middleware)
+
+    result = await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+
+    assert result.compacted is True
+    assert accessor.update_args is not None
+
+
+@pytest.mark.asyncio
+async def test_compact_thread_context_uses_compiled_barrier_channel_for_plus_join(monkeypatch):
+    """When ``accessor.graph.channels`` exposes the compiled barrier, readiness uses ``from_checkpoint``."""
+    from langgraph.channels import NamedBarrierValue
+
+    messages = [HumanMessage(content="question"), AIMessage(content="answer")]
+    head = SimpleNamespace(
+        config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-fork"}},
+        parent_config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-input"}},
+        checkpoint={
+            "channel_values": {"messages": messages, "join:fetch+parse+rank:joiner": {"fetch+parse", "rank"}},
+            "channel_versions": {"join:fetch+parse+rank:joiner": "3"},
+            "versions_seen": {},
+        },
+        metadata={"source": "fork", "step": 2},
+        pending_writes=(),
+    )
+
+    class _HistorySaver:
+        async def alist(self, *args, **kwargs):
+            yield head
+
+    accessor = _FakeAccessor({"messages": messages})
+    accessor.checkpointer = _HistorySaver()
+    accessor.aget_tuple = AsyncMock(return_value=head)
+    accessor.graph = SimpleNamespace(channels={"join:fetch+parse+rank:joiner": NamedBarrierValue(str, {"fetch+parse", "rank"})})
+    create_middleware = MagicMock(return_value=_FakeCompactionMiddleware())
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", create_middleware)
+
+    with pytest.raises(ContextCompactionPendingWork, match="resumable pending execution"):
+        await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+
+    create_middleware.assert_not_called()
+    assert accessor.update_args is None
+
+    # A different barrier definition on the compiled channel that does not match
+    # the checkpoint value reports unavailable and allows compaction.
+    accessor.graph = SimpleNamespace(channels={"join:fetch+parse+rank:joiner": NamedBarrierValue(str, {"fetch", "parse", "rank"})})
+    middleware = _FakeCompactionMiddleware()
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", lambda **_kwargs: middleware)
+
+    result = await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+
+    assert result.compacted is True
+    assert accessor.update_args is not None

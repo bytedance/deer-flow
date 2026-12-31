@@ -176,7 +176,7 @@ async def list_project_documents(
     project_id: str,
     request: Request,
     limit: int = Query(default=100, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
 ) -> ProjectDocumentListResponse:
     await _require_project(request, project_id)
     repo = get_project_document_repo(request)
