@@ -825,3 +825,99 @@ class TestGuardrailWritesAuthorizationOutcome:
         assert len(store) == _MAX_TRACKED_OUTCOMES
         assert "call-0" not in store
         assert f"call-{_MAX_TRACKED_OUTCOMES + 9}" in store
+
+
+class TestGuardrailTaskDenialStatusContract:
+    @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("provider_kind", ["deny", "fail_closed_error"])
+    def test_denied_task_stamps_failed_subagent_metadata(self, asynchronous, provider_kind):
+        from deerflow.subagents.status_contract import read_subagent_result_metadata
+
+        provider = _DenyAllProvider() if provider_kind == "deny" else _ExplodingProvider()
+        mw = GuardrailMiddleware(provider, fail_closed=True)
+        req = _make_tool_call_request(
+            name="task",
+            args={"description": "Research OAuth", "prompt": "Check OAuth", "subagent_type": "general-purpose"},
+            call_id="call_task_1",
+        )
+        if asynchronous:
+
+            async def _handler(_req):
+                raise AssertionError("denied task must not execute")
+
+            result = asyncio.run(mw.awrap_tool_call(req, _handler))
+        else:
+            handler = MagicMock()
+            result = mw.wrap_tool_call(req, handler)
+            handler.assert_not_called()
+
+        metadata = read_subagent_result_metadata(result.additional_kwargs)
+        assert metadata is not None
+        assert metadata["status"] == "failed"
+        expected_code = "oap.denied" if provider_kind == "deny" else "oap.evaluator_error"
+        assert expected_code in metadata["error"]
+
+    def test_denied_task_with_empty_reason_message_omits_trailing_colon(self):
+        from deerflow.subagents.status_contract import read_subagent_result_metadata
+
+        class _CodeOnlyDenyProvider:
+            name = "code-only"
+
+            def evaluate(self, request):
+                return GuardrailDecision(allow=False, reasons=[GuardrailReason(code="oap.denied", message="")])
+
+            async def aevaluate(self, request):
+                return self.evaluate(request)
+
+        mw = GuardrailMiddleware(_CodeOnlyDenyProvider())
+        result = mw.wrap_tool_call(_make_tool_call_request(name="task", call_id="call_code_only"), MagicMock())
+        metadata = read_subagent_result_metadata(result.additional_kwargs)
+        assert metadata == {"status": "failed", "error": "Guardrail denied (oap.denied)"}
+
+    def test_non_task_denial_does_not_stamp_subagent_metadata(self):
+        from deerflow.subagents.status_contract import read_subagent_result_metadata
+
+        mw = GuardrailMiddleware(_DenyAllProvider())
+        result = mw.wrap_tool_call(_make_tool_call_request(name="bash", call_id="call_bash"), MagicMock())
+        assert read_subagent_result_metadata(result.additional_kwargs) is None
+
+    @pytest.mark.asyncio
+    async def test_guardrail_denied_task_settles_delegation_ledger_on_real_graph(self):
+        from _agent_e2e_helpers import build_single_tool_call_model
+        from langchain.agents import create_agent
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from deerflow.agents.middlewares.delegation_ledger import render_delegation_ledger
+        from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+
+        executed: list[str] = []
+
+        @tool("task")
+        def fake_task(description: str, prompt: str, subagent_type: str = "general-purpose") -> str:
+            """Delegate a task."""
+            executed.append(description)
+            return "ran"
+
+        model = build_single_tool_call_model(
+            tool_name="task",
+            tool_args={"description": "Research OAuth flows", "prompt": "Check OAuth flows", "subagent_type": "general-purpose"},
+            tool_call_id="call_task_guardrail",
+        )
+        guardrail = GuardrailMiddleware(AllowlistProvider(denied_tools=["task"]))
+        graph = create_agent(model, tools=[fake_task], middleware=[guardrail], checkpointer=InMemorySaver())
+        result = await graph.ainvoke(
+            {"messages": [("user", "Research OAuth flows")]},
+            {"configurable": {"thread_id": "guardrail-task-ledger"}},
+        )
+
+        assert executed == []
+        update = await DurableContextMiddleware().abefore_model(result, None)
+        (entry,) = update["delegations"]
+        assert entry["status"] == "failed"
+        assert "oap.tool_not_allowed" in entry["result_brief"]
+        rendered = render_delegation_ledger(update["delegations"])
+        assert "[failed]" in rendered
+        assert "[in_progress]" not in rendered
+        assert "do NOT delegate again" not in rendered
+        assert "may retry with a changed plan" in rendered
