@@ -1,6 +1,7 @@
 """Deterministic terminal attribution and independent lease deadline regressions."""
 
 import asyncio
+import sqlite3
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -221,7 +222,7 @@ async def test_stale_response_cannot_consume_newer_pause_across_managers():
 
 
 @pytest.mark.anyio
-async def test_restore_approval_answer_rejects_stale_committed_version():
+async def test_restore_approval_answer_rejects_stale_committed_version(run_lease_clock):
     store = MemoryRunStore()
     manager = RunManager(store=store)
     paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}, "retained": True})
@@ -232,7 +233,9 @@ async def test_restore_approval_answer_rejects_stale_committed_version():
     committed = await store.get(paused.run_id)
     assert answer.answered_updated_at == committed["updated_at"]
 
+    run_lease_clock.current += timedelta(seconds=1)
     await store.put(paused.run_id, thread_id="thread", status="success", metadata={"retained": True})
+    assert (await store.get(paused.run_id))["updated_at"] != answer.answered_updated_at
     assert await manager.restore_approval_answer(answer) is False
     assert (await store.get(paused.run_id))["status"] == "success"
 
@@ -1048,6 +1051,8 @@ async def test_mark_approval_answered_fences_when_lease_expires_before_cas_confi
     # Re-arm using a short real delay so the timer callback runs deterministically.
     manager._arm_lease_deadline(paused)
     original_answer = store.answer_approval
+    original_put = store.put
+    put_calls = []
     answer_started, release_answer = asyncio.Event(), asyncio.Event()
 
     async def hold_answer(run_id, **kwargs):
@@ -1055,7 +1060,12 @@ async def test_mark_approval_answered_fences_when_lease_expires_before_cas_confi
         await release_answer.wait()
         return await original_answer(run_id, **kwargs)
 
+    async def record_put(*args, **kwargs):
+        put_calls.append((args, kwargs))
+        return await original_put(*args, **kwargs)
+
     store.answer_approval = hold_answer
+    store.put = record_put
     answered = asyncio.create_task(manager.mark_approval_answered("thread"))
     try:
         await asyncio.wait_for(answer_started.wait(), 10)
@@ -1071,10 +1081,16 @@ async def test_mark_approval_answered_fences_when_lease_expires_before_cas_confi
         assert not paused.terminal_commit_pending
         assert paused.run_id not in manager._lease_deadlines
         release_answer.set()
-        await asyncio.wait_for(answered, 1)
+        answer = await asyncio.wait_for(answered, 1)
+        assert answer is not None
         assert paused.ownership_lost
         assert not paused.terminal_status_persisted
         assert manager._terminal_attempts == {}
+        assert put_calls == [], "post-fence reconciliation must not overwrite the durable approval answer"
+        stored = await store.get(paused.run_id)
+        assert stored["status"] == "success"
+        assert "hitl_approval" not in stored["metadata"]
+        assert stored["updated_at"] == answer.answered_updated_at
     finally:
         release_answer.set()
         await finish(answered)
@@ -1122,3 +1138,410 @@ async def test_restore_approval_answer_does_not_arm_deadline_without_heartbeat()
     assert await manager.restore_approval_answer(answer) is True
     assert paused.terminal_commit_pending is True
     assert paused.run_id not in manager._lease_deadlines
+
+
+@pytest.fixture
+async def sqlite_run_store(tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'approval_lease.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda c: RunRow.metadata.create_all(c, tables=[RunRow.__table__, RunChangeClockRow.__table__, CompletedRunSnapshotRow.__table__]))
+        yield RunRepository(async_sessionmaker(engine, expire_on_commit=False))
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_sqlite_mark_approval_answered_skips_post_fence_reconciliation(sqlite_run_store, run_lease_clock):
+    store = sqlite_run_store
+    manager = manager_for(store)
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}, "retained": True})
+    paused.terminal_commit_pending = True
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
+    assert await store.update_status(paused.run_id, "waiting_for_input", pause_metadata=paused.metadata) is True
+    original_answer = store.answer_approval
+    original_put = store.put
+    put_calls = []
+    answer_started, release_answer = asyncio.Event(), asyncio.Event()
+
+    async def hold_answer(run_id, **kwargs):
+        answer_started.set()
+        await release_answer.wait()
+        return await original_answer(run_id, **kwargs)
+
+    async def record_put(*args, **kwargs):
+        put_calls.append((args, kwargs))
+        return await original_put(*args, **kwargs)
+
+    store.answer_approval = hold_answer
+    store.put = record_put
+    answered = asyncio.create_task(manager.mark_approval_answered("thread"))
+    try:
+        await asyncio.wait_for(answer_started.wait(), 10)
+        run_lease_clock.current += timedelta(seconds=31)
+        manager._arm_lease_deadline(paused)
+        await asyncio.wait_for(paused.abort_event.wait(), 1)
+        assert paused.ownership_lost
+        assert paused.status == RunStatus.error
+        assert not paused.terminal_status_persisted
+        assert not paused.terminal_commit_pending
+        assert paused.run_id not in manager._lease_deadlines
+
+        release_answer.set()
+        answer = await asyncio.wait_for(answered, 1)
+        assert answer is not None
+        assert paused.ownership_lost
+        assert not paused.terminal_status_persisted
+        assert manager._terminal_attempts == {}
+        assert put_calls == [], "fenced worker must not call put() after answer_approval CAS succeeded"
+        stored = await store.get(paused.run_id)
+        assert stored["status"] == "success"
+        assert stored["metadata"] == {"retained": True}
+        assert stored["updated_at"] == answer.answered_updated_at
+        assert await manager.restore_approval_answer(answer) is True
+        restored = await store.get(paused.run_id)
+        assert restored["status"] == "waiting_for_input"
+        assert restored["metadata"] == answer.original_metadata
+        assert paused.ownership_lost is True
+        assert paused.status == RunStatus.error
+        assert paused.abort_event.is_set()
+        assert paused.run_id not in manager._lease_deadlines
+        assert put_calls == []
+        assert await manager.restore_approval_answer(answer) is False
+    finally:
+        release_answer.set()
+        await finish(answered)
+        manager._clear_lease_deadline(paused.run_id)
+
+
+@pytest.mark.anyio
+async def test_sqlite_confirmed_pause_stays_out_of_lease_renewal_during_answer_cas(sqlite_run_store, run_lease_clock):
+    store = sqlite_run_store
+    manager = manager_for(store)
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}, "retained": True})
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input)
+    assert paused.terminal_status_persisted is True
+    assert paused.terminal_commit_pending is False
+    assert paused.run_id not in manager._lease_deadlines
+
+    # A durably acknowledged pause can legitimately wait longer than lease_seconds.
+    run_lease_clock.current += timedelta(hours=1)
+    original_answer = store.answer_approval
+    answer_started, release_answer = asyncio.Event(), asyncio.Event()
+
+    async def hold_answer(run_id, **kwargs):
+        answer_started.set()
+        await release_answer.wait()
+        return await original_answer(run_id, **kwargs)
+
+    store.answer_approval = hold_answer
+    answered = asyncio.create_task(manager.mark_approval_answered("thread"))
+    try:
+        await asyncio.wait_for(answer_started.wait(), 10)
+        assert paused.terminal_commit_pending is False
+        assert paused.run_id not in manager._lease_deadlines
+        assert manager._terminal_attempts == {}
+        assert not paused.terminal_status_persisted
+        assert paused.provisional_terminal_revision == paused.terminal_status_revision
+
+        await manager._renew_leases()
+        assert not paused.ownership_lost
+        assert paused.status == RunStatus.success
+        assert not paused.terminal_status_persisted
+
+        release_answer.set()
+        answer = await asyncio.wait_for(answered, 1)
+        assert answer is not None
+        assert not paused.ownership_lost
+        assert paused.terminal_status_persisted is True
+        assert paused.provisional_terminal_revision is None
+        assert paused.terminal_commit_pending is False
+        assert (await store.get(paused.run_id))["status"] == "success"
+
+        assert await manager.restore_approval_answer(answer) is True
+        assert paused.status == RunStatus.waiting_for_input
+        assert paused.terminal_status_persisted is True
+        assert paused.terminal_commit_pending is False
+        assert paused.provisional_terminal_revision is None
+        assert paused.run_id not in manager._lease_deadlines
+        restored = await store.get(paused.run_id)
+        assert restored["status"] == "waiting_for_input"
+        assert restored["metadata"] == {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
+    finally:
+        release_answer.set()
+        await finish(answered)
+        manager._clear_lease_deadline(paused.run_id)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("renewal_order", ["rejected", "renewed", "renewed_before_ack"])
+async def test_sqlite_inflight_renewal_during_approval_answer(sqlite_run_store, run_lease_clock, renewal_order):
+    store = sqlite_run_store
+    manager = manager_for(store)
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}})
+    paused.terminal_commit_pending = True
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
+    original_expiry = paused.lease_expires_at
+    run_lease_clock.current += timedelta(seconds=1)
+    original_finalize, original_renew, original_answer = store.finalize_if_not_cancelled, store.renew_lease, store.answer_approval
+    pause_committed, release_pause = asyncio.Event(), asyncio.Event()
+    renewal_ready, release_renewal = asyncio.Event(), asyncio.Event()
+    answer_started, release_answer = asyncio.Event(), asyncio.Event()
+    renewal_results = []
+
+    async def hold_pause_ack(*args, **kwargs):
+        result = await original_finalize(*args, **kwargs)
+        pause_committed.set()
+        await release_pause.wait()
+        return result
+
+    async def hold_renewal(*args, **kwargs):
+        result = await original_renew(*args, **kwargs)
+        renewal_results.append(result.renewed)
+        renewal_ready.set()
+        await release_renewal.wait()
+        return result
+
+    async def hold_answer(*args, **kwargs):
+        answer_started.set()
+        await release_answer.wait()
+        return await original_answer(*args, **kwargs)
+
+    store.finalize_if_not_cancelled = hold_pause_ack
+    store.renew_lease = hold_renewal
+    store.answer_approval = hold_answer
+    store.put = AsyncMock(wraps=store.put)
+    tasks = []
+
+    async def start_pause():
+        worker = asyncio.create_task(manager.set_status_if_not_cancelled(paused.run_id, RunStatus.waiting_for_input))
+        tasks.append(worker)
+        await asyncio.wait_for(pause_committed.wait(), 10)
+        return worker
+
+    try:
+        if renewal_order == "rejected":
+            worker = await start_pause()
+        renewal = asyncio.create_task(manager._renew_leases())
+        tasks.append(renewal)
+        await asyncio.wait_for(renewal_ready.wait(), 10)
+        assert renewal_results == [renewal_order != "rejected"]
+        if renewal_order != "rejected":
+            worker = await start_pause()
+        assert (await store.get(paused.run_id))["status"] == "waiting_for_input"
+        if renewal_order != "renewed_before_ack":
+            release_pause.set()
+            await asyncio.wait_for(worker, 10)
+            assert paused.terminal_status_persisted is True
+            assert paused.run_id not in manager._lease_deadlines
+
+        answered = asyncio.create_task(manager.mark_approval_answered("thread"))
+        tasks.append(answered)
+        await asyncio.wait_for(answer_started.wait(), 10)
+        release_renewal.set()
+        await asyncio.wait_for(renewal, 10)
+        assert paused.ownership_lost is False
+        if renewal_order == "renewed_before_ack":
+            assert paused.lease_expires_at != original_expiry
+            assert paused.run_id in manager._lease_deadlines
+            release_pause.set()
+            await asyncio.wait_for(worker, 10)
+        else:
+            assert paused.run_id not in manager._lease_deadlines
+            assert paused.lease_expires_at == original_expiry
+
+        run_lease_clock.current += timedelta(seconds=1)
+        release_answer.set()
+        answer = await asyncio.wait_for(answered, 10)
+        assert answer is not None
+        store.put.assert_not_awaited()
+        stored = await store.get(paused.run_id)
+        assert stored["status"] == "success"
+        assert stored["updated_at"] == answer.answered_updated_at
+        assert await manager.restore_approval_answer(answer) is True
+        assert paused.ownership_lost is False
+        assert (await store.get(paused.run_id))["status"] == "waiting_for_input"
+    finally:
+        release_pause.set()
+        release_renewal.set()
+        release_answer.set()
+        await finish(*tasks)
+        manager._clear_lease_deadline(paused.run_id)
+
+
+@pytest.mark.anyio
+async def test_sqlite_snapshot_retry_stops_after_lease_fence(sqlite_run_store, run_lease_clock, monkeypatch):
+    store = sqlite_run_store
+    manager = manager_for(store)
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}})
+    paused.terminal_commit_pending = True
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
+    assert await store.update_status(paused.run_id, "waiting_for_input", pause_metadata=paused.metadata)
+    original_put, original_sleep, original_answer = store.put, asyncio.sleep, store.answer_approval
+    retry_started, release_retry = asyncio.Event(), asyncio.Event()
+    answer_started, release_answer = asyncio.Event(), asyncio.Event()
+    put_calls = []
+
+    async def fail_first_put(*args, **kwargs):
+        put_calls.append((paused.ownership_lost, kwargs["status"]))
+        if len(put_calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return await original_put(*args, **kwargs)
+
+    async def hold_retry(delay, *args, **kwargs):
+        if asyncio.current_task() is snapshot:
+            retry_started.set()
+            await release_retry.wait()
+        else:
+            return await original_sleep(delay, *args, **kwargs)
+
+    async def hold_answer(*args, **kwargs):
+        answer_started.set()
+        await release_answer.wait()
+        return await original_answer(*args, **kwargs)
+
+    store.put = fail_first_put
+    store.answer_approval = hold_answer
+    monkeypatch.setattr(asyncio, "sleep", hold_retry)
+    snapshot = asyncio.create_task(manager.persist_metadata(paused.run_id))
+    answered = None
+    try:
+        await asyncio.wait_for(retry_started.wait(), 10)
+        answered = asyncio.create_task(manager.mark_approval_answered("thread"))
+        await asyncio.wait_for(answer_started.wait(), 10)
+        run_lease_clock.current += timedelta(seconds=31)
+        manager._arm_lease_deadline(paused)
+        await asyncio.wait_for(paused.abort_event.wait(), 1)
+        assert paused.ownership_lost is True
+        release_answer.set()
+        answer = await asyncio.wait_for(answered, 10)
+        assert answer is not None
+        assert (await store.get(paused.run_id))["status"] == "success"
+        release_retry.set()
+        persisted = await asyncio.wait_for(snapshot, 10)
+        assert put_calls == [(False, "waiting_for_input")]
+        assert persisted is False
+        stored = await store.get(paused.run_id)
+        assert stored["status"] == "success"
+        assert stored["updated_at"] == answer.answered_updated_at
+    finally:
+        release_retry.set()
+        release_answer.set()
+        await finish(snapshot, *([answered] if answered is not None else []))
+        manager._clear_lease_deadline(paused.run_id)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer_succeeds", [False, True])
+async def test_sqlite_persist_current_status_cannot_promote_provisional_answer_proof(sqlite_run_store, answer_succeeds):
+    store = sqlite_run_store
+    manager = manager_for(store)
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": {"request_id": "approval-1"}, "retained": True})
+    paused.terminal_commit_pending = True
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input, persist=False)
+    assert paused.run_id in manager._lease_deadlines
+
+    original_finalize = store.finalize_if_not_cancelled
+    original_answer = store.answer_approval
+    original_renew = store.renew_lease
+    pause_committed, release_pause_ack = asyncio.Event(), asyncio.Event()
+    answer_started, release_answer = asyncio.Event(), asyncio.Event()
+    renewal_rejected = asyncio.Event()
+
+    async def commit_pause_then_hold_ack(*args, **kwargs):
+        result = await original_finalize(*args, **kwargs)
+        pause_committed.set()
+        await release_pause_ack.wait()
+        return result
+
+    async def hold_answer(run_id, **kwargs):
+        answer_started.set()
+        await release_answer.wait()
+        if not answer_succeeds:
+            return False
+        return await original_answer(run_id, **kwargs)
+
+    async def observe_rejected_renewal(*args, **kwargs):
+        result = await original_renew(*args, **kwargs)
+        renewal_rejected.set()
+        return result
+
+    store.finalize_if_not_cancelled = commit_pause_then_hold_ack
+    store.answer_approval = hold_answer
+    store.renew_lease = observe_rejected_renewal
+
+    worker_commit = asyncio.create_task(manager.set_status_if_not_cancelled(paused.run_id, RunStatus.waiting_for_input))
+    answered = None
+    renewal = None
+    try:
+        await asyncio.wait_for(pause_committed.wait(), 10)
+        assert (await store.get(paused.run_id))["status"] == "waiting_for_input"
+
+        answered = asyncio.create_task(manager.mark_approval_answered("thread"))
+        await asyncio.wait_for(answer_started.wait(), 10)
+
+        release_pause_ack.set()
+        await asyncio.wait_for(worker_commit, 1)
+
+        assert paused.terminal_commit_proof is not None
+        assert paused.terminal_commit_proof.status == RunStatus.success
+        assert paused.provisional_terminal_revision == paused.terminal_status_revision
+        assert not paused.terminal_status_persisted
+        assert paused.terminal_commit_pending is True
+        assert paused.run_id in manager._lease_deadlines
+
+        # Worker fallback must not promote the in-flight provisional answer proof.
+        assert await manager.persist_current_status(paused.run_id) is False
+        await manager.set_status(paused.run_id, RunStatus.success)
+        assert not paused.terminal_status_persisted
+        assert paused.provisional_terminal_revision == paused.terminal_status_revision
+        assert paused.terminal_commit_pending is True
+        assert paused.run_id in manager._lease_deadlines
+        assert not manager._lease_deadlines[paused.run_id].cancelled()
+        assert not paused.ownership_lost
+        assert (await store.get(paused.run_id))["status"] == "waiting_for_input"
+
+        renewal = asyncio.create_task(manager._renew_leases())
+        await asyncio.wait_for(renewal_rejected.wait(), 10)
+        assert not renewal.done()
+        assert paused.run_id in manager._lease_deadlines
+        assert not manager._lease_deadlines[paused.run_id].cancelled()
+        assert not paused.ownership_lost
+        assert (await store.get(paused.run_id))["status"] == "waiting_for_input"
+
+        release_answer.set()
+        answer, _ = await asyncio.wait_for(asyncio.gather(answered, renewal), 1)
+        if answer_succeeds:
+            assert answer is not None
+            assert not paused.ownership_lost
+            assert paused.terminal_status_persisted is True
+            assert paused.provisional_terminal_revision is None
+            assert paused.terminal_commit_pending is False
+            assert paused.run_id not in manager._lease_deadlines
+            assert (await store.get(paused.run_id))["status"] == "success"
+            assert await manager.restore_approval_answer(answer) is True
+        else:
+            assert answer is None
+        assert paused.status == RunStatus.waiting_for_input
+        assert paused.terminal_commit_proof is not None
+        assert paused.terminal_commit_proof.status == RunStatus.waiting_for_input
+        assert paused.terminal_status_persisted is True
+        assert paused.provisional_terminal_revision is None
+        assert paused.terminal_commit_pending is False
+        assert paused.run_id not in manager._lease_deadlines
+        assert manager._terminal_attempts == {}
+        renewal_rejected.clear()
+        await manager._renew_leases()
+        assert not renewal_rejected.is_set()
+        assert paused.ownership_lost is False
+        assert (await store.get(paused.run_id))["status"] == "waiting_for_input"
+    finally:
+        release_pause_ack.set()
+        release_answer.set()
+        await finish(worker_commit, *([t for t in (answered, renewal) if t is not None]))
+        manager._clear_lease_deadline(paused.run_id)
