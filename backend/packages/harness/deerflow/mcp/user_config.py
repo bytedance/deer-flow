@@ -23,6 +23,7 @@ class McpDiscoveryStatus(TypedDict, total=False):
     complete: bool
     personal_servers: tuple[str, ...]
     selected_deployment: frozenset[str]
+    selected_installations: frozenset[tuple[str, str]]
     deployment_revision: str
     deployment_retry_attempted: bool
     stdio_bindings: tuple[ServerBinding, ...]
@@ -103,6 +104,20 @@ class McpSelection:
             return None
         return frozenset(self.deployment.mcp_servers.keys() & self._selected_names)
 
+    def record_deployment(self, status: McpDiscoveryStatus, *, personal_loaded: bool = True) -> None:
+        """Keep the last explicit selection across waits in one assembly."""
+        if (names := self.deployment_names) is None:
+            return
+        from deerflow.capabilities.runtime import installation_id
+
+        # Names can outlive an installation ID change. An unreadable personal
+        # file cannot clear a known conflict, even under another server name.
+        current = frozenset((name, installation_id(name, self.deployment.mcp_servers[name].model_dump())) for name in names)
+        if not personal_loaded and "selected_installations" in status:
+            current &= status["selected_installations"]
+        status["selected_installations"] = current
+        status["selected_deployment"] = frozenset(name for name, _ in current)
+
     @cached_property
     def selected_personal(self) -> ExtensionsConfig:
         selected = self._selected_names
@@ -115,8 +130,8 @@ class McpSelection:
         # Re-resolve IDs so a previously excluded entry can create ambiguity.
         # Runtime names include a digest of the complete connection definition.
         updated = replace(self, personal=current)
-        if status is not None and updated.deployment_names is not None:
-            status["selected_deployment"] = updated.deployment_names
+        if status is not None:
+            updated.record_deployment(status)
         if tuple(self.selected_personal.mcp_servers) != tuple(updated.selected_personal.mcp_servers):
             return None
         return updated.selected_personal

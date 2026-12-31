@@ -192,7 +192,7 @@ class _CachedAgent:
     deployment_revision: str | None = None
     stdio_bindings: tuple[ServerBinding, ...] = field(default=(), repr=False)
 
-    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
+    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None, status: McpDiscoveryStatus | None = None) -> bool:
         if self.personal_servers is None:
             return True
         if plugins == []:
@@ -207,6 +207,9 @@ class _CachedAgent:
             from deerflow.tools.sync import make_sync_tool_wrapper
 
             selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
+            if status is not None:
+                # A rebuild may lose access to the personal file after this read.
+                selection.record_deployment(status)
             if deployment_catalog_revision(selection.deployment, owner, selection.deployment_names) != self.deployment_revision:
                 return False
             config = selection.selected_personal
@@ -450,7 +453,8 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins):
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
+        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins, mcp_discovery_status):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -537,7 +541,6 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
-        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,

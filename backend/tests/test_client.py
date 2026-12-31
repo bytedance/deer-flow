@@ -1644,7 +1644,7 @@ class TestClientMcpSelection:
         assert discovery_session.listed == ([shared["url"], notes["url"]] if scope == "after-discovery" else [notes["url"]])
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("scenario", ["valid", "invalid", "during-personal", "during-user-stdio"])
+    @pytest.mark.parametrize("scenario", ["valid", "invalid", "during-personal", "during-user-stdio", "disabled-invalid", "disabled-reset"])
     def test_personal_stdio_binding_with_deployment_lifecycle(self, offline_client, discovery_session, monkeypatch, scenario):
         from _agent_e2e_helpers import build_single_tool_call_model
         from langchain_mcp_adapters import sessions
@@ -1668,6 +1668,17 @@ class TestClientMcpSelection:
         if scenario == "during-user-stdio":
             config["mcpServers"]["work"] = {"type": "stdio", "command": "work", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}}
         deployment.write_text(json.dumps(config), encoding="utf-8", newline="\n")
+
+        if scenario.startswith("disabled-"):
+            from deerflow.mcp import cache
+
+            assert cache.get_cached_mcp_tools()
+            config["mcpServers"]["other"]["enabled"] = False
+            if scenario == "disabled-invalid":
+                config["mcpLifecycle"]["version"] = 2
+            else:
+                cache._cache_reset_marker_path(deployment).write_text('{"generation":"peer"}', encoding="utf-8", newline="\n")
+            deployment.write_text(json.dumps(config), encoding="utf-8", newline="\n")
 
         if scenario.startswith("during-"):
             connect = sessions.stdio_client
@@ -1699,6 +1710,42 @@ class TestClientMcpSelection:
         current = turn(client)
         assert (current is original) == (version == 1)
         assert turn(client) is current
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("scenario", ["personal-only", "mixed", "explicit", "user-stdio"])
+    def test_unreadable_deployment_during_discovery(self, offline_client, catalog_turn, discovery_session, monkeypatch, scenario):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, deployment = offline_client
+        turn, personal = catalog_turn
+        notes = {"type": "sse", "url": "https://notes.example", "personal_public_network": True, "capability": {"id": "mine"}}
+        personal.write_text(json.dumps({"mcpServers": {"notes": notes}}), encoding="utf-8", newline="\n")
+        chosen = personal_server_name("alice", "notes", notes) + "_search", notes["url"]
+        if scenario == "explicit":
+            client._agent_name = "researcher"
+            monkeypatch.setattr("deerflow.client.load_agent_definition", lambda *args, **kwargs: AgentDefinition(AgentConfig(name="researcher", mcp_plugins=["mine"])))
+        if scenario in {"mixed", "user-stdio"}:
+            shared = {"type": "sse", "url": "https://shared.example"}
+            work = {"type": "stdio", "command": "work", "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}}
+            deployment.write_text(json.dumps({"mcpServers": {"personal_shared": shared, "personal_work": work}}), encoding="utf-8", newline="\n")
+        transport = "stdio_client" if scenario == "user-stdio" else "sse_client"
+        connect = getattr(sessions, transport)
+
+        def interrupt(target, *args, **kwargs):
+            if scenario == "user-stdio" or target == notes["url"]:
+                deployment.write_text("{", encoding="utf-8", newline="\n")
+            return connect(target, *args, **kwargs)
+
+        with patch.object(sessions, transport, interrupt):
+            assert turn(None if scenario == "explicit" else chosen) is None
+        assert deployment.read_text(encoding="utf-8") == "{"
+        assert notes["url"] in discovery_session.listed
+        assert discovery_session.stdio_tokens == (["fixture-alice"] if scenario == "user-stdio" else [])
+        deployment.write_text("{}", encoding="utf-8", newline="\n")
+        recovered = turn(chosen)
+        assert recovered is not None and turn(chosen) is recovered
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("report_status", [True, False], ids=["embedded", "gateway"])
@@ -1966,6 +2013,103 @@ class TestClientMcpSelection:
         assert discovery_session.stdio_tokens == expected + ([None] if reinstall else [])
         assert {tool.name for tool in tools} & {name, "shared_search", "work_search"} == {name, "shared_search"}
         assert status["complete"]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("during", ["refresh", "graph-check"])
+    def test_graph_rebuild_preserves_known_installation_conflicts(self, offline_client, catalog_turn, discovery_session, monkeypatch, during):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp import user_tools
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_definition", lambda *args, **kwargs: AgentDefinition(AgentConfig(name="researcher", mcp_plugins=["shared", "second"])))
+        turn, path = catalog_turn
+        shared = {"type": "sse", "url": "https://first.example", "capability": {"id": "shared"}}
+        second = {"type": "stdio", "command": "second", "capability": {"id": "second"}, "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}}
+        servers = {"personal_shared": shared, "personal_second": second}
+        deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        duplicate = {**shared, "enabled": False, "capability": {"id": "second"}}
+        path.write_text(json.dumps({"mcpServers": {"duplicate": duplicate}}), encoding="utf-8", newline="\n")
+        assert turn(("personal_shared_search", shared["url"])) is not None
+        shared["url"] = "https://moved.example"
+        deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        load = user_tools.load_user_mcp_config
+        connect = sessions.sse_client
+
+        def interrupt_after_read(owner):
+            snapshot = load(owner)
+            if during == "graph-check":
+                path.write_text("{", encoding="utf-8", newline="\n")
+            return snapshot
+
+        def interrupt_during_refresh(url, *args, **kwargs):
+            if during == "refresh":
+                path.write_text("{", encoding="utf-8", newline="\n")
+            return connect(url, *args, **kwargs)
+
+        with patch.object(user_tools, "load_user_mcp_config", interrupt_after_read), patch.object(sessions, "sse_client", interrupt_during_refresh):
+            assert turn(("personal_shared_search", shared["url"])) is None
+        assert path.read_text(encoding="utf-8") == "{"
+        assert not discovery_session.stdio_tokens
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("retry", ["move", "failure", "mapped", "remap"])
+    def test_shared_retry_preserves_known_personal_id_conflict(self, offline_client, discovery_session, retry):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp import cache
+        from deerflow.mcp.user_config import user_mcp_config_path
+        from deerflow.tools.tools import get_available_tools
+
+        client, deployment = offline_client
+        shared = {"type": "sse", "url": "https://first.example", "capability": {"id": "shared"}}
+        second = {"type": "stdio", "command": "second", "capability": {"id": "second"}}
+        if retry in {"mapped", "remap"}:
+            second["user_auth"] = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}
+        servers = {"shared": shared, "second": second}
+        if retry == "remap":
+            servers["allowed"] = {**second, "capability": {"id": "allowed"}}
+        deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        duplicate = {**shared, "enabled": False, "capability": {"id": "second"}}
+        path = user_mcp_config_path("alice")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": {"duplicate": duplicate}}), encoding="utf-8", newline="\n")
+        if retry == "failure":
+            with patch.object(sessions, "sse_client", side_effect=OSError("offline")) as failed:
+                assert cache.get_cached_mcp_tools()
+            failed.assert_called_once()
+
+        discover = cache.get_cached_mcp_tools
+        connect = sessions.sse_client
+
+        def move_after_read():
+            prior = discover()
+            if retry != "failure":
+                shared["url"] = "https://moved.example"
+                deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            return prior
+
+        def interrupt(url, *args, **kwargs):
+            if url == "https://moved.example" or retry == "failure":
+                path.write_text("{", encoding="utf-8", newline="\n")
+                if retry == "remap":
+                    # A known ambiguous ID moves to a previously eligible name.
+                    servers["allowed"] = servers.pop("second")
+                    deployment.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            return connect(url, *args, **kwargs)
+
+        status = {"complete": True}
+        plugins = ["shared", "second", "allowed"] if retry == "remap" else ["shared", "second"]
+        with patch.object(cache, "get_cached_mcp_tools", side_effect=move_after_read), patch.object(sessions, "sse_client", interrupt):
+            tools = get_available_tools(app_config=client._app_config, mcp_user_id="alice", mcp_plugins=plugins, mcp_discovery_status=status)
+        assert path.read_text(encoding="utf-8") == "{"
+        assert discovery_session.listed.count(shared["url"]) == 1
+        assert discovery_session.stdio_tokens == ([] if retry in {"mapped", "remap"} else [None])
+        # A second deployment edit interrupts the shared retry.
+        expected = set() if retry == "remap" else {"shared_search"}
+        assert {tool.name for tool in tools} & {"shared_search", "second_search", "allowed_search"} == expected
+        assert not status["complete"]
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("during", ["personal", "user-stdio"])
@@ -2736,25 +2880,75 @@ class TestClientMcpSelection:
         assert status["complete"] is True
 
     @pytest.mark.no_auto_user
+    def test_selected_retry_does_not_publish_a_retired_server_as_failed(self, offline_client, discovery_session):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.session_pool import reset_session_pool
+        from deerflow.tools.tools import get_available_tools
+
+        client, deployment = offline_client
+        work = {"type": "stdio", "command": "fixture"}
+        retry = {"type": "sse", "url": "https://retry.example", "capability": {"id": "retry"}}
+        healthy = {"type": "sse", "url": "https://healthy.example"}
+        deployment.write_text(json.dumps({"mcpServers": {"work": work, "retry": retry, "healthy": healthy}}), encoding="utf-8", newline="\n")
+        connect = sessions.sse_client
+
+        def unavailable(url, *args, **kwargs):
+            if url == retry["url"]:
+                raise OSError("offline")
+            return connect(url, *args, **kwargs)
+
+        def catalog(**options):
+            tools = get_available_tools(app_config=client._app_config, mcp_user_id=None, **options)
+            return {tool.name for tool in tools} & {"work_search", "retry_search", "healthy_search"}
+
+        with patch.object(sessions, "sse_client", unavailable):
+            assert catalog() == {"work_search", "healthy_search"}
+        retired = reset_session_pool()
+        assert retired is not None
+        retired.close_all_sync()
+        status = {"complete": True}
+        assert catalog(mcp_plugins=["retry"], mcp_discovery_status=status) == {"retry_search"}
+        assert status["complete"] and discovery_session.listed.count(None) == 1
+        # Gateway assembly doesn't retry discovery failures. An unselected
+        # stale binding must remain eligible for normal discovery.
+        assert catalog() == {"work_search", "retry_search", "healthy_search"}
+        assert discovery_session.listed.count(None) == 2
+        assert discovery_session.listed.count(healthy["url"]) == discovery_session.listed.count(retry["url"]) == 1
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("pool_only", [False, True], ids=["cache-and-pool", "pool-only"])
     @pytest.mark.parametrize("mapped", [False, True], ids=["shared", "user-stdio"])
-    def test_cached_graph_rechecks_stdio_binding_after_local_pool_reset(self, offline_client, discovery_session, monkeypatch, mapped):
+    def test_cached_graph_rechecks_stdio_binding_after_local_pool_reset(self, offline_client, discovery_session, monkeypatch, mapped, pool_only):
         from _agent_e2e_helpers import build_single_tool_call_model
 
         from deerflow.mcp.cache import reset_mcp_tools_cache
+        from deerflow.mcp.session_pool import reset_session_pool
 
         client, path = offline_client
         work = {"type": "stdio", "command": "fixture"}
         if mapped:
             work["user_auth"] = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}
-        path.write_text(json.dumps({"mcpServers": {"work": work}}), encoding="utf-8", newline="\n")
+        other = {"type": "sse", "url": "https://other.example"}
+        path.write_text(json.dumps({"mcpServers": {"work": work, "other": other}}), encoding="utf-8", newline="\n")
         monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
         client.chat("search", user_id="alice")
         original = client._agent
         assert original is not None
-        reset_mcp_tools_cache()
+        if pool_only:
+            retired = reset_session_pool()
+            assert retired is not None
+            retired.close_all_sync()
+        else:
+            reset_mcp_tools_cache()
         client.chat("search", user_id="alice")
         assert discovery_session.calls == [("search", "fixture-alice" if mapped else None)] * 2
         assert client._agent is not None and client._agent is not original
+        refreshed = client._agent
+        client.chat("search", user_id="alice")
+        assert client._agent is refreshed
+        assert discovery_session.listed.count(None) == 2
+        assert discovery_session.listed.count(other["url"]) == (1 if pool_only else 2)
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("timing", ["between_turns", "after_discovery", "during_refresh", "failed_refresh"])

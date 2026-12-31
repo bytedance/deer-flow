@@ -166,7 +166,9 @@ class _PublishedTools(list[BaseTool]):
             # The ledger can become unreadable after discovery, before selection.
             logger.warning("Cannot verify published MCP tools because mcpLifecycle is invalid")
             return set()
-        return {name for name in names if self._generations.get(name) == generations.get(name) and self._servers.get(name) == self._revision(config, name)}
+        # The pool can be reset independently of both the file and the cache.
+        live = names - stale_stdio_servers(self.bindings)
+        return {name for name in live if self._generations.get(name) == generations.get(name) and self._servers.get(name) == self._revision(config, name)}
 
 
 _mcp_tools_cache: list[BaseTool] | None = None
@@ -1281,10 +1283,12 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
                     retired_pool = _apply_mcp_reconciliation_locked(plan)
             else:
                 _server_tool_cache = pending_entries
-                if retry is None and retry_selection is not None and any(name not in pending and name not in candidate_groups for name in enabled_names):
-                    # A scoped refresh can skip other changed servers. Keep
-                    # validated entries for this reader without publishing an
-                    # incomplete selection as the shared catalog.
+                if retry_selection is not None and any(name not in pending and name not in candidate_groups and name not in failures for name in enabled_names):
+                    # A scoped retry can skip a retired binding. It was never
+                    # attempted, so keep the usable entries but let the next
+                    # caller discover it, including callers that don't retry.
+                    if retry is not None:
+                        _invalidate_published_tools_locked()
                     return []
                 published = _PublishedTools(loaded_tools, loaded_config, candidate_groups)
                 untried = {name: token for name, token in failures.items() if name not in pending}
@@ -1415,6 +1419,10 @@ def _retained_tools(config: "ExtensionsConfig") -> list[BaseTool]:
         return _PublishedTools(_flatten_server_tool_groups(groups.keys(), groups), config, groups)
 
 
+class McpDeploymentReadError(RuntimeError):
+    """The deployment could not be verified after a discovery wait."""
+
+
 def _read_assembly_config() -> "ExtensionsConfig":
     """Recheck the deployment without exposing resolved values on a failed reload."""
     from deerflow.config.extensions_config import ExtensionsConfig
@@ -1422,7 +1430,7 @@ def _read_assembly_config() -> "ExtensionsConfig":
     try:
         return ExtensionsConfig.from_file()
     except Exception:
-        raise RuntimeError("Could not verify MCP deployment during assembly") from None
+        raise McpDeploymentReadError("Could not verify MCP deployment during assembly") from None
 
 
 def get_deployment_catalog(
@@ -1467,6 +1475,11 @@ def get_deployment_catalog(
     # An ordinary failure retry can discard a publication on an edit. Check
     # successful servers first and claim the refresh only after waiting.
     if refresh_selection(config):
+        # A pool-only reset leaves no file change to invalidate the cache hit.
+        # Keep per-server entries for reuse and never evict a newer publication.
+        with _init_condition:
+            if published is _mcp_tools_cache and stale_stdio_servers(published.bindings):
+                _invalidate_published_tools_locked()
         tools = _get_cached_mcp_tools(retry_selection=lambda current: published.claim_refresh(refresh_selection(current)))
     elif failures:
         selected = retry_selection(config)
@@ -1554,7 +1567,8 @@ def select_deployment_tools(
     if discovery_status is not None:
         discovery_status["stdio_bindings"] = discovery_status.get("stdio_bindings", ()) + tuple(binding for binding in tools.bindings if binding.server_name in ready)
     complete = ready == expected
-    if retry_missing and expected - ready - tools.failures.keys():
+    missing = expected - ready - tools.failures.keys()
+    if missing and (retry_missing or missing.intersection(stale_stdio_servers(tools.bindings))):
         with _init_condition:
             if tools is _mcp_tools_cache:
                 _invalidate_published_tools_locked()

@@ -171,7 +171,8 @@ personal discovery and after per-user stdio discovery, even when only the
 personal file changed. A duplicate found before per-user discovery prevents
 the affected process from starting. A duplicate found during discovery
 excludes the ambiguous tool from that turn. If the personal file cannot be
-read again, the selection cannot expand and the graph stays uncached.
+read again, the selection cannot expand, even across a shared discovery
+retry, and the graph stays uncached.
 Editing an excluded connection leaves discovery and reuse unaffected
 unless it changes the selection.
 
@@ -188,8 +189,11 @@ pool with the deployment generation. Reinstalling a server in another worker
 therefore replaces its old session even if the shared tools are unchanged.
 Only the caller's credential mapping affects that check. Both callers check
 stdio bindings before returning tools. The client checks again before graph
-reuse. A local pool reset can retire a shared, per-user or personal
-connection without changing any settings.
+reuse. After a local pool reset, the client rediscovers selected shared
+stdio tools on the next turn even when the file is unchanged. Healthy
+HTTP and SSE tools remain reusable. When the last deployment server is
+already disabled, the client and Gateway retire stale deployment state
+before acquiring personal stdio bindings.
 
 If a shared server's configuration or stdio generation changes between
 successful discovery and graph assembly, the client tries once to rediscover
@@ -208,6 +212,12 @@ An unselected failure does not prevent graph reuse. An invalid deployment
 `mcpLifecycle` record leaves independently verified personal tools available.
 If the agent also selected deployment servers, the client omits the
 unverified deployment tools and leaves the graph uncached.
+
+If the deployment file becomes unreadable while discovering personal or
+per-user tools, the client and Gateway omit deployment tools for that turn.
+Without an explicit plugin filter, independently verified personal tools
+remain available. Explicit installation IDs require both files to verify
+uniqueness. The client leaves the graph uncached in either case.
 
 Selected personal connection changes and retries after incomplete
 discovery take effect on the next turn. A successful empty tool list
