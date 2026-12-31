@@ -77,7 +77,7 @@ from deerflow.sandbox.ownership import (
     resolve_ownership_config,
 )
 from deerflow.sandbox.sandbox import Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
+from deerflow.sandbox.sandbox_provider import SandboxProvider, _sandbox_config_already_validated_for, host_owns_sandbox_shutdown
 
 from .capacity import (
     CapacityBackendError,
@@ -414,7 +414,11 @@ class E2BSandboxProvider(SandboxProvider):
         app_config = get_app_config()
         sandbox_config = app_config.sandbox
         unknown_keys = sorted(set(getattr(sandbox_config, "model_extra", None) or {}) - E2B_EXTRA_CONFIG_KEYS)
-        if unknown_keys:
+        # Unified startup validation already warned on top-level unknown keys,
+        # including during an in-flight unbound cold start. Suppress only for
+        # the exact validated startup config or its construction snapshot, so a
+        # different hot-reloaded sandbox.* config still reports unknown keys.
+        if unknown_keys and not _sandbox_config_already_validated_for("e2b", sandbox_config):
             logger.warning(
                 "E2BSandboxProvider: unknown sandbox config fields: %s",
                 ", ".join(unknown_keys),

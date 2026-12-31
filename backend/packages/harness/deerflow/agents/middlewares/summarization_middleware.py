@@ -26,12 +26,13 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.context_window import user_request_indices
-from deerflow.agents.middlewares.durable_context_middleware import durable_context_history_to_keep, durable_context_messages_to_rescue, is_durable_context_data
+from deerflow.agents.middlewares.durable_context_middleware import durable_context_compaction_rescue, durable_context_history_to_keep, is_durable_context_data
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
+from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP, MIN_USABLE_INPUT_BUDGET, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -122,6 +123,22 @@ def _summary_message(message: AnyMessage) -> AnyMessage:
         content.append({"type": "text", "text": text} if text is not None else block)
         changed = changed or text is not None
     return message.model_copy(update={"content": content}) if changed else message
+
+
+def _summary_tool_result(message: ToolMessage, *, redact: bool = False) -> ToolMessage:
+    """Project a tool result for compaction without touching stored messages.
+
+    SDK tools and LangChain `@tool` calls can return text-only content block
+    lists, including plain string items. Flatten those on a request-local copy
+    so the shared string projection preserves execution status alongside the
+    original text and any approval notice; document blocks and mixed media keep
+    their existing rendering path. ``redact`` follows the current PII policy so
+    approval edits stay hidden when filtering is enabled.
+    """
+    content = message.content
+    if isinstance(content, list) and content and all(isinstance(block, str) or (isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)) for block in content):
+        message = message.model_copy(update={"content": str(message.text)})
+    return tool_result_for_model(message, redact=redact)
 
 
 class _ReusedSummary(str):
@@ -445,10 +462,17 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         return stripped or None
 
     def _summary_source_text(self, messages: list[AnyMessage]) -> str:
+        # Project tool results onto their request-local model view before rendering so
+        # a failed tool call and a successful read of the same diagnostic text produce
+        # distinct summary inputs. The view is a copy; stored checkpoint messages and
+        # their raw text stay untouched.
+        pii_redaction = getattr(self._app_config, "pii_redaction", None)
+        redact = bool(pii_redaction and getattr(pii_redaction, "enabled", False))
+        projected = [_summary_tool_result(message, redact=redact) if isinstance(message, ToolMessage) else message for message in messages]
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
-        return redact_text(get_buffer_string([_summary_message(message) for message in messages]), getattr(self._app_config, "pii_redaction", None))
+        return redact_text(get_buffer_string([_summary_message(message) for message in projected]), pii_redaction)
 
     def _summarize_with(self, messages_to_summarize: list[AnyMessage], previous_summary: str | None = None, *, runtime: Runtime | None = None) -> str | None:
         """Fold every selected source fragment before committing any removal.
@@ -1240,24 +1264,25 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         Durable-context data messages ride along the same way. They are the
         persisted summary/ledger/registry view, and compressing them would make
         the next request silently lose it — the block is append-only history, so
-        there is no later re-render to fall back on. Only the reconstructable
-        tail is rescued (the last full refresh plus the updates after it);
-        blocks a later refresh supersedes compress with the history.
+        there is no later re-render to fall back on. Keep the last full
+        refresh and the updates still needed to reconstruct that view.
 
         Rescuing the whole partition is legitimate: ``_prepare_compaction``
         skips compaction when there is no history left to summarize.
         """
-        rescued_durable = set(map(id, durable_context_messages_to_rescue(messages_to_summarize, later=preserved_messages)))
+        required_context = [msg for msg in messages_to_summarize if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or msg.id in current_request_ids]
+        required_ids = set(map(id, required_context))
+        rescued_durable = set(map(id, durable_context_compaction_rescue(messages_to_summarize, later=preserved_messages, boundaries=required_context)))
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
-            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or msg.id in current_request_ids or id(msg) in rescued_durable:
+            if id(msg) in required_ids or id(msg) in rescued_durable:
                 rescued.append(msg)
             elif not is_durable_context_data(msg):
                 remaining.append(msg)
             # Superseded durable projections are framework-owned renderings, not
             # conversation sources. Drop them instead of letting the summary model
-            # preserve information that the latest refresh retired.
+            # preserve information that a later block retired.
         return remaining, durable_context_history_to_keep(rescued + preserved_messages)
 
     def _fire_hooks(
