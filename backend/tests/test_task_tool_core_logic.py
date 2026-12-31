@@ -4422,24 +4422,16 @@ def _preflight(**overrides):
     return task_tool_module._preflight_delegation_checks(**kwargs)
 
 
-@pytest.mark.parametrize("missing", [False, True])
-def test_invalid_context_mode_precedes_config_resolution(tmp_path, monkeypatch, missing):
-    from deerflow.config.app_config import reset_app_config
-
-    if missing:
-        monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing.yaml"))
-        reset_app_config()
+def test_preflight_resolves_catalog_after_guards(monkeypatch):
     get_names = MagicMock(return_value=["general-purpose"])
-    get_config = MagicMock()
     monkeypatch.setattr(task_tool_module, "get_available_subagent_names", get_names)
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", get_config)
 
-    result = _run_task_tool(runtime=_make_runtime(), prompt="lookup", subagent_type="general-purpose", tool_call_id="bad-mode", context_mode="thread")
+    result = _run_task_tool(runtime=_make_runtime(app_config=SimpleNamespace(custom_agents={})), prompt="lookup", subagent_type="general-purpose", tool_call_id="bad-mode", context_mode="thread")
+
     message = _task_tool_message(result)
     assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
     assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == "Unknown context_mode 'thread'. Use isolated or snapshot."
     get_names.assert_not_called()
-    get_config.assert_not_called()
 
 
 def test_preflight_returns_the_resolved_config_on_success(monkeypatch):
@@ -4451,6 +4443,36 @@ def test_preflight_returns_the_resolved_config_on_success(monkeypatch):
 
     assert error is None
     assert config is resolved
+
+
+def test_preflight_rejects_unknown_context_mode(tmp_path, monkeypatch):
+    from deerflow.config import app_config
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    # A direct caller can bypass schema validation. Neither a missing host
+    # config nor a pending child receipt should hide the original input error.
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing.yaml"))
+    monkeypatch.setattr(app_config, "_app_config", None)
+    monkeypatch.setattr(app_config, "_app_config_source", None)
+    get_config = MagicMock()
+    get_names = MagicMock()
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", get_config)
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", get_names)
+    runtime = _make_runtime()
+    control = RunInputControl(RunInputs(MemoryRunStore(), "run", "owner", "worker"), agent_runs=None, thread_id=runtime.context["thread_id"], checkpointer=None)
+    runtime.context[INPUT_CONTEXT_KEY] = control
+    pending = control.child("bad-mode")
+
+    result = _run_task_tool(runtime=runtime, prompt="lookup", subagent_type="general-purpose", tool_call_id="bad-mode", context_mode="thread")
+
+    message = _task_tool_message(result)
+    assert message.id == pending.result_id
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == "Unknown context_mode 'thread'. Use isolated or snapshot."
+    get_config.assert_not_called()
+    get_names.assert_not_called()
 
 
 def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):

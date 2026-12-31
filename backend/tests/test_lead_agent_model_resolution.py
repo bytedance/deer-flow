@@ -175,7 +175,14 @@ def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reade
 
 
 @pytest.fixture
-def standalone_mcp_config():
+def standalone_mcp_config(monkeypatch):
+    from deerflow.config import app_config as config_module
+
+    # These tests swap process defaults to exercise unbound SDK calls. Restore
+    # the previous cache and any explicit file pin, even on a failed assertion.
+    for attr in ("_app_config", "_app_config_path", "_app_config_mtime", "_app_config_signature", "_app_config_is_custom", "_app_config_source", "_app_config_extensions_source"):
+        monkeypatch.setattr(config_module, attr, getattr(config_module, attr))
+
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
     app_config.tool_search.enabled = False
     app_config.title.enabled = False
