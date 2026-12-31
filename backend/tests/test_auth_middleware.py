@@ -33,6 +33,8 @@ def _default_route_authorization_config(monkeypatch):
         "/api/v1/auth/register",
         "/api/v1/auth/logout",
         "/api/v1/auth/setup-status",
+        "/.well-known/agent-card.json",
+        "/api/a2a/.well-known/agent-card.json",
     ],
 )
 def test_public_paths(path: str):
@@ -54,6 +56,7 @@ def test_public_paths(path: str):
         "/api/channels/providers",
         "/api/channels/slack/connect",
         "/api/runs/stream",
+        "/api/a2a",
         "/api/threads/123/runs",
         "/api/v1/auth/me",
         "/api/v1/auth/change-password",
