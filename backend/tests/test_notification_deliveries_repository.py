@@ -7,10 +7,12 @@ claims and sends. Execution status and delivery status stay independent.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from app.scheduler.notification_delivery import NotificationDeliveryWorker
 from deerflow.persistence.notification_deliveries import NotificationDeliveryRepository, NotificationDeliveryRow
 from deerflow.persistence.notification_deliveries.sql import (
     _CHANNEL_PARK_MAX_AGE,
@@ -118,27 +120,21 @@ class TestNotificationDeliveryRepository:
         assert len(claimed) == 2
 
     @pytest.mark.anyio
-    async def test_claim_excludes_rows_already_claimed_by_another_worker(self, repo):
-        """The claim result set must be exactly the rows THIS transaction
-        flipped. Replay the multi-worker race deterministically: right after
-        this worker's due-id SELECT, a rival worker commits a claim on one of
-        the same rows; the stale id must not come back in the result set,
-        otherwise multi-instance deployments double-send
-        (``scheduler.multi_instance`` is a supported mode)."""
-        from sqlalchemy import select
-
-        await repo.enqueue(**_enqueue_kwargs(task_run_id="run-mine"))
-        await repo.enqueue(**_enqueue_kwargs(task_run_id="run-stolen", target="bob"))
+    @pytest.mark.parametrize("rival_action", ["claim", "retry", "park"])
+    async def test_claim_excludes_rows_claimed_or_rescheduled_by_another_worker(self, repo, rival_action):
+        """A rival can claim and even reschedule a row between our SELECT and UPDATE."""
+        now = datetime.now(UTC)
+        first = await repo.enqueue(**_enqueue_kwargs(task_run_id="run-first", available_at=now - timedelta(seconds=1)))
+        other = await repo.enqueue(**_enqueue_kwargs(task_run_id="run-other", available_at=now))
 
         real_factory = repo.session_factory
+        rival_row = None
 
-        async def _rival_steals_one():
-            async with real_factory() as session:
-                row = (await session.execute(select(NotificationDeliveryRow).where(NotificationDeliveryRow.status == "pending").order_by(NotificationDeliveryRow.created_at, NotificationDeliveryRow.id).limit(1))).scalars().one()
-                row.status = "sending"
-                await session.commit()
-
-        fired = {"done": False}
+        async def _run_rival():
+            nonlocal rival_row
+            (rival_row,) = await repo.claim_due_deliveries(now=now, limit=1)
+            if rival_action != "claim":
+                rival_row = await repo.mark_failed(rival_row["id"], claim_token=rival_row["claim_token"], count_attempt=rival_action == "retry")
 
         class _InterceptSession:
             """Fires the rival claim right after the first SELECT of the
@@ -156,21 +152,24 @@ class TestNotificationDeliveryRepository:
 
             async def execute(self, stmt, *args, **kwargs):
                 result = await self._session.execute(stmt, *args, **kwargs)
-                if not fired["done"] and getattr(stmt, "is_select", False):
-                    fired["done"] = True
-                    await _rival_steals_one()
+                if rival_row is None and getattr(stmt, "is_select", False):
+                    await _run_rival()
                 return result
 
             def __getattr__(self, name):
                 return getattr(self._session, name)
 
         racing_repo = NotificationDeliveryRepository(lambda: _InterceptSession(real_factory()))
-        claimed = await racing_repo.claim_due_deliveries(now=datetime.now(UTC), limit=10)
+        claimed = await racing_repo.claim_due_deliveries(now=now, limit=10)
 
-        assert fired["done"] is True
-        # Exactly one row remains for this worker; the rival-owned row must
-        # not be in the result set even though the due-id view still saw it.
-        assert len(claimed) == 1
+        assert rival_row is not None and rival_row["id"] == first["id"]
+        assert [row["id"] for row in claimed] == [other["id"]]
+        if rival_action != "claim":
+            retry_at = rival_row["available_at"].replace(tzinfo=UTC)
+            assert await repo.claim_due_deliveries(now=retry_at - timedelta(microseconds=1), limit=1) == []
+            (retry,) = await repo.claim_due_deliveries(now=retry_at, limit=1)
+            assert retry["id"] == first["id"]
+            assert (retry["attempts"], retry["parked_attempts"]) == ((1, 0) if rival_action == "retry" else (0, 1))
 
     @pytest.mark.anyio
     async def test_claim_stamps_updated_at_for_stale_detection(self, repo):
@@ -282,6 +281,75 @@ class TestNotificationDeliveryRepository:
         assert after_late_failure["last_error"] is None
 
     @pytest.mark.anyio
+    async def test_cancelled_worker_releases_only_unstarted_deliveries(self, repo):
+        targets = {"alice", "bob", "carol", "dave"}
+        for target in targets:
+            await repo.enqueue(**_enqueue_kwargs(target=target))
+        now = datetime.now(UTC)
+        started = []
+        sending = asyncio.Event()
+
+        class Channel:
+            async def send_notification_for_owner(self, *, owner_user_id, target, text_markdown):
+                started.append(target)
+                if len(started) == 2:
+                    sending.set()
+                    await asyncio.Event().wait()
+
+        worker = NotificationDeliveryWorker(delivery_repo=repo, resolve_channel=lambda _: Channel())
+        poll = asyncio.create_task(worker.run_once(now=now))
+        try:
+            await asyncio.wait_for(sending.wait(), timeout=5)
+        finally:
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+
+        # A peer can pick up untouched rows immediately. The interrupted send still has an unknown outcome.
+        claimed = await repo.claim_due_deliveries(now=now, limit=10)
+        assert {row["target"] for row in claimed} == targets - set(started)
+        assert all(row["attempts"] == row["parked_attempts"] == 0 for row in claimed)
+        for row in claimed:
+            await repo.mark_sent(row["id"], claim_token=row["claim_token"])
+        later = now + timedelta(minutes=11)
+        assert await repo.reset_stale_sending_rows(now=later, timeout=timedelta(minutes=10)) == 1
+        recovered = await repo.claim_due_deliveries(now=later, limit=10)
+        assert [row["target"] for row in recovered] == [started[1]]
+
+    @pytest.mark.anyio
+    async def test_release_bounds_sqlite_writer_wait_and_restores_busy_timeout(self, repo):
+        from sqlalchemy.exc import OperationalError
+
+        from deerflow.persistence.engine import get_engine
+
+        await repo.enqueue(**_enqueue_kwargs())
+        now = datetime.now(UTC)
+        (row,) = await repo.claim_due_deliveries(now=now, limit=1)
+        claims = [(row["id"], row["claim_token"])]
+        engine = get_engine()
+        # Keep the writer checked out so the cleanup and both checks reuse the other connection.
+        async with engine.connect() as writer:
+            await writer.exec_driver_sql("BEGIN IMMEDIATE")
+            async with engine.connect() as conn:
+                await conn.exec_driver_sql("PRAGMA busy_timeout = 4000")
+                conn.info["cleanup_connection"] = True
+
+            with pytest.raises(OperationalError, match="database is locked"):
+                await asyncio.wait_for(repo.release_unstarted_deliveries(claims), timeout=2)
+            async with engine.connect() as conn:
+                assert conn.info["cleanup_connection"]
+                assert (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 4000
+            assert await repo.is_active_claim(row["id"], claim_token=row["claim_token"])
+
+            await writer.rollback()
+            await repo.release_unstarted_deliveries(claims)
+            async with engine.connect() as conn:
+                assert conn.info["cleanup_connection"]
+                assert (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 4000
+            (reclaimed,) = await repo.claim_due_deliveries(now=now, limit=1)
+            assert reclaimed["id"] == row["id"]
+
+    @pytest.mark.anyio
     async def test_stale_worker_cannot_finalize_delivery_after_reclaim(self, repo):
         """A recovered delivery must reject writes from its previous claim.
 
@@ -304,6 +372,9 @@ class TestNotificationDeliveryRepository:
 
         second_claimed = await repo.claim_due_deliveries(now=recovery_time, limit=1)
         assert second_claimed[0]["id"] == claimed_a["id"]
+
+        await repo.release_unstarted_deliveries([(claimed_a["id"], first_claimed[0]["claim_token"])])
+        assert await repo.is_active_claim(claimed_a["id"], claim_token=second_claimed[0]["claim_token"])
 
         late_result = await repo.mark_failed(
             first_claimed[0]["id"],

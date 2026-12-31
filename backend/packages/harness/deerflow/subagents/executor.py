@@ -28,6 +28,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.errors import GraphRecursionError
 
 from deerflow.agents.middlewares.audit_context import (
+    GUARDRAIL_RECORDER_CONTEXT_KEY,
     LOOP_DETECTION_RECORDER_CONTEXT_KEY,
     TOOL_PROGRESS_RECORDER_CONTEXT_KEY,
     TOOL_PROMOTION_RECORDER_CONTEXT_KEY,
@@ -1025,6 +1026,8 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        *,
+        guardrail_recorder: Any | None = None,
     ):
         """Initialize the executor.
 
@@ -1081,6 +1084,8 @@ class SubagentExecutor:
                 promotion events. It follows the same isolated-loop boundary.
             tool_progress_recorder: Optional loop-safe recorder for tool-progress
                 phase transitions. It follows the same isolated-loop boundary.
+            guardrail_recorder: Optional loop-safe recorder for guardrail
+                decisions. It follows the same isolated-loop boundary.
             context_snapshot: Optional immutable parent history captured by the
                 ordinary task tool at dispatch. Rendered as background data,
                 never as child execution evidence or inherited system authority.
@@ -1148,6 +1153,7 @@ class SubagentExecutor:
         self.loop_detection_recorder = loop_detection_recorder
         self.tool_promotion_recorder = tool_promotion_recorder
         self.tool_progress_recorder = tool_progress_recorder
+        self.guardrail_recorder = guardrail_recorder
         self.approval_runtime = approval_runtime
 
         self._base_tools = _filter_tools(
@@ -1181,6 +1187,9 @@ class SubagentExecutor:
         # until then; ``_aexecute`` falls back to the raw turn count so a test
         # double replacing ``_create_agent`` still produces a runnable config.
         self._recursion_limit: int | None = None
+        # The current execution's timeout, set once a capacity slot has started
+        # it. ``None`` when the caller applies no timeout.
+        self._started_timeout: _ExecutionTimeout | None = None
         # What this subagent was assembled from, published to extension
         # observers at the end of ``_create_agent``. The prompt and skill set
         # are captured while ``_build_initial_state`` renders them because
@@ -1290,7 +1299,12 @@ class SubagentExecutor:
             "agent_name": self.config.name,
             "available_skills": self._available_skill_names,
             "user_id": self.user_id or DEFAULT_USER_ID,
+            "max_turns": self.config.max_turns,
         }
+        if self._started_timeout is not None:
+            from deerflow.subagents.final_turn import report_start_time
+
+            middleware_kwargs["report_at"] = report_start_time(self._started_timeout.deadline, self._started_timeout.seconds)
         if extensions is not None:
             middleware_kwargs["extensions"] = extensions
         authz_provider = getattr(self, "_authz_provider", None)
@@ -1309,6 +1323,11 @@ class SubagentExecutor:
             middleware_kwargs["skill_authorization"] = skill_authorization
         if model_fallbacks:
             middleware_kwargs["model_fallbacks"] = model_fallbacks
+        from deerflow.models.factory import configured_output_cap
+
+        output_cap = configured_output_cap(model, model_config)
+        if output_cap is not None:
+            middleware_kwargs["output_cap"] = output_cap
         # Standalone executors have no parent view; durable batch workers pass
         # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both
@@ -1570,7 +1589,8 @@ class SubagentExecutor:
         ``"loop_capped"`` when loop detection forced a stop,
         ``"model_length_capped"`` when the provider cut the response at its
         output limit, ``"model_stream_interrupted"`` when a streamed tool-call
-        reply ended unfinished, otherwise ``None``.
+        reply ended unfinished, ``"turn_capped"`` / ``"time_capped"`` when the
+        report was requested because turns or time ran out, otherwise ``None``.
         Each guard's cap does not raise (the run still completes with a final
         answer), so this is how the executor learns a completion was actually
         capped. Typically at most one guard fires per run, but checking all of
@@ -1875,6 +1895,7 @@ class SubagentExecutor:
                         # The deadline starts at slot grant and includes
                         # principal revalidation and any time before the watcher wakes.
                         timeout.deadline = time.monotonic() + timeout.seconds
+                        self._started_timeout = timeout
                         timeout.admitted.set()
                     if self._principal_resolver is not None:
                         # Durable work can wait behind ordinary subagents after
@@ -2139,6 +2160,8 @@ class SubagentExecutor:
                 context[TOOL_PROMOTION_RECORDER_CONTEXT_KEY] = self.tool_promotion_recorder
             if self.tool_progress_recorder is not None:
                 context[TOOL_PROGRESS_RECORDER_CONTEXT_KEY] = self.tool_progress_recorder
+            if self.guardrail_recorder is not None:
+                context[GUARDRAIL_RECORDER_CONTEXT_KEY] = self.guardrail_recorder
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} starting async execution with max_turns={self.config.max_turns}")
 
@@ -2278,6 +2301,10 @@ class SubagentExecutor:
                 # fallback carries no tool_calls, so no guard hard-stop can have
                 # co-occurred on the FAILED branch anyway.
                 stop_reason = self._consume_guard_stop_reason()
+                if direct_results is not None and stop_reason == "time_capped":
+                    # The notice asked for an early report, but a direct-return
+                    # tool delivered the complete answer instead.
+                    stop_reason = None
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 
 _AI_MESSAGE_RUN_LOOKUP_PAGE_SIZE = 1000
@@ -39,6 +40,27 @@ class RunEventStoreNotCommittedError(RuntimeError):
     because a store that committed and then lost its acknowledgement would
     otherwise produce duplicate events.
     """
+
+
+class RunEventSequenceExhaustedError(RuntimeError):
+    """Raised when a thread cannot allocate another seq within ``MAX_EVENT_SEQ``.
+
+    Gateways accept seq cursors up to ``MAX_EVENT_SEQ`` on every store, so a
+    store must not hand out a larger seq: a page response carrying that seq
+    would generate a ``next_before_seq`` the follow-up request rejects.
+    """
+
+
+def allocate_event_seq(max_seq: int | None, *, count: int = 1) -> int:
+    """Return the first of ``count`` consecutive seq values after *max_seq*.
+
+    Validates the whole range first so a batch fails before any row is
+    written when the thread would pass ``MAX_EVENT_SEQ``.
+    """
+    first = (max_seq or 0) + 1
+    if first + count - 1 > MAX_EVENT_SEQ:
+        raise RunEventSequenceExhaustedError(f"Thread event sequence range exhausted: allocating {count} event(s) after seq {max_seq or 0} would exceed the maximum seq {MAX_EVENT_SEQ}")
+    return first
 
 
 class RunEventLifecycleRejected(RuntimeError):
@@ -258,19 +280,19 @@ class RunEventStore(abc.ABC):
         *,
         event_types: list[str] | None = None,
         task_id: str | None = None,
+        dispatch_message_id: str | None = None,
         limit: int = 500,
         after_seq: int | None = None,
         user_id: str | None | _AutoSentinel = AUTO,
     ) -> list[dict]:
         """Return the full event stream for a run, ordered by seq ascending.
 
-        Optionally filter by ``event_types`` and/or ``task_id`` (matched against
-        ``metadata["task_id"]``). ``after_seq`` is a forward cursor returning the
-        first ``limit`` records with seq > after_seq, so callers can page through
-        a single subagent task's events without the run-wide ``limit`` truncating
-        the tail (#3779). Returned records are detached snapshots, including nested
-        content and metadata. ``user_id`` follows the same explicit-caller semantics
-        as :meth:`list_messages`.
+        Combine ``event_types``, ``task_id`` and ``dispatch_message_id`` filters
+        before applying the limit. Both IDs match the corresponding metadata
+        fields. ``after_seq`` is a forward cursor returning the first ``limit``
+        matches with seq > after_seq. Returned records are detached snapshots,
+        including nested content and metadata. ``user_id`` follows the same
+        explicit-caller semantics as :meth:`list_messages`.
         """
 
     @abc.abstractmethod
