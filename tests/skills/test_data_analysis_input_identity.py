@@ -118,6 +118,29 @@ def test_relocating_the_same_named_inputs_reuses_cache(analysis, tmp_path):
     assert key == analysis["compute_files_hash"]([str(relocated)])
 
 
+def test_csv_integer_columns_named_key_and_value(analysis, tmp_path):
+    path = tmp_path / "pairs.csv"
+    path.write_bytes(b"key,value\n1,2\n3,4\n5,6\n")
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        rows = con.execute('SELECT "key", "value" FROM pairs ORDER BY 1').fetchall()
+    assert rows == [(1, 2), (3, 4), (5, 6)]
+
+
+@pytest.mark.parametrize("literal", ["0xff", "0b110"])
+def test_late_csv_fraction_keeps_incompatible_values_as_text(analysis, tmp_path, literal):
+    path = tmp_path / "sales.csv"
+    path.write_bytes(
+        b"mixed,amount\n" + b"10,10\n" * 21000 + f"{literal},\n1.25,1.25\n".encode()
+    )
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        rows = con.execute(
+            "SELECT mixed, amount, count(*) FROM sales GROUP BY ALL"
+        ).fetchall()
+    assert set(rows) == {("10", 10.0, 21000), (literal, None, 1), ("1.25", 1.25, 1)}
+
+
 def test_late_csv_fractions_survive_import_and_cache_reuse(analysis, tmp_path):
     path = tmp_path / "sales.csv"
     path.write_bytes(b"amount\n" + b"10\n" * 21000 + b"0.49\n")

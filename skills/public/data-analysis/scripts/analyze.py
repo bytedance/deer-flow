@@ -454,13 +454,14 @@ def _csv_integer_casts(
                 dtype = "DOUBLE"
             elif scale <= 38:
                 dtype = f"DECIMAL(38,{scale})"
-                # A short token such as 1e18 can need 19 integer digits.
-                if con.execute(
-                    f"SELECT 1 FROM {staging} WHERE {column} IS NOT NULL "
-                    f"AND TRY_CAST({column} AS {dtype}) IS NULL LIMIT 1"
-                ).fetchone():
-                    dtype = "VARCHAR"
             else:
+                dtype = "VARCHAR"
+            # DOUBLE rejects some integer literals (0xff), and a short token
+            # such as 1e18 can need more integer digits than a DECIMAL has.
+            if dtype != "VARCHAR" and con.execute(
+                f"SELECT 1 FROM {staging} WHERE {column} IS NOT NULL "
+                f"AND TRY_CAST({column} AS {dtype}) IS NULL LIMIT 1"
+            ).fetchone():
                 dtype = "VARCHAR"
         casts.append(f"CAST({column} AS {dtype}) AS {column}")
     return ", ".join(casts)
@@ -477,10 +478,14 @@ def _create_csv_table(con: duckdb.DuckDBPyConnection, table: str, source) -> Non
     # Preserve the original fields until we can check for late fractions.
     # Infer and cast from the same rows, without reopening the file per column.
     staging = _quote_identifier(f"csv_{uuid.uuid4().hex}")
+    # DuckDB can interpret a dict with exactly "key" and "value" as a MAP.
+    types = [
+        "VARCHAR" if str(dtype) == "BIGINT" else str(dtype) for _, dtype, *_ in schema
+    ]
     con.execute(
         f"CREATE TEMP TABLE {staging} AS SELECT * "
         "FROM read_csv_auto(?, hive_partitioning = false, types = ?)",
-        [source, dict.fromkeys(names, "VARCHAR")],
+        [source, types],
     )
     try:
         casts = _csv_integer_casts(con, staging, names)
