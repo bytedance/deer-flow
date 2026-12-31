@@ -549,27 +549,30 @@ def extract_artifacts_from_result(
     entries: list[ArtifactEntry] = []
     entries_by_ref: dict[str, ArtifactEntry] = {}
 
-    def _add_unique(*, from_text: bool = False, **fields: Any) -> None:
+    def _add_unique(*, from_text: bool = False, explicit_name: str | None = None, **fields: Any) -> None:
         # Several sources can surface the same ref for one result — e.g. the
         # conversion layer's ``resource_links`` channel plus the placeholder
         # text it wrote into a content block. Keep the first entry per ref so
         # one resource never gets two handles; earlier (typed) sources win.
         ref = fields["real_ref"]
-        existing = entries_by_ref.get(ref)
-        if existing is not None:
+        entry = entries_by_ref.get(ref)
+        if entry is None:
+            entry = sink.add(**fields)
+            entries.append(entry)
+            entries_by_ref[ref] = entry
+        elif not from_text:
             # A typed block can follow the free-text scan for the same URL: the
             # text matched its suffix before the block supplied its MIME type.
             # Enrich the earlier entry in place so its handle and position stay.
-            if not from_text:
-                if existing["artifact_type"] == "file" and fields["artifact_type"] == "image":
-                    existing["artifact_type"] = "image"
-                mime = fields.get("mime_type")
-                if mime and not existing.get("mime_type"):
-                    existing["mime_type"] = mime
-            return
-        entry = sink.add(**fields)
-        entries.append(entry)
-        entries_by_ref[ref] = entry
+            if entry["artifact_type"] == "file" and fields["artifact_type"] == "image":
+                entry["artifact_type"] = "image"
+            mime = fields.get("mime_type")
+            if mime and not entry.get("mime_type"):
+                entry["mime_type"] = mime
+        # A ResourceLink can name a reference already found in structured content.
+        if explicit_name and not entry.get("display_name_explicit"):
+            entry["display_name"] = explicit_name
+            entry["display_name_explicit"] = True
 
     artifact = result.artifact
     if artifact is not None and isinstance(artifact, dict):
@@ -597,13 +600,10 @@ def extract_artifacts_from_result(
                     continue
                 name = link.get("name")
                 mime = link.get("mime_type")
-                # A ResourceLink can name a reference already found in structured content.
-                existing = entries_by_ref.get(uri)
-                if isinstance(name, str) and name and existing is not None and existing["display_name"] == _display_name_for_ref(uri):
-                    existing["display_name"] = name
                 _add_unique(
                     artifact_type="file",
-                    display_name=name if isinstance(name, str) and name else _display_name_for_ref(uri),
+                    display_name=_display_name_for_ref(uri),
+                    explicit_name=name if isinstance(name, str) else None,
                     real_ref=uri,
                     mime_type=mime if isinstance(mime, str) and mime else None,
                 )
@@ -674,8 +674,7 @@ def artifact_entries_by_handle(entries: list[ArtifactEntry] | None) -> dict[str,
     return by_handle
 
 
-def _listing_name(label: str) -> str:
-    # Only URI syntax gives a literal '#' a meaning other than a filename character.
+def _listing_name(label: str, *, legacy_path_label: bool = False) -> str:
     if "://" in label or label.startswith("//"):
         try:
             url = urlsplit(label)
@@ -684,15 +683,40 @@ def _listing_name(label: str) -> str:
         if not (url.scheme or url.netloc):
             return ""
         label = unquote(url.path)
-    else:
+    elif legacy_path_label and ("/" in label or "\\" in label):
+        # Older integrations can store a path-like label with a URL suffix.
         label = label.partition("?")[0]
     path = label.replace("\\", "/").rstrip("/")
     return path.rsplit("/", 1)[-1]
 
 
-def _encode_artifact_page(rows: list[dict[str, str]], next_cursor: str | None) -> str:
+def _listing_display_name(entry: ArtifactEntry) -> str:
+    ref = entry["real_ref"]
+    label = entry.get("display_name", "")
+    explicit = entry.get("display_name_explicit") is True
+    # Both historical URL fallbacks took a tail of the full reference. The
+    # free-text scan split on '/' alone, while typed results normalized '\\'.
+    if not explicit and ref.startswith(_HTTP_URL_PREFIXES) and label in (ref.rsplit("/", 1)[-1], _display_name_for_ref(ref)):
+        label = ref
+    return _listing_name(label, legacy_path_label=not explicit and label != ref) or _listing_name(ref) or "artifact"
+
+
+def _encode_listing_json(value: object) -> str:
     # Keep framework-looking HTML tags inert without changing the decoded fields.
-    return json.dumps({"artifacts": rows, "next_cursor": next_cursor}, separators=(",", ":")).replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
+    return json.dumps(value, separators=(",", ":")).replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
+
+
+def _encode_artifact_page(rows: list[dict[str, str]], next_cursor: str | None) -> str:
+    return _encode_listing_json({"artifacts": rows, "next_cursor": next_cursor})
+
+
+def _fit_listing_label(label: str, budget: int) -> str:
+    """Use the longest prefix whose encoded content fits, excluding the quotes."""
+    for index, char in enumerate(label):
+        budget -= len(_encode_listing_json(char)) - 2
+        if budget < 0:
+            return label[:index]
+    return label
 
 
 def _listing_error(code: str, message: str, max_chars: int) -> str:
@@ -741,13 +765,7 @@ def list_artifact_page(
         return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
     for index, handle in enumerate(newest_first[:_ARTIFACT_LIST_MAX_ROWS]):
         entry = by_handle[handle]
-        ref = entry["real_ref"]
-        label = entry.get("display_name", "")
-        # Legacy names derived from the entire URL can be a suffix of its query
-        # or fragment. Rebuild those names from the URL path; keep explicit names.
-        if ref.startswith(_HTTP_URL_PREFIXES) and label == _display_name_for_ref(ref):
-            label = ref
-        projected = project_artifact_labels({**entry, "display_name": _listing_name(label) or _listing_name(ref) or "artifact", "tool_name": _listing_name(entry.get("tool_name", ""))}, redact)
+        projected = project_artifact_labels({**entry, "display_name": _listing_display_name(entry), "tool_name": _listing_name(entry.get("tool_name", ""))}, redact)
         row = {
             "handle": handle,
             "display_name": (projected["display_name"] or "")[:_ARTIFACT_LIST_NAME_CHARS],
@@ -758,17 +776,19 @@ def list_artifact_page(
         rows.append(row)
         next_cursor = f"{prefix}.{handle[len(_HANDLE_PREFIX) :]}" if index + 1 < len(newest_first) else None
         candidate = _encode_artifact_page(rows, next_cursor)
-        if len(candidate) > max_chars and index > 0:
-            break
-        # A single escaped label can exceed a small budget. Trim presentation
-        # fields first so the page can still carry a handle and advance.
-        for field in ("source_tool", "display_name"):
-            if len(candidate) <= max_chars:
-                break
-            row[field] = row[field][: max(0, len(row[field]) - (len(candidate) - max_chars))]
-            candidate = _encode_artifact_page(rows, next_cursor)
         if len(candidate) > max_chars:
-            return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
+            if index > 0:
+                break
+            labels = {field: row[field] for field in ("display_name", "source_tool")}
+            row.update(display_name="", source_tool="")
+            budget = max_chars - len(_encode_artifact_page(rows, next_cursor))
+            if budget < 0:
+                return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
+            # Preserve as much of the name as possible before spending budget on the tool label.
+            for field, label in labels.items():
+                row[field] = _fit_listing_label(label, budget)
+                budget -= len(_encode_listing_json(row[field])) - 2
+            candidate = _encode_artifact_page(rows, next_cursor)
         content = candidate
     return content
 

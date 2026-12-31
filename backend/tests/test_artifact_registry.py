@@ -69,6 +69,34 @@ def test_list_pages_filter_types_and_keep_duplicate_names_and_consumed_rows():
     assert list_rows(None) == list_rows([]) == list_rows(entries[3:]) == list_rows(entries[:1], "image") == []
 
 
+@pytest.mark.parametrize("suffix", ["?sig=secret/query-part\\private", "#section=secret/fragment-part\\private"])
+def test_list_page_projects_url_path_for_both_legacy_label_formats(suffix):
+    url = f"https://files.example/report.pdf{suffix}"
+    entries = [
+        {**_entry("art_00000001", 1), "real_ref": url, "display_name": url.rsplit("/", 1)[-1]},
+        {**_entry("art_00000002", 2), "real_ref": url, "display_name": url.replace("\\", "/").rsplit("/", 1)[-1]},
+    ]
+    content = artifact_registry.list_artifact_page(entries)
+    assert [row["display_name"] for row in json.loads(content)["artifacts"]] == ["report.pdf", "report.pdf"]
+    assert all(secret not in content for secret in ("files.example", "secret", "query-part", "fragment-part", "private"))
+
+
+def test_list_pages_preserve_distinct_chinese_name_prefixes_with_a_small_budget():
+    names = [prefix + "报告资料" * 100 + ".pdf" for prefix in ("甲组", "乙组")]
+    entries = [{**_entry(f"art_{index:08x}", index), "display_name": name} for index, name in enumerate(names)]
+    cursor = None
+    for name, entry in zip(reversed(names), reversed(entries), strict=True):
+        content = artifact_registry.list_artifact_page(entries, cursor=cursor, max_chars=512)
+        page = json.loads(content)
+        [row] = page["artifacts"]
+        assert row["handle"] == entry["handle"]
+        assert row["display_name"].startswith(name[:2])
+        assert name.startswith(row["display_name"])
+        assert 500 <= len(content) <= 512
+        cursor = page["next_cursor"]
+        assert cursor == ("a.00000001" if entry is entries[1] else None)
+
+
 def test_list_page_reports_when_budget_cannot_fit_a_handle():
     content = artifact_registry.list_artifact_page([_entry("art_00000001", 1)], max_chars=50)
     assert len(content) <= 50

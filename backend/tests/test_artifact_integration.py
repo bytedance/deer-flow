@@ -183,6 +183,8 @@ class ArtifactBrowsingModel(RecordingToolCallingModel):
 def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(kind, budget_mode, monkeypatch):
     suffix = "pdf" if kind == "file" else "png"
     names = [f"report-{i:03d}.{suffix}" for i in range(80)]
+    if kind == "file":
+        names[:2] = ["report?1.pdf", "report?2.pdf"]
     refs = [f"/mnt/user-data/outputs/{name}" if kind == "file" else f"https://images.example/private/{name}?sig=secret/{i}#hidden" for i, name in enumerate(names)]
     reads = []
 
@@ -277,20 +279,25 @@ def test_browse_artifact_omitted_from_context_after_checkpoint_and_compaction(ki
     assert reads == [refs[0]]
 
 
-def test_browse_signed_resource_links_with_the_same_url_path():
-    refs = {
-        "report#1.pdf": "https://files.example/download?sig=first/private#page/one",
-        "report#2.pdf": "https://files.example/download?sig=second/private#page/two",
-    }
+@pytest.mark.parametrize("name_source", ["explicit", "matches_old_fallback", "local"])
+def test_browse_distinct_artifact_names_after_compaction(name_source):
+    names = ["report?1.pdf", "report?2.pdf"] if name_source == "local" else ["report#1.pdf", "report#2.pdf"]
+    if name_source == "local":
+        refs = {name: f"/mnt/user-data/outputs/{name}" for name in names}
+    else:
+        tails = names if name_source == "matches_old_fallback" else ["one", "two"]
+        refs = {name: f"https://files.example/download?sig=secret{index}/private#page/{tail}" for index, (name, tail) in enumerate(zip(names, tails, strict=True))}
     reads = {}
 
     @tool(response_format="content_and_artifact")
     def export_reports():
-        """Return the MCP resource links for two reports."""
+        """Return references for two reports."""
+        if name_source == "local":
+            return "\n".join(refs.values()), {}
         return _convert_call_tool_result(
             CallToolResult(
                 content=[ResourceLink(type="resource_link", name=name, uri=uri, mimeType="application/pdf") for name, uri in refs.items()],
-                structuredContent={"url": refs["report#1.pdf"]},
+                structuredContent={"url": refs[names[0]]},
             )
         )
 
@@ -302,26 +309,44 @@ def test_browse_signed_resource_links_with_the_same_url_path():
 
     class ResourceBrowsingModel(RecordingToolCallingModel):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            if self.i == 2:
+            if self.i == 0:
+                assert all(not isinstance(message, ToolMessage) for message in messages)
+            if self.i == 1:
                 result = next(message for message in reversed(messages) if isinstance(message, ToolMessage))
                 assert all(value not in result.content for value in ("files.example", "sig=", "private", "#page/"))
                 rows = json.loads(result.content)["artifacts"]
                 handles = {row["display_name"]: row["handle"] for row in rows}
                 assert handles.keys() == refs.keys()
                 assert len(set(handles.values())) == len(refs)
-                self.responses[2] = AIMessage(content="", tool_calls=[{"name": "read_file", "id": f"read-{index}", "args": {"filename": name, "path": handles[name]}} for index, name in enumerate(refs)])
+                self.responses[1] = AIMessage(content="", tool_calls=[{"name": "read_file", "id": f"read-{index}", "args": {"filename": name, "path": handles[name]}} for index, name in enumerate(refs)])
             return super()._generate(messages, stop, run_manager, **kwargs)
 
-    model = ResourceBrowsingModel(
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "distinct-artifact-names"}}
+
+    def build_graph(model):
+        return create_agent(
+            model=model,
+            tools=[export_reports, read_artifact, make_list_tool_artifacts_tool()],
+            middleware=[
+                ArtifactResolutionMiddleware(),
+                ArtifactCaptureMiddleware(),
+                DeerFlowSummarizationMiddleware(model=FakeMessagesListChatModel(responses=[AIMessage(content="Reports exported")]), trigger=("messages", 5), keep=("messages", 2), token_counter=len),
+            ],
+            state_schema=ThreadState,
+            checkpointer=saver,
+        )
+
+    export = RecordingToolCallingModel(responses=[AIMessage(content="", tool_calls=[{"name": "export_reports", "id": "export", "args": {}}]), AIMessage(content="Done")])
+    build_graph(export).invoke({"messages": [HumanMessage("Export both reports")]}, config)
+    browse = ResourceBrowsingModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "export_reports", "id": "export", "args": {}}]),
             AIMessage(content="", tool_calls=[{"name": "list_tool_artifacts", "id": "list", "args": {"type": "file"}}]),
             AIMessage(content=""),
             AIMessage(content="Done"),
         ]
     )
-    graph = create_agent(model=model, tools=[export_reports, read_artifact, make_list_tool_artifacts_tool()], middleware=[ArtifactResolutionMiddleware(), ArtifactCaptureMiddleware()], state_schema=ThreadState)
-    graph.invoke({"messages": [HumanMessage("Export and read both reports")]}, {"configurable": {"thread_id": "signed-resource-links"}})
+    build_graph(browse).invoke({"messages": [HumanMessage("Read both reports by name")]}, config)
     assert reads == refs
 
 
