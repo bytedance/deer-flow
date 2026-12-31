@@ -174,6 +174,7 @@ class ThreadUploadIngestionService:
         self._seen_filenames: set[str] = set()
         self._published: dict[Path, os.stat_result] = {}
         self._companion_pairs: list[tuple[Path, Path]] = []
+        self._copy_lock_fd: int | None = None
         self._total_size = 0
 
     async def __aenter__(self) -> ThreadUploadIngestionService:
@@ -209,6 +210,15 @@ class ThreadUploadIngestionService:
         uploads = _uploads()
         self._limits = uploads._get_upload_limits(self._config)
         self._uploads_dir = await run_file_io(uploads.ensure_uploads_dir, self._thread_id, user_id=self._user_id)
+        try:
+            # Open the DELETE sidecar before any file is published, and keep
+            # the descriptor so rollback can still lock if the parent later
+            # cannot create `.upload-copy.lock`. The exclusive lock itself is
+            # taken only around cleanup, so DELETE can still run mid-upload.
+            self._copy_lock_fd = await run_file_io(uploads._open_upload_copy_lock, self._uploads_dir)
+        except OSError as exc:
+            logger.exception("Failed to open upload copy lock before publication")
+            raise HTTPException(status_code=500, detail="Failed to prepare upload storage.") from exc
         listing = await run_file_io(uploads.list_files_in_dir, self._uploads_dir)
         self._seen_filenames.update(entry["filename"] for entry in listing["files"])
         try:
@@ -485,12 +495,24 @@ class ThreadUploadIngestionService:
             uploads._cleanup_uploaded_paths,
             self._published,
             [original for original, _ in self._companion_pairs],
+            self._copy_lock_fd,
         )
         self._companion_pairs = []
         self._published.clear()
 
     async def aclose(self) -> None:
-        """Release the sandbox request lease (failures are logged, never raised)."""
+        """Release the copy-lock descriptor and sandbox request lease.
+
+        Failures are logged, never raised.
+        """
+        lock_fd = self._copy_lock_fd
+        self._copy_lock_fd = None
+        if lock_fd is not None:
+            try:
+                await run_file_io(os.close, lock_fd)
+            except Exception:
+                with suppress(Exception):
+                    logger.warning("Failed to close upload copy lock after upload", exc_info=True)
         if self._sandbox_lease is None:
             return
         try:

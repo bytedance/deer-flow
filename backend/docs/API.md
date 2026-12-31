@@ -1635,7 +1635,7 @@ Content-Type: multipart/form-data
 
 ```
 
-**Error behavior:** an unexpected storage failure answers `500` with `{"detail": "Failed to upload <filename>."}`; the underlying error, which can name host paths, stays in server logs. A batch that exceeds the size limits answers `413`. A rejected or cancelled batch removes only files that still belong to that request; a later upload that reused a deleted name, and its Markdown companion record, stay in place.
+**Error behavior:** an unexpected storage failure answers `500` with `{"detail": "Failed to upload <filename>."}`; the underlying error, which can name host paths, stays in server logs. If the upload copy lock cannot be opened before publication, the request answers `500` with `{"detail": "Failed to prepare upload storage."}` and writes no files. A batch that exceeds the size limits answers `413`. A rejected or cancelled batch removes only files that still belong to that request; a later upload that reused a deleted name, and its Markdown companion record, stay in place.
 
 **Name collisions:** filenames are claimed unique against the thread's existing uploads and reserved atomically — a same-name upload never replaces the existing file; it lands as `document_1.pdf` (the response's `filename`/`original_filename` reflect the claimed name). Use the artifacts `PUT` endpoint for sanctioned in-place updates.
 

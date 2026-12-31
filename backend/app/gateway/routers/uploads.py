@@ -33,9 +33,11 @@ from deerflow.uploads.manager import (
     enrich_file_listing,
     ensure_uploads_dir,
     get_uploads_dir,
+    hold_upload_copy_lock,
     is_reserved_upload_filename,
     list_files_in_dir,
     normalize_filename,
+    open_upload_copy_lock,
     upload_artifact_url,
     upload_copy_lock,
     upload_virtual_path,
@@ -200,9 +202,14 @@ def _same_published_upload(owned: os.stat_result, current: os.stat_result) -> bo
     return (current.st_size, current.st_mtime_ns) == (owned.st_size, owned.st_mtime_ns)
 
 
+def _open_upload_copy_lock(uploads_dir: Path) -> int:
+    return open_upload_copy_lock(uploads_dir)
+
+
 def _cleanup_uploaded_paths(
     published: dict[Path, os.stat_result],
     converted: list[Path] | None = None,
+    lock_fd: int | None = None,
 ) -> None:
     """Remove only files that still belong to this rejected or cancelled request.
 
@@ -210,6 +217,8 @@ def _cleanup_uploaded_paths(
     deleted name before this rollback runs; those replacements, and their
     companion records, must stay in place. Companion records are dropped only
     for originals this request still owns, in the original conversion order.
+    *lock_fd* is the sidecar opened before publication; cleanup holds that
+    descriptor instead of creating the lock after files are already visible.
     """
     if not published:
         return
@@ -217,7 +226,8 @@ def _cleanup_uploaded_paths(
     owned_paths: list[tuple[Path, os.stat_result]] = []
     owned_originals: set[Path] = set()
     try:
-        with _upload_copy_lock(next(iter(published)).parent):
+        lock = hold_upload_copy_lock(lock_fd) if lock_fd is not None else _upload_copy_lock(next(iter(published)).parent)
+        with lock:
             for path, owned in published.items():
                 try:
                     current = path.lstat()
