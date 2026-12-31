@@ -735,9 +735,12 @@ class RunManager:
     def _has_provisional_terminal_proof(record: RunRecord) -> bool:
         return record.provisional_terminal_revision is not None and record.provisional_terminal_revision == record.terminal_status_revision
 
+    def _has_confirmed_terminal_proof(self, record: RunRecord) -> bool:
+        return not self._has_provisional_terminal_proof(record) and self._has_final_terminal_ack(record)
+
     def _has_durable_terminal_ack(self, record: RunRecord) -> bool:
         """Whether this worker holds a persisted terminal ACK that releases lease fencing."""
-        return record.terminal_status_persisted and not self._has_provisional_terminal_proof(record) and self._has_final_terminal_ack(record)
+        return record.terminal_status_persisted and self._has_confirmed_terminal_proof(record)
 
     def _confirmed_terminal_time(self, record: RunRecord) -> str | None:
         if record.status in (RunStatus.pending, RunStatus.running):
@@ -798,7 +801,7 @@ class RunManager:
             record.rollback_finalization_pending = False
         if persisted and record.provisional_terminal_revision == staged_revision:
             record.provisional_terminal_revision = None
-        record.terminal_status_persisted = persisted and not self._has_provisional_terminal_proof(record) and self._has_final_terminal_ack(record)
+        record.terminal_status_persisted = persisted and self._has_confirmed_terminal_proof(record)
         if record.terminal_status_persisted:
             record.terminal_commit_pending = False
             self._clear_lease_deadline(record.run_id)
@@ -1723,7 +1726,7 @@ class RunManager:
             persisted = await self._persist_status(record, status, error=error, stop_reason=stop_reason)
             if status not in (RunStatus.pending, RunStatus.running):
                 async with self._run_registry_lock(run_id):
-                    record.terminal_status_persisted = (not self._has_provisional_terminal_proof(record) and self._has_final_terminal_ack(record)) if self.heartbeat_enabled and self._store is not None else persisted
+                    record.terminal_status_persisted = self._has_confirmed_terminal_proof(record) if self.heartbeat_enabled and self._store is not None else persisted
             if not persisted and self.heartbeat_enabled and status == RunStatus.success and not record.ownership_lost:
                 await self._mark_ownership_lost(
                     record,
@@ -1750,7 +1753,7 @@ class RunManager:
         persisted = await self._persist_status(record, status, error=error, stop_reason=stop_reason)
         if status not in (RunStatus.pending, RunStatus.running):
             async with self._run_registry_lock(run_id):
-                record.terminal_status_persisted = self._has_durable_terminal_ack(record) if self.heartbeat_enabled and self._store is not None else persisted
+                record.terminal_status_persisted = self._has_confirmed_terminal_proof(record) if self.heartbeat_enabled and self._store is not None else persisted
         if not persisted and self.heartbeat_enabled and status == RunStatus.success and not record.ownership_lost:
             await self._mark_ownership_lost(
                 record,
@@ -2377,7 +2380,7 @@ class RunManager:
             persisted = await self._persist_status(record, RunStatus.interrupted)
             async with self._run_registry_lock(run_id):
                 if self._runs.get(run_id) is record:
-                    record.terminal_status_persisted = self._has_durable_terminal_ack(record) if self.heartbeat_enabled and self._store is not None else persisted
+                    record.terminal_status_persisted = self._has_confirmed_terminal_proof(record) if self.heartbeat_enabled and self._store is not None else persisted
             if not persisted and self._store is not None:
                 # ``_persist_status`` already fetched ``existing`` internally;
                 # re-check the store to see if a peer takeover flipped the

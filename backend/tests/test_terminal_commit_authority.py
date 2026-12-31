@@ -775,6 +775,23 @@ async def test_barrier_requires_own_ack_only_for_durable_heartbeat_mode():
 
 
 @pytest.mark.anyio
+async def test_restaged_interrupt_reuses_confirmed_ack_without_another_write():
+    store = MemoryRunStore()
+    manager = manager_for(store)
+    record = await manager.create_or_reject("thread")
+    await manager.cancel(record.run_id)
+    assert record.status == RunStatus.interrupted
+    assert record.terminal_status_persisted
+
+    store.update_status = AsyncMock(wraps=store.update_status)
+    await manager.set_status(record.run_id, RunStatus.interrupted, persist=False)
+    assert await manager.persist_current_status(record.run_id)
+    store.update_status.assert_not_awaited()
+    assert record.terminal_status_persisted
+    assert manager.can_release_terminal_barrier(record)
+
+
+@pytest.mark.anyio
 async def test_older_interrupted_ack_cannot_overwrite_newer_error_commit():
     store = MemoryRunStore()
     manager = manager_for(store)
