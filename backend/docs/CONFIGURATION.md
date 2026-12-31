@@ -737,7 +737,7 @@ HTTP 400 INVALID_ARGUMENT: function call `<tool>` in the N. content block is
 missing a `thought_signature`.
 ```
 
-Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it re-injects the tool-call signatures (sourced from `AIMessage.additional_kwargs["tool_calls"]`) into every outgoing payload:
+Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when parsing responses and serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it captures tool-call signatures from both non-streaming and streaming responses (`extra_content.google.thought_signature` on Google's official endpoints as well as top-level `thought_signature` / `thoughtSignature` on third-party proxies) and re-injects them into every outgoing payload:
 
 ```yaml
 models:
@@ -1983,10 +1983,12 @@ is attempted, and the container is recycled instead of being returned to the
 warm pool. Session-level cleanup does not clear that quarantine because a
 timed-out create may commit after cleanup has already returned.
 
-`prewarm` is disabled by default and applies only to asynchronous AIO and veFaaS runs with
-an unconditional outer execution-lease cleanup: the Gateway/embedded run worker
-and native subagent executor. Direct `create_deerflow_agent(...).ainvoke()` and
-`.astream()` calls retain ordinary lazy acquisition even when this setting is on.
+`prewarm` is disabled by default and applies only to providers whose sandbox
+catalog capability declares `supports_prewarm` (currently the built-in `aio` and
+`vefaas` providers), with an unconditional outer execution-lease cleanup: the
+Gateway/embedded run worker and native subagent executor. Direct
+`create_deerflow_agent(...).ainvoke()` and `.astream()` calls retain ordinary
+lazy acquisition even when this setting is on.
 For likely sandbox turns (for example, code fences or explicit shell commands),
 startup can overlap the first model call. Authorization is checked before
 speculation and checked again when a tool uses the sandbox. The acquisition
@@ -2436,18 +2438,16 @@ configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
 The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
 8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
-`boxd`, `tenki`), though the standard Docker Compose launcher
-(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
-`scripts/doctor.py` and `scripts/setup_wizard.py`), `lark-cli`
-runtime detection, and provisioner startup checks still require full
-`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
-catalog, but is not supported by `make docker-start` yet). Sandbox prewarm
-resolves the same catalog descriptors, so the `aio` and `vefaas` short IDs opt
-into speculation exactly like their full class paths; unregistered custom
-providers keep the legacy `:AioSandboxProvider` / `:VeFaaSSandboxProvider`
-class-name opt-in. Blank, unknown, or malformed `sandbox.use` values — and any
-class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
-gating;
+`boxd`, `tenki`). The standard Docker Compose launcher (`make docker-start` /
+`scripts/sandbox-mode.sh`) recognizes short ID `aio` and both the canonical and
+legacy AIO class paths; `scripts/doctor.py` recognizes those AIO spellings and
+the `local` short ID, and `scripts/dev_multi_instance.py` recognizes the same
+AIO spellings, while the setup wizard writes canonical class paths and treats
+`local` as local. Sandbox
+prewarm and `lark-cli` runtime detection use the catalog descriptors for all
+built-in identifiers. Blank, unknown, or malformed
+`sandbox.use` values — and any class path inside the `deerflow.sandbox.local`
+namespace — fail closed for Bash gating;
 unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
 (`True` or `False`) on their `SandboxProvider` subclass (capability checks never
 import modules on the event loop, so the declaration takes effect once the
@@ -2885,6 +2885,7 @@ models:
 - `DEER_FLOW_PROJECT_ROOT` - Project root for relative runtime paths
 - `DEER_FLOW_CONFIG_PATH` - Custom config file path
 - `DEER_FLOW_EXTENSIONS_CONFIG_PATH` - Custom extensions config file path
+- `DEER_FLOW_EXTENSIONS_DIR` - Persistent directory for runtime-installed extensions. When set, `deerflow extensions install` writes there instead of the checkout's dependency files and `config.yaml`. See [Runtime-installed extensions](../../docs/guide/deployment.md#runtime-installed-extensions)
 - `DEER_FLOW_HOME` - Runtime state directory (defaults to `.deer-flow` under the project root)
 - `DEER_FLOW_CREDENTIALS_KEY` - At-rest encryption key(s) for stored credentials; comma-separate to rotate. See [Credentials encryption key](#credentials-encryption-key-deer_flow_credentials_key)
 - `DEER_FLOW_SKILLS_PATH` - Skills directory when `skills.path` is omitted
