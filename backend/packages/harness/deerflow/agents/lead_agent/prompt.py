@@ -850,7 +850,7 @@ def _get_memory_context(
     config = None
     try:
         from deerflow.agents.memory import get_memory_manager
-        from deerflow.agents.memory.manager import context_query_kwargs
+        from deerflow.agents.memory.manager import context_mode_kwargs, context_query_kwargs
         from deerflow.runtime.user_context import resolve_runtime_user_id
 
         if app_config is None:
@@ -869,10 +869,13 @@ def _get_memory_context(
             manager = get_memory_manager(extensions=extensions) if extensions is not get_agent_build_extensions() else get_memory_manager()
         else:
             manager = get_memory_manager()
+        raw_mode = getattr(config, "mode", None)
+        mode = raw_mode if raw_mode in ("middleware", "tool") else None
         memory_content = manager.get_context(
             user_id=user_id or resolve_runtime_user_id(None),
             agent_name=agent_name,
             **context_query_kwargs(manager.get_context, query),
+            **context_mode_kwargs(manager.get_context, mode),
         )
 
         if not memory_content.strip():

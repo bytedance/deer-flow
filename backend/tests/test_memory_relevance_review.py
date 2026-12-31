@@ -228,3 +228,114 @@ def test_large_scope_idf_is_bounded_and_keeps_rare_fact_within_budget(monkeypatc
     assert "migration conventions" in context
     assert _count_tokens(context, use_tiktoken=False) <= 100
     assert corpora == [(500, 128)]
+
+
+def test_context_mode_kwargs_requires_explicit_keywordable_mode_parameter():
+    import inspect
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.memory.manager import context_mode_kwargs
+
+    def with_kwonly(user_id, *, agent_name=None, mode=None):
+        return ""
+
+    def with_pos_or_kw(user_id, mode=None):
+        return ""
+
+    def with_var_kwargs(user_id, **kwargs):
+        return ""
+
+    def with_pos_only(mode, /, user_id=None):
+        return ""
+
+    def legacy(user_id, *, agent_name=None):
+        return ""
+
+    assert context_mode_kwargs(with_kwonly, "middleware") == {"mode": "middleware"}
+    assert context_mode_kwargs(with_kwonly, "tool") == {"mode": "tool"}
+    assert context_mode_kwargs(with_pos_or_kw, "tool") == {"mode": "tool"}
+    assert context_mode_kwargs(with_var_kwargs, "tool") == {}
+    assert context_mode_kwargs(with_pos_only, "tool") == {}
+    assert context_mode_kwargs(legacy, "tool") == {}
+    assert context_mode_kwargs(with_kwonly, None) == {}
+    assert context_mode_kwargs(with_kwonly, "invalid") == {}  # type: ignore[arg-type]
+    assert context_mode_kwargs(with_kwonly, MagicMock()) == {}  # type: ignore[arg-type]
+
+    # Uninspectable callable keeps the legacy contract safely.
+    assert context_mode_kwargs(object(), "tool") == {}  # type: ignore[arg-type]
+
+    # Base async signature must remain unchanged for subclass compatibility (Honcho/Mem0/OpenViking).
+    assert "mode" not in inspect.signature(MemoryManager.aget_context).parameters
+
+
+@pytest.mark.parametrize("mode", ["middleware", "tool"])
+def test_forwarding_wrapper_does_not_receive_mode_under_valid_config_and_keeps_query(monkeypatch, mode):
+    calls = []
+    inner = _LegacyBackend()
+
+    class ForwardingBackend(_LegacyBackend):
+        def get_context(self, user_id, **kwargs):
+            calls.append(kwargs.copy())
+            return inner.get_context(user_id, **kwargs)
+
+    manager = ForwardingBackend()
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode=mode))
+    assert "memory:u:a:None" in _get_memory_context("a", app_config=config, user_id="u")
+    assert calls == [{"agent_name": "a"}]
+
+    query_calls = []
+
+    class QueryForwardingBackend(_LegacyBackend):
+        def get_context(self, user_id, **kwargs):
+            query_calls.append(kwargs.copy())
+            return "query-forwarded"
+
+    q_manager = QueryForwardingBackend()
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: q_manager)
+    assert "query-forwarded" in _get_memory_context("a", app_config=config, user_id="u", query="migration")
+    assert query_calls == [{"agent_name": "a", "query": "migration"}]
+
+
+def test_legacy_backend_and_non_literal_config_mode_keep_prompt_memory(monkeypatch):
+    from unittest.mock import MagicMock
+
+    legacy = _LegacyBackend()
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: legacy)
+    for mode in ("middleware", "tool"):
+        cfg = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode=mode))
+        assert "memory:u:a:None" in _get_memory_context("a", app_config=cfg, user_id="u")
+
+    received = []
+
+    class ModeAwareBackend(_LegacyBackend):
+        def get_context(self, user_id, *, agent_name=None, thread_id=None, mode=None):
+            received.append(mode)
+            return f"mode={mode}"
+
+    aware = ModeAwareBackend()
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: aware)
+    for bad_memory in (
+        SimpleNamespace(enabled=True, injection_enabled=True),
+        SimpleNamespace(enabled=True, injection_enabled=True, mode=None),
+        SimpleNamespace(enabled=True, injection_enabled=True, mode="bogus"),
+        SimpleNamespace(enabled=True, injection_enabled=True, mode=MagicMock()),
+    ):
+        cfg = SimpleNamespace(memory=bad_memory)
+        assert "mode=None" in _get_memory_context("a", app_config=cfg, user_id="u")
+    assert received == [None, None, None, None]
+
+
+def test_mode_capable_backend_typeerror_is_not_retried(monkeypatch):
+    calls = []
+
+    class BrokenModeBackend(_LegacyBackend):
+        def get_context(self, user_id, *, agent_name=None, thread_id=None, mode=None):
+            calls.append(mode)
+            raise TypeError("backend internal mode failure")
+
+    manager = BrokenModeBackend()
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode="tool"))
+    assert _get_memory_context("a", app_config=config, user_id="u") == ""
+    assert calls == ["tool"]
