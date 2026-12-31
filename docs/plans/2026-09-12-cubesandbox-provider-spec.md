@@ -12,7 +12,9 @@ LLM-generated code** have no self-hostable option today:
 
 - The default production backend (`AioSandboxProvider`) runs Docker containers that
   **share the host kernel**. Container escape is a real risk class for agentic
-  workloads, and our own docs state Local is *not* a security boundary.
+  workloads. Separately, `LocalSandboxProvider` runs directly on the host, and
+  `sandbox/AGENTS.md` explicitly notes it is *not* a host filesystem security
+  boundary.
 - The hardware-isolated providers we do ship (`E2BSandboxProvider`,
   `BoxliteProvider`, `TenkiSandboxProvider`) are either external clouds or specific
   virtualization stacks. An operator who wants "KVM microVMs on my own machines"
@@ -67,8 +69,13 @@ The integration is deliberately shallow (L1 of the fusion roadmap):
    gate to apply unchanged to the new provider, so that role-based deny keeps
    working on first use *and* on sandbox reuse.
 6. As a **security engineer**, I want inherited secret-looking environment
-   variables (`*KEY*`/`*SECRET*`/`*TOKEN*`/`*PASS*`/`*CREDENTIAL*`) scrubbed before
-   any command runs, so platform credentials never leak into skill subprocesses.
+   variables scrubbed using the full `env_policy` pattern set
+   (`_SECRET_NAME_PATTERNS` — including `*KEY*`, `*SECRET*`, `*TOKEN*`,
+   `*PASS*`, `*CREDENTIAL*`, and `*DSN*` — plus the explicit connection-string
+   and credential-source names such as `MYSQL_PWD`, `REDISCLI_AUTH`, and
+   `PGSERVICEFILE` in `backend/packages/harness/deerflow/sandbox/env_policy.py`)
+   before any command runs, so platform credentials never leak into skill
+   subprocesses.
 7. As a **security engineer**, I want per-call secrets injected through fresh exec
    sessions only, so nothing sensitive persists in long-lived shell sessions.
 8. As an **agent skill developer**, I want the `/mnt/user-data/{workspace,uploads,
@@ -91,8 +98,9 @@ The integration is deliberately shallow (L1 of the fusion roadmap):
     receive the four managed skills categories via the same signed projection
     sync as E2B, so skill isolation policies hold on the new backend.
 14. As an **SRE**, I want the provider to declare `supports_cross_process = False`
-    in v1 and log a clear startup warning under multi-instance deployments, so I
-    cannot accidentally run a half-HA configuration.
+    in v1 and log an unconditional startup warning when cross-process ownership
+    coordination is unavailable (mirroring `AioSandboxProvider`'s memory-store
+    warning), so I cannot accidentally run a half-HA configuration silently.
 15. As an **SRE**, I want `get()` to remain a pure in-memory lookup, so the event
     loop is never blocked by sandbox I/O on tool paths (Blockbuster-enforced).
 16. As an **SRE**, I want live integration tests against a real CubeSandbox
@@ -155,11 +163,12 @@ The integration is deliberately shallow (L1 of the fusion roadmap):
 
 7. **Single-instance ownership.** The provider reports
    `supports_cross_process = False` and uses the in-process ownership path only.
-   A startup warning fires when the deployment shape implies multiple Gateway
-   instances (mirroring the existing memory-store warning), so half-HA
-   configurations are loud rather than silent. Redis ownership for this provider
-   is follow-up work that must run the shared ownership-store contract suite
-   before it ships.
+   It logs an unconditional startup warning whenever `supports_cross_process`
+   is `False` (mirroring `AioSandboxProvider`'s memory-store warning at
+   `aio_sandbox_provider.py:315-320`, rather than attempting to infer deployment
+   shape), so half-HA multi-worker configurations are loud rather than silent.
+   Redis ownership for this provider is follow-up work that must run the shared
+   ownership-store contract suite before it ships.
 
 8. **Skills projection.** Identical policy model to E2B: unrestricted threads
    get a one-shot upload of the enabled-only shared projection; policy-scoped
@@ -188,7 +197,7 @@ The integration is deliberately shallow (L1 of the fusion roadmap):
     sandbox lifecycle (create/reuse/kill), metadata/discovery surface, and
     documented vs actual pause/resume availability. Each row ends in one of:
     **parity** / **adapted in provider** / **documented limitation**. The
-    checklist lands as an appendix to this spec in the same PR.
+    checklist lands as an appendix to this spec in the implementation PR.
 
 12. **Documentation.** `sandbox/AGENTS.md` gains a provider section per the
     repo's documentation-update policy; root `AGENTS.md` and `README.md` are
@@ -201,7 +210,9 @@ public `SandboxProvider`/`Sandbox` interface only* — never implementation
 details. The CubeSandbox service is mocked at the E2B-compatible SDK/HTTP
 boundary, exactly where existing E2B tests cut. Default CI stays offline and
 deterministic; anything requiring a real CubeSandbox is an env-gated
-integration tier, mirroring `DEER_FLOW_TEST_REDIS_URL` (self-skips when unset).
+integration tier, mirroring `DEER_FLOW_TEST_REDIS_URL` (which defaults to
+`redis://localhost:6379/15` and self-skips when no server is reachable at that
+URL via `_redis_available()`).
 
 Five seams, existing ones preferred:
 
@@ -256,6 +267,8 @@ single-node deployment, excluded from default CI like the Redis tier.
 - **Strategic context:** this spec is L1 of the DeerFlow × CubeSandbox fusion
   roadmap. L2/L3 items are intentionally parked (see Out of Scope) so this PR
   lands independently; each will get its own spec with its own seams.
-- **Acceptance:** per repo TDD policy, the PR ships with the offline test suite
-  green (`make test`, `make test-blocking-io`), the parity checklist filled in,
-  and docs updated in the same change set.
+- **Acceptance:** this docs-only PR captures the draft spec for feedback. The
+  follow-up implementation PR ships, per repo TDD policy, with the offline test
+  suite green (`make test`, `make test-blocking-io`), the Phase-0 parity
+  checklist filled in as an appendix to this spec, and docs updated in the same
+  change set.
