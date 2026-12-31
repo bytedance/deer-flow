@@ -107,6 +107,7 @@ _SUMMARY_RENDER_CHAR_BUDGET = DEFAULT_SUMMARY_RENDER_CHAR_BUDGET
 # so the cached prompt prefix does not move when the question changes (#10104).
 _SUMMARY_QUERY_RESCUE_CHAR_BUDGET = 2000
 _SUMMARY_OMISSION_MARKER = "\n...\n"
+_SUMMARY_SUPPLEMENT_FIELD = "summary_supplement"
 _QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[._:-][A-Za-z0-9]+)*")
 _QUERY_STOPWORDS = frozenset(
     {
@@ -175,6 +176,7 @@ _ARTIFACT_DELTA_AUTHORITY_CONTRACT = "\n".join(
     ]
 )
 _SUMMARY_HEADING = "## Conversation summary so far"
+_SUMMARY_SUPPLEMENT_HEADING = "## Summary lines restored for this question"
 _TASK_NOTES_HEADING = "## Task working notes"
 # The exception names the element by position: the one that opens the data
 # message. Within that message only the renderer can emit a raw <active_goal>,
@@ -212,10 +214,6 @@ def _bound_text(text: str, cap: int) -> str:
     return f"{text[:head]}{omitted_marker}{text[-tail:]}"
 
 
-def _needle_in_text(needle: str, text: str) -> bool:
-    return re.search(rf"(?<![A-Za-z0-9]){re.escape(needle)}(?![A-Za-z0-9])", text, flags=re.IGNORECASE) is not None
-
-
 def _query_needles(query: str) -> list[str]:
     needles: list[str] = []
     seen: set[str] = set()
@@ -233,14 +231,32 @@ def _query_needles(query: str) -> list[str]:
     return needles
 
 
-def _distinctive_query_needles(needles: list[str], summary: str) -> list[str]:
-    lines = [line for line in summary.splitlines() if line.strip()]
-    if not lines:
+def _summary_token_index(summary: str) -> tuple[list[str], dict[str, set[int]], int]:
+    """Index each summary line once so lookup does not rescan every token."""
+    lines = summary.splitlines()
+    index: dict[str, set[int]] = {}
+    nonempty = 0
+    for line_number, line in enumerate(lines):
+        if not line.strip():
+            continue
+        nonempty += 1
+        seen_on_line: set[str] = set()
+        for raw in _QUERY_TOKEN_RE.findall(line):
+            key = raw.strip("._:-").casefold()
+            if not key or key in seen_on_line:
+                continue
+            seen_on_line.add(key)
+            index.setdefault(key, set()).add(line_number)
+    return lines, index, nonempty
+
+
+def _distinctive_query_needles(needles: list[str], token_index: dict[str, set[int]], nonempty_lines: int) -> list[str]:
+    if nonempty_lines <= 0:
         return []
-    limit = max(2, len(lines) // 5)
+    limit = max(2, nonempty_lines // 5)
     distinctive: list[str] = []
     for needle in needles:
-        hits = sum(1 for line in lines if _needle_in_text(needle, line))
+        hits = len(token_index.get(needle.casefold(), ()))
         if 0 < hits <= limit:
             distinctive.append(needle)
     return distinctive
@@ -249,35 +265,47 @@ def _distinctive_query_needles(needles: list[str], summary: str) -> list[str]:
 def _query_relevant_omitted_lines(summary: str, bounded: str, query: str, extra_budget: int) -> list[str]:
     if extra_budget <= 0 or not query.strip():
         return []
-    needles = _distinctive_query_needles(_query_needles(query), summary)
+    lines, token_index, nonempty_lines = _summary_token_index(summary)
+    # Intersect with the summary index first: a long pasted query may contain
+    # thousands of tokens, but only tokens that occur in the summary can recover
+    # an omitted line.
+    present = [needle for needle in _query_needles(query) if needle.casefold() in token_index]
+    needles = _distinctive_query_needles(present, token_index, nonempty_lines)
     if not needles:
         return []
+    candidate_lines: set[int] = set()
+    for needle in needles:
+        candidate_lines.update(token_index.get(needle.casefold(), ()))
     rescued: list[str] = []
     used = 0
-    for line in summary.splitlines():
+    for line_number in sorted(candidate_lines):
+        line = lines[line_number]
         if not line.strip() or line in bounded:
-            continue
-        if not any(_needle_in_text(needle, line) for needle in needles):
             continue
         extra = len(line) + (1 if rescued else 0)
         if used + extra > extra_budget:
-            break
+            continue
         rescued.append(line)
         used += extra
     return rescued
 
 
-def _render_summary_text(summary_text: str, cap: int, query_text: str | None = None) -> str:
-    """Bound a summary for the prompt, restoring query-named lines from the omitted middle."""
-    bounded = _bound_text(summary_text, cap)
-    if not query_text or bounded == summary_text or _SUMMARY_OMISSION_MARKER not in bounded:
-        return bounded
-    rescued = _query_relevant_omitted_lines(summary_text, bounded, query_text, _SUMMARY_QUERY_RESCUE_CHAR_BUDGET)
+def _render_summary_supplement(lines: list[str]) -> str:
+    body = escape("\n".join(lines), quote=False) if lines else ""
+    return f"{_SUMMARY_SUPPLEMENT_HEADING}\n{body}"
+
+
+def _summary_query_supplement(summary_text: str | None, query_text: str, cap: int) -> str | None:
+    """Return a bounded supplement of query-named omitted lines, or None."""
+    if not summary_text or not query_text.strip():
+        return None
+    bounded = _bound_text(str(summary_text), cap)
+    if bounded == summary_text or _SUMMARY_OMISSION_MARKER not in bounded:
+        return None
+    rescued = _query_relevant_omitted_lines(str(summary_text), bounded, query_text, _SUMMARY_QUERY_RESCUE_CHAR_BUDGET)
     if not rescued:
-        return bounded
-    head, _, tail = bounded.partition(_SUMMARY_OMISSION_MARKER)
-    extra = "\n".join(rescued)
-    return f"{head}{_SUMMARY_OMISSION_MARKER}{extra}{_SUMMARY_OMISSION_MARKER}{tail}"
+        return None
+    return _render_summary_supplement(rescued)
 
 
 def _current_user_query_text(messages: list[AnyMessage]) -> str:
@@ -309,7 +337,6 @@ def _render_durable_sections(
     active_result_refs: set[str] | None = None,
     pii_redaction_config: PiiRedactionConfig | None = None,
     summary_render_char_budget: int = _SUMMARY_RENDER_CHAR_BUDGET,
-    query_text: str | None = None,
 ) -> dict[str, str]:
     """Render each durable field as its own section, in display order.
 
@@ -325,7 +352,7 @@ def _render_durable_sections(
         sections["goal"] = f"{_ACTIVE_GOAL_OPEN}\n{escape(bounded_goal, quote=False)}\n{_ACTIVE_GOAL_CLOSE}"
 
     if summary_text:
-        bounded_summary = _render_summary_text(str(summary_text), summary_render_char_budget, query_text)
+        bounded_summary = _bound_text(str(summary_text), summary_render_char_budget)
         sections["summary"] = f"{_SUMMARY_HEADING}\n{escape(bounded_summary, quote=False)}"
 
     sections.update(delegation_ledger.render_delegation_sections(ledger or [], active_result_refs=active_result_refs, pii_redaction_config=pii_redaction_config))
@@ -692,6 +719,7 @@ def _restated_update_fields(message: AnyMessage) -> set[str]:
     # the wrong field. Only the renderer's own heading or goal wrapper names it.
     headers = {
         "summary": _SUMMARY_HEADING,
+        _SUMMARY_SUPPLEMENT_FIELD: _SUMMARY_SUPPLEMENT_HEADING,
         "delegations": delegation_ledger.DELEGATION_LEDGER_HEADING,
         "delegation_excerpts": delegation_ledger.DELEGATION_EXCERPTS_HEADING,
         "skills": skill_context.SKILL_CONTEXT_HEADING,
@@ -734,7 +762,7 @@ def durable_context_compaction_rescue(candidates: list[AnyMessage], *, later: li
         else:
             # Only whole-field replacements can retire an earlier update.
             # Authorization can filter skill rows individually on replay.
-            covered.update(fields & {"goal", "summary", "delegations", "delegation_excerpts", "artifacts", "task_notes"})
+            covered.update(fields & {"goal", "summary", _SUMMARY_SUPPLEMENT_FIELD, "delegations", "delegation_excerpts", "artifacts", "task_notes"})
         kept.append(message)
     return kept[::-1]
 
@@ -1133,7 +1161,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             updates["skill_context"] = skills
         return updates or None
 
-    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage], *, query_text: str | None = None) -> dict[str, str]:
+    def _durable_sections(self, state: AgentState, runtime: Runtime | None, messages: list[AnyMessage]) -> dict[str, str]:
         active_result_refs = None
         if state.get("summary_text") and state.get("delegations"):
             # result_ref uses the tool message id, falling back to the provider call id.
@@ -1161,7 +1189,6 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             active_result_refs=active_result_refs,
             pii_redaction_config=self._pii_redaction_config,
             summary_render_char_budget=self._summary_render_char_budget,
-            query_text=query_text,
         )
 
     def _plan_emission(self, state: AgentState, messages: list[AnyMessage], runtime: Runtime | None) -> tuple[HumanMessage | None, dict | None, list[AnyMessage]]:
@@ -1174,17 +1201,17 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         durable field inserts the authority contract and intentionally resets
         that prefix. The snapshot summary stays query-independent. A question
         that names a line omitted from that bounded summary rides a hidden
-        update instead. Anything that changes afterwards is a new hidden message
-        appended after the whole latest turn, so the request stream keeps
-        growing instead of diverging.
+        supplement instead. Anything that changes afterwards is a new hidden
+        message appended after the whole latest turn, so the request stream
+        keeps growing instead of diverging.
         """
         # The frozen snapshot stays query-independent: a later question must not
         # rewrite the cached prefix. Query-named lines from an omitted middle
-        # ride a hidden update instead, which supersedes the summary field.
+        # ride a separate supplement field, so the base summary digest stays
+        # stable and an unrelated follow-up does not restate the whole summary.
         snapshot_sections = self._durable_sections(state, runtime, messages)
-        sections = self._durable_sections(state, runtime, messages, query_text=_current_user_query_text(messages))
+        sections = dict(snapshot_sections)
         snapshot_digests = {name: _section_digest(text) for name, text in snapshot_sections.items()}
-        digests = {name: _section_digest(text) for name, text in sections.items()}
         snapshot = state.get("durable_context_snapshot")
         anchor_write: dict | None = None
         if (
@@ -1209,6 +1236,15 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             )
         last_data = _last_durable_data_message(messages)
         visible = _recorded_section_digests(last_data) if last_data is not None else dict(snapshot.get("sections") or {})
+        redacted_summary = redact_text(state.get("summary_text"), self._pii_redaction_config)
+        supplement = _summary_query_supplement(redacted_summary, _current_user_query_text(messages), self._summary_render_char_budget)
+        if supplement is not None:
+            sections[_SUMMARY_SUPPLEMENT_FIELD] = supplement
+        elif _SUMMARY_SUPPLEMENT_FIELD in visible:
+            # Keep the field present so clearing it is an update, not a removal
+            # that would restate every durable section.
+            sections[_SUMMARY_SUPPLEMENT_FIELD] = _render_summary_supplement([])
+        digests = {name: _section_digest(text) for name, text in sections.items()}
         changed = [name for name in sections if digests[name] != visible.get(name)]
         removed = [name for name in visible if name not in sections]
         pending: list[AnyMessage] = []

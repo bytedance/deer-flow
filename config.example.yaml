@@ -2672,8 +2672,8 @@ summarization:
 
   # Maximum characters of the saved summary rendered into the model prompt.
   # Longer summaries keep the start and end. When the current question names a
-  # line from the omitted middle, that line is restored within a small extra
-  # budget so a lookup can succeed with tools disabled.
+  # line from the omitted middle, that line is restored as a separate supplement
+  # within a small extra budget so a lookup can succeed with tools disabled.
   summary_render_char_budget: 6000
 
 # ============================================================================

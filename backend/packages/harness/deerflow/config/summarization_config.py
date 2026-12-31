@@ -121,7 +121,7 @@ class SummarizationConfig(BaseModel):
         default=DEFAULT_SUMMARY_RENDER_CHAR_BUDGET,
         ge=1,
         description="Maximum characters of summary_text rendered into the durable-context prompt. Longer summaries keep the start and end; "
-        "lines from the omitted middle that the current user query names are restored within a small extra budget.",
+        "lines from the omitted middle that the current user query names are restored as a separate supplement within a small extra budget.",
     )
 
     @field_validator("summary_render_char_budget", mode="before")

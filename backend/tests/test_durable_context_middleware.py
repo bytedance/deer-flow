@@ -2458,3 +2458,74 @@ class TestSummaryRenderBudget:
         assert "<script>alert(1)</script>" not in visible
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in visible
         assert summary == "\n".join(lines)
+
+    def test_oversized_earlier_match_does_not_block_a_later_answer(self):
+        pickup_details = "Pickup details for order 40: " + ("note " * 420)
+        assert len(pickup_details) > durable_context_module._SUMMARY_QUERY_RESCUE_CHAR_BUDGET
+        lines = [_book_fair_order_line(index) for index in range(1, 65)]
+        lines.insert(39, pickup_details)
+        summary = "\n".join(lines)
+        bounded = durable_context_module._bound_text(summary, durable_context_module._SUMMARY_RENDER_CHAR_BUDGET)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content=_BOOK_FAIR_LOOKUP_QUERY)], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert pickup_details not in bounded
+        assert _BOOK_FAIR_PICKUP_CODE not in bounded
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+        assert pickup_details not in visible
+
+    def test_alternating_lookups_do_not_reappend_the_base_summary(self):
+        summary = _book_fair_summary()
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "summary-lookup-supplement"}}
+        turns = [
+            "Thanks, continue.",
+            _BOOK_FAIR_LOOKUP_QUERY,
+            "Thanks again.",
+            "What is the pickup code for order 41? Give only the code, or UNKNOWN if it isn't listed.",
+        ]
+        durable_sizes = []
+        summary_heading_counts = []
+
+        first = agent.invoke({"messages": [HumanMessage(content=turns[0])], "summary_text": summary}, config)
+        snapshot = first["durable_context_snapshot"]
+        for query in turns[1:]:
+            visible = _model_input_text(model.received[-1])
+            durable_sizes.append(sum(len(str(message.content)) for message in model.received[-1] if message.additional_kwargs.get("durable_context_data")))
+            summary_heading_counts.append(visible.count(durable_context_module._SUMMARY_HEADING))
+            agent.invoke({"messages": [HumanMessage(content=query)]}, config)
+        visible = _model_input_text(model.received[-1])
+        durable_sizes.append(sum(len(str(message.content)) for message in model.received[-1] if message.additional_kwargs.get("durable_context_data")))
+        summary_heading_counts.append(visible.count(durable_context_module._SUMMARY_HEADING))
+
+        assert first["summary_text"] == summary
+        assert snapshot["content"].count(durable_context_module._SUMMARY_HEADING) == 1
+        assert _BOOK_FAIR_PICKUP_CODE not in snapshot["content"]
+        assert summary_heading_counts == [1, 1, 1, 1]
+        assert _BOOK_FAIR_PICKUP_CODE in _model_input_text(model.received[1])
+        assert "BOOK-141" in visible
+        for previous, current in zip(durable_sizes, durable_sizes[1:]):
+            assert current - previous < durable_context_module._SUMMARY_RENDER_CHAR_BUDGET
+        assert agent.get_state(config).values["durable_context_snapshot"] == snapshot
+        assert agent.get_state(config).values["summary_text"] == summary
+
+    @pytest.mark.asyncio
+    async def test_long_pasted_query_still_recovers_an_omitted_middle_line(self):
+        summary = _book_fair_summary()
+        pasted = " ".join(f"paste{index:05d}" for index in range(4000))
+        query = f"{pasted} {_BOOK_FAIR_LOOKUP_QUERY}"
+        assert len(query) > 33000
+        assert "40" in durable_context_module._query_needles(query)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        await agent.ainvoke({"messages": [HumanMessage(content=query)], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+        assert "Order 01:" in visible
+        assert "Order 64:" in visible
