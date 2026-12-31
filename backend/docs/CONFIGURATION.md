@@ -2321,11 +2321,19 @@ and keeps the local thread data. Retry thread deletion after the eviction
 finishes. When retrying a failed deletion, the provider waits up to
 `ready_timeout` for termination or a 404. An unconfirmed retry keeps the
 slot occupied until deletion is confirmed or the original lifetime expires.
-With `overflow_policy: reject`, warm evictions require the same confirmation
-with or without a thread workspace. At capacity, a later acquisition rechecks
-unconfirmed deletions before rejecting the request or evicting another
-sandbox. Workspace handoff also checks known holders missing from the claim
-listing. If their status is unavailable, retry the acquisition later.
+
+With `overflow_policy: reject`, the provider also waits for confirmation
+after warm eviction, thread cleanup or failed setup of a newly created
+sandbox. If the server accepts the deletion but a temporary status check
+failure prevents confirmation, the Gateway returns HTTP 503 for thread
+deletion and keeps the local data for a retry.
+
+At capacity, a later acquisition rechecks unconfirmed deletions before
+rejecting the request or evicting another sandbox. If an earlier holder of
+the requested workspace occupies the last slot, the provider can terminate
+that holder before reserving the slot. Handoff checks known holders missing
+from the claim listing and waits for stopping holders to finish. If their
+status is unavailable, retry the acquisition later.
 
 **boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
 
