@@ -587,7 +587,8 @@ function mockGateway() {
       throw new TypeError("Failed to fetch");
     },
     connection: undefined as unknown as ReadableStreamDefaultController,
-    cutFirstEvent: false,
+    // What the first stream of a run sends before it closes.
+    firstAnswer: undefined as string | undefined,
     saved: [] as { type: string; content: unknown }[],
     saveReply() {
       gateway.status = "success";
@@ -691,7 +692,7 @@ function mockGateway() {
       ({ input } = JSON.parse(init.body as string));
       gateway.saved.push(...input.messages);
       gateway.requests.push("send");
-      return sse(gateway.cutFirstEvent ? frame(1).slice(0, 40) : frame(1));
+      return sse(gateway.firstAnswer ?? frame(1));
     }
     const cursor = new Headers(init.headers).get("Last-Event-ID");
     gateway.requests.push(cursor ?? "");
@@ -888,25 +889,6 @@ test.each(["data: ", "{}]", "\nid: ", "\nid: 2", "\nid: 2-0\n"])(
   },
 );
 
-test("shows the saved reply when its first event is cut", async () => {
-  const gateway = mockGateway();
-  gateway.cutFirstEvent = true;
-  gateway.failures = Infinity;
-  gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
-  const { result, unmount } = renderThread();
-  await flushFrames();
-  await send(result, "Count");
-  act(() => gateway.connection.close());
-  await waitSeconds(7);
-  expect(result.current.thread.isLoading).toBe(true);
-  gateway.saveReply();
-  await waitSeconds(10);
-  expect(shownText(result)).toEqual(["Count", "12"]);
-  expect(result.current.thread.isLoading).toBe(false);
-  expect(toastMockState.error).not.toHaveBeenCalled();
-  unmount();
-});
-
 test.each(["missing", "error"])(
   "keeps the partial reply when only the question was saved (run %s)",
   async (status) => {
@@ -930,6 +912,101 @@ test.each(["missing", "error"])(
 );
 
 describe.each(["sent", "reopened"])("a %s question", (opened) => {
+  const answers = {
+    nothing: "",
+    "a heartbeat": ": heartbeat\n\n",
+    "metadata without an id": 'event: metadata\ndata: {"run_id":"run-1"}\n\n',
+    "a custom event": "event: custom\ndata: {}\n\n",
+    ...(opened === "sent" && {
+      "a cut event": "event: messages\ndata: [{",
+    }),
+  };
+  test.each(
+    Object.entries(answers).flatMap(([first, answer]) => [
+      { first, then: "rejoins", answer },
+      { first, then: "409", answer },
+    ]),
+  )("goes on when the stream closes after $first ($then)", async (given) => {
+    const { then, answer } = given;
+    const gateway = mockGateway();
+    gateway.firstAnswer = answer;
+    const notHere = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    if (then === "409") {
+      gateway.failures = Infinity;
+      gateway.fail = notHere;
+    }
+    if (opened === "reopened") {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+      gateway.failures += 1;
+      gateway.fail = () => {
+        gateway.fail = notHere;
+        return new Response(gateway.firstAnswer, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      };
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") {
+      await send(result, "Count");
+      act(() => gateway.connection.close());
+    }
+    await waitSeconds(7);
+    expect(result.current.thread.isLoading).toBe(true);
+    gateway.saveReply();
+    if (then === "rejoins") {
+      expect(shownText(result)).toEqual(["Count", "1"]);
+      expect(gateway.requests).toEqual([opened === "sent" ? "send" : "-1", ""]);
+      // The rest of the reply still arrives when the connection breaks again.
+      act(() => gateway.connection.close());
+    }
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    expect(toastMockState.error).not.toHaveBeenCalled();
+    expect(gateway.requests.slice(1)).not.toContain("send");
+    unmount();
+  });
+
+  test.each([
+    "",
+    ": heartbeat\n\n",
+    "event: custom\ndata: {}\n\n",
+    "event: messages\ndata: [{",
+    "409",
+  ])("goes on when the first stream after a gap sends %j", async (answer) => {
+    const gateway = mockGateway();
+    const gap = gapResponse("1-0");
+    const lost = answer === "409";
+    const answers = [
+      lost
+        ? Response.json(NOT_ON_THIS_WORKER, { status: 409 })
+        : new Response(answer, { headers: gap.headers }),
+    ];
+    if (opened === "sent") gateway.firstAnswer = await gap.text();
+    else {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+      answers.unshift(gap);
+    }
+    gateway.failures = answers.length;
+    gateway.fail = () => answers.shift()!;
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") await send(result, "Count");
+    await waitSeconds(5);
+    expect(gateway.requests.slice(1)).toEqual(lost ? ["1-0"] : ["1-0", "1-0"]);
+    expect(shownText(result)).toEqual(lost ? ["Count"] : ["Count", "2"]);
+    expect(result.current.thread.isLoading).toBe(true);
+    act(() => (lost ? gateway.saveReply() : gateway.end()));
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    expect(toastMockState.error).not.toHaveBeenCalled();
+    unmount();
+  });
+
   test.each([401, 404])("stops once when it gets a %d", async (status) => {
     const gateway = mockGateway();
     if (opened === "reopened") {

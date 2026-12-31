@@ -561,8 +561,10 @@ async function* recoverStreamReplayGaps({
 
   while (true) {
     let gap: StreamReplayGapData | undefined;
+    let empty = true;
     try {
       for await (const entry of stream) {
+        empty &&= !["messages", "values"].includes(entry.event);
         disconnectError = undefined;
         if (entry.event === "gap") {
           gap = parseStreamReplayGap(entry.data);
@@ -576,16 +578,22 @@ async function* recoverStreamReplayGaps({
         yield entry;
         // The reply is complete, even if the connection drops before it closes.
         ended = entry.event === "end";
-        if (ended && recoveryAttempts === 0) return;
+        if (ended && (recoveryAttempts === 0 || !started)) return;
         if (ended) {
           reconnectAttempts = 0;
           break;
         }
       }
       // Only `end` finishes a reply, and a gap is handled below. A proxy or a
-      // server shutdown can also close the response in the middle of one. After
-      // a gap the view still misses the part that was lost in it.
-      if (!gap && started && !signal?.aborted) {
+      // server shutdown can also close the response in the middle of one, or
+      // before its first part. After a gap the view still misses the part that
+      // was lost in it.
+      if (
+        !gap &&
+        (started || recoveryAttempts > 0 || (empty && expectedRunId())) &&
+        !signal?.aborted
+      ) {
+        started = true;
         throw new TypeError("The connection closed before the reply finished.");
       }
     } catch (error) {
@@ -597,9 +605,12 @@ async function* recoverStreamReplayGaps({
         !runId ||
         !(
           started ||
-          // The connection can break before the first part of a new reply.
-          (submittedInput !== undefined && isDisconnectError(error)) ||
-          (reconnectRun && isInactiveRunStreamError(error))
+          // The connection can break before the first part of a new reply, or
+          // of the rest after a gap.
+          ((submittedInput !== undefined || recoveryAttempts > 0) &&
+            isDisconnectError(error)) ||
+          ((submittedInput !== undefined || reconnectRun) &&
+            isInactiveRunStreamError(error))
         )
       ) {
         throw error;
