@@ -285,4 +285,5 @@ up to 20 matches. Filenames take priority over summaries, then matching passages
 in readable text.
 Search uses existing text conversions for Office files and PDFs. A notice appears
 when a scan reaches its limit or skips content. Select a result to open the shelf
-file in a new tab or download it, depending on its format.
+file in a new tab or download it, depending on its format. If the original file
+is missing or damaged, the result shows **Content missing** without a link.

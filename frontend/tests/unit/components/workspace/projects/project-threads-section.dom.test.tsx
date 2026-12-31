@@ -103,6 +103,14 @@ const documents = {
       name: "proposal.txt",
       matched: "content",
       excerpt: "Full budget <script>",
+      content_missing: false,
+    },
+    {
+      id: "d-2",
+      name: "budget.txt",
+      matched: "name",
+      excerpt: "budget.txt",
+      content_missing: true,
     },
   ],
   stop_reason: "complete",
@@ -139,6 +147,8 @@ describe("ProjectThreadsSection", () => {
       "/api/projects/alpha/documents/d-1/content",
     );
     expect(screen.getByText("Full budget <script>")).toBeDefined();
+    expect(screen.getByText("budget.txt").closest("a")).toBeNull();
+    expect(screen.getByText("Content missing")).toBeDefined();
     expect(screen.queryByText("Original")).toBeNull();
     fireEvent.click(
       await screen.findByRole("button", { name: "Show more results" }),

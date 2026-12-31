@@ -1857,12 +1857,14 @@ optional integer `limit` defaults to 20 and accepts 1–50. Invalid input return
 
 Matches are literal, case-insensitive substrings. The response ranks file names
 first, then summaries, then text, with one hit per document. Within a tier, the
-most recently updated documents come first. Use the returned `id` with the
-document content endpoint to open the file.
+most recently updated documents come first. Each hit includes `content_missing`,
+as in the document list. If the original is missing or its size has changed,
+the hit stays in the results and does not count toward `skipped`. Only offer
+a link to the document content endpoint when `content_missing` is false.
 
 ```json
 {
-  "results": [{"id":"doc1","name":"notes.md","matched":"content","excerpt":"Sales forecast for June"}],
+  "results": [{"id":"doc1","name":"notes.md","matched":"content","excerpt":"Sales forecast for June","content_missing":false}],
   "stop_reason":"complete",
   "content_scanned":true,
   "skipped":0,

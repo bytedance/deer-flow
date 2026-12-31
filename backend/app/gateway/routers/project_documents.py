@@ -95,6 +95,7 @@ class ProjectDocumentSearchHit(BaseModel):
     name: str
     matched: Literal["name", "summary", "content"]
     excerpt: str
+    content_missing: bool
 
 
 class ProjectDocumentSearchResponse(BaseModel):
@@ -228,11 +229,21 @@ async def search_project_documents(project_id: str, body: ProjectDocumentSearchR
     user_id = get_effective_user_id()
     rows = await repo.list_active(project_id, limit=_SEARCH_MAX_DOCUMENTS + 1, offset=0, user_id=user_id)
     result = await search_shelf_rows(repo, rows[:_SEARCH_MAX_DOCUMENTS], user_id=user_id, query=body.query, limit=body.limit)
+    # Name and summary matches can bypass the original. Check only the returned
+    # hits, in search rank order rather than shelf order.
+    hits = result["results"]
+    if hits:
+        rows_by_id = {row["id"]: row for row in rows}
+        hit_rows = [rows_by_id[hit["id"]] for hit in hits]
+        intact = await run_file_io(_content_intact_batch, get_paths(), user_id=user_id, rows=hit_rows)
+        for hit, ok in zip(hits, intact, strict=True):
+            hit["content_missing"] = not ok
+
     stop_reason = result["stop_reason"]
     if stop_reason == "complete" and len(rows) > _SEARCH_MAX_DOCUMENTS:
         stop_reason = "budget"
     return ProjectDocumentSearchResponse(
-        results=result["results"],
+        results=hits,
         stop_reason=stop_reason,
         content_scanned=result["content_scanned"],
         skipped=sum(result["skipped"].values()),

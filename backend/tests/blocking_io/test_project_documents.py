@@ -239,6 +239,7 @@ async def test_search_dispatches_off_the_loop(tmp_path, monkeypatch, entry) -> N
                 body = docs_router.ProjectDocumentSearchRequest(query="needle")
                 response = await call_unwrapped(docs_router.search_project_documents, env.project_id, request=request, body=body)
                 assert response.results[0].matched == "content"
+                assert calls.count("_content_intact_batch") == 1
             finally:
                 reset_current_user(token)
         assert "_content_intact" in calls

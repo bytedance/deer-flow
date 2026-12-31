@@ -289,6 +289,14 @@ test("project search connects document excerpts and matching messages to their s
             name: "Timeline.md",
             matched: "content",
             excerpt: "The launch window closes on October 20.",
+            content_missing: false,
+          },
+          {
+            id: "doc-2",
+            name: "launch.txt",
+            matched: "name",
+            excerpt: "launch.txt",
+            content_missing: true,
           },
         ],
         stop_reason: "complete",
@@ -308,6 +316,9 @@ test("project search connects document excerpts and matching messages to their s
   const file = page.getByRole("link", { name: /Timeline.md/ });
   await expect(file).toContainText("The launch window closes on October 20.");
   await expect(file).toHaveAttribute("href", `${shelf}/doc-1/content`);
+  await expect(page.getByText("launch.txt")).toBeVisible();
+  await expect(page.getByText("Content missing")).toBeVisible();
+  await expect(page.getByRole("link", { name: /launch\.txt/ })).toHaveCount(0);
   await message.click();
   await expect(page).toHaveURL(
     new RegExp(`/workspace/chats/${THREAD_ID}\\?message=msg%2F2&message_seq=3`),

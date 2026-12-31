@@ -188,8 +188,8 @@ class TestDocumentSearch:
             assert response.status_code == 200
             assert response.json() == {
                 "results": [
-                    {"id": name["id"], "name": "Report.md", "matched": "name", "excerpt": "Report.md"},
-                    {"id": text["id"], "name": "notes.txt", "matched": "content", "excerpt": "季度 report 结果"},
+                    {"id": name["id"], "name": "Report.md", "matched": "name", "excerpt": "Report.md", "content_missing": False},
+                    {"id": text["id"], "name": "notes.txt", "matched": "content", "excerpt": "季度 report 结果", "content_missing": False},
                 ],
                 "stop_reason": "complete",
                 "content_scanned": True,
@@ -203,6 +203,27 @@ class TestDocumentSearch:
             assert limited["results"] == response.json()["results"][:1]
             assert limited["stop_reason"] == "limit"
             assert limited["content_scanned"] is False
+
+    def test_search_keeps_name_match_when_original_is_truncated(self, tmp_path):
+        from deerflow.config.paths import get_paths
+        from deerflow.projects.documents import original_file_path
+
+        app = _build_app(tmp_path)
+        with TestClient(app) as client:
+            pid = _create_project(client)["id"]
+            url = f"/api/projects/{pid}/documents"
+            damaged = _upload(client, pid, "initiative.txt", b"full bytes").json()["document"]
+            healthy = _upload(client, pid, "notes.txt", b"new initiative").json()["document"]
+
+            async def _truncate() -> None:
+                row = await app.state.project_document_repo.get(damaged["id"], user_id="user-a")
+                original_file_path(get_paths(), user_id="user-a", row=row).write_bytes(b"cut")
+
+            anyio.run(_truncate)
+            assert client.get(f"{url}/{damaged['id']}/content").status_code == 409
+            result = client.post(f"{url}/search", json={"query": "initiative"}).json()
+            assert [(hit["id"], hit["content_missing"]) for hit in result["results"]] == [(damaged["id"], True), (healthy["id"], False)]
+            assert result["skipped"] == 0
 
     def test_search_reports_partial_results_and_avoids_conversion(self, tmp_path, monkeypatch):
         monkeypatch.setattr("deerflow.projects.tools._resolve_search_budgets", lambda: (4, 4))

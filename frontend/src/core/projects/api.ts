@@ -253,6 +253,7 @@ export type ProjectDocumentSearch = {
     name: string;
     matched: "name" | "summary" | "content";
     excerpt: string;
+    content_missing: boolean;
   }[];
   stop_reason: "complete" | "limit" | "budget";
   content_scanned: boolean;

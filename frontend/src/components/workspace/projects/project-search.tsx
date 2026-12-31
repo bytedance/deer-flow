@@ -5,6 +5,7 @@ import { FileTextIcon, SearchIcon } from "lucide-react";
 import Link from "next/link";
 import { useState, type ReactNode } from "react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   InputGroup,
@@ -23,6 +24,7 @@ import {
 import { pathOfSearchHit } from "@/core/search/api";
 import { useWorkspaceSearch } from "@/core/search/hooks";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
+import { cn } from "@/lib/utils";
 
 function SearchError({ retry }: { retry: () => void }) {
   const { t } = useI18n();
@@ -105,8 +107,8 @@ export function ProjectSearch({
     !chats.items.length &&
     !chats.hasNextPage &&
     !shelf?.results.length;
-  const row =
-    "hover:bg-muted/50 flex items-start gap-3 rounded-md px-3 py-3 transition-colors";
+  const row = "flex items-start gap-3 rounded-md px-3 py-3";
+  const linkRow = cn(row, "hover:bg-muted/50 transition-colors");
   const heading = "text-muted-foreground text-sm font-medium";
   if (!chats.supported && !canReadDocuments) return children;
   return (
@@ -147,7 +149,7 @@ export function ProjectSearch({
                 <Link
                   key={`${hit.type}:${hit.thread_id}:${hit.message_id ?? ""}:${hit.seq ?? ""}`}
                   href={pathOfSearchHit(hit)}
-                  className={row}
+                  className={linkRow}
                 >
                   <SearchHitContent hit={hit} />
                 </Link>
@@ -170,25 +172,43 @@ export function ProjectSearch({
               {documents.isError && (
                 <SearchError retry={() => void documents.refetch()} />
               )}
-              {shelf?.results.map((doc) => (
-                <a
-                  key={doc.id}
-                  href={urlOfProjectDocumentContent(projectId, doc.id)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={row}
-                >
-                  <FileTextIcon className="mt-0.5 size-4 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="truncate font-medium">{doc.name}</div>
-                    {doc.matched !== "name" && (
-                      <p className="text-muted-foreground mt-1 line-clamp-2 wrap-anywhere">
-                        {doc.excerpt}
-                      </p>
-                    )}
+              {shelf?.results.map((doc) => {
+                const content = (
+                  <>
+                    <FileTextIcon className="mt-0.5 size-4 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium">{doc.name}</span>
+                        {doc.content_missing && (
+                          <Badge variant="destructive">
+                            {t.projects.contentMissing}
+                          </Badge>
+                        )}
+                      </div>
+                      {doc.matched !== "name" && (
+                        <p className="text-muted-foreground mt-1 line-clamp-2 wrap-anywhere">
+                          {doc.excerpt}
+                        </p>
+                      )}
+                    </div>
+                  </>
+                );
+                return doc.content_missing ? (
+                  <div key={doc.id} className={row}>
+                    {content}
                   </div>
-                </a>
-              ))}
+                ) : (
+                  <a
+                    key={doc.id}
+                    href={urlOfProjectDocumentContent(projectId, doc.id)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={linkRow}
+                  >
+                    {content}
+                  </a>
+                );
+              })}
               {shelf?.stop_reason === "limit" && (
                 <p role="status">{t.projects.searchLimit}</p>
               )}
