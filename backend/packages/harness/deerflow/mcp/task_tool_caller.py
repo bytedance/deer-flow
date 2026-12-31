@@ -331,8 +331,7 @@ class McpTaskToolCaller:
         interceptors: list[Any],
         connection_scope: MCPPoolDomain,
     ) -> Any:
-        from langchain_mcp_adapters.interceptors import MCPToolCallRequest
-        from langchain_mcp_adapters.sessions import create_session
+        from deerflow.mcp.session import MCPToolCallRequest, create_session
 
         async def execute(request: MCPToolCallRequest) -> Any:
             call_kwargs: dict[str, Any] = {}
@@ -369,8 +368,7 @@ class McpTaskToolCaller:
                 )
             captured: BaseException | None = None
             call_result: Any | None = None
-            # Bound transport entry and initialization together, keeping the
-            # adapter's AnyIO context managers in the same task for cleanup.
+            # Enter and exit the SDK's AnyIO cancel scopes in the same task.
             try:
                 async with (
                     asyncio.timeout(session_init_timeout_seconds) as init_timeout,
@@ -392,7 +390,7 @@ class McpTaskToolCaller:
                             )
                         else:
                             call_result = await call
-                    except BaseException as exc:  # preserve adapter disconnect semantics
+                    except BaseException as exc:  # Propagate the call error after transport cleanup.
                         captured = exc
             except TimeoutError:
                 if not init_timeout.expired():

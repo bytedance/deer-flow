@@ -66,6 +66,12 @@ async def memory_transport(server):
             group.cancel_scope.cancel()
 
 
+def patch_stdio_transport(monkeypatch, connect):
+    """Use the same offline peer for tool discovery and pooled execution."""
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", connect)
+    monkeypatch.setattr("deerflow.mcp.session.stdio_client", connect)
+
+
 @pytest.fixture
 def discovery_session(monkeypatch):
     from mcp.server import Server
@@ -106,8 +112,9 @@ def discovery_session(monkeypatch):
         session.opened.append("sse")
         return transport((headers or {}).get("Authorization"), url=url)
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio)
+    patch_stdio_transport(monkeypatch, stdio)
     monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", sse)
+    monkeypatch.setattr("deerflow.mcp.session.sse_client", sse)
     return session
 
 

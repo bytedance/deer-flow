@@ -487,7 +487,7 @@ class MCPSessionPool:
         expected_binding: ServerBinding,
     ) -> None:
         """Own one MCP session and fence promotion against binding replacement."""
-        from langchain_mcp_adapters.sessions import create_session
+        from deerflow.mcp.session import create_session
 
         cm = create_session(connection)
         try:
