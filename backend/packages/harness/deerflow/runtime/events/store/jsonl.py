@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from deerflow.runtime.events.message_identity import message_identity
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, allocate_event_seq, match_ai_message_run_id, normalize_message_ids
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, allocate_event_seq, is_visible_ai_event, match_ai_message_run_id, normalize_message_ids
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 from deerflow.utils.thread_id import validate_thread_id
 
@@ -480,8 +480,7 @@ class JsonlRunEventStore(RunEventStore):
             result: dict[str, int] = {}
             for run_id in run_ids:
                 for event in reversed(self._read_run_events(thread_id, run_id)):
-                    caller = str((event.get("metadata") or {}).get("caller", ""))
-                    if event.get("category") == "message" and event.get("event_type") in {"llm.ai.response", "ai_message"} and not caller.startswith(("middleware:", "subagent:")):
+                    if is_visible_ai_event(event):
                         result[run_id] = event["seq"]
                         break
             return result

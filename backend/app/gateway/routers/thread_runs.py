@@ -2082,6 +2082,13 @@ async def _enrich_thread_message_page(
         row["feedback"] = None
         if isinstance(run_id, str) and row["seq"] == last_ai_seq_by_run.get(run_id):
             final_ai_rows.append(row)
+            continue
+        content = row.get("content")
+        if isinstance(content, dict) and _message_type(content) == "ai":
+            # Seeded history may already carry a duration on an intermediate row.
+            extra = content.get("additional_kwargs")
+            if isinstance(extra, dict):
+                extra.pop("turn_duration", None)
     if not final_ai_rows:
         return data
 

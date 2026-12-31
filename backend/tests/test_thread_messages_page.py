@@ -41,13 +41,13 @@ def _make_app(
     return app
 
 
-async def _put_message(store, run_id, message_type, message_id, *, caller="lead_agent"):
+async def _put_message(store, run_id, message_type, message_id, *, caller="lead_agent", **fields):
     return await store.put(
         thread_id="thread-1",
         run_id=run_id,
         event_type="llm.ai.response" if message_type == "ai" else "llm.human.input",
         category="message",
-        content={"type": message_type, "id": message_id, "content": message_id, "additional_kwargs": {}},
+        content={"type": message_type, "id": message_id, "content": message_id, "additional_kwargs": {}, **fields},
         metadata={"caller": caller},
     )
 
@@ -424,9 +424,11 @@ def test_thread_page_scan_rejects_any_row_without_sequence():
         )
 
 
-def test_thread_page_batch_hydrates_duration_for_old_runs():
+@pytest.mark.parametrize("hidden", [{"additional_kwargs": {"hide_from_ui": True}}, {"name": "summary"}])
+def test_thread_page_batch_hydrates_duration_for_old_runs(hidden):
     store = MemoryRunEventStore()
     asyncio.run(_put_message(store, "run-old", "ai", "answer"))
+    asyncio.run(_put_message(store, "run-old", "ai", "hidden", **hidden))
     record = RunRecord(
         run_id="run-old",
         thread_id="thread-1",
@@ -436,11 +438,19 @@ def test_thread_page_batch_hydrates_duration_for_old_runs():
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-01T00:00:07Z",
     )
-    app = _make_app(store, records={"run-old": record})
+    feedback = {"feedback_id": "fb-1", "rating": 1, "comment": "good"}
+    app = _make_app(store, records={"run-old": record}, feedback={"run-old": feedback})
     with TestClient(app) as client:
-        response = client.get("/api/threads/thread-1/messages/page")
+        url = "/api/threads/thread-1/messages/page"
+        latest = client.get(url, params={"limit": 1}).json()
+        older = client.get(url, params={"limit": 1, "before_seq": latest["next_before_seq"]}).json()
 
-    assert response.json()["data"][0]["content"]["additional_kwargs"]["turn_duration"] == 7
+    answer = older["data"][0]
+    assert answer["content"]["id"] == "answer"
+    assert answer["content"]["additional_kwargs"]["turn_duration"] == 7
+    assert answer["feedback"] == feedback
+    assert "turn_duration" not in latest["data"][0]["content"]["additional_kwargs"]
+    assert latest["data"][0]["feedback"] is None
 
 
 def test_thread_page_stamps_turn_duration_on_last_ai_message_only():
@@ -449,7 +459,7 @@ def test_thread_page_stamps_turn_duration_on_last_ai_message_only():
     store = MemoryRunEventStore()
 
     async def seed():
-        await _put_message(store, "run-multi", "ai", "first-answer")
+        await _put_message(store, "run-multi", "ai", "first-answer", additional_kwargs={"turn_duration": 45, "trace_id": "keep"})
         await _put_message(store, "run-multi", "ai", "second-answer")
 
     asyncio.run(seed())
@@ -460,7 +470,7 @@ def test_thread_page_stamps_turn_duration_on_last_ai_message_only():
         status="success",
         on_disconnect="cancel",
         created_at="2026-01-01T00:00:00Z",
-        updated_at="2026-01-01T00:00:07Z",
+        updated_at="2026-01-01T00:00:09Z",
     )
     app = _make_app(store, records={"run-multi": record})
     with TestClient(app) as client:
@@ -473,8 +483,10 @@ def test_thread_page_stamps_turn_duration_on_last_ai_message_only():
     assert older["data"] + latest["data"] == data
     first_row = next(row for row in data if row["content"]["id"] == "first-answer")
     second_row = next(row for row in data if row["content"]["id"] == "second-answer")
-    assert second_row["content"]["additional_kwargs"]["turn_duration"] == 7
-    assert "turn_duration" not in first_row["content"].get("additional_kwargs", {})
+    assert second_row["content"]["additional_kwargs"]["turn_duration"] == 9
+    assert first_row["content"]["additional_kwargs"] == {"trace_id": "keep"}
+    stored = asyncio.run(store.list_messages_by_run("thread-1", "run-multi"))
+    assert stored[0]["content"]["additional_kwargs"]["turn_duration"] == 45
 
 
 def test_thread_page_preserves_tool_and_subagent_wrapper_metadata():

@@ -13,7 +13,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 
 from deerflow.runtime.events.message_identity import message_identity
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, allocate_event_seq
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, allocate_event_seq, is_visible_ai_event
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 
 
@@ -211,8 +211,7 @@ class MemoryRunEventStore(RunEventStore):
         messages_by_run = self._messages_by_run.get(thread_id, {})
         for run_id in run_ids:
             for event in reversed(messages_by_run.get(run_id, [])):
-                caller = str((event.get("metadata") or {}).get("caller", ""))
-                if event.get("category") == "message" and event.get("event_type") in {"llm.ai.response", "ai_message"} and not caller.startswith(("middleware:", "subagent:")):
+                if is_visible_ai_event(event):
                     result[run_id] = event["seq"]
                     break
         return result

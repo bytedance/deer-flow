@@ -88,6 +88,20 @@ def normalize_message_ids(message_ids: set[str]) -> set[str]:
     return {message_id for message_id in message_ids if isinstance(message_id, str) and message_id}
 
 
+def is_visible_ai_event(event: dict) -> bool:
+    """Match AI replies eligible for thread history duration and feedback."""
+    if event.get("category") != "message" or event.get("event_type") not in {"llm.ai.response", "ai_message"}:
+        return False
+    caller = str((event.get("metadata") or {}).get("caller", ""))
+    if caller.startswith(("middleware:", "subagent:")):
+        return False
+    content = event.get("content")
+    if not isinstance(content, dict):
+        return True  # Legacy AI events can carry plain text.
+    extra = content.get("additional_kwargs")
+    return content.get("name") != "summary" and not (isinstance(extra, dict) and extra.get("hide_from_ui") is True)
+
+
 def match_ai_message_run_id(event: object, message_ids: set[str]) -> tuple[str, str] | None:
     """Return a target AI message ID and its valid run ID, if present."""
     if not isinstance(event, dict) or event.get("category") != "message":
@@ -330,7 +344,7 @@ class RunEventStore(abc.ABC):
     ) -> dict[str, int]:
         """Return each run's last AI sequence visible in thread history.
 
-        Exclude middleware and subagent AI messages, just as the page reader does.
+        Skip middleware, subagent, summary and explicitly hidden AI messages.
         ``user_id`` follows the same explicit-caller semantics as
         :meth:`list_messages`.
         """

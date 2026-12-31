@@ -27,7 +27,7 @@ from deerflow.persistence.run.sql import RunRepository
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.events.producer import HistorySeedAuthority, RunEventProducerRejected, current_producer
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard, allocate_event_seq
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard, allocate_event_seq, is_visible_ai_event
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user, resolve_user_id
 from deerflow.utils.time import coerce_iso
 
@@ -618,7 +618,7 @@ class DbRunEventStore(RunEventStore):
         # RunJournal canonically persists AI message rows as
         # ``llm.ai.response``; ``ai_message`` remains for legacy compatibility.
         stmt = (
-            select(RunEventRow.run_id, func.max(RunEventRow.seq))
+            select(RunEventRow)
             .where(
                 RunEventRow.thread_id == thread_id,
                 RunEventRow.run_id.in_(run_ids),
@@ -627,13 +627,21 @@ class DbRunEventStore(RunEventStore):
                 ~func.coalesce(caller, "").like("middleware:%"),
                 ~func.coalesce(caller, "").like("subagent:%"),
             )
-            .group_by(RunEventRow.run_id)
+            .order_by(RunEventRow.seq.desc())
         )
         if resolved_user_id is not None:
             stmt = stmt.where(RunEventRow.user_id == resolved_user_id)
+        # Content is TEXT and may be a serialized message or legacy plain text.
+        # Walk newest first so a hidden tail cannot mask an earlier visible reply.
+        found: dict[str, int] = {}
         async with self._sf() as session:
-            result = await session.execute(stmt)
-            return {run_id: seq for run_id, seq in result if isinstance(seq, int)}
+            rows = await session.stream_scalars(stmt.execution_options(yield_per=len(run_ids)))
+            async for row in rows:
+                if row.run_id not in found and is_visible_ai_event(self._row_to_dict(row)):
+                    found[row.run_id] = row.seq
+                    if len(found) == len(run_ids):
+                        break
+        return found
 
     async def count_messages(
         self,
