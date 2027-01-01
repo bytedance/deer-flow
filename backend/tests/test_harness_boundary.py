@@ -386,6 +386,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def __init__(self) -> None:
         self.targets: dict[str, int] = {}
         self._scopes: list[_ScopeFrame] = []
+        self._break_exits: list[tuple[int, list[tuple[dict[str, set[str]], dict[str, set[str]]]]]] = []
 
     def _record(self, target: str, lineno: int) -> None:
         parts = target.split(".")
@@ -435,7 +436,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 return module_table.get(name, set() if modules_only else {name})
             if name in frame.nonlocals_:
                 return self._lookup_outer_nonlocal(idx, name, modules_only=modules_only)
-            if idx > 0 and name in frame.locals_:
+            if frame.kind == "function" and name in frame.locals_:
                 return set()
             idx -= 1
             while idx > 0 and self._scopes[idx].kind == "class":
@@ -443,14 +444,23 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         return set() if modules_only else {name}
 
     def _resolve_name_paths(self, node: ast.expr) -> list[str]:
+        if isinstance(node, ast.NamedExpr):
+            return self._resolve_name_paths(node.value)
+        if isinstance(node, ast.IfExp):
+            return sorted(set(self._resolve_name_paths(node.body)) | set(self._resolve_name_paths(node.orelse)))
+        if isinstance(node, ast.BoolOp):
+            return sorted(set().union(*(self._resolve_name_paths(value) for value in node.values)))
         attrs: list[str] = []
         current: ast.AST = node
         while isinstance(current, ast.Attribute):
             attrs.append(current.attr)
             current = current.value
-        if not isinstance(current, ast.Name):
+        if isinstance(current, ast.Name):
+            roots = sorted(self._lookup(current.id, modules_only=False))
+        elif isinstance(current, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
+            roots = self._resolve_name_paths(current)
+        else:
             return []
-        roots = sorted(self._lookup(current.id, modules_only=False))
         suffix = list(reversed(attrs))
         return [".".join([root, *suffix]) for root in roots]
 
@@ -468,8 +478,12 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         return set()
 
     def _resolve_module_expr(self, node: ast.expr) -> set[str]:
-        while isinstance(node, ast.NamedExpr):
-            node = node.value
+        if isinstance(node, ast.NamedExpr):
+            return self._resolve_module_expr(node.value)
+        if isinstance(node, ast.IfExp):
+            return self._resolve_module_expr(node.body) | self._resolve_module_expr(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            return set().union(*(self._resolve_module_expr(value) for value in node.values))
         attrs: list[str] = []
         current: ast.AST = node
         while isinstance(current, ast.Attribute):
@@ -479,6 +493,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             roots = self._lookup(current.id, modules_only=True)
         elif isinstance(current, ast.Call):
             roots = self._dynamic_import_return_modules(current)
+        elif isinstance(current, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
+            roots = self._resolve_module_expr(current)
         else:
             return set()
         if not attrs:
@@ -681,23 +697,37 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             live.append(after_else)
         frame.restore(self._merge_frame_states(live) if live else before)
 
+    def visit_Break(self, node: ast.Break) -> None:
+        if self._break_exits and self._break_exits[-1][0] == len(self._scopes):
+            self._break_exits[-1][1].append(self._scopes[-1].snapshot())
+
     def _visit_loop(self, header_expr: ast.expr, target: ast.AST | None, body: list[ast.stmt], orelse: list[ast.stmt]) -> None:
         self.visit(header_expr)
         frame = self._scopes[-1]
         before = frame.snapshot()
-        for _ in range(2):
-            if target is None:
-                self.visit(header_expr)
-            else:
-                for name in _bound_target_names(target):
-                    self._bind_non_module(name)
-                if not isinstance(target, ast.Name):
-                    self.visit(target)
-            for stmt in body:
-                self.visit(stmt)
-            frame.restore(self._merge_frame_states([before, frame.snapshot()]))
+        breaks: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
+        self._break_exits.append((len(self._scopes), breaks))
+        try:
+            for _ in range(2):
+                if target is None:
+                    self.visit(header_expr)
+                else:
+                    for name in _bound_target_names(target):
+                        self._bind_non_module(name)
+                    if not isinstance(target, ast.Name):
+                        self.visit(target)
+                for stmt in body:
+                    self.visit(stmt)
+                frame.restore(self._merge_frame_states([before, frame.snapshot()]))
+        finally:
+            self._break_exits.pop()
         for stmt in orelse:
             self.visit(stmt)
+        if breaks:
+            exits = list(breaks)
+            if not _always_terminates(orelse):
+                exits.append(frame.snapshot())
+            frame.restore(self._merge_frame_states(exits))
 
     def visit_For(self, node: ast.For) -> None:
         self._visit_loop(node.iter, node.target, node.body, node.orelse)
@@ -1019,6 +1049,34 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
     assert _private_framework_imports(match_pattern) == {
         "langchain_openai.chat_models.base._create_usage_metadata": 5,
         "langgraph_sdk._async": 7,
+    }
+
+    class_body_read = tmp_path / "class_body_read.py"
+    class_body_read.write_text(
+        "import langchain_openai.chat_models.base as base\nclass Holder:\n    helper = base._create_usage_metadata\n    base = None\n    ignored = base._not_module\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(class_body_read) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 3,
+    }
+
+    conditional_expr = tmp_path / "conditional_expr.py"
+    conditional_expr.write_text(
+        "import langchain_openai.chat_models.base as base\nimport langgraph_sdk as sdk\nselected = base if enabled else fallback\nselected._create_usage_metadata\nchosen = fallback or sdk\nchosen._async\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(conditional_expr) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 4,
+        "langgraph_sdk._async": 6,
+    }
+
+    loop_break_else = tmp_path / "loop_break_else.py"
+    loop_break_else.write_text(
+        "for _ in [1]:\n    import langchain_openai.chat_models.base as base\n    break\nelse:\n    base = object()\nbase._create_usage_metadata\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(loop_break_else) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 6,
     }
 
 
