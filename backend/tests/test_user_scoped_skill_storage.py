@@ -842,6 +842,55 @@ class TestSkillLoadingRespectsGlobalDisable:
                     assert _is_disabled_skill_path("/mnt/skills/legacy/other-skill/SKILL.md", user_id="alice") is False
                     assert _is_disabled_skill_path("/mnt/skills/integrations/lark-cli/other-skill/SKILL.md", user_id="alice") is False
 
+    def test_drop_disabled_skill_paths_caches_verdicts_by_owning_declared_name(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two nested packages sharing the same top-level directory (``team/``)
+        must not collide in ``_drop_disabled_skill_paths``'s verdict cache."""
+        from deerflow.sandbox.tools import _drop_disabled_skill_paths
+
+        base = tmp_path
+        skills_root = base / "skills"
+        (skills_root / "public").mkdir(parents=True)
+        (skills_root / "custom").mkdir(parents=True)
+
+        user_custom = base / "users" / "alice" / "skills" / "custom"
+        (user_custom / "team" / "disabled-pkg").mkdir(parents=True)
+        (user_custom / "team" / "disabled-pkg" / "SKILL.md").write_text(
+            _skill_content("team-disabled"),
+            encoding="utf-8",
+        )
+        (user_custom / "team" / "enabled-pkg").mkdir(parents=True)
+        (user_custom / "team" / "enabled-pkg" / "SKILL.md").write_text(
+            _skill_content("team-enabled"),
+            encoding="utf-8",
+        )
+
+        ext_file = base / "extensions_config.json"
+        ext_file.write_text(
+            json.dumps({"skills": {"team": {"enabled": False}, "team-disabled": {"enabled": False}}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(ext_file))
+
+        cfg = SimpleNamespace(
+            skills=SimpleNamespace(
+                get_skills_path=lambda: skills_root,
+                container_path="/mnt/skills",
+                use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+            ),
+        )
+        disabled_path = "/mnt/skills/custom/team/disabled-pkg/SKILL.md"
+        enabled_path = "/mnt/skills/custom/team/enabled-pkg/SKILL.md"
+        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base)):
+            with patch("deerflow.config.paths._paths", None):
+                with patch("deerflow.config.get_app_config", return_value=cfg):
+                    # Both orderings must keep only the enabled nested package.
+                    assert _drop_disabled_skill_paths([disabled_path, enabled_path], user_id="alice") == [enabled_path]
+                    assert _drop_disabled_skill_paths([enabled_path, disabled_path], user_id="alice") == [enabled_path]
+
 
 class TestEnabledSkillsByConfigCacheBounded:
     """P2-4: ``_enabled_skills_by_config_cache`` must be bounded so a

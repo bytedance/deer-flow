@@ -261,8 +261,42 @@ def _is_skills_path(path: str) -> bool:
     return path == skills_prefix or path.startswith(f"{skills_prefix}/")
 
 
+def _parse_skills_path(path: str) -> tuple[str | None, tuple[str, ...], str | None]:
+    """Parse a virtual skills path into ``(category, relative_parts, lexical_name)``.
+
+    Returns ``(None, (), None)`` for non-skills paths and category/provider
+    roots.  ``category`` is ``None`` for direct paths such as
+    ``/mnt/skills/my-skill/SKILL.md``.
+    """
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+    normalized = normalize_sandbox_path(path)
+    if not (normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")):
+        return None, (), None
+    # Strip the skills prefix, e.g. "/mnt/skills/"
+    relative = normalized[len(skills_prefix) :].lstrip("/")
+    if not relative:
+        return None, (), None
+    # Expected patterns: "public/<name>/...", "custom/<name>/...",
+    # "legacy/<name>/...", "integrations/<provider>/<name>/..."
+    # or "<name>/..." (direct skill access). Empty segments are dropped so a
+    # directory entry ("public/", as `ls` emits for dirs) is still recognized as
+    # a category root rather than yielding an empty skill name.
+    parts = tuple(part for part in relative.split("/") if part)
+    if not parts:
+        return None, (), None
+    if parts[0] in ("public", "custom", "legacy"):
+        if len(parts) < 2:
+            return None, (), None
+        return parts[0], parts[1:], parts[1]
+    if parts[0] == "integrations":
+        if len(parts) < 3:
+            return None, (), None
+        return "integrations", parts[1:], parts[2]
+    return None, parts, parts[0]
+
+
 def _extract_skill_name_from_skills_path(path: str) -> str | None:
-    """Extract a skill name from a virtual skills path.
+    """Extract a lexical skill name from a virtual skills path.
 
     /mnt/skills/public/bootstrap/SKILL.md → "bootstrap"
     /mnt/skills/custom/my-skill/SKILL.md → "my-skill"
@@ -271,34 +305,84 @@ def _extract_skill_name_from_skills_path(path: str) -> str | None:
     /mnt/skills/public/bootstrap/ → "bootstrap"
     Returns None if the path doesn't contain a recognizable skill name pattern.
     """
-    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
-    normalized = normalize_sandbox_path(path)
-    if not (normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")):
+    return _parse_skills_path(path)[2]
+
+
+_DIRECT_SKILLS_CACHE_KEY = object()
+
+
+def _resolve_skill_target(
+    category: str | None,
+    rel_parts: tuple[str, ...],
+    lexical_name: str,
+    *,
+    user_id: str | None = None,
+    storage=None,
+    prefix_cache: dict | None = None,
+    allow_missing_storage_for_public: bool = False,
+) -> tuple[str | None, str | None, bool, object | None]:
+    """Resolve ``(category, declared_skill_name, is_namespace_dir, storage)``.
+
+    For nested skill packages such as ``/mnt/skills/custom/team/helper/SKILL.md``
+    declaring ``name: team-helper``, returns ``("custom", "team-helper", False, storage)``
+    instead of conflating the namespace segment ``team`` with an unrelated skill.
+    """
+    from deerflow.runtime.user_context import get_effective_user_id
+    from deerflow.skills.storage import get_or_new_user_skill_storage
+
+    if storage is None:
+        try:
+            effective_uid = user_id or get_effective_user_id()
+            storage = get_or_new_user_skill_storage(effective_uid)
+        except Exception:
+            if allow_missing_storage_for_public and category == "public":
+                return category, lexical_name, False, None
+            raise
+
+    if category is not None:
+        resolver = getattr(storage, "_resolve_skill_package_for_relative_path", None)
+        if callable(resolver):
+            owning_skill, is_namespace = resolver(category, rel_parts, prefix_cache=prefix_cache)
+            if owning_skill is not None:
+                return category, owning_skill.name, False, storage
+            if is_namespace:
+                return category, None, True, storage
+        return category, lexical_name, False, storage
+
+    if prefix_cache is not None and _DIRECT_SKILLS_CACHE_KEY in prefix_cache:
+        all_skills = prefix_cache[_DIRECT_SKILLS_CACHE_KEY]
+    else:
+        all_skills = storage.load_skills(enabled_only=False)
+        if prefix_cache is not None:
+            prefix_cache[_DIRECT_SKILLS_CACHE_KEY] = all_skills
+    prefix_matches = [s for s in all_skills if s.relative_path.parts and rel_parts[: len(s.relative_path.parts)] == s.relative_path.parts]
+    if prefix_matches:
+        matching = max(prefix_matches, key=lambda s: len(s.relative_path.parts))
+    else:
+        matching = next((s for s in all_skills if s.name == lexical_name), None)
+    if matching is not None:
+        return matching.category.value, matching.name, False, storage
+    if any(s.relative_path.parts and len(rel_parts) < len(s.relative_path.parts) and s.relative_path.parts[: len(rel_parts)] == rel_parts for s in all_skills):
+        return None, None, True, storage
+    return None, None, False, storage
+
+
+def _resolve_skill_name_for_path(path: str, *, user_id: str | None = None) -> str | None:
+    """Return the owning skill's declared name for *path*, falling back lexically."""
+    category, rel_parts, lexical_name = _parse_skills_path(path)
+    if lexical_name is None:
         return None
-    # Strip the skills prefix, e.g. "/mnt/skills/"
-    relative = normalized[len(skills_prefix) :].lstrip("/")
-    if not relative:
-        return None
-    # Expected patterns: "public/<name>/...", "custom/<name>/...",
-    # "legacy/<name>/...", "integrations/<provider>/<name>/..."
-    # or "<name>/..." (direct skill access). Empty segments are dropped so a
-    # directory entry ("public/", as `ls` emits for dirs) is still recognized as
-    # a category root rather than yielding an empty skill name.
-    parts = [part for part in relative.split("/") if part]
-    if len(parts) >= 2 and parts[0] in ("public", "custom", "legacy"):
-        return parts[1]
-    if len(parts) >= 3 and parts[0] == "integrations":
-        return parts[2]
-    if len(parts) == 1 and parts[0] in ("public", "custom", "legacy", "integrations"):
-        # Category root like /mnt/skills/custom — not a skill path.
-        return None
-    if len(parts) == 2 and parts[0] == "integrations":
-        # Provider root like /mnt/skills/integrations/lark-cli.
-        return None
-    if len(parts) >= 1:
-        # Direct path like /mnt/skills/my-skill/SKILL.md
-        return parts[0]
-    return None
+    try:
+        _, resolved_name, _, _ = _resolve_skill_target(
+            category,
+            rel_parts,
+            lexical_name,
+            user_id=user_id,
+            allow_missing_storage_for_public=True,
+        )
+        return resolved_name or lexical_name
+    except Exception:
+        return lexical_name
 
 
 def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
@@ -307,13 +391,15 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
     Every category respects global disables in ``extensions_config.json``
     (matching ``UserScopedSkillStorage.load_skills``).  Non-public skills
     (``custom``, ``legacy``, ``integrations``) additionally require the
-    per-user ``_skill_states.json`` entry to be enabled.  Unreadable or
-    malformed state fails closed (returns True).
+    per-user ``_skill_states.json`` entry to be enabled.  Nested packages
+    resolve to their owning package's declared ``name`` so an unrelated
+    disabled skill sharing a namespace prefix never blocks them.  Unreadable
+    or malformed state fails closed (returns True).
 
     Returns False for non-skills paths or paths whose skill is enabled.
     """
-    skill_name = _extract_skill_name_from_skills_path(path)
-    if skill_name is None:
+    category, rel_parts, lexical_name = _parse_skills_path(path)
+    if lexical_name is None:
         return False
     from deerflow.config.extensions_config import ExtensionsConfig, _describe_load_failure
 
@@ -329,40 +415,22 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         return True
 
     try:
-        from deerflow.runtime.user_context import get_effective_user_id
-        from deerflow.skills.storage import get_or_new_user_skill_storage
+        resolved_category, skill_name, is_namespace, storage = _resolve_skill_target(
+            category,
+            rel_parts,
+            lexical_name,
+            user_id=user_id,
+            allow_missing_storage_for_public=True,
+        )
+        if is_namespace or resolved_category is None or skill_name is None:
+            return False
 
-        # Determine the category from the path
-        skills_prefix = normalize_sandbox_path(_get_skills_container_path())
-        relative = normalize_sandbox_path(path)[len(skills_prefix) :].lstrip("/")
-        storage = None
-        if relative.startswith("public/"):
-            category = "public"
-        elif relative.startswith("custom/"):
-            category = "custom"
-        elif relative.startswith("legacy/"):
-            category = "legacy"
-        elif relative.startswith("integrations/"):
-            category = "integrations"
-        else:
-            # Try to infer from storage
-            effective_uid = user_id or get_effective_user_id()
-            storage = get_or_new_user_skill_storage(effective_uid)
-            all_skills = storage.load_skills(enabled_only=False)
-            matching = next((s for s in all_skills if s.name == skill_name), None)
-            if matching is None:
-                return False  # Skill doesn't exist, not a disabled skill path
-            category = matching.category.value
-
-        if not ext_config.is_skill_enabled(skill_name, category):
+        if not ext_config.is_skill_enabled(skill_name, resolved_category):
             return True
-        if category == "public":
+        if resolved_category == "public":
             return False
 
         # CUSTOM / LEGACY / INTEGRATIONS: also enforce strict per-user state.
-        if storage is None:
-            effective_uid = user_id or get_effective_user_id()
-            storage = get_or_new_user_skill_storage(effective_uid)
         return not storage._get_skill_enabled_state_strict(skill_name)
     except (OSError, ValueError, KeyError, UnicodeDecodeError) as exc:
         # Access-control check must fail closed: when we can't determine the
@@ -389,34 +457,61 @@ def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None, 
     cannot dodge the check by using the virtual alias.
 
     The enabled-state lookup re-reads ``extensions_config.json`` (or the per-user
-    skill state) on every call, so the verdict is memoized per skill — a 100-match
-    grep must not become 100 config reads.
+    skill state) on every call, so the verdict is memoized per owning skill —
+    a 100-match grep must not become 100 config reads, and sibling nested
+    packages under the same namespace directory keep independent verdicts.
     """
-    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
-    verdicts: dict[tuple[str, str], bool] = {}
+    verdicts: dict[tuple[str, str, bool], bool] = {}
+    prefix_cache: dict = {}
+    storage = None
+    storage_loaded = False
     kept: list[str] = []
     for path in paths:
         skill_path = path
-        skill_name = _extract_skill_name_from_skills_path(skill_path)
-        if skill_name is None and sandbox is not None:
+        category, rel_parts, lexical_name = _parse_skills_path(skill_path)
+        if lexical_name is None and sandbox is not None:
             try:
                 skill_path = sandbox.resolve_access_control_path(path)
             except (OSError, ValueError):
                 skill_path = path
-            skill_name = _extract_skill_name_from_skills_path(skill_path)
-        if skill_name is None:
+            category, rel_parts, lexical_name = _parse_skills_path(skill_path)
+        if lexical_name is None:
             kept.append(path)
             continue
-        # Leading segment (the category, or the skill itself in the direct
-        # layout) plus the name identifies the skill the same way
-        # _is_disabled_skill_path does, so paths sharing a key share a verdict.
-        # Both sides of the slice must be normalized, as the enabled-state check
-        # normalizes: an un-normalized spelling (``/mnt//skills/...``) would
-        # otherwise yield a bogus category and share a cached verdict between a
-        # public and a custom skill with the same name.
-        relative = normalize_sandbox_path(skill_path)[len(skills_prefix) :].lstrip("/")
-        category = relative.split("/")[0]
-        key = (category, skill_name)
+
+        if not storage_loaded:
+            storage_loaded = True
+            try:
+                from deerflow.runtime.user_context import get_effective_user_id
+                from deerflow.skills.storage import get_or_new_user_skill_storage
+
+                storage = get_or_new_user_skill_storage(user_id or get_effective_user_id())
+            except Exception:
+                storage = None
+
+        cache_category = category or rel_parts[0]
+        cache_name = lexical_name
+        is_namespace = False
+        if storage is not None:
+            try:
+                resolved_category, resolved_name, is_namespace, storage = _resolve_skill_target(
+                    category,
+                    rel_parts,
+                    lexical_name,
+                    user_id=user_id,
+                    storage=storage,
+                    prefix_cache=prefix_cache,
+                    allow_missing_storage_for_public=True,
+                )
+                if is_namespace:
+                    cache_name = "/".join(rel_parts)
+                elif resolved_name is not None:
+                    cache_category = resolved_category or cache_category
+                    cache_name = resolved_name
+            except Exception:
+                is_namespace = False
+
+        key = (cache_category, cache_name, is_namespace)
         if key not in verdicts:
             verdicts[key] = _is_disabled_skill_path(skill_path, user_id=user_id)
         if not verdicts[key]:
@@ -3281,7 +3376,7 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str | ToolMes
         user_id = resolve_runtime_user_id(runtime)
         # Block access to disabled skill directories
         if _is_disabled_skill_path(path, user_id=user_id):
-            skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
+            skill_name = _resolve_skill_name_for_path(path, user_id=user_id) or "unknown"
             return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -3365,7 +3460,7 @@ def glob_tool(
         user_id = resolve_runtime_user_id(runtime)
         # Block access to disabled skill directories
         if _is_disabled_skill_path(path, user_id=user_id):
-            skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
+            skill_name = _resolve_skill_name_for_path(path, user_id=user_id) or "unknown"
             return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -3453,7 +3548,7 @@ def grep_tool(
         user_id = resolve_runtime_user_id(runtime)
         # Block access to disabled skill directories
         if _is_disabled_skill_path(path, user_id=user_id):
-            skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
+            skill_name = _resolve_skill_name_for_path(path, user_id=user_id) or "unknown"
             return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -3697,8 +3792,9 @@ def read_file_tool(
     requested_path = path
     try:
         # Block access to disabled skill files
-        if _is_disabled_skill_path(path, user_id=resolve_runtime_user_id(runtime)):
-            skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
+        user_id = resolve_runtime_user_id(runtime)
+        if _is_disabled_skill_path(path, user_id=user_id):
+            skill_name = _resolve_skill_name_for_path(path, user_id=user_id) or "unknown"
             return _read_file_result(runtime, f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it.", status="error", error_type="permission")
         if start_line is not None and start_line < 1:
             return _read_file_failure(runtime, READ_FILE_INVALID_START_LINE)

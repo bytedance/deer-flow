@@ -44,8 +44,9 @@ from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.permissions import make_skill_written_path_sandbox_readable
 from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 from deerflow.skills.storage.skill_storage import SKILL_MD_FILE, walk_skill_directories
-from deerflow.skills.types import SkillCategory
+from deerflow.skills.types import Skill, SkillCategory
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
+from deerflow.utils.host_paths import extended_length_path
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +151,94 @@ class UserScopedSkillStorage(LocalSkillStorage):
         if not isinstance(enabled, bool):
             raise ValueError("Skill state 'enabled' field must be a boolean")
         return enabled
+
+    def _category_root(self, category: str) -> Path | None:
+        if category == SkillCategory.PUBLIC.value:
+            return self._host_root / SkillCategory.PUBLIC.value
+        if category == SkillCategory.CUSTOM.value:
+            return self._user_custom_root
+        if category == SkillCategory.LEGACY.value:
+            return self._global_custom_root
+        if category == SkillCategory.INTEGRATION.value:
+            return self._integrations_root
+        return None
+
+    def _resolve_skill_package_for_relative_path(
+        self,
+        category: str,
+        relative_parts: tuple[str, ...],
+        *,
+        prefix_cache: dict[tuple[str, tuple[str, ...]], tuple[str, Skill | None]] | None = None,
+    ) -> tuple[Skill | None, bool]:
+        """Resolve the owning skill package for a category-relative virtual path.
+
+        Returns ``(skill, is_namespace_dir)``:
+        - ``(Skill, False)`` when an ancestor directory within ``category`` is a
+          valid skill package boundary (the first ``SKILL.md`` along ``relative_parts``).
+        - ``(None, True)`` when ``relative_parts`` names an intermediate namespace
+          directory containing at least one nested valid skill package.
+        - ``(None, False)`` when no owning package or namespace directory exists
+          on disk (callers fall back to lexical path-segment extraction).
+        """
+        cat_root = self._category_root(category)
+        if cat_root is None or not relative_parts:
+            return None, False
+        io_cat_root = extended_length_path(cat_root)
+        if not io_cat_root.is_dir():
+            return None, False
+
+        skill_category = SkillCategory(category)
+        for depth in range(1, len(relative_parts) + 1):
+            part = relative_parts[depth - 1]
+            if part in ("", ".", "..") or part.startswith("."):
+                break
+            prefix = relative_parts[:depth]
+            cache_key = (category, prefix)
+            if prefix_cache is not None and cache_key in prefix_cache:
+                status, cached_skill = prefix_cache[cache_key]
+                if status == "package":
+                    return cached_skill, False
+                if status == "invalid_package":
+                    return None, False
+                if status == "missing":
+                    break
+                continue
+
+            candidate = cat_root.joinpath(*prefix)
+            if not extended_length_path(candidate).is_dir():
+                if prefix_cache is not None:
+                    prefix_cache[cache_key] = ("missing", None)
+                break
+
+            skill_md = candidate / SKILL_MD_FILE
+            if extended_length_path(skill_md).is_file():
+                skill = parse_skill_file(skill_md, category=skill_category, relative_path=Path(*prefix))
+                if prefix_cache is not None:
+                    prefix_cache[cache_key] = ("package", skill) if skill is not None else ("invalid_package", None)
+                return skill, False
+
+            if prefix_cache is not None:
+                prefix_cache[cache_key] = ("dir", None)
+
+        if any(part in ("", ".", "..") or part.startswith(".") for part in relative_parts):
+            return None, False
+        target = cat_root.joinpath(*relative_parts)
+        io_target = extended_length_path(target)
+        if not io_target.is_dir():
+            return None, False
+        for current_root, dir_names, file_names in walk_skill_directories(io_target):
+            dir_names[:] = sorted(name for name in dir_names if not name.startswith(".") and name != ".history")
+            if SKILL_MD_FILE not in file_names:
+                continue
+            dir_names.clear()
+            skill_md = Path(current_root) / SKILL_MD_FILE
+            try:
+                rel_pkg = Path(current_root).relative_to(io_cat_root)
+            except ValueError:
+                rel_pkg = Path(*relative_parts)
+            if parse_skill_file(skill_md, category=skill_category, relative_path=rel_pkg) is not None:
+                return None, True
+        return None, False
 
     def _write_skill_states(self, states: dict[str, dict[str, bool]]) -> None:
         """Persist per-user skill enabled states to ``_skill_states.json``.
