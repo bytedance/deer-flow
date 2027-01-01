@@ -248,46 +248,171 @@ def _is_relative_builtin_import(call: ast.Call) -> bool:
 
 
 @lru_cache(maxsize=4096)
-def _module_path_status(dotted: str) -> bool | None:
-    """Classify *dotted* without importing submodules.
+def _dir_entries(directory: Path) -> frozenset[str]:
+    try:
+        return frozenset(child.name for child in directory.iterdir())
+    except OSError:
+        return frozenset()
 
-    Returns ``True`` when the top-level package is installed and *dotted* resolves
-    to a module/package on disk, ``False`` when the package is installed and
-    *dotted* is not a module/package (e.g. a class or instance like ``logger``),
+
+@lru_cache(maxsize=4096)
+def _find_module_source(dotted: str) -> tuple[bool | None, Path | None, bool]:
+    """Locate *dotted* on disk using exact filename casing without importing submodules.
+
+    Returns ``(status, source_path, is_package)`` where *status* is ``True`` when
+    the top-level package is installed and *dotted* resolves to a module/package,
+    ``False`` when the package is installed and *dotted* is not a module/package,
     and ``None`` when the top-level package is not installed in this environment.
     """
     parts = dotted.split(".")
     if not parts or any(not part or part == "__pycache__" for part in parts):
-        return False
+        return False, None, False
     try:
         spec = importlib.util.find_spec(parts[0])
     except (ImportError, ValueError):
-        return None
+        return None, None, False
     if spec is None:
-        return None
+        return None, None, False
     if len(parts) == 1:
-        return True
+        origin = Path(spec.origin) if spec.origin and spec.origin not in ("built-in", "frozen") else None
+        is_pkg = bool(spec.submodule_search_locations)
+        return True, origin if (origin and origin.suffix == ".py" and origin.is_file()) else None, is_pkg
     search_dirs = [Path(location) for location in (spec.submodule_search_locations or ())]
     if not search_dirs:
-        return False
+        return False, None, False
     ext_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
     for index, part in enumerate(parts[1:], start=1):
         is_last = index == len(parts) - 1
         next_dirs: list[Path] = []
+        leaf_source: Path | None = None
         found_leaf = False
         for directory in search_dirs:
-            pkg_dir = directory / part
-            if pkg_dir.is_dir():
-                if (pkg_dir / "__init__.py").is_file() or any(child.name != "__pycache__" and (child.is_dir() or child.suffix == ".py" or child.name.endswith(ext_suffixes)) for child in pkg_dir.iterdir()):
-                    next_dirs.append(pkg_dir)
-            if is_last and ((directory / f"{part}.py").is_file() or any((directory / f"{part}{ext}").is_file() for ext in ext_suffixes)):
-                found_leaf = True
+            entries = _dir_entries(directory)
+            if part in entries:
+                pkg_dir = directory / part
+                if pkg_dir.is_dir():
+                    pkg_entries = _dir_entries(pkg_dir)
+                    if "__init__.py" in pkg_entries or any(name != "__pycache__" and ((pkg_dir / name).is_dir() or name.endswith(".py") or name.endswith(ext_suffixes)) for name in pkg_entries):
+                        next_dirs.append(pkg_dir)
+            if is_last:
+                py_name = f"{part}.py"
+                if py_name in entries and (directory / py_name).is_file():
+                    found_leaf = True
+                    leaf_source = directory / py_name
+                elif any(f"{part}{ext}" in entries and (directory / f"{part}{ext}").is_file() for ext in ext_suffixes):
+                    found_leaf = True
         if is_last:
-            return bool(next_dirs) or found_leaf
+            if next_dirs:
+                init_py = next((d / "__init__.py" for d in next_dirs if "__init__.py" in _dir_entries(d) and (d / "__init__.py").is_file()), None)
+                return True, init_py, True
+            if found_leaf:
+                return True, leaf_source, False
+            return False, None, False
         if not next_dirs:
-            return False
+            return False, None, False
         search_dirs = next_dirs
-    return False
+    return False, None, False
+
+
+@lru_cache(maxsize=2048)
+def _static_module_reexports(filepath: Path, module_name: str, is_package: bool) -> dict[str, str]:
+    try:
+        tree = ast.parse(filepath.read_text(encoding="utf-8"), filename=str(filepath))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return {}
+    exports: dict[str, str] = {}
+    non_imports: set[str] = set()
+    package_parts = module_name.split(".") if is_package else module_name.split(".")[:-1]
+
+    def resolve_from(node: ast.ImportFrom) -> str | None:
+        if node.level == 0:
+            return node.module or ""
+        ascents = node.level - 1
+        if ascents > len(package_parts):
+            return None
+        base_parts = package_parts[: len(package_parts) - ascents]
+        if node.module:
+            base_parts.extend(node.module.split("."))
+        return ".".join(base_parts)
+
+    def is_type_checking_guard(test: ast.expr) -> bool:
+        return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+
+    def walk_top(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    root = alias.name.partition(".")[0]
+                    exports[alias.asname or root] = alias.name if alias.asname else root
+            elif isinstance(stmt, ast.ImportFrom):
+                base = resolve_from(stmt)
+                if base is None:
+                    continue
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    target = f"{base}.{alias.name}" if base else alias.name
+                    exports[alias.asname or alias.name] = target
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                non_imports.add(stmt.name)
+            elif isinstance(stmt, ast.If):
+                if not is_type_checking_guard(stmt.test):
+                    walk_top(stmt.body)
+                walk_top(stmt.orelse)
+            elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                walk_top(stmt.body)
+                for handler in stmt.handlers:
+                    walk_top(handler.body)
+                walk_top(stmt.orelse)
+                walk_top(stmt.finalbody)
+
+    walk_top(list(tree.body))
+    for name in non_imports:
+        exports.pop(name, None)
+    return exports
+
+
+@lru_cache(maxsize=4096)
+def _resolve_module_path(dotted: str) -> tuple[bool | None, str]:
+    """Resolve *dotted* to ``(status, canonical_module_path)`` without importing submodules.
+
+    Checks exact-cased module/package paths on disk and follows simple static
+    module re-exports inside installed framework packages.
+    """
+    status, _, _ = _find_module_source(dotted)
+    if status is True or status is None:
+        return status, dotted
+    if not _is_framework_package(dotted.partition(".")[0]) or "." not in dotted:
+        return False, dotted
+
+    def resolve_reexport(candidate: str, seen: frozenset[str]) -> str | None:
+        if candidate in seen or len(seen) >= 4:
+            return None
+        cand_status, _, _ = _find_module_source(candidate)
+        if cand_status is True:
+            return candidate
+        if "." not in candidate:
+            return None
+        parent, attr = candidate.rsplit(".", 1)
+        parent_status, parent_src, parent_is_pkg = _find_module_source(parent)
+        if parent_status is not True:
+            resolved_parent = resolve_reexport(parent, seen | {candidate})
+            if resolved_parent is None:
+                return None
+            direct_child = f"{resolved_parent}.{attr}"
+            if _find_module_source(direct_child)[0] is True:
+                return direct_child
+            parent_status, parent_src, parent_is_pkg = _find_module_source(resolved_parent)
+            parent = resolved_parent
+        if parent_src is None or not _is_framework_package(parent.partition(".")[0]):
+            return None
+        target = _static_module_reexports(parent_src, parent, parent_is_pkg).get(attr)
+        if not target:
+            return None
+        return resolve_reexport(target, seen | {candidate})
+
+    resolved = resolve_reexport(dotted, frozenset())
+    return (True, resolved) if resolved is not None else (False, dotted)
 
 
 def _bound_target_names(target: ast.AST) -> list[str]:
@@ -314,6 +439,25 @@ def _assignment_pairs(target: ast.AST, value: ast.expr) -> list[tuple[str, ast.e
         return [(target.id, value)]
     if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
         return [pair for t_elt, v_elt in zip(target.elts, value.elts) for pair in _assignment_pairs(t_elt, v_elt)]
+    return []
+
+
+def _iter_target_pairs(target: ast.AST, iter_expr: ast.expr) -> list[tuple[str, ast.expr]]:
+    if isinstance(iter_expr, ast.NamedExpr):
+        return _iter_target_pairs(target, iter_expr.value)
+    if isinstance(iter_expr, ast.IfExp):
+        return _iter_target_pairs(target, iter_expr.body) + _iter_target_pairs(target, iter_expr.orelse)
+    if isinstance(iter_expr, ast.BoolOp):
+        return [pair for value in iter_expr.values for pair in _iter_target_pairs(target, value)]
+    if isinstance(iter_expr, (ast.Tuple, ast.List, ast.Set)):
+        pairs: list[tuple[str, ast.expr]] = []
+        for elt in iter_expr.elts:
+            if isinstance(elt, ast.Starred) and isinstance(elt.value, (ast.Tuple, ast.List, ast.Set)):
+                for sub_elt in elt.value.elts:
+                    pairs.extend(_assignment_pairs(target, sub_elt))
+            else:
+                pairs.extend(_assignment_pairs(target, elt))
+        return pairs
     return []
 
 
@@ -358,14 +502,21 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
       ``match``, short-circuiting) cannot hide a module alias in that scope.
       Reusing a framework module alias for a non-module instance in the same scope
       is intentionally flagged conservatively (use distinct names such as ``sdk`` / ``client``).
-    - Installed framework packages are verified on disk without importing submodules
-      (exempting non-modules like ``logger`` and ``BaseTool``); uninstalled optional
-      extras fall back to lowercase submodule segments.
-    - Non-goals: interprocedural dataflow, container/attribute mutation, and
-      non-literal dynamic import paths.
+    - Installed framework packages are verified on disk with exact filename casing
+      and simple static module re-exports without importing submodules (exempting
+      non-modules like ``logger``, ``BaseTool``, and ``Generation``); uninstalled
+      optional extras fall back to lowercase submodule segments.
+    - Also checks literal ``getattr``/``hasattr`` private names on framework modules
+      and propagates module candidates across literal tuple/list/set iteration
+      targets in loops and comprehensions.
+    - Non-goals: interprocedural dataflow, mutable container/attribute mutation,
+      dynamic ``__getattr__`` re-exports, and non-literal dynamic import paths.
     """
 
     _DYNAMIC_IMPORT_FUNCS = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
+    _GETATTR_FUNCS = frozenset({"getattr", "builtins.getattr"})
+    _ATTR_ACCESS_FUNCS = frozenset({"getattr", "builtins.getattr", "hasattr", "builtins.hasattr"})
+    _TRACKED_BUILTINS = _DYNAMIC_IMPORT_FUNCS | _ATTR_ACCESS_FUNCS
     _MAX_UNINSTALLED_MODULE_CANDIDATES = 64
 
     def __init__(self) -> None:
@@ -442,13 +593,14 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         if not (isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value):
             return set()
         func_paths = self._resolve_name_paths(call.func)
+        modules: set[str] = set()
         if "importlib.import_module" in func_paths:
             pkg_node = call.args[1] if len(call.args) > 1 else next((kw.value for kw in call.keywords if kw.arg == "package"), None)
             package = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else None
-            return {_resolve_dynamic_import_target(name.value, package)}
+            modules.add(_resolve_dynamic_import_target(name.value, package))
         if any(path in ("__import__", "builtins.__import__") for path in func_paths) and not _is_relative_builtin_import(call):
-            return {name.value if _has_nonempty_fromlist(call) else name.value.partition(".")[0]}
-        return set()
+            modules.add(name.value if _has_nonempty_fromlist(call) else name.value.partition(".")[0])
+        return modules
 
     def _resolve_module_candidates(
         self,
@@ -483,6 +635,17 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             roots = {path: set(edge_deps.get((current.id, path), set())) if edge_deps is not None else set() for path in self._lookup(current.id, modules_only=True)}
         elif isinstance(current, ast.Call):
             roots = {path: set() for path in self._dynamic_import_return_modules(current)}
+            if any(path in self._GETATTR_FUNCS for path in self._resolve_name_paths(current.func)) and len(current.args) >= 2:
+                attr_node = current.args[1]
+                if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str) and attr_node.value:
+                    call_id = id(current)
+                    for base_path, base_deps in self._resolve_module_candidates(current.args[0], edge_deps=edge_deps).items():
+                        if call_id in base_deps:
+                            continue
+                        candidate = f"{base_path}.{attr_node.value}"
+                        status, resolved_path = _resolve_module_path(candidate)
+                        if status is True or (status is None and attr_node.value == attr_node.value.lower()):
+                            merge(roots, {resolved_path: base_deps | {call_id}})
         elif isinstance(current, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
             roots = self._resolve_module_candidates(current, edge_deps=edge_deps)
         else:
@@ -496,9 +659,9 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             if attr_id in deps:
                 continue
             candidate = ".".join([root, *suffix])
-            status = _module_path_status(candidate)
+            status, resolved_path = _resolve_module_path(candidate)
             if status is True or (status is None and all(part == part.lower() for part in suffix)):
-                merge(resolved, {candidate: deps | {attr_id}})
+                merge(resolved, {resolved_path: deps | {attr_id}})
         return resolved
 
     def _resolve_module_expr(self, node: ast.expr) -> set[str]:
@@ -510,13 +673,13 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         nodes: list[ast.AST],
         *,
         initial_locals: list[str] | None = None,
-        is_comprehension: bool = False,
-    ) -> tuple[_ScopeFrame, list[tuple[str, ast.expr]]]:
+    ) -> tuple[_ScopeFrame, list[tuple[str, ast.expr]], list[tuple[str, ast.expr, tuple[tuple[ast.comprehension, ...], ...]]]]:
         names: dict[str, set[str]] = {}
         modules: dict[str, set[str]] = {}
         globals_: set[str] = set()
         nonlocals_: set[str] = set()
         assignments: list[tuple[str, ast.expr]] = []
+        comp_walruses: list[tuple[str, ast.expr, tuple[tuple[ast.comprehension, ...], ...]]] = []
 
         def mark_local(name: str) -> None:
             names.setdefault(name, set())
@@ -525,16 +688,31 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         for local in initial_locals or ():
             mark_local(local)
 
-        def collect_comp_walrus(node: ast.AST) -> None:
+        def collect_comp_walrus(node: ast.AST, layers: tuple[tuple[ast.comprehension, ...], ...]) -> None:
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if node.generators:
+                    collect_comp_walrus(node.generators[0].iter, layers)
+                inner_layers = (*layers, tuple(node.generators))
+                for idx, gen in enumerate(node.generators):
+                    if idx > 0:
+                        collect_comp_walrus(gen.iter, inner_layers)
+                    for if_expr in gen.ifs:
+                        collect_comp_walrus(if_expr, inner_layers)
+                if isinstance(node, ast.DictComp):
+                    collect_comp_walrus(node.key, inner_layers)
+                    collect_comp_walrus(node.value, inner_layers)
+                else:
+                    collect_comp_walrus(node.elt, inner_layers)
+                return
             if isinstance(node, ast.Lambda):
                 for expr in _enclosing_header_exprs(node):
-                    collect_comp_walrus(expr)
+                    collect_comp_walrus(expr, layers)
                 return
             if isinstance(node, ast.NamedExpr):
                 mark_local(node.target.id)
-                assignments.append((node.target.id, node.value))
+                comp_walruses.append((node.target.id, node.value, layers))
             for child in ast.iter_child_nodes(node):
-                collect_comp_walrus(child)
+                collect_comp_walrus(child, layers)
 
         def walk_shallow(node: ast.AST) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -550,9 +728,9 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 mark_local(node.name.id)
                 return
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                if not is_comprehension:
-                    # Walrus targets inside comprehensions bind in the enclosing scope.
-                    collect_comp_walrus(node)
+                # Walrus targets inside comprehensions bind in the enclosing scope
+                # while their RHS resolves under the comprehension's own bindings.
+                collect_comp_walrus(node, ())
                 return
             if isinstance(node, ast.Global):
                 globals_.update(node.names)
@@ -582,9 +760,9 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                         continue
                     bound = alias.asname or alias.name
                     names.setdefault(bound, set()).add(target)
-                    status = _module_path_status(target)
+                    status, resolved_path = _resolve_module_path(target)
                     if status is True or (status is None and alias.name == alias.name.lower()):
-                        modules.setdefault(bound, set()).add(target)
+                        modules.setdefault(bound, set()).add(resolved_path)
                     else:
                         modules.setdefault(bound, set())
                 return
@@ -598,12 +776,13 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                     mark_local(name)
                 if node.value is not None:
                     assignments.extend(_assignment_pairs(node.target, node.value))
-            elif isinstance(node, ast.NamedExpr) and not is_comprehension:
+            elif isinstance(node, ast.NamedExpr):
                 mark_local(node.target.id)
                 assignments.append((node.target.id, node.value))
             elif isinstance(node, (ast.For, ast.AsyncFor)):
                 for name in _bound_target_names(node.target):
                     mark_local(name)
+                assignments.extend(_iter_target_pairs(node.target, node.iter))
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     if item.optional_vars is not None:
@@ -622,7 +801,48 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         for stmt in nodes:
             walk_shallow(stmt)
 
-        return _ScopeFrame(kind=kind, names=names, modules=modules, globals_=globals_, nonlocals_=nonlocals_), assignments
+        return _ScopeFrame(kind=kind, names=names, modules=modules, globals_=globals_, nonlocals_=nonlocals_), assignments, comp_walruses
+
+    def _build_comprehension_frame(
+        self,
+        generators: tuple[ast.comprehension, ...] | list[ast.comprehension],
+        *,
+        edge_deps: dict[tuple[str, str], set[int]] | None = None,
+    ) -> tuple[_ScopeFrame, dict[tuple[str, str], set[int]] | None]:
+        comp_locals = [name for gen in generators for name in _bound_target_names(gen.target)]
+        names: dict[str, set[str]] = {local: set() for local in comp_locals}
+        modules: dict[str, set[str]] = {local: set() for local in comp_locals}
+        layer_deps = {k: set(v) for k, v in edge_deps.items() if k[0] not in names} if edge_deps is not None else None
+
+        def bind_pairs(pairs: list[tuple[str, ast.expr]], deps_map: dict[tuple[str, str], set[int]] | None) -> None:
+            for target_name, value in pairs:
+                resolved_mods = self._resolve_module_candidates(value, edge_deps=deps_map)
+                if resolved_mods:
+                    mod_set = modules.setdefault(target_name, set())
+                    name_set = names.setdefault(target_name, set())
+                    for path, deps in resolved_mods.items():
+                        if path not in mod_set:
+                            if len(mod_set) >= self._MAX_UNINSTALLED_MODULE_CANDIDATES and _resolve_module_path(path)[0] is None:
+                                continue
+                            mod_set.add(path)
+                            name_set.add(path)
+                            if layer_deps is not None:
+                                layer_deps[(target_name, path)] = set(deps)
+                func_paths = {p for p in self._resolve_name_paths(value) if p in self._TRACKED_BUILTINS}
+                if func_paths:
+                    names.setdefault(target_name, set()).update(func_paths)
+
+        if generators:
+            bind_pairs(_iter_target_pairs(generators[0].target, generators[0].iter), edge_deps)
+        frame = _ScopeFrame(kind="function", names=names, modules=modules, globals_=set(), nonlocals_=set())
+        if len(generators) > 1:
+            self._scopes.append(frame)
+            try:
+                for gen in generators[1:]:
+                    bind_pairs(_iter_target_pairs(gen.target, gen.iter), layer_deps)
+            finally:
+                self._scopes.pop()
+        return frame, layer_deps
 
     def _visit_scope(
         self,
@@ -630,38 +850,57 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         nodes: list[ast.AST],
         *,
         initial_locals: list[str] | None = None,
-        is_comprehension: bool = False,
     ) -> None:
-        frame, assignments = self._collect_scope(kind, nodes, initial_locals=initial_locals, is_comprehension=is_comprehension)
+        frame, assignments, comp_walruses = self._collect_scope(kind, nodes, initial_locals=initial_locals)
         edge_deps: dict[tuple[str, str], set[int]] = {}
         self._scopes.append(frame)
+
+        def apply_binding(target_name: str, value: ast.expr, deps_map: dict[tuple[str, str], set[int]] | None) -> bool:
+            updated = False
+            resolved_mods = self._resolve_module_candidates(value, edge_deps=deps_map)
+            if resolved_mods:
+                mod_set = frame.modules.setdefault(target_name, set())
+                name_set = frame.names.setdefault(target_name, set())
+                for path, deps in resolved_mods.items():
+                    key = (target_name, path)
+                    if path not in mod_set:
+                        if len(mod_set) >= self._MAX_UNINSTALLED_MODULE_CANDIDATES and _resolve_module_path(path)[0] is None:
+                            continue
+                        mod_set.add(path)
+                        name_set.add(path)
+                        edge_deps[key] = set(deps)
+                        updated = True
+                    elif not deps and edge_deps.get(key):
+                        edge_deps[key] = set()
+                        updated = True
+            func_paths = {p for p in self._resolve_name_paths(value) if p in self._TRACKED_BUILTINS}
+            if func_paths:
+                name_set = frame.names.setdefault(target_name, set())
+                if not func_paths.issubset(name_set):
+                    name_set.update(func_paths)
+                    updated = True
+            return updated
+
         try:
             changed = True
-            while changed and assignments:
+            while changed and (assignments or comp_walruses):
                 changed = False
                 for target_name, value in assignments:
-                    resolved_mods = self._resolve_module_candidates(value, edge_deps=edge_deps)
-                    if resolved_mods:
-                        mod_set = frame.modules.setdefault(target_name, set())
-                        name_set = frame.names.setdefault(target_name, set())
-                        for path, deps in resolved_mods.items():
-                            key = (target_name, path)
-                            if path not in mod_set:
-                                if len(mod_set) >= self._MAX_UNINSTALLED_MODULE_CANDIDATES and _module_path_status(path) is None:
-                                    continue
-                                mod_set.add(path)
-                                name_set.add(path)
-                                edge_deps[key] = set(deps)
-                                changed = True
-                            elif not deps and edge_deps.get(key):
-                                edge_deps[key] = set()
-                                changed = True
-                    func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
-                    if func_paths:
-                        name_set = frame.names.setdefault(target_name, set())
-                        if not func_paths.issubset(name_set):
-                            name_set.update(func_paths)
+                    if apply_binding(target_name, value, edge_deps):
+                        changed = True
+                for target_name, value, layers in comp_walruses:
+                    pushed = 0
+                    cur_deps: dict[tuple[str, str], set[int]] | None = edge_deps
+                    try:
+                        for gens in layers:
+                            comp_frame, cur_deps = self._build_comprehension_frame(gens, edge_deps=cur_deps)
+                            self._scopes.append(comp_frame)
+                            pushed += 1
+                        if apply_binding(target_name, value, cur_deps):
                             changed = True
+                    finally:
+                        for _ in range(pushed):
+                            self._scopes.pop()
             for node in nodes:
                 self.visit(node)
         finally:
@@ -698,14 +937,19 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def _visit_comprehension(self, generators: list[ast.comprehension], elements: list[ast.AST]) -> None:
         if generators:
             self.visit(generators[0].iter)
-        comp_locals = [name for gen in generators for name in _bound_target_names(gen.target)]
+        frame, _ = self._build_comprehension_frame(generators)
         body: list[ast.AST] = []
         for idx, gen in enumerate(generators):
             if idx > 0:
                 body.append(gen.iter)
             body.extend(gen.ifs)
         body.extend(elements)
-        self._visit_scope("function", body, initial_locals=comp_locals, is_comprehension=True)
+        self._scopes.append(frame)
+        try:
+            for node in body:
+                self.visit(node)
+        finally:
+            self._scopes.pop()
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
         self._visit_comprehension(node.generators, [node.elt])
@@ -726,17 +970,22 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        func_paths = self._resolve_name_paths(node.func)
         name = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
         if isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value:
-            func_paths = self._resolve_name_paths(node.func)
             if "importlib.import_module" in func_paths:
                 pkg_node = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "package"), None)
                 package = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else None
                 self._record(_resolve_dynamic_import_target(name.value, package), node.lineno)
-            elif any(path in ("__import__", "builtins.__import__") for path in func_paths) and not _is_relative_builtin_import(node):
+            if any(path in ("__import__", "builtins.__import__") for path in func_paths) and not _is_relative_builtin_import(node):
                 self._record(name.value, node.lineno)
                 for entry in _literal_fromlist_entries(node):
                     self._record(f"{name.value}.{entry}", node.lineno)
+        if any(path in self._ATTR_ACCESS_FUNCS for path in func_paths) and len(node.args) >= 2:
+            attr_node = node.args[1]
+            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str) and _is_private_segment(attr_node.value):
+                for module_path in sorted(self._resolve_module_expr(node.args[0])):
+                    self._record(f"{module_path}.{attr_node.value}", node.lineno)
         self.generic_visit(node)
 
 
@@ -771,11 +1020,22 @@ def test_private_framework_guard_allows_public_imports_and_instance_attributes(t
         "from langgraph_sdk import __version__ as version\n"
         "from langchain_core.messages.utils import logger\n"
         "from langchain_core.tools import BaseTool\n"
+        "from langchain_core.outputs import Generation\n"
+        "from langchain_core.messages.ai import logging as ai_logging\n"
         "from .langgraph_adapter import _helper\n"
         "client = sdk.get_client()\n"
         "client._transport, sdk.__version__, BaseTool._to_args_and_kwargs.__code__, tools.BaseTool._to_args_and_kwargs, langgrapher._helper\n"
-        "logger._log, utils.logger._log\n"
+        "logger._log, utils.logger._log, Generation._iter, ai_logging._srcfile\n"
         "getattr(client, '_client', None)\n"
+        "getattr(BaseTool, '_to_args_and_kwargs', None)\n"
+        "getattr(logger, '_log', None)\n"
+        "getattr(Generation, '_iter', None)\n"
+        "getattr(sdk, '__version__', None)\n"
+        "hasattr(client, '_client')\n"
+        "def shadowed_builtins():\n"
+        "    getattr = lambda obj, name, default=None: default\n"
+        "    hasattr = lambda obj, name: False\n"
+        "    return getattr(sdk, '_async', None), hasattr(sdk, '_async')\n"
         "langgraph_client._state\n",
         encoding="utf-8",
     )
@@ -899,10 +1159,39 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
 
     comp_shadow = tmp_path / "comp_shadow.py"
     comp_shadow.write_text(
-        "import langgraph_sdk as outer\ndef isolated():\n    [outer := object() for _ in [1]]\n    return outer._transport\n",
+        "import langgraph_sdk as outer\n"
+        "def isolated(clients):\n"
+        "    [outer := object() for _ in [1]]\n"
+        "    [(client := outer) for outer in clients]\n"
+        "    return outer._transport, client._transport\n"
+        "def comp_walrus_shadow(clients):\n"
+        "    import langgraph_sdk as sdk\n"
+        "    [(client := sdk) for sdk in clients]\n"
+        "    return client._transport\n",
         encoding="utf-8",
     )
     assert _private_framework_imports(comp_shadow) == {}
+
+    iter_targets = tmp_path / "iter_targets.py"
+    iter_targets.write_text(
+        "import langchain_openai.chat_models.base as oa\n"
+        "import langchain_anthropic.chat_models as ant\n"
+        "m = object()\n"
+        "helpers = [m._create_usage_metadata for m in (oa, ant)]\n"
+        "m._still_instance\n"
+        "for name, mod in [('oa', oa), ('ant', ant)]:\n"
+        "    mod._convert_delta_to_message_chunk\n"
+        "chosen = [picked := item for item in (oa,)]\n"
+        "picked._format_message_content\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(iter_targets) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 4,
+        "langchain_anthropic.chat_models._create_usage_metadata": 4,
+        "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 7,
+        "langchain_anthropic.chat_models._convert_delta_to_message_chunk": 7,
+        "langchain_openai.chat_models.base._format_message_content": 9,
+    }
 
     cyclic_optional = tmp_path / "cyclic_optional.py"
     cyclic_optional.write_text(
@@ -998,6 +1287,12 @@ def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
         "sdk._async.LangGraphClient\n"
         "from langchain_core import messages as msg\n"
         "msg.utils._convert()\n"
+        "from langchain_core.messages.ai import types\n"
+        "types._get_data_content_block_types\n"
+        "import langchain_core.messages.ai as ai_mod\n"
+        "ai_mod.types._helper\n"
+        "from langchain_core.outputs import generation\n"
+        "generation._lower_case_mod\n"
         "from langgraph._internal._constants import *\n",
         encoding="utf-8",
     )
@@ -1007,7 +1302,10 @@ def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
         "langchain_openai.chat_models.base._create_usage_metadata": 3,
         "langgraph_sdk._async": 5,
         "langchain_core.messages.utils._convert": 7,
-        "langgraph._internal._constants.*": 8,
+        "langchain_core.messages.content._get_data_content_block_types": 9,
+        "langchain_core.messages.content._helper": 11,
+        "langchain_core.outputs.generation._lower_case_mod": 13,
+        "langgraph._internal._constants.*": 14,
     }
 
 
@@ -1034,6 +1332,17 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         "leaf._format_message_content\n"
         'utils_mod = load("langchain_core.messages.utils")\n'
         "utils_mod.logger._log\n"
+        "from langchain_core import messages as msg_pkg\n"
+        "ga = getattr\n"
+        'ga(base, "_getattr_alias", None)\n'
+        'hasattr(base, "_hasattr_check")\n'
+        'getattr(msg_pkg, "utils")._via_getattr_mod\n'
+        "def dual_loader(legacy):\n"
+        "    if legacy:\n"
+        "        loader = __import__\n"
+        '        return loader("langgraph", fromlist=["_from_dual_loader"])\n'
+        "    loader = load\n"
+        '    return loader("langchain_openai.chat_models.base")._from_dual_return\n'
         "def isolated():\n"
         "    base = object()\n"
         "    return base._not_a_module\n",
@@ -1050,6 +1359,12 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         "langchain_openai.chat_models.base._create_usage_metadata": 15,
         "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 16,
         "langchain_openai.chat_models.base._format_message_content": 18,
+        "langchain_openai.chat_models.base._getattr_alias": 23,
+        "langchain_openai.chat_models.base._hasattr_check": 24,
+        "langchain_core.messages.utils._via_getattr_mod": 25,
+        "langgraph._from_dual_loader": 29,
+        "langchain_openai._from_dual_return": 31,
+        "langchain_openai.chat_models.base._from_dual_return": 31,
     }
 
 
@@ -1067,6 +1382,18 @@ def test_private_framework_allowlist_matches_file_and_symbol_and_detects_removal
     assert any("existing.py:1" in issue and "TASKS" in issue for issue in violations)
     assert any("other.py:1" in issue and "RESUME" in issue for issue in violations)
     assert any("stale allowlist entry" in issue and "existing.py" in issue and "RESUME" in issue for issue in violations)
+
+    # Allowing a private module alias still flags a newly introduced getattr helper on it.
+    client_utils = tmp_path / "openai_connections.py"
+    client_utils.write_text(
+        'from langchain_openai.chat_models import _client_utils as _langchain_clients\ngetattr(_langchain_clients, "_get_default_httpx_client", None)\n',
+        encoding="utf-8",
+    )
+    module_only_allowlist = {("openai_connections.py", "langchain_openai.chat_models._client_utils")}
+    getattr_violations = _private_framework_violations([client_utils], module_only_allowlist)
+    assert len(getattr_violations) == 1
+    assert "openai_connections.py:2" in getattr_violations[0]
+    assert "langchain_openai.chat_models._client_utils._get_default_httpx_client" in getattr_violations[0]
 
 
 def _community_sandbox_import_violations(filepath: Path, tree: ast.AST | None = None) -> list[str]:
