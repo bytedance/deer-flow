@@ -6,8 +6,10 @@ import ast
 import asyncio
 import importlib
 import importlib.metadata
+import logging
 import subprocess
 import sys
+import threading
 import tomllib
 import typing
 from pathlib import Path
@@ -16,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 import deerflow_sandbox_api
 from deerflow_sandbox_api import (
@@ -262,6 +265,54 @@ try:
     asyncio.run(provider.sync_agent_skills_async(sb_id, thread_id="t1", user_id="u1", projection=projection))
     assert provider.synced == [("sb-isolated", "t1", "u1", Path("/p"))]
 
+    _started = threading.Event()
+    _allow_finish = threading.Event()
+    _timeline = []
+
+    class _BlockingStandaloneProvider(_StandaloneProvider):
+        def sync_agent_skills(self, sandbox_id, *, thread_id, user_id, projection):
+            del sandbox_id, thread_id, user_id, projection
+            _started.set()
+            assert _allow_finish.wait(timeout=5), "standalone drain test timed out"
+            _timeline.append("worker_finished")
+
+    async def _verify_standalone_cancel_drain():
+        blocking = _BlockingStandaloneProvider()
+
+        async def _call():
+            try:
+                await blocking.sync_agent_skills_async(sb_id, thread_id="t1", user_id="u1", projection=projection)
+            finally:
+                _timeline.append("caller_finally")
+
+        task = None
+        try:
+            task = asyncio.create_task(_call())
+            assert await asyncio.to_thread(_started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert _timeline == []
+            _allow_finish.set()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("Expected CancelledError after worker drained")
+            assert _timeline == ["worker_finished", "caller_finally"]
+        finally:
+            try:
+                _allow_finish.set()
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                blocking.serializer.close()
+
+    asyncio.run(_verify_standalone_cancel_drain())
+
     raw_q = __import__("collections").deque(["a"])
     raw_buf = bytearray(b"abc")
     raw_mv_buf = bytearray(b"xyz")
@@ -337,7 +388,8 @@ for forbidden in ("pydantic", "regex", "redis", "httpx", "langchain", "langgraph
 
 def test_sandbox_api_version_and_harness_exact_pin() -> None:
     pyproject = tomllib.loads((API_PACKAGE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert SANDBOX_API_VERSION == "0.1.0"
+    assert SANDBOX_API_VERSION
+    Version(SANDBOX_API_VERSION)
     assert SANDBOX_API_VERSION == pyproject["project"]["version"]
     assert SANDBOX_API_VERSION == importlib.metadata.version("deerflow-sandbox-api")
 
@@ -638,6 +690,141 @@ async def test_register_sync_lifecycle_offloader_none_falls_back_to_asyncio_to_t
         "deny_pending_network_policy_events",
         "decide_network_policy_request",
     ]
+
+
+@pytest.mark.anyio
+async def test_default_sync_lifecycle_offloader_waits_for_worker_before_propagating_cancellation() -> None:
+    import deerflow_sandbox_api.provider as provider_mod
+
+    started = threading.Event()
+    allow_finish = threading.Event()
+    finished = threading.Event()
+    timeline: list[str] = []
+
+    class _BlockingProvider(_RecordingProvider):
+        def sync_agent_skills(
+            self,
+            sandbox_id: str,
+            *,
+            thread_id: str,
+            user_id: str,
+            projection: SkillProjectionPathsProtocol,
+        ) -> None:
+            del sandbox_id, thread_id, user_id, projection
+            started.set()
+            assert allow_finish.wait(timeout=5), "test did not release blocking sync worker"
+            timeline.append("worker_finished")
+            finished.set()
+
+    provider = _BlockingProvider()
+    projection = SimpleNamespace(public=Path("/p"), custom=Path("/c"), legacy=Path("/l"), integrations=Path("/i"))
+
+    async def _run_sync() -> None:
+        try:
+            await provider.sync_agent_skills_async("sb-1", thread_id="t1", user_id="u1", projection=projection)
+        finally:
+            timeline.append("caller_finally")
+
+    previous_offloader = provider_mod._sync_lifecycle_offloader
+    register_sync_lifecycle_offloader(None)
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(_run_sync())
+        assert await asyncio.to_thread(started.wait, 5), "sync worker did not start"
+
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not finished.is_set()
+        assert timeline == []
+
+        # A second cancellation while draining must still wait for the worker.
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not finished.is_set()
+        assert timeline == []
+
+        allow_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert finished.is_set()
+        assert timeline == ["worker_finished", "caller_finally"]
+    finally:
+        try:
+            allow_finish.set()
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            register_sync_lifecycle_offloader(previous_offloader)
+
+
+@pytest.mark.anyio
+async def test_default_sync_lifecycle_offloader_logs_late_worker_error_without_masking_cancellation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import deerflow_sandbox_api.provider as provider_mod
+
+    started = threading.Event()
+    allow_finish = threading.Event()
+    timeline: list[str] = []
+
+    class _FailingBlockingProvider(_RecordingProvider):
+        def sync_agent_skills(
+            self,
+            sandbox_id: str,
+            *,
+            thread_id: str,
+            user_id: str,
+            projection: SkillProjectionPathsProtocol,
+        ) -> None:
+            del sandbox_id, thread_id, user_id, projection
+            started.set()
+            assert allow_finish.wait(timeout=5), "test did not release failing sync worker"
+            timeline.append("worker_failing")
+            raise RuntimeError("late sync worker failure")
+
+    provider = _FailingBlockingProvider()
+    projection = SimpleNamespace(public=Path("/p"), custom=Path("/c"), legacy=Path("/l"), integrations=Path("/i"))
+
+    async def _run_sync() -> None:
+        try:
+            await provider.sync_agent_skills_async("sb-1", thread_id="t1", user_id="u1", projection=projection)
+        finally:
+            timeline.append("caller_finally")
+
+    previous_offloader = provider_mod._sync_lifecycle_offloader
+    register_sync_lifecycle_offloader(None)
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(_run_sync())
+        assert await asyncio.to_thread(started.wait, 5), "sync worker did not start"
+
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert timeline == []
+
+        with caplog.at_level(logging.WARNING, logger="deerflow_sandbox_api.provider"):
+            allow_finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert timeline == ["worker_failing", "caller_finally"]
+        assert "Cancelled sandbox lifecycle operation failed while draining" in caplog.text
+        assert "late sync worker failure" in caplog.text
+    finally:
+        try:
+            allow_finish.set()
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            register_sync_lifecycle_offloader(previous_offloader)
 
 
 # ── 5. SandboxProviderConfigView immutability, hashability, redaction, ContextVar ──

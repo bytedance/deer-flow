@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import threading
 from abc import ABC, abstractmethod
@@ -37,15 +38,49 @@ class SkillProjectionPathsProtocol(Protocol):
 SyncLifecycleOffloader = Callable[..., Awaitable[Any]]
 
 
+logger = logging.getLogger(__name__)
+
+
+async def _drain_task_after_cancellation(task: asyncio.Future[Any]) -> Any:
+    """Wait for ``task`` to finish even if the caller is cancelled again."""
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                return task.result()
+
+
 async def _default_sync_lifecycle_offloader(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-    return await asyncio.to_thread(func, *args, **kwargs)
+    """Run blocking lifecycle work in a worker thread without letting cancellation outlive it.
+
+    ``asyncio.to_thread`` cannot stop its worker when the awaiting task is
+    cancelled. Standalone callers therefore wait for the worker to finish
+    before propagating cancellation so caller cleanup does not release
+    sandboxes or remove projections while the worker is still active.
+    Repeated cancellation is remembered and propagated only after the worker
+    finishes; a late worker failure is logged without replacing the caller's
+    cancellation.
+    """
+    operation_task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(operation_task)
+    except asyncio.CancelledError as cancellation:
+        try:
+            await _drain_task_after_cancellation(operation_task)
+        except Exception:
+            logger.warning(
+                "Cancelled sandbox lifecycle operation failed while draining",
+                exc_info=True,
+            )
+        raise cancellation
 
 
 _sync_lifecycle_offloader: SyncLifecycleOffloader = _default_sync_lifecycle_offloader
 
 
 def register_sync_lifecycle_offloader(offloader: SyncLifecycleOffloader | None) -> None:
-    """Register host shielded/drained offloader; pass None to restore standalone asyncio.to_thread."""
+    """Register host shielded/drained offloader; pass None to restore the standalone shielded asyncio.to_thread offloader."""
     global _sync_lifecycle_offloader
     _sync_lifecycle_offloader = _default_sync_lifecycle_offloader if offloader is None else offloader
 
