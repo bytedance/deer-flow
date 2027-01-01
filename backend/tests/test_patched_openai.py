@@ -1822,3 +1822,96 @@ def test_unmatched_retained_call_does_not_steal_dropped_call_metadata():
     assert "thought_signature" not in synced[0]
     assert synced[1]["id"] == "call_kept"
     assert synced[1]["extra_content"] == {"google": {"thought_signature": "sig_kept"}}
+
+
+def test_indexed_metadata_delta_before_later_function_keeps_id_and_signature():
+    """An indexed metadata-only delta for a slot whose function arrives later keeps the call ID and signature."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "thought_signature": "sig3"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "function": {"name": "search", "arguments": '{"q": 3}'}}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+        ("search", {"q": 3}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Search"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [tc["id"] for tc in out_tcs] == ["a", "a", "a"]
+    assert out_tcs[2]["function"]["arguments"] == '{"q": 3}'
+    assert out_tcs[2]["thought_signature"] == "sig3"
+
+
+def test_retained_replacement_does_not_steal_signature_reserved_for_surviving_invalid_call():
+    """A retained valid call that replaces an original call must not take the signature of a surviving invalid call."""
+    orig = AIMessage(
+        content="",
+        tool_calls=[{"id": None, "name": "search", "args": {"q": 1}, "type": "tool_call"}],
+        invalid_tool_calls=[{"id": None, "name": "search", "args": "{bad", "type": "invalid_tool_call", "error": None}],
+        additional_kwargs={
+            "__deerflow_openai_tool_signatures__": [
+                {"slot": 0, "name": "search", "args": '{"q": 1}'},
+                {"slot": 1, "name": "search", "args": "{bad", "extra_content": {"google": {"thought_signature": "sig_invalid"}}},
+            ]
+        },
+    )
+    cloned = clone_ai_message_with_tool_calls(
+        orig,
+        [{"id": "new", "name": "search", "args": {"q": 99}, "type": "tool_call"}],
+    )
+    model = _make_model()
+    payload = model._get_request_payload([HumanMessage(content="Search"), cloned, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert len(out_tcs) == 2
+    assert out_tcs[0]["id"] == "new"
+    assert out_tcs[0]["function"]["arguments"] == '{"q": 99}'
+    assert "extra_content" not in out_tcs[0] and "thought_signature" not in out_tcs[0]
+    assert out_tcs[1]["function"]["arguments"] == "{bad"
+    assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_invalid"}}
+
+
+def test_partial_json_repaired_stream_calls_keep_their_own_signatures():
+    """Arguments repaired by LangChain's partial-JSON parser still match their own captured records."""
+    model = _make_model()
+    msg = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "a", "name": "search", "args": {"q": 1}, "type": "tool_call"},
+            {"id": "a", "name": "search", "args": {"q": 2}, "type": "tool_call"},
+        ],
+        additional_kwargs={
+            "__deerflow_openai_tool_signatures__": [
+                {"slot": 0, "stream": True, "id": "a", "name": "search", "args": '{"q":1', "extra_content": {"google": {"thought_signature": "sig1"}}},
+                {"slot": 1, "stream": True, "id": "a", "name": "search", "args": '{"q": 2}', "extra_content": {"google": {"thought_signature": "sig2"}}},
+            ]
+        },
+    )
+    for candidate in (msg, clone_ai_message_with_tool_calls(msg, msg.tool_calls)):
+        payload = model._get_request_payload([HumanMessage(content="Search"), candidate, HumanMessage(content="Continue")])
+        out_tcs = payload["messages"][1]["tool_calls"]
+        assert [(tc["function"]["arguments"], tc["extra_content"]) for tc in out_tcs] == [
+            ('{"q": 1}', {"google": {"thought_signature": "sig1"}}),
+            ('{"q": 2}', {"google": {"thought_signature": "sig2"}}),
+        ]

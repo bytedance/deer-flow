@@ -32,6 +32,7 @@ from typing import Any
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ChatMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.utils.json import parse_partial_json
 
 from deerflow.models.assistant_payload_replay import restore_assistant_payloads
 from deerflow.models.openai_response import GuardedChatOpenAI
@@ -45,6 +46,11 @@ _UNKNOWN_TOOL_NAME = "unknown_tool"
 class _StreamSignatureState:
     unindexed_call_counts: dict[str, int] = field(default_factory=dict)
     indexed_slots_by_id: dict[str, set[int]] = field(default_factory=dict)
+    # Indexed metadata-only deltas for a call whose function arrives in a later
+    # delta. Held back from ``super()`` until a function payload shows up for
+    # that slot, so the slot does not become a phantom call while the ID and
+    # signature are still kept for the real one.
+    deferred_indexed_tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
 _CURRENT_STREAM_STATE: ContextVar[_StreamSignatureState | None] = ContextVar(
@@ -63,6 +69,7 @@ class _CoalescedToolSignature:
     top_signature: str | None = None
     extra_conflict: bool = False
     top_conflict: bool = False
+    streamed: bool = False
 
     @property
     def has_signature(self) -> bool:
@@ -93,6 +100,26 @@ def _is_valid_json_object_args(raw_args: str | None) -> bool:
         return isinstance(json.loads(stripped), dict)
     except (ValueError, RecursionError):
         return False
+
+
+def _partial_parsed_object_args(raw_args: str | None) -> Any:
+    """Parse arguments the way LangChain does for streamed tool-call chunks.
+
+    ``AIMessageChunk`` accepts arguments through ``parse_partial_json``, so a
+    streamed call can be a valid ``tool_call`` even when its argument string is
+    not strict JSON (but still parses to a dict). Returns the parsed value, or
+    ``_UNPARSED_ARGS`` when the string does not parse to an object.
+    """
+    if raw_args is None:
+        return {}
+    stripped = raw_args.strip()
+    if not stripped:
+        return {}
+    try:
+        parsed = parse_partial_json(stripped)
+    except (ValueError, RecursionError):
+        return _UNPARSED_ARGS
+    return parsed if isinstance(parsed, dict) else _UNPARSED_ARGS
 
 
 def _safe_equal(left: Any, right: Any) -> bool:
@@ -245,6 +272,8 @@ def _merge_extra_content(target: _CoalescedToolSignature, incoming: Mapping[str,
 
 def _merge_event_into_record(record: _CoalescedToolSignature, event: Mapping[str, Any]) -> None:
     is_stream = event.get("stream") is True
+    if is_stream:
+        record.streamed = True
     call_id = _as_call_id(event.get("id"))
     if record.call_id is None and call_id is not None:
         record.call_id = call_id
@@ -343,6 +372,34 @@ def _records_from_legacy_raw_tool_calls(raw_tool_calls: Sequence[Any]) -> list[_
     return _coalesce_tool_signature_events(events)
 
 
+def _merge_deferred_tool_call(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge buffered indexed metadata with a later delta for the same slot."""
+    merged = dict(existing)
+    for key, value in incoming.items():
+        if key == "extra_content" and isinstance(value, Mapping) and isinstance(merged.get("extra_content"), Mapping):
+            extra = dict(merged["extra_content"])
+            for e_key, e_value in value.items():
+                if e_key == "google" and isinstance(e_value, Mapping) and isinstance(extra.get("google"), Mapping):
+                    extra["google"] = {**dict(extra["google"]), **dict(e_value)}
+                else:
+                    extra[e_key] = e_value
+            merged["extra_content"] = extra
+        elif key == "function" and isinstance(value, Mapping) and isinstance(merged.get("function"), Mapping):
+            function = dict(merged["function"])
+            for f_key, f_value in value.items():
+                function[f_key] = f_value
+            merged["function"] = function
+        elif key in ("id", "index"):
+            if value not in (None, ""):
+                merged[key] = value
+        else:
+            merged[key] = value
+    return merged
+
+
 def _sanitize_chunk_for_super(
     chunk: dict[str, Any],
     *,
@@ -399,13 +456,42 @@ def _sanitize_chunk_for_super(
             has_unindexed_func_payload = has_func_dict and (_as_non_empty_str(raw_func.get("name")) is not None or _as_non_empty_str(raw_func.get("arguments")) is not None)
 
             is_metadata_for_unindexed = has_index and has_id and not has_unindexed_func_payload and stream_state is not None and call_id not in stream_state.indexed_slots_by_id and stream_state.unindexed_call_counts.get(call_id, 0) > 0
-            should_forward = False if is_metadata_for_unindexed else ((has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload)
+            # An indexed metadata-only delta may announce a real call whose
+            # function arrives later (even for an ID already used by unindexed
+            # calls). Buffer it for the slot instead of forwarding it (which
+            # would fabricate a phantom call when no function follows) or
+            # dropping it (which would lose the ID and signature when one does).
+            if is_metadata_for_unindexed:
+                assert slot_index is not None
+                pending = {k: v for k, v in dict(tc_map).items() if k != "index"}
+                previous = stream_state.deferred_indexed_tool_calls.get(slot_index)
+                metadata_only = _merge_deferred_tool_call(previous, pending) if previous is not None else pending
+                metadata_only["index"] = slot_index
+                stream_state.deferred_indexed_tool_calls[slot_index] = metadata_only
+                tc_changed = True
+                continue
+            should_forward = (has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload
             if not should_forward:
                 # Pure signature/metadata-only delta (including unindexed or
                 # post-unindexed id+signature updates with no function payload):
                 # omit from super() so LangChain does not fabricate an extra tool call.
                 tc_changed = True
                 continue
+
+            if stream_state is not None and slot_index is not None and slot_index in stream_state.deferred_indexed_tool_calls:
+                buffered = stream_state.deferred_indexed_tool_calls.pop(slot_index)
+                merged_tc = _merge_deferred_tool_call(buffered, dict(tc_map))
+                merged_tc["index"] = slot_index
+                if not isinstance(merged_tc.get("function"), Mapping):
+                    merged_tc["function"] = {"name": None, "arguments": None}
+                raw_tc = merged_tc
+                tc_map = merged_tc
+                call_id = _as_call_id(tc_map.get("id"))
+                has_id = call_id is not None
+                raw_func = tc_map.get("function")
+                has_func_dict = isinstance(raw_func, Mapping)
+                has_valid_or_null_index = True
+                tc_changed = True
 
             if stream_state is not None and call_id is not None:
                 if has_index:
@@ -688,9 +774,18 @@ def sync_openai_tool_signature_metadata(
     def _args_match(rec: _CoalescedToolSignature, tc: Mapping[str, Any]) -> bool:
         if rec.args_text is None or "args" not in tc:
             return False
-        rec_args = _canonical_args(rec.args_text)
         tc_args = _canonical_args(tc.get("args"))
-        return rec_args is not _UNPARSED_ARGS and tc_args is not _UNPARSED_ARGS and _safe_equal(rec_args, tc_args)
+        if tc_args is _UNPARSED_ARGS:
+            return False
+        rec_args = _canonical_args(rec.args_text)
+        if rec_args is not _UNPARSED_ARGS and _safe_equal(rec_args, tc_args):
+            return True
+        if rec.streamed:
+            # LangChain repairs streamed argument fragments with parse_partial_json,
+            # so the call's parsed args may not equal the raw captured text.
+            partial = _partial_parsed_object_args(rec.args_text)
+            return partial is not _UNPARSED_ARGS and _safe_equal(partial, tc_args)
+        return False
 
     def _invalid_args_match(rec: _CoalescedToolSignature, inv_tc: Mapping[str, Any]) -> bool:
         inv_args = inv_tc.get("args")
@@ -745,6 +840,24 @@ def sync_openai_tool_signature_metadata(
                 used_rec_for_orig.add(found)
 
     used_records: set[int] = set()
+    reserved_records: set[int] = used_rec_for_orig.copy()
+    invalid_to_rec: dict[int, int] = {}
+    # A surviving invalid call keeps its own record even when a retained valid
+    # call replaces a different original call with unmatched arguments: reserve
+    # every invalid call's best record before any fallback can claim it.
+    for inv_pos, inv_tc in enumerate(orig_invalid_tool_calls):
+        inv_idx = next(
+            (idx for idx, rec in enumerate(records) if idx not in reserved_records and _compatible(rec, inv_tc) and _invalid_args_match(rec, inv_tc)),
+            None,
+        )
+        if inv_idx is None:
+            inv_idx = next(
+                (idx for idx, rec in enumerate(records) if idx not in reserved_records and _compatible(rec, inv_tc)),
+                None,
+            )
+        if inv_idx is not None:
+            reserved_records.add(inv_idx)
+            invalid_to_rec[inv_pos] = inv_idx
     synced_events: list[dict[str, Any]] = []
     for new_slot, r_tc in enumerate(retained_tool_calls):
         o_idx = matched_orig_indices[new_slot] if new_slot < len(matched_orig_indices) else None
@@ -753,12 +866,12 @@ def sync_openai_tool_signature_metadata(
             rec_idx = None
         if rec_idx is None:
             rec_idx = next(
-                (idx for idx, rec in enumerate(records) if idx not in used_records and idx not in used_rec_for_orig and _compatible(rec, r_tc) and _args_match(rec, r_tc)),
+                (idx for idx, rec in enumerate(records) if idx not in used_records and idx not in reserved_records and _compatible(rec, r_tc) and _args_match(rec, r_tc)),
                 None,
             )
         if rec_idx is None:
             rec_idx = next(
-                (idx for idx, rec in enumerate(records) if idx not in used_records and idx not in used_rec_for_orig and _compatible(rec, r_tc)),
+                (idx for idx, rec in enumerate(records) if idx not in used_records and idx not in reserved_records and _compatible(rec, r_tc)),
                 None,
             )
 
@@ -767,6 +880,8 @@ def sync_openai_tool_signature_metadata(
             used_records.add(rec_idx)
 
         event: dict[str, Any] = {"slot": new_slot}
+        if rec is not None and rec.streamed:
+            event["stream"] = True
         call_id = _as_call_id(r_tc.get("id")) or (rec.call_id if rec is not None else None)
         name = _as_non_empty_str(r_tc.get("name")) or (rec.name if rec is not None else None)
         if call_id is not None:
@@ -786,12 +901,14 @@ def sync_openai_tool_signature_metadata(
             event["top_signature"] = rec.top_signature
         synced_events.append(event)
 
-    reserved_records = used_records | used_rec_for_orig
-    for inv_tc in orig_invalid_tool_calls:
-        inv_idx = next(
-            (idx for idx, rec in enumerate(records) if idx not in reserved_records and _compatible(rec, inv_tc) and _invalid_args_match(rec, inv_tc)),
-            None,
-        )
+    reserved_records = used_records | reserved_records
+    for inv_pos, inv_tc in enumerate(orig_invalid_tool_calls):
+        inv_idx = invalid_to_rec.get(inv_pos)
+        if inv_idx is None or inv_idx in used_records:
+            inv_idx = next(
+                (idx for idx, rec in enumerate(records) if idx not in reserved_records and _compatible(rec, inv_tc) and _invalid_args_match(rec, inv_tc)),
+                None,
+            )
         if inv_idx is None:
             inv_idx = next(
                 (idx for idx, rec in enumerate(records) if idx not in reserved_records and _compatible(rec, inv_tc)),
@@ -804,6 +921,8 @@ def sync_openai_tool_signature_metadata(
             rec = records[inv_idx]
         inv_slot = len(synced_events)
         inv_event: dict[str, Any] = {"slot": inv_slot}
+        if rec is not None and rec.streamed:
+            inv_event["stream"] = True
         call_id = _as_call_id(inv_tc.get("id")) or (rec.call_id if rec is not None else None)
         name = _as_non_empty_str(inv_tc.get("name")) or (rec.name if rec is not None else None)
         if call_id is not None:
@@ -824,6 +943,26 @@ def sync_openai_tool_signature_metadata(
         additional_kwargs[_TOOL_SIGNATURES_KEY] = synced_events
     else:
         additional_kwargs.pop(_TOOL_SIGNATURES_KEY, None)
+
+
+def _record_args_match(record: _CoalescedToolSignature, p_args: Any) -> bool:
+    """Whether a captured record's args match a payload call's canonical args.
+
+    Records with no captured args text (empty/None arguments on the wire)
+    serialize as ``{}``. Streamed records may hold argument fragments that
+    LangChain repaired with ``parse_partial_json``, so those compare their
+    partial parse too.
+    """
+    if p_args is _UNPARSED_ARGS:
+        return False
+    if record.args_text is None:
+        return _safe_equal({}, p_args)
+    if _safe_equal(_canonical_args(record.args_text), p_args):
+        return True
+    if record.streamed:
+        partial = _partial_parsed_object_args(record.args_text)
+        return partial is not _UNPARSED_ARGS and _safe_equal(partial, p_args)
+    return False
 
 
 def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> None:
@@ -865,9 +1004,7 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
             matched_idx = name_filtered[0]
         elif len(name_filtered) > 1:
             if p_args is not _UNPARSED_ARGS:
-                # Records with no captured args text (empty/None arguments on the
-                # wire) serialize as `{}`, so compare them as an empty object.
-                args_filtered = [idx for idx in name_filtered if _safe_equal({} if records[idx].args_text is None else _canonical_args(records[idx].args_text), p_args)]
+                args_filtered = [idx for idx in name_filtered if _record_args_match(records[idx], p_args)]
                 if args_filtered:
                     matched_idx = args_filtered[0]
                 else:
@@ -917,7 +1054,7 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
 
         matched_idx = None
         if p_args is not _UNPARSED_ARGS:
-            args_matches = [idx for idx in eligible if records[idx].args_text is not None and _safe_equal(_canonical_args(records[idx].args_text), p_args)]
+            args_matches = [idx for idx in eligible if _record_args_match(records[idx], p_args)]
             if args_matches:
                 matched_idx = args_matches[0]
         if matched_idx is None:
