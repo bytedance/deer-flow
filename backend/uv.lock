@@ -941,6 +941,9 @@ postgres = [
 redis = [
     { name = "deerflow-harness", extra = ["redis"] },
 ]
+studio = [
+    { name = "deerflow-harness", extra = ["studio"] },
+]
 tenki = [
     { name = "deerflow-harness", extra = ["tenki"] },
 ]
@@ -952,6 +955,9 @@ dev = [
     { name = "hypothesis" },
     { name = "jsonschema" },
     { name = "kubernetes" },
+    { name = "langgraph-api" },
+    { name = "langgraph-cli" },
+    { name = "langgraph-runtime-inmem" },
     { name = "monocle-apptrace" },
     { name = "prompt-toolkit" },
     { name = "pytest" },
@@ -977,6 +983,7 @@ requires-dist = [
     { name = "deerflow-harness", extras = ["opensandbox"], marker = "extra == 'opensandbox'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["postgres"], marker = "extra == 'postgres'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["redis"], marker = "extra == 'redis'", editable = "packages/harness" },
+    { name = "deerflow-harness", extras = ["studio"], marker = "extra == 'studio'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["tenki"], marker = "extra == 'tenki'", editable = "packages/harness" },
     { name = "dingtalk-stream", specifier = ">=0.24.3" },
     { name = "discord-py", marker = "extra == 'discord'", specifier = ">=2.7.0" },
@@ -998,7 +1005,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=16.0,<17" },
     { name = "wecom-aibot-python-sdk", specifier = ">=0.1.6" },
 ]
-provides-extras = ["postgres", "redis", "discord", "buzz", "monocle", "ollama", "browser", "memory-zh", "opensandbox", "boxd", "tenki"]
+provides-extras = ["studio", "postgres", "redis", "discord", "buzz", "monocle", "ollama", "browser", "memory-zh", "opensandbox", "boxd", "tenki"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1007,6 +1014,9 @@ dev = [
     { name = "hypothesis", specifier = ">=6.100,<7" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "kubernetes", specifier = ">=30.0.0" },
+    { name = "langgraph-api", specifier = ">=0.8.1" },
+    { name = "langgraph-cli", specifier = ">=0.4.24" },
+    { name = "langgraph-runtime-inmem", specifier = ">=0.30.0" },
     { name = "monocle-apptrace", specifier = ">=0.8.8" },
     { name = "prompt-toolkit", specifier = ">=3.0.0" },
     { name = "pytest", specifier = ">=9.0.3" },
@@ -1056,11 +1066,8 @@ dependencies = [
     { name = "langchain-openviking" },
     { name = "langfuse" },
     { name = "langgraph" },
-    { name = "langgraph-api" },
     { name = "langgraph-checkpoint" },
     { name = "langgraph-checkpoint-sqlite" },
-    { name = "langgraph-cli" },
-    { name = "langgraph-runtime-inmem" },
     { name = "langgraph-sdk" },
     { name = "markdown-it-py" },
     { name = "markdownify" },
@@ -1110,6 +1117,11 @@ pymupdf = [
 redis = [
     { name = "redis" },
 ]
+studio = [
+    { name = "langgraph-api" },
+    { name = "langgraph-cli" },
+    { name = "langgraph-runtime-inmem" },
+]
 tenki = [
     { name = "tenki" },
 ]
@@ -1151,12 +1163,12 @@ requires-dist = [
     { name = "langchain-openviking", specifier = "==0.1.0" },
     { name = "langfuse", specifier = ">=3.4.1" },
     { name = "langgraph", specifier = ">=1.2.9,<1.3" },
-    { name = "langgraph-api", specifier = ">=0.8.1" },
+    { name = "langgraph-api", marker = "extra == 'studio'", specifier = ">=0.8.1" },
     { name = "langgraph-checkpoint", specifier = ">=4.3.0,<5.0" },
     { name = "langgraph-checkpoint-postgres", marker = "extra == 'postgres'", specifier = ">=3.2.1,<3.3" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=3.1.2,<3.2" },
-    { name = "langgraph-cli", specifier = ">=0.4.24" },
-    { name = "langgraph-runtime-inmem", specifier = ">=0.30.0" },
+    { name = "langgraph-cli", marker = "extra == 'studio'", specifier = ">=0.4.24" },
+    { name = "langgraph-runtime-inmem", marker = "extra == 'studio'", specifier = ">=0.30.0" },
     { name = "langgraph-sdk", specifier = ">=0.1.51" },
     { name = "markdown-it-py", specifier = ">=4.2.0" },
     { name = "markdownify", specifier = ">=1.2.2" },
@@ -1180,7 +1192,7 @@ requires-dist = [
     { name = "tiktoken", specifier = ">=0.8.0" },
     { name = "tzdata", specifier = ">=2025.1" },
 ]
-provides-extras = ["tui", "groundroute", "ollama", "postgres", "redis", "pymupdf", "boxlite", "tenki", "opensandbox", "boxd", "monocle", "browser", "memory-zh"]
+provides-extras = ["studio", "tui", "groundroute", "ollama", "postgres", "redis", "pymupdf", "boxlite", "tenki", "opensandbox", "boxd", "monocle", "browser", "memory-zh"]
 
 [[package]]
 name = "defusedxml"
@@ -3230,22 +3242,20 @@ wheels = [
 
 [[package]]
 name = "opensandbox"
-version = "1.3.1"
+version = "1.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
-    { name = "cryptography" },
     { name = "httpcore" },
     { name = "httpx" },
     { name = "httpx-sse" },
     { name = "opentelemetry-api" },
     { name = "pydantic" },
-    { name = "pyjwt", extra = ["crypto"] },
     { name = "python-dateutil" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/62/d2/e829f639c996ba8c0ccde6a8c7c998a7f8771010f247851fb99cda0cb860/opensandbox-1.3.1.tar.gz", hash = "sha256:4bbddb710c20a84eb14e13e132ff466fecc434d29e91c2032e6f82bbe89c7501", size = 356995, upload-time = "2026-12-14T03:33:14.596Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/31/bf2384f04f8af32e979d945381e2f30715219da59d265062272d0515774d/opensandbox-1.3.2.tar.gz", hash = "sha256:dc8ec3d3974c0214f6d6d577baf5815f76395cbcabbe171db395f70fc971e1bb", size = 374762, upload-time = "2026-12-30T04:37:14.012Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/96/62b8dc5c58bc44e8e1ef01c46aebb94fafcb4ac836ff7c497b2abc73b27f/opensandbox-1.3.1-py3-none-any.whl", hash = "sha256:a82fb6a8e909ea4a8b20d745b500c79acbae7504e9b905a64b2e15cf37794356", size = 773705, upload-time = "2026-12-14T03:33:13.452Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/e4/7f15f28003cbc7b663e36865ce1a87cc62c2f0475d175bdb4019b99a224f/opensandbox-1.3.2-py3-none-any.whl", hash = "sha256:4060dc5ce8fed0f2a43a5ca899cb01bb9a7dd3f4cf25c0c9471f247f5c733d04", size = 802719, upload-time = "2026-12-30T04:37:12.152Z" },
 ]
 
 [[package]]
