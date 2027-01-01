@@ -316,6 +316,51 @@ async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, end
         await manager.shutdown()
 
 
+@pytest.mark.anyio
+async def test_github_followup_drains_once_after_cleanup_before_first_replay_read(tmp_path):
+    from langgraph_sdk.client import LangGraphClient
+
+    from app.channels.manager import ChannelManager
+    from app.channels.message_bus import InboundMessage, MessageBus
+    from app.channels.store import JsonChannelStore
+
+    class RetiringBridge(RedisStreamBridge):
+        async def subscribe(self, run_id, **kwargs):
+            if kwargs.get("last_event_id") is not None:
+                # The gap snapshot still had a tail, but the replay never sees it.
+                await self.cleanup(run_id)
+            async for entry in super().subscribe(run_id, **kwargs):
+                yield entry
+                if isinstance(entry, StreamEvent) and entry.event == "first":
+                    await self.publish(run_id, "second", {})
+                    await self.publish(run_id, "third", {})
+                    await self.publish_end(run_id)
+
+    requests = []
+
+    def runs(request):
+        requests.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json={"run_id": "original", "status": "success"})
+        return httpx.Response(200, json={"run_id": "followup", "status": "pending"})
+
+    bridge = RetiringBridge(redis_url="redis://fake", client=_FakeRedis(), queue_maxsize=1, heartbeat_interval=0.01)
+    manager = ChannelManager(bus=MessageBus(), store=JsonChannelStore(path=tmp_path / "store.json"), get_stream_bridge=lambda: bridge)
+    msg = InboundMessage(channel_name="github", chat_id="org/repo", user_id="reviewer", owner_user_id="owner", text="check the tests")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(runs), base_url="http://test") as http:
+        manager._client = LangGraphClient(http)
+        try:
+            await bridge.publish("original", "first", {})
+            manager._buffer_followup("thread", msg)
+            with anyio.fail_after(2):
+                await manager._watch_run_and_drain_followups("thread", "original", msg)
+            assert requests == [("GET", "/threads/thread/runs/original"), ("POST", "/threads/thread/runs")]
+            assert "thread" not in manager._followup_buffers
+        finally:
+            await manager.stop()
+            await bridge.close()
+
+
 class _CleanupAfterExistsBridge:
     """Proxy that deletes the stream right after the Gateway's first existence check."""
 
