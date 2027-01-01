@@ -1590,7 +1590,7 @@ async def wait_run(
         completed = True
 
     if completed:
-        record = await _refresh_store_backed_run(run_mgr, record)
+        record = completed if isinstance(completed, RunRecord) else await _refresh_store_backed_run(run_mgr, record)
         if not reused:
             return await read_wait_run_result(request, record)
 

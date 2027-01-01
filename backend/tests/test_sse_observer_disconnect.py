@@ -53,9 +53,16 @@ class _TwoEventBridge:
 
 
 class _HeartbeatBridge:
+    def __init__(self, *, repeated=False):
+        self._repeated = repeated
+
     def subscribe(self, run_id, last_event_id=None):
         async def _gen():
-            yield HEARTBEAT_SENTINEL
+            if self._repeated:
+                while True:
+                    yield HEARTBEAT_SENTINEL
+            else:
+                yield HEARTBEAT_SENTINEL
 
         return _gen()
 
@@ -300,7 +307,8 @@ def test_creator_stream_close_after_orphan_recovery_end_does_not_cancel(monkeypa
             "app.gateway.services._orphan_recovery_observed_after_heartbeat",
             orphan_recovered,
         )
-        consumer = sse_consumer(_HeartbeatBridge(), _running_record(), _request(), recorder)
+        consumer = sse_consumer(_HeartbeatBridge(repeated=True), _running_record(), _request(), recorder)
+        assert await anext(consumer) == ": heartbeat\n\n"
         assert await anext(consumer) == "event: end\ndata: null\n\n"
         await consumer.aclose()
         return recorder.cancelled

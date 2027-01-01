@@ -300,6 +300,68 @@ async def test_stateless_wait_blocks_for_cross_worker_run_and_returns_refreshed_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route_kind", ["stateless", "thread"])
+async def test_wait_routes_use_recovery_snapshot_when_response_refresh_fails(monkeypatch, route_kind):
+    """A confirmed peer outcome must survive a later store-read failure."""
+    from app.gateway.routers import runs
+    from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="old")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread")
+    # Ownership loss fences this task as the real producer lifecycle does.
+    record.task = asyncio.create_task(asyncio.sleep(0))
+    record.task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+    try:
+        await owner.set_status(record.run_id, RunStatus.running)
+        assert await owner._mark_ownership_lost(record, reason="stale local state")
+        recovered = await peer.reconcile_orphaned_inflight_runs(
+            error="Persisted peer failure",
+            stop_reason=ORPHAN_RECOVERY_STOP_REASON,
+        )
+        assert [run.run_id for run in recovered] == [record.run_id]
+
+        get_store_record = owner.get_store_record
+        store_reads = 0
+
+        async def fail_second_store_read(*args, **kwargs):
+            nonlocal store_reads
+            store_reads += 1
+            if store_reads == 2:
+                raise TimeoutError("injected wait response refresh timeout")
+            return await get_store_record(*args, **kwargs)
+
+        monkeypatch.setattr(owner, "get_store_record", fail_second_store_read)
+        router = runs if route_kind == "stateless" else thread_runs
+        app = make_authed_test_app()
+        app.include_router(router.router)
+        app.state.stream_bridge = MemoryStreamBridge()
+        app.state.run_manager = owner
+        monkeypatch.setattr(
+            router,
+            "start_run_reporting_reuse",
+            AsyncMock(return_value=services.RunStart(record, created=False, reused=True)),
+        )
+        path = "/api/runs/wait" if route_kind == "stateless" else f"/api/threads/{record.thread_id}/runs/wait"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(path, json={"assistant_id": "lead_agent", "input": {"messages": []}})
+
+        response.raise_for_status()
+        assert response.json()["error"] == "Persisted peer failure"
+        assert response.json()["__error__"] == {"error": "RunError", "message": "Persisted peer failure"}
+        assert store_reads == 1
+        assert await owner.get(record.run_id) is record
+        assert record.error == "stale local state"
+    finally:
+        if record.task is not None:
+            await asyncio.gather(record.task, return_exceptions=True)
+        await owner.shutdown()
+        await peer.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_stateless_wait_unobservable_store_backed_run_returns_refreshed_status(monkeypatch):
     from app.gateway.routers import runs
     from deerflow.runtime.runs.manager import RunManager

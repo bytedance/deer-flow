@@ -654,6 +654,8 @@ class TestWaitForRunCompletion:
                 stop_reason=ORPHAN_RECOVERY_STOP_REASON,
             )
 
+            # First re-read the retained buffer before considering a synthetic END.
+            assert await asyncio.wait_for(anext(consumer), timeout=1.0) == ": heartbeat\n\n"
             end_frame = await asyncio.wait_for(anext(consumer), timeout=1.0)
             assert end_frame == "event: end\ndata: null\n\n"
 
@@ -688,7 +690,9 @@ class TestWaitForRunCompletion:
                 timeout=1.0,
             )
 
-            assert completed is True
+            assert isinstance(completed, RunRecord)
+            assert completed.error == "lease expired"
+            assert completed.stop_reason == ORPHAN_RECOVERY_STOP_REASON
 
         asyncio.run(run())
 
@@ -734,7 +738,8 @@ class TestWaitForRunCompletion:
                 timeout=1.0,
             )
 
-            assert completed is True
+            assert isinstance(completed, RunRecord)
+            assert completed.status == RunStatus.error
 
         asyncio.run(run())
 
@@ -825,7 +830,9 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
         assert recovered["stop_reason"] == "scheduled_task_orphan_recovered"
         result = await asyncio.wait_for(consumer_task, timeout=1.0)
         if consumer_kind == "wait":
-            assert result is True
+            assert isinstance(result, RunRecord)
+            assert result.error == "crashed owner"
+            assert result.stop_reason == "scheduled_task_orphan_recovered"
         else:
             assert result[-1] == "event: end\ndata: null\n\n"
     finally:

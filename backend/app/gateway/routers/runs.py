@@ -24,6 +24,7 @@ from app.gateway.services import (
 )
 from app.gateway.sse_headers import sse_response_headers
 from deerflow.constants import MAX_EVENT_SEQ
+from deerflow.runtime import RunRecord
 from deerflow.utils.thread_id import resolve_thread_id
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -82,7 +83,7 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
         completed = True
 
     if completed:
-        record = await _refresh_store_backed_run(run_mgr, record)
+        record = completed if isinstance(completed, RunRecord) else await _refresh_store_backed_run(run_mgr, record)
         if not reused:
             return await read_wait_run_result(request, record)
 
