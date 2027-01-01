@@ -6,9 +6,11 @@ import json
 import threading
 import time
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
+import httpx
 import pytest
 
 from deerflow.community.opensandbox import provider as provider_module
@@ -66,27 +68,7 @@ def transport(monkeypatch, tmp_path):
             requests.append({"image": image, **kwargs})
         return remote
 
-    class OfflineManager:
-        @classmethod
-        def create(cls, connection_config):
-            return cls()
-
-        def kill_sandbox(self, remote_id):
-            with lock:
-                remote = next((item for item in remotes if item.id == remote_id), None)
-            if remote is None:
-                raise RuntimeError(f"unknown offline remote: {remote_id}")
-            if remote.destroy_error:
-                raise RuntimeError("sentinel-private-sdk-error")
-
-        def get_sandbox_info(self, remote_id):
-            return SimpleNamespace(status=SimpleNamespace(state="Terminated"))
-
-        def close(self):
-            pass
-
     monkeypatch.setattr(provider_module, "_import_sdk", lambda: (SimpleNamespace(create=create), SimpleNamespace, SimpleNamespace))
-    monkeypatch.setattr(provider_module, "_import_manager", lambda: (OfflineManager, SimpleNamespace))
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
     skills_root = tmp_path / "skills"
     monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(skills_root))
@@ -363,6 +345,139 @@ def test_failed_idle_reap_retire_fails_shutdown_and_records_jsonl(transport, mon
     assert "offline-remote-1" in rows[-1]["error"]
     assert "sentinel-private-sdk-error" not in text
     assert [remote.destroy_calls for remote in transport.remotes] == [1, 1]
+    assert summarize.main([str(output), "--json"]) == 1
+
+
+def test_real_sdk_failed_idle_reap_retire_fails_shutdown_and_retries_manager(monkeypatch, tmp_path):
+    pytest.importorskip("opensandbox")
+    from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models.execd import RunCommandOpts
+    from opensandbox.sync import SandboxSync
+    from opensandbox.transport.retry import RetryPolicy
+
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    sandboxes: dict[str, dict[str, object]] = {}
+    delete_requests: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host == "execd.test":
+            if path == "/ping":
+                return httpx.Response(200)
+            if path == "/command":
+                command = json.loads(request.read())["command"]
+                events: list[dict[str, object]] = []
+                if "__DF_OUTPUT_SYNC__" in command:
+                    events.append({"type": "stdout", "text": "\n__DF_OUTPUT_SYNC__:0:0:0", "timestamp": 1})
+                events.append({"type": "execution_complete", "timestamp": 2})
+                body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+            return httpx.Response(404, json={"code": "UNEXPECTED", "message": path})
+
+        parts = path.split("/")
+        if request.method == "POST" and path == "/v1/sandboxes":
+            body = json.loads(request.read())
+            sandbox_id = f"sbx-{len(sandboxes) + 1}"
+            sandboxes[sandbox_id] = {"state": "Running", "metadata": body.get("metadata") or {}}
+            return httpx.Response(
+                202,
+                json={
+                    "id": sandbox_id,
+                    "status": {"state": "Running"},
+                    "entrypoint": ["tail"],
+                    "createdAt": "2026-11-29T00:00:00Z",
+                    "metadata": sandboxes[sandbox_id]["metadata"],
+                },
+            )
+        if len(parts) >= 4 and parts[4:5] == ["endpoints"]:
+            return httpx.Response(200, json={"endpoint": "execd.test", "headers": {"x-test-sandbox": parts[3]}})
+        sandbox_id = parts[3] if len(parts) > 3 else ""
+        sandbox = sandboxes.get(sandbox_id)
+        if sandbox is None:
+            return httpx.Response(404, json={"code": "NOT_FOUND", "message": "sandbox not found"})
+        if request.method == "POST" and parts[4:] == ["renew-expiration"]:
+            return httpx.Response(200, json={"expiresAt": "2026-11-30T00:00:00Z"})
+        if request.method == "DELETE":
+            delete_requests.append(sandbox_id)
+            if sandbox_id == "sbx-1":
+                return httpx.Response(500, json={"code": "INTERNAL_ERROR", "message": "sentinel-private-sdk-error"})
+            sandbox["state"] = "Terminated"
+            return httpx.Response(204)
+        if request.method == "GET" and len(parts) == 4:
+            return httpx.Response(
+                200,
+                json={
+                    "id": sandbox_id,
+                    "status": {"state": sandbox["state"]},
+                    "entrypoint": ["tail"],
+                    "createdAt": "2026-11-29T00:00:00Z",
+                    "metadata": sandbox["metadata"],
+                },
+            )
+        return httpx.Response(404, json={"code": "UNEXPECTED", "message": f"{request.method} {path}"})
+
+    mock_transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        provider_module,
+        "_import_sdk",
+        lambda: (SandboxSync, partial(ConnectionConfigSync, transport=mock_transport, retry_policy=RetryPolicy(max_retries=0)), RunCommandOpts),
+    )
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(skills_root))
+    config = AppConfig(
+        sandbox=SandboxConfig(
+            use="deerflow.community.opensandbox:OpenSandboxProvider",
+            image="test-image@sha256:fixture",
+            api_key="sentinel-api-key",
+            domain="opensandbox.test",
+            protocol="http",
+            request_timeout=17,
+            ready_timeout=19,
+        )
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(config.model_dump_json(exclude_unset=True), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    push_current_app_config(config)
+    output = tmp_path / "real-sdk-idle-cleanup.jsonl"
+    try:
+        with pytest.raises(RuntimeError, match="sbx-1"):
+            bench.main(
+                [
+                    "--provider",
+                    "opensandbox",
+                    "--scenario",
+                    "idle_timeout",
+                    "--iterations",
+                    "1",
+                    "--warmup-iterations",
+                    "0",
+                    "--idle-timeout",
+                    "1",
+                    "--output",
+                    str(output),
+                ]
+            )
+    finally:
+        pop_current_app_config()
+
+    text = output.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in text.splitlines()]
+    assert [row["warm_hit"] for row in rows[:-1]] == [False, False]
+    assert rows[-1]["scenario"] == "shutdown"
+    assert rows[-1]["success"] is False
+    assert "sbx-1" in rows[-1]["error"]
+    assert "sentinel-private-sdk-error" not in text
+    # Real SandboxSync.kill() failed during idle reap, shutdown destroyed sbx-2,
+    # and real SandboxManagerSync retried DELETE for sbx-1 during shutdown.
+    assert delete_requests == ["sbx-1", "sbx-2", "sbx-1"]
+    assert sandboxes["sbx-1"]["state"] == "Running"
+    assert sandboxes["sbx-2"]["state"] == "Terminated"
     assert summarize.main([str(output), "--json"]) == 1
 
 
