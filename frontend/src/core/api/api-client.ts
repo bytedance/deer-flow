@@ -87,9 +87,12 @@ const TERMINAL_RUN_STATUSES = new Set([
 // five recovery attempts can consume six streams in total.
 const MAX_STREAM_GAP_RECOVERIES = 5;
 
-// While recovering a reply, a request without an answer is given up after this
-// time. It is long enough for a slow Gateway.
-const RESPONSE_TIMEOUT_MS = 120_000;
+// While recovering a reply, or reading the history after it, a request without
+// an answer is given up after this time. It is long enough for a slow Gateway.
+export const RESPONSE_TIMEOUT_MS = 120_000;
+
+// Stop gives up sooner: someone is waiting to press it again.
+const CANCEL_TIMEOUT_MS = 10_000;
 
 export type StreamReplayGapData = {
   code: "stream_replay_gap";
@@ -916,10 +919,14 @@ function createCompatibleClient(isMock?: boolean): LangGraphClient {
     });
   } as typeof client.runs.stream;
 
-  const originalCancel = client.runs.cancel.bind(client.runs);
+  // This client does not retry, so a failed Stop is known right away.
+  const originalCancel = runCreationClient.cancel.bind(runCreationClient);
   client.runs.cancel = (async (threadId, runId, wait, action, options) => {
     try {
-      return await originalCancel(threadId, runId, wait, action, options);
+      return await originalCancel(threadId, runId, wait, action, {
+        signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
+        ...options,
+      });
     } catch (error) {
       if (isRunNotCancellableError(error)) {
         // The run already reached a terminal state, so cancelling it is a

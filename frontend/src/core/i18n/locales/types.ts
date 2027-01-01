@@ -766,6 +766,7 @@ export interface Translations {
     runInputTextOnly: string;
     runInputUnsupported: string;
     runInputUnavailable: string;
+    stopUnconfirmed: string;
     stopRun: string;
     runInputQueued: string;
     runInputSteering: string;

@@ -923,6 +923,7 @@ export const enUS: Translations = {
       "Send references and slash commands after the current task finishes.",
     runInputUnavailable:
       "The message was not confirmed. Check the task status and try again; your draft is kept.",
+    stopUnconfirmed: "The task may still be running. Try Stop again.",
     stopRun: "Stop current task",
     runInputQueued: "Queued",
     runInputSteering: "Waiting to apply",

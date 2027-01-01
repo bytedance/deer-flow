@@ -58,6 +58,9 @@ a running task when those controls are available.
 A steer pending at the final check before tool dispatch sends the agent back
 to the model with the new input so it can reconsider the planned actions.
 
+If **Stop current task** cannot reach the server, the reply stays open and a
+message says that the task may still be running. Press it again.
+
 If your connection drops partway through a reply, keep the tab open. The chat
 tries to pick up where it left off without sending your question again.
 
