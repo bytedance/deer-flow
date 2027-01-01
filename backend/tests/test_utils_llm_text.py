@@ -162,6 +162,19 @@ def test_think_blocks_after_markdown_boundaries_are_not_inline_code(prefix):
     assert strip_think_blocks(f"{prefix}\n<think>private</think>Answer", preserve_markdown_code=True) == f"{prefix}\nAnswer"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("<think>reasoning</think>\n    <think>literal example</think>", "<think>literal example</think>"),
+        ("<think/>\n    <think>literal example</think>", "<think>literal example</think>"),
+        ("Intro\n<think>reasoning</think>\n    <think>literal example</think>", "Intro\n\n    <think>literal example</think>"),
+        ("```\n<think>a</think>\n```\n<think>real</think>\n    <think>code</think>", "```\n<think>a</think>\n```\n\n    <think>code</think>"),
+    ],
+)
+def test_strip_think_blocks_preserves_indented_code_after_stripped_reasoning(text: str, expected: str) -> None:
+    assert strip_think_blocks(text, preserve_markdown_code=True) == expected
+
+
 def test_reasoning_in_a_list_preserves_the_following_code_fence():
     text = "1. Example:<think>draft</think>\n    ~~~xml\n    <think>\n    ~~~\n\nDone"
     assert strip_think_blocks(text, preserve_markdown_code=True) == "1. Example:\n    ~~~xml\n    <think>\n    ~~~\n\nDone"

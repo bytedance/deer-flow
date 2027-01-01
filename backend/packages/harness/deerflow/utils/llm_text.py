@@ -207,8 +207,11 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, preserve_ma
     while match := _THINK_OPEN_PREFIX_RE.search(text, start):
         if preserve_markdown_code and _CODE_MARKER_RE.search(text, start, match.start()):
             # Keep the preceding prose (including any list marker) and one non-space
-            # column for the removed tag. Only the new text is searched for tags.
-            prefix = parts[-1] + "x" if parts else ""
+            # column for the removed tag when the previous line has prose, without
+            # inventing a paragraph before a root-level indented code block.
+            prev = parts[-1] if parts else ""
+            last_line = prev.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1]
+            prefix = prev + "x" if last_line.strip() else prev
             match = _markdown_think_open(text, start, match, prefix)
             if match is None:
                 break
