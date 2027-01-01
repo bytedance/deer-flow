@@ -194,6 +194,14 @@ def test_resume_specific_thread():
     assert p.thread_id == "thread-abc"
 
 
+@pytest.mark.parametrize("thread", ["", "  "])
+def test_resume_rejects_blank_thread_before_a_run(thread, capsys):
+    with pytest.raises(SystemExit) as exc:
+        plan([f"--resume={thread}", "--print", "hello"])
+    assert exc.value.code == 2
+    assert "--resume" in capsys.readouterr().err
+
+
 def test_chat_subcommand_is_accepted():
     p = plan(["chat"])
     assert p.mode == "tui"
@@ -213,3 +221,9 @@ def test_positional_message_becomes_initial_tui_prompt():
 
 def test_plan_is_a_launch_plan_instance():
     assert isinstance(plan([]), LaunchPlan)
+
+
+def test_headless_help_uses_the_resume_equals_form_for_dash_ids():
+    from deerflow.tui.cli import _HEADLESS_HELP
+
+    assert "--resume=THREAD" in _HEADLESS_HELP

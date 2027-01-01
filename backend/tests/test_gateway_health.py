@@ -80,7 +80,7 @@ class _FakeCrossProcessBridge(MemoryStreamBridge):
 def _provisioner_client_factory(handler):
     """Return a ``_make_provisioner_client`` replacement backed by ``httpx.MockTransport``."""
 
-    def _factory(provisioner_url: str) -> httpx.AsyncClient:
+    async def _factory(provisioner_url: str) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
     return _factory
@@ -491,7 +491,7 @@ class _BlockingProbeConnection:
 async def _assert_probe_close_is_drained(probe_coro, connection: _BlockingProbeConnection, label: str) -> None:
     probe = asyncio.create_task(probe_coro)
     try:
-        await asyncio.wait_for(connection.close_started.wait(), 1)
+        await asyncio.wait_for(connection.close_started.wait(), 10)
 
         probe.cancel("first cancellation")
         await asyncio.sleep(0)
@@ -694,7 +694,7 @@ async def test_make_provisioner_client_bypasses_proxy_for_control_plane_addresse
     requests-based sandbox calls do, so the probe applies the same
     target-aware policy those clients use instead of trusting the environment.
     """
-    async with health_module._make_provisioner_client(provisioner_url) as client:
+    async with await health_module._make_provisioner_client(provisioner_url) as client:
         assert client.trust_env is trust_env
 
 

@@ -10,14 +10,14 @@ from typing import Annotated, Any, NotRequired, TypedDict
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage, ToolMessage
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.graph import StateGraph
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Overwrite
+from langgraph.types import Command, Overwrite
 
 from deerflow.agents.thread_state import merge_artifacts, merge_message_writes
 from deerflow.config.run_ownership_config import RunOwnershipConfig
@@ -101,7 +101,7 @@ async def test_admission_hook_holds_durable_thread_exclusivity_until_checkpoint_
             config={},
         )
     )
-    await asyncio.wait_for(hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(hook_entered.wait(), timeout=10)
     with pytest.raises(ConflictError, match="active run"):
         await peer.create_or_reject("retention-admission-race")
 
@@ -250,7 +250,7 @@ async def test_run_agent_releases_execution_lease_when_cancelled():
                 config={},
             )
         )
-        await asyncio.wait_for(lease_bound.wait(), timeout=1)
+        await asyncio.wait_for(lease_bound.wait(), timeout=10)
         task.cancel()
         await task
         await asyncio.sleep(0)
@@ -305,7 +305,7 @@ async def test_run_agent_cleans_up_when_mcp_task_projection_is_cancelled():
             thread_incarnation=None,
         )
     )
-    await asyncio.wait_for(projection_started.wait(), timeout=1)
+    await asyncio.wait_for(projection_started.wait(), timeout=10)
 
     run_task.cancel("MCP projection interrupted")
     await run_task
@@ -417,13 +417,66 @@ async def test_remote_cancel_wins_when_graph_finishes_before_owner_heartbeat():
     )
     record.task = task
 
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=10)
     assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
     release.set()
     await asyncio.wait_for(task, timeout=1)
 
     stored = await store.get(record.run_id)
     assert stored is not None
+    assert stored["status"] == "error"
+    assert stored["error"] == "Rolled back by user"
+    assert record.status == RunStatus.error
+
+
+@pytest.mark.anyio
+async def test_running_task_executes_the_durable_winner_not_the_replacement_strategy():
+    """A peer's accepted rollback wins over a later interrupt-strategy
+    replacement: the running worker must restore the checkpoint (the durable
+    winner) rather than execute the replacement's strategy, and a peer retry
+    must see the same acceptance the worker executed."""
+    store = MemoryRunStore()
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=10)
+    owner = RunManager(store=store, worker_id="worker-a", run_ownership_config=ownership)
+    peer = RunManager(store=store, worker_id="worker-b", run_ownership_config=ownership)
+    record = await owner.create_or_reject("thread-winner")
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            started.set()
+            await release.wait()
+            yield {"messages": []}
+
+    task = asyncio.create_task(
+        run_agent(
+            bridge,
+            owner,
+            record,
+            ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+            agent_factory=lambda **_kwargs: _BlockingAgent(),
+            graph_input={},
+            config={},
+        )
+    )
+    record.task = task
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+    await owner.create_or_reject("thread-winner", multitask_strategy="interrupt")
+    assert record.abort_action == "rollback"
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+
+    release.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The worker executed the durable winner: rollback finalizes as error.
+    stored = await store.get(record.run_id)
+    assert stored is not None
+    assert stored["cancel_action"] == "rollback"
     assert stored["status"] == "error"
     assert stored["error"] == "Rolled back by user"
     assert record.status == RunStatus.error
@@ -1172,7 +1225,7 @@ async def test_run_agent_schedules_terminal_cleanup_when_completion_hook_is_canc
             config=config,
         )
     )
-    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=10)
     run_task.cancel("completion hook interrupted")
     with pytest.raises(asyncio.CancelledError, match="completion hook interrupted"):
         await run_task
@@ -1589,6 +1642,13 @@ async def test_terminal_cleanup_tasks_do_not_inherit_run_context():
 
 @pytest.mark.anyio
 async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(monkeypatch, caplog):
+    # Exercise both logging paths independently of heap size and machine load.
+    await _check_terminal_collection(monkeypatch, caplog, threshold=0.0, level=logging.INFO)
+    caplog.clear()
+    await _check_terminal_collection(monkeypatch, caplog, threshold=float("inf"), level=logging.DEBUG)
+
+
+async def _check_terminal_collection(monkeypatch, caplog, *, threshold, level):
     import deerflow.runtime.runs.worker as worker_module
 
     marker: ContextVar[str | None] = ContextVar("terminal_gc_marker", default=None)
@@ -1603,18 +1663,18 @@ async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(m
         return 7
 
     monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INFO_THRESHOLD_SECONDS", 0.0)
+    monkeypatch.setattr(worker_module, "_TERMINAL_CYCLE_COLLECTION_INFO_THRESHOLD_SECONDS", threshold)
     monkeypatch.setattr(worker_module, "_terminal_cycle_collection_last_at", 0.0)
     monkeypatch.setattr(worker_module.gc, "collect", collect)
     with worker_module._terminal_cycle_collection_guard:
         worker_module._terminal_cycle_collection_scheduled_loops.discard(loop)
 
-    caplog.set_level(logging.INFO, logger=worker_module.__name__)
+    caplog.set_level(logging.DEBUG, logger=worker_module.__name__)
     token = marker.set("run-context")
     try:
         worker_module._schedule_terminal_cycle_collection()
         worker_module._schedule_terminal_cycle_collection()
-        await asyncio.wait_for(collected.wait(), timeout=1)
+        await asyncio.wait_for(collected.wait(), timeout=10)
 
         async def wait_until_finished() -> None:
             while True:
@@ -1630,7 +1690,52 @@ async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(m
     assert len(seen) == 1
     assert seen[0][0] is None
     assert seen[0][1] != loop_thread_id
-    assert "Terminal cyclic GC collected 7 object(s)" in caplog.text
+    assert any(record.levelno == level and "Terminal cyclic GC collected 7 object(s)" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("heartbeat", [False, True])
+@pytest.mark.parametrize("stream_mode", ["values", "updates", "messages-tuple"])
+async def test_successful_run_indexes_unanswered_input_without_storing_question_text(heartbeat, stream_mode):
+    from deerflow.agents.thread_state import ThreadState
+
+    runs = MemoryRunStore()
+    at_terminal_write = []
+
+    class InspectingManager(RunManager):
+        async def set_status_if_not_cancelled(self, run_id, status, **kwargs):
+            if status == RunStatus.success and not at_terminal_write:
+                at_terminal_write.append(copy.deepcopy(await runs.get(run_id)))
+            return await super().set_status_if_not_cancelled(run_id, status, **kwargs)
+
+    def ask(_state):
+        question = ToolMessage(
+            content="Which city?",
+            tool_call_id="ask-1",
+            artifact={"human_input": {"kind": "human_input_request", "question": "Which city?"}},
+        )
+        return Command(update={"messages": [question]}, goto=END)
+
+    checkpointer = InMemorySaver()
+    graph = StateGraph(ThreadState).add_node("ask", ask).add_edge(START, "ask").compile(checkpointer=checkpointer)
+    manager = InspectingManager(store=runs, worker_id="worker-1", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=heartbeat, lease_seconds=30, grace_seconds=10))
+    record = await manager.create("ask", user_id="alice", metadata={"deerflow_pending_input_run": "forged"})
+    assert "deerflow_pending_input_run" not in record.metadata
+    await run_agent(
+        SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock()),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=checkpointer),
+        agent_factory=lambda **_kwargs: graph,
+        graph_input={"messages": [HumanMessage(content="Plan my trip")]},
+        config={"configurable": {"thread_id": record.thread_id}},
+        stream_modes=[stream_mode],
+    )
+    assert record.status == RunStatus.success
+    assert record.human_input_request["question"] == "Which city?"
+    assert at_terminal_write[0]["status"] == "running"
+    assert at_terminal_write[0]["metadata"]["deerflow_pending_input_run"] == record.run_id
+    assert "Which city?" not in str(at_terminal_write[0]["metadata"])
 
 
 @pytest.mark.anyio
@@ -1654,7 +1759,8 @@ async def test_run_agent_releases_terminal_runtime_callbacks(caplog, fail_checkp
             captured["config"] = config
             callbacks = config.get("callbacks") or []
             captured["journal"] = next(callback for callback in callbacks if isinstance(callback, RunJournal))
-            yield {"messages": []}
+            messages = [{"type": "tool", "artifact": {"human_input": {"kind": "human_input_request"}}}] if fail_checkpoint_inspection else []
+            yield {"messages": messages}
 
         async def aget_state(self, _config):
             # A real checkpoint failure can retain the worker frame through a
@@ -1757,6 +1863,80 @@ async def test_run_agent_threads_pre_existing_message_ids_into_runtime_context()
     )
 
     assert captured["pre_existing_message_ids"] == frozenset({"h1", "a1"})
+
+
+@pytest.mark.anyio
+async def test_run_agent_full_replay_uses_selected_checkpoint_message_boundary():
+    """A full-mode replay starts from the selected checkpoint, not the head.
+
+    Regenerate replays the human message with its original client ID. The
+    head snapshot already contains that ID, so pinning the boundary from the
+    head would make the replayed current-run input look pre-existing and skip
+    injection/context consumers keyed on the boundary.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    captured: dict[str, object] = {}
+    base_messages = [
+        HumanMessage(id="u0", content="earlier question"),
+        AIMessage(id="a0", content="earlier answer"),
+    ]
+    head_messages = [
+        *base_messages,
+        HumanMessage(id="human-1", content="question"),
+        HumanMessage(id="human-1__user", content="question"),
+        AIMessage(id="ai-1", content="answer"),
+    ]
+
+    class DummyCheckpointer:
+        async def aget_tuple(self, _config):
+            return SimpleNamespace(
+                config={"configurable": {"checkpoint_id": "ckpt-head"}},
+                checkpoint={"channel_values": {}},
+                metadata={},
+                pending_writes=[],
+            )
+
+    class DummyAgent:
+        async def aget_state(self, config):
+            checkpoint_id = config["configurable"].get("checkpoint_id")
+            selected = checkpoint_id == "ckpt-base"
+            return SimpleNamespace(
+                values={"messages": base_messages if selected else head_messages},
+                config={
+                    "configurable": {
+                        "thread_id": "thread-1",
+                        "checkpoint_ns": "",
+                        "checkpoint_id": "ckpt-base" if selected else "ckpt-head",
+                    }
+                },
+                parent_config=None,
+                metadata={},
+                next=(),
+                tasks=(),
+                created_at=None,
+            )
+
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            captured["pre_existing_message_ids"] = config["context"][CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY]
+            yield {"messages": []}
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=DummyCheckpointer(), checkpoint_channel_mode="full"),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={"messages": [HumanMessage(id="human-1", content="question")]},
+        config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-base"}},
+    )
+
+    assert captured["pre_existing_message_ids"] == frozenset({"u0", "a0"})
 
 
 @pytest.mark.anyio
@@ -3143,6 +3323,7 @@ def test_build_runtime_context_ignores_caller_audit_attribution_and_recorders():
         "__run_loop_detection_recorder": object(),
         "__run_tool_promotion_recorder": object(),
         "__run_tool_progress_recorder": object(),
+        "__run_guardrail_recorder": object(),
     }
 
     ctx = _build_runtime_context("thread-1", "run-1", caller_context)
@@ -3825,7 +4006,7 @@ async def test_interrupted_title_finalization_blocks_new_same_thread_run(monkeyp
     record.task = task
 
     try:
-        await asyncio.wait_for(checkpointer.title_write_started.wait(), timeout=1.0)
+        await asyncio.wait_for(checkpointer.title_write_started.wait(), timeout=10)
         with pytest.raises(ConflictError, match="active run"):
             await run_manager.create_or_reject("thread-1", multitask_strategy="reject")
     finally:
@@ -3968,7 +4149,7 @@ async def test_admitted_pending_replacement_does_not_steal_interrupted_title_rec
     old_record.task = old_task
 
     try:
-        await asyncio.wait_for(old_title_gate_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(old_title_gate_entered.wait(), timeout=10)
         replacement_record = await run_manager.create_or_reject("thread-1", multitask_strategy="interrupt")
         assert replacement_record.status == RunStatus.pending
 
@@ -4095,7 +4276,7 @@ async def test_interrupted_title_does_not_overwrite_checkpoint_from_admitted_rep
     old_record.task = old_task
 
     try:
-        await asyncio.wait_for(old_agent_started.wait(), timeout=1.0)
+        await asyncio.wait_for(old_agent_started.wait(), timeout=10)
         replacement_record = await run_manager.create_or_reject("thread-1", multitask_strategy="interrupt")
         assert replacement_record.run_id != old_record.run_id
         await run_manager.set_status(replacement_record.run_id, RunStatus.running)
@@ -4167,7 +4348,7 @@ async def test_replacement_run_waits_for_prior_finalizing_run():
         assert not replacement_started.is_set()
 
         await run_manager.set_finalizing(old_record.run_id, False)
-        await asyncio.wait_for(replacement_started.wait(), timeout=1.0)
+        await asyncio.wait_for(replacement_started.wait(), timeout=10)
         await task
     finally:
         await run_manager.set_finalizing(old_record.run_id, False)

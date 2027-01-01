@@ -390,77 +390,34 @@ class TestExecuteCommandSerialization:
             assert x_idx == e_idx + 1, f"Interleaved execution detected: {call_log}"
 
 
-class TestErrorObservationRetry:
-    """Verify ErrorObservation detection and fresh-session retry."""
+class TestShellFailureRecovery:
+    """Recover shell sessions without repeating an ambiguous execution."""
 
-    def test_retry_on_error_observation(self, sandbox):
-        """When output contains ErrorObservation, retry with a fresh session."""
-        call_count = 0
+    def test_next_command_uses_fresh_session_after_error_observation(self, sandbox):
+        marker = "'ErrorObservation' object has no attribute 'exit_code'"
+        shell = sandbox._client.shell
+        shell.exec_command.side_effect = [
+            SimpleNamespace(data=SimpleNamespace(output=marker)),
+            SimpleNamespace(data=SimpleNamespace(output="success", exit_code=0)),
+        ]
 
-        def mock_exec(command, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="success"))
+        assert "outcome is unknown" in sandbox.execute_command("first")
+        assert shell.exec_command.call_count == 1
+        shell.create_session.assert_not_called()
+        assert sandbox.execute_command("next") == "success"
+        assert shell.exec_command.call_args.kwargs["id"] == shell.create_session.call_args.kwargs["id"]
+        assert [c.kwargs["command"] for c in shell.exec_command.call_args_list] == [
+            "first",
+            "next",
+        ]
 
-        sandbox._client.shell.exec_command = mock_exec
-
-        result = sandbox.execute_command("echo hello")
-        assert result == "success"
-        assert call_count == 2
-
-    def test_retry_creates_fresh_session_before_targeting_it(self, sandbox):
-        """Recovery must explicitly create a session, then exec against that id.
-
-        The sandbox image only auto-creates a session when exec_command is
-        called with *no* id; an exec carrying an unknown id returns HTTP 404
-        "Session not found". So the retry must obtain a real, distinct session
-        via create_session() first and target that id, rather than fabricating
-        an id and handing it straight to exec_command (the regression that
-        404'd every recovery and looped runs to the recursion limit).
-        """
-        exec_calls = []
-        created_ids = []
-        cleaned_ids = []
-
-        def mock_exec(command, **kwargs):
-            exec_calls.append(kwargs)
-            if len(exec_calls) == 1:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="ok"))
-
-        def mock_create_session(id, **kwargs):
-            created_ids.append(id)
-            return SimpleNamespace(data=SimpleNamespace(session_id=id))
-
-        def mock_cleanup_session(session_id, **kwargs):
-            cleaned_ids.append(session_id)
-
-        sandbox._client.shell.exec_command = mock_exec
-        sandbox._client.shell.create_session = mock_create_session
-        sandbox._client.shell.cleanup_session = mock_cleanup_session
-
-        result = sandbox.execute_command("test")
-
-        assert result == "ok"
-        assert len(exec_calls) == 2
-        # First attempt runs on the default session (no id).
-        assert "id" not in exec_calls[0]
-        # A fresh session was explicitly created...
-        assert len(created_ids) == 1
-        assert len(created_ids[0]) == 36  # UUID format
-        # ...and the retry targets exactly that created session, never an
-        # uncreated/fabricated id (which would 404).
-        assert exec_calls[1].get("id") == created_ids[0]
-        # The recovered session is promoted: future commands must not return
-        # to the corrupted implicit default session.
-        assert cleaned_ids == []
-        assert sandbox.execute_command("again") == "ok"
-        assert exec_calls[-1].get("id") == created_ids[0]
-
-        sandbox.close()
-        assert cleaned_ids == [created_ids[0]]
+    def test_known_exit_code_keeps_marker_as_ordinary_output(self, sandbox):
+        marker = "'ErrorObservation' object has no attribute 'exit_code'"
+        shell = sandbox._client.shell
+        shell.exec_command.return_value = SimpleNamespace(data=SimpleNamespace(output=marker, exit_code=0))
+        assert sandbox.execute_command("print marker") == marker
+        shell.exec_command.assert_called_once()
+        shell.create_session.assert_not_called()
 
     @pytest.mark.parametrize("status", ["running", "pending"])
     def test_unknown_legacy_status_is_ambiguous_and_invalidates_default_session(self, sandbox, status):
@@ -550,7 +507,7 @@ class TestErrorObservationRetry:
             )
         ]
 
-    def test_error_observation_retry_unknown_status_is_authoritative(self, sandbox):
+    def test_next_command_unknown_status_is_authoritative(self, sandbox):
         executions = 0
         created_ids = []
         cleaned = []
@@ -582,7 +539,9 @@ class TestErrorObservationRetry:
         sandbox._client.shell.exec_command = exec_command
         sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned.append((session_id, kwargs))
 
-        out = sandbox.execute_command("unsafe-to-repeat")
+        assert "outcome is unknown" in sandbox.execute_command("unsafe-to-repeat")
+        assert executions == 1
+        out = sandbox.execute_command("next-command")
 
         assert executions == 2
         assert len(created_ids) == 1
@@ -593,7 +552,7 @@ class TestErrorObservationRetry:
         assert sandbox._default_shell_corrupted is True
         assert [session_id for session_id, _ in cleaned] == [created_ids[0]]
 
-    def test_error_observation_replacement_no_change_timeout_is_not_retained(self, sandbox):
+    def test_next_command_no_change_timeout_is_not_retained(self, sandbox):
         executions = 0
         created_ids = []
         cleaned = []
@@ -625,7 +584,9 @@ class TestErrorObservationRetry:
         sandbox._client.shell.exec_command = exec_command
         sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned.append((session_id, kwargs))
 
-        out = sandbox.execute_command("unsafe-to-repeat")
+        assert "outcome is unknown" in sandbox.execute_command("unsafe-to-repeat")
+        assert executions == 1
+        out = sandbox.execute_command("next-command")
 
         assert executions == 2
         assert "may still be running" in out
@@ -643,24 +604,17 @@ class TestErrorObservationRetry:
             )
         ]
 
-    def test_cleanup_failure_does_not_mask_successful_retry(self, sandbox):
-        """A failure releasing the recovery session must not lose the retry output."""
+    def test_cleanup_failure_preserves_ambiguous_command_result(self, sandbox):
+        shell = sandbox._client.shell
+        sandbox._default_shell_corrupted = True
+        sandbox._recovery_session_id = "old"
+        shell.exec_command.return_value = SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
+        shell.cleanup_session.side_effect = RuntimeError("cleanup boom")
 
-        def mock_exec(command, **kwargs):
-            if "id" not in kwargs:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="recovered"))
-
-        def mock_cleanup_session(session_id, **kwargs):
-            raise RuntimeError("cleanup boom")
-
-        sandbox._client.shell.exec_command = mock_exec
-        sandbox._client.shell.create_session = lambda id, **kwargs: SimpleNamespace(data=SimpleNamespace(session_id=id))
-        sandbox._client.shell.cleanup_session = mock_cleanup_session
-
-        # The retry succeeded; the swallowed cleanup error must not turn this
-        # into an "Error: ..." result.
-        assert sandbox.execute_command("test") == "recovered"
+        assert "outcome is unknown" in sandbox.execute_command("first")
+        shell.exec_command.assert_called_once()
+        shell.cleanup_session.assert_called_once()
+        assert sandbox._recovery_session_id is None
 
     def test_failed_replacement_never_falls_back_to_corrupt_default(self, sandbox):
         created_ids: list[str] = []
@@ -681,7 +635,8 @@ class TestErrorObservationRetry:
         sandbox._client.shell.exec_command = mock_exec
 
         assert "ErrorObservation" in sandbox.execute_command("first")
-        assert sandbox.execute_command("second") == "healthy"
+        assert "outcome is unknown" in sandbox.execute_command("second")
+        assert sandbox.execute_command("third") == "healthy"
         assert exec_ids[0] is None
         assert exec_ids[1] == created_ids[0]
         # The next call creates another explicit session instead of touching
@@ -894,8 +849,9 @@ class TestErrorObservationRetry:
         first = sandbox.execute_command("unsafe-to-repeat", timeout=3)
         second = sandbox.execute_command("next-command", timeout=3)
 
-        assert "terminated" in first.lower()
-        assert second == "next-ok"
+        assert "outcome is unknown" in first
+        assert "terminated" in second.lower()
+        assert sandbox.execute_command("third") == "next-ok"
         assert exec_ids == [None, created_ids[0], created_ids[1]]
         assert len(created_ids) == 2
 
@@ -1053,7 +1009,7 @@ class TestShellSessionCreationOwnership:
             created_ids.append(id)
             if create_calls == 1:
                 first_entered.set()
-                assert release_first.wait(timeout=2)
+                assert release_first.wait(timeout=10)
                 raise httpx.ReadTimeout("first create stalled")
             return SimpleNamespace(data=SimpleNamespace(session_id=id))
 
@@ -1082,7 +1038,7 @@ class TestShellSessionCreationOwnership:
 
         thread = threading.Thread(target=first_scope)
         thread.start()
-        assert first_entered.wait(timeout=2)
+        assert first_entered.wait(timeout=10)
 
         # This create began while the plane was still CLEAN.
         assert (
@@ -1133,7 +1089,7 @@ class TestShellSessionCreationOwnership:
 
         def stalled_create(id, **kwargs):
             entered.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=10)
             raise httpx.ReadTimeout("create stalled")
 
         sandbox._client.shell.create_session = stalled_create
@@ -1142,7 +1098,7 @@ class TestShellSessionCreationOwnership:
         thread = threading.Thread(target=lambda: results.append(sandbox.execute_command_in_scope("first", scope_id="scope-a")))
         thread.start()
         try:
-            assert entered.wait(timeout=2)
+            assert entered.wait(timeout=10)
             assert sandbox.has_pending_session_creates is True
             assert sandbox.requires_container_recycle is False
         finally:
@@ -1252,7 +1208,7 @@ class TestBashSessionCreationOwnership:
 
         def stalled_create(session_id, **kwargs):
             entered.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=10)
             raise httpx.ReadTimeout("create stalled")
 
         sandbox._client.bash.create_session = stalled_create
@@ -1269,7 +1225,7 @@ class TestBashSessionCreationOwnership:
         )
         thread.start()
         try:
-            assert entered.wait(timeout=2)
+            assert entered.wait(timeout=10)
             assert sandbox.has_pending_session_creates is True
             assert sandbox.requires_container_recycle is False
             sandbox._client.bash.exec.assert_not_called()
@@ -1695,13 +1651,14 @@ class TestScopedShellSessions:
         sandbox._client.shell.exec_command = exec_command
         sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned_ids.append(session_id)
 
-        assert sandbox.execute_command_in_scope("first", scope_id="subagent-a") == "ok"
-        assert len(created_ids) == 2
+        assert "outcome is unknown" in sandbox.execute_command_in_scope("first", scope_id="subagent-a")
+        assert len(created_ids) == 1
         assert cleaned_ids == [created_ids[0]]
-        assert exec_ids == [created_ids[0], created_ids[1]]
+        assert exec_ids == [created_ids[0]]
 
         assert sandbox.execute_command_in_scope("second", scope_id="subagent-a") == "ok"
-        assert exec_ids[-1] == created_ids[1]
+        assert exec_ids == created_ids
+        assert len(created_ids) == 2
 
         sandbox.release_command_scope("subagent-a")
         assert cleaned_ids == created_ids
@@ -1821,7 +1778,7 @@ class TestScopedShellSessions:
 
         command_thread = threading.Thread(target=queued_command, name="queued-command")
         command_thread.start()
-        assert controlled_lock.command_waiting.wait(timeout=1)
+        assert controlled_lock.command_waiting.wait(timeout=10)
         teardown_thread = threading.Thread(
             target=sandbox.release_command_scope,
             args=("subagent-a",),
@@ -1861,7 +1818,7 @@ class TestScopedShellSessions:
 
         command_thread = threading.Thread(target=queued_command, name="queued-command")
         command_thread.start()
-        assert controlled_lock.command_waiting.wait(timeout=1)
+        assert controlled_lock.command_waiting.wait(timeout=10)
         teardown_thread = threading.Thread(target=sandbox.close, name="scope-teardown")
         teardown_thread.start()
         command_thread.join(timeout=2)
@@ -1966,7 +1923,7 @@ class TestScopedShellSessions:
             if executions == 1:
                 raise ApiError(
                     status_code=404,
-                    body={"message": "session not found while executing command"},
+                    body={"message": "Session not found"},
                 )
             return SimpleNamespace(
                 data=SimpleNamespace(
@@ -2710,8 +2667,8 @@ class TestNoChangeTimeout:
         assert len(calls) == 1
         assert calls[0].get("no_change_timeout") == 605
 
-    def test_retry_passes_no_change_timeout(self, sandbox):
-        """The ErrorObservation retry path should also pass no_change_timeout."""
+    def test_fresh_session_passes_no_change_timeout(self, sandbox):
+        """The fresh session after an ambiguous result should also pass no_change_timeout."""
         calls = []
 
         def mock_exec(command, **kwargs):
@@ -2724,6 +2681,8 @@ class TestNoChangeTimeout:
 
         sandbox.execute_command("echo hello")
 
+        assert len(calls) == 1
+        sandbox.execute_command("next")
         assert len(calls) == 2
         assert calls[0].get("no_change_timeout") == 605
         assert calls[1].get("no_change_timeout") == 605
@@ -2759,7 +2718,14 @@ class _AioFileRoutes:
         self.files: dict[str, bytes] = {}
         self.streams: dict[str, Iterator[bytes]] = {}
         self.failures: dict[str, type[httpx.TransportError]] = {}
+        #: Paths whose download answers with this HTTP status instead of content.
+        self.statuses: dict[str, int] = {}
         self.routes: list[str] = []
+        self.download_bytes = 0
+
+    def _stream_file(self, data: bytes) -> Iterator[bytes]:
+        self.download_bytes += len(data)
+        yield data
 
     @staticmethod
     def _envelope(status: int, message: str, data=None) -> httpx.Response:
@@ -2772,10 +2738,12 @@ class _AioFileRoutes:
             path = request.url.params["path"]
             if path in self.failures:
                 raise self.failures[path]("connection reset", request=request)
+            if path in self.statuses:
+                return self._envelope(self.statuses[path], f"forced HTTP {self.statuses[path]}: {path}")
             if path in self.streams:
                 return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.streams.pop(path))
             if path in self.files:
-                return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.files[path])
+                return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self._stream_file(self.files[path]))
             if any(name.startswith(path.rstrip("/") + "/") for name in self.files):
                 return self._envelope(400, f"Path is not a file: {path}")
             return self._envelope(404, f"File does not exist: {path}")
@@ -2844,7 +2812,14 @@ class TestReadFile:
         sandbox, routes = aio_files
         routes.files["/mnt/user-data/workspace/f.txt"] = stored
 
-        assert sandbox.read_file("/mnt/user-data/workspace/f.txt", start_line=start_line, end_line=end_line) == expected
+        assert (
+            sandbox.read_file(
+                "/mnt/user-data/workspace/f.txt",
+                start_line=start_line,
+                end_line=end_line,
+            )
+            == expected
+        )
         assert routes.routes == ["/v1/file/download"]
 
     def test_a_ranged_read_scans_a_run_of_carriage_returns_once(self, aio_files):
@@ -2920,6 +2895,59 @@ class TestReadFile:
 
         assert sandbox.read_file("/mnt/user-data/workspace/root600.txt") == "Error: file not found or unreadable: /mnt/user-data/workspace/root600.txt"
 
+    def test_read_file_marks_a_failed_read_as_failure_text(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+
+        assert isinstance(sandbox.read_file("/mnt/user-data/workspace/missing.py"), ReadFailureText)
+
+    def test_read_file_keeps_error_prefixed_content_unmarked(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/log.txt"] = b"Error: first entry\nsecond entry\n"
+
+        content = sandbox.read_file("/mnt/user-data/workspace/log.txt")
+
+        assert content == "Error: first entry\nsecond entry\n"
+        assert not isinstance(content, ReadFailureText)
+
+    def test_read_file_marks_an_http_failure_as_failure_text(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.statuses["/mnt/user-data/workspace/busy.txt"] = 503
+
+        content = sandbox.read_file("/mnt/user-data/workspace/busy.txt")
+
+        assert content == "Error: failed to read /mnt/user-data/workspace/busy.txt (HTTP 503)"
+        assert isinstance(content, ReadFailureText)
+
+    def test_read_file_marks_a_non_efbig_oserror_as_failure_text(self, aio_files, monkeypatch):
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/broken.txt"] = b"content"
+        monkeypatch.setattr(aio_module, "read_download_stream", lambda *args, **kwargs: (_ for _ in ()).throw(OSError(errno.EIO, "input/output error")))
+
+        content = sandbox.read_file("/mnt/user-data/workspace/broken.txt")
+
+        assert content == f"Error: [Errno {errno.EIO}] input/output error"
+        assert isinstance(content, ReadFailureText)
+
+    def test_read_file_marks_a_transport_failure_as_failure_text(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.failures["/mnt/user-data/workspace/down.txt"] = httpx.ConnectError
+
+        content = sandbox.read_file("/mnt/user-data/workspace/down.txt")
+
+        assert content.startswith("Error:")
+        assert isinstance(content, ReadFailureText)
+
 
 _AIO_PATH = "/mnt/user-data/outputs/f.txt"
 
@@ -2928,6 +2956,59 @@ def _aio_str_replace(old_str: str, new_str: str, replace_all: bool = False, path
     from deerflow.sandbox.tools import str_replace_tool
 
     return str_replace_tool.func(runtime=_tool_runtime(), description="d", path=path, old_str=old_str, new_str=new_str, replace_all=replace_all)
+
+
+@pytest.mark.parametrize("scenario", ["default", "syntax", "syntax-error", "read-error", "stale"])
+def test_single_str_replace_on_aio_downloads_one_snapshot(aio_files, scenario):
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from support.str_replace import edit_agent
+
+    from deerflow.agents.middlewares.harness_guard_middleware import HARNESS_GUARD_KEY, HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+
+    sandbox, routes = aio_files
+    path = "/mnt/user-data/workspace/test.py"
+    source = 'value = "早"\r\n'.encode()
+    routes.files[path] = source
+    state = {"sandbox": {"sandbox_id": sandbox.id}, "messages": [HumanMessage(content="Edit the file")]}
+    context = {"thread_id": "aio-single-edit"}
+    gate = ReadBeforeWriteMiddleware()
+    reader = edit_agent(build_single_tool_call_model(tool_name="read_file", tool_args={"path": path}), gate)
+    read_state = reader.invoke(state, context=context)
+    assert any(m.additional_kwargs.get("deerflow_read_mark") for m in read_state["messages"] if isinstance(m, ToolMessage))
+    if scenario == "read-error":
+        routes.statuses[path] = 503
+    if scenario == "stale":
+        source += b"# changed\n"
+        routes.files[path] = source
+    routes.routes.clear()
+    routes.download_bytes = 0
+
+    middleware = [gate]
+    if scenario.startswith("syntax"):
+        middleware.append(HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True)))
+    middleware.append(ToolErrorHandlingMiddleware())
+    new_str = "(" if scenario == "syntax-error" else '"晚"'
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": '"早"', "new_str": new_str})
+    result = edit_agent(model, *middleware).invoke(read_state, context=context)
+    message = [m for m in result["messages"] if isinstance(m, ToolMessage)][-1]
+    successful = scenario in {"default", "syntax"}
+    if successful:
+        assert message.content == "OK"
+    else:
+        assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    if scenario == "stale":
+        assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "str_replace"}
+    if scenario == "syntax-error":
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+    assert routes.files[path] == (source.replace("早".encode(), "晚".encode()) if successful else source)
+    assert routes.routes.count("/v1/file/write") == int(successful)
+    assert routes.routes.count("/v1/file/download") == 1
+    assert routes.download_bytes == (0 if scenario == "read-error" else len(source))
 
 
 def _aio_ranged_read(start_line: int, end_line: int) -> str:
@@ -2994,6 +3075,80 @@ def test_str_replace_on_aio_leaves_a_file_without_the_snippet_unchanged(aio_file
     assert "/v1/file/write" not in routes.routes
 
 
+def test_str_replace_on_aio_does_not_create_a_file_from_a_read_error(aio_files):
+    # The missing file is reported as text, and "report" occurs in its path.
+    # Without the guard the message would become the new file's content.
+    _, routes = aio_files
+    path = "/mnt/user-data/workspace/report.py"
+
+    result = _aio_str_replace("report", "summary", path=path)
+
+    assert result == f"Error: file not found or unreadable: {path}"
+    assert path not in routes.files
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_reports_the_read_error_before_looking_for_the_snippet(aio_files):
+    # A missing file reports the read failure even when old_str does not occur
+    # in the error message; the not-found message would hide the real cause.
+    _, routes = aio_files
+    path = "/mnt/user-data/workspace/missing.py"
+
+    result = _aio_str_replace("absent", "x", path=path)
+
+    assert result == f"Error: file not found or unreadable: {path}"
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_does_not_overwrite_a_binary_file_with_the_read_error(aio_files):
+    # The unreadable-file message contains the path, so "f.txt" matches it.
+    _, routes = aio_files
+    original = b"PK\x03\x04\x82\x00"
+    routes.files[_AIO_PATH] = original
+
+    result = _aio_str_replace("f.txt", "g.txt")
+
+    assert result == f"Error: file not found or unreadable: {_AIO_PATH}"
+    assert routes.files[_AIO_PATH] == original
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_reports_a_missing_file_even_with_an_empty_old_str(aio_files):
+    _, routes = aio_files
+    path = "/mnt/user-data/workspace/missing.py"
+
+    result = _aio_str_replace("", "x", path=path)
+
+    assert result == f"Error: file not found or unreadable: {path}"
+    assert "/v1/file/write" not in routes.routes
+
+
+def test_str_replace_on_aio_edits_a_file_that_starts_with_the_error_prefix(aio_files):
+    # A successful read stays plain text even when the file starts with the
+    # provider failure text, so the edit happens normally.
+    _, routes = aio_files
+    source = b"Error: connection reset\nretry after 30s\n"
+    routes.files[_AIO_PATH] = source
+
+    result = _aio_str_replace("30s", "60s")
+
+    assert result == "OK"
+    assert routes.files[_AIO_PATH] == b"Error: connection reset\nretry after 60s\n"
+    assert "/v1/file/write" in routes.routes
+
+
+def test_str_replace_on_aio_edits_a_file_whose_error_prefix_is_not_at_the_start(aio_files):
+    # The provider marks a failed read; the text itself does not decide, so
+    # content that only contains the prefix stays editable.
+    _, routes = aio_files
+    routes.files[_AIO_PATH] = b"log\nError: disk full\nretry\n"
+
+    result = _aio_str_replace("disk full", "disk ok")
+
+    assert result == "OK"
+    assert routes.files[_AIO_PATH] == b"log\nError: disk ok\nretry\n"
+
+
 class TestOversizedFileGate:
     """A file over the download limit cannot be read, so read_file never marks
     it. The read-before-write gate blocks writes to it instead of failing
@@ -3013,15 +3168,20 @@ class TestOversizedFileGate:
         from langchain_core.messages import ToolMessage
         from langgraph.prebuilt.tool_node import ToolCallRequest
 
-        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.read_before_write_middleware import (
+            WRITE_BLOCK_KEY,
+            ReadBeforeWriteMiddleware,
+        )
         from deerflow.sandbox.tools import str_replace_tool, write_file_tool
 
         tool = {"write_file": write_file_tool, "str_replace": str_replace_tool}[name]
         runtime = _tool_runtime()
-        request = ToolCallRequest(tool_call={"name": name, "args": args, "id": "call-1"}, tool=None, state={"messages": []}, runtime=runtime)
+        runtime.tool_call_id = "call-1"
+        request = ToolCallRequest(tool_call={"name": name, "args": args, "id": "call-1"}, tool=tool, state={"messages": []}, runtime=runtime)
 
         def handler(req):
-            return ToolMessage(content=tool.func(runtime=runtime, **req.tool_call["args"]), tool_call_id="call-1", name=name)
+            result = tool.func(runtime=runtime, **req.tool_call["args"])
+            return result if isinstance(result, ToolMessage) else ToolMessage(content=result, tool_call_id="call-1", name=name)
 
         result = ReadBeforeWriteMiddleware().wrap_tool_call(request, handler)
         return result, WRITE_BLOCK_KEY

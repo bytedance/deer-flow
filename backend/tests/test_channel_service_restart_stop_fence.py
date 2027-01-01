@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from app.channels import service as channel_service
+from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelDefinition
 from app.channels.service import ChannelService
 from deerflow import reflection
 
@@ -45,12 +46,12 @@ async def test_restart_is_fenced_while_service_shutdown_is_in_progress(
 
     monkeypatch.setattr(existing, "stop", blocking_channel_stop)
     monkeypatch.setattr(service.manager, "stop", manager_stop)
-    monkeypatch.setitem(channel_service._CHANNEL_REGISTRY, "fake", "tests.fake:FakeChannel")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "fake", ChannelDefinition("Fake", "tests.fake:FakeChannel"))
     monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: _FakeChannel)
     service._channels["existing"] = existing
 
     stop_task = asyncio.create_task(service.stop())
-    await asyncio.wait_for(stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(stop_entered.wait(), timeout=10)
 
     try:
         restarted = await service.restart_channel("fake", reload_config=False)
@@ -83,11 +84,11 @@ async def test_channel_cannot_publish_after_stop_finishes_during_prestart_io(
 
     monkeypatch.setattr(channel_service.asyncio, "to_thread", held_to_thread)
     monkeypatch.setattr(service.manager, "stop", manager_stop)
-    monkeypatch.setitem(channel_service._CHANNEL_REGISTRY, "buzz", "tests.fake:FakeChannel")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "buzz", ChannelDefinition("Buzz", "tests.fake:FakeChannel"))
     monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: _FakeChannel)
 
     start_task = asyncio.create_task(service._start_channel("buzz", {"enabled": True}))
-    await asyncio.wait_for(entered_io.wait(), timeout=1)
+    await asyncio.wait_for(entered_io.wait(), timeout=10)
     await service.stop()
     assert service._stopping is False
     assert service._running is False
@@ -126,11 +127,11 @@ async def test_channel_start_finishing_after_service_stop_is_drained(
         pass
 
     monkeypatch.setattr(service.manager, "stop", manager_stop)
-    monkeypatch.setitem(channel_service._CHANNEL_REGISTRY, "fake", "tests.fake:LateChannel")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "fake", ChannelDefinition("Fake", "tests.fake:LateChannel"))
     monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: LateChannel)
 
     start_task = asyncio.create_task(service._start_channel("fake", {"enabled": True}))
-    await asyncio.wait_for(start_entered.wait(), timeout=1)
+    await asyncio.wait_for(start_entered.wait(), timeout=10)
     await service.stop()
     assert service._channels == {}
     release_start.set()

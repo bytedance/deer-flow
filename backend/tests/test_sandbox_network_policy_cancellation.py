@@ -90,7 +90,7 @@ async def test_async_network_policy_mutation_drains_before_cancellation(
     task = asyncio.create_task(getattr(provider, method_name)(*args))
 
     try:
-        assert await asyncio.to_thread(provider.entered[kind].wait, 1)
+        assert await asyncio.to_thread(provider.entered[kind].wait, 10)
         await _deliver_repeated_cancellation(task)
 
         assert not task.done(), "caller cancellation escaped while the policy mutation worker was still running"

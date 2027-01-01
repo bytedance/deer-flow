@@ -26,6 +26,7 @@ import deerflow.utils.llm_text as llm_text
 from deerflow.agents.goal_state import GoalBlocker, GoalEvaluation, GoalOutcomeState, GoalState
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.interaction_policy import RunInteractionPolicy
+from deerflow.agents.middlewares.tool_result_meta import approval_notice
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.models import create_chat_model
 from deerflow.runtime.goal_progress import previous_goal_operations
@@ -71,8 +72,6 @@ GOAL_FROM_CHAT_TOKEN = "from-chat"
 GOAL_OUTCOME_CHANNEL = "goal_outcome"
 
 _extract_response_text = llm_text.extract_response_text
-_strip_markdown_code_fence = llm_text.strip_markdown_code_fence
-_strip_think_blocks_outside_json_strings = llm_text.strip_think_blocks_outside_json_strings
 
 _goal_locks = AsyncKeyedLockTable[str]()
 
@@ -168,15 +167,10 @@ def build_goal_outcome(goal: GoalState, evaluation: GoalEvaluation, *, reply_mes
 
 def parse_goal_evaluation_response(text: str, *, require_assumption_attribution: bool = False) -> GoalEvaluation:
     """Parse the evaluator's JSON object response."""
-    candidate = _strip_markdown_code_fence(_strip_think_blocks_outside_json_strings(text))
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError("Goal evaluator response did not contain a JSON object.")
     try:
-        payload = json.loads(candidate[start : end + 1])
+        payload = llm_text.decode_json_payload(text)
     except Exception as exc:
-        raise ValueError("Goal evaluator response was not valid JSON.") from exc
+        raise ValueError("Goal evaluator response did not contain a valid JSON object.") from exc
     if not isinstance(payload, dict):
         raise ValueError("Goal evaluator JSON must be an object.")
     satisfied = payload.get("satisfied")
@@ -235,9 +229,16 @@ def _is_visible_message(message: Any) -> bool:
     return _message_type(message) in {"human", "ai"}
 
 
+def _visible_message_text(message: Any) -> str:
+    if _message_type(message) != "ai":
+        return message_to_text(message).strip()
+    text = llm_text.extract_response_text(_message_field(message, "content"))
+    return llm_text.strip_think_blocks(text, preserve_markdown_code=True)
+
+
 def has_visible_assistant_evidence(messages: list[Any]) -> bool:
     """Return true when the evaluator can inspect at least one visible AI reply."""
-    return any(_is_visible_message(message) and _message_type(message) == "ai" and bool(message_to_text(message).strip()) for message in messages)
+    return _latest_visible_assistant_reply(messages) is not None
 
 
 def visible_conversation_signature(messages: list[Any]) -> str:
@@ -303,7 +304,7 @@ def _format_tool_call(call: dict[str, Any]) -> str:
     return "Assistant tool call: " + _truncate(f"{_one_line(call.get('name') or 'tool')} {args}", MAX_GOAL_TOOL_STEP_CHARS)
 
 
-def _format_tool_result(message: Any, call_name: str | None) -> str:
+def _format_tool_result(message: Any, call_name: str | None, *, redact: bool) -> str:
     name = _one_line(_message_field(message, "name") or call_name or "tool")
     label = f"{name}, error" if _message_field(message, "status") == "error" else name
     text = message_to_text(message)
@@ -311,7 +312,9 @@ def _format_tool_result(message: Any, call_name: str | None) -> str:
     shown = _json_inline(text[:MAX_GOAL_TOOL_STEP_CHARS])
     if len(text) > MAX_GOAL_TOOL_STEP_CHARS:
         shown += f"... [{len(text) - MAX_GOAL_TOOL_STEP_CHARS} more chars]"
-    return f"Tool result ({label}): {shown}"
+    notice = approval_notice(_additional_kwargs(message), redact=redact)
+    prefix = f"Reviewer edit: {_json_inline(notice)} " if notice else ""
+    return f"{prefix}Tool result ({label}): {shown}"
 
 
 def _cap_evidence(lines: list[str]) -> str:
@@ -382,7 +385,7 @@ def _evidence_window(messages: list[Any]) -> list[Any]:
     return messages[visible_positions[-MAX_GOAL_CONVERSATION_MESSAGES:][0] :] if visible_positions else []
 
 
-def format_visible_conversation(messages: list[Any]) -> str:
+def format_visible_conversation(messages: list[Any], *, redact: bool = False) -> str:
     """Return the conversation evidence for goal evaluation.
 
     The window holds the last ``MAX_GOAL_CONVERSATION_MESSAGES`` user-visible messages. The
@@ -414,7 +417,7 @@ def format_visible_conversation(messages: list[Any]) -> str:
                 lines.append(GOAL_CARD_ANSWER_PREFIX + _truncate(" ".join(answer["value"].split()), MAX_GOAL_REQUEST_CHARS))
             continue
         if message_type in {"human", "ai"}:
-            text = message_to_text(message).strip()
+            text = _visible_message_text(message)
             if text:
                 lines.append(f"{'User' if message_type == 'human' else 'Assistant'}: {text}")
             if message_type == "ai":
@@ -423,7 +426,7 @@ def format_visible_conversation(messages: list[Any]) -> str:
             call_name, call_hidden = calls.get(str(_message_field(message, "tool_call_id")), (None, False))
             # The web UI shows a clarification prompt as its own card even when its call is hidden.
             if not call_hidden or _message_field(message, "name") == "ask_clarification":
-                lines.append(_format_tool_result(message, call_name))
+                lines.append(_format_tool_result(message, call_name, redact=redact))
     return _cap_evidence(lines)
 
 
@@ -491,7 +494,8 @@ async def evaluate_goal_completion(
     from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 
     pii_redaction = getattr(app_config, "pii_redaction", None)
-    conversation = format_visible_conversation(redact_queued_messages(_evidence_window(messages), pii_redaction) if pii_redaction is not None and pii_redaction.enabled else messages)
+    redact = pii_redaction is not None and pii_redaction.enabled
+    conversation = format_visible_conversation(redact_queued_messages(_evidence_window(messages), pii_redaction) if redact else messages, redact=redact)
     if not conversation or not has_visible_assistant_evidence(messages):
         return GoalEvaluation(
             satisfied=False,
@@ -700,7 +704,7 @@ def _latest_visible_assistant_reply(messages: list[Any]) -> tuple[Any, str] | No
     for message in reversed(messages):
         if not _is_visible_message(message) or _message_type(message) != "ai":
             continue
-        text = message_to_text(message).strip()
+        text = _visible_message_text(message)
         if text:
             return message, text
     return None

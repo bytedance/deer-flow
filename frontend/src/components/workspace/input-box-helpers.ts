@@ -214,6 +214,13 @@ export function canPolishInput(value: string): boolean {
   return parseGoalCommand(trimmed) === null && !parseCompactCommand(trimmed);
 }
 
+export function startsRun(action: InputSubmitAction): boolean {
+  return (
+    action.kind === "message" ||
+    (action.kind === "goal" && action.command.kind === "set")
+  );
+}
+
 export function getInputSubmitAction({
   text,
   fileCount,

@@ -14,6 +14,8 @@ from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 
 from deerflow.agents.thread_state import _SKILL_DESCRIPTION_MAX_CHARS, SkillEntry
 
+SKILL_CONTEXT_HEADING = "## Active skills (loaded earlier - re-read the file before applying its instructions)"
+
 _SKILL_FILE_NAME = "SKILL.md"
 # `\ufeff` is the UTF-8 byte-order mark a Windows-saved SKILL.md can carry. The loader and
 # validator already tolerate it (see `deerflow.skills.frontmatter._FRONTMATTER_RE`); without it
@@ -208,19 +210,30 @@ def extract_skills(
     return entries
 
 
+def render_skill_context_entry(entry: SkillEntry, *, single_line: bool = True) -> str:
+    """Render one active-skill reference using the reminder's entry format."""
+    name = _escape_context_text(entry["name"])
+    path = _escape_context_text(entry["path"])
+    raw_description = entry.get("description") or ""
+    if isinstance(raw_description, str):
+        raw_description = " ".join(raw_description.split())[:_SKILL_DESCRIPTION_MAX_CHARS]
+    description = _escape_context_text(raw_description)
+    suffix = f": {description}" if description else ""
+    rendered = f"- {name}{suffix} -> {path}"
+    return rendered.replace("\r", "&#13;").replace("\n", "&#10;") if single_line else rendered
+
+
 def render_skill_context(entries: list[SkillEntry]) -> str:
     """Render active-skill references as a compact reminder, not the body."""
     if not entries:
         return ""
 
-    lines = ["## Active skills (loaded earlier - re-read the file before applying its instructions)"]
-    for entry in entries:
-        name = _escape_context_text(entry["name"])
-        path = _escape_context_text(entry["path"])
-        raw_description = entry.get("description") or ""
-        if isinstance(raw_description, str):
-            raw_description = " ".join(raw_description.split())[:_SKILL_DESCRIPTION_MAX_CHARS]
-        description = _escape_context_text(raw_description)
-        suffix = f": {description}" if description else ""
-        lines.append(f"- {name}{suffix} -> {path}")
-    return "\n".join(lines)
+    return "\n".join(
+        [
+            SKILL_CONTEXT_HEADING,
+            # Older blocks started the first bullet immediately after the heading
+            # and could span lines. This blank marks the single-line format.
+            "",
+            *(render_skill_context_entry(entry) for entry in entries),
+        ]
+    )

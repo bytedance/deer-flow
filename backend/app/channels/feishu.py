@@ -16,7 +16,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import PurePosixPath
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, NamedTuple, TypeVar
 
 from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, abort_connection_transport, shutdown_private_loop
 from app.channels.commands import is_feishu_task_command, is_known_channel_command, strip_leading_mentions
@@ -49,6 +49,7 @@ from deerflow.uploads.manager import (
     normalize_filename,
     write_upload_file_no_symlink,
 )
+from deerflow.utils.image_format import IMAGE_MIME_TO_EXTENSION, detect_image_mime, match_image_extension
 
 logger = logging.getLogger(__name__)
 PENDING_CLARIFICATION_TTL_SECONDS = 30 * 60
@@ -165,7 +166,7 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 # A markdown image marker, rewritten for the card so Feishu never sees one.
 _MARKDOWN_IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<target>[^)\s]*)[^)]*\)")
-_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*$")
+_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*\r?$")
 # Both delimiters are complete backtick runs of the same length.
 _INLINE_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)")
 # A fence a streamed snapshot cut open: what follows its opener is still code.
@@ -268,37 +269,231 @@ def _fitting_prefix_end(text: str, start: int, budget: int) -> tuple[int, int]:
     return end, last_newline
 
 
-def _clip_card_text(text: str, marker: str = _CARD_TRUNCATION_MARKER) -> str:
-    """Clip *text* to one card, ending it with *marker* when anything was cut."""
-    budget = _card_text_budget()
+def _clip_card_text(text: str, marker: str = _CARD_TRUNCATION_MARKER, *, reserve: int = 0) -> str:
+    """Clip *text* to one card, ending it with *marker* when anything was cut.
+
+    *reserve* is the number of bytes the caller adds to the card around *text*.
+    """
+    budget = _card_text_budget() - reserve
     if _card_text_bytes(text) <= budget:
         return text
     end, _ = _fitting_prefix_end(text, 0, budget - _card_text_bytes(marker))
     return text[:end] + marker
 
 
+# One line that opens or closes a fenced code block (a line without its newline).
+_FENCE_LINE = re.compile(r"[ \t]*(?P<marker>`{3,}|~{3,})(?P<info>[^\n]*?)[ \t]*\r?")
+
+
+class _OpenFence(NamedTuple):
+    marker: str  # the fence characters, which the closing line repeats
+    opener: str  # the whole opening line, indentation and language tag included
+    cost: int  # bytes the opener and the closing line add to a card, measured once
+
+
+def _open_fence(marker: str, opener: str) -> _OpenFence:
+    return _OpenFence(marker, opener, _card_text_bytes(opener) + _card_text_bytes("\n" + marker))
+
+
+def _fence_after_line(fence: _OpenFence | None, line: str) -> _OpenFence | None:
+    """The code block that is open after *line*, given the one open before it."""
+    match = _FENCE_LINE.fullmatch(line.rstrip("\n"))
+    if match is None:
+        return fence
+    marker, info = match["marker"], match["info"]
+    if fence is None:
+        # A backtick fence's info string cannot hold a backtick: that is inline code.
+        if marker[0] == "`" and "`" in info:
+            return None
+        return _open_fence(marker, line.rstrip("\r\n"))
+    if marker[0] == fence.marker[0] and len(marker) >= len(fence.marker) and not info:
+        return None
+    return fence
+
+
+def _carried_fence(fence: _OpenFence | None, budget: int) -> _OpenFence | None:
+    """*fence* when it is short enough to be closed and reopened across cards."""
+    if fence is not None and fence.cost <= budget // 4:
+        return fence
+    return None
+
+
+def _fence_close(text: str, start: int, end: int, fence: _OpenFence) -> str:
+    """The line that closes *fence* after ``text[start:end]``."""
+    return ("" if end > start and text[end - 1] == "\n" else "\n") + fence.marker
+
+
+# The start of a line that could open or close a fence, whatever follows it.
+_FENCE_START = re.compile(r"[ \t]*(?:`{3}|~{3})")
+
+
+def _line_prefix_end(text: str, start: int, budget: int) -> int:
+    """The end of the longest prefix of the line at *start* within *budget*; never past its newline."""
+    used = 0
+    end = start
+    while end < len(text):
+        used += _card_char_bytes(text[end])
+        if used > budget:
+            break
+        end += 1
+        if text[end - 1] == "\n":
+            break
+    return end
+
+
+def _avoid_fence_remainder(text: str, start: int, end: int) -> int:
+    """Move a cut inside a line back when what it leaves would read as a fence line.
+
+    The next card starts at the cut, so a remainder such as ```` ```python ````
+    would open (or close) a code block that the source line never held, which
+    the text that is cut off could not have been tracked as.
+    """
+    if end >= len(text) or text[end - 1] == "\n" or _FENCE_START.match(text, end) is None:
+        return end
+    line_end = text.find("\n", end)
+    line_end = len(text) if line_end < 0 else line_end + 1
+    if _FENCE_LINE.fullmatch(text[end:line_end].rstrip("\n")) is None:
+        return end
+    while end > start + 1 and text[end - 1] in " \t`~":
+        end -= 1
+    return max(end - 1, start + 1)
+
+
+def _card_end(text: str, start: int, budget: int, fence: _OpenFence | None, total_budget: int) -> tuple[int, _OpenFence | None, str]:
+    """Where the card that begins at *start* ends, the code block open there, and the line that closes it.
+
+    The card ends after the last line that fits *budget*. A block still open at
+    the end of a card that does not finish the text is closed there (the closing
+    line counts against *budget*), and the next card reopens it. A split is not
+    placed straight after a block's opener or straight before its closing line,
+    which would leave an empty block. When no such split exists, a line is cut
+    in two instead (see ``_cut_inside_a_line``).
+
+    A card that starts inside a source line, because a long line was cut, holds
+    only the rest of that line first; the rest is never read as a fence line.
+    """
+    used = 0
+    pos = start
+    best: tuple[int, _OpenFence | None, str] | None = None
+    in_block = 0  # lines of the open block that this card holds so far
+    continuation = start > 0 and text[start - 1] != "\n"
+    last_content: tuple[int, int, int, _OpenFence | None] | None = None  # start, end, bytes used before it, block it is in
+    while pos < len(text):
+        room = budget - used
+        # Every character costs at least one byte, so a line that fits is at most
+        # *room* characters long: look for its newline there and nowhere else.
+        newline = text.find("\n", pos, pos + room) if room > 0 else -1
+        if newline >= 0:
+            line_end = newline + 1
+        elif room > 0 and pos + room >= len(text):
+            line_end = len(text)
+        else:
+            break
+        line = text[pos:line_end]
+        cost = _card_text_bytes(line)
+        if cost > room:
+            break
+        after = fence if continuation else _fence_after_line(fence, line)
+        if after is fence and _FENCE_LINE.fullmatch(line.rstrip("\n")) is None:
+            last_content = (pos, line_end, used, fence)
+        used += cost
+        in_block = in_block + 1 if after is not None and fence is not None else 0
+        fence = after
+        continuation = False
+        pos = line_end
+        if pos >= len(text):
+            best = (pos, fence, "")  # the whole rest fits: no split, nothing to close
+            break
+        carried = _carried_fence(fence, total_budget)
+        if carried is None:
+            best = (pos, fence, "")
+            continue
+        closing = _fence_close(text, start, pos, carried)
+        next_line = text[pos : (text.find("\n", pos) + 1) or len(text)]
+        if in_block and used + _card_text_bytes(closing) <= budget and _fence_after_line(fence, next_line) is not None:
+            best = (pos, fence, closing)
+    if best is not None:
+        return best
+    return _cut_inside_a_line(text, start, pos, budget, used, fence, last_content, total_budget)
+
+
+def _cut_inside_a_line(
+    text: str,
+    start: int,
+    pos: int,
+    budget: int,
+    used: int,
+    fence: _OpenFence | None,
+    last_content: tuple[int, int, int, _OpenFence | None] | None,
+    total_budget: int,
+) -> tuple[int, _OpenFence | None, str]:
+    """Cut a line of the card that begins at *start* in two, when no line boundary will do.
+
+    *pos* is where the lines that fit end, *used* their bytes and *fence* the
+    block open there; *last_content* is the last of those lines that is not a
+    fence line. The line at *pos* is cut when it is not a fence line and part of
+    it fits next to the closing line the block needs. Otherwise the last line
+    before it is cut, so a fence line is never split and the next card still
+    gets some code and the whole closing line.
+    """
+
+    def cut(line_start: int, line_end: int, used_before: int, open_fence: _OpenFence | None, *, keep_tail: bool) -> tuple[int, _OpenFence | None, str] | None:
+        carried = _carried_fence(open_fence, total_budget)
+        reserve = _card_text_bytes("\n" + carried.marker) if carried else 0
+        end = _line_prefix_end(text, line_start, budget - used_before - reserve)
+        if keep_tail:
+            # Leave at least one character of the line itself (not just its line ending) for the next card.
+            end = min(end, line_start + len(text[line_start:line_end].rstrip("\r\n")) - 1)
+        if end <= line_start:
+            return None
+        end = _avoid_fence_remainder(text, line_start, end)
+        return end, open_fence, _fence_close(text, start, end, carried) if carried else ""
+
+    if pos < len(text):
+        newline = text.find("\n", pos, pos + budget + 1)
+        line_end = newline + 1 if newline >= 0 else min(len(text), pos + budget + 1)
+        at_pos_is_fence = _FENCE_LINE.fullmatch(text[pos:line_end].rstrip("\n")) is not None
+        if not at_pos_is_fence or pos == start:
+            result = cut(pos, line_end, used, fence, keep_tail=False)
+            if result is not None:
+                return result
+    if last_content is not None:
+        content_start, content_end, used_before, content_fence = last_content
+        result = cut(content_start, content_end, used_before, content_fence, keep_tail=True)
+        if result is not None:
+            return result
+    # Nothing can be cut in two: end after the lines that fit, or after one character.
+    end = max(pos, start + 1)
+    carried = _carried_fence(fence, total_budget)
+    return end, fence, _fence_close(text, start, end, carried) if carried else ""
+
+
 def _split_card_text(text: str) -> list[str]:
     """Split *text* into cards, preferring line boundaries so markdown survives.
 
-    Each newline stays on the tail of its card, so the cards join back to
-    the original text. Past ``FEISHU_MAX_CARDS_PER_REPLY`` the last card is
-    clipped instead.
+    Each newline stays on the tail of its card, so cards without a split code
+    block join back to the original text. A code block that a split cuts open is
+    closed at the end of its card and reopened, with its language tag, at the
+    start of the next, so every card renders it as code; those fence lines are
+    the only text the cards add. Past ``FEISHU_MAX_CARDS_PER_REPLY`` the last
+    card is clipped instead.
     """
     budget = _card_text_budget()
     if _card_text_bytes(text) <= budget:
         return [text]
     cards: list[str] = []
     start = 0
+    fence: _OpenFence | None = None
     while start < len(text):
+        carried = _carried_fence(fence, budget)
+        prefix = carried.opener + "\n" if carried is not None else ""
+        prefix_bytes = _card_text_bytes(prefix)
         if len(cards) == FEISHU_MAX_CARDS_PER_REPLY - 1:
             logger.warning("[Feishu] reply of %d characters exceeds %d cards, clipping the last one", len(text), FEISHU_MAX_CARDS_PER_REPLY)
-            cards.append(_clip_card_text(text[start:]))
+            cards.append(prefix + _clip_card_text(text[start:], reserve=prefix_bytes))
             break
-        end, last_newline = _fitting_prefix_end(text, start, budget)
-        if end < len(text) and last_newline >= start:
-            end = last_newline + 1
-        end = max(end, start + 1)  # always advance, even past an oversized character
-        cards.append(text[start:end])
+        end, fence, closing = _card_end(text, start, budget - prefix_bytes, fence, budget)
+        cards.append(prefix + text[start:end] + closing)
         start = end
     return cards
 
@@ -324,6 +519,15 @@ def _post_link_text(element: dict) -> str:
     label = re.sub(r"[\\\[\]]", lambda match: "\\" + match.group(), label)
     destination = f"<{href}>" if re.search(r"[\s()]", href) else href
     return f"[{label}]({destination})"
+
+
+def _post_mention_text(element: dict) -> str:
+    """Render a post ``at`` element as the ``@_user_N`` key a text message carries; unlike ``user_name`` it has no whitespace, so a leading mention still strips cleanly."""
+    text = element.get("text")
+    if isinstance(text, str) and text:
+        return text
+    user_id = element.get("user_id")
+    return user_id if isinstance(user_id, str) else ""
 
 
 def _post_code_block_text(element: dict) -> str:
@@ -1053,7 +1257,14 @@ class FeishuChannel(Channel):
         effective_user_id = user_id or get_effective_user_id()
         paths = await asyncio.to_thread(get_paths)
 
+        # Feishu reports that a resource is an image but not which format it is,
+        # and ``view_image`` refuses a file whose extension disagrees with its
+        # bytes. Name an image after the format its content declares; a resource
+        # of any other type keeps the name Feishu sent.
         default_ext = "png" if type == "image" else "bin"
+        detected_mime = detect_image_mime(content) if type == "image" else None
+        if detected_mime is not None:
+            default_ext = IMAGE_MIME_TO_EXTENSION[detected_mime][1:]
         key_token = re.sub(r"[^A-Za-z0-9_-]", "", file_key)[-12:] or "attachment"
         fallback_name = f"feishu_{key_token}.{default_ext}"
         raw_filename = getattr(response, "file_name", "") or fallback_name
@@ -1061,6 +1272,12 @@ class FeishuChannel(Channel):
             safe_filename = normalize_filename(raw_filename)
         except (TypeError, ValueError):
             safe_filename = fallback_name
+        if detected_mime is not None:
+            try:
+                # A longest legal name can exceed the limit again once the extension is appended.
+                safe_filename = normalize_filename(match_image_extension(safe_filename, detected_mime))
+            except (TypeError, ValueError):
+                safe_filename = fallback_name
 
         def _persist():
             paths.ensure_thread_dirs(thread_id, user_id=effective_user_id)
@@ -2171,29 +2388,37 @@ class FeishuChannel(Channel):
         if self._connection_repo is None or not code:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="feishu", state=code)
-        if state is None:
-            await self._reply_card(message_id, await self._connect_reply_text("invalid_code"))
-            return True
-
         if not user_id or not chat_id:
-            await self._reply_card(message_id, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]))
+            await self._reply_card(message_id, await self._connect_reply_text("incomplete"))
             return True
 
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
+        group = chat_type == "group"
+        workspace_name = None
+        if group:
+            # Keep the optional Feishu lookup outside the write transaction.
+            pending = await self._connection_repo.get_pending_binding_metadata(provider="feishu", state=code)
+            if pending is not None and not notification_group_display_name(pending):
+                workspace_name = await self._get_group_name(chat_id)
+
+        confirmation = await self._connection_repo.confirm_binding(
             provider="feishu",
+            state=code,
             external_account_id=user_id,
             workspace_id=chat_id,
-            workspace_name=(notification_group_display_name(state.get("metadata")) or await self._get_group_name(chat_id)) if chat_type == "group" else None,
+            platform_event_id=message_id or None,
+            workspace_name=workspace_name,
+            workspace_name_from_attempt=notification_group_display_name if group else None,
             metadata={
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "chat_type": chat_type,
             },
-            status="connected",
         )
-        await self._reply_card(message_id, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._reply_card(message_id, text)
         return True
 
     def _parse_message_event(self, event) -> _ParsedMessage | None:
@@ -2236,16 +2461,24 @@ class FeishuChannel(Channel):
         elif "content" in content and isinstance(content["content"], list):
             # Handle rich-text messages with a top-level "content" list (e.g., topic groups/posts)
             text_paragraphs: list[str] = []
+            title = content.get("title")
+            if isinstance(title, str):
+                title = title.strip()
+                if title:
+                    text_paragraphs.append(title)
             for paragraph in content["content"]:
                 if isinstance(paragraph, list):
                     paragraph_text_parts: list[str] = []
                     for element in paragraph:
                         if isinstance(element, dict):
-                            # Include both normal text and @ mentions
-                            if element.get("tag") in ("text", "at"):
+                            if element.get("tag") == "text":
                                 text_value = element.get("text", "")
                                 if text_value:
                                     paragraph_text_parts.append(text_value)
+                            elif element.get("tag") == "at":
+                                mention_text = _post_mention_text(element)
+                                if mention_text:
+                                    paragraph_text_parts.append(mention_text)
                             elif element.get("tag") == "a":
                                 link_text = _post_link_text(element)
                                 if link_text:

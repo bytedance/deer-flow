@@ -4,35 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import mimetypes
+import os
 import re
 import stat
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote, urlparse
+from urllib.request import getproxies
 
 import httpx
 from deerflow_extension_api.agent_runs import AgentRunError
 from fastapi import HTTPException
-from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
 from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
-from app.channels.capabilities import CHANNEL_CAPABILITIES
+from app.channels.catalog import get_channel_definition
 from app.channels.commands import FEISHU_TASK_START_SUBCOMMAND, KNOWN_CHANNEL_COMMANDS, is_feishu_task_command
 from app.channels.connection_identity import fallback_store_channel, lookup_thread_id
 from app.channels.dedupe_store import InboundDedupeStore, MemoryInboundDedupeStore
+from app.channels.gateway_client import ChannelGatewayClient, GatewayAPIStatusError, GatewayConflictError
 from app.channels.goal_status import goal_reply_text, goal_status_text, is_active_goal_state
 from app.channels.message_bus import (
     HUMAN_INPUT_REQUEST_METADATA_KEY,
@@ -92,12 +95,13 @@ IN_PROCESS_CACHE_MAX_ENTRIES = 4096
 MAX_CHANNEL_AGENT_LIST_ITEMS = 50
 MAX_CHANNEL_AGENT_DESCRIPTION_CHARS = 120
 
-# No lead-agent recursion budget here: like Gateway API runs, IM runs get
-# the Gateway's configured top-level ``recursion_limit`` (clamped by
-# ``max_recursion_limit``) unless a session ``config.recursion_limit`` sets
-# one. The budget counts lead-graph super-steps only: a `task()` dispatch runs
-# the whole subagent inside ONE lead tools-node step, and subagents enforce
-# their own limit via `subagents.max_turns` (see SubagentExecutor).
+# No recursion limit is set here: like Gateway API runs, IM runs get the
+# ``lead_agent.max_turns`` budget unless a session ``config.recursion_limit``
+# or a channel run policy sets an explicit raw limit (clamped by
+# ``max_recursion_limit``). The budget counts lead-graph super-steps only: a
+# `task()` dispatch runs the whole subagent inside ONE lead tools-node step,
+# and subagents enforce their own limit via `subagents.max_turns` (see
+# SubagentExecutor).
 DEFAULT_RUN_CONFIG: dict[str, Any] = {}
 DEFAULT_RUN_CONTEXT: dict[str, Any] = {
     "thinking_enabled": True,
@@ -266,7 +270,7 @@ BOUND_IDENTITY_UNAVAILABLE_MESSAGE = "Channel connection verification is tempora
 # its outcome) rather than running the turn again. Only messages without a
 # dedupe key (no stable provider message id or workspace) can still run twice.
 # Follow-up buffering for busy fire_and_forget threads (issue #4121 Slice 2).
-# A ConflictError on a channel opted into ChannelRunPolicy.buffer_followups_on_busy
+# A GatewayConflictError on a channel opted into ChannelRunPolicy.buffer_followups_on_busy
 # buffers the triggering message per-thread instead of only logging it; a
 # background watcher drains the buffer into a coalesced follow-up run once the
 # busy run's StreamBridge stream reaches END_SENTINEL. See _buffer_followup,
@@ -332,44 +336,78 @@ def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
 
 
-# Mirrors the client ``langgraph_sdk.get_client()`` builds, so the loopback path
-# below differs from it only in ``trust_env``.
-_LANGGRAPH_SDK_RETRIES = 5
-_LANGGRAPH_SDK_TIMEOUT = httpx.Timeout(connect=5, read=300, write=300, pool=5)
+def _no_proxy_entry_matches(target: httpx.URL, entry: str) -> bool:
+    if entry == "*":
+        return True
+    if "/" in entry and "://" not in entry:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+            return ipaddress.ip_address(target.host) in network
+        except ValueError:
+            return False
+    if "://" in entry:
+        pattern_str = entry
+    elif entry.startswith("["):
+        pattern_str = f"all://{entry}"
+    else:
+        try:
+            addr = ipaddress.ip_address(entry)
+        except ValueError:
+            pattern_str = f"all://{entry}" if entry.lower() == "localhost" else f"all://*{entry}"
+        else:
+            pattern_str = f"all://[{entry}]" if addr.version == 6 else f"all://{entry}"
+    try:
+        pattern = httpx.URL(pattern_str)
+    except httpx.InvalidURL:
+        return False
+    if pattern.scheme not in ("", "all") and pattern.scheme != target.scheme:
+        return False
+    if pattern.port is not None and pattern.port != target.port:
+        return False
+    pat_host = pattern.host
+    if not pat_host or pat_host == "*":
+        return True
+    if pat_host.startswith("*."):
+        suffix = pat_host[1:]
+        return target.host.endswith(suffix) and len(target.host) > len(suffix)
+    if pat_host.startswith("*"):
+        domain = pat_host[1:]
+        return target.host == domain or target.host.endswith(f".{domain}")
+    return target.host == pat_host
 
 
-def _make_langgraph_client(base_url: str, headers: Mapping[str, str]) -> Any:
-    """Build the ``langgraph_sdk`` async client used for channel run submission.
+def _resolve_env_proxy(base_url: str) -> str | None:
+    proxies = getproxies()
+    target = httpx.URL(base_url)
+    for raw in proxies.get("no", "").split(","):
+        entry = raw.strip()
+        if entry and _no_proxy_entry_matches(target, entry):
+            return None
+    proxy = proxies.get(target.scheme) or proxies.get("all")
+    if proxy and "://" not in proxy:
+        proxy = f"http://{proxy}"
+    return proxy
 
-    ``get_client()`` always builds ``httpx.AsyncHTTPTransport(retries=5)`` on an
-    ``httpx.AsyncClient`` that keeps ``trust_env`` at its default ``True`` and
-    exposes neither ``transport`` nor ``trust_env``, so a loopback Gateway would
-    still be sent through ``HTTP_PROXY``: control-plane calls are fixed but
-    ``runs.wait`` keeps hitting the proxy-generated error of #7876. Loopback and
-    private Gateways therefore get an explicit ``trust_env=False`` client handed
-    to the SDK; external Gateways keep the stock ``get_client()`` path.
-    """
-    from langgraph_sdk import __version__ as sdk_version
-    from langgraph_sdk import get_client
 
-    if control_plane_trust_env(base_url):
-        return get_client(url=base_url, headers=dict(headers))
+def _make_channel_gateway_client(base_url: str, headers: Mapping[str, str]) -> ChannelGatewayClient:
+    trust_env = control_plane_trust_env(base_url)
+    request_headers = httpx.Headers(headers)
+    proxy = None
+    if trust_env:
+        # An explicit retry transport disables HTTPX's automatic proxy selection.
+        proxy = _resolve_env_proxy(base_url)
+        if key := os.getenv("LANGGRAPH_API_KEY"):
+            request_headers.setdefault("X-Api-Key", key.strip().strip("\"'"))
 
-    try:  # langgraph-sdk keeps the async client in a private package since 0.3
-        from langgraph_sdk._async import LangGraphClient
-    except ImportError:  # older releases expose it directly on ``langgraph_sdk.client``
-        from langgraph_sdk.client import LangGraphClient
-
-    # ``get_client`` also folds an ``LANGGRAPH_API_KEY`` env var into the SDK
-    # headers; a control-plane Gateway authenticates with the internal auth
-    # headers above, so only those are forwarded here.
-    return LangGraphClient(
+    return ChannelGatewayClient(
         httpx.AsyncClient(
             base_url=base_url,
-            transport=httpx.AsyncHTTPTransport(retries=_LANGGRAPH_SDK_RETRIES),
-            timeout=_LANGGRAPH_SDK_TIMEOUT,
-            headers={"User-Agent": f"langgraph-sdk-py/{sdk_version}", **headers},
-            trust_env=False,
+            headers=request_headers,
+            trust_env=trust_env,
+            # Keep transport trust_env=True so SSL_CERT_FILE/SSL_CERT_DIR still
+            # apply to private HTTPS Gateways; proxy=None already bypasses proxies.
+            transport=httpx.AsyncHTTPTransport(retries=5, proxy=proxy),
+            timeout=httpx.Timeout(connect=5, read=300, write=300, pool=5),
         )
     )
 
@@ -630,14 +668,14 @@ class _FollowupEntry:
 def _is_thread_busy_error(exc: BaseException | None) -> bool:
     if exc is None:
         return False
-    if isinstance(exc, ConflictError):
-        return not _is_admitted_run_conflict(exc)
+    if isinstance(exc, GatewayAPIStatusError):
+        return isinstance(exc, GatewayConflictError) and not _is_admitted_run_conflict(exc)
     return "already running a task" in str(exc)
 
 
 def _is_admitted_run_conflict(exc: BaseException | None) -> bool:
     """True for a 409 about this message's own keyed run (see ``_ADMITTED_RUN_CONFLICT_DETAILS``)."""
-    return isinstance(exc, ConflictError) and any(detail in str(exc) for detail in _ADMITTED_RUN_CONFLICT_DETAILS)
+    return isinstance(exc, GatewayConflictError) and any(detail in str(exc) for detail in _ADMITTED_RUN_CONFLICT_DETAILS)
 
 
 # The Gateway names a run that stopped at its step limit after LangGraph's
@@ -649,7 +687,7 @@ _STEP_LIMIT_ERROR_NAME = "GraphRecursionError"
 def _step_limit_text(error: Any) -> str | None:
     """The message of a step-limit stream error frame or ``/wait`` error, else ``None``.
 
-    The SDK raises a ``/wait`` error envelope as ``Exception("<name>: <message>")``.
+    The Gateway client raises a ``/wait`` error envelope as ``RuntimeError("<name>: <message>")``.
     """
     if isinstance(error, BaseException):
         name, _, message = str(error).partition(": ")
@@ -699,7 +737,7 @@ def _is_model_allowlist_error(exc: BaseException | None) -> bool:
     surfaces here. Matched on the stable message substring, the same style
     as ``_is_thread_busy_error``.
     """
-    if exc is None:
+    if exc is None or (isinstance(exc, GatewayAPIStatusError) and exc.status_code != 400):
         return False
     return "is not in the configured model allowlist" in str(exc)
 
@@ -949,13 +987,15 @@ def _messages_from_result(result: dict | list) -> list[Any]:
     return []
 
 
-def _current_turn_messages(result: dict | list) -> list[dict[str, Any]]:
+def _current_turn_messages(result: dict | list, *, skip_hidden_controls: bool = False, thread_id: str | None = None) -> list[dict[str, Any]]:
     messages = _messages_from_result(result)
     current_turn: list[dict[str, Any]] = []
     for msg in reversed(messages):
         if not isinstance(msg, dict):
             continue
         if msg.get("type") == "human":
+            if skip_hidden_controls and _is_hidden_human_control_message(msg, thread_id=thread_id):
+                continue
             break
         current_turn.append(msg)
     current_turn.reverse()
@@ -1048,33 +1088,24 @@ def _thread_channel_metadata(msg: InboundMessage) -> dict[str, Any]:
 
 
 def _extract_text_content(content: Any) -> str:
-    """Extract text from a streaming payload content field."""
+    """Read visible assistant text. Reasoning blocks can also carry a text field."""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, Mapping):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-                else:
-                    nested = block.get("content")
-                    if isinstance(nested, str):
-                        parts.append(nested)
-        return "".join(parts)
-    if isinstance(content, Mapping):
-        for key in ("text", "content"):
-            value = content.get(key)
-            if isinstance(value, str):
-                return value
-    return ""
+    parts: list[str] = []
+    for block in content if isinstance(content, list) else (content,):
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, Mapping) and block.get("type") in (None, "text", "output_text"):
+            for key in ("text", "content"):
+                value = block.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+                    break
+    return "".join(parts)
 
 
 def _merge_stream_text(existing: str, chunk: str) -> str:
-    """Merge either delta text or cumulative text into a single snapshot."""
+    """Handle assistant payloads that may contain cumulative text."""
     if not chunk:
         return existing
     if not existing:
@@ -1082,12 +1113,7 @@ def _merge_stream_text(existing: str, chunk: str) -> str:
     # Cumulative re-delivery: strictly longer and starts with existing.
     if len(chunk) > len(existing) and chunk.startswith(existing):
         return chunk
-    # Everything else is a delta — always append, even when the delta
-    # happens to match the buffer suffix (e.g. 'hel' + 'l') or equals
-    # the buffer (CJK reduplication: '谢' + '谢' = '谢谢'). Channels feed
-    # only delta ('messages-tuple') events to this function; 'values'
-    # snapshots are consumed via a separate branch, so a same-content
-    # delta (chunk == existing) still represents a fresh token to keep.
+    # Equal or suffix-matching text can still be a new token, e.g. '谢' + '谢'.
     return existing + chunk
 
 
@@ -1205,7 +1231,8 @@ def _accumulate_stream_text(
     if not isinstance(payload, Mapping):
         return None, current_message_id
 
-    if not _is_assistant_stream_type(_stream_payload_type(payload)):
+    payload_type = _stream_payload_type(payload)
+    if not _is_assistant_stream_type(payload_type):
         return None, current_message_id
 
     text = _extract_text_content(payload.get("content"))
@@ -1215,47 +1242,87 @@ def _accumulate_stream_text(
         return None, current_message_id
 
     message_id = _extract_stream_message_id(payload, metadata) or current_message_id or "__default__"
-    buffers[message_id] = _merge_stream_text(buffers.get(message_id, ""), text)
+    existing = buffers.get(message_id, "")
+    # AIMessageChunk is a delta even when it starts with the entire buffer ("1" + "12" = "112").
+    buffers[message_id] = existing + text if payload_type == "AIMessageChunk" else _merge_stream_text(existing, text)
+    # Keep formatting for the next token. Whitespace alone must not revive
+    # an earlier buffer after a values frame corrected that same message.
+    if text.isspace():
+        return None, message_id
     return buffers[message_id], message_id
 
 
-def _extract_artifacts(result: dict | list, *, thread_id: str | None = None) -> list[str]:
-    """Extract artifact paths from the last AI response cycle only.
+def _presentation_id(value: Any) -> str:
+    # Match the missing-ID spellings used by DanglingToolCallMiddleware.
+    if not isinstance(value, str) or not value.strip() or value in ("None", "missing_tool_call_id"):
+        return ""
+    return value
 
-    Instead of reading the full accumulated ``artifacts`` state (which contains
-    all artifacts ever produced in the thread), this inspects the messages after
-    the last human message and collects file paths from ``present_files`` tool
-    calls.  This ensures only newly-produced artifacts are returned.
-    """
-    if isinstance(result, list):
-        messages = result
-    elif isinstance(result, dict):
-        messages = result.get("messages", [])
-    else:
-        return []
 
-    artifacts: list[str] = []
-    for msg in reversed(messages):
-        if not isinstance(msg, dict):
-            continue
-        # Stop at the last human message — anything before it is a previous turn
-        if msg.get("type") == "human":
-            if _is_hidden_human_control_message(msg, thread_id=thread_id):
+def _record_presentation_result(rejections: dict[str, list[bool]], msg: Mapping[str, Any]) -> None:
+    if msg.get("name") and msg["name"] != "present_files":
+        return
+    # A Command can carry a rejection with the default ToolMessage status
+    # "success". Older results carry only the error text.
+    kwargs = msg.get("additional_kwargs")
+    meta = kwargs.get("deerflow_tool_meta") if isinstance(kwargs, Mapping) else None
+    failed = msg.get("status") == "error" or (isinstance(meta, Mapping) and meta.get("status") == "error")
+    rejected = failed or _extract_text_content(msg.get("content")).startswith("Error:")
+    rejections.setdefault(_presentation_id(msg.get("tool_call_id")), []).append(rejected)
+
+
+def _presentation_paths(
+    calls: list[dict],
+    rejections: dict[str, list[bool]],
+    *,
+    require_result: bool,
+    streamed_results: dict[str, list[bool]] | None = None,
+) -> Iterator[str]:
+    """Match results within one assistant message, even if a retry reuses an ID."""
+    presentations = [(_presentation_id(tc.get("id")), tc.get("args")) for tc in calls if isinstance(tc, dict) and tc.get("name") == "present_files"]
+    counts = Counter(key for key, _ in presentations)
+    positions: Counter[str] = Counter()
+    for key, args in presentations:
+        index = positions[key]
+        positions[key] += 1
+        outcomes = rejections.get(key, [])
+        # Snapshots preserve call order. Tool frames arrive in completion
+        # order, so they can only fill in a result for a unique call ID.
+        if not outcomes and counts[key] == 1 and streamed_results:
+            outcomes = streamed_results.get(key, [])
+        if outcomes:
+            if len(outcomes) != counts[key] or outcomes[index]:
                 continue
-            break
-        # Look for AI messages with present_files tool calls
+        elif require_result or counts[key] > 1:
+            # Older completed histories can contain a single call without a result.
+            continue
+        paths = args.get("filepaths") if isinstance(args, dict) else None
+        if isinstance(paths, list):
+            yield from (path for path in paths if isinstance(path, str))
+
+
+def _extract_artifacts(
+    result: dict | list,
+    *,
+    thread_id: str | None = None,
+    streamed_results: dict[str, list[bool]] | None = None,
+    require_result: bool = False,
+) -> list[str]:
+    """Collect this turn's presentations in call order, excluding failed batches."""
+    artifacts: list[str] = []
+    calls: list[dict] = []
+    rejections: dict[str, list[bool]] = {}
+    for msg in _current_turn_messages(result, skip_hidden_controls=True, thread_id=thread_id):
         if msg.get("type") == "ai":
-            message_paths: list[str] = []
-            for tc in msg.get("tool_calls", []):
-                if isinstance(tc, dict) and tc.get("name") == "present_files":
-                    args = tc.get("args", {})
-                    paths = args.get("filepaths", [])
-                    if isinstance(paths, list):
-                        message_paths.extend(p for p in paths if isinstance(p, str))
-            # The scan runs newest-first; prepend so earlier calls stay first.
-            artifacts[:0] = message_paths
-    # Match the ``merge_artifacts`` reducer: first-presented order, no repeats,
-    # so a file presented twice in one turn is uploaded once.
+            if calls:
+                artifacts.extend(_presentation_paths(calls, rejections, require_result=require_result))
+            calls = msg.get("tool_calls") or []
+            rejections.clear()
+        elif calls and msg.get("type") == "tool":
+            _record_presentation_result(rejections, msg)
+
+    if calls:
+        artifacts.extend(_presentation_paths(calls, rejections, require_result=require_result, streamed_results=streamed_results))
     return list(dict.fromkeys(artifacts))
 
 
@@ -1540,6 +1607,23 @@ def _make_inbound_file_sandbox_readable(file_path: Path) -> None:
     apply_upload_sandbox_permits(file_path, stat.S_IRGRP | stat.S_IROTH)
 
 
+async def _open_inbound_http_client() -> httpx.AsyncClient:
+    """Load TLS trust off-loop and close any client built after cancellation."""
+    construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient, timeout=httpx.Timeout(20.0)))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_late_client() -> None:
+            client = await construction
+            await client.aclose()
+
+        # Preserve the original cancellation even if construction or close fails.
+        with suppress(Exception, asyncio.CancelledError):
+            await await_drained(close_late_client())
+        raise
+
+
 async def _ingest_inbound_files(thread_id: str, msg: InboundMessage, *, user_id: str | None = None) -> list[dict[str, Any]]:
     try:
         return await _ingest_inbound_files_impl(thread_id, msg, user_id=user_id)
@@ -1570,7 +1654,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
 
     created: list[dict[str, Any]] = []
     file_reader = INBOUND_FILE_READERS.get(msg.channel_name, _read_http_inbound_file)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+    client: httpx.AsyncClient | None = None
+    try:
         for idx, f in enumerate(msg.files):
             if not isinstance(f, dict):
                 continue
@@ -1585,6 +1670,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
                 data = bytes(inline_content)
             else:
                 try:
+                    if client is None:
+                        client = await _open_inbound_http_client()
                     data = await file_reader(f, client)
                 except Exception as exc:
                     # Sanitized on purpose: the URL-bearing exception message
@@ -1651,6 +1738,9 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
                     "is_image": ftype == "image",
                 }
             )
+    finally:
+        if client is not None:
+            await await_drained(client.aclose())
 
     return created
 
@@ -1709,7 +1799,8 @@ class ChannelManager:
         # tests) — follow-up buffering still works, but no watcher is
         # spawned to auto-drain it (see _maybe_spawn_followup_watcher).
         self._get_stream_bridge = get_stream_bridge
-        self._client = None  # lazy init — langgraph_sdk async client
+        self._client: ChannelGatewayClient | None = None
+        self._client_lock = asyncio.Lock()
         self._channel_metadata_synced: set[str] = set()
         # Explicit /agent selections are pinned to the newly-created thread.
         # Cache the durable thread metadata so the hot path does not GET the
@@ -1801,7 +1892,8 @@ class ChannelManager:
             channel = service.get_channel(channel_name)
             if channel is not None:
                 return channel.supports_streaming
-        return CHANNEL_CAPABILITIES.get(channel_name, {}).get("supports_streaming", False)
+        definition = get_channel_definition(channel_name)
+        return definition is not None and definition.supports_streaming
 
     def _resolve_session_layer(self, msg: InboundMessage) -> tuple[dict[str, Any], dict[str, Any]]:
         channel_layer = _as_dict(self._channel_sessions.get(msg.channel_name))
@@ -1909,7 +2001,7 @@ class ChannelManager:
             )
 
     def _buffer_followup(self, thread_id: str, msg: InboundMessage) -> None:
-        """Append *msg* to thread_id's follow-up buffer (ConflictError path).
+        """Append *msg* to thread_id's follow-up buffer (GatewayConflictError path).
 
         Dedupe mirrors ``_is_duplicate_inbound``'s OrderedDict idiom, scoped
         per-thread instead of global: a redelivered webhook for a comment
@@ -1954,7 +2046,7 @@ class ChannelManager:
         """Put a popped batch back at the front of the buffer (oldest-first).
 
         Used when the drain's own ``runs.create`` call itself fails —
-        including the ``ConflictError`` edge case where something this
+        including the ``GatewayConflictError`` edge case where something this
         manager did not create (a manual Web UI turn, a scheduled run) is
         occupying the thread. The entries are not lost: the next time *any*
         run this manager creates on this thread completes, its watcher will
@@ -2047,7 +2139,7 @@ class ChannelManager:
             )
             return
 
-        client = self._get_client()
+        client = await self._get_client()
         await self._drain_followups_for_thread(client, thread_id, carrier_msg)
 
     async def _drain_followups_for_thread(
@@ -2073,7 +2165,7 @@ class ChannelManager:
 
         If anything from here through ``runs.create`` fails — resolving run
         params, applying channel policy, or ``runs.create`` itself
-        (including ``ConflictError`` from something this manager did not
+        (including ``GatewayConflictError`` from something this manager did not
         create racing onto the same thread) — the popped batch is requeued
         (not lost) and this coroutine returns without raising or looping:
         the next run this manager successfully creates and watches on this
@@ -2387,7 +2479,7 @@ class ChannelManager:
             return set(agent_config.skills)
         return None
 
-    # -- LangGraph SDK client (lazy) ----------------------------------------
+    # -- Gateway client ----------------------------------------------------
 
     def _csrf_headers(self) -> dict[str, str]:
         """Return the double-submit CSRF pair for state-changing Gateway calls.
@@ -2400,14 +2492,20 @@ class ChannelManager:
             "Cookie": f"{CSRF_COOKIE_NAME}={self._csrf_token}",
         }
 
-    def _get_client(self):
-        """Return the ``langgraph_sdk`` async client, creating it on first use."""
-        if self._client is None:
-            self._client = _make_langgraph_client(
-                self._langgraph_url,
-                {**create_internal_auth_headers(), **self._csrf_headers()},
-            )
+    async def _open_client(self) -> ChannelGatewayClient:
+        self._client = await asyncio.to_thread(
+            _make_channel_gateway_client,
+            self._langgraph_url,
+            {**create_internal_auth_headers(), **self._csrf_headers()},
+        )
         return self._client
+
+    async def _get_client(self) -> ChannelGatewayClient:
+        async with self._client_lock:
+            if self._client is None:
+                # Retain ownership even if the first caller is cancelled during TLS setup.
+                return await await_drained(self._open_client())
+            return self._client
 
     def _get_skill_storage(self) -> SkillStorage:
         if self._skill_storage is None:
@@ -2525,6 +2623,10 @@ class ChannelManager:
                 discarded_messages,
             )
 
+        async with self._client_lock:
+            if self._client is not None:
+                await await_drained(self._client.aclose())
+                self._client = None
         logger.info("ChannelManager stopped")
 
     async def _discard_pending_inbound(self) -> int:
@@ -3227,29 +3329,11 @@ class ChannelManager:
             create_kwargs["headers"] = owner_headers
         try:
             thread = await client.threads.create(**create_kwargs)
-        except ConflictError as exc:
-            # True race: two webhook deliveries for the same (repo, number)
-            # land within ms with the same preferred_thread_id. The Gateway
-            # ``POST /threads`` route is idempotent on sequential reads (it
-            # returns the existing record when present), so this branch only
-            # fires for a real concurrent-create conflict that the underlying
-            # store surfaced as 409.
-            #
-            # Narrow the recovery to ConflictError specifically: any other
-            # exception (transient DB outage, network error, 5xx) used to
-            # land here too and silently wrote ``preferred_thread_id`` into
-            # the store, mapping subsequent webhooks to a thread that was
-            # never created — every later run would 404 forever with no
-            # retry path. Those non-conflict failures now propagate so the
-            # caller fails the delivery cleanly.
+        except GatewayConflictError as exc:
+            # Two webhooks can race on the same preferred ID. Verify that the
+            # winner created a readable thread before persisting the binding.
             if not (isinstance(preferred_thread_id, str) and preferred_thread_id):
-                # Without a preferred id we cannot deterministically recover.
                 raise
-            # Verify the racing-write target actually exists before we
-            # cache the mapping. If ConflictError fires but threads.get
-            # also rejects, the store underneath is in an inconsistent
-            # state and we surface the failure rather than poisoning the
-            # mapping for every future delivery on this issue/PR.
             try:
                 get_kwargs: dict[str, Any] = {}
                 if owner_headers:
@@ -3330,7 +3414,7 @@ class ChannelManager:
             await self._reject_unbound_channel_message(msg, bound_identity_rejection=bound_identity_rejection)
             return
 
-        client = self._get_client()
+        client = await self._get_client()
         storage_user_id = _channel_storage_user_id(msg)
 
         # Look up the existing DeerFlow thread, creating one if this is the
@@ -3469,9 +3553,9 @@ class ChannelManager:
             # ``gh`` CLI from inside the sandbox), so there is nothing
             # for the manager to ferry back. Use ``runs.create`` — a
             # short POST that returns once the run is ``pending`` — to
-            # avoid the SDK's 300s ``httpx.ReadTimeout`` on legitimately
+            # avoid the client's 300s ``httpx.ReadTimeout`` on legitimately
             # long autonomous runs, and the false "internal error"
-            # outbound that follows when it fires. ``ConflictError`` is
+            # outbound that follows when it fires. ``GatewayConflictError`` is
             # still raised synchronously by ``start_run`` if a previous
             # run on this thread is still active, so the existing
             # busy-thread path is preserved.
@@ -3517,7 +3601,7 @@ class ChannelManager:
                 self._maybe_spawn_followup_watcher(thread_id, result, msg)
             return
 
-        # Only now: ``runs.create`` above has no ``on_disconnect`` parameter.
+        # Only waits and streams keep the submitting request open.
         run_kwargs["on_disconnect"] = CHANNEL_RUN_ON_DISCONNECT
         logger.info("[Manager] invoking runs.wait(thread_id=%s, text_len=%d)", thread_id, len(msg.text or ""))
         _note_run_requested()
@@ -3632,9 +3716,12 @@ class ChannelManager:
         logger.info("[Manager] invoking runs.stream(thread_id=%s, text_len=%d)", thread_id, len(msg.text or ""))
 
         last_values: dict[str, Any] | list | None = None
+        streamed_results: dict[str, list[bool]] = {}
         streamed_buffers: dict[str, str] = {}
         current_message_id: str | None = None
         latest_text = ""
+        text_after_values = False
+        stream_ended = False
         last_published_text = ""
         last_published_len = 0
         last_publish_at = 0.0
@@ -3669,9 +3756,18 @@ class ChannelManager:
                 data = getattr(chunk, "data", None)
 
                 if event in MESSAGE_STREAM_EVENTS:
+                    payload = data[0] if isinstance(data, (list, tuple)) and data else data
+                    if isinstance(payload, Mapping) and _stream_payload_type(payload) in ("tool", "ToolMessage"):
+                        tool = payload.get("kwargs") if payload.get("type") == "constructor" else payload
+                        if isinstance(tool, Mapping):
+                            _record_presentation_result(streamed_results, tool)
+                        continue
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
                     if accumulated_text:
                         latest_text = accumulated_text
+                        text_after_values = True
+                elif event == "end":
+                    stream_ended = True
                 elif event == "error":
                     error_data = data if isinstance(data, dict) else {}
                     logger.warning(
@@ -3680,8 +3776,7 @@ class ChannelManager:
                         error_data.get("name", "Error"),
                         error_data.get("message", "unknown"),
                     )
-                    # The v1 SDK yields backend errors as frames, not exceptions.
-                    # Keep draining the stream and use the existing failure path.
+                    # Drain to the terminal frame even after a run error.
                     stream_error = _RunFailedFrame("Agent run failed.")
                     step_limit_text = _step_limit_text(error_data)
                 elif event == "gap":
@@ -3689,6 +3784,8 @@ class ChannelManager:
                     replay_gap = True
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
+                    streamed_results.clear()
+                    text_after_values = False
                     # Clarification text is only in the values snapshot;
                     # publish it so the user sees the question mid-stream.
                     if _has_current_turn_clarification(data):
@@ -3743,10 +3840,20 @@ class ChannelManager:
                 _note_run_error(stream_error)
             if replay_gap and last_values is None and not latest_text and stream_error is None:
                 last_values = await self._admitted_turn(client, msg, thread_id)
-            result = last_values if last_values is not None else {"messages": [{"type": "ai", "content": latest_text}]}
-            response_text = _extract_response_text(result, thread_id=thread_id)
+            result = last_values if last_values is not None else {}
             pending_clarification = _has_current_turn_clarification(result)
-            artifacts = _extract_artifacts(result, thread_id=thread_id)
+            # Only the Gateway's end frame confirms completion. Cancellation
+            # and early EOF can both reach this point without a stream error.
+            if last_values is None or (stream_ended and text_after_values and not pending_clarification and stream_error is None and not replay_gap):
+                response_text = latest_text
+            else:
+                response_text = _extract_response_text(result, thread_id=thread_id)
+            artifacts = _extract_artifacts(
+                result,
+                thread_id=thread_id,
+                streamed_results=streamed_results,
+                require_result=not stream_ended or stream_error is not None,
+            )
             # Reuse the storage owner resolved by _handle_chat so artifact delivery
             # matches the upload bucket and we avoid re-running _safe_user_id_for_run
             # (and its possible filesystem touch) on the streaming-error path.
@@ -3837,7 +3944,7 @@ class ChannelManager:
 
         if reply is None and command == "new":
             # Create a new thread through Gateway
-            client = self._get_client()
+            client = await self._get_client()
             old_thread_id = await self._lookup_thread_id(msg)
             await self._create_thread(client, msg)
             # Retire pending interactive cards for the replaced thread so stale
@@ -3863,7 +3970,7 @@ class ChannelManager:
                 model_thread_id = await self._lookup_thread_id(msg)
                 if model_thread_id:
                     try:
-                        pinned_model = await self._load_thread_model(self._get_client(), msg, model_thread_id)
+                        pinned_model = await self._load_thread_model(await self._get_client(), msg, model_thread_id)
                     except Exception:
                         logger.warning("[Manager] failed to load model pin for /models footer (thread_id=%s)", model_thread_id, exc_info=True)
                         pinned_model = None
@@ -3901,7 +4008,7 @@ class ChannelManager:
         elif reply is None:
             thread_id = await self._lookup_thread_id(msg)
             if thread_id:
-                await self._load_thread_agent(self._get_client(), msg, thread_id)
+                await self._load_thread_agent(await self._get_client(), msg, thread_id)
             slash_resolution = await asyncio.to_thread(
                 lambda: _resolve_slash_skill_command(
                     raw_text,
@@ -4001,7 +4108,7 @@ class ChannelManager:
                     return f"Failed to select agent '{agent_name}'."
                 display_name = agent_name
 
-            await self._create_thread(self._get_client(), msg, agent_name=agent_name)
+            await self._create_thread(await self._get_client(), msg, agent_name=agent_name)
             return f"Agent '{display_name}' selected. New conversation started."
 
         return "Usage: /agent list or /agent use <name>"
@@ -4031,7 +4138,7 @@ class ChannelManager:
         """
         if expected_pin is None or not _is_model_allowlist_error(exc):
             return None
-        client = self._get_client()
+        client = await self._get_client()
         current: str | None = self._thread_model_names.get(thread_id)
         if current is None:
             try:
@@ -4101,13 +4208,13 @@ class ChannelManager:
             pinned: str | None = None
             if thread_id:
                 try:
-                    pinned = await self._load_thread_model(self._get_client(), msg, thread_id)
+                    pinned = await self._load_thread_model(await self._get_client(), msg, thread_id)
                 except Exception:
                     logger.warning("[Manager] failed to load model pin for /model status (thread_id=%s)", thread_id, exc_info=True)
                     return "Current model: unknown. Use /models to list available models."
             if pinned:
                 return f"Current model: {pinned} (pinned for this conversation). Use /model default to reset."
-            configured, source = await self._resolve_configured_model_name(self._get_client(), msg, thread_id)
+            configured, source = await self._resolve_configured_model_name(await self._get_client(), msg, thread_id)
             if configured:
                 # "session" covers default, channel, and user layers alike —
                 # naming one layer would misreport the other two.
@@ -4121,7 +4228,7 @@ class ChannelManager:
         if thread_id is None:
             return "No active conversation. Send a message first, then use /model."
 
-        client = self._get_client()
+        client = await self._get_client()
         name = parts[0]
 
         if name.lower() == "default":
@@ -4261,7 +4368,7 @@ class ChannelManager:
             return await self._handle_goal_from_chat(msg, thread_id, guidance=command.objective, headers=headers)
 
         if not thread_id:
-            thread_id, _ = await self._create_first_thread(self._get_client(), msg)
+            thread_id, _ = await self._create_first_thread(await self._get_client(), msg)
 
         try:
             await self._goal_request("put", thread_id, headers=headers, json={"objective": command.objective})
@@ -4329,7 +4436,7 @@ class ChannelManager:
             if reply is None and admission.error is not None and not admission.confirmed:
                 error = admission.error
                 rejected = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
-                if isinstance(error, (httpx.HTTPStatusError, APIStatusError)):
+                if isinstance(error, (httpx.HTTPStatusError, GatewayAPIStatusError)):
                     rejected = 400 <= error.response.status_code < 500
                 may_be_running = admission.requested and not rejected
                 reply = await self._goal_reply(msg, "from_chat_run_status_unknown" if may_be_running else "from_chat_saved_but_not_started")

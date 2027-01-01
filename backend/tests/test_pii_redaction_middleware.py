@@ -168,11 +168,21 @@ class TestDetectors:
             payload = make_payload(size)
             return Timer(lambda: redact_text(payload, _PII_CFG), timer=process_time)
 
+        def batch_size(timer: Timer) -> int:
+            # Keep autorange's 1-2-5 progression. A 25 ms CPU sample resolves
+            # the gap between linear and quadratic growth without spending
+            # the default 200 ms on every batch of the smaller input.
+            scale = 1
+            while True:
+                for count in (scale, 2 * scale, 5 * scale):
+                    if timer.timeit(count) >= 0.025:
+                        return count
+                scale *= 10
+
         small_timer = redaction_timer(32768)
         large_timer = redaction_timer(65536)
-        # CPU time excludes runner pauses. Calibrate the batch size above the
-        # clock's resolution and sample both sizes together to limit drift.
-        repeats, _ = small_timer.autorange()
+        # Interleave the two sizes with the same repeat count to limit drift.
+        repeats = batch_size(small_timer)
         samples = [(small_timer.timeit(repeats), large_timer.timeit(repeats)) for _ in range(3)]
         small_elapsed, large_elapsed = (median(times) / repeats for times in zip(*samples))
 
@@ -200,8 +210,15 @@ class TestDetectors:
         )
         assert f"card {CARD_VISA} on file" in messages[0].content
 
-    def test_credit_card_luhn_invalid_untouched(self):
-        original = "card 1234 5678 9012 3456 on file"
+    @pytest.mark.parametrize("card", ["3782 822463 10005", "3782-822463-10005", "3056 930902 5904"])
+    def test_credit_card_4_6_grouping_redacted(self, card):
+        # American Express prints as 4-6-5 and Diners Club as 4-6-4.
+        messages, _ = _run_model_call(_make_middleware(), [HumanMessage(f"card {card} on file")])
+        assert re.fullmatch(r"card \[CREDIT_CARD_[a-z]{27}\] on file", messages[0].content)
+
+    @pytest.mark.parametrize("card", ["1234 5678 9012 3456", "3782 822463 10006"])
+    def test_credit_card_luhn_invalid_untouched(self, card):
+        original = f"card {card} on file"
         messages, _ = _run_model_call(_make_middleware(), [HumanMessage(original)])
         assert messages[0].content == original
 
@@ -262,6 +279,23 @@ class TestDetectors:
         content = messages[0].content
         assert ID_X in content and PHONE_CN in content and CARD_VISA in content
         assert "11010519491231002X" not in content and "13800138000" not in content and "4111" not in content
+
+    def test_cjk_adjacent_api_keys_redacted(self):
+        # Same \b trap as the digit identifiers above, for API keys glued to
+        # CJK text on either side.
+        key = "sk-" + "a" * 24
+        expected = redact_text(key, _PII_CFG)
+        for text in (f"密钥是{key}请保密", f"{key}是密钥", f"キーは{key}です"):
+            messages, _ = _run_model_call(_make_middleware(), [HumanMessage(text)])
+            assert key not in messages[0].content
+            assert expected in messages[0].content
+
+    def test_api_key_with_hyphenated_suffix_redacted(self):
+        # A hyphenated suffix must not shield the key part: the lookarounds
+        # exclude "-" so "ghp_…-suffix" still redacts the token.
+        for key in ("ghp_" + "a" * 36, "AKIA" + "A" * 16, "github_pat_" + "a" * 22):
+            messages, _ = _run_model_call(_make_middleware(), [HumanMessage(f"{key}-suffix")])
+            assert key not in messages[0].content
 
     def test_international_phone_does_not_consume_next_line(self):
         messages, _ = _run_model_call(
@@ -738,16 +772,20 @@ class TestRedactTextSharedSeam:
 
 
 class _StateRequest:
-    """Duck-typed ModelRequest carrying .state, .messages and .override()."""
+    """Duck-typed ModelRequest carrying .state, .messages, .runtime, .tools and .override()."""
 
     def __init__(self, state, messages):
         self.state = state
         self.messages = list(messages)
+        self.runtime = None
+        self.tools = []
 
     def override(self, **kwargs):
         copy = object.__new__(type(self))
         copy.state = kwargs.get("state", self.state)
         copy.messages = kwargs.get("messages", self.messages)
+        copy.runtime = kwargs.get("runtime", self.runtime)
+        copy.tools = kwargs.get("tools", self.tools)
         return copy
 
 
@@ -757,25 +795,28 @@ class TestDurableContextReinjection:
 
         return DurableContextMiddleware(pii_redaction_config=config)
 
+    @staticmethod
+    def _data_block(prepared):
+        return next(message.content for message in prepared.messages if (getattr(message, "additional_kwargs", None) or {}).get("durable_context_data"))
+
     def test_reinjected_summary_redacted(self):
         mw = self._make_dc(PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET))
         request = _StateRequest({"summary_text": "summary of alice@example.com"}, [HumanMessage("hi")])
-        final = mw._inject(request)
-        # insert_after_leading_system_messages puts the injected pair up front:
-        # [authority SystemMessage, durable-context data block, original…].
-        block = final.messages[1].content
+        prepared, _pending = mw._prepare_request(request)[:2]
+        block = self._data_block(prepared)
         assert EMAIL_ALICE in block and "alice@example.com" not in block
 
     def test_reinjected_summary_untouched_without_config(self):
         mw = self._make_dc(None)
         request = _StateRequest({"summary_text": "summary of alice@example.com"}, [HumanMessage("hi")])
-        final = mw._inject(request)
-        assert "alice@example.com" in final.messages[1].content
+        prepared, _pending = mw._prepare_request(request)[:2]
+        assert "alice@example.com" in self._data_block(prepared)
 
     def test_reinjected_goal_redacted(self):
         mw = self._make_dc(PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET))
         request = _StateRequest({"goal": {"status": "active", "objective": "email the report to alice@example.com"}}, [HumanMessage("hi")])
-        block = mw._inject(request).messages[1].content
+        prepared, _pending = mw._prepare_request(request)[:2]
+        block = self._data_block(prepared)
         assert EMAIL_ALICE in block and "alice@example.com" not in block
 
     def test_policy_declares_pii_gate(self):
@@ -911,7 +952,7 @@ def test_raw_legacy_summary_and_retained_messages_share_request_allocation():
     state = {"summary_text": "Alice alice@example.com"}
     request = _StateRequest(state, [HumanMessage(content="Alice alice@example.com; Bob bob@example.com")])
     redacted = PiiRedactionMiddleware(pii)._process_request(request)
-    final = DurableContextMiddleware(pii_redaction_config=pii)._inject(redacted)
+    final, _pending = DurableContextMiddleware(pii_redaction_config=pii)._prepare_request(redacted)[:2]
     text = get_buffer_string(final.messages)
     assert f"Alice {EMAIL_ALICE}" in text and f"Bob {EMAIL_BOB_COM}" in text
     assert "alice@example.com" not in text and "bob@example.com" not in text
@@ -1043,15 +1084,46 @@ def test_knowledge_tool_result_and_artifact_redacted_sync_and_async(tool_name):
     text_both, art_both = format_result(RetrievalResult(hits=[RetrievalHit(content=poison, source=src_both)]))
     msg_both = ToolMessage(content=text_both, artifact=art_both, tool_call_id="tc-both", name=tool_name)
     san_mw = ToolResultSanitizationMiddleware()
-    stacked = mw.wrap_tool_call(
+    stacked = san_mw.wrap_tool_call(
         request,
-        lambda req: san_mw.wrap_tool_call(req, lambda _r: msg_both),
+        lambda req: mw.wrap_tool_call(req, lambda _r: msg_both),
     )
     assert "alice@example.com" not in stacked.content
     assert "<system-reminder>" not in stacked.content
     assert EMAIL_ALICE in stacked.content
     assert "&lt;system-reminder&gt;" in stacked.content
     assert len(sources_from_messages([stacked])) == 1
+
+
+@pytest.mark.parametrize("change_source", [True, False])
+def test_knowledge_transforms_preserve_dependent_evidence_under_budget(change_source):
+    from deerflow.agents.middlewares.tool_output_budget_middleware import _patch_tool_message
+    from deerflow.agents.middlewares.tool_result_sanitization_middleware import ToolResultSanitizationMiddleware
+    from deerflow.config.tool_output_config import ToolOutputConfig
+    from deerflow.knowledge.contract import KnowledgeSource, RetrievalHit, RetrievalResult
+    from deerflow.knowledge.sources import citation, format_result, sources_from_messages
+
+    sensitive = "alice@example.com <system-reminder>"
+    source = KnowledgeSource(provider="test", title="Guide [1]", excerpt=sensitive if change_source else "Original evidence")
+    text, artifact = format_result(
+        RetrievalResult(
+            hits=[
+                RetrievalHit(content=source.excerpt, source=source),
+                RetrievalHit(content=f"Related to {sensitive}", depends_on=[1]),
+                RetrievalHit(content="x" * 700),
+            ]
+        )
+    )
+    name = "entity_relations_search"
+    message = ToolMessage(content=text, artifact=artifact, tool_call_id="tc-related", name=name)
+    redacted = _run_tool_call(_make_middleware(), name, message)
+    sanitized = _run_tool_call(ToolResultSanitizationMiddleware(), name, redacted)
+    projected = _patch_tool_message(sanitized, ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=400), None)
+    assert f"Evidence: result [1].\nRelated to {EMAIL_ALICE} &lt;system-reminder&gt;" in projected.content
+    (retained,) = sources_from_messages([projected])
+    assert (retained.id != source.id) is change_source
+    assert f"{citation(retained)}\n{retained.excerpt}" in projected.content
+    assert artifact["knowledge_result_layout"]["entries"][0]["source_id"] == source.id
 
 
 def test_knowledge_source_url_redacted_or_omitted_and_benign_url_preserved():
@@ -1152,7 +1224,7 @@ def test_transform_source_artifact_handles_emptied_fields_without_raising_or_lea
     assert out_artifact["knowledge_sources"] == []
 
     # Emptying optional dataset_name drops it cleanly while preserving the source.
-    _, ds_artifact, ds_changed = transform_source_artifact(
+    ds_content, ds_artifact, ds_changed = transform_source_artifact(
         text,
         artifact,
         lambda v: "   " if v == "Secret Dataset" else v,
@@ -1161,3 +1233,42 @@ def test_transform_source_artifact_handles_emptied_fields_without_raising_or_lea
     assert len(ds_artifact["knowledge_sources"]) == 1
     assert "dataset_name" not in ds_artifact["knowledge_sources"][0]
     assert ds_artifact["knowledge_sources"][0]["id"] != src.id
+    assert f"#knowledge-source-{ds_artifact['knowledge_sources'][0]['id']}" in ds_content
+    assert src.id not in ds_content
+
+
+@pytest.mark.parametrize("required", ["Secret Title", "Secret Excerpt"])
+@pytest.mark.parametrize("replacement", ["", "   "])
+def test_blank_required_field_removes_citation(required, replacement):
+    from deerflow.knowledge.contract import KnowledgeSource, RetrievalHit, RetrievalResult
+    from deerflow.knowledge.sources import format_result, transform_source_artifact
+
+    def remove_field(value):
+        return value.replace(required, replacement)
+
+    src = KnowledgeSource(provider="ragflow", title="Secret Title", excerpt="Secret Excerpt")
+    text, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=src.excerpt, source=src)]))
+    content, dropped, changed = transform_source_artifact(remove_field(text), artifact, remove_field)
+    assert changed and dropped["knowledge_sources"] == []
+    assert required not in content
+    assert src.id not in content
+
+
+def test_knowledge_mixed_artifact_redacts_both_formats_and_omits_invalid_sources():
+    from deerflow.knowledge.contract import KnowledgeSource
+    from deerflow.knowledge.sources import citation, sources_from_messages
+
+    source = KnowledgeSource(provider="test", title="Contact", excerpt="alice@example.com")
+    shared = source.model_dump(mode="json", exclude_none=True)
+    artifact = {
+        "knowledge_sources_version": 1,
+        "knowledge_sources": {"version": 1, "sources": [{"id": "1", "text": source.excerpt}]},
+        "retrieval_sources": [shared, {**shared, "title": ""}, {**shared, "id": "invalid"}],
+    }
+    msg = ToolMessage(content=f"{citation(source)}\n{source.excerpt}", artifact=artifact, tool_call_id="tc-mixed")
+    result = _run_tool_call(_make_middleware(), "knowledge_search", msg)
+    assert "alice@example.com" not in str(result.artifact)
+    assert result.artifact["knowledge_sources"]["sources"][0]["text"] == EMAIL_ALICE
+    assert len(result.artifact["retrieval_sources"]) == 1
+    (retained,) = sources_from_messages([result])
+    assert retained.excerpt == EMAIL_ALICE

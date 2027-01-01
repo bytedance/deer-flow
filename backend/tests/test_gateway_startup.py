@@ -100,13 +100,15 @@ def test_deploy_waits_for_gateway_readiness_before_success(tmp_path: Path) -> No
 
 
 @requires_script_bash
-def test_deploy_failure_prints_gateway_diagnostics_and_never_claims_success(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("postgres", "services"), [("0", "gateway"), ("1", "gateway postgres")])
+def test_deploy_failure_prints_service_diagnostics_and_never_claims_success(tmp_path: Path, postgres: str, services: str) -> None:
     capture = tmp_path / "docker-calls.txt"
     worktree, env = _deploy_fixture(
         tmp_path,
         docker_script=('#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "$CAPTURE_DOCKER_CALLS"\ncase " $* " in\n  *" up "*) exit 1 ;;\n  *) exit 0 ;;\nesac\n'),
     )
     env["CAPTURE_DOCKER_CALLS"] = str(capture)
+    env["DEER_FLOW_COMPOSE_POSTGRES"] = postgres
 
     result = subprocess.run(
         [SCRIPT_BASH, str(worktree / "scripts" / "deploy.sh"), "start"],
@@ -122,9 +124,9 @@ def test_deploy_failure_prints_gateway_diagnostics_and_never_claims_success(tmp_
     assert "DeerFlow services failed to become ready" in result.stderr
     assert "supports `docker compose up --wait`" in result.stderr
     assert "upgrade to Docker Compose 2.24+" in result.stderr
-    calls = capture.read_text(encoding="utf-8")
-    assert any(call.endswith(" ps") for call in calls.splitlines())
-    assert " logs --no-color --tail 100 gateway" in calls
+    calls = capture.read_text(encoding="utf-8").splitlines()
+    assert any(call.endswith(" ps") for call in calls)
+    assert any(call.endswith(f" logs --no-color --tail 100 {services}") for call in calls)
 
 
 # Hands only read-only calls to the real client: `up`, `down` and `logs` become

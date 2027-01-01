@@ -6,13 +6,19 @@ import asyncio
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Collection
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from weakref import WeakValueDictionary
+
+from deerflow_extension_api import canonical_hash
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpOAuthConfig
 from deerflow.mcp import oauth_store
+from deerflow.mcp.config_normalization import normalize_mcp_server_config
 from deerflow.mcp.headers import apply_header_overrides, header_spellings, illegal_header_value_reason
 from deerflow.mcp.oauth_store import (
     McpOAuthTokenKey,
@@ -23,6 +29,7 @@ from deerflow.mcp.oauth_store import (
     oauth_config_fingerprint,
     oauth_token_request_fingerprint,
 )
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +86,13 @@ class _OAuthToken:
 
 @dataclass
 class _OAuthState:
-    """One connection's mutable tokens and cross-loop refresh lock."""
+    """One connection's mutable tokens and loop-independent refresh signal."""
 
     config: McpOAuthConfig
     token: _OAuthToken | None = None
-    # Sync tool wrappers and the Gateway can refresh from different loops.
+    # Protect short state transitions only; never hold this lock across an await.
     lock: threading.Lock = field(default_factory=threading.Lock)
+    refresh_done: Future[None] | None = None
     # Shared-store row and token-chain identity; only the refresh_token grant
     # has a rotating credential worth sharing across processes.
     store_key: McpOAuthTokenKey | None = None
@@ -96,6 +104,34 @@ class _OAuthState:
     # adopted or refreshed with.
     unsaved_base_version: int | None = None
     unsaved_retry_at: float = 0.0
+
+
+class DiscoveryOAuthStates:
+    """Keep recent rotations across discovery retries for one session pool."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._live: WeakValueDictionary[tuple[McpOAuthTokenKey, str], _OAuthState] = WeakValueDictionary()
+        self._recent: OrderedDict[tuple[McpOAuthTokenKey, str], _OAuthState] = OrderedDict()
+
+    def bind(self, manager: OAuthTokenManager, config: ExtensionsConfig, names: Collection[str]) -> None:
+        if manager._token_store is not None or get_mcp_oauth_token_store() is not None:
+            return
+        for name in names:
+            state = manager._states.get(name)
+            if state is None or state.store_key is None:
+                continue
+            server = config.mcp_servers[name]
+            if state.store_key.scope == "deployment" and server.task_toolsets:
+                continue  # The frozen task runtime already owns this state.
+            key = state.store_key, canonical_hash(normalize_mcp_server_config(server, task_runtime=True))
+            with self._lock:
+                # Eviction must not split the refresh lock of a still-live tool or discovery.
+                shared = self._live.setdefault(key, state)
+                manager._states[name] = self._recent[key] = shared
+                self._recent.move_to_end(key)
+                if len(self._recent) > 128:
+                    self._recent.popitem(last=False)
 
 
 class OAuthTokenManager:
@@ -110,16 +146,8 @@ class OAuthTokenManager:
     ):
         # Refresh-token rotation belongs to runtime state, not the parsed config
         # used by cache/snapshot validation or custom interceptor builders.
-        # A plain threading.Lock, not asyncio.Lock: the embedded/TUI sync tool-call
-        # path (DeerFlowClient.stream() -> LangGraph ToolNode._func -> a
-        # ThreadPoolExecutor -> deerflow.tools.sync.make_sync_tool_wrapper's
-        # per-call asyncio.run()) invokes get_authorization_header from a fresh
-        # event loop on a fresh OS thread for every concurrent tool call. An
-        # asyncio.Lock binds to whichever loop first contends on it; a second
-        # caller's release/wake-up crossing loops without call_soon_threadsafe
-        # either deadlocks silently or raises "bound to a different event loop".
-        # threading.Lock has no loop affinity, so it is safe to share across
-        # however many event loops/threads call into the same server's lock.
+        # Sync tool wrappers use a fresh asyncio.run() per call. Refresh waiters
+        # therefore need a signal that can be awaited from different loops.
         #
         # ``owner_user_id`` marks a personal connection's manager; ``token_store``
         # overrides the host-installed store (``oauth_store``) for refresh_token
@@ -173,44 +201,20 @@ class OAuthTokenManager:
             return None
 
         oauth = state.config
-        token = state.token
-        if token and not self._is_expiring(token, oauth) and state.unsaved_base_version is None:
-            return self._authorization_value(token, server_name)
+        while True:
+            with state.lock:
+                token = state.token
+                if token and not self._is_expiring(token, oauth) and state.unsaved_base_version is None:
+                    return self._authorization_value(token, server_name)
+                refresh_done = state.refresh_done
+                if refresh_done is None:
+                    refresh_done = state.refresh_done = Future()
+                    break
+            # Blocking lock waiters can exhaust the default executor needed by
+            # the refresh owner's DNS lookup and shared token-store operations.
+            # Cancelling a waiter must not cancel the shared completion signal.
+            await asyncio.shield(asyncio.wrap_future(refresh_done))
 
-        lock = state.lock
-        # Acquire the OS-level lock off-thread so a blocking wait never blocks this
-        # event loop, then release it synchronously (release() never blocks). This
-        # keeps the de-duplication behavior of the old `async with lock:` (only one
-        # concurrent caller per server actually fetches a token) while remaining
-        # safe when callers are on different event loops/threads.
-        #
-        # The acquisition itself runs as an explicit Task, shielded from this
-        # coroutine's own cancellation. A bare `await asyncio.to_thread(lock.acquire)`
-        # cannot be safely cancelled: once the executor thread has started running
-        # lock.acquire(), Python has no way to stop it, so a cancellation delivered
-        # at that await would still let the thread go on to acquire the lock later
-        # (whenever the current holder releases it) with this coroutine already
-        # gone and nobody left to call release() -- the lock would stay locked
-        # forever and every later call for this server would block permanently at
-        # this same line. Shielding the acquisition task means a cancelled caller
-        # can instead wait for that (unstoppable) acquisition to actually land and
-        # release the lock immediately, rather than leaking ownership of it.
-        acquire_task = asyncio.create_task(asyncio.to_thread(lock.acquire), name=f"oauth-lock-acquire:{server_name}")
-        try:
-            await asyncio.shield(acquire_task)
-        except asyncio.CancelledError:
-            # Keep waiting -- shielded on every retry -- until the acquisition
-            # actually finishes, even if this coroutine is cancelled again while
-            # cleaning up: the underlying thread cannot be interrupted, so this is
-            # the only way to learn when the lock becomes ours and release it
-            # right away instead of leaving it locked forever.
-            while not acquire_task.done():
-                try:
-                    await asyncio.shield(acquire_task)
-                except asyncio.CancelledError:
-                    continue
-            lock.release()
-            raise
         try:
             store = self._token_store or get_mcp_oauth_token_store()
             token = state.token
@@ -226,21 +230,58 @@ class OAuthTokenManager:
                         fresh = await self._refresh_shared(state, store, server_name)
                     except McpOAuthTokenKeyUnavailable:
                         logger.warning("Keeping OAuth tokens for MCP server '%s' in this process only: the credentials key cannot be loaded", server_name)
+                if fresh is None and oauth.grant_type == "refresh_token":
+                    caller = asyncio.current_task()
+                    initial_cancels = caller.cancelling() if caller is not None else 0
+                    return await await_drained(self._rotate_in_memory(state, server_name, caller, initial_cancels))
                 if fresh is None:
                     fresh = await self._fetch_token(oauth)
                     logger.info(f"Refreshed OAuth access token for MCP server: {server_name}")
             except _RefreshTokenRejected as exc:
                 logger.warning("OAuth refresh token for MCP server '%s' was rejected (invalid_grant); the connection needs a new refresh token", server_name)
                 raise McpOAuthReauthorizationRequired(_reauthorization_message(server_name, stored_chain_unreadable=exc.stored_chain_unreadable)) from exc.__cause__
-            state.token = fresh
+            with state.lock:
+                state.token = fresh
             return self._authorization_value(fresh, server_name)
         finally:
-            lock.release()
+            with state.lock:
+                state.refresh_done = None
+            # Wake every loop even when this caller fails or is cancelled. They
+            # recheck the cache and may elect a new owner. Notify outside the lock.
+            refresh_done.set_result(None)
+
+    async def _rotate_in_memory(self, state: _OAuthState, server_name: str, caller: asyncio.Task[Any] | None, initial_cancels: int) -> str:
+        # Skip a rotation cancelled while queued. Once started, publish it before waking waiters.
+        if caller is not None and caller.cancelling() > initial_cancels:
+            raise asyncio.CancelledError
+        async with asyncio.timeout(oauth_store.REFRESH_MAX_SECONDS):
+            fresh = await self._fetch_token(state.config)
+        with state.lock:
+            state.token = fresh
+        logger.info("Refreshed OAuth access token for MCP server: %s", server_name)
+        return self._authorization_value(fresh, server_name)
+
+    async def _claim_refresh(self, store: McpOAuthTokenStore, key: McpOAuthTokenKey, fingerprint: str, version: int | None) -> str | None:
+        # Cancellation cannot stop a running SQL worker. Retain its result
+        # so we can release a late claim without starting a token exchange.
+        owner: str | None = None
+
+        async def claim() -> None:
+            nonlocal owner
+            owner = await asyncio.to_thread(store.claim, key, fingerprint=fingerprint, expected_version=version)
+
+        try:
+            await await_drained(claim())
+        except asyncio.CancelledError:
+            if owner is not None:
+                await await_drained(asyncio.to_thread(self._release_quietly, store, key, owner))
+            raise
+        return owner
 
     async def _refresh_shared(self, state: _OAuthState, store: McpOAuthTokenStore, server_name: str) -> _OAuthToken:
         """Adopt a peer's token from the shared row, or refresh once for every process.
 
-        Runs under the connection's process lock. The row is re-read first,
+        Called only by the connection's refresh owner. The row is re-read first,
         since a peer (another replica, or this process before a restart) may
         already hold a newer token. A refresh is claimed with a lease plus a
         compare-and-set on the row's version and never holds a row lock across
@@ -253,8 +294,7 @@ class OAuthTokenManager:
         """
         key, fingerprint, request_fingerprint, oauth = state.store_key, state.fingerprint, state.request_fingerprint, state.config
         assert key is not None and fingerprint is not None and request_fingerprint is not None
-        # A waiter must outlast a live holder, which may renew its lease for
-        # up to REFRESH_MAX_SECONDS; a dead holder's lease expires sooner.
+        # Allow one lease interval beyond the request limit for write-back.
         deadline = time.monotonic() + oauth_store.REFRESH_MAX_SECONDS + oauth_store.REFRESH_LEASE_SECONDS
         while True:
             version, stored, unreadable = await asyncio.to_thread(store.load, key, fingerprint=fingerprint, request_fingerprint=request_fingerprint)
@@ -264,7 +304,7 @@ class OAuthTokenManager:
             if state.unsaved_base_version is not None:
                 # The row still holds the refresh token this process consumed;
                 # store the live one first, then continue from the row.
-                if await self._store_unsaved_rotation(state, store, version):
+                if await await_drained(self._store_unsaved_rotation(state, store, version)):
                     continue
             else:
                 if stored is not None:
@@ -275,37 +315,46 @@ class OAuthTokenManager:
                         token = _OAuthToken(access_token=stored.access_token, token_type=stored.token_type or oauth.default_token_type, expires_at=stored.expires_at)
                         if not self._is_expiring(token, oauth):
                             return token
-                lease_owner = await asyncio.to_thread(store.claim, key, fingerprint=fingerprint, expected_version=version)
+                lease_owner = await self._claim_refresh(store, key, fingerprint, version)
                 if lease_owner is not None:
                     break
             if time.monotonic() >= deadline:
                 raise McpOAuthTokenStoreUnavailable(f"Timed out waiting for another DeerFlow process to refresh the OAuth token for MCP server '{server_name}'")
             await asyncio.sleep(oauth_store.REFRESH_POLL_SECONDS)
 
-        # A claim on a missing row inserts it at version 0.
-        base_version = 0 if version is None else version
+        # The provider may consume the old refresh token before we see the
+        # response. Drain the exchange and write before waking waiters or
+        # letting a cancelled sync wrapper close its event loop.
+        async def finish_claim() -> _OAuthToken:
+            stop = asyncio.Event()
+            renewal = asyncio.create_task(self._renew_lease(store, key, lease_owner, server_name, stop), name=f"oauth-lease-renewal:{server_name}")
+            try:
+                return await self._refresh_claimed(state, store, server_name, lease_owner, version, unreadable)
+            finally:
+                # Wake a sleeping renewal, but let any in-flight SQL finish.
+                stop.set()
+                await renewal
+
+        return await await_drained(finish_claim())
+
+    async def _refresh_claimed(self, state: _OAuthState, store: McpOAuthTokenStore, server_name: str, lease_owner: str, version: int | None, unreadable: bool) -> _OAuthToken:
+        key, fingerprint, request_fingerprint, oauth = state.store_key, state.fingerprint, state.request_fingerprint, state.config
+        assert key is not None and fingerprint is not None and request_fingerprint is not None
         used_refresh_token = oauth.refresh_token
-        renewal = asyncio.create_task(self._renew_lease(store, key, lease_owner, server_name), name=f"oauth-lease-renewal:{server_name}")
         try:
             async with asyncio.timeout(oauth_store.REFRESH_MAX_SECONDS):
                 fresh = await self._fetch_token(oauth)
-        except asyncio.CancelledError:
-            # A cancelled caller cannot await the release; hand it to a worker
-            # rather than make every peer wait out the lease.
-            asyncio.get_running_loop().run_in_executor(None, self._release_quietly, store, key, lease_owner)
-            raise
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             await asyncio.to_thread(self._release_quietly, store, key, lease_owner)
             if isinstance(exc, _RefreshTokenRejected):
                 exc.stored_chain_unreadable = unreadable
             if isinstance(exc, TimeoutError):
                 raise RuntimeError(f"The OAuth token request for MCP server '{server_name}' did not finish within {oauth_store.REFRESH_MAX_SECONDS:g} seconds") from None
             raise
-        finally:
-            renewal.cancel()
         logger.info(f"Refreshed OAuth access token for MCP server: {server_name}")
-        try:
-            saved = await asyncio.to_thread(
+
+        async def save() -> bool:
+            return await asyncio.to_thread(
                 store.save,
                 key,
                 lease_owner=lease_owner,
@@ -317,18 +366,26 @@ class OAuthTokenManager:
                 refresh_token=oauth.refresh_token or "",
                 rotated=oauth.refresh_token != used_refresh_token,
             )
+
+        try:
+            saved = await save()
         except McpOAuthTokenStoreUnavailable:
-            # Logged by the store. Free the claim so the pending rotation (or a
-            # peer) need not wait out the lease once the database answers again.
-            saved = False
-            await asyncio.to_thread(self._release_quietly, store, key, lease_owner)
+            # Discovery may discard this manager. Retry the write once
+            # under the same lease, never the token exchange or a lost claim.
+            try:
+                saved = await save()
+            except McpOAuthTokenStoreUnavailable:
+                saved = False
+                await asyncio.to_thread(self._release_quietly, store, key, lease_owner)
         if saved:
             state.unsaved_base_version = None
         else:
-            # The token is valid for this process, but peers still read the
-            # refresh token it consumed: keep the new one pending.
-            state.unsaved_base_version = base_version
-            state.unsaved_retry_at = time.monotonic() + _UNSAVED_ROTATION_RETRY_SECONDS
+            # A cancelled owner won't reach the normal cache update. Keep
+            # both tokens for the retry, even on a newly claimed row (version 0).
+            with state.lock:
+                state.token = fresh
+                state.unsaved_base_version = 0 if version is None else version
+                state.unsaved_retry_at = time.monotonic() + _UNSAVED_ROTATION_RETRY_SECONDS
             logger.warning("The new OAuth token for MCP server '%s' could not be stored; this process keeps it and retries storing it before other processes refresh again", server_name)
         return fresh
 
@@ -378,20 +435,24 @@ class OAuthTokenManager:
             if version != state.unsaved_base_version:
                 state.unsaved_base_version = None
                 return
-            await self._store_unsaved_rotation(state, store, version)
+            await await_drained(self._store_unsaved_rotation(state, store, version))
         except McpOAuthTokenStoreUnavailable:
             pass  # Logged by the store.
 
-    async def _renew_lease(self, store: McpOAuthTokenStore, key: McpOAuthTokenKey, lease_owner: str, server_name: str) -> None:
-        """Keep the claim's lease alive while its token request runs (cancelled when it ends)."""
-        while True:
-            await asyncio.sleep(oauth_store.REFRESH_LEASE_SECONDS / 3)
+    async def _renew_lease(self, store: McpOAuthTokenStore, key: McpOAuthTokenKey, lease_owner: str, server_name: str, stop: asyncio.Event) -> None:
+        """Keep the claim's lease alive through the token request and write."""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), oauth_store.REFRESH_LEASE_SECONDS / 3)
+                return
+            except TimeoutError:
+                pass
             try:
                 renewed = await asyncio.to_thread(store.renew, key, lease_owner)
             except McpOAuthTokenStoreUnavailable:
                 continue  # Logged by the store; the next tick retries.
-            if not renewed:
-                logger.warning("The refresh lease for MCP server '%s' expired while its token request was running; another process may refresh too", server_name)
+            if not renewed and not stop.is_set():
+                logger.warning("Stopping OAuth lease renewal for MCP server '%s' because this process no longer holds the lease", server_name)
                 return
 
     @staticmethod
@@ -559,10 +620,10 @@ async def get_initial_oauth_headers(
         return {}
 
     headers: dict[str, str] = {}
-    requested = set(server_names) if server_names is not None else None
-    for server_name in token_manager.oauth_server_names():
-        if requested is not None and server_name not in requested:
-            continue
+    # Discovery requests one server at a time. The manager already looks up
+    # names in its state map and returns None for servers without OAuth.
+    names = token_manager.oauth_server_names() if server_names is None else dict.fromkeys(server_names)
+    for server_name in names:
         try:
             value = await token_manager.get_authorization_header(server_name)
         except Exception:

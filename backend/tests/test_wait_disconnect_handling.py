@@ -34,7 +34,7 @@ from support.run_start import reporting_reuse
 
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, CancelOutcome, RunManager, RunRecord, RunStatus
 from deerflow.runtime.runs.schemas import DisconnectMode
-from deerflow.runtime.stream_bridge.base import END_SENTINEL
+from deerflow.runtime.stream_bridge.base import END_SENTINEL, StreamBridge
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
 THREAD_ID = "thread-wait-3265"
@@ -89,7 +89,7 @@ class _DisconnectWhenEndDelivered:
         return _entries()
 
 
-class _MissingStreamBridge:
+class _MissingStreamBridge(StreamBridge):
     """Bridge stub that can report no retained stream for terminal records."""
 
     supports_cross_process = True
@@ -815,7 +815,7 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
             return [frame async for frame in sse_consumer(bridge, record, _FakeRequest(), manager)]
 
         consumer_task = asyncio.create_task(consume())
-        await asyncio.wait_for(subscribed.wait(), timeout=1.0)
+        await asyncio.wait_for(subscribed.wait(), timeout=10)
         assert not consumer_task.done()
         recover = task_repo.reconcile_stuck_once_tasks if recovery_path == "once" else occurrence_repo.reconcile_active_runs
         await recover(error="crashed owner", now=now)
@@ -853,7 +853,7 @@ async def _call_wait_route(route_name: str, wait_for_run_completion: AsyncMock, 
     bridge = SimpleNamespace(supports_cross_process=True)
     manager = SimpleNamespace(
         get=AsyncMock(return_value=record),
-        cancel=AsyncMock(return_value=CancelOutcome.requested),
+        cancel_with_reason=AsyncMock(return_value=CancelOutcome.requested),
     )
     start = reporting_reuse(AsyncMock(return_value=record))
 

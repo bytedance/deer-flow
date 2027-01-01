@@ -2,9 +2,11 @@
 
 import {
   Archive,
+  Clock3,
   Download,
   FileJson,
   FileText,
+  MessageCircleQuestionMark,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -50,7 +52,12 @@ import { getAPIClient } from "@/core/api";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import { useI18n } from "@/core/i18n/hooks";
+import type { Translations } from "@/core/i18n/locales/types";
 import { useProjects } from "@/core/projects";
+import {
+  isSidebarResult,
+  type SidebarStatus,
+} from "@/core/scheduled-tasks/sidebar-status";
 import { useLocalSettings } from "@/core/settings";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { exportThread, type ThreadExportFormat } from "@/core/threads/export";
@@ -77,8 +84,13 @@ import {
 } from "@/core/threads/utils";
 import { env } from "@/env";
 import { isIMEComposing } from "@/lib/ime";
+import { cn } from "@/lib/utils";
 
 import { MoveToProjectMenu, NewProjectDialog } from "./move-to-project-menu";
+import {
+  useSidebarSchedules,
+  useSidebarThreadStatus,
+} from "./sidebar-schedule-status";
 import {
   ThreadOriginIcon,
   ThreadUnreadDot,
@@ -215,19 +227,39 @@ export function ThreadSidebarItem({
   const branchLabel = parentTitle
     ? t.chats.branchLabel(title, parentTitle)
     : undefined;
-  // The open thread is being read, so it never shows the dot (the chat page
-  // clears its server-side unread state).
+  const {
+    state: current,
+    viewed,
+    hasNextRunHere,
+  } = useSidebarThreadStatus(thread, user?.id);
   const unread = thread.unread === true && !isActive;
-  const rowLabel = unread
+  const restoreClock = viewed && hasNextRunHere && !unread;
+  const status = restoreClock
+    ? "scheduled"
+    : current === "stopped" || current === "paused" || viewed
+      ? null
+      : current;
+  const statusLabel = sidebarStatusLabel(status, t);
+  const baseLabel = unread
     ? unreadLabelOfThread(branchLabel ?? title, t, origin)
     : branchLabel;
+  const rowLabel =
+    baseLabel && statusLabel ? `${baseLabel} · ${statusLabel}` : baseLabel;
+  const indicator =
+    status &&
+    statusLabel &&
+    (restoreClock || status !== "scheduled" || origin?.kind !== "schedule") ? (
+      <ThreadRunStatusIndicator status={status} label={statusLabel} />
+    ) : unread ? (
+      <ThreadUnreadDot />
+    ) : null;
 
   return (
     <SidebarMenuItem className="group/side-menu-item">
       <SidebarMenuButton isActive={isActive} asChild>
         <Link
           aria-label={rowLabel}
-          className="text-muted-foreground min-w-0 whitespace-nowrap group-hover/side-menu-item:overflow-hidden"
+          className="text-muted-foreground min-w-0 whitespace-nowrap md:pr-2! md:group-focus-within/side-menu-item:pr-8! md:group-hover/side-menu-item:pr-8! md:group-has-[[data-state=open]]/side-menu-item:pr-8!"
           data-unread={unread ? "true" : undefined}
           data-branch-depth={
             branchEntry && branchEntry.depth > 0 ? branchEntry.depth : undefined
@@ -256,7 +288,7 @@ export function ThreadSidebarItem({
             />
           )}
           <span className="min-w-0 truncate">{title}</span>
-          {(channelSource !== null || unread) && (
+          {(channelSource !== null || indicator) && (
             <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
               {channelSource && (
                 <span
@@ -266,7 +298,7 @@ export function ThreadSidebarItem({
                   <span className="truncate">{channelSource.label}</span>
                 </span>
               )}
-              {unread && <ThreadUnreadDot />}
+              {indicator}
             </span>
           )}
         </Link>
@@ -410,7 +442,88 @@ export function ThreadSidebarItem({
   );
 }
 
+const runSpinner = (
+  <svg
+    aria-hidden="true"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    className="text-muted-foreground size-3 motion-safe:animate-spin"
+  >
+    <circle cx="8" cy="8" r="6.5" strokeOpacity=".28" />
+    <path d="M8 1.5a6.5 6.5 0 0 1 6.5 6.5" strokeLinecap="round" />
+  </svg>
+);
+
+const scheduleClock = (
+  <Clock3
+    aria-hidden="true"
+    strokeWidth={1.75}
+    className="text-muted-foreground size-[13px]"
+  />
+);
+
+const runStatusIcons = {
+  queued: runSpinner,
+  running: runSpinner,
+  scheduled: scheduleClock,
+  waiting: (
+    <MessageCircleQuestionMark
+      aria-hidden="true"
+      className="text-run-attention size-3.5"
+    />
+  ),
+};
+
+type VisibleSidebarStatus = Exclude<SidebarStatus, "stopped" | "paused">;
+
+function sidebarStatusLabel(
+  status: VisibleSidebarStatus | null | undefined,
+  t: Translations,
+) {
+  if (status === "unmet") return t.scheduledTasks.runStatus.unmet;
+  if (status === "unchecked") return t.scheduledTasks.goal.unchecked;
+  return status && Object.hasOwn(t.chats.runStatus, status)
+    ? t.chats.runStatus[status]
+    : undefined;
+}
+
+const runResultColors = {
+  completed: "bg-run-completed",
+  failed: "bg-destructive",
+  unmet: "bg-run-attention",
+  unchecked: "bg-run-attention",
+} as const;
+
+function ThreadRunStatusIndicator({
+  status,
+  label,
+}: {
+  status: VisibleSidebarStatus;
+  label: string;
+}) {
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className="inline-grid size-4 shrink-0 place-items-center"
+    >
+      {isSidebarResult(status) ? (
+        <span
+          aria-hidden="true"
+          className={cn("size-2 rounded-full", runResultColors[status])}
+        />
+      ) : (
+        runStatusIcons[status]
+      )}
+    </span>
+  );
+}
+
 export function RecentChatList() {
+  const { enabled: watchExecution } = useSidebarSchedules();
   const { t } = useI18n();
   const pathname = usePathname();
   const { thread_id: threadIdFromPath } = useParams<{
@@ -428,10 +541,10 @@ export function RecentChatList() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-  } = useInfiniteThreads({
-    archived:
-      env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ? undefined : false,
-  });
+  } = useInfiniteThreads(
+    { archived: isStaticWebsiteOnly() ? undefined : false },
+    { watchExecution },
+  );
   // Project discovery doubles as the exclusion oracle for grouped mode: an
   // assigned thread may leave this flat list ONLY when its project group can
   // actually render in `ProjectsSection`. Any query error (or not-yet-loaded

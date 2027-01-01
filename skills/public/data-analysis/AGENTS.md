@@ -45,8 +45,43 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   bare file name.
 - **Markdown export escapes headers and values the same way**, and turns line
   breaks into `<br>`, so one result row stays one table row.
+- **JSON export writes DECIMAL values as numbers only when nothing is lost.**
+  The shortest float text must equal the original value, or the value must be
+  an integer that a double holds exactly, which is written as a JSON integer;
+  otherwise the export fails before it opens the output file. A string
+  fallback would change the JSON type, and a plain float conversion would
+  round silently.
+- **JSON export converts nested values with the same rules as top-level ones.**
+  `json.dumps` calls its `default` hook for values but never for object keys,
+  so a MAP key such as a date must be converted before serializing, or the
+  export fails with a `TypeError` traceback. Keys are compared as the JSON
+  text that is written, and two keys of one MAP that give the same text fail
+  the export, because the later entry would silently replace the earlier one.
+- **JSON export rejects MAPs whose key type fetchall() can merge.** The Python
+  client builds a `dict`, so UNION keys that DuckDB keeps apart (a DECIMAL
+  `1.50` and a DOUBLE `1.5`), TIMESTAMP_NS keys within a microsecond and TIMETZ
+  keys with the same UTC time can merge before row checks. The check reads
+  the result column types and fails before the output file is opened; the error
+  suggests `map_entries(<column>)` or a CAST of the keys.
+- **JSON export rejects infinite DATE and TIMESTAMP MAP keys.** DuckDB maps
+  `infinity` and `-infinity` dates/timestamps to the same Python boundary values
+  as finite `9999-12-31`/`0001-01-01` keys, so fetchall() can merge them. The
+  caller query is materialized once and a type-aware SQL probe checks nested
+  MAP keys and values, lists, named structs and unions before the exported rows
+  are fetched. On DuckDB 2.x every result-producing statement (including
+  RETURNING and multi-statement final statements) validates through con.sql();
+  on 1.x non-SELECT results with DATE/TIMESTAMP MAP columns fail before
+  fetching. Unnamed ROW fields inside a checked column are rejected; unrelated
+  ROW columns keep exporting (1.x unnamed STRUCTs are restored after probing).
+  Ordinary finite date/timestamp keys keep exporting. COPY and CREATE keep
+  returning their Count result.
 - **JSON export rejects duplicate column names** before it opens the output
   file, and tells the caller to add SQL aliases. CSV and Markdown keep
   duplicates.
+- **A CSV that DuckDB rejects is rechecked by decoding its bytes as UTF-8.**
+  DuckDB's message differs between versions, and reading GBK or other legacy
+  encodings needs its `encodings` extension, which breaks offline CSV analysis.
 - **At the CLI boundary a `ValueError` becomes a short stderr message and a
   non-zero exit.** The connection closes in `finally`.
+
+Query exports must reject destinations that refer to an input file, including symbolic and hard links, while allowing separate result files to be overwritten.

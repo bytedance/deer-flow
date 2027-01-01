@@ -21,6 +21,7 @@ from langchain_core.messages import AnyMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -131,7 +132,7 @@ async def runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker_module, "_create_contextless_task", track_housekeeping)
 
-    async def start(*, agent=None, completion_hook=None, checkpointer=None, before_start=None, graph_input=None, heartbeat_enabled=True, user_id=None, event_store=None):
+    async def start(*, agent=None, completion_hook=None, checkpointer=None, before_start=None, graph_input=None, heartbeat_enabled=True, user_id=None, event_store=None, final_response_schema=None):
         selected_events = event_store if event_store is not None else events
         manager = RunManager(
             store=runs,
@@ -153,6 +154,7 @@ async def runtime(tmp_path, monkeypatch):
                 agent_factory=lambda **kwargs: graph,
                 graph_input=graph_input or {},
                 config={"configurable": {"thread_id": record.thread_id}},
+                final_response_schema=final_response_schema,
             )
         )
         record.task = task
@@ -175,7 +177,7 @@ async def runtime(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_two_root_completions_keep_legacy_outputs_and_one_terminal(runtime):
+async def test_two_root_completions_publish_one_authoritative_end_with_latest_output(runtime):
     """Catches graph completion being substituted for the final Run result."""
     run = await runtime.start(agent=RootAgent(completions=2))
     await settled(run.task)
@@ -184,9 +186,9 @@ async def test_two_root_completions_keep_legacy_outputs_and_one_terminal(runtime
     assert row["status"] == "success"
     assert run.manager._has_final_terminal_ack(run.record)
     assert len([event for event in events if event["event_type"] == "run.start"]) == 2
-    legacy = [event for event in events if event["event_type"] == "run.end"]
-    assert [event["content"] for event in legacy] == [{"invocation": 0}, {"invocation": 1}]
-    assert all(event["category"] == "outputs" and event["metadata"]["status"] == "success" for event in legacy)
+    ends = [event for event in events if event["event_type"] == "run.end"]
+    assert [event["content"] for event in ends] == [{"invocation": 1}]
+    assert ends[0]["category"] == "outputs" and ends[0]["metadata"]["status"] == "success"
     confirmed_terminal(await terminal_events(runtime, run.record), run.record, "success")
 
 
@@ -216,8 +218,9 @@ async def test_graph_success_waits_for_delivery_verdict_before_terminal(runtime,
     run = await runtime.start(agent=RootAgent(after_graph=produce), before_start=prepare)
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        legacy = await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.end"])
-        assert len(legacy) == 1 and legacy[0]["metadata"]["status"] == "success"
+        # Delivery verification runs before the terminal commit, so the
+        # authoritative run.end cannot exist while the RunRow is still running.
+        assert not await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.end"])
         assert (await runtime.runs.get(run.record.run_id, user_id=run.record.user_id))["status"] == "running"
         assert not await terminal_events(runtime, run.record)
     finally:
@@ -226,6 +229,8 @@ async def test_graph_success_waits_for_delivery_verdict_before_terminal(runtime,
     row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
     assert row["status"] == "success"
     assert row["error"] is None
+    ends = await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.end"])
+    assert len(ends) == 1 and ends[0]["metadata"]["status"] == "success"
     delivery = await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.delivery"])
     assert delivery[0]["content"]["produced_paths"] == ["/mnt/user-data/outputs/report.md"]
     assert delivery[0]["content"]["satisfied"] is False
@@ -318,6 +323,41 @@ async def test_rollback_intermediate_ack_waits_for_restoration_and_final_error(r
     assert run.manager._has_final_terminal_ack(run.record)
     assert run.record.terminal_commit_proof.status == RunStatus.error
     assert (await runtime.runs.get(run.record.run_id, user_id=run.record.user_id))["status"] == "error"
+    confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
+
+
+@pytest.mark.asyncio
+async def test_peer_rollback_supersedes_staged_structured_pause(runtime, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    saver = InMemorySaver()
+    builder = StateGraph(RollbackState)
+    builder.add_node("ask", lambda state: interrupt("Continue?"))
+    builder.add_edge(START, "ask")
+    graph = builder.compile(checkpointer=saver)
+    original = runtime.events.put_if_absent
+
+    async def gated_receipt(**kwargs):
+        if kwargs["event_type"] == "run.delivery":
+            entered.set()
+            await release.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(runtime.events, "put_if_absent", gated_receipt)
+    run = await runtime.start(agent=graph, checkpointer=saver, graph_input={"messages": [HumanMessage(content="abandoned")]}, final_response_schema='{"type":"object"}')
+    config = {"configurable": {"thread_id": run.record.thread_id}}
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert run.record.status == RunStatus.waiting_for_input
+        assert await saver.aget_tuple(config) is not None
+        assert await recovery_manager(runtime).cancel(run.record.run_id, action="rollback") == CancelOutcome.requested
+        await run.manager._renew_leases()
+        assert run.record.abort_event.is_set() and run.record.abort_action == "rollback"
+    finally:
+        release.set()
+        await settled(run.task)
+    row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
+    assert row["status"] == "error" and row.get("final_output") is None
+    assert await saver.aget_tuple(config) is None
     confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
 
 
@@ -952,3 +992,40 @@ async def test_recovery_accepts_existing_owner_terminal_without_rewriting_source
     terminal = await terminal_events(runtime, record)
     assert terminal == [owner_event]
     assert terminal[0]["metadata"]["recovered"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "error_message"),
+    [(RuntimeError, ""), (ValueError, "   ")],
+    ids=["empty-message", "whitespace-message"],
+)
+async def test_exception_without_message_records_and_streams_a_nonempty_error(runtime, monkeypatch, error_type, error_message):
+    published: list[tuple[str, object]] = []
+    original_publish = MemoryStreamBridge.publish
+
+    async def capture_publish(self, run_id, event, data):
+        published.append((event, data))
+        await original_publish(self, run_id, event, data)
+
+    monkeypatch.setattr(MemoryStreamBridge, "publish", capture_publish)
+    injected: list[bool] = []
+
+    def fail_without_message(state):
+        injected.append(True)
+        raise error_type(error_message)
+
+    saver = InMemorySaver()
+    graph = StateGraph(dict).add_node("boom", fail_without_message).add_edge(START, "boom").add_edge("boom", END).compile(checkpointer=saver)
+    run = await runtime.start(agent=graph, checkpointer=saver)
+    await settled(run.task)
+
+    assert injected
+    row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
+    error_frames = [data for event, data in published if event == "error"]
+    assert run.record.status == RunStatus.error and row["status"] == "error"
+    assert isinstance(run.record.error, str) and run.record.error.strip()
+    assert error_type.__name__ in run.record.error
+    assert row["error"] == run.record.error
+    assert len(error_frames) == 1
+    assert error_frames[0]["message"] == run.record.error

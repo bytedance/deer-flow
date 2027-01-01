@@ -1,6 +1,7 @@
 import copy
 import logging
 import os
+from urllib.parse import urlsplit
 
 from langchain.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
@@ -42,6 +43,9 @@ _MODEL_METADATA_FIELDS: frozenset[str] = frozenset(
         # forward unknown kwargs into the completion request payload.
         "pricing",
         "request_admission",
+        # Assembly-time provider-availability policy; the middleware resolves
+        # it, and a provider client would forward it into the request payload.
+        "fallbacks",
     }
 )
 
@@ -539,6 +543,112 @@ def _apply_openai_responses_api_default(model_class: type, model_settings_from_c
     )
 
 
+def _matches_official_openai_endpoint(endpoint: object, official_endpoint: str) -> bool:
+    if not isinstance(endpoint, str):
+        return False
+    raw = endpoint.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+        official = urlsplit(official_endpoint)
+        parsed_port = parsed.port
+        official_port = official.port
+    except ValueError:
+        return False
+    default_ports = {"http": 80, "https": 443}
+    parsed_scheme = parsed.scheme.lower()
+    official_scheme = official.scheme.lower()
+    if parsed_scheme != official_scheme:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if (parsed.hostname or "").lower() != (official.hostname or "").lower():
+        return False
+    if (parsed_port or default_ports.get(parsed_scheme)) != (official_port or default_ports.get(official_scheme)):
+        return False
+    return parsed.path.rstrip("/") == official.path.rstrip("/") and not parsed.query and not parsed.fragment
+
+
+def _is_official_openai_endpoint(model_class: type, model_settings: dict) -> bool:
+    """Whether an OpenAI-family client targets the official OpenAI API endpoint."""
+    if not issubclass(model_class, BaseChatOpenAI):
+        return False
+    if any(getattr(base, "__name__", "") == "AzureChatOpenAI" for base in model_class.__mro__):
+        return False
+    if model_settings.get("azure_endpoint") is not None:
+        return False
+    if any(model_settings.get(key) is not None for key in ("client", "async_client", "root_client", "root_async_client")):
+        return False
+
+    official_endpoint = get_managed_model_provider("openai").endpoint
+    if not official_endpoint:
+        return False
+
+    for key in ("base_url", "openai_api_base", "api_base"):
+        value = model_settings.get(key)
+        if value is not None and value != "":
+            return _matches_official_openai_endpoint(value, official_endpoint)
+
+    env_endpoint = os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL")
+    if env_endpoint:
+        return _matches_official_openai_endpoint(env_endpoint, official_endpoint)
+    return True
+
+
+def _uses_openai_responses_api(model_settings: dict) -> bool:
+    """Whether ``BaseChatOpenAI`` will route requests through ``/v1/responses``."""
+    explicit = model_settings.get("use_responses_api")
+    if isinstance(explicit, bool):
+        return explicit
+    if model_settings.get("output_version") == "responses/v1" or bool(model_settings.get("use_previous_response_id")):
+        return True
+    responses_only_keys = ("context_management", "include", "previous_response_id", "reasoning", "text", "truncation")
+    if any(model_settings.get(key) is not None for key in responses_only_keys):
+        return True
+    model_kwargs = model_settings.get("model_kwargs")
+    return isinstance(model_kwargs, dict) and any(model_kwargs.get(key) is not None for key in responses_only_keys)
+
+
+def _is_reasoning_effort_none(model_settings: dict) -> bool:
+    effort = model_settings.get("reasoning_effort")
+    if effort is not None:
+        return effort == "none"
+    reasoning = model_settings.get("reasoning")
+    return isinstance(reasoning, dict) and reasoning.get("effort") == "none"
+
+
+# Where the output cap of one call is kept: OpenAI and Anthropic ``max_tokens``,
+# Gemini ``max_output_tokens``, Ollama ``num_predict``.
+_OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict")
+
+
+def output_cap_of(source: object, fields: tuple[str, ...] = _OUTPUT_CAP_FIELDS) -> int | None:
+    """Return the output cap that a chat model or a model entry holds as a number."""
+    for field in fields:
+        value = getattr(source, field, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def configured_output_cap(model: object, model_config: object, model_overrides: dict | None = None) -> int | None:
+    """Return the output cap that *model* runs with, or ``None`` if nobody configured one.
+
+    The built model answers before its entry, because :func:`create_chat_model` and the
+    provider classes have the last word: ``$VAR`` strings become numbers, and a custom
+    agent or a thinking template replaces the cap. If the model holds none, ``max_tokens``
+    of the entry counts, also for Codex, which does not send it.
+
+    A cap that a provider class fills in by itself does not count. ``ChatAnthropic`` asks
+    for the model's maximum, and reserving that would take a third of the window from the
+    history.
+    """
+    if not any(getattr(model_config, field, None) for field in _OUTPUT_CAP_FIELDS) and not (model_overrides or {}).get("max_tokens"):
+        return None
+    return output_cap_of(model) or output_cap_of(model_config, ("max_tokens",))
+
+
 def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, model_overrides: dict | None = None, **kwargs) -> BaseChatModel:
     """Create a chat model instance from the config.
 
@@ -574,7 +684,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     if model_config is None:
         raise ValueError(f"Model {name} not found in config") from None
     model_class = resolve_class(model_config.use, BaseChatModel)
-    if model_config.use == "langchain_openai:ChatOpenAI" and model_class is ChatOpenAI:
+    if model_class is ChatOpenAI:
         model_class = GuardedChatOpenAI
     if model_config.use == "langchain_deepseek:ChatDeepSeek":
         from langchain_deepseek import ChatDeepSeek
@@ -583,6 +693,13 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
 
         if model_class is ChatDeepSeek:
             model_class = GuardedChatDeepSeek
+    if getattr(model_class, "__name__", "") == "ChatAnthropic" and getattr(model_class, "__module__", "").startswith("langchain_anthropic"):
+        from langchain_anthropic import ChatAnthropic
+
+        from deerflow.models.claude_provider import GuardedChatAnthropic
+
+        if model_class is ChatAnthropic:
+            model_class = GuardedChatAnthropic
     model_settings_from_config = model_config.model_dump(exclude_none=True, exclude=set(_MODEL_METADATA_FIELDS))
     if isinstance(model_config.reasoning, bool | str):
         # Before the capability contract, ``reasoning`` was an unrestricted
@@ -599,6 +716,11 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # value exactly as it would a profile-native one.
     if model_overrides:
         model_settings_from_config.update({key: value for key, value in model_overrides.items() if value is not None})
+        # Some adapters count total attempts in a separate loop above SDK retries.
+        if model_overrides.get("max_retries") == 0 and "retry_max_attempts" in model_class.model_fields:
+            model_settings_from_config["retry_max_attempts"] = 1
+            if "max_retries" not in model_class.model_fields:
+                model_settings_from_config.pop("max_retries")
     # The per-request reasoning effort layers the same way. The regular lead-agent
     # build forwards the key even when None (neither the request nor the custom
     # agent chose one), so it must leave kwargs: a profile that also yields
@@ -725,21 +847,24 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # 先合并再展开，避免同名字段通过两个 **dict 传入时触发 TypeError。
     effective_model_settings = dict(model_settings_from_config)
     effective_model_settings.update({key: value for key, value in kwargs.items() if value is not None})
-    if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI" and effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash"):
-        from deerflow.models.gemini import Gemini38FlashChatModel
+    if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI":
+        from deerflow.models.gemini import Gemini38FlashChatModel, GeminiChatModel
 
-        model_class = Gemini38FlashChatModel
+        model_class = Gemini38FlashChatModel if effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash") else GeminiChatModel
     if (
-        issubclass(model_class, BaseChatOpenAI)
+        _is_official_openai_endpoint(model_class, effective_model_settings)
         and effective_model_settings.get("model") in OPENAI_GPT6_MODELS
-        and effective_model_settings.get("base_url") == get_managed_model_provider("openai").endpoint
-        and effective_model_settings.get("use_responses_api") is True
-        and effective_model_settings.get("reasoning_effort") != "none"
+        and _uses_openai_responses_api(effective_model_settings)
+        and not _is_reasoning_effort_none(effective_model_settings)
     ):
         # Resolve templates, request effort and caller overrides before filtering.
         # The locked SDK only applies these sampling restrictions to GPT-5.
         for key in ("temperature", "top_p", "top_logprobs"):
             effective_model_settings.pop(key, None)
+    if model_config.request_admission is not None and model_config.request_admission.tokens_per_minute is not None:
+        from deerflow.models.request_admission import with_token_admission
+
+        model_class = with_token_admission(model_class)
     model_instance = model_class(**effective_model_settings)
 
     if translate_context_window:

@@ -31,6 +31,30 @@ def test_parse_goal_evaluation_extracts_json_object_from_fenced_response():
     assert parsed["evidence_summary"] == "pytest passed"
 
 
+def test_parse_goal_evaluation_ignores_trailing_prose_with_braces():
+    parsed = goal.parse_goal_evaluation_response('{"satisfied": true, "reason": "Done."}\nNote: {not JSON}.')
+
+    assert parsed["satisfied"] is True
+    assert parsed["reason"] == "Done."
+
+
+@pytest.mark.parametrize("fenced", [False, True], ids=["unfenced", "fenced"])
+def test_parse_goal_evaluation_accepts_answer_after_citation(fenced):
+    payload = '{"satisfied": true, "reason": "Documented <think> literally."}'
+    if fenced:
+        payload = f"```json\n{payload}\n```"
+
+    parsed = goal.parse_goal_evaluation_response(f"Source [1] confirms the result.\n{payload}\nSee [2].")
+
+    assert parsed["satisfied"] is True
+    assert parsed["reason"] == "Documented <think> literally."
+
+
+def test_parse_goal_evaluation_rejects_verdict_nested_in_array():
+    with pytest.raises(ValueError, match="JSON must be an object"):
+        goal.parse_goal_evaluation_response('[{"satisfied":true},{"satisfied":false}]\nNote: {not JSON}.')
+
+
 def test_parse_goal_evaluation_strips_think_blocks():
     parsed = goal.parse_goal_evaluation_response('<think>maybe {"satisfied": false}</think>\n{"satisfied": false, "reason": "Missing verification."}')
 
@@ -60,6 +84,39 @@ def test_format_visible_conversation_excludes_hidden_and_system_messages():
     assert "visible assistant" in formatted
     assert "hidden control" not in formatted
     assert "internal" not in formatted
+
+
+def test_goal_evidence_ignores_only_assistant_thinking():
+    user = HumanMessage(content="Explain <think>example</think>")
+    reply = AIMessage(content="<think>draft</think> Answer")
+    thinking = AIMessage(content="<think>still planning</think>")
+
+    assert goal.format_visible_conversation([user, reply, thinking]) == "User: Explain <think>example</think>\n\nAssistant: Answer"
+    assert not goal.has_visible_assistant_evidence([user, thinking])
+
+
+@pytest.mark.parametrize("kind", ["text", "output_text"])
+def test_goal_ignores_structured_reasoning_before_cleaning_assistant_text(kind):
+    reply = AIMessage(content=[{"type": "reasoning", "text": "<think>"}, {"type": kind, "text": "Done"}])
+    assert goal.format_visible_conversation([reply]) == "Assistant: Done"
+    assert goal.latest_visible_assistant_signature([reply]) == goal.latest_visible_assistant_signature([AIMessage(content="Done")])
+
+
+def test_goal_preserves_literal_think_tags_in_markdown():
+    first = AIMessage(content="<think>draft</think>Use `<think>` first.")
+    last = AIMessage(content="Use `<think>` last.<think>revision</think>")
+
+    assert goal.format_visible_conversation([first, last]) == "Assistant: Use `<think>` first.\n\nAssistant: Use `<think>` last."
+    assert goal.latest_visible_assistant_signature([first]) != goal.latest_visible_assistant_signature([last])
+
+
+def test_goal_ignores_fences_inside_reasoning_after_inline_code():
+    prefix = "Use `x`.<think>draft\n~~~xml\n</think>\n~~~\n"
+    first = AIMessage(content=prefix + "<think>first</think>\n~~~")
+    second = AIMessage(content=prefix + "<think>second</think>\n~~~")
+
+    assert goal.format_visible_conversation([first]) == "Assistant: Use `x`.\n~~~\n<think>first</think>\n~~~"
+    assert goal.latest_visible_assistant_signature([first]) != goal.latest_visible_assistant_signature([second])
 
 
 def _file_task_messages():
@@ -487,6 +544,20 @@ def test_make_goal_continuation_message_is_hidden_from_ui():
     [
         ({"finish_reason": "stop"}, '{"satisfied":', {}, True),
         ({"stop_reason": "end_turn"}, '{"satisfied": "yes"}', {}, True),
+        pytest.param(
+            {"finish_reason": "stop"},
+            '{"satisfied":true,"reason":"Done."}\nCorrection: {"satisfied":false,"reason":"Tests remain."}',
+            {},
+            True,
+            id="conflicting-verdicts",
+        ),
+        pytest.param(
+            {"finish_reason": "stop"},
+            '```json\n{"satisfied":true}\n```\nCorrection:\n```json\n{"satisfied":false}\n```',
+            {},
+            True,
+            id="conflicting-fenced-verdicts",
+        ),
         ({"status": "completed", "finish_reason": "length"}, '{"satisfied":', {}, False),
         ({"finish_reason": "content_filter"}, "refused", {}, False),
         ({"stop_reason": "refusal"}, "refused", {}, False),
@@ -693,6 +764,7 @@ def test_latest_visible_assistant_signature_tracks_last_ai_evidence():
     sig2 = goal.latest_visible_assistant_signature([HumanMessage(content="go"), AIMessage(content="answer two")])
 
     assert sig1 and sig1 == sig1_again
+    assert goal.latest_visible_assistant_signature([AIMessage(content="<think>draft</think>answer one")]) == sig1
     assert sig1 != sig2
     # Hidden continuations and human-only transcripts contribute no evidence.
     hidden = AIMessage(content="hidden", additional_kwargs={"hide_from_ui": True})

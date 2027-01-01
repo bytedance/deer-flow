@@ -30,8 +30,8 @@ from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.warm_pool import WarmPoolLifecycleMixin
 
-from ..warm_pool_lifecycle import WarmPoolLifecycleMixin
 from .box import BoxliteBox
 
 if TYPE_CHECKING:

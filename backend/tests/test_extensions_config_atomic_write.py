@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import queue
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -263,3 +264,22 @@ def test_atomic_write_updates_symlink_target_without_replacing_symlink(
         "mcpServers": {"github": {"enabled": False}},
         "skills": {},
     }
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        ".extensions_config.json.lock",
+        ".extensions_config.json.skills-cache-reset.json",
+        ".extensions_config.json.mcp-cache-reset.json",
+    ],
+)
+def test_generated_extensions_config_state_files_are_gitignored(filename: str) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "check-ignore", "-q", filename],
+        capture_output=True,
+    )
+    if result.returncode == 128:  # not a git checkout (e.g. packaged install)
+        pytest.skip("not inside a git working tree")
+    assert result.returncode == 0, f"{filename} should be ignored (see root .gitignore)"

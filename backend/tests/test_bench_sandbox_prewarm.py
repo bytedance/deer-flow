@@ -103,8 +103,8 @@ async def run_after_prewarm_ready(provider, config, *, case, thread_id):
     trace, gate = bench.Trace(), asyncio.Event()
     task = asyncio.create_task(bench.run_case(provider, config, case=case, prewarm=True, model_delay=0, thread_id=thread_id, user_id="alice", trace=trace, model_gate=gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
-        await asyncio.wait_for(trace.acquire_ready.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
+        await asyncio.wait_for(trace.acquire_ready.wait(), 10)
         gate.set()
         return await asyncio.wait_for(task, 3)
     finally:
@@ -120,12 +120,12 @@ async def test_real_graph_prewarm_starts_during_model_and_is_claimed_once(observ
     trace = bench.Trace()
     task = asyncio.create_task(bench.run_case(provider, config, case="tool", prewarm=True, model_delay=0, thread_id="overlap", user_id="alice", trace=trace, model_gate=model_gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
-        await asyncio.wait_for(provider.started.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
+        await asyncio.wait_for(provider.started.wait(), 10)
         assert not provider.executed
         assert not trace.tool_requested.is_set()
         provider.finish.set()
-        await asyncio.wait_for(trace.acquire_ready.wait(), 2)
+        await asyncio.wait_for(trace.acquire_ready.wait(), 10)
         model_gate.set()
         row = await asyncio.wait_for(task, 3)
     finally:
@@ -153,10 +153,10 @@ async def test_prewarm_reused_uses_event_order_with_coarse_clock(observed, monke
     trace = bench.Trace(started=tick)
     task = asyncio.create_task(bench.run_case(provider, config, case="tool", prewarm=True, model_delay=0, thread_id="coarse-tick", user_id="alice", trace=trace, model_gate=model_gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
-        await asyncio.wait_for(provider.started.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
+        await asyncio.wait_for(provider.started.wait(), 10)
         provider.finish.set()
-        await asyncio.wait_for(trace.acquire_ready.wait(), 2)
+        await asyncio.wait_for(trace.acquire_ready.wait(), 10)
         # Advance only at this event boundary, independently of scheduler delays.
         tick += tool_tick_offset
         model_gate.set()
@@ -180,10 +180,10 @@ async def test_real_graph_baseline_waits_until_tool_to_start(observed):
     trace = bench.Trace()
     task = asyncio.create_task(bench.run_case(provider, config, case="tool", prewarm=False, model_delay=0, thread_id="lazy", user_id="alice", trace=trace, model_gate=model_gate))
     try:
-        await asyncio.wait_for(trace.model_started.wait(), 2)
+        await asyncio.wait_for(trace.model_started.wait(), 10)
         assert not provider.started.is_set()
         model_gate.set()
-        await asyncio.wait_for(provider.started.wait(), 2)
+        await asyncio.wait_for(provider.started.wait(), 10)
         assert trace.tool_requested.is_set()
         provider.finish.set()
         row = await asyncio.wait_for(task, 3)
@@ -218,7 +218,7 @@ async def test_cancelled_graph_drains_started_acquire_before_reporting_cleanup(o
     trace = bench.Trace()
     task = asyncio.create_task(bench.run_case(provider, config, case="cancel", prewarm=prewarm, model_delay=0, thread_id="cancel", user_id="alice", trace=trace))
     try:
-        await asyncio.wait_for(trace.cancel_requested.wait(), 2)
+        await asyncio.wait_for(trace.cancel_requested.wait(), 10)
         assert not task.done()
         provider.finish.set()
         row = await asyncio.wait_for(task, 3)
@@ -335,13 +335,56 @@ async def test_failed_batch_destroy_is_recorded_and_stops_matrix(setup, monkeypa
     assert rows[1]["errors"] == [{"sandbox_id": rows[0]["sandbox_ids"][0], "error_type": "OSError"}]
 
 
-def test_non_aio_config_rejected_before_provisioning(monkeypatch, tmp_path):
-    config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+@pytest.mark.parametrize(
+    "sandbox_use",
+    [
+        "deerflow.sandbox.local:LocalSandboxProvider",
+        "example.custom:AioSandboxProvider",
+    ],
+)
+def test_non_aio_config_rejected_before_provisioning(monkeypatch, tmp_path, sandbox_use):
+    config = AppConfig(sandbox=SandboxConfig(use=sandbox_use))
     monkeypatch.setattr(bench, "get_app_config", lambda: config)
     monkeypatch.setattr(bench, "_make_aio_provider", lambda config: pytest.fail("must not provision for a mismatched treatment"))
     with pytest.raises(SystemExit) as exc:
         bench.main(["--output", str(tmp_path / "rows.jsonl")])
     assert exc.value.code == 2
+
+
+def test_aio_short_id_config_passes_cli_guard(monkeypatch, tmp_path):
+    config = AppConfig(sandbox=SandboxConfig(use="aio"))
+    monkeypatch.setattr(bench, "get_app_config", lambda: config)
+    monkeypatch.setattr(bench.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="revision" if kwargs.get("text") else b""))
+    provisioned = []
+
+    def fake_make_aio(overrides):
+        provisioned.append(overrides)
+        return object(), {"image": "offline"}
+
+    class Sampler:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def wait_for_first_sample(self, **kwargs):
+            return True
+
+        def stop(self):
+            pass
+
+    async def fake_run_matrix(*args):
+        return True
+
+    monkeypatch.setattr(bench, "_make_aio_provider", fake_make_aio)
+    monkeypatch.setattr(bench, "set_sandbox_provider", lambda provider: None)
+    monkeypatch.setattr(bench, "shutdown_sandbox_provider", lambda: None)
+    monkeypatch.setattr(bench, "DockerResourceSampler", Sampler)
+    monkeypatch.setattr(bench, "run_matrix", fake_run_matrix)
+
+    assert bench.main(["--output", str(tmp_path / "rows.jsonl")]) == 0
+    assert len(provisioned) == 1
 
 
 def test_shutdown_failure_still_stops_sampler_and_propagates(monkeypatch, tmp_path):

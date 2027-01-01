@@ -4,7 +4,7 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -69,7 +69,7 @@ async def test_input_migration_preserves_existing_runs_on_upgrade_and_rollback(t
 
 
 @pytest_asyncio.fixture(params=["memory", "sqlite"])
-async def input_store(request, tmp_path):
+async def input_backend(request, tmp_path):
     engine = None
     if request.param == "memory":
         store = MemoryRunStore()
@@ -78,10 +78,15 @@ async def input_store(request, tmp_path):
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         store = RunRepository(async_sessionmaker(engine, expire_on_commit=False))
-    await store.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
     yield store
     if engine is not None:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def input_store(input_backend, run_lease_clock):
+    await input_backend.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker", lease_expires_at=(run_lease_clock.current + timedelta(minutes=5)).isoformat())
+    return input_backend
 
 
 @pytest.mark.asyncio
@@ -178,6 +183,143 @@ async def test_startup_sweep_keeps_replacement_at_a_discovered_stage_path(tmp_pa
     assert await cleanup_abandoned_queued_uploads(store, paths) == 0
     assert replaced
     assert (stage / "0").read_bytes() == b"replacement"
+
+
+@pytest.mark.asyncio
+async def test_worker_records_the_steer_claim_under_its_graph_invocation(tmp_path, monkeypatch):
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import StateGraph
+
+    from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.config.app_config import AppConfig
+    from deerflow.runtime.runs import RunContext, RunManager, run_agent
+    from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    manager = RunManager(store=MemoryRunStore())
+    record = await manager.create("thread", user_id=USER_ID)
+    inputs = RunInputs(manager.input_store, record.run_id, USER_ID)
+    await inputs.submit("update", "Add references", "steer")
+    saver = InMemorySaver()
+    graph = StateGraph(ThreadState, context_schema=dict).add_node("deliver", RunInputAdmissionMiddleware().abefore_model).set_entry_point("deliver").compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "thread"}}
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    ctx = RunContext(checkpointer=saver, agent_runs=object(), app_config=app_config)
+    await run_agent(MemoryStreamBridge(), manager, record, ctx=ctx, agent_factory=lambda config: graph, graph_input={"messages": [HumanMessage("Write a report")]}, config=config, stream_modes=["values"])
+    state = await inputs.read()
+    assert state["items"][0]["status"] == "applied"
+    saved = [c async for c in saver.alist(config, filter={"deerflow_graph_invocation_id": state["steer_invocations"]["update"]}, limit=1)]
+    assert saved[0].checkpoint["channel_values"]["applied_run_inputs"] == {"run_id": record.run_id, "ids": ["update"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "legacy_poll", "late_pause", "deleted"])
+async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(input_backend, monkeypatch, scenario):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import StateGraph
+
+    from app.gateway import run_inputs
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.manager import ORPHAN_RECOVERY_STOP_REASON, RunManager
+
+    saver = InMemorySaver()
+    manager = RunManager(store=input_backend)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(run_manager=manager, checkpointer=saver)), state=SimpleNamespace())
+    monkeypatch.setattr(run_inputs, "get_current_user", AsyncMock(return_value=USER_ID))
+    monkeypatch.setattr(run_inputs, "get_agent_runs", lambda _: object())
+    create = AsyncMock()
+    monkeypatch.setattr(thread_runs, "create_run", create)
+
+    async def deliver(run_id, input_id):
+        await input_backend.put(run_id, thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker")
+        inputs = RunInputs(input_backend, run_id, USER_ID, "worker")
+        await inputs.submit(input_id, "Add a summary", "steer")
+        control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=saver)
+        invocation = f"graph-{run_id}"
+        if not scenario.startswith("legacy"):
+            control.invocation_id = invocation
+        graph = StateGraph(ThreadState).add_node("deliver", control.deliver).set_entry_point("deliver").compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": "thread"}, "metadata": {"deerflow_graph_invocation_id": invocation}}
+        await graph.ainvoke({"messages": []}, config, durability="sync")
+        accessor = CheckpointStateAccessor.bind(graph, saver)
+        monkeypatch.setattr("app.gateway.services.build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {"configurable": {"thread_id": "thread", "checkpoint_ns": ""}})))
+        return control
+
+    control = await deliver("run", "written")
+    # The second delivery was claimed, but its update never reached the saver.
+    await control.inputs.submit("lost", "Add references", "steer")
+    await control.deliver({})
+    assert len(await manager.reconcile_orphaned_inflight_runs(error="restart", stop_reason=ORPHAN_RECOVERY_STOP_REASON)) == 1
+    if scenario != "legacy":
+        later = await deliver("later", "lost")
+        await later.confirm_checkpoint()
+
+    async def statuses():
+        result = await run_inputs.list_thread_inputs("thread", request)
+        return {x["id"]: x["status"] for x in result["items"] if x["target_run_id"] == "run"}
+
+    async def retry(input_id):
+        with pytest.raises(run_inputs.HTTPException) as error:
+            await run_inputs.change_run_input("thread", "run", input_id, request, retry=True)
+        assert error.value.status_code == 409
+        create.assert_not_awaited()
+
+    if scenario == "legacy_poll":
+        # A later Run owns the head, so neither legacy claim can be settled.
+        clock = Mock(return_value=100.0)
+        monkeypatch.setattr(run_inputs, "monotonic", clock)
+        reads = Mock(wraps=saver.alist)
+        monkeypatch.setattr(saver, "alist", reads)
+        for _ in range(5):
+            assert await statuses() == {"written": "applying", "lost": "applying"}
+            clock.return_value += 5
+        assert reads.call_count == 1
+        await retry("written")
+        assert reads.call_count == 2
+        clock.return_value = 130.0
+        await statuses()
+        assert reads.call_count == 3
+        return
+    if scenario == "late_pause":
+        await control.inputs.pause()
+    if scenario == "deleted":
+        original = saver.alist
+
+        async def delete_during_read(*args, **kwargs):
+            async for saved in original(*args, **kwargs):
+                await input_backend.delete("run", user_id=USER_ID)
+                yield saved
+
+        monkeypatch.setattr(saver, "alist", delete_during_read)
+        assert await statuses() == {}
+        assert await input_backend.get("run", user_id=USER_ID) is None
+        return
+    if scenario == "unavailable":
+        with monkeypatch.context() as patch:
+            failure = Mock(side_effect=OSError("offline"))
+            patch.setattr(saver, "alist", failure)
+            assert await statuses() == {"written": "applying", "lost": "applying"}
+            await retry("written")
+            assert failure.called
+    if scenario == "replay":
+        body = run_inputs.RunInputRequest(request_id="written", text="Add a summary", mode="steer")
+        receipt = await run_inputs.submit_run_input("thread", "run", body, request)
+        assert receipt["status"] == "applied" and "steer_invocations" not in receipt
+    if scenario == "direct":
+        await retry("written")
+    expected = {"written": "applied", "lost": "applying" if scenario == "legacy" else "not_applied"}
+    assert await statuses() == expected
+    await retry("written")
+    assert {x["id"]: x["status"] for x in (await control.inputs.read())["items"]} == expected
+    if scenario == "legacy":
+        await retry("lost")
+    else:
+        assert (await control.inputs.claim("lost", retry=True))["status"] == "dispatching"
 
 
 @pytest.mark.asyncio
@@ -312,11 +454,116 @@ async def test_dispatch_and_remove_serialize_and_recovery_retains_the_same_key(i
 
 
 @pytest.mark.asyncio
-async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(input_store):
+async def test_only_the_last_definite_dispatch_rejection_reopens_an_input(input_backend):
+    from app.gateway.run_inputs import _input_receipt
+
+    await input_backend.put("run", thread_id="thread", user_id=USER_ID, status="running")
+    inputs = RunInputs(input_backend, "run", USER_ID)
+    for key in ("remove", "retry", "bound"):
+        await inputs.submit(key, "Follow up", "queue")
+    await input_backend.update_status("run", "success")
+
+    # The first rejection cannot resolve the other caller's admission.
+    claimed = await inputs.claim("remove")
+    assert "dispatch_claims" not in _input_receipt(claimed, "run")
+    await inputs.claim("remove", retry=True)
+    await inputs.reject_dispatch("remove", attempt=0)
+    with pytest.raises(InputConflict):
+        await inputs.cancel("remove")
+    await inputs.reject_dispatch("remove", attempt=0)
+    assert (await inputs.cancel("remove"))["status"] == "cancelled"
+
+    await inputs.claim("retry")
+    await inputs.reject_dispatch("retry", attempt=0)
+    assert (await inputs.read())["items"][1]["status"] == "not_applied"
+    assert (await inputs.claim("retry", retry=True)).get("attachment_attempt", 0) == 0
+
+    await inputs.claim("bound")
+    await inputs.claim("bound", retry=True)
+    await inputs.dispatched("bound", "next-run")
+    await inputs.reject_dispatch("bound", attempt=0)
+    assert (await inputs.claim("bound", retry=True))["run_id"] == "next-run"
+
+
+@pytest.mark.asyncio
+async def test_rejected_retry_does_not_release_an_attachment_being_published(input_backend):
+    await input_backend.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker")
+    inputs = RunInputs(input_backend, "run", USER_ID, "worker")
+    await inputs.reopen()
+    await inputs.submit("q", "Read this", "queue", attachment_stage={"id": "a" * 32, "files": []})
+    await input_backend.update_status("run", "success")
+    await inputs.claim("q")
+    await inputs.begin_attachment_publication("q", "child", attempt=0)
+    await inputs.reject_dispatch("q", attempt=0)
+    with pytest.raises(InputConflict):
+        await inputs.cancel("q")
+    await inputs.publication_succeeded("q", "child", attempt=0)
+    await inputs.reject_dispatch("q", attempt=0)
+    with pytest.raises(InputConflict):
+        await inputs.cancel("q")
+
+
+@pytest.mark.asyncio
+@pytest.mark.live
+async def test_live_rejected_queued_inputs_can_be_removed_after_approval():
+    """Use a dedicated Gateway with ls in always_ask_tools and modes ask/auto."""
+    from uuid import uuid4
+
+    import httpx
+
+    url = os.getenv("DEER_FLOW_LIVE_GATEWAY_URL")
+    if os.getenv("CI") or os.getenv("DEER_FLOW_RUN_LIVE_TESTS") != "1" or not url:
+        pytest.skip("Requires an opt-in live Gateway with tool approval enabled")
+    csrf = os.environ["DEER_FLOW_LIVE_CSRF_TOKEN"]
+    cookies = {"access_token": os.environ["DEER_FLOW_LIVE_SESSION_COOKIE"], "csrf_token": csrf}
+    async with httpx.AsyncClient(base_url=url, cookies=cookies, headers={"X-CSRF-Token": csrf}, timeout=90) as client:
+        tid = (await client.post("/api/threads", json={})).raise_for_status().json()["thread_id"]
+        thread = f"/api/threads/{tid}"
+        prompt = "Use ls once on /mnt/user-data/workspace. If denied, reply DECLINED and stop. No other tools."
+        body = {"assistant_id": "lead_agent", "input": {"messages": [{"role": "user", "content": prompt}]}, "context": {"tool_approval_mode": "ask"}}
+        rid = (await client.post(f"{thread}/runs", json=body)).raise_for_status().json()["run_id"]
+        run = f"{thread}/runs/{rid}"
+        async with asyncio.timeout(90):
+            while (await client.get(f"{thread}/inputs")).raise_for_status().json()["active_run_id"] != rid:
+                await asyncio.sleep(0.05)
+            contexts = {"paused": {"tool_approval_mode": "ask"}, "mode": {"tool_approval_mode": "full"}, "model": {"model_name": f"removed-{uuid4().hex}"}}
+            for key, context in contexts.items():
+                data = {"request_id": key, "mode": "queue", "text": "Follow up", "context": context}
+                (await client.post(f"{run}/inputs", json=data)).raise_for_status()
+            while (status := (await client.get(run)).raise_for_status().json()["status"]) in ("pending", "running"):
+                await asyncio.sleep(0.1)
+        assert status == "waiting_for_input"
+        paused = await client.post(f"{run}/inputs/paused/retry")
+        assert (paused.status_code, paused.json()["detail"]["code"]) == (409, "approval_pending")
+        interrupts = (await client.get(thread)).raise_for_status().json()["interrupts"]
+        decisions = [{"option_id": "reject", "tool_call_id": a["tool_call_id"], "request_id": a["request_id"]} for group in interrupts.values() for item in group for a in item["value"]["actions"]]
+        resume = {"assistant_id": "lead_agent", "command": {"resume": {"responses": decisions}}}
+        (await client.post(f"{thread}/runs/wait", json=resume)).raise_for_status()
+        invalid = await client.post(f"{run}/inputs/mode/retry")
+        assert (invalid.status_code, invalid.json()["detail"]["code"]) == (422, "invalid_approval_mode")
+        missing = await client.post(f"{run}/inputs/model/retry")
+        assert missing.status_code == 400
+        items = (await client.get(f"{thread}/inputs")).raise_for_status().json()["items"]
+        assert {i["id"]: i["status"] for i in items} == dict.fromkeys(contexts, "not_applied")
+        for item in items:
+            assert not item.get("run_id") and "dispatch_claims" not in item
+            assert (await client.delete(f"{run}/inputs/{item['id']}")).raise_for_status().json()["removed"]
+
+
+@pytest.mark.asyncio
+async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(run_lease_clock, input_store):
     inputs = RunInputs(input_store, "run", USER_ID, "worker")
     await inputs.reopen()
     await inputs.submit("q", "Read this attachment", "queue", attachment_stage={"id": "a" * 32, "files": []})
+    await inputs.submit("cancel", "Remove this request", "queue")
+    run_lease_clock.current += timedelta(seconds=35)
     await input_store.update_status("run", "success")
+    finished_at = run_lease_clock.current.isoformat()
+    completed = await input_store.get("run", user_id=USER_ID)
+    assert completed["updated_at"] == finished_at
+    assert run_lease_clock.current - datetime.fromisoformat(completed["created_at"]) == timedelta(seconds=35)
+    run_lease_clock.current += timedelta(hours=2)
+    assert (await inputs.cancel("cancel"))["status"] == "cancelled"
     await inputs.claim("q")
 
     await inputs.publication_failed("q", "failed-run", attempt=0)
@@ -346,6 +593,7 @@ async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(in
     retry = await inputs.claim("q", retry=True)
     assert retry["run_id"] == "next-run"
     assert retry["attachment_stage"]["published"] is True
+    assert (await input_store.get("run", user_id=USER_ID))["updated_at"] == finished_at
 
 
 @pytest.mark.asyncio
@@ -377,7 +625,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
         return SimpleNamespace(run_id=run_id, status="success", stop_reason=None)
 
     with caplog.at_level("INFO", logger="app.gateway.run_inputs"):
-        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread")
+        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=AsyncMock(return_value=False))
 
     assert dispatched == ["B", "D"]
     expected_logs = [] if cancel_at == "before_snapshot" else ["Skipping cancelled queued input C for Run run"]
@@ -391,7 +639,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["conflict", "permission", "uncertain_admission", "wait", "cancelled_wait"])
+@pytest.mark.parametrize("failure", ["checkpoint_read", "conflict", "permission", "uncertain_admission", "wait", "cancelled_wait"])
 async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancellation(input_store, failure):
     from deerflow_extension_api.agent_runs import AgentRunError
 
@@ -422,8 +670,13 @@ async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancell
             raise InputCancelled("Cancellation was reported while waiting, not claiming")
         raise RuntimeError("Cannot read child Run status")
 
-    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread")
+    awaiting_reply = AsyncMock(side_effect=OSError("Checkpoint unavailable")) if failure == "checkpoint_read" else AsyncMock(return_value=False)
+    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=awaiting_reply)
 
+    if failure == "checkpoint_read":
+        assert attempted == []
+        assert [item["status"] for item in (await inputs.read())["items"]] == ["not_applied"] * 3
+        return
     assert attempted == ["B"]
     state = await inputs.read()
     assert state["items"][2]["status"] == "pending"

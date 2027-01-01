@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 
 from fastapi import Request
@@ -19,7 +20,7 @@ from deerflow.persistence.thread_meta import THREAD_PROJECT_METADATA_KEY
 from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_VERSIONS, RuleEvidence, ordinary_project_facts, resolve_version, rule_candidates, thread_version
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.utils.assembly_io import run_assembly
-from deerflow.utils.messages import message_to_text
+from deerflow.utils.messages import message_to_text, strip_injected_user_message_id_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ class ProjectRuleSources:
         self.user_id = user_id
         self._threads: dict[str, str | None] = {}
         self._messages: dict[tuple[str, int], str | None] = {}
+        self._message_ids: dict[tuple[str, int], str | None] = {}
 
     async def version(self, thread_id: str) -> str | None:
         if thread_id not in self._threads:
@@ -57,6 +59,7 @@ class ProjectRuleSources:
                 if rows and isinstance(body := rows[0].get("content"), dict):
                     if body.get("type") == "human" and not (body.get("additional_kwargs") or {}).get("hide_from_ui"):
                         content = message_to_text(body)
+                        self._message_ids[key] = message_identity(body)
             self._messages[key] = content
         return self._messages[key]
 
@@ -83,6 +86,31 @@ class ProjectRuleSources:
         offset = reference["offset"]
         quote = content[offset : offset + reference["length"]]
         return quote if hashlib.sha256(quote.encode()).hexdigest() == reference["digest"] else None
+
+    async def proposal_sequences(self, proposals: dict[str, dict]) -> dict[str, int]:
+        """Locate each thread's candidate IDs in one pass for the memory page."""
+        by_thread = defaultdict(dict)
+        for key, proposal in proposals.items():
+            by_thread[proposal["source_thread_id"]][key] = proposal
+        positions = {}
+        for thread, group in by_thread.items():
+            try:
+                version = await self.version(thread)
+                identities = {key: message_identity({"type": "human", "id": p["source_message_id"]}) for key, p in group.items() if version and p["source_thread_version"] == version}
+                if identities:
+                    seqs = await get_run_event_store(self.request).get_message_seqs(thread, list(identities.values()), user_id=self.user_id)
+                    positions.update({key: seqs[identity] for key, identity in identities.items() if identity in seqs})
+            except Exception as exc:
+                logger.warning("Could not locate project rule proposal sources (%s)", type(exc).__name__)
+        return positions
+
+    async def bind_proposal(self, proposal: dict, seq: int) -> RuleEvidence | None:
+        thread = proposal["source_thread_id"]
+        if await self.version(thread) == proposal["source_thread_version"]:
+            ref = await self.bind(thread, seq, proposal["source_quote"])
+            if ref and self._message_ids.get((thread, seq)) == message_identity({"type": "human", "id": proposal["source_message_id"]}):
+                return ref
+        return None
 
     async def clarification_history(self, thread_id: str, anchor: BaseMessage | Mapping) -> AsyncIterator[tuple[str, dict]]:
         """Read backward starting at a selected checkpoint's last matched card or reply."""
@@ -144,6 +172,7 @@ async def pin_project_rules(
     *,
     checkpoint_query: Callable[[ProjectRuleSources], Awaitable[list[str]]] | None = None,
     scheduled_owner: User | None = None,
+    owner_input: bool = False,
 ) -> None:
     """Pin two resolved candidates and exclude the version archive from run context."""
     memory = snapshot.get("memory") or {}
@@ -165,8 +194,11 @@ async def pin_project_rules(
         elif not can_read_rule_sources(request, user_id):
             return
 
+        current = latest_genuine_user_message(messages)
+        if owner_input and current is not None and current.id and not current.additional_kwargs.get("hide_from_ui"):
+            snapshot["source_message_ids"] = [strip_injected_user_message_id_suffix(current.id)]
         sources = ProjectRuleSources(request, snapshot["project_id"], user_id)
-        query = await checkpoint_query(sources) if checkpoint_query is not None else message_to_text(latest_genuine_user_message(messages))
+        query = await checkpoint_query(sources) if checkpoint_query is not None else message_to_text(current)
         if not query:
             return
 

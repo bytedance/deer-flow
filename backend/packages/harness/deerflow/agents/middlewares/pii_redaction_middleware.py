@@ -202,21 +202,30 @@ def _iter_email_matches(text: str) -> Iterator[re.Match[str]]:
             pos = glued.end()
 
 
+# ASCII lookarounds instead of Unicode \b for the same CJK reason as the
+# digit-anchored patterns below: a key glued to Chinese/Japanese/Korean text
+# ("密钥是sk-…") has no \b at either end and would leak unredacted. The
+# lookarounds exclude "-" so a hyphenated suffix ("ghp_…-suffix") cannot
+# shield the key part from redaction.
 _API_KEY_PATTERN = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     r"sk-[A-Za-z0-9_-]{20,}"  # OpenAI-style
     r"|AKIA[0-9A-Z]{16}"  # AWS access key id
     r"|gh[pousr]_[A-Za-z0-9]{30,}"  # GitHub token
     r"|github_pat_[A-Za-z0-9_]{20,}"  # GitHub fine-grained token
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"  # Slack token
     r"|AIza[0-9A-Za-z_-]{35}"  # Google API key
-    r")\b"
+    r")(?![A-Za-z0-9_])"
 )
 
 # Digit-anchored patterns use digit-aware lookarounds instead of Unicode \b:
 # CJK characters are word characters, so \b fails between a Chinese label and
 # the identifier and the match is lost entirely ("身份证110105…").
-_CREDIT_CARD_PATTERN = re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{1,7}(?!\d)|(?<!\d)\d{13,19}(?!\d)")
+_CREDIT_CARD_PATTERN = re.compile(
+    r"(?<!\d)(?:\d{4}[ -]){3}\d{1,7}(?!\d)"  # 4-4-4-4 groups (Visa, Mastercard, Discover)
+    r"|(?<!\d)\d{4}[ -]\d{6}[ -]\d{4,5}(?!\d)"  # 4-6-5 (American Express) and 4-6-4 (Diners Club)
+    r"|(?<!\d)\d{13,19}(?!\d)"  # no separators
+)
 
 _PHONE_PATTERN = re.compile(
     r"(?<!\d)\+\d{1,3}(?:[ \-]?\d{1,4}){3,6}(?!\d)"  # international +CC form; single-char separators so a candidate cannot run across a newline
@@ -259,6 +268,13 @@ def redact_text(text: str | None, config: PiiRedactionConfig | None) -> str | No
     if config is None or not config.enabled or not isinstance(text, str) or not text:
         return text
     return _make_redactor(config).redact(text)
+
+
+def redact_content(content: object, config: PiiRedactionConfig | None) -> object:
+    """Project persisted content under the current policy without changing state."""
+    if config is None or not config.enabled:
+        return content
+    return _redact_content(content, _make_redactor(config))[0]
 
 
 def redact_texts(texts: Sequence[str], config: PiiRedactionConfig | None) -> list[str]:
@@ -611,6 +627,7 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
             content,
             message.artifact,
             redactor.redact,
+            original_content=message.content,
         )
         if not changed and not artifact_changed:
             return message

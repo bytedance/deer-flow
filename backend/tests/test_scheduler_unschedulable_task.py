@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import update
+from sqlalchemy import literal, update
 
 from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_update
 from app.scheduler.service import ScheduledTaskService
@@ -61,10 +61,10 @@ async def _create_task(tasks, task_id, *, next_run_at, context_mode="reuse_threa
     )
 
 
-async def _break_timezone(factory, task_id):
-    """Simulate a zone the tz database dropped after the task was admitted."""
+async def _break_timezone(factory, task_id, timezone_name: str | bytes = UNKNOWN_ZONE):
+    """Simulate an unusable timezone in an existing task."""
     async with factory() as session:
-        await session.execute(update(ScheduledTaskRow).where(ScheduledTaskRow.id == task_id).values(timezone=UNKNOWN_ZONE))
+        await session.execute(update(ScheduledTaskRow).where(ScheduledTaskRow.id == task_id).values(timezone=timezone_name))
         await session.commit()
 
 
@@ -94,8 +94,53 @@ async def _assert_paused(tasks, task_id):
     assert task["last_error"] == UNSCHEDULABLE_ERROR
 
 
+@pytest.mark.parametrize(
+    ("cron", "poll_seconds", "start_seconds", "next_seconds"),
+    [
+        pytest.param("* * * * *", 59, 61, 120, id="crosses-minute"),
+        pytest.param("* * * * *", 0, -1, 60, id="clock-behind-every-minute"),
+        pytest.param("30 9,17 * * *", 0, -1, 8 * 3600, id="clock-behind-twice-daily"),
+    ],
+)
+async def test_late_gateway_response_preserves_the_recovered_cron_slot(repos, set_launch_db_time, monkeypatch, cron, poll_seconds, start_seconds, next_seconds):
+    tasks, runs, run_store, _ = repos
+    due = datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
+    await _create_task(tasks, "report", next_run_at=due, schedule_type="cron", schedule_spec={"cron": cron})
+    poll = due + timedelta(seconds=poll_seconds)
+    set_launch_db_time(poll)
+    recovered = []
+
+    async def slow_launch(**kwargs):
+        # The stored start can cross the next minute or lag the slot already admitted.
+        started = due + timedelta(seconds=start_seconds)
+        monkeypatch.setattr(run_store, "_live_lease_predicate", lambda session, lease: lease > literal(started))
+        await run_store.create_thread_operation_atomic(
+            "late",
+            thread_id=kwargs["thread_id"],
+            user_id="user-1",
+            owner_worker_id="gateway",
+            metadata=kwargs["metadata"],
+            scheduled_launch_claim=kwargs["scheduled_launch_claim"],
+            created_at=started.isoformat(),
+            lease_expires_at=(started + timedelta(minutes=5)).isoformat(),
+        )
+        now = poll + timedelta(seconds=6)
+        set_launch_db_time(now)
+        await runs.recover_expired_launch_claims(error="lease expired", now=now)
+        task = await tasks.get("report", user_id="user-1")
+        recovered.append(datetime.fromisoformat(task["next_run_at"]))
+        return {"run_id": "late", "thread_id": kwargs["thread_id"]}
+
+    service = ScheduledTaskService(task_repo=tasks, task_run_repo=runs, launch_run=slow_launch, poll_interval_seconds=5, lease_seconds=5, max_concurrent_runs=1, own_stop_available=False)
+    await service.run_once(now=poll)
+    assert recovered == [due + timedelta(seconds=next_seconds)]
+    task = await tasks.get("report", user_id="user-1")
+    assert task["run_count"] == 1
+    assert datetime.fromisoformat(task["next_run_at"]) == recovered[0]
+
+
 @pytest.mark.parametrize("context_mode", ["reuse_thread", "fresh_thread_per_run"])
-async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(repos, context_mode):
+async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(repos, context_mode, set_launch_db_time):
     tasks, runs, run_store, factory = repos
     now = datetime.now(UTC)
     await _create_task(tasks, "broken", next_run_at=now - timedelta(seconds=30), context_mode=context_mode)
@@ -107,13 +152,41 @@ async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(r
 
     # Past the 120 s launch lease, so lease recovery sees every claim.
     for poll in range(8):
-        await service.run_once(now=now + timedelta(seconds=70 * poll))
+        poll_time = now + timedelta(seconds=70 * poll)
+        set_launch_db_time(poll_time)
+        await service.run_once(now=poll_time)
 
     assert launched.count("broken") == (1 if context_mode == "reuse_thread" else 0)
     assert launched.count("healthy") == 1
     assert launched.count("later") == 1
     await _assert_paused(tasks, "broken")
     assert (await tasks.get("healthy", user_id="user-1"))["status"] == "enabled"
+
+
+async def test_manual_fresh_thread_trial_reports_an_unusable_stored_timezone(repos):
+    tasks, runs, run_store, factory = repos
+    now = datetime.now(UTC)
+    await _create_task(tasks, "broken", next_run_at=now + timedelta(minutes=5), context_mode="fresh_thread_per_run")
+    await _break_timezone(factory, "broken", b"UTC")
+    task = await tasks.get("broken", user_id="user-1")
+    assert task is not None
+    launched: list[str] = []
+    service = _service(tasks, runs, _gateway_launcher(run_store, launched))
+
+    result = await service.dispatch_task(task, now=now, trigger="manual")
+
+    expected_error = "Unknown timezone: b'UTC'"
+    assert result["outcome"] == "failed"
+    assert result["error"] == expected_error
+    assert not launched
+    [occurrence] = await runs.list_by_task("broken")
+    assert occurrence["status"] == "failed"
+    assert occurrence["error"] == expected_error
+    updated = await tasks.get("broken", user_id="user-1")
+    assert updated is not None
+    assert updated["last_error"] == expected_error
+    assert updated["status"] == "enabled"
+    assert updated["next_run_at"] == task["next_run_at"]
 
 
 async def _launching_occurrence(tasks, runs, factory, *, now, run_status=None, run_store=None):
@@ -126,12 +199,14 @@ async def _launching_occurrence(tasks, runs, factory, *, now, run_status=None, r
 
 
 @pytest.mark.parametrize("run_status", ["running", "success"])
-async def test_lease_recovery_pauses_an_unschedulable_task_instead_of_raising(repos, run_status):
+async def test_lease_recovery_pauses_an_unschedulable_task_instead_of_raising(repos, run_status, set_launch_db_time):
     """``running`` repairs the launch; ``success`` finalizes the occurrence."""
     tasks, runs, run_store, factory = repos
     now = datetime.now(UTC)
+    set_launch_db_time(now)
     await _launching_occurrence(tasks, runs, factory, now=now, run_status=run_status, run_store=run_store)
 
+    set_launch_db_time(now + timedelta(seconds=6))
     assert await runs.recover_expired_launch_claims(error="expired", now=now + timedelta(seconds=6)) == 1
 
     await _assert_paused(tasks, "broken")

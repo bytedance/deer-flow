@@ -60,6 +60,7 @@ from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.model_response import is_empty_stop_response, last_ai_message
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.config.token_budget_config import TokenBudgetConfig
+from deerflow.utils.messages import BUDGET_WARNING_MESSAGE_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +217,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
             self._cumulative_usage.setdefault(run_id, TokenUsage())
 
             for msg in messages:
-                if isinstance(msg, AIMessage) and msg.id and hasattr(msg, "usage_metadata"):
+                if isinstance(msg, AIMessage) and isinstance(msg.id, str) and hasattr(msg, "usage_metadata"):
                     usage = msg.usage_metadata or {}
                     input_tokens = usage.get("input_tokens", 0)
                     output_tokens = usage.get("output_tokens", 0)
@@ -317,12 +318,12 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
                 usage_accum.input += pending.input_tokens
                 usage_accum.output += pending.output_tokens
                 usage_accum.total += pending.input_tokens + pending.output_tokens
-                seen_key = current.id or pending.message_id
-                if seen_key:
+                seen_key = current.id if isinstance(current.id, str) else pending.message_id
+                if isinstance(seen_key, str):
                     seen[seen_key] = (pending.input_tokens, pending.output_tokens)
 
             for msg in messages:
-                if isinstance(msg, AIMessage) and msg.id and hasattr(msg, "usage_metadata"):
+                if isinstance(msg, AIMessage) and isinstance(msg.id, str) and hasattr(msg, "usage_metadata"):
                     usage = msg.usage_metadata or {}
 
                     input_tokens = usage.get("input_tokens", 0)
@@ -428,7 +429,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
             return request
 
         merged_text = "\n\n".join(warnings)
-        warning_msg = HumanMessage(content=merged_text, name="budget_warning")
+        warning_msg = HumanMessage(content=merged_text, name=BUDGET_WARNING_MESSAGE_NAME)
 
         messages = getattr(request, "messages", [])
         new_messages = list(messages) + [warning_msg]
@@ -488,7 +489,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
         """
         if message is pending.message:
             return True
-        pending_id = pending.message_id or (pending.message.id if pending.message is not None else None)
+        pending_id = pending.message_id if isinstance(pending.message_id, str) else (pending.message.id if pending.message is not None and isinstance(pending.message.id, str) else None)
         if pending_id is not None and message.id == pending_id:
             return True
         return False

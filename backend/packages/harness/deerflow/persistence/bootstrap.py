@@ -91,7 +91,7 @@ import logging
 import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
@@ -101,7 +101,12 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from deerflow.persistence.postgres_url import with_asyncpg_options
 from deerflow.utils.file_io import await_drained
+
+if TYPE_CHECKING:
+    # ``deerflow.config`` imports the extension loader, which imports this package.
+    from deerflow.config.database_config import SqliteSynchronous
 
 logger = logging.getLogger(__name__)
 
@@ -299,21 +304,14 @@ def _escape_url_for_alembic(url: str) -> str:
 def _alembic_safe_url(engine: AsyncEngine) -> str:
     """Render *engine*'s URL in a form alembic ``set_main_option`` accepts.
 
-    Two pitfalls handled:
-
-    1. ``str(engine.url)`` (and ``URL.render_as_string()`` without args) masks
-       the password as ``***`` -- so alembic's stamp/upgrade would open its own
-       connection with garbage credentials and fail at runtime, even though
-       the live engine connects fine. Fix: ``render_as_string(hide_password=False)``.
-    2. ConfigParser interpolation on ``%`` -- delegated to
-       ``_escape_url_for_alembic`` so the rule is shared with the autogen
-       script.
+    Pass the URL object to preserve the password and encode spaces as ``%20``
+    before ConfigParser escaping. SQLAlchemy's default query rendering uses
+    ``+`` for spaces, which the libpq option parser reads literally.
     """
-    rendered = engine.url.render_as_string(hide_password=False)
-    return _escape_url_for_alembic(rendered)
+    return _escape_url_for_alembic(with_asyncpg_options(engine.url))
 
 
-def _get_alembic_config(engine: AsyncEngine, *, postgres_schema: str = "") -> AlembicConfig:
+def _get_alembic_config(engine: AsyncEngine, *, postgres_schema: str = "", sqlite_synchronous: SqliteSynchronous | None = None) -> AlembicConfig:
     """Build an in-process alembic config pointing at our migrations dir.
 
     Avoids reading ``alembic.ini`` from disk so the production runtime doesn't
@@ -326,12 +324,17 @@ def _get_alembic_config(engine: AsyncEngine, *, postgres_schema: str = "") -> Al
     alembic's own engine -- built from the bare URL -- would create
     ``alembic_version`` and all migration DDL in the default (``public``)
     schema while the app tables land in the custom schema.
+
+    *sqlite_synchronous* is forwarded the same way, because ``synchronous`` is
+    per connection and alembic opens its own.
     """
     cfg = AlembicConfig()
     cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
     cfg.set_main_option("sqlalchemy.url", _alembic_safe_url(engine))
     if postgres_schema:
         cfg.set_main_option("deerflow_pg_schema", postgres_schema)
+    if sqlite_synchronous:
+        cfg.set_main_option("deerflow_sqlite_synchronous", sqlite_synchronous)
     return cfg
 
 
@@ -631,7 +634,7 @@ def _bootstrap_lock(engine: AsyncEngine, *, backend: str):
 # ---------------------------------------------------------------------------
 
 
-async def bootstrap_schema(engine: AsyncEngine, *, backend: str, postgres_schema: str = "") -> None:
+async def bootstrap_schema(engine: AsyncEngine, *, backend: str, postgres_schema: str = "", sqlite_synchronous: SqliteSynchronous | None = None) -> None:
     """Bring the DB schema to head.
 
     Postgres calls are serialised across processes with an advisory lock.
@@ -647,9 +650,16 @@ async def bootstrap_schema(engine: AsyncEngine, *, backend: str, postgres_schema
     alembic-spawned engine pins its ``search_path`` to that schema. The target
     schema must already exist (``init_engine`` issues ``CREATE SCHEMA`` before
     calling this). Ignored for non-postgres backends.
+
+    *sqlite_synchronous* sets the commit durability of the migration connections.
+    Ignored for non-sqlite backends.
     """
     head, known_revisions = await asyncio.to_thread(_get_revision_metadata)
-    cfg = _get_alembic_config(engine, postgres_schema=postgres_schema if backend == "postgres" else "")
+    cfg = _get_alembic_config(
+        engine,
+        postgres_schema=postgres_schema if backend == "postgres" else "",
+        sqlite_synchronous=sqlite_synchronous if backend == "sqlite" else None,
+    )
 
     async with _bootstrap_lock(engine, backend=backend):
         async with engine.connect() as conn:

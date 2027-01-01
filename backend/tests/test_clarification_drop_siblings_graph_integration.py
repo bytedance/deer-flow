@@ -17,6 +17,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
+from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+from deerflow.runtime.runs.worker import _extract_llm_error_fallback_message
 from deerflow.tools.builtins.clarification_tool import ask_clarification_tool
 
 _BASH_INVOCATIONS: list[str] = []
@@ -127,7 +130,7 @@ def test_mixed_clarification_batch_does_not_execute_siblings_or_loop():
     agent = create_agent(
         model=model,
         tools=[ask_clarification_tool, bash],
-        middleware=[ClarificationMiddleware()],
+        middleware=[DanglingToolCallMiddleware(), TerminalResponseMiddleware(), ClarificationMiddleware()],
     )
 
     result = agent.invoke(
@@ -147,6 +150,8 @@ def test_mixed_clarification_batch_does_not_execute_siblings_or_loop():
     tool_messages = [message for message in result["messages"] if isinstance(message, ToolMessage)]
     assert [message.name for message in tool_messages] == ["ask_clarification"]
     assert tool_messages[0].tool_call_id == "call_clarify_1"
+    assert tool_messages[0].artifact["human_input"]
+    assert _extract_llm_error_fallback_message(result) is None
 
 
 def test_mixed_invalid_clarification_batch_does_not_execute_siblings_or_loop():
@@ -163,7 +168,7 @@ def test_mixed_invalid_clarification_batch_does_not_execute_siblings_or_loop():
     agent = create_agent(
         model=model,
         tools=[ask_clarification_tool, bash],
-        middleware=[ClarificationMiddleware()],
+        middleware=[DanglingToolCallMiddleware(), TerminalResponseMiddleware(), ClarificationMiddleware()],
     )
 
     result = agent.invoke(
@@ -184,3 +189,5 @@ def test_mixed_invalid_clarification_batch_does_not_execute_siblings_or_loop():
 
     tool_messages = [message for message in result["messages"] if isinstance(message, ToolMessage)]
     assert tool_messages == []
+    assert patched.content
+    assert _extract_llm_error_fallback_message(result) == patched.content

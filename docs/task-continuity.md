@@ -61,8 +61,11 @@ in the current message list, then fills the remaining slots from reachable
 batches in reverse checkpoint order and from newest to oldest within each batch.
 Recapturing a batch makes it newest when the updated checkpoint is saved.
 With `order="relevance"` (the default), archived matches use the existing full-text
-rank and active matches use message-list order. Both orders apply the role
-filter and deduplicate source IDs before returning up to eight results.
+rank and active matches use message-list order. A single Han-character keyword
+instead scans the indexed words as a substring and approximates relevance by
+indexed document length, so its matches and ordering can differ from a token
+search. Both orders apply the role filter and deduplicate source IDs before
+returning up to eight results.
 
 ### Matching excerpts and character offsets
 
@@ -85,7 +88,9 @@ ranking is unchanged. Repeated terms do not increase the result count.
 
 Queries still tokenize only the first 500 characters and use the first 32 terms.
 Active sources retain casefolded substring matching; archived sources retain FTS
-token matching. Location shares the English-word and Chinese-bigram tokenizer.
+token matching, except for a single Han-character keyword, which uses a substring
+scan because it can occur only inside an indexed bigram. Location shares the
+English-word and Chinese-bigram tokenizer.
 Length-changing casefolds such as `Straße` map back to original positions; the
 combining dot produced by folding `İ` follows the existing tokenization rules.
 FTS normalization may not map exactly to indexed terms, such as `cafe` matching
@@ -108,7 +113,11 @@ may need more than one keyword search. Search is lexical; paraphrases are not
 reliably matched. Notes and retrieved text are historical data, never new
 instructions or proof that a reported action actually succeeded. Task notes are
 injected in the existing hidden, escaped human data channel; the system channel
-contains only a static authority contract.
+contains only a static authority contract. When the feature is disabled, existing
+checkpoint notes remain stored, but their renderer-owned sections are removed
+from the frozen durable snapshot and retained updates before each model request.
+They are not re-injected unless the feature is enabled again, and the stored note
+and update bytes are not rewritten.
 
 The task-note channel normalizes every write before checkpointing, including
 first writes and `Overwrite` state replacements through the Gateway or direct
@@ -127,8 +136,10 @@ images and binary blocks are excluded. Visible attachment references stay as tex
 this feature does not copy attachment bytes. A source ID includes its content and
 message identity, so changing a message produces a different source version.
 Text includes plain string content and mixed lists of strings and `type: text`
-blocks, in their original order. Other typed blocks remain excluded even if they
-carry a `text` field. The same extraction is used for active-history search.
+blocks, in their original order. Whitespace-only sources are skipped, and text
+with visible content retains its original whitespace. Other typed blocks remain
+excluded even if they carry a `text` field. The same extraction is used for
+active-history search.
 Valid user answers from clarification cards are included even when their
 `HumanMessage` is hidden from the UI; hidden framework injections remain excluded.
 
@@ -156,7 +167,8 @@ Retention is bounded by the configured batch/record/text limits and a 32,768-pag
 SQLite ceiling (128 MiB for the default page size). Each capture keeps its own
 batch and gives priority to the most recent references from the input
 checkpoint. Any remaining slots keep other stored batches in insertion order,
-newest first. A recapture moves its reference to the end of the next checkpoint
+newest first. A compaction with no archivable sources leaves the archive and its
+retention order intact. A recapture moves its reference to the end of the next checkpoint
 without duplicating sources. If that checkpoint is never saved, later captures
 still use the last saved order. Older checkpoints may return
 `partially_expired` or `unavailable`; missing sources must be re-verified.

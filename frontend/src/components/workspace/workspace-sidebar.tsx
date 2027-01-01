@@ -8,6 +8,7 @@ import {
   SidebarRail,
   useSidebar,
 } from "@/components/ui/sidebar";
+import type { NavLayout } from "@/core/settings/nav-layout";
 import { useThreadActivity } from "@/core/threads/activity";
 
 import { WorkspaceChannelsList } from "./channels/workspace-channels-list";
@@ -24,8 +25,11 @@ import {
 } from "./workspace-sidebar-frame";
 
 export function WorkspaceSidebar({
+  initialNavLayout,
   ...props
-}: React.ComponentProps<typeof Sidebar>) {
+}: React.ComponentProps<typeof Sidebar> & {
+  initialNavLayout?: NavLayout;
+}) {
   // One activity poll per workspace (off unless the Gateway offers it): new
   // and changed server-created threads reach the thread lists without a
   // reload, and a read on another device clears their dots here.
@@ -33,13 +37,17 @@ export function WorkspaceSidebar({
   return (
     <ThreadDeleteDialogProvider>
       <WorkspaceSidebarFrame variant="sidebar" collapsible="icon" {...props}>
-        <WorkspaceSidebarContents />
+        <WorkspaceSidebarContents initialNavLayout={initialNavLayout} />
       </WorkspaceSidebarFrame>
     </ThreadDeleteDialogProvider>
   );
 }
 
-function WorkspaceSidebarContents() {
+function WorkspaceSidebarContents({
+  initialNavLayout,
+}: {
+  initialNavLayout?: NavLayout;
+}) {
   const isSidebarOpen = useWorkspaceSidebarExpanded();
   const { isMobile } = useSidebar();
   return (
@@ -47,8 +55,12 @@ function WorkspaceSidebarContents() {
       <SidebarHeader className="py-0">
         <WorkspaceHeader />
       </SidebarHeader>
-      <SidebarContent>
-        <WorkspaceNavChatList />
+      {/* Allow vertical scrolling when the collapsed icon rail overflows on
+          short viewports (e.g. landscape phones), while keeping horizontal
+          overflow clipped and hiding the scrollbar track so icons keep their
+          full width inside the narrow rail. */}
+      <SidebarContent className="group-data-[collapsible=icon]:overflow-auto group-data-[collapsible=icon]:overflow-x-hidden group-data-[collapsible=icon]:overscroll-y-contain group-data-[collapsible=icon]:[scrollbar-width:none] group-data-[collapsible=icon]:[&::-webkit-scrollbar]:hidden">
+        <WorkspaceNavChatList initialNavLayout={initialNavLayout} />
         <PluginNavigation />
         <WorkspaceChannelsList />
         {isSidebarOpen && (

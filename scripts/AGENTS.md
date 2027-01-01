@@ -27,7 +27,8 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   `frontend/package.json` pin falls back to Corepack; without Corepack, the
   runner stops before running the mismatched pnpm.
 - **Shell filters stay compatible with GNU and BSD sed**, because macOS ships
-  the BSD tools. `sandbox-mode.sh` uses Bash and awk only.
+  the BSD tools. `sandbox-mode.sh` and `sandbox-image.sh` use Bash, sed and
+  awk only.
 - **Lookups that run before the environment exists use the standard library
   only.** Config detection, label checks and the dotenv helpers run before
   `uv sync`.
@@ -96,3 +97,17 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   findings to a diff.
 - **`detect-thread-boundaries --runtime-config` imports configured tools and
   models.** It does not call models or external services.
+
+## Website deployment
+
+- **`deploy_website.py` uses the standard library only.** The release job holds
+  the BytePlus key and installs nothing, so no dependency can read it. Project
+  code and `pnpm` run in the build job, which has no secrets.
+
+## Issue triage
+
+- **`score_issues.py` is an opt-in maintainer triage CLI.** Keep issue text in
+  the untrusted input message, retain evidence and failed entries in reports,
+  and exclude invalid assessments from label writes. See the
+  [triage guide](../docs/guide/issue-triage.md) for usage and validation
+  boundaries.

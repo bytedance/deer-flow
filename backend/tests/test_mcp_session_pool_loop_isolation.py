@@ -30,7 +30,7 @@ def loop_pool(monkeypatch):
             assert asyncio.current_task() is owner
             closed.append(session)
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
     for thread in threads:
         thread.start()
 
@@ -191,7 +191,7 @@ def test_cleanup_cancels_inflight_owners_on_both_loops(loop_pool, monkeypatch, o
             assert asyncio.current_task() is owner
             exited[index].set()
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
 
     async def start(index):
         return asyncio.create_task(pool.get_session("s", "u:t", {"index": index}))
@@ -233,10 +233,13 @@ def test_parallel_sync_wrappers_complete_real_stdio_calls(tmp_path):
         return result.content[0].text
 
     wrapper = make_sync_tool_wrapper(echo, "echo")
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        try:
             futures = [executor.submit(wrapper, text) for text in ("A", "B")]
             assert [future.result(timeout=30) for future in futures] == ["A", "B"]
-        assert not pool._entries and not pool._inflight
-    finally:
-        pool.close_all_sync()
+            assert not pool._entries and not pool._inflight
+        finally:
+            # Close owners before the executor joins its workers: a timed-out
+            # stdio call otherwise keeps a wrapper blocked and prevents this
+            # cleanup from ever running.
+            pool.close_all_sync()

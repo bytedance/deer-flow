@@ -11,6 +11,15 @@ DEFAULT_SKILLS_CONTAINER_PATH = "/mnt/skills"
 # one string so the wording cannot drift out of sync with the guard.
 WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[content elided: {chars} chars; this write_file call succeeded and the file was read or modified again afterwards, so the on-disk file is the current version; call read_file on its path to see it]"
 
+# Framework-owned placeholder the read-before-write gate substitutes for the
+# payload of a call it just blocked, in the model-bound request only. Same
+# imitation hazard as the tool-output placeholder above, and the same consequence
+# if the model copies it back: a real deliverable replaced by one line of
+# framework text (issue #8832). It lives here rather than beside the middleware
+# that renders it because the write tools must reject it too, and importing the
+# middleware from the sandbox package would be circular.
+READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE = "[payload elided: {chars} chars; this {tool_name} call was blocked by the read-before-write gate and nothing was written]"
+
 # Host-only per-run capability. Keep this dependency-free: the runtime worker
 # must not initialize the tool/subagent packages while importing this key.
 CONVERSATION_READER_CONTEXT_KEY = "__conversation_reader"
@@ -22,6 +31,13 @@ CONVERSATION_TOOL_NAME = "read_conversation"
 # worker receipts and Gateway archive downloads. Keep the tuple ordered for
 # stable receipt projections.
 DELIVERY_PRESENTATION_TOOL_NAMES = ("present_files", "present_shared_artifact")
+
+# Internal top-level RunnableConfig marker set by Gateway ``build_run_config``:
+# whether the caller supplied a valid explicit ``recursion_limit``. The run
+# worker pops it before invoking the graph and uses it to decide whether the
+# Lead Agent's turn-budget resolution may supply the run budget. Admission
+# always overwrites it, so a client copy cannot spoof it.
+RECURSION_LIMIT_EXPLICIT_CONFIG_KEY = "__deerflow_recursion_limit_explicit"
 
 # Hidden subdirectory (under a thread's outputs dir) that holds the browser
 # tools' per-step screenshots. These are transient live-progress frames, not
@@ -79,8 +95,19 @@ MCP_TASK_POLL_AFTER_MAX_SECONDS = 86_400
 # initialize deerflow.runtime just to validate storage constraints.
 RUN_EVENT_TYPE_MAX_LENGTH = 32
 RUN_EVENT_CATEGORY_MAX_LENGTH = 16
+# ``run_events.seq`` maps to a 32-bit INTEGER on PostgreSQL, so larger cursor
+# or reference values fail at the driver instead of returning an empty page.
+# Widen this together with the column if the sequence ever becomes BIGINT.
+MAX_EVENT_SEQ = 2**31 - 1
 
 # Workspace changes are produced below the runtime layer, so their persisted
 # event identity also lives here rather than in the runtime event catalog.
 WORKSPACE_CHANGES_EVENT_TYPE = "workspace_changes"
 WORKSPACE_CHANGES_EVENT_CATEGORY = "workspace"
+
+# Run-event store backend names. The core builds the built-ins itself; any
+# other name matching the pattern is an extension-provided store. Config
+# validation, the registry and the store factory share these so they cannot
+# drift.
+BUILTIN_RUN_EVENT_BACKENDS = ("memory", "db", "jsonl")
+RUN_EVENTS_BACKEND_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"

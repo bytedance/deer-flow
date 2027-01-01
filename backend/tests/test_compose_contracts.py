@@ -130,7 +130,7 @@ def test_gateway_trusts_the_bundled_nginx_service_by_default(variant: str):
     assert set(services["nginx"]["networks"]) & set(services["gateway"]["networks"])
 
 
-def _render(tmp_path: Path, variant: str, env_file: str | None) -> dict:
+def _render(tmp_path: Path, variant: str, env_file: str | None, *, overlay: str | None = None) -> dict:
     """Render the compose file the way deploy.sh calls it (``--env-file ../.env``)."""
     docker_dir = tmp_path / "docker"
     shutil.copytree(REPO_ROOT / "docker", docker_dir)
@@ -149,10 +149,24 @@ def _render(tmp_path: Path, variant: str, env_file: str | None) -> dict:
     if env_file is not None:
         (tmp_path / ".env").write_text(env_file, encoding="utf-8")
         command += ["--env-file", str(tmp_path / ".env")]
-    command += ["-p", "deer-flow-trusted-proxies-test", "-f", str(docker_dir / COMPOSE_PATHS[variant].name), "config", "--format", "json"]
+    command += ["-p", "deer-flow-compose-test", "-f", str(docker_dir / COMPOSE_PATHS[variant].name)]
+    if overlay is not None:
+        command += ["-f", str(docker_dir / overlay)]
+    command += ["config", "--format", "json"]
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120, check=False)
     assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)["services"]["gateway"]["environment"]
+    return json.loads(result.stdout)["services"]
+
+
+@requires_docker_compose
+@pytest.mark.parametrize("tag", ["", "sha-0123456"])
+def test_nightly_overlay_selects_published_amd64_images(tmp_path, tag):
+    services = _render(tmp_path, "prod", f"DEER_FLOW_NIGHTLY_TAG={tag}\n", overlay="docker-compose.nightly.yaml")
+    expected_tag = tag or "nightly"
+
+    for service, component in (("gateway", "backend"), ("frontend", "frontend"), ("provisioner", "provisioner")):
+        assert services[service]["image"] == f"ghcr.io/bytedance/deer-flow-{component}:{expected_tag}"
+        assert services[service]["platform"] == "linux/amd64"
 
 
 @requires_docker_compose
@@ -165,7 +179,7 @@ def _render(tmp_path: Path, variant: str, env_file: str | None) -> dict:
     ids=["default", "explicitly-empty", "operator-override"],
 )
 def test_real_compose_renders_the_default_and_keeps_an_operator_override(tmp_path, variant: str, env_file: str | None, expected: str):
-    assert _render(tmp_path, variant, env_file)["AUTH_TRUSTED_PROXIES"] == expected
+    assert _render(tmp_path, variant, env_file)["gateway"]["environment"]["AUTH_TRUSTED_PROXIES"] == expected
 
 
 @requires_docker_compose
@@ -474,6 +488,21 @@ def test_extensions_config_is_mounted_writable() -> None:
 def test_app_config_stays_read_only() -> None:
     mount = _gateway_volume_for(APP_CONFIG_TARGET)
     assert "ro" in _mount_options(mount), f"no API writes {APP_CONFIG_TARGET}; it must stay read-only: {mount}"
+
+
+EXTENSIONS_OVERLAY_TARGET = "/var/lib/deer-flow/extensions"
+
+
+def test_runtime_extensions_live_on_their_own_named_volume() -> None:
+    compose = yaml.safe_load(PROD_COMPOSE.read_text(encoding="utf-8"))
+    mount = _gateway_volume_for(EXTENSIONS_OVERLAY_TARGET)
+    assert mount.split(":")[0] == "gateway-extensions", f"runtime extension installs must survive a container recreate: {mount}"
+    assert "ro" not in _mount_options(mount), f"the extension CLI writes {EXTENSIONS_OVERLAY_TARGET}: {mount}"
+    assert "gateway-extensions" in compose["volumes"], "the named volume must be declared so Compose creates it"
+
+    environment = compose["services"]["gateway"]["environment"]
+    entries = [entry for entry in environment if str(entry).startswith("DEER_FLOW_EXTENSIONS_DIR=")]
+    assert entries == [f"DEER_FLOW_EXTENSIONS_DIR={EXTENSIONS_OVERLAY_TARGET}"], f"the Gateway and the extension CLI must agree on the overlay directory: {entries}"
 
 
 # --- test_compose_nginx_image_pin ---

@@ -35,7 +35,7 @@ models:
 ```yaml
 models:
   - name: claude-sonnet
-    use: langchain_anthropic:ChatAnthropic
+    use: deerflow.models.claude_provider:ClaudeChatModel
     model: claude-sonnet-4-5
     api_key: $ANTHROPIC_API_KEY
     max_tokens: 16000
@@ -47,7 +47,7 @@ models:
 
 ```yaml
 - name: claude-extended-thinking
-  use: langchain_anthropic:ChatAnthropic
+  use: deerflow.models.claude_provider:ClaudeChatModel
   model: claude-sonnet-4-5
   api_key: $ANTHROPIC_API_KEY
   max_tokens: 16000

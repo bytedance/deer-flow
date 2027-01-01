@@ -120,6 +120,13 @@ class TestParseFactDatetime:
         assert result is not None
         assert result.year == 2025
 
+    def test_non_utc_offset_normalized_to_utc(self):
+        result = _parse_fact_datetime("2026-01-15T12:00:00+08:00")
+        assert result is not None
+        assert result.tzinfo == UTC
+        assert result.hour == 4
+        assert result.isoformat().removesuffix("+00:00") + "Z" == "2026-01-15T04:00:00Z"
+
     def test_empty_string(self):
         assert _parse_fact_datetime("") is None
 
@@ -357,6 +364,33 @@ class TestSelectStaleCandidates:
         memory = _make_memory([fact])
 
         assert _select_stale_candidates(memory, _memory_config(staleness_age_days=90)) == []
+
+    def test_public_confirm_path_resets_review_clock(self, tmp_path):
+        from contextlib import closing
+
+        from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+        fact = _make_fact("fact_stale", category="preference", days_ago=400, expected_valid_days=90)
+        document = _make_memory([fact])
+        scope = {"user_id": "alice", "agent_name": "researcher"}
+        with closing(
+            DeerMem(
+                backend_config={
+                    "storage_path": str(tmp_path),
+                    "retrieval_adapter": "",
+                    "token_counting": "char",
+                }
+            )
+        ) as manager:
+            manager.import_memory(document, **scope)
+            before = manager.get_memory(**scope)
+            assert _select_stale_candidates(before, _memory_config(staleness_age_days=90))
+            after = manager.confirm_fact("fact_stale", **scope)
+
+        assert after["facts"][0]["confirmationCount"] == 1
+        assert after["facts"][0]["lastConfirmedAt"]
+        assert after["facts"][0]["content"] == fact["content"]
+        assert _select_stale_candidates(after, _memory_config(staleness_age_days=90)) == []
 
     def test_huge_evd_does_not_abort_selection(self):
         # A huge persisted expected_valid_days (10**400) makes the review window
@@ -924,6 +958,29 @@ class TestApplyUpdatesStaleFactsExtend:
         assert "f_high" in ids  # survived cap but must NOT be extended
         f_high = next(f for f in result["facts"] if f["id"] == "f_high")
         assert "expected_valid_days" not in f_high
+
+    def test_extension_anchors_on_last_confirmed_at_when_present(self):
+        updater = _make_updater(_memory_config(max_facts=100, staleness_age_days=90, staleness_max_extension_days=3650))
+        confirmed_ts = (datetime.now(UTC) - timedelta(days=100)).isoformat().replace("+00:00", "Z")
+        reinforced = {**_make_fact("fact_reinforced", days_ago=400), "lastConfirmedAt": confirmed_ts}
+        bad_created = {**_make_fact("fact_bad_created", days_ago=400), "createdAt": "invalid", "lastConfirmedAt": confirmed_ts}
+        current_memory = _make_memory([reinforced, bad_created])
+        update_data = {
+            "user": {},
+            "history": {},
+            "newFacts": [],
+            "factsToRemove": [],
+            "staleFactsToRemove": [],
+            "staleFactsToExtend": [
+                {"id": "fact_reinforced", "extend_by_days": 30},
+                {"id": "fact_bad_created", "extend_by_days": 30},
+            ],
+        }
+
+        result = updater._apply_updates(current_memory, update_data)
+        by_id = {f["id"]: f for f in result["facts"]}
+        assert abs(by_id["fact_reinforced"]["expected_valid_days"] - 130) <= 1
+        assert abs(by_id["fact_bad_created"]["expected_valid_days"] - 130) <= 1
 
 
 # ── expected_valid_days on new facts (creation-time cap) ──────────────────

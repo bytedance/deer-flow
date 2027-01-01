@@ -30,6 +30,14 @@ This skill provides a systematic methodology for conducting thorough web researc
 
 Choose effort according to freshness, uncertainty, consequence, and scope. A focused question may be resolved by one authoritative source; broad or disputed claims need independent checks. Stop when requested claims have sufficient support and state remaining gaps.
 
+### Optional claim-to-evidence mapping
+
+For substantial research reports with consequential numerical, disputed, or multi-source claims, or when the user asks for traceable evidence, read `references/claim-evidence.md`. Use its table to connect important claims (including counterexamples) to specific passages and identify gaps. When supplied documents suffice, skip web search and proceed to synthesis; do not search solely to fill a table.
+
+Check reported calculations against the available input values. When useful, use the offline `scripts/check_percent_change.py` helper described in the reference rather than trusting mental arithmetic. Its result checks arithmetic only, not source authenticity or whether the evidence supports the claim.
+
+This workflow is optional. For an ordinary short answer that needs no external evidence, answer directly without the research phases below, the reference, an evidence table, extra tool calls, or an additional review round.
+
 ## Research Methodology
 
 ### Phase 1: Broad Exploration
@@ -158,6 +166,20 @@ Use `web_fetch` to read full content when:
 - You need detailed information beyond the snippet
 - The source contains data, case studies, or expert analysis
 - You want to understand the full context of a finding
+
+### Escalation to Interactive Browser or Computer Use
+
+Keep broad multi-source discovery on fast parallel `web_search` and `web_fetch` calls (Tier 1) — static articles, documentation, papers, and news do not need browser automation.
+
+Escalate selectively to an available interactive browser tool (for example `browser_navigate` and `browser_snapshot`) or computer-use tool **only when**:
+- `web_fetch` reports dynamic-page escalation signals (`js_required_shell`, `spa_empty_root`, `low_text_heavy_script`, `interactive_chart_or_canvas`, or `embedded_iframes`), **and** the current research question actually depends on those JS-rendered tables, charts, embedded frames, or interactive filters;
+- A source requires clicking tabs, filtering/sorting controls, scrolling virtualized lists, or visually verifying a plotted chart or dashboard;
+- A `web_fetch` result is truncated before the target data and no alternative static source or direct data file is available.
+
+When escalating:
+- Limit escalations to the high-value URLs that genuinely need interaction rather than routing every page through a browser.
+- Prefer narrow text/semantic queries first and request screenshots only at visual verification checkpoints (charts, dashboards, or ambiguous table layouts).
+- If a target is behind authentication or a bot/CAPTCHA check, pause and ask the user to take over or supply the source rather than attempting to bypass access controls.
 
 ### Iterative Refinement
 

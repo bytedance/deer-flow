@@ -40,7 +40,7 @@ make docker-start   # Start services (auto-detects sandbox mode from config.yaml
 make docker-logs    # View logs
 ```
 
-`make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: deerflow.community.aio_sandbox:AioSandboxProvider` with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
+`make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: aio`, `deerflow.community.aio_sandbox:AioSandboxProvider`, or the legacy `deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider` alias, with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
 
 When using the provisioner bundled with Compose or Helm, set
 `sandbox.provisioner_url` to its internal address, `http://provisioner:8002`.
@@ -69,17 +69,23 @@ It does not start an unused sandbox provider solely for cleanup.
 
 Backend processes automatically pick up `config.yaml` changes on the next config access, so model metadata updates do not require a manual restart during development.
 
-Gateway runs use the top-level `recursion_limit` in `config.yaml` when an API
-request does not provide one. The default is `100`; valid per-request values
-take precedence, and `max_recursion_limit` (default `1000`) caps both. Changes
-apply to the next run without restarting the Gateway. This top-level setting
-applies to Gateway API and IM channel runs. A `recursion_limit` in an IM
-channel's `session.config` takes precedence, and GitHub channel runs keep
-their own floor. Embedded `DeerFlowClient` runs retain their own defaults and
-per-call override paths. A run that reaches its limit stops with a plain message
-that names up to five files it created in `/mnt/user-data/outputs` without
-presenting them; send a message to continue. IM channels reply with the same
-message.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns. Lead Agent runs default to `lead_agent.max_turns` in
+`config.yaml` (default `50`); the runtime converts it to super-steps from the
+assembled middleware chain. A valid per-request `recursion_limit` takes
+precedence as a raw super-step override and is capped by `max_recursion_limit`
+(default `1000`); when `lead_agent.max_turns` is `null`, the top-level
+`recursion_limit` (default `100`) is the raw super-step fallback. The resolved
+turn budget is not clamped by `max_recursion_limit` (a value above it logs a
+warning and is honored). Changes apply to the next run without restarting the
+Gateway. This applies to Gateway API and IM channel runs. A `recursion_limit`
+in an IM channel's `session.config` takes precedence, and GitHub channel runs
+keep their own floor. Scheduled runs use `scheduler.recursion_limit` as a raw
+super-step override. Embedded `DeerFlowClient` runs retain their own defaults
+and per-call override paths. A run that reaches its limit stops with a plain
+message that names up to five files it created in `/mnt/user-data/outputs`
+without presenting them; send a message to continue. IM channels reply with the
+same message.
 
 A custom frontend can add an optional `context.client` to a Gateway run request:
 a client name, capabilities such as `artifacts` or `charts`, and display
@@ -311,7 +317,9 @@ See [CONTRIBUTING.md](../../CONTRIBUTING.md) for detailed Docker development gui
 Keep `config.yaml`, `.env`, and `extensions_config.json`. Stop the services you
 currently use, run `git pull --ff-only`, then start the same mode again. Do not run
 `make config` or `make docker-init` again for a routine source upgrade. If the new
-version requires configuration changes, run `make config-upgrade` before restarting.
+version requires configuration changes, run `make config-upgrade` before restarting
+(on a Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked`
+first because `make config-upgrade` uses the host backend environment).
 See [Operations and Troubleshooting](../../frontend/src/content/en/application/operations-and-troubleshooting.mdx#upgrading-an-existing-checkout)
 for the commands for each mode.
 
@@ -388,7 +396,7 @@ in the checkout by default. Set `DEER_FLOW_HOME` to choose a different location.
 Skills default to `skills/` under the project root and can be moved with
 `DEER_FLOW_SKILLS_PATH`. Run `make doctor` to verify your setup before starting.
 
-Configuration checks and agent-storage migrations use the installed backend environment through `uv run --no-sync --project backend` from the repository root. This preserves relative runtime paths and installed optional dependencies; see the [setup checks](../../backend/docs/SETUP.md#steps) and [agent-storage migration](../../backend/docs/CONFIGURATION.md#agent-storage).
+Configuration checks and agent-storage migrations use the installed backend environment through `uv run --no-sync --project backend` from the repository root. This preserves relative runtime paths and installed optional dependencies. See [configuration verification](../../backend/docs/CONFIGURATION.md#verify-the-local-configuration) and [agent-storage migration](../../backend/docs/CONFIGURATION.md#agent-storage).
 
 On Windows, run the local development flow from Git Bash. Native `cmd.exe` and PowerShell shells are not supported for the bash-based service scripts, and WSL is not guaranteed because some scripts rely on Git for Windows utilities such as `cygpath`.
 
@@ -506,16 +514,67 @@ locally. Writes are unavailable. To display the homepage GitHub star count, set
 Missing credentials or GitHub failures hide the count. Restart Node after
 changing the token to load the new value.
 
+### Official website deployment
+
+The official website, [deerflow.tech](https://deerflow.tech), is this read-only
+demo. `.github/workflows/website-deploy.yml` builds it whenever a change to a file
+the frontend build reads reaches `main`, and releases the build to the BytePlus
+veFaaS staging function, then to production.
+
+- The release job runs in the `website-production` GitHub environment and needs
+  no manual approval. A merged change that matches the workflow's push filter
+  goes to staging and then to production. A newer run waits for the current one.
+  Only the newest waiting run is kept; GitHub cancels an older one.
+- To put a manual approval back, add required reviewers to the
+  `website-production` environment in the repository settings. Each run then
+  waits for approval before it releases to staging. A run that waits for approval
+  holds the queue, so cancel a stale one to release the latest `main`.
+- Each release is smoke-checked against its public URL, including the new build's
+  own manifest. A failed check publishes the previous revision again, and a failed
+  rollout leaves the previous revision serving. Production is released only after
+  staging passes.
+- To preview a build on staging alone, run the workflow manually with
+  `staging-only`.
+- The environment holds the `BYTEPLUS_ACCESS_KEY` and `BYTEPLUS_SECRET_KEY`
+  secrets and the `VEFAAS_REGION`, `VEFAAS_STAGING_FUNCTION_ID`,
+  `VEFAAS_PRODUCTION_FUNCTION_ID`, `WEBSITE_STAGING_URL` and
+  `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
+  administrators cannot bypass its rules.
+- Any workflow merged into `main` can request this environment, so
+  `.github/CODEOWNERS` assigns `.github/workflows/`, `scripts/deploy_website.py`
+  and every CODEOWNERS location to the website maintainers. GitHub reads only
+  the first CODEOWNERS file it finds, so a new root or `docs/` file would
+  replace this one; owning those paths keeps that change behind the same
+  review. Branch protection
+  on `main` requires a code-owner approval for those paths, dismisses approvals
+  when new commits change the pull request, requires the last push to be
+  approved by someone other than its author, and applies to administrators.
+  Together these rules keep a later commit from riding on an earlier approval.
+  `backend/tests/test_deploy_website.py` checks that the last matching
+  CODEOWNERS rule for each of those paths still names the website maintainers.
+- The workflow uploads code only. Runtime settings such as `GITHUB_OAUTH_TOKEN`
+  stay on the veFaaS function.
+- Code owners protect the BytePlus key only. The build still packages
+  `frontend/**` and the other paths in the workflow's push filter, which any
+  writer can approve. Once merged, that code reaches staging and deerflow.tech
+  without a further review, and it runs next to runtime settings such as
+  `GITHUB_OAUTH_TOKEN`. Reviewing the pull request is the last check on that
+  code, so scope those runtime settings to what the demo needs.
+
+To release a build by hand, package it with
+`python scripts/deploy_website.py package` after `make build-static`, then run
+`release` with the same credentials in the environment. `--help` lists the flags.
+
 ## LangGraph Studio (Optional)
 
 The default `make dev` topology uses DeerFlow's Gateway-embedded runtime and
 does not require LangGraph Studio. To inspect and test the registered lead-agent
-graph with the standalone development server, run the command from `backend/`
-so the CLI discovers `langgraph.json`:
+graph with the standalone development server, enable the `studio` extra and
+run the CLI from `backend/` so it discovers `langgraph.json`.
 
 ```bash
 cd backend
-uv run langgraph dev --allow-blocking
+uv run --extra studio langgraph dev --allow-blocking
 ```
 
 The command prints the local API and Studio UI URLs. This in-memory server is
@@ -530,9 +589,9 @@ assistants it creates, and normal assistant-version selection remains available.
 Before the locked local runtime loads its persisted development store, DeerFlow
 repairs legacy assistant rows and version history so historical client metadata
 cannot restore server privileges or be discarded by the runtime's startup
-cleanup. Keep the backend dependencies synchronized with `uv sync`; this
-compatibility path requires the declared LangGraph runtime versions and logs a
-warning if the persisted-store contract no longer matches its expectations.
+cleanup. Run `uv sync --extra studio` after dependency changes to keep the
+declared LangGraph runtime versions installed. DeerFlow logs a warning if the
+persisted-store contract no longer matches its expectations.
 The documented command uses LangGraph's file-based custom-app loader, which is
 also covered directly by DeerFlow's regression tests.
 
@@ -586,6 +645,32 @@ missing. This includes `helm upgrade --install` after the release record is gone
 For client-side or GitOps rendering, check the two claim names in the cluster
 before applying the manifests.
 
+## Switching the Gateway to another PostgreSQL database
+
+With bundled PostgreSQL disabled, a cluster-connected `helm upgrade` compares
+`postgresql.external.databaseUrl` with the URL in the installed chart-managed
+Secret. A change gives the Gateway a new required Secret key derived from the
+Helm release revision. A replacement Pod waits until its node has that key.
+An upgrade with the same URL reuses the installed revision.
+
+For offline renderers such as Argo CD, set `postgresql.external.rolloutRevision`
+to a new, non-secret string with each URL or password change. If you supply an
+existing Secret, restart the Gateway after rotating its `database-url` key.
+
+When moving to a different database, schedule a maintenance window. During a
+normal rolling update the Service can send writes to both old and new Gateway
+Pods. To keep writes on one database at a time:
+
+1. Pause incoming writes and scheduled work, and let in-flight writes finish.
+2. With the old URL still configured, set `gateway.replicas: 0` and apply the
+   release. Keep any autoscaler from restoring replicas. Wait until all Gateway
+   Pods for the release have terminated.
+3. Finish synchronizing the target database. Apply the new URL or Secret
+   reference while the Gateway is still scaled to zero. For a Secret you manage,
+   use a new Secret name so replacement Pods must read the new credentials.
+4. Restore the desired replica count. Wait for the Gateway to become ready and
+   verify it connects to the target database before resuming writes and scheduled work.
+
 ## Docker Production Deployment
 
 `./scripts/deploy.sh` supports building and starting separately:
@@ -601,3 +686,156 @@ before applying the manifests.
 # Stop
 ./scripts/deploy.sh down
 ```
+
+### Runtime-installed extensions
+
+The production Compose file and the Helm chart set `DEER_FLOW_EXTENSIONS_DIR`
+to a persistent directory of its own: the `gateway-extensions` volume at
+`/var/lib/deer-flow/extensions` in Compose, and `deer-flow/extensions` on the
+home volume (mounted at `/var/lib/deer-flow/extensions`) in the chart. With
+that variable set, `deerflow extensions install` writes only there. It leaves
+the image's virtualenv, `pyproject.toml`, `uv.lock` and `config.yaml` alone, so
+the installed extension survives a container or Pod recreate and `config.yaml`
+can stay a read-only ConfigMap.
+
+Run the CLI inside the Gateway, as the user the Gateway runs as:
+
+```bash
+docker exec -w /app/backend deer-flow-gateway \
+  uv run --no-sync deerflow extensions install --yes "deerflow-extension-workspace-search==0.1.0"
+```
+
+Only PyPI requirements are accepted: a package name with optional version
+specifiers. Local directories, Git URLs and direct references are refused.
+`upgrade`, `enable`, `disable`, `config` and `remove` work the same way, and
+`config` takes the extension's private configuration as a JSON object:
+
+```bash
+docker exec -w /app/backend deer-flow-gateway \
+  uv run --no-sync deerflow extensions config workspace-search '{"enabled": true}'
+```
+
+Restart the Gateway afterwards (`docker restart deer-flow-gateway`). Extensions
+load once at startup, and nothing restarts the Gateway for you.
+`deerflow extensions list --json` shows what is installed; every overlay entry
+carries its `origin`, the exact `version`, an `artifact_sha256` content digest,
+the `installed_by` identity and the overlay `dependencies` it resolved.
+
+How the Gateway loads the directory:
+
+- `manifest.json` in that directory owns the plugin entries of overlay-installed
+  extensions: name, entry point, `enabled`, `required` and `config`. The
+  Gateway merges them after the `plugins:` list in `config.yaml`, and a
+  `config.yaml` entry wins when both configure the same name, entry point or
+  package. Disabling the configured entry also suppresses the matching overlay
+  entry, even when the overlay entry is required.
+- The installed packages are appended to `sys.path` after the image's own, so
+  the image's versions always win. The Gateway adds all overlay directories
+  before checking requirements, so extensions can depend on later entries.
+  It checks transitive dependencies and requested extras against the packages
+  that Python will import. If a reused package lacks a dependency needed for
+  an extra, installation fails before the manifest changes.
+- An install is refused when the image already provides the distribution, when
+  `config.yaml` already configures it, or when the image or another installed
+  extension provides one of its dependencies in an incompatible version.
+  Upgrades and removals are refused if they would break another extension's
+  dependencies. Remove dependent extensions first or upgrade them to versions
+  that no longer need the shared package.
+- An upgrade is transactional: a failure leaves the previous version and the
+  previous manifest in place.
+- At startup the Gateway reports a diagnostic when an installed extension's
+  requirements are no longer met, for example after an image upgrade. The
+  Gateway skips incompatible optional extensions. For a required extension,
+  startup fails until you fix the incompatibility or disable the extension
+  with `deerflow extensions disable`.
+
+The Helm chart needs `persistence.home.enabled` (the default) for the
+directory to survive a Pod recreate. One Gateway replica only: an install must
+be followed by an explicit restart, and a second Pod sharing the directory
+could load a half-published upgrade. Dependencies need a wheel for the image
+platform, because the runtime image has no compiler. Overlay entries cannot
+declare `host_access` or `table_prefix`; those stay in `config.yaml`. Deleting
+that directory uninstalls every extension in it.
+
+### Nightly images
+
+To run the upstream nightly images from GitHub Container Registry, configure
+`.env` and `config.yaml` with `make setup`, then run `make docker-start-nightly`.
+The target uses the production Compose stack at `http://localhost:2026` by
+default and pulls the images on each invocation without building locally.
+It selects the sandbox services from `config.yaml`. Use `make prod-logs` to
+follow the logs and `make docker-stop-nightly` to stop the stack.
+
+The published DeerFlow nightly images are `linux/amd64`. On an ARM64 host
+(such as an Apple Silicon Mac), Docker must support AMD64 emulation. The
+nightly Compose overlay selects `linux/amd64` for the frontend, Gateway, and
+optional provisioner.
+
+By default, each start checks the rolling `:nightly` tag for updates. To pin
+all three DeerFlow images to a published build, use the same commit tag:
+
+```bash
+DEER_FLOW_NIGHTLY_TAG=sha-0123456 make docker-start-nightly
+```
+
+Replace the example SHA with a published tag. You can also set
+`DEER_FLOW_NIGHTLY_TAG` in the deployment `.env`. Date tags in the form
+`nightly-YYYYMMDD` can be republished on the same day.
+
+The nightly Gateway image bundles the `postgres`, `opensandbox`, and `redis`
+extras. Startup checks configuration and `UV_EXTRAS` for dependencies outside
+that set. For configurations using Ollama, Discord, or other extras, use
+`make up` to build locally with the required dependencies. If you set
+`UV_EXTRAS` explicitly, include all the extras your configuration requires.
+
+### Bundled PostgreSQL on one host
+
+For a new single-host installation, create the bootstrap administrator's
+password file once as the user who runs Compose. Compose mounts this secret
+only in PostgreSQL. To use another file outside the checkout and runtime home, set
+`DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE` to its absolute path.
+
+```bash
+(umask 077 && mkdir -p "$HOME/.config/deerflow" && set -C &&
+  openssl rand -hex 32 > "$HOME/.config/deerflow/postgres-bootstrap-password")
+```
+
+Generate a separate application password with `openssl rand -hex 32` and put
+it in `DEER_FLOW_POSTGRES_PASSWORD` in the deployment `.env` or the file
+selected by `DEER_FLOW_COMPOSE_ENV_FILE`.
+
+```dotenv
+DEER_FLOW_COMPOSE_POSTGRES=1
+DEER_FLOW_POSTGRES_PASSWORD=
+DATABASE_URL=postgresql://deerflow:${DEER_FLOW_POSTGRES_PASSWORD}@postgres:5432/deerflow
+```
+
+Use PostgreSQL for application data and run events in `config.yaml`.
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+Run `make up`. On an empty volume, PostgreSQL creates the `deerflow` login
+as the owner of the `deerflow` database. Compose verifies this login over TCP
+before starting the Gateway. Use the same env file for `make prod-logs`
+and `make down`.
+The `postgres-data` named volume survives container removal. Back up PostgreSQL
+along with `DEER_FLOW_HOME`. An existing SQLite installation needs a separate
+data migration if you want its history in PostgreSQL.
+
+If you tested an earlier revision that created `deerflow` as a cluster
+superuser, its volume will fail the new role check. Back up the database
+with `pg_dump -Fc`, restore to a freshly initialized volume as the
+`deerflow` application owner with `pg_restore --no-owner --no-acl`, and
+verify your data before retiring the old volume. Initialization scripts run
+only on an empty data directory.
+
+For an external database, leave `DEER_FLOW_COMPOSE_POSTGRES` unset and set
+`DATABASE_URL` to the server's address as seen by the Gateway container. If you
+set `UV_EXTRAS` explicitly for an external database, include `postgres`.

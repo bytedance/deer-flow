@@ -3,8 +3,9 @@
 DeerFlow already treats the genuine user message as untrusted and neutralizes
 framework/injection tags in it (see ``InputSanitizationMiddleware``). Remote
 content that the agent *fetches* — web page bodies and search snippets returned
-by ``web_fetch`` / ``web_search`` / ``image_search``, plus the target site's
-response-status text surfaced by ``web_capture`` — is equally untrusted, yet
+by ``web_fetch`` / ``web_search`` / ``image_search``, the target site's
+response-status text surfaced by ``web_capture``, and the page text and
+element names returned by the ``browser_*`` tools — is equally untrusted, yet
 it entered the model context verbatim. A page the attacker controls could embed
 a forged ``<system-reminder>`` block (or a ``--- END USER INPUT ---`` marker) and
 have it reach the model as authoritative framework context.
@@ -48,6 +49,10 @@ logger = logging.getLogger(__name__)
 # surfaces the target site's response-status text (``X-Response-Status``, a
 # free-form reason phrase controlled by whatever server is being captured) into
 # its result message, so it is untrusted remote content too and belongs here.
+# The agentic browser tools return text the visited page controls: every
+# page-state result carries the page URL, title and interactive element names,
+# and ``browser_get_text`` returns the visible text. ``browser_screenshot`` and
+# ``browser_close`` return only fixed DeerFlow text, so they are not listed.
 # First-party knowledge retrieval tools (``knowledge_search`` /
 # ``knowledge_entries_search`` / ``entity_relations_search``) likewise return
 # provider-controlled document excerpts and entity titles.
@@ -63,6 +68,12 @@ _REMOTE_CONTENT_TOOL_NAMES: frozenset[str] = frozenset(
         "web_search",
         "image_search",
         "web_capture",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_back",
+        "browser_get_text",
         "knowledge_search",
         "knowledge_entries_search",
         "entity_relations_search",
@@ -111,6 +122,7 @@ def _sanitize_tool_message(message: ToolMessage) -> ToolMessage:
         new_content,
         message.artifact,
         neutralize_untrusted_tags,
+        original_content=message.content,
     )
     if new_content == message.content and not artifact_changed:
         return message
@@ -139,12 +151,10 @@ def _sanitize_result(result: ToolMessage | Command) -> ToolMessage | Command:
 class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     """Escape injection/framework tags in remote tool results before the model sees them.
 
-    Results of the first-party network tools (``web_fetch`` / ``web_search`` /
-    ``image_search`` / ``web_capture``) are rewritten; every other tool's output
-    is returned unchanged. Mirrors the user-input guardrail so untrusted remote
-    content and untrusted user input receive the same structural neutralization.
+    Web, browser and knowledge tools that return remote content receive the
+    same structural neutralization as untrusted user input.
 
-    Scope: the built-in web tools are covered by name (``_REMOTE_CONTENT_TOOL_NAMES``),
+    Scope: the built-in remote-content tools are covered by name (``_REMOTE_CONTENT_TOOL_NAMES``),
     and every MCP-sourced tool is covered via its ``deerflow_mcp`` metadata tag —
     an MCP server is third-party remote code, so its results are untrusted by
     default. Neutralization only touches structural control tokens, so benign MCP

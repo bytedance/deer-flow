@@ -134,8 +134,9 @@ _SECRET_ASSIGNMENT_RE = re.compile(r"(?im)(?<![A-Za-z0-9])(token|password|passwd
 _SECRET_ASSIGNMENT_NAME_RE = re.compile(r"(?i)^(?:token|password|passwd|api[_-]?key|secret|credential)s?$")
 # Model-usage counters share the credential suffix but hold integer measurements.
 _TOKEN_COUNT_NAMES = {"tokens", "total_tokens", "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens"}
+# ASCII so that `\b` also holds beside CJK letters, which are Unicode word characters.
 _SECRET_TOKEN_PATTERNS = tuple(
-    re.compile(pattern)
+    re.compile(pattern, re.ASCII)
     for pattern in (
         r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
         r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b",
@@ -164,11 +165,21 @@ _FORK_BOMB_PATTERN = r"(?P<fn>[^\s(){};|&]{1,64})\(\)\s*\{[^{}]{0,2048}\|\s*[^{}
 # `rm` with a recursive flag (any order/combination, optional --no-preserve-root)
 # targeting the filesystem root, a wildcard, or a complete system-root directory.
 # Subpaths like ``/tmp/scratch`` or ``/home/user/project`` stay unflagged.
+# Skill text is untrusted, so a long run of flags that never reaches such a
+# target must fail in linear time. Each flag can match in only one way: flags
+# before the first one with r/R carry no r/R, that flag is split at its first
+# r/R, and `--no-preserve-root` is an ordinary flag. A flag that ends in a
+# word-bounded `rm` is where the next `rm` candidate starts, so it ends the run
+# instead of joining it; otherwise each such flag would rescan the rest of the
+# run. No `rm` option ends in `rm`.
 _DESTRUCTIVE_RM_RE = (
-    r"\brm\s+(?:-\S+\s+|--no-preserve-root\s+)*-\S*[rR]\S*\s+"
-    r"(?:-\S+\s+|--no-preserve-root\s+)*"
+    r"\brm\s+(?:-[^\srR]+\s+)*-[^\srR]*[rR]\S*(?<!\Wrm)\s+"
+    r"(?:-\S+(?<!\Wrm)\s+)*"
     r"/(?:\*|\s|$|(?:bin|boot|dev|etc|home|lib|lib64|opt|proc|root|run|sbin|srv|sys|usr|var)(?:/\*?)?(?:\s|$))"
 )
+# `dd ... of=/dev/...` on one line. An attempt stops at the next `dd` so that two
+# attempts never scan the same text; the last `dd` before `of=` still matches.
+_DESTRUCTIVE_DD_RE = r"dd\s+(?:(?!dd\s)[^#\n])*\bof=/dev/"
 # `env`, `printenv` and `export -p` count only at a real command position. The
 # text is first reduced to shell code by `_shell_code_only`, excluding comments
 # and heredoc bodies. The `env` match is classified separately because `env` may
@@ -1281,7 +1292,7 @@ def _scan_shell(rel_path: str, text: str) -> list[SecurityFinding]:
                 findings.append(_finding_from_match("shell-curl-pipe-shell", rel_path, code, pipe_match))
                 break
     if match := re.search(
-        _DESTRUCTIVE_RM_RE + r"|" + _FORK_BOMB_PATTERN + r"|dd\s+[^#\n]*\bof=/dev/",
+        _DESTRUCTIVE_RM_RE + r"|" + _FORK_BOMB_PATTERN + r"|" + _DESTRUCTIVE_DD_RE,
         text,
     ):
         findings.append(_finding_from_match("shell-destructive-command", rel_path, text, match))

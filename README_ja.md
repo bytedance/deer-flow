@@ -780,7 +780,7 @@ deerflow --json  "hello"                       # ヘッドレスで改行区切�
 
 - [コントリビュートガイド](CONTRIBUTING.md) - 開発環境のセットアップとワークフロー
 - [設定ガイド](backend/docs/CONFIGURATION.md) - セットアップと設定の手順
-- [アーキテクチャ概要](backend/CLAUDE.md) - 技術的なアーキテクチャの詳細
+- [アーキテクチャ概要](docs/ARCHITECTURE.md) - 技術的なアーキテクチャの詳細
 - [バックエンドアーキテクチャ](backend/README.md) - バックエンドアーキテクチャとAPIリファレンス
 
 ## ⚠️ セキュリティに関する注意

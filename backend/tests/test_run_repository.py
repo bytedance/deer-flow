@@ -16,7 +16,7 @@ from sqlalchemy.schema import DropSchema
 
 from deerflow.persistence.run import RunRepository
 from deerflow.runtime import CancelOutcome, RunManager, RunStatus, ThreadOperationKind
-from deerflow.runtime.runs.manager import ConflictError
+from deerflow.runtime.runs.manager import ConflictError, RunIdempotencyKeyMismatch
 from deerflow.runtime.runs.store.base import RunStore
 
 
@@ -172,6 +172,9 @@ async def test_keyed_resume_rejects_legacy_create_run_atomic_adapter_before_admi
 
     manager = RunManager(store=_CustomRunStoreWithoutProgress())
 
+    with pytest.raises(RunIdempotencyUnsupported, match="structured run output"):
+        await manager.create_or_reject("t1", idempotency_request={"kind": "input", "schema_sha256": "b" * 64})
+
     with pytest.raises(RunIdempotencyUnsupported, match="does not support keyed resume"):
         await manager.create_or_reject(
             "t1",
@@ -255,18 +258,23 @@ class TestRunRepository:
         original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
         answered_metadata = {"retained": True}
         answered_updated_at = "2026-01-02T03:04:05.123456+00:00"
-        await repo.put(
-            "paused-run",
-            thread_id="t1",
-            status="waiting_for_input",
-            metadata=original_metadata,
-        )
+        # Completion can be the first durable write if the status update failed.
+        manager = RunManager(store=repo)
+        paused = await manager.create_or_reject("t1", run_id="paused-run", metadata=answered_metadata)
+        paused.metadata = original_metadata
+        output = {"output_status": "needs_input"}
+        await manager.set_status(paused.run_id, RunStatus.waiting_for_input, final_output=output, persist=False)
+        assert paused.final_output is None
+        await manager.update_run_completion(paused.run_id, status="waiting_for_input")
+        assert paused.final_output == output
+        assert (await repo.get(paused.run_id))["metadata"] == original_metadata
 
         assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-0") is False
         assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is True
         assert await repo.answer_approval("paused-run", metadata=answered_metadata, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is False
         row = await repo.get("paused-run")
         assert row["status"] == "success"
+        assert row["final_output"] == output
         assert row["metadata"] == answered_metadata
         assert row["updated_at"] == answered_updated_at
 
@@ -275,6 +283,7 @@ class TestRunRepository:
         assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at=answered_updated_at) is False
         restored = await repo.get("paused-run")
         assert restored["status"] == "waiting_for_input"
+        assert restored["final_output"] == output
         assert restored["metadata"] == original_metadata
         await _cleanup()
 
@@ -340,7 +349,14 @@ class TestRunRepository:
             repo = RunRepository(get_session_factory())
             original_metadata = {"hitl_approval": {"request_id": "approval-1"}, "retained": True}
             answered_updated_at = "2026-01-02T03:04:05.123456+00:00"
-            await repo.put("paused-run", thread_id="t1", status="waiting_for_input", metadata=original_metadata)
+            lease = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+            await repo.put("paused-run", thread_id="t1", status="running", owner_worker_id="worker", lease_expires_at=lease)
+            rejected = await repo.finalize_if_not_cancelled("paused-run", status="waiting_for_input", owner_worker_id="peer", pause_metadata=original_metadata)
+            assert not rejected.finalized
+            assert "hitl_approval" not in (await repo.get("paused-run"))["metadata"]
+            result = await repo.finalize_if_not_cancelled("paused-run", status="waiting_for_input", owner_worker_id="worker", pause_metadata=original_metadata)
+            assert result.finalized
+            assert (await repo.get("paused-run"))["metadata"] == original_metadata
             assert await repo.answer_approval("paused-run", metadata={"retained": True}, answered_updated_at=answered_updated_at, expected_request_id="approval-0") is False
             assert await repo.answer_approval("paused-run", metadata={"retained": True}, answered_updated_at=answered_updated_at, expected_request_id="approval-1") is True
             assert await repo.restore_approval("paused-run", metadata=original_metadata, expected_updated_at="2026-01-02T03:04:05.123455+00:00") is False
@@ -1080,9 +1096,21 @@ class TestRunRepository:
         assert len(await repo.list_by_thread("thread-T", user_id="user-1")) == 1
         await _cleanup()
 
+    @pytest.fixture(params=["sqlite", "memory"])
+    async def replay_store(self, request, tmp_path):
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        if request.param == "memory":
+            yield MemoryRunStore()
+            return
+        try:
+            yield await _make_repo(tmp_path)
+        finally:
+            await _cleanup()
+
     @pytest.mark.anyio
-    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, tmp_path):
-        repo = await _make_repo(tmp_path)
+    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, replay_store):
+        repo = replay_store
         owner = RunManager(store=repo, worker_id="worker-a")
         peer = RunManager(store=repo, worker_id="worker-b")
         first = await owner.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
@@ -1091,20 +1119,60 @@ class TestRunRepository:
         await owner.set_status(first.run_id, RunStatus.success)
         await owner.cleanup(first.run_id, delay=0)
 
-        # Keyed retries resolve through the terminal row's idempotency conflict,
-        # on the peer and on the owner after its local record is cleaned up.
-        # They run before the follow-up: a key retry does not win over a
-        # different run already active on the same worker.
-        for manager in (peer, owner):
-            retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
+        async def check_replay(manager, strategy="reject"):
+            retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key=first.idempotency_key, multitask_strategy=strategy)
             assert retried.run_id == first.run_id
             assert retried.store_only is True
             assert retried.idempotency_reused is True
             assert retried.status == RunStatus.success
-        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
 
+        await check_replay(peer)
+        await check_replay(owner)
+        async with peer.reserve_thread_operation("thread-T", kind=ThreadOperationKind.artifact_archive, user_id="user-1"):
+            for strategy in ("interrupt", "rollback"):
+                await check_replay(peer, strategy)
+                with pytest.raises(ConflictError):
+                    await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key", multitask_strategy=strategy)
+        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
         assert follow_up.run_id != first.run_id
-        await _cleanup()
+        # The peer sees the follow-up locally, the owner only in the store.
+        for strategy in ("reject", "interrupt", "rollback"):
+            await check_replay(peer, strategy)
+        await check_replay(owner)
+        with pytest.raises(ConflictError, match="already has an active run"):
+            await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key")
+        assert [row["run_id"] for row in await repo.list_inflight()] == [follow_up.run_id]
+        if isinstance(repo, RunRepository):
+            from deerflow_extension_api import ExecutionFence
+
+            # A fenced request cannot take the read-only replay path.
+            with pytest.raises(ConflictError, match="already has an active run"):
+                await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key=first.idempotency_key, execution_fence=ExecutionFence("test", "workflow", "owner", 1))
+
+    @pytest.mark.anyio
+    async def test_redelivery_after_thread_change_is_key_mismatch_even_when_busy(self, replay_store):
+        """An IM redelivery after /new still belongs to the original thread."""
+        old = RunManager(store=replay_store)
+        key = "internal-run:message"
+        first = await old.create_or_reject("old", user_id="owner", idempotency_key=key)
+        await old.set_status(first.run_id, RunStatus.success)
+        restarted = RunManager(store=replay_store)
+        active = await restarted.create_or_reject("new", user_id="owner")
+        with pytest.raises(RunIdempotencyKeyMismatch):
+            await restarted.create_or_reject("new", user_id="owner", idempotency_key=key)
+        assert [row["run_id"] for row in await replay_store.list_inflight()] == [active.run_id]
+
+    @pytest.mark.anyio
+    @pytest.mark.no_auto_user
+    async def test_idempotent_lookup_requires_exact_owner_including_none(self, replay_store):
+        manager = RunManager(store=replay_store)
+        for owner, other in (("owner", None), (None, "owner")):
+            key = f"lookup-{owner}"
+            first = await manager.create_or_reject(key, user_id=owner, idempotency_key=key)
+            row = await replay_store.find_idempotent_run(key, user_id=owner)
+            assert row["run_id"] == first.run_id
+            assert await replay_store.find_idempotent_run(key, user_id=other) is None
+            assert await replay_store.find_idempotent_run(key, user_id="another-owner") is None
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("admit", ["create", "create_or_reject"])
@@ -1405,10 +1473,12 @@ class TestRunRepository:
         result = await repo.finalize_if_not_cancelled(
             "run-1",
             status="success",
+            final_output={"output_status": "ready", "structured_response": {"ok": True}},
         )
 
         assert result.finalized is False
         assert result.cancel_action == "rollback"
+        assert (await repo.get("run-1"))["final_output"] is None
         assert (await repo.get("run-1"))["status"] == "running"
         await _cleanup()
 
@@ -1657,6 +1727,40 @@ class TestMergeOwnedMetadata:
         )
         # MemoryRunStore.get returns its live row; compare against a copy.
         return copy.deepcopy(await store.get("run-1"))
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("kind", ["memory", "sqlite", "postgresql"])
+    @pytest.mark.parametrize("heartbeat", [True, False])
+    async def test_only_committed_output_is_visible_to_owner_and_peer(self, kind, heartbeat, tmp_path, monkeypatch):
+        from deerflow.config.run_ownership_config import RunOwnershipConfig
+
+        async with self._store(kind, tmp_path) as store:
+            owner = RunManager(store=store, worker_id="owner", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=heartbeat))
+            peer = RunManager(store=store, worker_id="peer")
+            record = await owner.create_or_reject("t1", user_id="alice", idempotency_request={"kind": "input", "schema_sha256": "b" * 64})
+            method = "finalize_if_not_cancelled" if heartbeat else "update_status"
+            commit = getattr(store, method)
+            expected = {"output_status": "ready", "structured_response": {"value": [1, False]}}
+            output = copy.deepcopy(expected)
+            observed = []
+
+            async def observe(*args, **kwargs):
+                observed.append((record.final_output, (await peer.get(record.run_id, user_id="alice")).final_output))
+                output["structured_response"]["value"].clear()
+                return await commit(*args, **kwargs)
+
+            monkeypatch.setattr(store, method, observe)
+            await owner.set_status_if_not_cancelled(record.run_id, RunStatus.success, final_output=output)
+            assert observed == [(None, None)]
+            assert record.final_output == record.terminal_commit_proof.final_output == expected
+            await owner.set_status_if_not_cancelled(record.run_id, RunStatus.success, final_output={"output_status": "invalid"})
+            await owner.update_run_completion(record.run_id, status="success", total_tokens=1, final_output={"output_status": "invalid"})
+            assert record.terminal_status_persisted and record.final_output == expected
+            replay = await peer.get(record.run_id, user_id="alice")
+            assert (replay.status, replay.final_output) == (RunStatus.success, expected)
+            assert await peer.get(record.run_id, user_id="bob") is None
+            replay.final_output["structured_response"].clear()
+            assert (await peer.get(record.run_id, user_id="alice")).final_output == expected
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("kind", ["memory", "sqlite", "postgresql"])

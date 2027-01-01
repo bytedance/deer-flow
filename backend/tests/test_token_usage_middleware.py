@@ -9,7 +9,14 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
-from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
+from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_data
+from deerflow.agents.middlewares.todo_middleware import (
+    TODO_REMINDER_MESSAGE_NAME,
+    TodoMiddleware,
+    _build_todo_cleared_notice,
+    _build_todo_reminder,
+    is_todo_reminder_message,
+)
 from deerflow.agents.middlewares.token_usage_middleware import (
     TOKEN_USAGE_ATTRIBUTION_KEY,
     TokenUsageMiddleware,
@@ -323,6 +330,66 @@ class TestTokenUsageMiddleware:
             "total_tokens": 42,
         }
 
+    @pytest.mark.parametrize(
+        ("between", "attributed"),
+        [
+            # DurableContextMiddleware persists this right before the reply.
+            ([HumanMessage(content="<durable_context_data/>", additional_kwargs={"hide_from_ui": True, "durable_context_data": True})], True),
+            # TodoMiddleware persists a reminder when state["todos"] diverges from visible write_todos.
+            ([_build_todo_reminder("- [in_progress] Finish task", edited_after_write=False)], True),
+            # TodoMiddleware persists a clear notice when todos are emptied after a visible plan.
+            ([_build_todo_cleared_notice()], True),
+            # Both persisted middleware updates can sit between the tool result and the reply.
+            (
+                [
+                    HumanMessage(content="<durable_context_data/>", additional_kwargs={"hide_from_ui": True, "durable_context_data": True}),
+                    _build_todo_reminder("- [in_progress] Finish task", edited_after_write=True),
+                ],
+                True,
+            ),
+            # A steer receipt: attribute_deferred_subagent_usage owns this usage.
+            ([HumanMessage(content="Also check the tests.")], False),
+            # A caller-supplied message reusing the reminder name/hidden flag still ends the walk.
+            ([HumanMessage(content="Also check the tests.", name=TODO_REMINDER_MESSAGE_NAME, additional_kwargs={"hide_from_ui": True})], False),
+        ],
+        ids=[
+            "durable-context-update",
+            "todo-reminder",
+            "todo-cleared-notice",
+            "durable-context-and-todo-reminder",
+            "user-message",
+            "forged-todo-reminder",
+        ],
+    )
+    def test_subagent_usage_reaches_its_dispatch_only_across_persisted_middleware_updates(self, between, attributed):
+        assert all(is_durable_context_data(msg) or is_todo_reminder_message(msg) for msg in between) is attributed
+        middleware = TokenUsageMiddleware()
+        dispatch = AIMessage(
+            id="dispatch",
+            content="",
+            tool_calls=[{"id": "task:1", "name": "task", "args": {}}],
+            usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+        )
+        messages = [
+            dispatch,
+            ToolMessage(
+                content="task result",
+                tool_call_id="task:1",
+                additional_kwargs={SUBAGENT_TOKEN_USAGE_KEY: {"input_tokens": 9000, "output_tokens": 1000, "total_tokens": 10000}},
+            ),
+            *between,
+            AIMessage(id="reply", content="done"),
+        ]
+
+        result = middleware.after_model({"messages": messages}, _make_runtime())
+
+        assert result is not None
+        updated = {message.id: message for message in result["messages"]}
+        if attributed:
+            assert updated["dispatch"].usage_metadata == {"input_tokens": 9100, "output_tokens": 1020, "total_tokens": 10120}
+        else:
+            assert "dispatch" not in updated
+
     def test_reused_tool_call_id_keeps_usage_scoped_to_each_run_history(self):
         middleware = TokenUsageMiddleware()
         tool_call_id = "reused-provider-tool-call-id"
@@ -394,6 +461,83 @@ class TestTokenUsageMiddleware:
         second_update = middleware.after_model({"messages": checkpoint_messages}, _make_runtime())
 
         assert second_update is None
+
+    def test_deferred_subagent_usage_targets_dispatch_message_id_when_call_id_is_reused(self):
+        from deerflow.agents.middlewares.token_usage_middleware import attribute_deferred_subagent_usage
+
+        first_dispatch = AIMessage(
+            id="ai-1",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "first"}}],
+        )
+        second_dispatch = AIMessage(
+            id="ai-2",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "second"}}],
+        )
+        latest = AIMessage(id="ai-3", content="summary reply")
+        usage_first = {"input_tokens": 300, "output_tokens": 50, "total_tokens": 350}
+        usage_second = {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50}
+
+        messages = [
+            first_dispatch,
+            ToolMessage(content="pending", tool_call_id="call_0", name="task"),
+            HumanMessage(content="steer"),
+            second_dispatch,
+            ToolMessage(content="done", tool_call_id="call_0", name="task"),
+            latest,
+        ]
+        updates = attribute_deferred_subagent_usage(messages, [("call_0", usage_first, "ai-1"), ("call_0", usage_second, "ai-2")])
+        by_id = {message.id: message.usage_metadata for message in updates}
+        assert by_id == {"ai-1": usage_first, "ai-2": usage_second}
+
+        # If ai-1 was compacted away, fall back to the newest AIMessage rather than charging ai-2 as the dispatcher.
+        compacted_updates = attribute_deferred_subagent_usage(messages[2:], [("call_0", usage_first, "ai-1")])
+        assert [(message.id, message.usage_metadata) for message in compacted_updates] == [("ai-3", usage_first)]
+
+    def test_deferred_subagent_usage_keeps_empty_id_first_dispatch_separate_from_later_scoped_dispatch(self):
+        from deerflow.agents.middlewares.token_usage_middleware import attribute_deferred_subagent_usage
+
+        first_dispatch = AIMessage(
+            id="",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "first"}}],
+        )
+        second_dispatch = AIMessage(
+            id="ai-2",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "second"}}],
+        )
+        latest = AIMessage(id="ai-3", content="waiting")
+        usage_first = {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}
+        usage_second = {"input_tokens": 200, "output_tokens": 5, "total_tokens": 205}
+        messages = [
+            first_dispatch,
+            ToolMessage(id="pending-1", content="pending", tool_call_id="call_0", name="task"),
+            HumanMessage(content="steer-1"),
+            second_dispatch,
+            ToolMessage(id="pending-2", content="pending", tool_call_id="call_0", name="task"),
+            HumanMessage(content="steer-2"),
+            latest,
+        ]
+
+        # 4-tuple with pending result_id attributes to the exact unscoped first dispatch.
+        updates_4 = attribute_deferred_subagent_usage(
+            messages,
+            [("call_0", usage_first, None, "pending-1"), ("call_0", usage_second, "ai-2", "pending-2")],
+        )
+        assert [(m.id, m.usage_metadata) for m in updates_4] == [("", usage_first), ("ai-2", usage_second)]
+
+        # 3-tuple with dispatch_message_id=None still distinguishes the unscoped dispatch from scoped ai-2.
+        updates_3 = attribute_deferred_subagent_usage(
+            messages,
+            [("call_0", usage_first, None), ("call_0", usage_second, "ai-2")],
+        )
+        assert [(m.id, m.usage_metadata) for m in updates_3] == [("", usage_first), ("ai-2", usage_second)]
+
+        # Legacy 2-tuple keeps backward-compatible newest-match behavior.
+        updates_legacy = attribute_deferred_subagent_usage(messages, [("call_0", usage_second)])
+        assert [(m.id, m.usage_metadata) for m in updates_legacy] == [("ai-2", usage_second)]
 
 
 class TestBuildTodoActions:

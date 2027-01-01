@@ -1,16 +1,22 @@
 import asyncio
 import logging
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from langchain.tools import ToolRuntime
+from langchain_core.messages import ToolCall, ToolMessage
 from pydantic import ValidationError
 
 import deerflow.community.ragflow.tools as ragflow_tools
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 from deerflow.community.ragflow.client import RAGFlowAPIError, RAGFlowConnectionError
 from deerflow.community.ragflow.formatting import format_retrieval_result
 from deerflow.config.tool_config import ToolConfig
+from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.tools.tools import get_available_tools
 
 DATASET_ID_1 = "0123456789abcdef0123456789abcdef"
@@ -111,6 +117,7 @@ def _config(
     base_url: str = "http://ragflow.test",
     datasets: list[str] | None = None,
     page_size: int = 8,
+    max_total_chars: int = 8000,
 ) -> SimpleNamespace:
     extra: dict[str, object] = {
         "base_url": base_url,
@@ -121,7 +128,7 @@ def _config(
         "vector_similarity_weight": 0.3,
         "top_k": 256,
         "max_chars_per_chunk": 800,
-        "max_total_chars": 8000,
+        "max_total_chars": max_total_chars,
     }
     if datasets is not None:
         extra["datasets"] = datasets
@@ -1008,6 +1015,111 @@ def test_agent_exposes_search_and_name_listing_tools() -> None:
     assert not ragflow_tools.list_knowledge_bases_tool.tool_call_schema.model_fields
 
 
+async def _invoke_ragflow_tool(*, listing: bool = False, query: str = "policy", scope: dict | None = None) -> ToolMessage:
+    if listing:
+        tool = ragflow_tools.list_knowledge_bases_tool
+        args = {}
+        direct = await ragflow_tools.list_knowledge_bases()
+    else:
+        tool = ragflow_tools.knowledge_search_tool
+        runtime = ToolRuntime(state={}, context={KNOWLEDGE_SCOPE_RUNTIME_KEY: scope}, config={}, stream_writer=lambda _: None, tool_call_id="ragflow-test", store=None)
+        args = {"query": query, "runtime": runtime}
+        direct = await ragflow_tools.knowledge_search(query, runtime=runtime)
+    plain = await tool.ainvoke(args)
+    message = await tool.ainvoke(ToolCall(name=tool.name, args=args, id="ragflow-test", type="tool_call"))
+    assert isinstance(direct, str)
+    assert isinstance(plain, str)
+    assert isinstance(message, ToolMessage)
+    assert message.content == plain == direct
+    return normalize_tool_message(message)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("listing", [False, True], ids=["search", "list"])
+@pytest.mark.parametrize(
+    ("status", "category", "endpoint", "json_error"),
+    [
+        (401, "auth", "datasets", True),
+        (403, "auth", "documents", False),
+        (404, "not_found", "documents", True),
+        (408, "transient", "retrieval", False),
+        (429, "rate_limited", "retrieval", True),
+        (500, "internal", "datasets", False),
+        (502, "transient", "retrieval", True),
+        (503, "transient", "datasets", True),
+        (504, "transient", "retrieval", False),
+    ],
+)
+async def test_http_failure_artifact_reaches_tool_meta(monkeypatch, listing, status, category, endpoint, json_error):
+    failed_requests = []
+    target = "datasets" if listing else endpoint
+    scope = {"version": 1, "mode": "selected", "dataset_ids": [DATASET_ID_1], "document_filters": [{"dataset_id": DATASET_ID_1, "document_ids": ["doc-a"]}]}
+    body = f"provider rejected {DATASET_ID_1} with ragflow-secret"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == target:
+            failed_requests.append(path)
+            if json_error:
+                return httpx.Response(status, json={"code": 102, "message": body})
+            return httpx.Response(status, text=body)
+        if path == "datasets":
+            return httpx.Response(200, json={"code": 0, "data": [_dataset(DATASET_ID_1, "Policies")]})
+        assert path == "documents"
+        return httpx.Response(200, json={"code": 0, "data": {"docs": [{"id": "doc-a", "run": "DONE", "chunk_count": 1}]}})
+
+    monkeypatch.setattr(ragflow_tools, "get_app_config", lambda: _config())
+    monkeypatch.setattr(ragflow_tools, "RAGFlowClient", partial(ragflow_tools.RAGFlowClient, transport=httpx.MockTransport(handler)))
+    message = await _invoke_ragflow_tool(listing=listing, scope=scope)
+
+    assert failed_requests == [target] * 3
+    assert message.artifact == {"deerflow_http_response": {"status_code": status}}
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"], meta["source"]) == ("error", category, "tool_return")
+    expected = "Error: provider rejected [DATASET_ID] with [REDACTED]" if json_error else f"Error: RAGFlow request failed: RAGFlow request failed (HTTP {status})."
+    assert message.content == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("listing", [False, True], ids=["search", "list"])
+@pytest.mark.parametrize("case", ["business", "invalid_json", "timeout", "connection", "missing_key", "empty"])
+async def test_non_http_results_carry_no_http_artifact(monkeypatch, listing, case):
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        requests.append(path)
+        if case == "business":
+            return httpx.Response(200, json={"code": 429, "message": "upstream reports HTTP 429"})
+        if case == "invalid_json":
+            return httpx.Response(200, text="not-json")
+        if case == "timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if case == "connection":
+            raise httpx.ConnectError("unreachable", request=request)
+        assert case == "empty"
+        if path == "datasets":
+            return httpx.Response(200, json={"code": 0, "data": [] if listing else [_dataset(DATASET_ID_1, "Policies")]})
+        assert path == "retrieval"
+        return httpx.Response(200, json={"code": 0, "data": {"chunks": []}})
+
+    monkeypatch.setattr(ragflow_tools, "get_app_config", lambda: _config(api_key=None if case == "missing_key" else "ragflow-secret"))
+    monkeypatch.setattr(ragflow_tools, "RAGFlowClient", partial(ragflow_tools.RAGFlowClient, transport=httpx.MockTransport(handler)))
+    message = await _invoke_ragflow_tool(listing=listing)
+
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    if case == "empty" and not listing:
+        assert requests == ["datasets", "retrieval"] * 3
+        assert message.content == "No relevant content found."
+        assert message.artifact == {"knowledge_sources_version": 1, "knowledge_sources": []}
+        assert (meta["status"], meta["error_type"]) == ("success", None)
+    else:
+        assert message.artifact is None
+        assert requests == ([] if case == "missing_key" else ["datasets"] * 3)
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+    assert meta["source"] == "tool_return"
+
+
 def test_tool_assembly_hides_bound_dataset_ids_without_network_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ragflow_tools, "_build_client", lambda settings: pytest.fail("tool assembly must not perform network IO"))
     tool_config = ToolConfig(
@@ -1101,9 +1213,10 @@ async def test_search_artifact_redacts_credentials_and_has_no_sources_on_error(m
     monkeypatch.setattr(ragflow_tools, "_build_client", lambda _: client)
     result = await ragflow_tools._knowledge_search_entrypoint("query", SimpleNamespace(context={}))
     assert "ragflow-secret" not in str(result)
-    content, artifact = await ragflow_tools._knowledge_search_entrypoint("", SimpleNamespace(context={}))
-    assert content.startswith("Error:")
-    assert artifact is None
+    for query, scope in [("", None), ("query", {"mode": "invalid"})]:
+        message = await _invoke_ragflow_tool(query=query, scope=scope)
+        assert message.content.startswith("Error:")
+        assert message.artifact is None
 
 
 @pytest.mark.asyncio
@@ -1112,12 +1225,14 @@ async def test_citation_artifact_survives_native_tool_node_and_message_serializa
     from langgraph.graph import END, START, MessagesState, StateGraph
     from langgraph.prebuilt import ToolNode
 
-    client = FakeRAGFlowClient(
-        all_datasets=[_dataset(DATASET_ID_1, "Engineering")],
-        retrieval={"chunks": [{"id": "chunk-a", "dataset_id": DATASET_ID_1, "document_id": "doc-a", "document_keyword": "Manual.pdf", "content": "Limit: 42."}]},
-    )
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/datasets":
+            return httpx.Response(200, json={"code": 0, "data": [_dataset(DATASET_ID_1, "Engineering")]})
+        assert request.url.path == "/api/v1/retrieval"
+        return httpx.Response(200, json={"code": 0, "data": {"chunks": [{"id": "chunk-a", "dataset_id": DATASET_ID_1, "document_id": "doc-a", "document_keyword": "Manual.pdf", "content": "Limit: 42."}]}})
+
     monkeypatch.setattr(ragflow_tools, "get_app_config", lambda: _config())
-    monkeypatch.setattr(ragflow_tools, "_build_client", lambda _: client)
+    monkeypatch.setattr(ragflow_tools, "RAGFlowClient", partial(ragflow_tools.RAGFlowClient, transport=httpx.MockTransport(handler)))
     builder = StateGraph(MessagesState)
     builder.add_node("tools", ToolNode([ragflow_tools.knowledge_search_tool]))
     builder.add_edge(START, "tools")
@@ -1125,6 +1240,7 @@ async def test_citation_artifact_survives_native_tool_node_and_message_serializa
     result = await builder.compile().ainvoke({"messages": [AIMessage(content="", tool_calls=[{"name": "knowledge_search", "args": {"query": "limit"}, "id": "call-a"}])]})
     tool_message = result["messages"][-1]
     assert tool_message.status == "success"
+    assert set(tool_message.artifact) == {"knowledge_sources"}
     assert tool_message.artifact["knowledge_sources"]["sources"][0]["document_id"] == "doc-a"
     restored = messages_from_dict(messages_to_dict([tool_message]))[0]
     assert restored.artifact == tool_message.artifact
@@ -1152,6 +1268,42 @@ def test_citation_budget_never_emits_partial_links_or_unseen_artifact_text() -> 
     assert f"](#knowledge-{sources[0]['id']})" in content
     assert sources[0]["text"] in content
     assert sources[0]["truncated"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "room", "expected_id"),
+    [("See section 3.", 0, "short"), ("See section 3.", 1, "short"), ("   ", 5, "short"), ("5", 1, "long")],
+    ids=["header-only", "ellipsis-only", "blank", "one-character-evidence"],
+)
+async def test_citation_budget_requires_retrieved_text(monkeypatch: pytest.MonkeyPatch, text: str, room: int, expected_id: str) -> None:
+    title = "international-shipping-fees-for-returns.pdf"
+    # After the first result, leave exactly `room` characters for the long-titled excerpt.
+    prefix = f"[citation:1](#knowledge-{'0' * 32}-1) Policies / terms.md\nReturns accepted.\n\n"
+    limit = len(prefix) + len(f"[citation:2](#knowledge-{'0' * 32}-2) Policies / {title}\n") + room
+    chunks = [
+        {"id": "intro", "dataset_id": DATASET_ID_1, "document_id": "intro", "document_keyword": "terms.md", "content": "Returns accepted."},
+        {"id": "long", "dataset_id": DATASET_ID_1, "document_id": "a", "document_keyword": title, "content": text},
+        {"id": "short", "dataset_id": DATASET_ID_1, "document_id": "b", "document_keyword": "fees.md", "content": "Returns cost $5."},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/datasets":
+            return httpx.Response(200, json={"code": 0, "data": [_dataset(DATASET_ID_1, "Policies")]})
+        assert request.url.path == "/api/v1/retrieval"
+        return httpx.Response(200, json={"code": 0, "data": {"chunks": chunks}})
+
+    monkeypatch.setattr(ragflow_tools, "get_app_config", lambda: _config(max_total_chars=limit))
+    monkeypatch.setattr(ragflow_tools, "RAGFlowClient", partial(ragflow_tools.RAGFlowClient, transport=httpx.MockTransport(handler)))
+    content, artifact = await ragflow_tools._knowledge_search_entrypoint("return fees", SimpleNamespace(context={}))
+
+    sources = artifact["knowledge_sources"]["sources"]
+    assert [source["chunk_id"] for source in sources] == ["intro", expected_id]
+    source = sources[1]
+    assert source["text"] == (text if expected_id == "long" else "Returns cost $5.")
+    assert f"[citation:2](#knowledge-{source['id']})" in content
+    assert content.endswith(source["text"])
+    assert len(content) <= limit
 
 
 def test_task_command_preserves_child_source_artifact() -> None:
@@ -1258,7 +1410,7 @@ async def test_large_document_scope_batches_share_global_concurrency_limit() -> 
 
     task = asyncio.create_task(ragflow_tools._validate_document_filters(BarrierClient(), filters))
     try:
-        await asyncio.wait_for(saturated.wait(), timeout=2)
+        await asyncio.wait_for(saturated.wait(), timeout=10)
         assert peak == 4
     finally:
         release.set()

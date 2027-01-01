@@ -177,7 +177,7 @@ to a boundary (SQLite) or causing the search to fail (PostgreSQL).
 | `GET /api/memory/config` | Memory configuration; credential values in `backend_config` are masked |
 | `GET /api/memory/status` | Combined config (masked the same way) + data |
 | `GET /api/threads/{id}/runs/{run_id}/events` | Debug/audit events for one run; filter `event_types=context:memory` for effective memory identity |
-| `POST /api/threads/{id}/uploads` | Upload files (optional PDF/PPT/Excel/Word-to-Markdown conversion, rejects directory paths, auto-renames duplicate filenames in one request) |
+| `POST /api/threads/{id}/uploads` | Upload files (optional PDF/PPTX/XLS/XLSX/DOCX-to-Markdown conversion, rejects directory paths, auto-renames duplicate filenames in one request) |
 | `GET /api/threads/{id}/uploads/list` | List uploaded files |
 | `DELETE /api/threads/{id}` | Delete DeerFlow-managed local thread data after LangGraph thread deletion; unexpected failures are logged server-side and return a generic 500 detail |
 | `GET /api/threads/{id}/artifacts/{path}` | Serve generated artifacts |
@@ -343,11 +343,12 @@ backend/
 deployments run the Gateway embedded runtime; the file is kept for LangGraph
 tooling, Studio, or direct LangGraph Server compatibility.
 
-To start the optional standalone development server and open its Studio URL:
+Use the `studio` extra to start the standalone development server, then open
+the Studio URL it prints.
 
 ```bash
 cd backend
-uv run langgraph dev --allow-blocking
+uv run --extra studio langgraph dev --allow-blocking
 ```
 
 Run it from `backend/` so the CLI discovers `langgraph.json`. The in-memory
@@ -360,9 +361,9 @@ stamped by the server, and normal assistant-version selection remains available.
 Before the locked local runtime loads its persisted development store, DeerFlow
 repairs legacy assistant rows and version history so older metadata cannot
 reactivate server-only privileges or be discarded by runtime startup cleanup.
-Run `uv sync` after dependency changes; this compatibility path requires the
-declared LangGraph runtime versions and warns when the persisted-store contract
-does not match its expectations.
+Run `uv sync --extra studio` after dependency changes to keep the declared
+LangGraph runtime versions installed. DeerFlow warns when the persisted-store
+contract does not match its expectations.
 The same file-based custom-app loading path used by this command is covered by
 the backend regression suite.
 
@@ -555,7 +556,7 @@ the only execution path, which keeps operational mistakes off the table. See
 ### Testing
 
 ```bash
-# Default offline backend suite (six parallel shards matching CI; excludes live,
+# Default offline backend suite (eight parallel shards; excludes live,
 # blocking-I/O, bundled-extension and benchmark tests)
 make test
 
@@ -610,7 +611,7 @@ reachability.
 - [Path Examples](docs/PATH_EXAMPLES.md)
 - [Context Summarization](docs/summarization.md)
 - [Plan Mode](docs/plan_mode_usage.md)
-- [Setup Guide](docs/SETUP.md)
+- [Deployment Guide](../docs/guide/deployment.md)
 
 ---
 
