@@ -4,13 +4,11 @@ import os
 from urllib.parse import urlsplit
 
 from langchain.chat_models import BaseChatModel
-from langchain_openai import ChatOpenAI
-from langchain_openai.chat_models.base import BaseChatOpenAI
 
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.config.managed_model_providers import OPENAI_GPT6_MODELS, get_managed_model_provider
-from deerflow.models.openai_response import GuardedChatOpenAI
+from deerflow.models.provider_types import is_base_chat_openai_class, is_chat_openai_class
 from deerflow.models.reasoning import ReasoningContract, ReasoningPolicyError, resolve_reasoning_contract, resolve_reasoning_request
 from deerflow.reflection import resolve_class
 from deerflow.tracing import build_tracing_callbacks
@@ -339,7 +337,7 @@ def _normalize_openai_base_url(model_class: type, model_settings_from_config: di
     property of the base class, not of the two paths that used to be listed. Classes that declare
     ``api_base`` themselves are skipped: there the key is canonical, not a typo.
     """
-    if not issubclass(model_class, BaseChatOpenAI) or _declares_api_base(model_class):
+    if not is_base_chat_openai_class(model_class) or _declares_api_base(model_class):
         return
     if "api_base" not in model_settings_from_config:
         return
@@ -371,7 +369,7 @@ def _warn_unknown_model_settings(model_class, model_name: str, model_settings_fr
     ``model_fields`` schema, treats both field names and their aliases as valid, and allow-lists the
     standard passthrough kwargs the factory injects and the OpenAI client accepts.
     """
-    if not issubclass(model_class, BaseChatOpenAI):
+    if not is_base_chat_openai_class(model_class):
         return
     known = getattr(model_class, "model_fields", None)
     if not known:
@@ -442,7 +440,7 @@ def _apply_stream_chunk_timeout_default(model_class: type, model_settings_from_c
       at request time. Either way the user's intent is lost, so we drop it
       proactively instead.
     """
-    if not issubclass(model_class, BaseChatOpenAI):
+    if not is_base_chat_openai_class(model_class):
         model_settings_from_config.pop("stream_chunk_timeout", None)
         return
     if "stream_chunk_timeout" in model_settings_from_config:
@@ -498,7 +496,7 @@ def _apply_stream_chunk_timeout_default(model_class: type, model_settings_from_c
 #   silently reappear.
 # * Any other model family or client (e.g. ChatAnthropic) is left untouched.
 def _apply_openai_responses_api_default(model_class: type, model_settings_from_config: dict) -> None:
-    if not issubclass(model_class, BaseChatOpenAI):
+    if not is_base_chat_openai_class(model_class):
         return
     model_name = model_settings_from_config.get("model")
     if not isinstance(model_name, str) or not model_name.lower().startswith("gpt-6"):
@@ -572,7 +570,7 @@ def _matches_official_openai_endpoint(endpoint: object, official_endpoint: str) 
 
 def _is_official_openai_endpoint(model_class: type, model_settings: dict) -> bool:
     """Whether an OpenAI-family client targets the official OpenAI API endpoint."""
-    if not issubclass(model_class, BaseChatOpenAI):
+    if not is_base_chat_openai_class(model_class):
         return False
     if any(getattr(base, "__name__", "") == "AzureChatOpenAI" for base in model_class.__mro__):
         return False
@@ -684,7 +682,9 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     if model_config is None:
         raise ValueError(f"Model {name} not found in config") from None
     model_class = resolve_class(model_config.use, BaseChatModel)
-    if model_class is ChatOpenAI:
+    if is_chat_openai_class(model_class):
+        from deerflow.models.openai_response import GuardedChatOpenAI
+
         model_class = GuardedChatOpenAI
     if model_config.use == "langchain_deepseek:ChatDeepSeek":
         from langchain_deepseek import ChatDeepSeek
