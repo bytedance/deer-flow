@@ -2817,10 +2817,16 @@ async def _submit_overlapping_replays(client, payload, worker, monkeypatch, *, p
     lock = services.goal_thread_lock
     ready = asyncio.Barrier(2)
     release = asyncio.Event()
+    arrivals = 0
 
     @asynccontextmanager
     async def rendezvous(thread_id):
-        await ready.wait()
+        nonlocal arrivals
+        arrivals += 1
+        # Only the two requests meet here. The admitted run takes this lock
+        # again for its metadata and would wait for a partner until it times out.
+        if arrivals <= 2:
+            await ready.wait()
         async with lock(thread_id):
             yield
 

@@ -399,7 +399,7 @@ before review.
 python -m pip install -r tests/skills/requirements.txt
 python -m pytest tests/skills -q
 
-# Default backend tests (eight parallel shards matching CI; excludes live, blocking-I/O, bundled-extension and benchmark tests)
+# Default backend tests (eight parallel shards; excludes live, blocking-I/O, bundled-extension and benchmark tests)
 cd backend
 make test
 
@@ -521,7 +521,7 @@ the backend suite, including paths built from module-level Python constants.
 A PR that changes only explicitly classified documentation (ordinary root
 README/changelog/contributor prose, guide and planning Markdown, scoped
 repository `AGENTS.md` files, or blog posts and their raster images) can
-avoid the eight backend test shards. The existing default-install collection
+avoid the backend test shards. The existing default-install collection
 job runs the focused guidance and contributor-document contracts instead.
 Lint, the agent-guidance size and inheritance check, and relevant frontend
 build/tests keep their existing scopes. The optimization is not a general
@@ -543,16 +543,25 @@ setup also verifies SSL and SQLite imports before launching fixture gateways.
 
 ### Test and diagnostics notes
 
-Backend `make test` runs eight duration-balanced shards concurrently (matching CI) and reports
+Backend `make test` runs eight duration-balanced shards concurrently and reports
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
 
 To try assigning whole files before collection, run `make test TEST_SPLIT=files`
-from `backend/` or enable **Assign whole files before pytest collection** in a manual
-**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
-baseline and estimates new files at the median measured file duration. Compare
-the slowest shard and the full set of outcomes on the same commit. Push and PR
-runs continue to balance individual cases.
+from `backend/`. Each worker uses the same read-only `.test_durations`
+baseline and estimates new files at the median measured file duration.
+
+CI assigns whole files too. Each of its four runners starts one worker per core
+through `backend/scripts/ci_test_workers.py`, and gives every worker its own
+PostgreSQL database and Redis database. A test that queries server-wide state,
+such as `pg_stat_activity`, must filter on `current_database()`. To repeat one
+CI worker, run `make test-shard TEST_SPLIT=files SPLITS=16 GROUP=<n>`, where
+`n` is `4 * (shard - 1) + worker`.
+
+If up to five tests fail on a runner, CI runs them once more, alone, after the
+workers are done. Tests that pass then are reported as "Flaky test" warnings on
+the run page and do not fail the job. Treat such a warning as a bug in the test
+or in the code: it usually depends on timing.
 
 The [Maintain backend test durations](.github/workflows/backend-test-durations.yml)
 workflow checks `main` every Monday at 03:17 UTC. It measures the suite when

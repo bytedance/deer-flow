@@ -73,6 +73,12 @@ This returns:
 - Row count per sheet/file
 - Sample data (first 5 rows)
 
+CSV columns that look like integers in the initial sample are checked for
+fractions in later rows. If fractions appear, the column stays as text when
+large integers and fractions together need more than DuckDB's 38 decimal
+digits or the chosen numeric type cannot read every value (for example,
+`0xff` mixed with `1.25`). Check the reported type before aggregating the column.
+
 ### Step 3: Read the User's Data Documentation
 
 If the user provided a data dictionary or notes with the data, read them before writing SQL. They define codes, units and business rules, such as what counts as a valid order, that `inspect` cannot show.
@@ -170,10 +176,17 @@ JSON export stops before opening the output file if a MAP at any depth has
 UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys. The DuckDB Python
 client can silently merge distinct keys, such as a DECIMAL `1.50` and a DOUBLE
 `1.5` in one UNION, timestamps a nanosecond apart, or times with different
-offsets like `12:00+01` and `11:00+00`. Use `map_entries(<column>)` to export the
-key-value pairs as a list, or CAST the keys to one plain type, such as
-`VARCHAR`. Two keys that would be written as the same JSON text also stop the
-export.
+offsets like `12:00+01` and `11:00+00`. Ordinary finite DATE and TIMESTAMP MAP
+keys export normally; if a DATE or TIMESTAMP key is `infinity` or `-infinity`,
+the export stops before opening the output file because DuckDB maps it to the
+same Python boundary value as a finite date or timestamp. Use
+`map_entries(<column>)` to export key-value pairs as a list, or CAST the keys to
+one plain type, such as `VARCHAR`, to keep both entries. Two keys that would be
+written as the same JSON text also stop the export. Every result-producing
+statement is checked, including `INSERT`/`UPDATE`/`DELETE ... RETURNING` and the
+final statement of multi-statement SQL; unrelated ROW columns without a checked
+MAP keep exporting. On DuckDB 1.x, non-SELECT results with DATE/TIMESTAMP MAP
+columns are rejected before fetching.
 
 ### Parameters
 

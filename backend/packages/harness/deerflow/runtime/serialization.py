@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 
 #: Middleware-internal channels that are checkpoint bookkeeping, not public
@@ -50,6 +51,10 @@ def serialize_lc_object(obj: Any) -> Any:
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
+        # Approval details belong to the checkpoint and model input, not REST or SSE.
+        extra = obj.get("additional_kwargs")
+        if isinstance(extra, dict) and APPROVED_ARGS_KEY in extra and obj.get("type", obj.get("role")) in ("tool", "ToolMessageChunk"):
+            obj = {**obj, "additional_kwargs": {k: v for k, v in extra.items() if k != APPROVED_ARGS_KEY}}
         return {k: serialize_lc_object(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [serialize_lc_object(item) for item in obj]

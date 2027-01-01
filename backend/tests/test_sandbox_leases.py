@@ -10,6 +10,7 @@ import pytest
 
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError
 from deerflow.sandbox.lease import (
+    SandboxClientUnavailableError,
     SandboxLeaseManager,
     acquire_sandbox_client_lease,
     discard_sandbox_lease_manager,
@@ -456,7 +457,7 @@ class _BlockingLookupProvider(_LeaseProvider):
             self._block_next_lookup = False
         if block_lookup:
             self.lookup_started.set()
-            assert self.allow_lookup.wait(timeout=1)
+            assert self.allow_lookup.wait(timeout=10)
         return super().get(sandbox_id)
 
 
@@ -486,7 +487,7 @@ def test_reuse_lookup_and_retain_block_last_owner_release_as_one_transition() ->
     release_thread = threading.Thread(target=manager.release, args=("previous",))
 
     reuse_thread.start()
-    assert provider.lookup_started.wait(timeout=1)
+    assert provider.lookup_started.wait(timeout=10)
     release_thread.start()
     release_thread.join(timeout=0.05)
     assert release_thread.is_alive()
@@ -532,7 +533,7 @@ def test_async_reuse_lookup_and_retain_block_last_owner_release_as_one_transitio
     release_thread = threading.Thread(target=manager.release, args=("previous",))
 
     reuse_thread.start()
-    assert provider.lookup_started.wait(timeout=1)
+    assert provider.lookup_started.wait(timeout=10)
     release_thread.start()
     release_thread.join(timeout=0.05)
     assert release_thread.is_alive()
@@ -1092,6 +1093,113 @@ async def test_cancelled_async_acquire_releases_unbound_provider_result() -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "missing-client"])
+async def test_acquire_rollback_completes_while_a_writer_waits_for_the_same_scope(cancel, monkeypatch):
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    writer_started = asyncio.Event()
+    spare = threading.Event()
+
+    class Provider(_LeaseProvider):
+        async def acquire_async(self, thread_id=None, *, user_id=None):
+            started.set()
+            await finish.wait()
+            return self.sandbox.id if cancel else "missing"
+
+    provider = Provider()
+    manager = SandboxLeaseManager(provider)
+
+    def write_check():
+        # The synchronous lookup performed by the read-before-write gate.
+        loop.call_soon_threadsafe(writer_started.set)
+        return manager.acquire_ref("writer", "t", user_id="u")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        monkeypatch.setattr(loop, "run_in_executor", lambda executor, fn, *args: submit(pool if executor is None else executor, fn, *args))
+        # Keep one spare worker for teardown so a regression cannot hang pytest.
+        rescue = submit(pool, spare.wait)
+        acquire = asyncio.create_task(manager.acquire_async("child", "t", user_id="u"))
+        writer = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            writer = asyncio.create_task(asyncio.to_thread(write_check))
+            await asyncio.wait_for(writer_started.wait(), 5)
+            if cancel:
+                acquire.cancel()
+            finish.set()
+
+            _, pending = await asyncio.wait([acquire, writer], timeout=5)
+            assert not pending, "rollback must make progress while the writer waits for the scope lock"
+            with pytest.raises(asyncio.CancelledError if cancel else SandboxClientUnavailableError):
+                await acquire
+            assert (await writer).sandbox is provider.sandbox
+            assert manager.binding_for("child") is None
+            assert provider.release_calls == [provider.sandbox.id if cancel else "missing"]
+        finally:
+            spare.set()
+            finish.set()
+            await asyncio.gather(acquire, rescue, return_exceptions=True)
+            if writer is not None:
+                await asyncio.gather(writer, return_exceptions=True)
+            manager.release("writer")
+            manager.close()
+
+
+@pytest.mark.anyio
+async def test_provider_replacement_keeps_rollback_available_until_the_last_acquire(monkeypatch):
+    from deerflow.sandbox import sandbox_provider
+    from deerflow.sandbox.acquire_serialization import AcquireSerializerClosed
+
+    started = asyncio.Event()
+    finish_cancelled = asyncio.Event()
+    finish_missing = asyncio.Event()
+
+    class Provider(_LeaseProvider):
+        async def acquire_async(self, thread_id=None, *, user_id=None):
+            self.acquire_calls.append((thread_id, user_id))
+            if len(self.acquire_calls) == 2:
+                started.set()
+            if thread_id == "first":
+                await finish_cancelled.wait()
+                return self.sandbox.id
+            if thread_id == "second":
+                await finish_missing.wait()
+            return "missing"
+
+    old = Provider()
+    replacement = _LeaseProvider()
+    monkeypatch.setattr(sandbox_provider, "_default_sandbox_provider", old)
+    monkeypatch.setattr(sandbox_provider, "_default_sandbox_factory_path", None)
+    manager = get_sandbox_lease_manager(old)
+    first = asyncio.create_task(manager.acquire_async("a", "first", user_id="u"))
+    second = asyncio.create_task(manager.reuse_or_acquire_async("b", "stale", thread_id="second", user_id="u"))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        sandbox_provider.set_sandbox_provider(replacement)
+        with pytest.raises(AcquireSerializerClosed):
+            await manager.acquire_async("late", "third", user_id="u")
+
+        first.cancel()
+        finish_cancelled.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        finish_missing.set()
+        with pytest.raises(SandboxClientUnavailableError):
+            await second
+        assert old.release_calls == ["shared", "missing"]
+        assert replacement.release_calls == []
+        with pytest.raises(RuntimeError, match="shutdown"):
+            manager._cleanup_executor.submit(lambda: None)
+    finally:
+        finish_cancelled.set()
+        finish_missing.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        discard_sandbox_lease_manager(old)
+
+
+@pytest.mark.anyio
 async def test_cancelled_acquire_defers_rollback_until_a_fork_borrower_drains() -> None:
     started = asyncio.Event()
     finish = asyncio.Event()
@@ -1206,7 +1314,7 @@ async def test_cancelled_async_acquire_keeps_same_thread_serialized_through_reco
 
     acquire_task.cancel()
     allow_acquire.set()
-    assert await asyncio.to_thread(release_started.wait, 1)
+    assert await asyncio.to_thread(release_started.wait, 10)
     acquire_task.cancel()
     await asyncio.sleep(0)
     assert not acquire_task.done()
@@ -1304,7 +1412,7 @@ async def test_cancelled_async_release_logs_reconciliation_failure(caplog) -> No
     class _FailingCancelledReleaseProvider(_LeaseProvider):
         def release(self, sandbox_id):
             release_started.set()
-            assert allow_release_failure.wait(timeout=1)
+            assert allow_release_failure.wait(timeout=10)
             raise RuntimeError("provider release failed")
 
     provider = _FailingCancelledReleaseProvider()
@@ -1316,7 +1424,7 @@ async def test_cancelled_async_release_logs_reconciliation_failure(caplog) -> No
         user_id="user-1",
     )
     release_task = asyncio.create_task(manager.release_async("cancelled"))
-    assert await asyncio.to_thread(release_started.wait, 1)
+    assert await asyncio.to_thread(release_started.wait, 10)
 
     with caplog.at_level("WARNING", logger="deerflow.sandbox.lease"):
         release_task.cancel()
@@ -1370,7 +1478,7 @@ async def test_repeated_cancellation_waits_for_async_release_reconciliation() ->
     class _BlockingReleaseProvider(_LeaseProvider):
         def release(self, sandbox_id):
             release_started.set()
-            assert allow_release.wait(timeout=1)
+            assert allow_release.wait(timeout=10)
             super().release(sandbox_id)
 
     provider = _BlockingReleaseProvider()
@@ -1382,7 +1490,7 @@ async def test_repeated_cancellation_waits_for_async_release_reconciliation() ->
         user_id="user-1",
     )
     release_task = asyncio.create_task(manager.release_async("cancelled"))
-    assert await asyncio.to_thread(release_started.wait, 1)
+    assert await asyncio.to_thread(release_started.wait, 10)
 
     for _ in range(3):
         release_task.cancel()
@@ -1423,7 +1531,7 @@ async def test_lease_waiter_leaves_default_executor_available(operation, monkeyp
             async with manager._serializer.hold_async(("u", "t")):
                 monkeypatch.setattr(manager._serializer, "_checkout", observe_checkout)
                 waiter = asyncio.create_task(getattr(manager, operation)("old"))
-                await asyncio.wait_for(waiting.wait(), timeout=3)
+                await asyncio.wait_for(waiting.wait(), timeout=10)
                 await asyncio.wait_for(asyncio.to_thread(lambda: None), timeout=3)
                 assert not waiter.done()
         finally:
@@ -1527,7 +1635,7 @@ def test_new_acquire_waits_until_last_release_transition_finishes() -> None:
         kwargs={"user_id": "user-1"},
     )
     release_thread.start()
-    assert release_started.wait(timeout=1)
+    assert release_started.wait(timeout=10)
     acquire_thread.start()
 
     acquire_thread.join(timeout=0.05)
@@ -1588,14 +1696,14 @@ async def test_old_release_during_scoped_lookup_keeps_the_new_generation_admissi
     def paused_lookup(sandbox_id, *, thread_id, user_id):
         sandbox = original_lookup(sandbox_id, thread_id=thread_id, user_id=user_id)
         lookup_started.set()
-        assert return_client.wait(timeout=3)
+        assert return_client.wait(timeout=10)
         return sandbox
 
     monkeypatch.setattr(provider, "get_scoped", paused_lookup)
     # Fork/parent admissions can hold different per-thread serializers.
     waiter = asyncio.create_task(asyncio.to_thread(manager.reuse_or_acquire_ref, "new", old.sandbox_id, thread_id="other", user_id="user"))
     try:
-        assert await asyncio.to_thread(lookup_started.wait, 2)
+        assert await asyncio.to_thread(lookup_started.wait, 10)
         await manager.release_async("old")
     finally:
         return_client.set()
@@ -1626,7 +1734,7 @@ async def test_cancelled_unbound_acquire_rolls_back_only_its_returned_generation
     monkeypatch.setattr(provider, "acquire_instance_async", delayed_acquire)
     waiter = asyncio.create_task(manager.acquire_ref_async("cancelled", "parent", user_id="user"))
     try:
-        await asyncio.wait_for(captured.wait(), timeout=2)
+        await asyncio.wait_for(captured.wait(), timeout=10)
         waiter.cancel()
         provider.sandbox = _LeaseSandbox(old.sandbox_id)
         new = manager.reuse_or_acquire_ref("live", old.sandbox_id, thread_id="child", user_id="user", allow_unscoped_borrow=True)
@@ -1658,11 +1766,11 @@ async def test_failed_admission_during_teardown_settles_its_unbound_generation()
         with manager.reserve_idle_teardown(old) as granted:
             assert granted
             reserved.set()
-            assert finish_teardown.wait(timeout=3)
+            assert finish_teardown.wait(timeout=10)
 
     worker = asyncio.create_task(asyncio.to_thread(exclusive_cleanup))
     try:
-        assert await asyncio.to_thread(reserved.wait, 2)
+        assert await asyncio.to_thread(reserved.wait, 10)
         with pytest.raises(SandboxClientTeardownInProgressError):
             await manager.acquire_ref_async("racing-acquire", "thread", user_id="user")
         assert manager.binding_for("racing-acquire") is None

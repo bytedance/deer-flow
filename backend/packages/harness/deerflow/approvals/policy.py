@@ -24,6 +24,10 @@ def digest(value: Any) -> str:
 
 
 def resolve_mode(policy: HitlApprovalConfig, context: dict) -> str:
+    if policy._reject_only:
+        # The run only clears a pause. Neither the selected nor the default mode
+        # may let a later call run without review.
+        return "ask"
     mode = context.get("tool_approval_mode", policy.default_mode)
     if mode not in policy.allowed_modes:
         raise ValueError("Tool approval mode is not allowed by the deployment policy")
