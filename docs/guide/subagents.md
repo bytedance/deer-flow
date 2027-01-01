@@ -622,10 +622,14 @@ New manifest submissions require an enabled `LocalSandboxProvider` and
 `sandbox:execute` permission at the time of the call. The Gateway checks its
 current policy. Embedded SDK hosts, including callers of
 `assemble_lead_agent(app_config=...)` and `get_available_tools(app_config=...)`,
-use the policy in their supplied configuration. Use a regular file on
+use their supplied configuration for authorization and first-time local sandbox
+initialization, so an explicit SDK configuration works without a process
+`config.yaml`. Use a regular file on
 the current thread's `/mnt/user-data/uploads/` or `/mnt/user-data/workspace/`
 mount. A nested mount, such as a skill projection, is outside these sources.
-SDK graphs with sandbox support disabled can submit `items` and `item_template`.
+The model sees only `items` and `item_template` when sandbox support is disabled,
+a known non-local provider is configured, or the submitter does not declare
+`accepts_manifest = True`.
 The limits are 8 MiB per file, 16 KiB per line excluding the line ending, and the smaller of 5,000 records and
 `max_items_per_batch`. Each expanded prompt is limited to 100,000 characters,
 and item keys and prompts together share the 10,000,000-character expansion budget.

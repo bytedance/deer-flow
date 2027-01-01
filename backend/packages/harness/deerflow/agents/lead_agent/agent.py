@@ -1210,7 +1210,7 @@ def _assemble_lead_agent(
     from deerflow.runtime.run_origin import origin_kind_of
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
-    from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
+    from deerflow.tools.builtins.batch_task_tool import batch_manifest_advertised, restrict_batch_continuation
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
 
@@ -1546,6 +1546,7 @@ def _assemble_lead_agent(
             interaction_policy=interaction_policy,
             memory_enabled=memory_enabled,
             bash_available=has_bash_tool(authorized_tools),
+            batch_manifest_enabled=batch_manifest_advertised(authorized_tools),
             **batch_options,
         )
         bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
@@ -1731,6 +1732,7 @@ def _assemble_lead_agent(
         memory_enabled=memory_enabled,
         bash_available=has_bash_tool(authorized_tools),
         background_task_available=any(tool.name == "start_background_task" for tool in authorized_tools),
+        batch_manifest_enabled=batch_manifest_advertised(authorized_tools),
         **batch_options,
     )
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)

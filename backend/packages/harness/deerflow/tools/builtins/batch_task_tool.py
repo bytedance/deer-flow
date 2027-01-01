@@ -8,10 +8,10 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import asdict, replace
-from functools import partial
+from functools import cache, partial
 from typing import Annotated, Any, cast
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, c
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
 from deerflow.authz.principal import normalize_authz_attributes
-from deerflow.config.app_config import AppConfig
+from deerflow.config.app_config import AppConfig, peek_loaded_app_config, pop_current_app_config, push_current_app_config
 from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
@@ -257,14 +257,33 @@ def bind_batch_tools(
     provider = submitter_provider if submitter_provider is not None else lambda: submitter
     sandbox_app_config = app_config if isinstance(app_config, AppConfig) and not use_live_sandbox_policy else None
 
-    return tuple(_bind_batch_tool(tool, provider, app_config, sandbox_enabled, sandbox_app_config) for tool in (batch_task, batch_status, cancel_batch, read_batch_result))
+    submission_tool = batch_task
+    if not sandbox_enabled or getattr(provider(), "accepts_manifest", False) is not True or _known_nonlocal_sandbox(app_config):
+        submission_tool = _hide_batch_argument(batch_task, "manifest")
+    return tuple(_bind_batch_tool(tool, provider, app_config, sandbox_enabled, sandbox_app_config) for tool in (submission_tool, batch_status, cancel_batch, read_batch_result))
+
+
+def _known_nonlocal_sandbox(app_config: Any | None) -> bool:
+    from deerflow.sandbox.catalog import resolve_sandbox_descriptor
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    config = app_config if isinstance(app_config, AppConfig) else peek_loaded_app_config()
+    descriptor = resolve_sandbox_descriptor(config.sandbox.use) if isinstance(config, AppConfig) else None
+    if descriptor is not None and descriptor.id != "local":
+        return True
+    binding = get_active_sandbox_binding()
+    return binding is not None and binding.provider_id not in (None, "local")
+
+
+def batch_manifest_advertised(tools: Iterable[BaseTool]) -> bool:
+    return any(tool.name == batch_task.name and tool.args_schema is batch_task.args_schema and "manifest" in tool.tool_call_schema.model_fields for tool in tools)
 
 
 def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> list[BaseTool]:
     """Hide the follow-up argument from the model when authority is absent."""
     if available:
         return tools
-    return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
+    return [_hide_batch_argument(tool, "continuation") if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
 
 
 def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:
@@ -307,22 +326,41 @@ async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str,
     return bool(await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
 
 
-async def _read_manifest(source: str, *, runtime: Runtime, sandbox_app_config: AppConfig | None, require_config: bool, thread_id: str, user_id: str) -> bytes:
+async def _read_manifest(
+    source: str,
+    *,
+    runtime: Runtime,
+    sandbox_app_config: AppConfig | None,
+    require_config: bool,
+    thread_id: str,
+    user_id: str,
+) -> bytes:
     if not _batch_sandbox_enabled.get():
         raise BatchManifestError("The host must enable sandbox access to submit a batch manifest.")
 
     from deerflow.config.paths import get_paths
     from deerflow.sandbox.exceptions import SandboxAuthorizationError
-    from deerflow.sandbox.lease import acquire_sandbox_client_lease, run_sync_lifecycle_operation
+    from deerflow.sandbox.lease import (
+        acquire_sandbox_client_lease,
+        run_sync_lifecycle_operation,
+    )
     from deerflow.sandbox.local import LocalSandboxProvider
     from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
     from deerflow.sandbox.tools import sandbox_authorization_scope_async
 
+    # Provider cold start and thread mount construction both read the current
+    # AppConfig. The lifecycle worker inherits this override and the provider
+    # registry applies its normal binding and singleton rules.
+    if sandbox_app_config is not None:
+        push_current_app_config(sandbox_app_config)
     try:
         async with sandbox_authorization_scope_async(runtime, app_config=sandbox_app_config, require_config=require_config):
             mount = manifest_source_mount(source)
-            provider = await run_sync_lifecycle_operation(get_sandbox_provider)
+            try:
+                provider = await run_sync_lifecycle_operation(get_sandbox_provider)
+            except FileNotFoundError:
+                raise BatchManifestError("Sandbox configuration is unavailable for batch manifests.") from None
             if not isinstance(provider, LocalSandboxProvider):
                 raise BatchManifestError("Batch manifests require LocalSandboxProvider.")
             # Use a fresh holder scoped to the submitting owner and data thread.
@@ -333,7 +371,12 @@ async def _read_manifest(source: str, *, runtime: Runtime, sandbox_app_config: A
                 if not isinstance(sandbox, LocalSandbox):
                     raise BatchManifestError("Manifest source is unavailable in this thread's local sandbox.")
                 root = get_paths().sandbox_user_data_dir(thread_id, user_id=user_id) / mount.rsplit("/", 1)[-1]
-                return await lease.run_sync(sandbox.download_file, source, max_bytes=MAX_MANIFEST_BYTES, required_mount=PathMapping(mount, str(root)))
+                return await lease.run_sync(
+                    sandbox.download_file,
+                    source,
+                    max_bytes=MAX_MANIFEST_BYTES,
+                    required_mount=PathMapping(mount, str(root)),
+                )
             finally:
                 await lease.release()
     except BatchManifestError:
@@ -347,6 +390,9 @@ async def _read_manifest(source: str, *, runtime: Runtime, sandbox_app_config: A
     except Exception:
         logger.exception("Could not read manifest from the thread sandbox")
         raise BatchManifestError("Manifest source is unavailable in this thread's local sandbox.") from None
+    finally:
+        if sandbox_app_config is not None:
+            pop_current_app_config()
 
 
 @tool("batch_task", parse_docstring=True)
@@ -382,16 +428,12 @@ async def batch_task(
     JSON syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files or incomplete
     reads return UNVERIFIED. No schema or business validation is performed.
 
-    Give exactly one of ``items``, ``item_template``, or ``manifest``. When items differ only
-    by a number, such as chunk files 1..M, use ``item_template``: every ``{n}``
+    Give exactly one input form. When items differ only by a number, such as
+    chunk files 1..M, use ``item_template``: every ``{n}``
     in its key, prompt and criteria becomes the item number, so the call stays
     the same size for any count. Template items have no ``depends_on``, and a
     template cannot contain a literal ``{n}``. Keep the template prompt short;
     put long shared instructions in a file the prompt names.
-
-    Use ``manifest`` when an independent item corresponds to each row of an
-    existing local thread JSONL file. Records are frozen at submission and
-    their IDs become result item_key values in file order.
 
     Args:
         title: Short batch name shown to the user.
@@ -580,15 +622,39 @@ async def batch_task(
     )
 
 
+_BATCH_MANIFEST_GUIDANCE = """\n\nUse ``manifest`` when an independent item corresponds to each row of an
+existing local thread JSONL file. Records are frozen at submission and
+their IDs become result item_key values in file order."""
+batch_task.description += _BATCH_MANIFEST_GUIDANCE
 _BATCH_MODEL_SCHEMA = cast(type[BaseModel], batch_task.tool_call_schema)
-_BATCH_MODEL_FIELDS: dict[str, Any] = {name: (field.annotation, field) for name, field in _BATCH_MODEL_SCHEMA.model_fields.items() if name != "continuation"}
-_BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION = create_model(batch_task.name, __doc__=batch_task.description, **_BATCH_MODEL_FIELDS)
 
 
-class _BatchTaskWithoutAdvertisedContinuation(StructuredTool):
+@cache
+def _batch_model_schema(hidden_fields: frozenset[str], description: str) -> type[BaseModel]:
+    fields = {name: (field.annotation, field) for name, field in _BATCH_MODEL_SCHEMA.model_fields.items() if name not in hidden_fields}
+    return create_model(batch_task.name, __doc__=description, **fields)
+
+
+class _BatchTaskModelView(StructuredTool):
+    hidden_model_fields: frozenset[str]
+
     @property
     def tool_call_schema(self) -> type[BaseModel]:
-        return _BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION
+        return _batch_model_schema(self.hidden_model_fields, self.description)
+
+
+def _hide_batch_argument(tool: BaseTool, field: str) -> BaseTool:
+    hidden = tool.hidden_model_fields if isinstance(tool, _BatchTaskModelView) else frozenset()
+    description = tool.description.removesuffix(_BATCH_MANIFEST_GUIDANCE) if field == "manifest" else tool.description
+    # Keep args_schema and the callable intact so a checkpoint can replay a
+    # previously accepted request even when the current model view is narrower.
+    return _BatchTaskModelView(
+        **{
+            **dict(tool),
+            "description": description,
+            "hidden_model_fields": hidden | {field},
+        }
+    )
 
 
 @tool("batch_status", parse_docstring=True)

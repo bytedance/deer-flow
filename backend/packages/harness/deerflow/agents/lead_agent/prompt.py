@@ -490,6 +490,7 @@ def _build_subagent_section(
     app_config: AppConfig | None = None,
     allowed_subagents: list[str] | None = None,
     batch_enabled: bool = False,
+    batch_manifest_enabled: bool = False,
     lead_bash_available: bool = True,
 ) -> str:
     """Build the subagent system prompt section with dynamic subagent limits.
@@ -605,7 +606,20 @@ A single subagent is justified only by material specialist or context-isolation 
 """
     durable_batch_guidance = ""
     if batch_enabled:
-        durable_batch_guidance = """
+        manifest_guidance = (
+            """- For one independent item per record in an existing thread JSONL file, pass
+  `manifest` with `source`, `key_field`, and a shared `instruction`. On
+  LocalSandboxProvider, use `/mnt/user-data/uploads/` or
+  `/mnt/user-data/workspace/`. Keep the file within 8 MiB, each line within
+  16 KiB, and the record count within 5,000 and the deployment limit.
+  Original IDs become `item_key` in the export. Submission freezes the rows
+  and a replay returns the existing batch without reading the file again.
+  Supply exactly one of `items`, `item_template`, and `manifest`.
+"""
+            if batch_manifest_enabled
+            else ""
+        )
+        durable_batch_guidance = f"""
 ## Explicit durable batch mode
 
 `batch_task` is a separate execution mode for a large collection of idempotent
@@ -617,17 +631,9 @@ count and never emulate it by repeatedly calling `task`.
   in `depends_on` and name the result paths needed by dependent items.
 - Give every item a stable unique key; retries reuse that key as idempotency identity.
 - When items differ only by a number (chunk files 1..M), pass `item_template`
-  with `{n}` and `count` instead of listing every item in `items`. Its prompt
+  with `{{n}}` and `count` instead of listing every item in `items`. Its prompt
   stays self-contained and short, and its items have no `depends_on`.
-- For one independent item per record in an existing thread JSONL file, pass
-  `manifest` with `source`, `key_field`, and a shared `instruction`. On
-  LocalSandboxProvider, use `/mnt/user-data/uploads/` or
-  `/mnt/user-data/workspace/`. Keep the file within 8 MiB, each line within
-  16 KiB, and the record count within 5,000 and the deployment limit.
-  Original IDs become `item_key` in the export. Submission freezes the rows
-  and a replay returns the existing batch without reading the file again.
-  Supply exactly one of `items`, `item_template`, and `manifest`.
-- Set total, live-window, and running concurrency separately. A high total never
+{manifest_guidance}- Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.
 - Do not wait for or paste all item results into this run. The Web UI and results
@@ -1164,6 +1170,7 @@ def apply_prompt_template(
     bash_available: bool = True,
     background_task_available: bool = False,
     batch_enabled: bool = True,
+    batch_manifest_enabled: bool = False,
 ) -> str:
     interaction_policy = interaction_policy or RunInteractionPolicy.interactive()
     # Include subagent section only if enabled (from runtime parameter)
@@ -1189,6 +1196,7 @@ def apply_prompt_template(
             app_config=app_config,
             allowed_subagents=allowed_subagents,
             batch_enabled=batch_enabled and is_subagent_batch_runtime_available(),
+            batch_manifest_enabled=batch_manifest_enabled,
             lead_bash_available=bash_available,
         )
     else:

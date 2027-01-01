@@ -27,6 +27,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.model_config import ModelConfig
+from deerflow.config.paths import Paths
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp_scope import (
@@ -86,7 +87,12 @@ def _message(command: Command) -> ToolMessage:
 
 
 class _ScriptedModel(GenericFakeChatModel):
+    batch_tool_schema: dict | None = None
+
     def bind_tools(self, tools, **kwargs):
+        batch = next((tool for tool in tools if getattr(tool, "name", None) == "batch_task"), None)
+        if batch is not None:
+            self.batch_tool_schema = convert_to_openai_tool(batch)["function"]
         return self
 
 
@@ -739,6 +745,62 @@ async def test_sdk_manifest_uses_host_sandbox_policy(batch_service, local_batch_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+async def test_sdk_manifest_initializes_local_provider_from_host_snapshot(batch_service, monkeypatch, tmp_path):
+    from deerflow.config import get_app_config
+
+    _, repository = batch_service
+    paths = Paths(tmp_path / "sandbox-home")
+    paths.ensure_thread_dirs("thread-1", user_id="user-1")
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing-config.yaml"))
+    with pytest.raises(FileNotFoundError):
+        get_app_config()
+    assert sandbox_provider.get_initialized_sandbox_provider() is None
+    assert sandbox_provider.get_active_sandbox_binding() is None
+
+    (paths.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl").write_bytes(b'{"paper_id":"cold-start"}')
+    host_config = AppConfig(sandbox={"use": "local"}, skills={"path": str(tmp_path / "skills")}, subagent_batches={"enabled": True})
+    runtime = SubagentRuntime.from_app_config(host_config, batch_repository=repository)
+    # The worker has its own execution tests. This graph exercises admission only.
+    monkeypatch.setattr(SubagentBatchService, "_run", AsyncMock())
+    model = _ScriptedModel(messages=iter([_template_dispatch({"manifest": _MANIFEST}), AIMessage(content="Done")]))
+    async with runtime:
+        graph = create_deerflow_agent(model, features=RuntimeFeatures(subagent=True, loop_detection=False), subagent_runtime=runtime)
+        state = await graph.ainvoke({"messages": [HumanMessage("Submit the manifest")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": "user-1", "run_id": "run-1"})
+
+    receipt = next(message for message in state["messages"] if isinstance(message, ToolMessage))
+    assert receipt.status == "success", receipt.content
+    items = await repository.list_items(receipt.additional_kwargs["subagent_batch_id"], user_id="user-1")
+    assert [item["item_key"] for item in items] == ["cold-start"]
+
+
+@pytest.mark.parametrize(("sandbox_use", "supports_manifest", "advertised"), [("local", True, True), ("aio", True, False), ("local", False, False)])
+@pytest.mark.parametrize("is_bootstrap", [False, True], ids=["lead", "bootstrap"])
+def test_lead_advertises_manifest_only_when_supported(monkeypatch, sandbox_use, supports_manifest, advertised, is_bootstrap):
+    from deerflow.agents.lead_agent import agent as lead_agent
+
+    config = _lead_manifest_config(AppConfig(sandbox={"use": sandbox_use}))
+    submitter = AsyncMock()
+    if supports_manifest:
+        submitter.accepts_manifest = True
+    monkeypatch.setattr(batch_runtime, "_submitter", submitter)
+    model = _ScriptedModel(messages=iter(()))
+    monkeypatch.setattr(lead_agent, "create_chat_model", lambda **_: model)
+
+    create = Mock(wraps=lead_agent.create_agent)
+    monkeypatch.setattr(lead_agent, "create_agent", create)
+    lead_agent.assemble_lead_agent({"configurable": {"subagent_enabled": True, "is_bootstrap": is_bootstrap}}, app_config=config)
+    tool = next(tool for tool in create.call_args.kwargs["tools"] if tool.name == "batch_task")
+    schema = convert_to_openai_tool(tool)["function"]
+
+    assert ("manifest" in schema["parameters"]["properties"]) is advertised
+    assert ("``manifest``" in schema["description"]) is advertised
+    assert ("`manifest`" in create.call_args.kwargs["system_prompt"]) is advertised
+    assert "continuation" not in schema["parameters"]["properties"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
 @pytest.mark.parametrize("owned_runtime", [True, False], ids=["owned-runtime", "process-runtime"])
 async def test_sdk_without_sandbox_preserves_inline_batch_submissions(batch_service, local_batch_sandbox, monkeypatch, owned_runtime):
     service, repository = batch_service
@@ -760,6 +822,8 @@ async def test_sdk_without_sandbox_preserves_inline_batch_submissions(batch_serv
     receipts = [message for message in state["messages"] if isinstance(message, ToolMessage)]
     assert [receipt.status for receipt in receipts] == ["error", "success", "success"], [receipt.content for receipt in receipts]
     assert "sandbox" in receipts[0].content.lower()
+    assert "manifest" not in model.batch_tool_schema["parameters"]["properties"]
+    assert "``manifest``" not in model.batch_tool_schema["description"]
     lookup.assert_not_called()
     batches = await repository.list_by_thread("thread-1", user_id="user-1")
     assert {batch["id"] for batch in batches} == {receipt.additional_kwargs["subagent_batch_id"] for receipt in receipts[1:]}
