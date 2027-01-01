@@ -2472,6 +2472,12 @@ export const zhCN: Translations = {
       factDeleteConfirmDescription:
         "这条事实会立即从记忆中删除。此操作无法撤销。",
       factDeleteSuccess: "事实已删除",
+      confirmFact: "确认",
+      confirmFactSuccess: "事实已确认",
+      confirmFactStale:
+        "该事实在你查看之后已被修改。请先查看更新后的内容再确认。",
+      factConfirmed: "已确认",
+      factConfirmationCount: "确认次数",
       factContentLabel: "内容",
       factCategoryLabel: "类别",
       factConfidenceLabel: "置信度",
@@ -2483,7 +2489,7 @@ export const zhCN: Translations = {
       factValidationConfidence: "置信度必须是 0 到 1 之间的数字。",
       noFacts: "还没有保存的事实。",
       summaryReadOnly:
-        "摘要分区当前仍为只读。现在你可以清空全部记忆或删除单条事实。",
+        "摘要分区当前仍为只读。现在你可以添加、编辑、确认或删除单条事实，或清空全部记忆。",
       memoryFullyEmpty: "还没有保存任何记忆。",
       factPreviewLabel: "即将删除的事实",
       searchPlaceholder: "搜索记忆",

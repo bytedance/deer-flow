@@ -741,6 +741,8 @@ token and refresh token in the `mcp_oauth_tokens` table (migration
 - Cancelling a run that owns the refresh lets the Gateway finish the request
   and save any rotated tokens before the run exits. The cancelled run never
   calls the tool. Runs waiting for that refresh can cancel immediately.
+  If cancellation arrives while acquiring the lease, DeerFlow releases
+  any newly acquired lease without starting a token request.
 - If the database fails to save the new tokens, the Gateway retries the write
   once under the same lease. It never repeats the token request for this retry.
   Each write, lease renewal and release caps PostgreSQL statement time or
@@ -771,9 +773,15 @@ token and refresh token in the `mcp_oauth_tokens` table (migration
   another instance stored, the error also says that every instance needs the
   same `DEER_FLOW_CREDENTIALS_KEY`.
 - `client_credentials` tokens are not stored; each process requests its own.
-- Tokens stay in process memory, as before, with `database.backend: memory`,
-  in the embedded `DeerFlowClient` (no Gateway), or when the credentials key
-  cannot be loaded. If the database cannot be read or written, the refresh
+- Without a token store (`database.backend: memory` or an embedded
+  `DeerFlowClient`), discovery reuses in-memory rotations for the same owner,
+  server and connection settings. Cancellation skips a queued refresh
+  and lets an in-flight one finish within the 120-second request limit.
+  The session pool retains the 128 most recent connections alongside those
+  still in use. Eviction, a pool reset or a restart can require a new seed.
+- If the credentials key cannot be loaded, only callers sharing the same
+  token manager state can reuse an in-memory rotation.
+  If the database cannot be read or written, the refresh
   fails instead of consuming a refresh token that nothing records; a still-valid
   access token keeps working.
 - A declared multi-instance deployment (`deployment.multi_instance: true`) with
@@ -1227,6 +1235,10 @@ cache keyed by server name. Entries contain the tools, server configuration
 snapshot, normalized interceptor chain, and any pooled stdio session binding.
 Browser-authorized tools are discovered for the signed-in user within each run.
 
+- **Concurrency.** Each server starts tool discovery as soon as its own initial
+  OAuth lookup finishes. Servers without OAuth can start immediately. The
+  cache waits for the discovery batch to finish and publishes successful
+  results in configuration order, regardless of which server responded first.
 - **Reuse.** On every (re)initialization, a server's cached tools are reused only
   when its configuration snapshot and global interceptor chain are unchanged
   *and* it still owns the process's current binding. The chain is checked against
