@@ -2477,6 +2477,22 @@ class TestSummaryRenderBudget:
         assert _BOOK_FAIR_PICKUP_CODE in visible
         assert pickup_details not in visible
 
+    @pytest.mark.parametrize("over_by", [0, 1])
+    def test_supplement_counts_the_newline_before_html_escaping(self, over_by):
+        lines = _book_fair_summary().splitlines()
+        prefix = "Order 40 notes: "
+        # Fill the raw budget exactly with the notes, separator and answer, or exceed it by one.
+        count = durable_context_module._SUMMARY_QUERY_RESCUE_CHAR_BUDGET - len(prefix) - 1 - len(lines[39]) + over_by
+        lines.insert(39, prefix + "&" * count)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content=_BOOK_FAIR_LOOKUP_QUERY)], "summary_text": "\n".join(lines)})
+
+        visible = _model_input_text(model.received[-1])
+        assert prefix + "&amp;" * count in visible
+        assert (_BOOK_FAIR_PICKUP_CODE in visible) == (over_by == 0)
+
     def test_alternating_lookups_do_not_reappend_the_base_summary(self):
         summary = _book_fair_summary()
         model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
