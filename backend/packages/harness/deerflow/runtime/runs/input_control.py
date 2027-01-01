@@ -93,7 +93,7 @@ class RunInputControl:
         self.children: dict[ChildKey, tuple[ChildInputGate, str | None]] = {}
         self.interrupted_children: set[ChildKey] = set()
         self.receipts: list[HumanMessage] = []
-        self.deferred_usage: list[tuple[str, dict[str, int], str | None]] = []
+        self.deferred_usage: list[tuple[str, dict[str, int], str | None, str | None]] = []
         self.pending_calls: set[ChildKey] = set()
         self.finished_calls: set[ChildKey] = set()
         self.on_result = on_result
@@ -217,7 +217,7 @@ class RunInputControl:
                         child_gate.resume.clear()
                     self.pending_calls.add(key)
                     self.observed_tasks.add(native)
-                    watcher = asyncio.create_task(self._observe(native, call_id, dispatch))
+                    watcher = asyncio.create_task(self._observe(native, call_id, dispatch, result_id=gate.result_id))
                     self.tasks.add(watcher)
                     return ToolMessage(
                         id=gate.result_id,
@@ -233,7 +233,7 @@ class RunInputControl:
             await asyncio.gather(native, return_exceptions=True)
             raise
 
-    async def _observe(self, native, call_id, dispatch):
+    async def _observe(self, native, call_id, dispatch, *, result_id: str | None = None):
         dispatch_id = dispatch.id if isinstance(dispatch.id, str) and dispatch.id else None
         key = _child_key(call_id, dispatch_id)
         try:
@@ -246,11 +246,17 @@ class RunInputControl:
         from deerflow.agents.middlewares.delegation_ledger import extract_delegations
         from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY, normalize_token_usage
 
+        if result_id is None:
+            child = self.children.get(key)
+            if child is not None:
+                result_id = child[0].result_id
+            elif isinstance(message.id, str) and message.id:
+                result_id = message.id
         self.finished_calls.add(key)
         self.delegations.extend({**entry, "run_id": self.inputs.run_id} for entry in extract_delegations([dispatch, message]))
         usage = normalize_token_usage(message.additional_kwargs.get(SUBAGENT_TOKEN_USAGE_KEY))
         if usage:
-            self.deferred_usage.append((call_id, usage, dispatch_id))
+            self.deferred_usage.append((call_id, usage, dispatch_id, result_id))
         self.receipts.append(
             HumanMessage(
                 content=json.dumps({"source": "subagent", "task_call_id": call_id, "result": message.content}, ensure_ascii=False),
