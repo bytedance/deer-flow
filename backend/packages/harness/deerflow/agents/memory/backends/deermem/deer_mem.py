@@ -68,6 +68,15 @@ def _call_backend(operation):
         raise MemoryDuplicateFactIdError(str(exc)) from exc
 
 
+_VALID_FACT_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _require_valid_fact_id(fact_id: str) -> None:
+    # The path builder rejects such an ID with ValueError; no stored fact can have it.
+    if not isinstance(fact_id, str) or not _VALID_FACT_ID_RE.fullmatch(fact_id):
+        raise KeyError(fact_id)
+
+
 def _legacy_source_value(source: Any) -> str:
     """Project structured source metadata back to the legacy public string."""
     if isinstance(source, str):
@@ -676,6 +685,7 @@ class DeerMem(MemoryManager):
         agent_name: str | None = None,
         user_id: str | None = None,
     ) -> dict[str, Any]:
+        _require_valid_fact_id(fact_id)
         memory_data = _call_backend(
             lambda: self._updater.delete_memory_fact(
                 fact_id,
@@ -695,6 +705,7 @@ class DeerMem(MemoryManager):
         agent_name: str | None = None,
         user_id: str | None = None,
     ) -> dict[str, Any]:
+        _require_valid_fact_id(fact_id)
         memory_data = _call_backend(
             lambda: self._updater.update_memory_fact(
                 fact_id,
@@ -716,9 +727,7 @@ class DeerMem(MemoryManager):
         expected_revision: int | None = None,
         expected_content: str | None = None,
     ) -> dict[str, Any]:
-        # The path builder rejects such an ID with ValueError; no stored fact can have it.
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", fact_id):
-            raise KeyError(fact_id)
+        _require_valid_fact_id(fact_id)
         memory_data = _call_backend(
             lambda: self._updater.confirm_memory_fact(
                 fact_id,
