@@ -39,7 +39,7 @@ def main() -> int:
             print_success,
             yellow,
         )
-        from wizard.writer import write_config_yaml, write_env_file
+        from wizard.writer import is_local_sandbox_use, write_config_yaml, write_env_file
 
         project_root = Path(__file__).resolve().parents[1]
         config_path = project_root / "config.yaml"
@@ -144,7 +144,7 @@ def main() -> int:
             print(f"  {green('✓')} Web fetch:  {fetch_provider.display_name}")
         else:
             print(f"  {'—':>3} Web fetch:  not configured")
-        sandbox_label = "Local sandbox" if execution.sandbox_use.endswith("LocalSandboxProvider") else "Container sandbox"
+        sandbox_label = "Local sandbox" if is_local_sandbox_use(execution.sandbox_use) else "Container sandbox"
         print(f"  {green('✓')} Execution:  {sandbox_label}")
         if execution.include_bash_tool:
             print(f"  {green('✓')} Bash:       enabled")

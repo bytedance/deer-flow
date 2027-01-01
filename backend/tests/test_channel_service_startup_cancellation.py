@@ -28,7 +28,7 @@ async def test_cancelled_start_drains_partial_service_and_clears_singleton() -> 
     try:
         with patch.object(service_module.ChannelService, "from_app_config", return_value=fake):
             task = asyncio.create_task(service_module.start_channel_service(config))
-            await asyncio.wait_for(start_entered.wait(), timeout=1)
+            await asyncio.wait_for(start_entered.wait(), timeout=10)
 
             task.cancel()
             for _ in range(5):

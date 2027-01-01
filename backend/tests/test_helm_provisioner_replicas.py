@@ -208,6 +208,12 @@ def test_min_available_helper_normalizes_named_numbers_before_string_functions()
     assert re.search(r"printf .*\(got %v\).*\$raw", helper), "the hint still shows the raw value the operator supplied"
 
 
+def test_provisioner_role_grants_only_the_required_metadata_patch_permissions() -> None:
+    role = _by_kind(_render_chart("provisioner.enabled=true"), "Role", "-provisioner")
+    patched = {(group, resource) for rule in role["rules"] if "patch" in rule["verbs"] for group in rule["apiGroups"] for resource in rule["resources"]}
+    assert patched == {("", "pods")}
+
+
 def test_operator_notes_document_the_provisioner_replicas() -> None:
     values = VALUES.read_text(encoding="utf-8")
     readme = README.read_text(encoding="utf-8")

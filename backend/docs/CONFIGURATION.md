@@ -206,13 +206,40 @@ the Gateway logs one warning per such revision.
 
 ### Recursion Limits
 
-Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
-budget when the request does not include an explicit value. It defaults to
-`100`; raise it for deployments whose normal tasks need longer agent loops.
-Valid request values take precedence, while invalid values fall back to the
-configured default. `max_recursion_limit` (default `1000`) caps both sources to
-limit runaway LLM cost. Both settings are read per run, so changes apply to the
-next request without a Gateway restart.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles every middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs use `lead_agent.max_turns` (default `50`; one turn is one model
+call plus the tools it runs). The runtime converts it into super-steps from the
+middleware chain the run actually assembled, so built-in, config-declared and
+extension middlewares are counted. It also enforces the turn budget at the model
+boundary: a looping model stops before starting a model call beyond
+`max_turns`, while a final response still runs its exit hooks. The budget
+belongs to the run: a Goal continuation is a separate graph invocation on the
+same run and spends the same budget, and a new run starts from a fresh one. Set
+`lead_agent.max_turns: null` to disable the turn budget.
+
+Precedence:
+
+1. A valid positive `recursion_limit` in the run request is a raw super-step
+   override and takes precedence. The Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`. It is operator-owned configuration and is not clamped
+   by `max_recursion_limit`; a resolved value above the ceiling logs a warning
+   and is honored.
+3. When `lead_agent.max_turns` is `null` (or the graph is not a Lead Agent
+   graph), the top-level `recursion_limit` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+All fields are read per run, so changes apply to the next request without a
+Gateway restart. Unmigrated configs that customize `recursion_limit` or
+`max_recursion_limit` and omit `lead_agent.max_turns` load with the turn budget
+disabled (`max_turns: null`), matching the v72 upgrade migration, so their raw
+limits keep governing until the operator sets `lead_agent.max_turns` explicitly.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it
@@ -223,7 +250,19 @@ These settings also apply to IM channel runs. A `recursion_limit` in an IM
 channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
-Embedded `DeerFlowClient` runs retain their own defaults and per-call options.
+Scheduled-task launches use `scheduler.recursion_limit` (default `1000`) as a
+raw super-step override. Embedded `DeerFlowClient` runs retain their own
+defaults and per-call options.
+
+**Upgrade note (behavior change):** every run that sends no explicit
+`recursion_limit` now gets the `lead_agent.max_turns` budget (default 50 turns).
+The Web UI used to send a hard-coded `1000` super-steps (about 55–60 turns). IM
+channels without a channel default and API callers that omitted the field used to get
+the top-level `recursion_limit` (default `100`, about 6 turns); they now also run up
+to 50 turns. To keep a raw budget for them, set `lead_agent.max_turns: null`.
+Runs launched from inside a run (`start_background_task`, batch continuations) resolve
+their own budget the same way, and inherit `recursion_limit` only when the parent run
+carried an explicit request value.
 
 ### Models
 
@@ -288,6 +327,8 @@ models:
     use_responses_api: true
     output_version: responses/v1
 ```
+
+DeerFlow sends function tools with `strict: false` on this endpoint unless a tool sets `strict` itself, which is what `/v1/chat/completions` assumes. The Responses API would otherwise apply strict mode, in which a model can write a tool call's arguments without end.
 
 For OpenAI-compatible gateways (for example Novita or OpenRouter), keep using `langchain_openai:ChatOpenAI` and set `base_url`:
 
@@ -696,7 +737,7 @@ HTTP 400 INVALID_ARGUMENT: function call `<tool>` in the N. content block is
 missing a `thought_signature`.
 ```
 
-Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it re-injects the tool-call signatures (sourced from `AIMessage.additional_kwargs["tool_calls"]`) into every outgoing payload:
+Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when parsing responses and serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it captures tool-call signatures from both non-streaming and streaming responses (`extra_content.google.thought_signature` on Google's official endpoints as well as top-level `thought_signature` / `thoughtSignature` on third-party proxies) and re-injects them into every outgoing payload:
 
 ```yaml
 models:
@@ -939,7 +980,7 @@ Notes:
 - A manual trigger remains explicit even while the recurring schedule is paused: it may wait in the durable queue and run later, while the task itself stays paused. Transitioning an enabled task to paused still cancels its waiting occurrence atomically.
 - Queue admission, PATCH/resume, pause, and delete serialize on the parent task row. Per-thread FIFO spans all active states, so an older `launching` or `running` occurrence blocks a newer queued occurrence on the same reused thread as well as an older `queued` occurrence.
 - Multi-instance reconciliation uses the run ownership lease: a live peer run is preserved, an expired lease is atomically taken over before its scheduled row is interrupted, and a stale Pod cannot overwrite a newer Pod's parent-task bookkeeping.
-- `recursion_limit` is the LangGraph super-step cap for scheduler-launched runs (default 1000, matching the web UI's interactive budget). Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
+- `recursion_limit` is the raw LangGraph super-step cap for scheduler-launched runs (default 1000). It is passed as an explicit request value, so it overrides `lead_agent.max_turns`, the turn budget interactive runs use by default. Values above `max_recursion_limit` (default 1000) are clamped. This field is read at dispatch, so a YAML edit applies to the next scheduled run without a Gateway restart.
 - Poller fields (`enabled`, `multi_instance`, `poll_interval_seconds`, `lease_seconds`, `max_concurrent_runs`, `max_concurrent_runs_per_user`, `queue_timeout_seconds`, `min_once_delay_seconds`) are restart-required; edits need a Gateway restart.
 - **Upgrade note (behavior change):** one owner now runs at most 2 scheduled runs at a time by default (before, up to `max_concurrent_runs`). Set `scheduler.max_concurrent_runs_per_user: 0` to restore the old behavior; the drain stays fair to owners either way.
 - **Upgrade note:** before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either run the scheduler on exactly one Gateway worker or enable `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The startup gate now rejects the unsafe combination instead of allowing it to start silently.
@@ -1130,6 +1171,23 @@ power loss there.
 - Other SQLite files keep their own settings: the DeerMem search index, the task history archive and the sandbox network policy database.
 - Restart the Gateway after a change. Until then, its connections can use different levels.
 
+### SQLite schema migrations
+
+Gateway startup and `alembic upgrade head` can check an up-to-date database
+while another connection holds the write lock. An upgrade or downgrade to the
+current revision also stays read-only when you use its full ID or a unique
+prefix. Alembic takes the write lock before resolving relative steps such as
+`downgrade -1`.
+
+`alembic current` can read the version alongside a writer. `alembic ensure_version`
+only requests the write lock if the version table is missing.
+
+When the schema needs to change, Alembic acquires the write lock and checks
+the version table again so it sees any migration that finished while it waited.
+It commits all revisions in the command together. Other writers must wait until
+it commits or rolls back. `alembic stamp` also takes the write lock, even when
+stamping the current revision.
+
 ### Agent Storage
 
 Custom agent **definitions** (`config.yaml` + `SOUL.md`) are stored per-user on
@@ -1174,6 +1232,11 @@ uv run --no-sync --project backend python backend/scripts/migrate_agents_to_db.p
 ```
 
 The importer is idempotent (already-present agents are skipped) and leaves the source files untouched, so reverting `agent_storage.backend` to `file` is a clean rollback. Agent *memory* (`memory.json`) is unaffected by this switch.
+
+The importer also preserves existing Windows reserved device names (such as
+`nul`) from older POSIX installations. New definitions still reject these
+names. With the file backend, setup can edit an existing per-user reserved
+definition but cannot create one by shadowing a shared definition.
 
 With `backend: db`, retained legacy files do not block HTTP or `update_agent`
 updates to the imported SQL definitions. With `backend: file`, shared legacy
@@ -1746,6 +1809,10 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 - `str_replace` - String replacement in files
 - `bash` - Execute bash commands
 
+In the local sandbox, a UTF-8 encoding error during `str_replace` or a
+`write_file` overwrite leaves the original file intact. Windows writes in
+place, so a disk failure during the write can still leave a partial file.
+
 #### Delegated Fetch Backend Isolation
 
 Browserless, Crawl4AI, Firecrawl, and fastCRW perform navigation, redirects,
@@ -1881,7 +1948,7 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
-> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields; provider-specific unknown-key enforcement under `sandbox.options` currently runs when calling `resolve_and_validate_sandbox_config()` (Gateway startup and `get_sandbox_provider()` do not yet invoke it automatically). Once startup binding consumes `sandbox.options`, changing it requires restarting the Gateway.
+> **Startup sandbox binding & `sandbox.options`**: DeerFlow validates and binds one active sandbox configuration per process (`EffectiveSandboxBindingSpec`, inspectable via `get_active_sandbox_binding()`) at Gateway startup, `DeerFlowClient` initialization, and unbound cold `get_sandbox_provider()` while keeping provider construction lazy. Initializing a second host or client with an incompatible sandbox configuration fails fast with `SandboxConfigBindingError` (or `SystemExit` at Gateway startup), while equivalent normalized configurations reuse the active binding; bare `AppConfig.from_file()` does not invoke the validator automatically. After hot-reloading `config.yaml`, `get_app_config().sandbox` reflects disk state while the active startup binding, lazy provider construction snapshot (used when the provider singleton is constructed), and provider singleton remain pinned until process restart. `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and migrated sandbox providers; built-in providers keep their existing top-level `sandbox.*` fields, and changing `sandbox` or `sandbox.options` requires restarting the process.
 
 **Local Workspace** (provides workspace file tools):
 ```yaml
@@ -1916,10 +1983,12 @@ is attempted, and the container is recycled instead of being returned to the
 warm pool. Session-level cleanup does not clear that quarantine because a
 timed-out create may commit after cleanup has already returned.
 
-`prewarm` is disabled by default and applies only to asynchronous AIO and veFaaS runs with
-an unconditional outer execution-lease cleanup: the Gateway/embedded run worker
-and native subagent executor. Direct `create_deerflow_agent(...).ainvoke()` and
-`.astream()` calls retain ordinary lazy acquisition even when this setting is on.
+`prewarm` is disabled by default and applies only to providers whose sandbox
+catalog capability declares `supports_prewarm` (currently the built-in `aio` and
+`vefaas` providers), with an unconditional outer execution-lease cleanup: the
+Gateway/embedded run worker and native subagent executor. Direct
+`create_deerflow_agent(...).ainvoke()` and `.astream()` calls retain ordinary
+lazy acquisition even when this setting is on.
 For likely sandbox turns (for example, code fences or explicit shell commands),
 startup can overlap the first model call. Authorization is checked before
 speculation and checked again when a tool uses the sandbox. The acquisition
@@ -1949,7 +2018,54 @@ time, so parallel tool calls can wait for a slow runtime health check.
 Recovery verifies the runtime's identity and retires a confirmed failure under
 the ownership lease before acquiring a replacement.
 
-Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
+For remote AIO, a cold acquire that misses the active and warm pools verifies
+an existing Pod before the first tool call. It checks the Pod UID, Service
+binding and readiness, probes `GET /v1/sandbox`, then takes the ownership lease
+before rechecking that the same ready Pod still serves that URL. This blocks
+the previous Gateway's idle reaper during the final check. If verification
+fails or the lease lapses or changes hands, the Gateway discards the client
+and defers acquisition. A missing Service permits creation only after the provisioner
+confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
+reclaim or startup orphan adoption, which retain their existing liveness policy.
+
+During a handoff, the previous Gateway keeps the remote connection open for
+existing executions and SDK operations. Once it observes ownership loss, it
+stops lending that client to new callers. Acquisitions defer until existing
+work drains, then verify the Pod and endpoint through cold discovery. This
+also applies if the previous Gateway reclaims a lapsed lease after a failed
+handoff.
+
+Cold replacement rechecks the Pod's failure or policy mismatch under the
+teardown lease. The Gateway checks ownership immediately before recording
+the Pod UID in shared quarantine and again before sending DELETE.
+Enabled shell and Bash capacity checks require positive
+integer limits. Missing or invalid limits defer acquisition. Resuming a
+quarantined Pod deletion requires a record for its exact UID and follows
+the same cross-Gateway recovery grace as a new replacement. If the Service
+has already disappeared, periodic Service listings preserve that grace
+while the UID remains quarantined and unowned. A record for an older UID
+does not prevent adoption of a verified successor.
+
+Upgrade the [provisioner](../../docker/provisioner/README.md) before the Gateway.
+Single-sandbox status and list requests are read-only. Service binding proof
+comes from the UID returned during Pod creation. Status reads and idempotent
+creates preserve existing Service annotations. A missing or stale binding
+requires operator-coordinated draining and replacement of the affected Pod and
+Service, respecting active users and ownership leases. Repeated reads leave
+that proof unchanged. Cold discovery requires no additional RBAC permissions.
+
+Missing cold-adoption fields report the required provisioner-first upgrade;
+an unverified binding identifies the missing creation proof and controlled replacement;
+a false readiness value reports the Pod's readiness wait. Missing evidence
+still defers cold adoption when automatic restart is disabled. Retrying never
+turns an uncertain observation into permission to create or delete a Pod.
+
+The schema check precedes phase-specific deferrals, so older provisioners also
+report the upgrade hint for Pending or Terminating Pods. Debug logs for the
+check after probing identify changes to presence, generation, URL, broker mode
+or replacement state using field names only, with snapshot values omitted.
+
+Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing
 client still go through recovery. Restart the Gateway to apply this setting.
 A command that was already submitted is never replayed automatically.
@@ -1988,9 +2104,10 @@ Use the matching provisioner image for crash-loop detection and generation-fence
 recovery. An indeterminate health result alone permits cached reuse. A Pending
 or Terminating Pod, or a Pod without a ready Service, defers reuse. Recovery
 deletes the verified Pod UID and removes a Service only when it is bound to
-that UID. An unbound Service can be reused by the replacement Pod. If the Pod
-delete fails after Service removal, the next acquire uses Pod presence to
-resume the recorded teardown.
+that UID. Recovery preserves an unbound Service. Retaining missing or stale
+creation proof can defer later cold adoption until operator-coordinated
+replacement. If the Pod delete fails after Service removal, the next acquire
+uses Pod presence to resume the recorded teardown.
 
 ```yaml
 sandbox:
@@ -2200,6 +2317,26 @@ acquisition raises `SandboxCapacityExceededError` before calling the SDK. This
 can protect a namespace ResourceQuota only when one Gateway process owns the
 provider and `replicas` does not exceed the quota's pod capacity.
 
+Without `thread_workspace`, the sandbox holds the thread's remote files.
+If an eviction is still deleting that sandbox, the Gateway returns HTTP 503
+and keeps the local thread data. Retry thread deletion after the eviction
+finishes. When retrying a failed deletion, the provider waits up to
+`ready_timeout` for termination or a 404. An unconfirmed retry keeps the
+slot occupied until deletion is confirmed or the original lifetime expires.
+
+With `overflow_policy: reject`, the provider also waits for confirmation
+after warm eviction, thread cleanup or failed setup of a newly created
+sandbox. If the server accepts the deletion but a temporary status check
+failure prevents confirmation, the Gateway returns HTTP 503 for thread
+deletion and keeps the local data for a retry.
+
+At capacity, a later acquisition rechecks unconfirmed deletions before
+rejecting the request or evicting another sandbox. If an earlier holder of
+the requested workspace occupies the last slot, the provider can terminate
+that holder before reserving the slot. Handoff checks known holders missing
+from the claim listing and waits for stopping holders to finish. If their
+status is unavailable, retry the acquisition later.
+
 **boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
 
 ```yaml
@@ -2321,18 +2458,16 @@ configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
 The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
 8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
-`boxd`, `tenki`), though the standard Docker Compose launcher
-(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
-`scripts/doctor.py` and `scripts/setup_wizard.py`), `lark-cli`
-runtime detection, and provisioner startup checks still require full
-`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
-catalog, but is not supported by `make docker-start` yet). Sandbox prewarm
-resolves the same catalog descriptors, so the `aio` and `vefaas` short IDs opt
-into speculation exactly like their full class paths; unregistered custom
-providers keep the legacy `:AioSandboxProvider` / `:VeFaaSSandboxProvider`
-class-name opt-in. Blank, unknown, or malformed `sandbox.use` values — and any
-class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
-gating;
+`boxd`, `tenki`). The standard Docker Compose launcher (`make docker-start` /
+`scripts/sandbox-mode.sh`) recognizes short ID `aio` and both the canonical and
+legacy AIO class paths; `scripts/doctor.py` recognizes those AIO spellings and
+the `local` short ID, and `scripts/dev_multi_instance.py` recognizes the same
+AIO spellings, while the setup wizard writes canonical class paths and treats
+`local` as local. Sandbox
+prewarm and `lark-cli` runtime detection use the catalog descriptors for all
+built-in identifiers. Blank, unknown, or malformed
+`sandbox.use` values — and any class path inside the `deerflow.sandbox.local`
+namespace — fail closed for Bash gating;
 unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
 (`True` or `False`) on their `SandboxProvider` subclass (capability checks never
 import modules on the event loop, so the declaration takes effect once the
@@ -2770,6 +2905,7 @@ models:
 - `DEER_FLOW_PROJECT_ROOT` - Project root for relative runtime paths
 - `DEER_FLOW_CONFIG_PATH` - Custom config file path
 - `DEER_FLOW_EXTENSIONS_CONFIG_PATH` - Custom extensions config file path
+- `DEER_FLOW_EXTENSIONS_DIR` - Persistent directory for runtime-installed extensions. When set, `deerflow extensions install` writes there instead of the checkout's dependency files and `config.yaml`. See [Runtime-installed extensions](../../docs/guide/deployment.md#runtime-installed-extensions)
 - `DEER_FLOW_HOME` - Runtime state directory (defaults to `.deer-flow` under the project root)
 - `DEER_FLOW_CREDENTIALS_KEY` - At-rest encryption key(s) for stored credentials; comma-separate to rotate. See [Credentials encryption key](#credentials-encryption-key-deer_flow_credentials_key)
 - `DEER_FLOW_SKILLS_PATH` - Skills directory when `skills.path` is omitted
@@ -3046,7 +3182,14 @@ hitl_approval:
 Clients select `context.tool_approval_mode` per run from the operator's `allowed_modes`.
 The default ceiling permits Ask and Auto. Full requires explicitly adding `full`
 to that operator-owned list; the client selection is not persisted server-side
-and cannot extend the ceiling.
+and cannot extend the ceiling. While the gate is enabled, a mode outside
+`allowed_modes` is rejected with 422 `invalid_approval_mode`; while it is disabled,
+such a mode is ignored. All paused calls can still be rejected while the gate is
+disabled. The run that processes the rejection uses Ask for later calls, whatever
+the selected or default mode, and denies the ones that need approval. The web
+composer remembers the last selection per browser. If the policy no longer allows
+it, the composer shows and sends `default_mode`, or the strictest allowed mode when
+`default_mode` is more permissive than the selection.
 This setting is separate from Flash/Thinking/Pro/Ultra. `deny_tools` blocks in
 every mode. `always_ask_tools` requires a human in every mode and cannot receive
 a chat grant. Uninspectable tool implementations cannot receive chat grants.

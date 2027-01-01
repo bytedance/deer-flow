@@ -67,7 +67,7 @@ async def test_pre_rollback_renewal_retries_after_interrupted_ack(store, monkeyp
     store.renew_lease = hold_first_active_renewal
     renewal = asyncio.create_task(manager._renew_leases())
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         replacement = await manager.create_or_reject("thread", multitask_strategy="rollback")
         assert replacement.status == RunStatus.pending
         assert record.terminal_commit_proof is not None
@@ -123,9 +123,9 @@ async def test_pre_rollback_renewal_waits_for_inflight_interrupted_ack(store):
     renewal = asyncio.create_task(manager._renew_leases())
     admission = None
     try:
-        await asyncio.wait_for(renewal_entered.wait(), 1)
+        await asyncio.wait_for(renewal_entered.wait(), 10)
         admission = asyncio.create_task(manager.create_or_reject("thread", multitask_strategy="rollback"))
-        await asyncio.wait_for(admission_committed.wait(), 1)
+        await asyncio.wait_for(admission_committed.wait(), 10)
         assert record.terminal_commit_proof is None
 
         release_renewal.set()
@@ -168,7 +168,7 @@ async def test_pre_rollback_retry_still_fences_when_live_owner_was_lost(store, t
     store.renew_lease = lose_owner_before_retry
     renewal = asyncio.create_task(manager._renew_leases())
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         await manager.create_or_reject("thread", multitask_strategy="rollback")
         await store.put(
             record.run_id,

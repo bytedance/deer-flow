@@ -159,6 +159,7 @@ export interface ThreadContextUsage {
 
 export interface ThreadTokenUsageResponse {
   thread_id: string;
+  active_usage_tracked?: boolean;
   total_tokens: number;
   total_input_tokens: number;
   total_output_tokens: number;

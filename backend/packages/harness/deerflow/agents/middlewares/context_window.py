@@ -11,7 +11,7 @@ Nothing here mutates the messages it receives; callers pass request copies.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -24,7 +24,7 @@ from deerflow.agents.middlewares.durable_context_middleware import durable_conte
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import FINAL_TURN_MESSAGE_NAME, ORIGINAL_USER_CONTENT_KEY, SUBAGENT_LIMIT_MESSAGE_NAME, UNTRUSTED_INPUT_KEY
 
 CONTEXT_TRIM_POLICY = "preserve_injected_context_v1"
 
@@ -331,10 +331,17 @@ def _active_turn_start(messages: list[Any]) -> int:
         )
     if start is None:
         return next((i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)), 0)
+    return min(user_request_indices(messages, start))
 
-    # The UI sends quotes and sidecar context before the question. The server
-    # can insert a date or memory reminder between them.
-    for index in reversed(range(start)):
+
+def user_request_indices(messages: Sequence[object], user_index: int) -> Iterator[int]:
+    """Yield the question and its attached references, newest first.
+
+    Trimming protects the turn from its earliest reference. Compaction needs
+    just the input messages, even across an intervening date or memory reminder.
+    """
+    yield user_index
+    for index in reversed(range(user_index)):
         message = messages[index]
         if isinstance(message, (AIMessage, ToolMessage)):
             break
@@ -342,10 +349,21 @@ def _active_turn_start(messages: list[Any]) -> int:
             continue
         kwargs = message.additional_kwargs
         if kwargs.get("hide_from_ui") and (kwargs.get("conversation_quote_context") is True or kwargs.get("sidecar_context") is True):
-            start = index
+            yield index
         elif _is_caller_input(message):
             break
-    return start
+
+
+def _ends_with_notice(messages: Any, *names: str) -> bool:
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    return isinstance(last, HumanMessage) and last.name in names and not _is_caller_input(last)
+
+
+def ends_with_final_turn_notice(messages: Any) -> bool:
+    """Return True when the request ends with the subagent's final-turn notice."""
+    return _ends_with_notice(messages, FINAL_TURN_MESSAGE_NAME)
 
 
 def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
@@ -365,7 +383,9 @@ def _partition_messages(messages: list[Any]) -> tuple[list[Any], list[Any], list
     head_end = 0
     while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
         head_end += 1
-    tail_start = _active_turn_start(messages)
+    # These notices ask about the work before them, so they never start a turn.
+    ends_with_notice = _ends_with_notice(messages, FINAL_TURN_MESSAGE_NAME, SUBAGENT_LIMIT_MESSAGE_NAME)
+    tail_start = _active_turn_start(messages[:-1] if ends_with_notice else messages)
     if tail_start <= head_end:
         return None
     head = list(messages[:head_end])
@@ -472,8 +492,25 @@ def trim_messages_to_budget(
     the oldest remaining units are dropped. Returns None when the request cannot
     be reduced (the protected messages exceed the budget, or nothing is
     droppable), so callers surface or retry instead of sending a request they
-    know will fail.
+    know will fail. A final-turn notice that does not fit next to the protected
+    messages is left out, because it is worth less than the results it asks for.
     """
+    trimmed = _trim_history_to_budget(messages, target_tokens=target_tokens, digest_tool_outputs=digest_tool_outputs, token_counter=token_counter)
+    if trimmed is not None or not ends_with_final_turn_notice(messages):
+        return trimmed
+    without_notice = messages[:-1]
+    if token_counter(without_notice) <= target_tokens:
+        return without_notice
+    return _trim_history_to_budget(without_notice, target_tokens=target_tokens, digest_tool_outputs=digest_tool_outputs, token_counter=token_counter)
+
+
+def _trim_history_to_budget(
+    messages: list[Any],
+    *,
+    target_tokens: int,
+    digest_tool_outputs: bool,
+    token_counter: Callable[..., int],
+) -> list[Any] | None:
     partition = _partition_messages(messages)
     if partition is None:
         return None
@@ -513,7 +550,38 @@ def trim_messages_for_overflow(
        floor when that strictly shrinks the request and — for a numeric
        provider limit — demonstrably fits ``hard_input_limit`` after accounting
        for output reserve and token-count scaling.
+    4. If no history can be dropped, leave out a final-turn notice.
     """
+    trim = partial(
+        _trim_history_for_overflow,
+        exc=exc,
+        detail=detail,
+        current_tokens=current_tokens,
+        fixed_overhead_tokens=fixed_overhead_tokens,
+        output_reserve_tokens=output_reserve_tokens,
+        token_counter=token_counter,
+    )
+    result = trim(messages)
+    if result is not None or not ends_with_final_turn_notice(messages):
+        return result
+    without_notice = messages[:-1]
+    total = token_counter(without_notice) + max(0, fixed_overhead_tokens)
+    plan = plan_overflow_target(exc, detail, current_tokens, output_reserve_tokens=output_reserve_tokens)
+    if total < current_tokens and (plan.used_heuristic or total <= (plan.hard_input_limit or 0)):
+        return without_notice, total
+    return trim(without_notice)
+
+
+def _trim_history_for_overflow(
+    messages: list[Any],
+    *,
+    exc: BaseException,
+    detail: str,
+    current_tokens: int,
+    fixed_overhead_tokens: int,
+    output_reserve_tokens: int | None,
+    token_counter: Callable[..., int],
+) -> tuple[list[Any], int] | None:
     if not isinstance(messages, list) or current_tokens <= 0:
         return None
     overhead = max(0, fixed_overhead_tokens)
