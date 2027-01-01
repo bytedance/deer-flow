@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from langgraph.types import Interrupt
 from sqlalchemy import event, update
 from test_batch_dependencies import claim, create, finish
 from test_batch_dependencies import repo as _repo_fixture
@@ -13,7 +14,8 @@ from deerflow.persistence.engine import get_engine, get_session_factory
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
-from deerflow.runtime import CancelOutcome, RunManager, RunStatus
+from deerflow.runtime import CancelOutcome, MemoryStreamBridge, RunContext, RunManager, RunStatus, run_agent
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
 
 repo = _repo_fixture
 
@@ -284,6 +286,53 @@ async def test_orphan_recovery_honors_cancellation_before_owner_heartbeat(repo, 
             batch = await repo.get_batch("batch", user_id=run.user_id)
             assert (batch["status"], batch["continuation_status"]) == ("cancelled", "cancelled")
     finally:
+        await peer.shutdown()
+        await owner.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["interrupt", "rollback", None])
+async def test_linked_write_respects_cancellation_during_input_pause(repo, monkeypatch, action):
+    runs = RunRepository(get_session_factory())
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=300)
+    owner = RunManager(store=runs, worker_id="owner-worker", run_ownership_config=ownership)
+    peer = RunManager(store=runs, worker_id="peer-worker", run_ownership_config=ownership)
+    bridge = MemoryStreamBridge()
+
+    class PausingAgent:
+        async def astream(self, graph_input, **kwargs):
+            yield {"messages": [], "__interrupt__": (Interrupt(value={"question": "Continue?"}, id="pause"),)}
+
+    try:
+        run = await owner.create_or_reject("thread")
+        items = [{"key": "read", "prompt": "Read"}, {"key": "write", "prompt": "Write", "depends_on": ["read"]}]
+        await create(repo, items, run_id=run.run_id, user_id=run.user_id, continuation={"prompt": "Report"})
+        [read] = await claim(repo)
+        assert await finish(repo, read)
+
+        stage = owner.set_status_if_not_cancelled
+
+        async def stage_then_heartbeat(run_id, status, **kwargs):
+            result = await stage(run_id, status, **kwargs)
+            if status == RunStatus.waiting_for_input and not kwargs.get("persist", True):
+                if action:
+                    assert await peer.cancel(run_id, action=action) == CancelOutcome.requested
+                await owner._renew_leases()
+            return result
+
+        monkeypatch.setattr(owner, "set_status_if_not_cancelled", stage_then_heartbeat)
+        ctx = RunContext(checkpointer=None, event_store=MemoryRunEventStore())
+        await run_agent(bridge, owner, run, ctx=ctx, agent_factory=lambda **kwargs: PausingAgent(), graph_input={}, config={})
+        assert run.abort_event.is_set() == (action is not None)
+        stored = await runs.get(run.run_id, user_id=run.user_id)
+        assert (stored["status"], stored["cancel_action"]) == ("waiting_for_input", action)
+
+        assert [item["item_key"] for item in await claim(repo)] == ([] if action else ["write"])
+        read, write = await repo.list_items("batch", user_id=run.user_id)
+        assert read["status"] == "succeeded"
+        assert (write["status"], write["attempt"]) == (("cancelled", 0) if action else ("leased", 1))
+    finally:
+        await bridge.close()
         await peer.shutdown()
         await owner.shutdown()
 

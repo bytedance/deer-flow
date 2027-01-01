@@ -99,8 +99,8 @@ def _source_cancelled() -> ColumnElement[bool]:
         RunRow.stop_reason.is_distinct_from(BATCH_IGNORED_STOP_REASON),
         or_(
             RunRow.status.in_(BATCH_CANCEL_RUN_STATUSES),
-            # A staged error or lease takeover can commit after the cancellation.
-            RunRow.status.in_(("pending", "running", "error")) & RunRow.cancel_action.in_(("interrupt", "rollback")),
+            # A staged pause or error can commit after the peer accepts cancellation.
+            RunRow.cancel_action.in_(("interrupt", "rollback")),
             RunRow.status.in_(("success", "error")) & RunRow.stop_reason.in_(GOAL_RUN_HARD_STOP_REASONS),
         ),
     )
