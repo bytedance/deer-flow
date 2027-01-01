@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from langchain_core.runnables.config import var_child_runnable_config
@@ -27,6 +28,7 @@ from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
+from deerflow.subagents.batch_manifest import BatchManifestError, expand_manifest
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest, batch_execution_owner
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
@@ -59,10 +61,15 @@ _BROWSER_EVIDENCE_FIELDS = (
 
 def _submission_digest(request: BatchSubmitRequest) -> str:
     """Fingerprint requested work independently of run metadata and service defaults."""
-    payload = {
+    payload: dict[str, Any] = {
         "title": request.title,
         "subagent_type": request.subagent_type,
-        "items": [
+    }
+    if request.manifest is not None:
+        # A checkpoint replays the descriptor, independent of the live file.
+        payload["manifest"] = request.manifest.descriptor.model_dump()
+    else:
+        payload["items"] = [
             {
                 "key": item["key"],
                 "prompt": item["prompt"],
@@ -70,11 +77,8 @@ def _submission_digest(request: BatchSubmitRequest) -> str:
                 "depends_on": item.get("depends_on") or [],
             }
             for item in request.items
-        ],
-        "max_live_items": request.max_live_items,
-        "max_running_items": request.max_running_items,
-        "continuation": request.continuation,
-    }
+        ]
+    payload.update(max_live_items=request.max_live_items, max_running_items=request.max_running_items, continuation=request.continuation)
     # Bind retries to the caller without changing any legacy named digest.
     if request.execution_spec.get("anonymous") is True:
         payload["anonymous"] = True
@@ -424,6 +428,7 @@ class SubagentBatchService:
 
     # cancel_batch enforces runs:cancel for follow-ups with the caller's authority.
     accepts_continuation_authority = True
+    accepts_manifest = True
 
     def __init__(
         self,
@@ -778,29 +783,37 @@ class SubagentBatchService:
             return False
         return await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key)
 
+    async def _capture_continuation(self, request: BatchSubmitRequest) -> dict[str, Any] | None:
+        if not request.continuation:
+            return None
+        if self._prepare_continuation is None or self._dispatch_continuation is None:
+            raise ValueError("Automatic follow-up requires an authorized Gateway runtime")
+        return await self._prepare_continuation(request)
+
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
         owner = batch_execution_owner(request.user_id, request.execution_spec)
         if owner is None and (self._resolve_principal is not None or request.continuation):
             raise ValueError("Account verification and automatic follow-up require a named batch owner")
-        continuation = None
-        if request.continuation:
-            if self._prepare_continuation is None or self._dispatch_continuation is None:
-                raise ValueError("Automatic follow-up requires an authorized Gateway runtime")
-            continuation = await self._prepare_continuation(request)
+        manifest = request.manifest
+        dispatch_scoped = request.submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX)
+        find_submission = getattr(self._repository, "find_submission", None)
+        if manifest is not None and (request.items or not dispatch_scoped or not callable(find_submission)):
+            raise ValueError("Batch manifests require a dispatch-scoped submission with no listed items and replay support.")
 
+        continuation = await self._capture_continuation(request) if manifest is None else None
         execution_spec = request.execution_spec
-        if request.submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX):
+        lookup_submission = None
+        if dispatch_scoped:
             digest = await run_assembly(_submission_digest, request)
             # The existing execution snapshot carries the fingerprint through SDK adapters.
             execution_spec = {**execution_spec, BATCH_SUBMISSION_DIGEST_KEY: digest}
-            find_submission = getattr(self._repository, "find_submission", None)
             if callable(find_submission):
-                existing = await find_submission(user_id=request.user_id, thread_id=request.thread_id, submission_key=request.submission_key, digest=digest)
-                if existing is not None:
+                lookup_submission = partial(find_submission, user_id=request.user_id, thread_id=request.thread_id, submission_key=request.submission_key, digest=digest)
+                if (existing := await lookup_submission()) is not None:
                     return existing
 
-        total = len(request.items)
-        if total < 1 or total > self._config.max_items_per_batch:
+        items = request.items
+        if manifest is None and not 1 <= len(items) <= self._config.max_items_per_batch:
             raise ValueError(f"Batch item count must be between 1 and {self._config.max_items_per_batch}")
         # `or` would read an explicit 0 as "unset", substitute the configured
         # default, and hide the caller's value from the range guards below --
@@ -813,6 +826,16 @@ class SubagentBatchService:
             raise ValueError(f"max_running_items must be between 1 and {self._config.max_running_items_per_batch}")
         if max_running > max_live:
             raise ValueError("max_running_items must not exceed max_live_items")
+        if manifest is not None:
+            continuation = await self._capture_continuation(request)
+            try:
+                data = await manifest.read()
+                items = await run_assembly(expand_manifest, manifest.descriptor, data, max_items=self._config.max_items_per_batch)
+            except BatchManifestError:
+                # A peer may have committed while this read or validation failed.
+                if lookup_submission is not None and (existing := await lookup_submission()) is not None:
+                    return existing
+                raise
         return await self._repository.create_batch(
             batch_id=f"subagent-batch-{uuid.uuid4().hex}",
             user_id=request.user_id,
@@ -822,7 +845,7 @@ class SubagentBatchService:
             submission_key=request.submission_key,
             title=request.title,
             subagent_type=request.subagent_type,
-            items=request.items,
+            items=items,
             max_live_items=max_live,
             max_running_items=max_running,
             max_attempts=self._config.max_attempts,

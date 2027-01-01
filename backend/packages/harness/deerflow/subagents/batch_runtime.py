@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, NotRequired, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict
 
 from deerflow.runtime.user_context import DEFAULT_USER_ID
+
+if TYPE_CHECKING:
+    from deerflow.subagents.batch_manifest import BatchTaskManifest
 
 BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
 BATCH_SUBMISSION_KEY_PREFIX = "batch-v1:"
 BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"
+MAX_BATCH_EXPANSION_CHARS = 10_000_000
+MAX_BATCH_ITEM_PROMPT_CHARS = 100_000
 
 
 def batch_execution_owner(user_id: str, spec: dict[str, Any]) -> str | None:
@@ -33,6 +39,12 @@ class BatchItemInput(TypedDict):
 
 
 @dataclass(frozen=True)
+class BatchManifestSubmission:
+    descriptor: BatchTaskManifest
+    read: Callable[[], Awaitable[bytes]]
+
+
+@dataclass(frozen=True)
 class BatchSubmitRequest:
     user_id: str
     thread_id: str
@@ -48,6 +60,7 @@ class BatchSubmitRequest:
     continuation: str | None = None
     continuation_authority: Any = None
     continuation_context: dict[str, Any] | None = None
+    manifest: BatchManifestSubmission | None = None
 
 
 class SubagentBatchSubmitter(Protocol):
@@ -60,6 +73,10 @@ class SubagentBatchSubmitter(Protocol):
     building any item, unless ``has_submission`` reports that the same model
     call already created a batch: that replay is built and submitted, so the
     digest check returns the original batch or a conflict.
+
+    Set ``accepts_manifest = True`` to accept a manifest descriptor and a
+    call-local reader. Match replays before invoking the reader; persist only
+    the resulting items and the submission digest.
     """
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]: ...

@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import json
 import os
@@ -14,10 +15,13 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
+from sqlalchemy import func, select
 from sqlalchemy.schema import DropSchema
+from support.symlinks import symlink_or_skip
 
 from deerflow.agents.factory import create_deerflow_agent
 from deerflow.agents.features import RuntimeFeatures
+from deerflow.authz.provider import AuthzDecision
 from deerflow.config.app_config import AppConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
@@ -28,6 +32,7 @@ from deerflow.mcp_scope import (
 )
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
+from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
@@ -404,6 +409,292 @@ _CHUNK_TEMPLATE = {
     "first": 2,
 }
 
+_MANIFEST = {
+    "source": "/mnt/user-data/uploads/papers.jsonl",
+    "key_field": "paper_id",
+    "instruction": "Extract the method and limitations.",
+}
+
+
+async def _assert_no_manifest_rows(repository):
+    assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+    async with get_session_factory()() as session:
+        assert await session.scalar(select(func.count()).select_from(SubagentBatchItemRow)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+async def test_manifest_preserves_record_ids_and_order(batch_service, local_batch_sandbox):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes('{"paper_id":" 论文-B ","method":"first"}\r\n{"paper_id":"paper-a","method":"second"}'.encode())
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"items": [], "manifest": _MANIFEST}))
+
+    assert receipt.status == "success", receipt.content
+    batch_id = receipt.additional_kwargs["subagent_batch_id"]
+    items = await repository.list_items(batch_id, user_id="user-1", include_prompt=True)
+    assert [(item["position"], item["item_key"]) for item in items] == [(0, " 论文-B "), (1, "paper-a")]
+    assert all(_MANIFEST["instruction"] in item["prompt"] for item in items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+async def test_manifest_rejects_duplicate_ids_atomically(batch_service, local_batch_sandbox):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"a"}\n{"paper_id":"b"}\n{"paper_id":"a"}\n')
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": _MANIFEST}))
+
+    assert receipt.status == "error"
+    assert "line 3" in receipt.content.lower() and "line 1" in receipt.content.lower()
+    await _assert_no_manifest_rows(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replace", "delete"])
+async def test_manifest_checkpoint_replay_ignores_source_changes_and_lowered_limit(batch_service, local_batch_sandbox, change):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"a"}\n{"paper_id":"b"}\n')
+    receipts = []
+
+    @wrap_tool_call
+    async def lose_first_receipt(request, handler):
+        command = await handler(request)
+        receipts.append(_message(command))
+        if len(receipts) == 1:
+            raise RuntimeError("Lost receipt before checkpoint")
+        return command
+
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "thread-1"}}
+    model = _ScriptedModel(messages=iter([_template_dispatch({"manifest": _MANIFEST}), AIMessage(content="Done")]))
+
+    def graph(submitter):
+        return create_agent(model=model, tools=tool_module.bind_batch_tools(submitter), checkpointer=checkpointer, middleware=[lose_first_receipt])
+
+    with pytest.raises(RuntimeError, match="Lost receipt before checkpoint"):
+        await graph(service).ainvoke({"messages": [HumanMessage("Process the records")]}, config, context={"user_id": "user-1", "run_id": "run-1"})
+    if change == "delete":
+        source.unlink()
+    else:
+        source.write_bytes(b'{"paper_id":"replacement"}\n')
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=1), runtime_config=SubagentRuntimeConfig())
+    await graph(lowered).ainvoke(None, config, context={"user_id": "user-1", "run_id": "resumed-run"})
+
+    assert [receipt.status for receipt in receipts] == ["success", "success"], [receipt.content for receipt in receipts]
+    batch_id = receipts[0].additional_kwargs["subagent_batch_id"]
+    assert receipts[1].additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["a", "b"]
+    if change == "replace":
+        new = await _submit_through_graph(lowered, _template_dispatch({"manifest": _MANIFEST}, message_id="ai-new"), "new-run")
+        assert new.status == "success", new.content
+        assert [item["item_key"] for item in await repository.list_items(new.additional_kwargs["subagent_batch_id"], user_id="user-1")] == ["replacement"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"manifest": {**_MANIFEST, "source": "/mnt/user-data/workspace/new.jsonl"}},
+        {"manifest": {**_MANIFEST, "key_field": "other"}},
+        {"manifest": {**_MANIFEST, "instruction": "Other work"}},
+        {"manifest": _MANIFEST, "max_live_items": 80},
+        {"items": [{"key": "a", "prompt": "Other work"}]},
+    ],
+    ids=["source", "key-field", "instruction", "capacity", "input-form"],
+)
+async def test_manifest_replay_reports_conflicts_without_reading(batch_service, local_batch_sandbox, args):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"a"}')
+    first = await _submit_through_graph(service, _template_dispatch({"manifest": _MANIFEST}))
+    source.unlink()
+
+    conflict = await _submit_through_graph(service, _template_dispatch(args), "resumed-run")
+
+    assert first.status == "success", first.content
+    assert conflict.status == "error" and "submission conflict" in conflict.content.lower()
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [first.additional_kwargs["subagent_batch_id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"", "file is empty"),
+        (b'{"paper_id":"first"}\n\n', "line 2: blank"),
+        (b'{"paper_id":"\xff"}', "line 1: invalid utf-8"),
+        (b'{"paper_id":', "line 1: invalid"),
+        (b'["a"]', "line 1: expected a json object"),
+        (b'{"paper_id":"a","paper_id":"b"}', "line 1: duplicate json object key"),
+        (b'{"paper_id":"a","details":{"x":1,"x":2}}', "line 1: duplicate json object key"),
+        (b'{"paper_id":"a","score":NaN}', "line 1: non-finite json constant"),
+        (b'{"id":"a"}', "line 1: key_field"),
+        (b'{"paper_id":42}', "line 1: key_field"),
+        (b'{"paper_id":""}', "line 1: key_field"),
+        (b'{"paper_id":"' + b"a" * 129 + b'"}', "line 1: key_field"),
+        (rb'{"paper_id":"\ud800"}', "line 1: key_field"),
+        (rb'{"paper_id":"\u0000"}', "line 1: key_field"),
+    ],
+)
+async def test_manifest_rejects_invalid_jsonl_without_storing_rows(batch_service, local_batch_sandbox, data, error):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(data)
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": _MANIFEST}))
+
+    assert receipt.status == "error" and error in receipt.content.lower()
+    assert str(source) not in receipt.content
+    await _assert_no_manifest_rows(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("kind", ["host-path", "traversal", "outputs", "other-thread", "symlink", "directory", "fifo"])
+async def test_manifest_only_reads_regular_files_in_thread_mounts(batch_service, local_batch_sandbox, kind):
+    service, repository = batch_service
+    paths = local_batch_sandbox
+    source = paths.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    paths.ensure_thread_dirs("other-thread", user_id="user-1")
+    other = paths.sandbox_uploads_dir("other-thread", user_id="user-1") / source.name
+    other.write_bytes(b'{"paper_id":"private"}')
+    path = _MANIFEST["source"]
+    if kind == "host-path":
+        path = str(other)
+    elif kind == "traversal":
+        path = "/mnt/user-data/uploads/../workspace/papers.jsonl"
+    elif kind == "outputs":
+        path = "/mnt/user-data/outputs/papers.jsonl"
+    elif kind == "symlink":
+        symlink_or_skip(source, other)
+    elif kind == "directory":
+        source.mkdir()
+    elif kind == "fifo":
+        if os.name != "posix":
+            pytest.skip("FIFOs require a POSIX host")
+        os.mkfifo(source)
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": {**_MANIFEST, "source": path}}))
+
+    assert receipt.status == "error" and "manifest source" in receipt.content.lower()
+    assert str(other) not in receipt.content and str(source) not in receipt.content
+    await _assert_no_manifest_rows(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+async def test_manifest_authorizes_runtime_owner_before_sandbox_lookup(batch_service, monkeypatch):
+    service, repository = batch_service
+    decision = AsyncMock(return_value=AuthzDecision(allow=False))
+    app_config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, authorization={"enabled": True})
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.authz.sandbox_authz.resolve_authorization_provider", lambda _: SimpleNamespace(aauthorize=decision))
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: pytest.fail("sandbox accessed before authorization"))
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": _MANIFEST}))
+
+    assert receipt.status == "error" and "access is not permitted" in receipt.content.lower()
+    decision.assert_awaited_once()
+    request = decision.await_args.args[0]
+    assert (request.principal.user_id, request.resource, request.action) == ("user-1", "sandbox", "execute")
+    await _assert_no_manifest_rows(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize(
+    ("limit", "count", "instruction", "error"),
+    [(2, 3, "Extract.", "line 3: at most 2"), (5_001, 5_001, "Extract.", "line 5001: at most 5,000"), (5_000, 120, "x" * 90_000, "expand to more than 10,000,000")],
+)
+async def test_manifest_record_and_expansion_limits_are_checked_before_insert(batch_service, local_batch_sandbox, limit, count, instruction, error):
+    _, repository = batch_service
+    service = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=limit), runtime_config=SubagentRuntimeConfig())
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes("".join(json.dumps({"paper_id": str(i)}) + "\n" for i in range(count)).encode())
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": {**_MANIFEST, "instruction": instruction}}))
+
+    assert receipt.status == "error" and error in receipt.content.lower()
+    await _assert_no_manifest_rows(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("over", ["file", "line", None])
+async def test_manifest_byte_limits_at_the_boundary(batch_service, local_batch_sandbox, over):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_work_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    line_limit = 16 * 1024
+    if over == "line":
+        line = b'{"paper_id":"a","text":"\xe8\xae\xba"}'
+        source.write_bytes(line.ljust(line_limit + 1) + b"\r\n")
+    else:
+        exact_line = b'{"paper_id":"' + b"a" * 128 + b'"}'
+        rows = [exact_line.ljust(line_limit) + b"\r\n"]
+        for index in range(510):
+            line = json.dumps({"paper_id": f"paper-{index}"}).encode()
+            rows.append(line.ljust(line_limit - 1) + b"\n")
+        rows.append(b'{"paper_id":"final"}'.ljust(line_limit - 2))
+        data = b"".join(rows)
+        assert len(data) == 8 * 1024 * 1024
+        source.write_bytes(data + (b" " if over == "file" else b""))
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": {**_MANIFEST, "source": "/mnt/user-data/workspace/papers.jsonl"}}))
+
+    if over:
+        error = "manifest file exceeds 8,388,608" if over == "file" else "line 1: line exceeds 16,384"
+        assert receipt.status == "error" and error in receipt.content.lower(), receipt.content
+        await _assert_no_manifest_rows(repository)
+    else:
+        assert receipt.status == "success", receipt.content
+        batch = await repository.get_batch(receipt.additional_kwargs["subagent_batch_id"], user_id="user-1")
+        assert batch["total_items"] == 512
+
+
+@pytest.mark.asyncio
+async def test_concurrent_manifest_submissions_use_the_committed_snapshot(batch_service, local_batch_sandbox, monkeypatch):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"first"}')
+    first_ready, second_ready, committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    insert = repository.create_batch
+
+    async def concurrent_insert(**kwargs):
+        if kwargs["items"][0]["key"] == "first":
+            first_ready.set()
+            await second_ready.wait()
+            batch = await insert(**kwargs)
+            committed.set()
+            return batch
+        second_ready.set()
+        await committed.wait()
+        return await insert(**kwargs)
+
+    monkeypatch.setattr(repository, "create_batch", concurrent_insert)
+    args = {"manifest": _MANIFEST}
+    tasks = [asyncio.create_task(_submit_through_graph(service, _template_dispatch(args)))]
+    try:
+        await asyncio.wait_for(first_ready.wait(), timeout=10)
+        source.write_bytes(b'{"paper_id":"second"}')
+        tasks.append(asyncio.create_task(_submit_through_graph(service, _template_dispatch(args), "resumed-run")))
+        first, second = await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert first.status == second.status == "success", (first.content, second.content)
+    batch_id = first.additional_kwargs["subagent_batch_id"]
+    assert second.additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["first"]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -433,7 +724,11 @@ async def test_item_template_submits_the_built_items(batch_service, args, expect
     ("args", "error"),
     [
         ({}, "at least one item"),
-        ({"items": [{"key": "a", "prompt": "one"}], "item_template": {"prompt": "Do {n}", "count": 2}}, "not both"),
+        ({"items": [{"key": "a", "prompt": "one"}], "item_template": {"prompt": "Do {n}", "count": 2}}, "exactly one"),
+        ({"items": [{"key": "a", "prompt": "one"}], "manifest": _MANIFEST}, "exactly one"),
+        ({"item_template": _CHUNK_TEMPLATE, "manifest": _MANIFEST}, "exactly one"),
+        ({"manifest": {**_MANIFEST, "key_field": ""}}, "key_field"),
+        ({"manifest": {**_MANIFEST, "extra": 1}}, "extra"),
         ({"item_template": {"key": "same", "prompt": "Do {n}", "count": 2}}, "{n} in key"),
         ({"item_template": {"prompt": "Same work", "count": 2}}, "{n} in prompt"),
         ({"item_template": {"key": "k" * 125 + "{n}", "prompt": "Do {n}", "count": 2, "first": 999}}, "Item 1000 of the template is invalid: key"),
@@ -451,6 +746,10 @@ async def test_item_template_submits_the_built_items(batch_service, args, expect
     ids=[
         "neither",
         "both",
+        "items-with-manifest",
+        "template-with-manifest",
+        "empty-key-field",
+        "unknown-manifest-field",
         "constant-key",
         "constant-prompt",
         "key-too-long",

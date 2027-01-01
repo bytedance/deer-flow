@@ -488,7 +488,7 @@ submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
 
-When the items of a batch differ only by a number, such as chunk files `chunk-1.csv` to `chunk-M.csv`, the lead passes `item_template` instead of `items`: one `prompt`, an optional `key` (default `item-{n}`) and optional `acceptance_criteria`, each with `{n}` where the item number goes, plus `count` and an optional `first` (default 1). `batch_task` builds the items in code before submission, so the tool call has the same size for any count and the model does not write out a long list, which its output limit would cut short. The built items are submitted, stored and shown exactly like listed ones. Before any item is built, `count` is checked against `max_items_per_batch`; the item with the highest number is built first, and `count` times its size (key, prompt and criteria) must stay within 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling. Longer shared instructions go in a file the prompt names, or the work is split into several batches. `first` is at most 1,000,000,000, and the template's criteria have the same 20 × 500 character bound as `task`, checked again after `{n}` is replaced. The build runs off the event loop. Only the literal `{n}` is replaced, template items carry no `depends_on`, and a call gives either `items` or `item_template` (an empty `items` list counts as absent).
+When the items of a batch differ only by a number, such as chunk files `chunk-1.csv` to `chunk-M.csv`, the lead passes `item_template`: one `prompt`, an optional `key` (default `item-{n}`) and optional `acceptance_criteria`, each with `{n}` where the item number goes, plus `count` and an optional `first` (default 1). `batch_task` builds the items in code before submission, so the tool call has the same size for any count and the model does not write out a long list, which its output limit would cut short. The built items are submitted, stored and shown exactly like listed ones. Before any item is built, `count` is checked against `max_items_per_batch`; the item with the highest number is built first, and `count` times its size (key, prompt and criteria) must stay within 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling. Longer shared instructions go in a file the prompt names, or the work is split into several batches. `first` is at most 1,000,000,000, and the template's criteria have the same 20 × 500 character bound as `task`, checked again after `{n}` is replaced. The build runs off the event loop. Only the literal `{n}` is replaced, and template items carry no `depends_on`.
 
 Each model response can create a batch even when the provider reuses a tool-call
 ID. A new batch's submission receipt counts its items as pending.
@@ -599,6 +599,79 @@ When Gateway workers share file storage, concurrent managed-subagent creates for
 Native workers support per-subagent `thinking_enabled` and `reasoning_effort` through YAML configuration and the managed-subagent API. Unconfigured workers keep the existing thinking-off request; the selected model's required-thinking policy, supported effort values and aliases still apply. These settings do not inherit the lead agent's thinking preferences.
 
 For example, independent read-only research can run concurrently when the wall-clock savings outweigh duplicated discovery and synthesis cost, while a repository refactor with shared files and sequential test feedback remains with the lead agent. When `max_concurrent_subagents` is `1`, parallel and multi-batch routing guidance is disabled; delegation remains available only for material specialist or context-isolation benefit.
+
+### Submit a batch from JSONL
+
+Give exactly one of `items`, `item_template`, and `manifest`. An empty `items`
+list counts as absent. When a thread already has one JSON record per independent,
+read-only or idempotent task, the lead can submit the file in one call.
+
+```python
+batch_task(
+    title="Extract paper methods and limitations",
+    subagent_type="general-purpose",
+    manifest={
+        "source": "/mnt/user-data/uploads/papers.jsonl",
+        "key_field": "paper_id",
+        "instruction": "Extract the research method and limitations. Return a JSON object with method and limitations.",
+    },
+)
+```
+
+On `LocalSandboxProvider`, use a regular file under the current thread's
+`/mnt/user-data/uploads/` or `/mnt/user-data/workspace/`. The caller needs
+`sandbox:execute` permission for new submissions. The limits are 8 MiB per file,
+16 KiB per line excluding the line ending, and the smaller of 5,000 records and
+`max_items_per_batch`. Each expanded prompt is limited to 100,000 characters,
+and item keys and prompts together share the 10,000,000-character expansion budget.
+
+Use UTF-8 with LF or CRLF and an optional final line ending. Each line is a JSON
+object. Its exact `key_field` value becomes the unique `item_key` and its line
+order determines the zero-based `position`. IDs are strings of 1–128 characters
+without NUL characters. Blank lines, invalid JSON, duplicate object keys, missing
+or duplicate IDs, and any limit violation reject the entire file before any
+items are queued. Each subagent receives the shared instruction and its own
+record as task input. Workers and manual retries use the frozen task content.
+Replaying the same dispatch returns its stored receipt even if the file changes
+or disappears, or the deployment lowers its item limit. A changed manifest
+descriptor or other submission parameters for the same dispatch cause a conflict.
+A new dispatch reads the file again.
+
+After the batch reaches a terminal state, download its existing
+`results.jsonl` export from the batch panel or
+`GET /api/threads/{thread_id}/subagent-batches/{batch_id}/results.jsonl`.
+Keep a copy of the submitted JSONL for reconciliation if the source will change.
+Join by the export's `item_key`. The stored `result` is report text, so check
+execution status and validate the requested JSON fields in your script.
+
+```python
+import json
+
+def rows(path):
+    with open(path, encoding="utf-8") as file:
+        yield from map(json.loads, file)
+
+pending = {record["paper_id"]: record for record in rows("papers.jsonl")}
+for item in rows("results.jsonl"):
+    key = item["item_key"]
+    record = pending.pop(key, None)
+    if record is None:
+        print(key, "unexpected or duplicate result")
+        continue
+    if item["status"] != "succeeded" or item["result_truncated"]:
+        print(key, "incomplete", item["status"])
+        continue
+    try:
+        report = json.loads(item["result"])
+        if not isinstance(report, dict) or not {"method", "limitations"} <= report.keys():
+            raise ValueError("missing report fields")
+    except (TypeError, ValueError):
+        print(key, "malformed report")
+        continue
+    print(record["paper_id"], report["method"], report["limitations"])
+for key in pending:
+    print(key, "missing from export")
+```
 
 ## Tool restrictions
 

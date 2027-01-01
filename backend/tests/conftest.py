@@ -379,6 +379,25 @@ def _auto_user_context(request):
 
 
 @pytest.fixture
+def local_batch_sandbox(monkeypatch, tmp_path):
+    from deerflow.config.paths import Paths
+    from deerflow.sandbox import sandbox_provider
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+    from deerflow.sandbox.local import LocalSandboxProvider
+
+    paths = Paths(tmp_path / "sandbox-home")
+    paths.ensure_thread_dirs("thread-1", user_id="user-1")
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    provider = LocalSandboxProvider()
+    monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
+    try:
+        yield paths
+    finally:
+        discard_sandbox_lease_manager(provider)
+        provider.shutdown()
+
+
+@pytest.fixture
 def load_document_converter():
     """Install one extension document converter as the process's loaded extensions."""
     from deerflow_extension_api import DocumentConverterRegistry, require_capability

@@ -619,6 +619,14 @@ count and never emulate it by repeatedly calling `task`.
 - When items differ only by a number (chunk files 1..M), pass `item_template`
   with `{n}` and `count` instead of listing every item in `items`. Its prompt
   stays self-contained and short, and its items have no `depends_on`.
+- For one independent item per record in an existing thread JSONL file, pass
+  `manifest` with `source`, `key_field`, and a shared `instruction`. On
+  LocalSandboxProvider, use `/mnt/user-data/uploads/` or
+  `/mnt/user-data/workspace/`. Keep the file within 8 MiB, each line within
+  16 KiB, and the record count within 5,000 and the deployment limit.
+  Original IDs become `item_key` in the export. Submission freezes the rows
+  and a replay returns the existing batch without reading the file again.
+  Supply exactly one of `items`, `item_template`, and `manifest`.
 - Set total, live-window, and running concurrency separately. A high total never
   implies that all items become live or run at once.
 - Use `batch_status` for compact progress and `cancel_batch` for cancellation.
