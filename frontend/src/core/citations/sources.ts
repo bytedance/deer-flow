@@ -1,3 +1,5 @@
+import { parseMarkdownIntoBlocks } from "streamdown";
+
 export type CitationOccurrence = {
   index: number;
   title: string;
@@ -144,6 +146,7 @@ export function extractCitationSources(
 
   const searchable = maskCitationCode(markdown);
   const sourcesByUrl = new Map<string, CitationSource>();
+  const referenceLabelsAt = createReferenceLabelReader(markdown, searchable);
 
   for (const match of searchable.matchAll(CITATION_LINK_RE)) {
     const rawTitle = (match[1] ?? "").trim();
@@ -153,9 +156,16 @@ export function extractCitationSources(
       continue;
     }
 
+    const index = match.index ?? 0;
+    if (
+      rawTitle.includes("[") &&
+      hasReferenceLink(rawTitle, referenceLabelsAt(index))
+    ) {
+      continue;
+    }
+
     const domain = extractDomain(url);
     const title = normalizeTitle(rawTitle, domain);
-    const index = match.index ?? 0;
     const existing = sourcesByUrl.get(url);
 
     if (existing) {
@@ -215,6 +225,91 @@ export function formatCitationMarkdownReference(
   // angle-bracket form keeps URLs with parentheses valid.
   const url = /[()]/.test(source.url) ? `<${source.url}>` : source.url;
   return `[${title}](${url})`;
+}
+
+// `[text][label]`, `[label][]` or `[label]`. The lookahead leaves "[label]"
+// unread: without a definition it may start a reference itself. Escapes and
+// images, which a link may contain, are consumed without a capture.
+const REFERENCE_RE =
+  /\\.|!\[(?:\\.|[^[\]\\])*\](?:\[(?:\\.|[^[\]\\])*\])?|\[((?:\\.|[^[\]\\])*)\](?=(?:\[((?:\\.|[^[\]\\])*)\])?)/g;
+const CONTAINER_PREFIX_RE =
+  /^(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])(?=[ \t])))*[ \t]*/;
+const DEFINITION_RE =
+  /^\[(?!\^)((?:\\.|[^[\]\\])+)\]:[ \t]*(?:$|(?:<[^<>]*>|[^\s<]\S*)(?:[ \t]+["'(].*|[ \t]*)$)/;
+
+// Whether a bracket group of the title is a link of its own, which leaves the
+// citation around it without a badge.
+function hasReferenceLink(title: string, labels: Set<string>): boolean {
+  for (const [, text, label] of title.matchAll(REFERENCE_RE)) {
+    const name = label === "" ? text : (label ?? text);
+    if (name && labels.has(normalizeLabel(name))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Streamdown renders each block on its own, so a definition only resolves
+// references in the same block, such as one quote or list. Blocks are split on
+// first use: few titles have brackets.
+function createReferenceLabelReader(markdown: string, searchable: string) {
+  let blocks: { end: number; labels: Set<string> }[] | undefined;
+  return (index: number): Set<string> => {
+    blocks ??= searchable.includes("]:")
+      ? splitReferenceBlocks(markdown, searchable)
+      : [];
+    return blocks.find((block) => index < block.end)?.labels ?? new Set();
+  };
+}
+
+function splitReferenceBlocks(markdown: string, searchable: string) {
+  let texts: string[];
+  try {
+    texts = parseMarkdownIntoBlocks(markdown);
+  } catch {
+    // Deep nesting overflows the lexer's stack. StreamdownFallbackBoundary
+    // catches that for the message, but not for this call outside of it.
+    return [];
+  }
+  let end = 0;
+  return texts.map((text) => {
+    const start = end;
+    // The lexer turns CRLF into LF; step over each "\r" it dropped.
+    for (const char of text) {
+      if (char === "\n" && markdown.startsWith("\r\n", end)) end += 1;
+      end += char.length;
+    }
+    return { end, labels: definedLabels(searchable.slice(start, end)) };
+  });
+}
+
+function definedLabels(block: string): Set<string> {
+  const labels = new Set<string>();
+  // A definition cannot interrupt a paragraph, but a new list item can.
+  let inParagraph = false;
+  for (const line of block.split(/\r?\n/)) {
+    const prefix = CONTAINER_PREFIX_RE.exec(line)![0];
+    const content = line.slice(prefix.length);
+    const definition =
+      !inParagraph || /[^\s>]/.test(prefix)
+        ? DEFINITION_RE.exec(content)
+        : null;
+    if (definition) {
+      labels.add(normalizeLabel(definition[1] ?? ""));
+    }
+    inParagraph =
+      !definition &&
+      content.trim() !== "" &&
+      !ATX_HEADING_RE.test(content) &&
+      !THEMATIC_BREAK_RE.test(content) &&
+      // The prefix takes the markers of `* * *`.
+      !THEMATIC_BREAK_RE.test(line);
+  }
+  return labels;
+}
+
+function normalizeLabel(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 function normalizeTitle(title: string, domain: string): string {
