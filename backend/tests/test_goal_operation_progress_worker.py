@@ -17,6 +17,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.prebuilt import ToolNode
+from support.no_network import deny_connect
 
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
@@ -71,15 +72,18 @@ def _operations(indices, *, prefix="call", text="Work remains", status="success"
     return messages
 
 
+_DENIED_MESSAGE = "Goal worker regression attempted a provider/network call"
+
+
 @pytest.fixture(autouse=True)
 def _no_models_or_network(monkeypatch):
     def denied(*_args, **_kwargs):
-        raise AssertionError("Goal worker regression attempted a provider/network call")
+        raise AssertionError(_DENIED_MESSAGE)
 
     from deerflow import models
     from deerflow.runtime import goal
 
-    monkeypatch.setattr(socket.socket, "connect", denied)
+    deny_connect(monkeypatch, _DENIED_MESSAGE)
     monkeypatch.setattr(socket.socket, "connect_ex", denied)
     monkeypatch.setattr(models, "create_chat_model", denied)
     monkeypatch.setattr(goal, "create_chat_model", denied)

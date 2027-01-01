@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import socket
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from pydantic import ConfigDict
+from support.no_network import deny_connect
 
 from deerflow.agents.thread_state import get_thread_state_schema
 from deerflow.config.app_config import AppConfig
@@ -218,15 +218,7 @@ async def test_lead_agent_turn_budget_reaches_the_graph(tmp_path, marker, config
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
-    connect = socket.socket.connect
-
-    def deny(sock, address):
-        # Windows asyncio uses a loopback socket pair to wake its event loop.
-        if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
-            return connect(sock, address)
-        raise AssertionError("this regression must not use the network")
-
-    monkeypatch.setattr(socket.socket, "connect", deny)
+    deny_connect(monkeypatch, "this regression must not use the network")
 
 
 @pytest.mark.asyncio
