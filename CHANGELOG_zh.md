@@ -149,9 +149,11 @@
 - **扩展：** 扩展现在可以为 DeerFlow 自身不读取的上传格式注册转换器。`deerflow-extension-api` 新增的
   `DocumentConverterRegistry` 能力（0.2.15 升至 0.2.16，增量式）允许 `install()` 调用
   `document_converter(name, suffixes, convert)`，传入一个把单个文件转换为 Markdown 文本的同步可调用对象；注册表会拒绝畸形名称或后缀、
-  DeerFlow 自行转换的后缀、`.md` 伴随后缀以及重复的转换器名称或后缀，注册失败会带原因中止扩展加载。转换后的后缀在 Gateway 上传、内嵌客户端的
-  `upload_files` 与项目文档读取中，走与内置格式相同的 Markdown 伴随流程，而 `CONVERTIBLE_EXTENSIONS` 中的格式仍始终由 DeerFlow
-  自行转换；只有运维者以 `uploads.auto_convert_documents: true` 主动启用时才会运行第三方解析器，且在转换器安装或移除之前暂存的文件在重启后仍会转换。
+  DeerFlow 自行转换的后缀、`.md` 伴随后缀以及重复的转换器名称或后缀，注册失败会带原因中止扩展加载。
+  执行转换时，`CONVERTIBLE_EXTENSIONS` 中的格式由 DeerFlow 自行处理。Gateway 上传文件和读取项目文档时，
+  无论是内置格式还是扩展支持的格式，都需要启用 `uploads.auto_convert_documents: true` 才会生成 Markdown。
+  内嵌客户端的 `upload_files` 仅对扩展转换器应用此设置，即使关闭该选项也会尝试转换内置格式。如果在文件暂存后、
+  发布前安装或移除了对应的转换器，队列中的原文件仍会发布，但不会为受影响的格式生成 Markdown 伴随文件。
   `TestRegistry(document_converters=True)` 会为扩展测试记录注册。文档见 `backend/docs/FILE_UPLOAD.md`、
   `backend/docs/API.md` 与前端扩展参考。([#9465])
 
@@ -159,9 +161,9 @@
   前将基于字符的原始估算与模型的 `context_window` 比较；多字节文本（尤其是 CJK）会让估算偏低，因此一个请求可能通过护栏检查，却仍被 provider 以 400 上下
   文长度错误拒绝。护栏现在把请求消息、静态系统提示与绑定的工具 schema 一起计数，并且当先前一条助手消息携带 provider 上报的用量总量时，按
   `SummarizationMiddleware` 已有的做法上调估算（钳制到 1.25 倍），使被低估的请求在到达 provider 之前就被裁剪，而不是让该轮失败。
-  `trim_messages_to_budget` 与工具输出摘要步骤接受护栏的计数器，使整个裁剪循环在同一尺度上测量——每次丢弃后重新统计完整的存活列表，而不是累加各分片的计数；普通可
-  调用计数器（`DeerFlowSummarizationMiddleware` 已使用的 `token_counter=` 约定）在请求原样通过或被裁剪时都继续工作。文档见
-  `backend/docs/summarization.md`。([#9415])
+  `trim_messages_to_budget` 和工具输出摘要步骤都使用护栏的计数器，确保裁剪过程中的估算口径一致。
+  丢弃消息单元后，内置计数器可跳过部分全量统计。通过 `token_counter=` 传入的自定义计数器仍会收到
+  完整的剩余消息列表。文档见 `backend/docs/summarization.md`。([#9415])
 
 - **扩展：** 扩展现在可以显式发现宿主可选的注册能力，而不必桩掉无关的注册表方法，并且无需
   harness 即可测试这一路径。`deerflow-extension-api` 0.2.15（增量式；`ExtensionRegistry` 不变，
@@ -181,17 +183,17 @@
   时切换过去。在档案中加入 `fallbacks: [backup-model]` 后，当一次瞬态失败耗尽其重试预算、突发
   速率限制命中、返回了空响应或熔断器打开时，运行会按声明顺序、一层深度在第一个可用的备份模型上
   继续；上下文溢出、认证、配额与一般性错误绝不切换，因为它们对请求是确定性的，而不是发生中断的
-  证据。该链在每次智能体装配时解析一次：未知名称、模型自身与重复项会在警告下跳过，每个条目都会
-  对照调用方的 `model:use` 授权重新检查，因此回退绝不是绕过；每个备份模型都预先构建，因此错误
-  路径绝不会在失败中途构造 provider。切换对运行的剩余部分是粘性的，即使主模型恢复也是如此；其
-  进度保存在运行上下文中，因此共享缓存编译图的运行不会继承彼此的回退。切换遵循其落点的模型：
+  证据。加载配置时，系统会拒绝空白名称、重复项和自引用。每次装配智能体时，系统会对未知模型名
+  发出警告并跳过该项，逐一检查调用方对其余备份模型的 `model:use` 权限，并预先构建已授权的模型。
+  即使主模型恢复，本次运行仍继续使用备份模型。所选模型保存在本次运行的上下文中，因此各次运行
+  即使共享缓存的编译图，也不会继承彼此的回退状态。切换后以备份模型的配置为准。
   更小的 `context_window` 会在首次调用备份之前重新应用于外发请求，备份自身的视觉能力决定内容
   规范化，熔断器以模型为键，因此备份由全新的熔断器守护，而主模型的失败历史得以保留。每次切换
   都会发出一个 `llm_model_fallback` 自定义流事件，指明失败的模型、所选回退与原因——Web 客户端
   以 toast 形式显示——且运行元数据记录已解析的链。回退继承运行的思考与推理力度请求，但不继承
   主档案的采样覆盖；中间件发布策略按名称、provider、模型与 provider 设置的哈希携带有序链——绝不
-  携带凭证值。范围覆盖 lead 智能体、内嵌的 `DeerFlowClient` 运行与子智能体。配置校验拒绝空、
-  重复与自引用条目，且 `config_version` 升至 70。文档见 `backend/docs/CONFIGURATION.md`。
+  携带凭证值。范围覆盖 lead 智能体、内嵌的 `DeerFlowClient` 运行与子智能体。此变更将
+  `config_version` 升至 70。文档见 `backend/docs/CONFIGURATION.md`。
   回退激活现在会在绑定请求、修改 `state.active` 或将回退标记为已尝试之前，先检查每个回退自身的熔断器，
   因此熔断器已打开的回退不再毒化运行的其余部分——被跳过的回退保持未尝试状态，恢复之后仍可被探测；
   当请求准备失败或回退事件发出抛出任何异常（包括 `asyncio.CancelledError`）时，`half_open` 探针都会被释
@@ -1043,9 +1045,9 @@
   `requires_user_action: "run_once_now"` 回复，该回复指向任务卡片上的 Run once now 按钮。工具执行
   状态会投影到仅请求使用的 JSON 中，从而在提供方序列化后得以保留；回执与技能结论也不再是
   预先确定的。([#7986])
-- **依赖：** 安装 `deerflow-harness` 不再连带安装 Kubernetes 客户端：`kubernetes>=30.0.0` 已从其默认依赖中移除，因为没有任何
-  harness 运行时模块导入它——只有 `docker/provisioner/app.py` 和 provisioner 测试会导入，而 provisioner 镜像直接安装该客户
-  端。后端根包把它保留在 `dev` 组中，因此 provisioner 测试仍可运行，又不会把它强加给每个 harness 使用方。([#9437])
+- **依赖：** 安装 `deerflow-harness` 不再连带安装 `kubernetes>=30.0.0`。provisioner 的
+  `docker/provisioner/app.py` 和 `docker/provisioner/desktop.py` 都使用 Kubernetes 客户端，
+  provisioner 镜像会直接安装它。后端根包在 `dev` 依赖组中保留该客户端，供 provisioner 测试使用。([#9437])
 
 
 ### 修复
@@ -2157,7 +2159,7 @@
 - **Artifact：** 工具结果中纯字符串列表项内的文件引用现在会被 Artifact 注册表捕获。LangChain 工具可以返回诸如
   `["Saved", "/mnt/user-data/uploads/notes.txt"]` 的列表；此前两个字符串都被跳过，而结果仍被记录为已处理，
   因此一旦原始消息离开上下文，后续工具调用就没有该文件的持久句柄。字符串项现在走与显式文本块相同的文本扫描器，
-  混合结果按引用顺序保留且不重复，而 `detect_refs_in_text` 仍会抑制文本提取。([#9575])
+  混合结果按引用顺序去重。设置 `detect_refs_in_text=false` 可禁用文本扫描。([#9575])
 
 - **Webz：** Webz.io 的 `web_search` 工具在失败时保持 provider 的 HTTP 状态可被机器读取。它现在会把状态码作为
   工具 Artifact（`deerflow_http_response`）返回，因此工具结果的元数据会把失败归类为认证失败（401）、
@@ -2210,15 +2212,14 @@
   `\r` 与 `\n`——即查询结果已经应用的可见转义——而不是把一行拆散到多行输出；DuckDB 仍接收原
   始标识符。文档见 `docs/guide/skills-and-tools.md`。([#9402])
 
-- **协调器：** 当沙箱清理失败时，删除父对话会保持其子 worker 完好。删除流程此前会在触碰沙箱存储
-  之前取消活跃 worker、分离已完成的 worker 并清除待定唤醒，因此一次失败的清理（例如 OpenSandbox
-  容量 503）会让线程存活但其 worker 已被拆除。沙箱 provider 现在可以通过可选的
-  `prepare_thread_storage_deletion` 钩子预先预留清理容量：OpenSandbox 在 worker 关停之前准备并
-  健康检查远端，只在之后才清除它；一次性 provider 仍在 worker 关停之后删除；而 Gateway 只在预留
-  成立之后才停止活跃 worker。父级链接与待定唤醒只在存储与 checkpoint 清理成功之后才分离，因此失
-  败的删除会保留 worker、链接与唤醒以便重试。删除预留持有期间，新的 worker 输入、暂停回复、已完
-  成 worker 的重开、父对话下的新任务与运行准入都会应答 HTTP 409（“Parent conversation is being
-  deleted”），而已被接受输入的重放仍返回其原始回执。([#9501])
+- **协调器：** 删除父对话时，如果 OpenSandbox 无法预留清理容量，Gateway 会返回 HTTP 503，
+  活跃的子 worker 继续运行。OpenSandbox 可通过可选的 `prepare_thread_storage_deletion` 钩子，
+  在停止 worker 前预留容量并检查远端沙箱的健康状态，待 worker 停止后再清理存储。对于不支持
+  该钩子的旧版 provider，若清理存储时容量不足，Gateway 也会返回 HTTP 503，但此时 worker
+  任务的状态已是 `cancelled`，对应运行的状态已是 `interrupted`。两种失败都会保留父级链接和
+  待处理的唤醒请求以便重试。Gateway 仅在存储和检查点均清理成功后才清除它们。持有删除预留期间，
+  新的 worker 输入、暂停回复、重开已完成的 worker、在父对话下新建任务以及运行准入请求都会收到
+  HTTP 409（“Parent conversation is being deleted”）。重放已接受的输入仍会返回原始回执。([#9501])
 
 - **Artifact：** 对于经由 `RunnableConfig` 传递线程 ID 的 SDK 调用方，Artifact 捕获现在可以
   工作。`ArtifactCaptureMiddleware` 此前只从运行时上下文——Gateway 所用的载体——读取线程 ID，
@@ -2389,7 +2390,7 @@
 - **模型：** 拒绝函数参数中根级 `oneOf` 的 OpenAI 兼容端点，不再在首个模型轮次之前就拒用 `str_replace` 工具。该工具的 schema 把单次编辑与批量编
   辑的互斥表达为顶层 `oneOf`，而某些端点会以 HTTP 400（`invalid_function_parameters`）回应这一声明，因此绑定沙箱工具后连一句普通的
   “Hello” 都会失败。`GuardedChatOpenAI` 现在在构建请求时只从 `str_replace` 声明中丢弃该根级 `oneOf`，同时覆盖嵌套的 Chat
-  Completions functions 与内联的 Responses 工具；声明是复制的，因此审批提示、运行时校验与其他 provider 保留完整 schema，其他工具与嵌套约束
+  Completions functions 与内联的 Responses 工具。护栏只修改声明的副本。审批提示、运行时校验和 Gemini 保留完整的 schema，其他工具与嵌套约束
   不受影响，沙箱在执行时仍会拒绝混合或不完整的编辑。工厂还改为按解析后的类身份选择护栏，而不是精确匹配 `langchain_openai:ChatOpenAI` 这一 use 字符串，从
   而覆盖 `langchain_openai.chat_models` 与 `chat_models.base` 导入路径，同时不干扰自定义子类。([#9453])
 
@@ -2408,8 +2409,9 @@
   包装器——`ClaudeChatModel` 现在继承自它——在 `bind_tools()` 与请求序列化两处，对浅拷贝的对象型 input schema 剥除这些根级组合器，因此嵌套
   约束（`new_str` 下与每个 `edits` 条目下的 `not` schema）、Anthropic 内置的服务端工具以及提示缓存 `cache_control` 断点都得以保
   留，调用方自有的工具字典不受影响。模型工厂会把解析出的任何 `ChatAnthropic` 类路由到该护栏，因此托管与向导式 Claude profile，以及直接的
-  `langchain_anthropic:ChatAnthropic` 与 `langchain_anthropic.chat_models:ChatAnthropic` 配置都被覆盖；
-  完整 schema 仍会送达 OpenAI、Gemini 与运行时校验。
+  `langchain_anthropic:ChatAnthropic` 与 `langchain_anthropic.chat_models:ChatAnthropic` 配置都被覆盖。
+  Gemini 和运行时校验仍使用完整的 schema。`GuardedChatOpenAI` 会单独移除发往 OpenAI 的请求中
+  `str_replace` 的根级 `oneOf`。
   以元组而非列表到达护栏的工具集合现在也会被清洗：`bind_tools()` 与 `_get_request_payload()` 中的
   `isinstance(..., list)` 检查此前会跳过它们，因此绑定的 `str_replace` schema 仍可能携带根级 `oneOf` 并
   以同样的 HTTP 400 让该轮失败。([#9442], [#9467])
@@ -5916,13 +5918,12 @@
   时主体，拒绝与批次所有者不匹配的主体，且运行中途的撤销会使检查被拒绝：已完成的条目保留其结果
   而没有验收判定，该拒绝会与普通检查器失败分开记录。([#9313])
 
-- **沙箱：** bash 审计现在会阻止通往任何 shell 拼写的管道，而不仅是 `| sh` 与 `| bash`。审计的
-  管道规则此前只识别这两个名称，因此 `| zsh`、`| dash` 与 `| ksh` 都能通过，`| /bin/sh`、`|& sh` 以及藏在 `env`、`command`、`exec` 或 `VAR=value` 赋值之后的同样管道也能通过；被管道传入的
-  字节会作为 shell 程序运行。`_classify_command` 现在按 bash 的方式对命令做词法分析，并在任一阶
-  段会把其管道当作 shell 运行时予以阻止：引号、转义与 heredoc 正文都会被遵循，被管道接续的组以
-  及命令替换或进程替换会继承该管道，`eval` 与 `-c` 字符串会被重新检查，zsh 前置命令修饰符、
-  `emulate` 与 stdin 重定向会被解析。`| shellcheck` 或 `| sha256sum` 这类形似的名称仍然放行，且
-  扫描在长输入上保持线性。([#9492])
+- **沙箱：** bash 审计会阻止通过管道将命令送入 `sh`、`bash`、`dash`、`ksh` 或 `zsh` 执行。
+  检查可识别 `/bin/sh` 等绝对路径、`|&` 以及由 `env`、`command`、`exec` 或 `VAR=value` 赋值
+  包装的命令。`_classify_command` 会处理引号、转义和 heredoc 正文，跟踪经过命令组、命令替换
+  或进程替换的管道输入，重新检查 `eval` 与 `-c` 字符串，并解析 zsh 前置命令修饰符、`emulate`
+  和标准输入重定向。`| shellcheck` 或 `| sha256sum` 等名称相似的命令仍可通过，长输入的扫描
+  耗时仍随输入长度线性增长。([#9492])
 
 - **Provisioner：** Provisioner 创建的 Kubernetes Pod 中的沙箱容器不再能重新获取特权。它运行不
   受信任的模型生成代码，但此前创建时带有 `allowPrivilegeEscalation: true` 且没有 `capabilities`
@@ -6263,8 +6264,8 @@
   须经由生产 `task` schema 只把纠正后的 basename 派发给真实的 `SubagentExecutor` worker，该
   worker 读取文件一次并返回其字节与行数计数；grader 独立于 worker 的报告检查实际文件并统计读取
   次数。`report.json` 记录每个阶段的 token 用量、墙上时间与工具计数，任何检查失败时运行以退出码
-  1 结束。用 `uv run python -m scripts.benchmark.context_snapshot.handoff` 运行；基准 README 记
-  载了范围与限制。([#9541])
+  1 结束。按照基准 README 配置 provider 后，在干净工作区的 `backend/` 目录中运行
+  `uv run python -m scripts.benchmark.context_snapshot.handoff --output-dir ../.handoff-run --repetitions 2`。([#9541])
 
 - **测试：** MCP agent-auth 重启测试现在让一个回环监听器跨越 Gateway 启动、SIGKILL 与重启保持打
   开，并把它的文件描述符传给两个 Uvicorn 进程，而不是在读取端口号之后关闭一个临时套接字、让另一
