@@ -101,3 +101,52 @@ async def test_stream_rejection_reads_status_and_detail_before_closing(status, e
     assert caught.value.response is response and response.is_closed
     assert caught.value.body == ("bad gateway" if status == 502 else {"detail": "rejected"})
     assert str(caught.value) == f"HTTP {status}: " + ("bad gateway" if status == 502 else "rejected")
+
+
+async def test_payload_serializes_yaml_dates_and_non_json_scalars_across_all_endpoints():
+    from datetime import date
+    from uuid import UUID
+
+    import yaml
+
+    loaded = yaml.safe_load("report_date: 2026-12-31\ncreated_at: 2026-12-31T10:30:00Z\n")
+    assert isinstance(loaded["report_date"], date)
+    context = {
+        **loaded,
+        "run_uid": UUID("12345678-1234-5678-1234-567812345678"),
+        "tags": ("daily",),
+        date(2026, 12, 31): "by-date",
+    }
+
+    requests = []
+
+    async def frames():
+        yield b"event: end\ndata: null\n\n"
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=frames())
+        return httpx.Response(200, json={"thread_id": "t", "status": "ok"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://gateway/api") as http:
+        client = ChannelGatewayClient(http)
+        await client.threads.create(metadata={"report_date": loaded["report_date"]})
+        await client.threads.update("t", metadata={"report_date": loaded["report_date"], "model": None})
+        await client.runs.create("t", "lead_agent", context=context)
+        await client.runs.wait("t", "lead_agent", context=context)
+        assert [part async for part in client.runs.stream("t", "lead_agent", context=context)] == [StreamPart("end", None)]
+
+    expected_context = {
+        "report_date": "2026-12-31",
+        "created_at": "2026-12-31T10:30:00+00:00",
+        "run_uid": "12345678-1234-5678-1234-567812345678",
+        "tags": ["daily"],
+        "2026-12-31": "by-date",
+    }
+    bodies = [json.loads(r.content) for r in requests]
+    assert bodies[0] == {"metadata": {"report_date": "2026-12-31"}}
+    assert bodies[1] == {"metadata": {"report_date": "2026-12-31", "model": None}}
+    assert bodies[2]["context"] == expected_context
+    assert bodies[3]["context"] == expected_context
+    assert bodies[4]["context"] == expected_context

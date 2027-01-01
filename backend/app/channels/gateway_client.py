@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 from collections.abc import AsyncIterator, Mapping
+from datetime import date, datetime, time
+from pathlib import PurePath
 from typing import Any, NamedTuple
 from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 
@@ -54,9 +58,38 @@ def _thread_path(thread_id: str) -> str:
     return f"/threads/{segment}"
 
 
+def _json_key(key: Any) -> Any:
+    if key is None or isinstance(key, (str, int, float, bool)):
+        return key
+    if isinstance(key, (date, datetime, time)):
+        return key.isoformat()
+    if isinstance(key, (UUID, PurePath)):
+        return str(key)
+    return key
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, (UUID, PurePath)):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {_json_key(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(item) for item in value]
+    if not isinstance(value, type):
+        if callable(model_dump := getattr(value, "model_dump", None)):
+            return _json_safe(model_dump())
+        if dataclasses.is_dataclass(value):
+            return {field.name: _json_safe(getattr(value, field.name)) for field in dataclasses.fields(value)}
+    return value
+
+
 def _payload(**fields: Any) -> dict[str, Any]:
     # Nested nulls are meaningful, e.g. clearing a thread's model pin.
-    return {key: value for key, value in fields.items() if value is not None}
+    return {key: _json_safe(value) for key, value in fields.items() if value is not None}
 
 
 async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
@@ -119,7 +152,7 @@ class _Threads:
         return response.json()
 
     async def update(self, thread_id: str, *, metadata: dict[str, Any], headers: Headers = None) -> dict[str, Any]:
-        response = await self._http.patch(_thread_path(thread_id), json={"metadata": metadata}, headers=headers)
+        response = await self._http.patch(_thread_path(thread_id), json=_payload(metadata=metadata), headers=headers)
         await _check_status(response)
         return response.json()
 

@@ -15144,9 +15144,38 @@ async def test_run_client_gateway_transport_policy(monkeypatch, url, trust_env, 
     try:
         assert client.http.trust_env is trust_env
         assert client.http.timeout == httpx.Timeout(connect=5, read=300, write=300, pool=5)
-        transport.assert_called_once_with(retries=5, trust_env=trust_env, proxy=proxy if use_proxy else None)
+        transport.assert_called_once_with(retries=5, proxy=proxy if use_proxy else None)
         assert client.http.headers["X-Internal"] == "1"
         assert client.http.headers.get("x-api-key") == ("external-key" if trust_env else None)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_client_private_https_gateway_loads_custom_ca_while_bypassing_proxy(monkeypatch, tmp_path):
+    import certifi
+    import httpcore
+
+    from app.channels.manager import _make_channel_gateway_client
+
+    bundle = Path(certifi.where()).read_text(encoding="utf-8")
+    start = bundle.index("-----BEGIN CERTIFICATE-----")
+    end = bundle.index("-----END CERTIFICATE-----", start) + len("-----END CERTIFICATE-----")
+    single_ca = tmp_path / "custom-ca.pem"
+    single_ca.write_text(bundle[start:end] + "\n", encoding="utf-8")
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(single_ca))
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:8080")
+    monkeypatch.setenv("https_proxy", "http://proxy.example.com:8080")
+    monkeypatch.setenv("LANGGRAPH_API_KEY", "external-key")
+
+    client = _make_channel_gateway_client("https://127.0.0.1:8001/api", {"X-Internal": "1"})
+    try:
+        assert client.http.trust_env is False
+        assert client.http.headers.get("x-api-key") is None
+        pool = client.http._transport._pool
+        assert isinstance(pool, httpcore.AsyncConnectionPool)
+        assert pool._ssl_context.cert_store_stats()["x509_ca"] == 1
     finally:
         await client.aclose()
 

@@ -356,7 +356,9 @@ def _make_channel_gateway_client(base_url: str, headers: Mapping[str, str]) -> C
             base_url=base_url,
             headers=request_headers,
             trust_env=trust_env,
-            transport=httpx.AsyncHTTPTransport(retries=5, trust_env=trust_env, proxy=proxy),
+            # Keep transport trust_env=True so SSL_CERT_FILE/SSL_CERT_DIR still
+            # apply to private HTTPS Gateways; proxy=None already bypasses proxies.
+            transport=httpx.AsyncHTTPTransport(retries=5, proxy=proxy),
             timeout=httpx.Timeout(connect=5, read=300, write=300, pool=5),
         )
     )
