@@ -420,14 +420,11 @@ def _is_builtin_scaled_counter(counter: Callable[..., int]) -> bool:
 def _trim_partition_to_budget(
     messages: list[Any],
     partition: tuple[list[Any], list[Any], list[Any], set[int]],
-    undroppable_tokens: int,
     *,
     target_tokens: int,
     digest_tool_outputs: bool = True,
     token_counter: Callable[..., int] = count_tokens_approximately,
 ) -> list[Any] | None:
-    if undroppable_tokens > target_tokens:
-        return None
     head, history, protected, pinned = partition
     total = token_counter(messages)
     if total <= target_tokens:
@@ -519,17 +516,16 @@ def _trim_history_to_budget(
     partition = _partition_messages(messages)
     if partition is None:
         return None
-    head, history, protected, pinned = partition
-    undroppable = head + [message for message in history if id(message) in pinned] + protected
-    floor = token_counter(undroppable)
-    if floor > target_tokens and _is_builtin_scaled_counter(token_counter):
-        # Removing history can raise the multiplier on a new tool result.
-        # Only the raw count can rule out every longer candidate.
-        floor = count_tokens_approximately(undroppable)
+    # Only the built-ins have a known lower bound. Usage scaling can raise
+    # the cost of a shorter prefix, so count the protected messages unscaled.
+    if token_counter is count_tokens_approximately or _is_builtin_scaled_counter(token_counter):
+        head, history, protected, pinned = partition
+        undroppable = head + [message for message in history if id(message) in pinned] + protected
+        if count_tokens_approximately(undroppable) > target_tokens:
+            return None
     return _trim_partition_to_budget(
         messages,
         partition,
-        floor,
         target_tokens=target_tokens,
         digest_tool_outputs=digest_tool_outputs,
         token_counter=token_counter,
@@ -625,7 +621,6 @@ def _trim_history_for_overflow(
         trimmed = _trim_partition_to_budget(
             messages,
             partition,
-            min_messages,
             target_tokens=target_messages,
             token_counter=token_counter,
         )

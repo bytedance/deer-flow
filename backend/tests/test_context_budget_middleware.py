@@ -467,23 +467,27 @@ def test_usage_metadata_scaling_trims_singleton_history_without_tool_calls() -> 
     assert "x" * 2000 in str(delivered_plain[0].content)
 
 
-def test_trimming_can_fit_with_history_when_the_active_turn_alone_looks_too_large() -> None:
+def _scaled_count(items: list) -> int:
+    return count_tokens_approximately(items, use_usage_metadata_scaling=True)
+
+
+@pytest.mark.parametrize("counter", [count_tokens_approximately, _scaled_count], ids=["builtin", "wrapped"])
+def test_trimming_can_fit_with_history_when_the_active_turn_alone_looks_too_large(counter) -> None:
     call, result = _tool_pair()
     call.response_metadata["model_provider"] = "openai"
     call.usage_metadata = {"input_tokens": 290, "output_tokens": 10, "total_tokens": 300}
     active = [HumanMessage("q" * 800), call, result]
     recent = [HumanMessage("h" * 320), AIMessage("ok", response_metadata={"model_provider": "openai"})]
     messages = [HumanMessage("old" * 1000), AIMessage("a" * 400), *recent, *active]
-    scaled = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
-    budget = scaled(recent + active)
+    budget = _scaled_count(recent + active)
     # A shorter prefix raises the multiplier applied to the new tool output.
-    assert scaled(active) > budget
-    assert scaled(messages[1:]) > budget
+    assert _scaled_count(active) > budget
+    assert _scaled_count(messages[1:]) > budget
 
-    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1), messages)
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1, token_counter=counter), messages)
     assert seen == [recent + active]
     # No suffix fits one token below the minimum. Leave that to overflow recovery.
-    seen, _ = _run(ContextBudgetMiddleware(budget, output_reserve_tokens=1), messages)
+    seen, _ = _run(ContextBudgetMiddleware(budget, output_reserve_tokens=1, token_counter=counter), messages)
     assert seen == [messages]
 
 
@@ -549,12 +553,9 @@ def test_digesting_many_tool_results_skips_recounts_without_skipping_a_fit(monke
 
     # The large results need several edits before calibration kicks in. Near
     # the cutoff the elision marker alternately shrinks and grows the prefix.
-    def scaled(items):
-        return count_tokens_approximately(items, use_usage_metadata_scaling=True)
-
     # Just below the reported prefix plus the new result. Force a full scan for the reference.
     budget = usage + count_tokens_approximately([result]) - 1
-    expected = context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=scaled)
+    expected = context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=_scaled_count)
     assert expected is not None
     _assert_bounded_recounts(monkeypatch, messages, budget, expected)
 
@@ -575,22 +576,23 @@ def _assert_bounded_recounts(monkeypatch, messages: list, budget: int, expected:
     assert visits < 12 * len(messages)
 
 
-def test_first_drop_that_fits_needs_no_unscaled_pass(monkeypatch) -> None:
+def test_first_drop_that_fits_counts_only_the_protected_turn_unscaled(monkeypatch) -> None:
     from deerflow.agents.middlewares import context_window
 
     messages = [HumanMessage("old" * 100), AIMessage("previous answer"), HumanMessage("latest")]
     budget = count_tokens_approximately(messages[1:], use_usage_metadata_scaling=True)
-    unscaled_calls = []
+    calls = []
 
     def tracked(items, **kwargs):
-        if not kwargs.get("use_usage_metadata_scaling"):
-            unscaled_calls.append(len(items))
+        calls.append((len(items), kwargs.get("use_usage_metadata_scaling", False)))
         return count_tokens_approximately(items, **kwargs)
 
     monkeypatch.setattr(context_window, "count_tokens_approximately", tracked)
     counter = partial(tracked, use_usage_metadata_scaling=True)
     assert context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=counter) == messages[1:]
-    assert not unscaled_calls
+    # Count the protected turn once. Neither the full request nor the first fit
+    # needs a second pass over history.
+    assert sorted(calls) == [(1, False), (2, True), (3, True)]
 
 
 @pytest.mark.parametrize("shortfall", [0, 1], ids=["exact-fit", "one-token-over"])

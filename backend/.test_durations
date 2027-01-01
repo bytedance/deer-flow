@@ -8997,7 +8997,7 @@
     "tests/test_context_budget_middleware.py::test_final_turn_notice_does_not_displace_the_last_tool_result[request-compacted]": 0.0009521659999336407,
     "tests/test_context_budget_middleware.py::test_final_turn_notice_does_not_displace_the_last_tool_result[request-present]": 0.0010199439999496462,
     "tests/test_context_budget_middleware.py::test_final_turn_notice_is_kept_when_dropping_older_history_makes_room": 0.0006780189999631148,
-    "tests/test_context_budget_middleware.py::test_first_drop_that_fits_needs_no_unscaled_pass": 0.0007517810000194913,
+    "tests/test_context_budget_middleware.py::test_first_drop_that_fits_counts_only_the_protected_turn_unscaled": 0.0007517810000194913,
     "tests/test_context_budget_middleware.py::test_hidden_context_blocks_are_kept_while_old_turns_are_dropped": 0.001635250000049382,
     "tests/test_context_budget_middleware.py::test_hidden_input_context_stays_with_the_turn_that_sent_it[conversation_quote_context]": 0.0012324229999762792,
     "tests/test_context_budget_middleware.py::test_hidden_input_context_stays_with_the_turn_that_sent_it[sidecar_context]": 0.0008462890000373591,
