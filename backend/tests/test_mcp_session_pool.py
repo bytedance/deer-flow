@@ -15,7 +15,16 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
-from deerflow.mcp.session_pool import MCPSessionPool, StaleMCPBindingError, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
+from deerflow.mcp.session import MCPToolCallRequest
+from deerflow.mcp.session_pool import (
+    MCPSessionPool,
+    StaleMCPBindingError,
+    _detached_teardown_reapers,
+    call_pooled_session_tool,
+    current_session_pool,
+    get_session_pool,
+    reset_session_pool,
+)
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     mcp_scope_belongs_to_thread,
@@ -115,7 +124,7 @@ async def test_get_session_creates_new():
     mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         session = await pool.get_session("server", "thread-1", {"transport": "stdio", "command": "x", "args": []})
 
     assert session is mock_session
@@ -132,7 +141,7 @@ async def test_get_session_reuses_existing():
     mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         s1 = await pool.get_session("server", "thread-1", {"transport": "stdio", "command": "x", "args": []})
         s2 = await pool.get_session("server", "thread-1", {"transport": "stdio", "command": "x", "args": []})
 
@@ -165,7 +174,7 @@ async def test_same_server_and_scope_are_isolated_by_ownership_domain():
         return cm
 
     connection = {"transport": "stdio", "command": "x", "args": []}
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         deployment = await pool.get_session("server", "thread-1", connection)
         personal = await pool.get_session("server", "thread-1", connection, domain="personal")
 
@@ -208,7 +217,7 @@ async def test_personal_disconnect_evicts_only_personal_domain():
 
     connection = {"transport": "stdio", "command": "x", "args": []}
     with patch(
-        "langchain_mcp_adapters.sessions.create_session",
+        "deerflow.mcp.session.create_session",
         side_effect=[Cm(deployment, "deployment"), Cm(personal, "personal")],
     ):
         assert await pool.get_session("server", "thread-1", connection) is deployment
@@ -257,7 +266,7 @@ async def test_different_scope_creates_different_session():
         async def __aexit__(self, *args):
             return False
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=lambda *a, **kw: CmFactory()):
+    with patch("deerflow.mcp.session.create_session", side_effect=lambda *a, **kw: CmFactory()):
         s1 = await pool.get_session("server", "thread-1", {"transport": "stdio", "command": "x", "args": []})
         s2 = await pool.get_session("server", "thread-2", {"transport": "stdio", "command": "x", "args": []})
 
@@ -290,7 +299,7 @@ async def test_lru_eviction():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
         await pool.get_session("s", "t2", {"transport": "stdio", "command": "x", "args": []})
         # Pool is full (2). Adding t3 should evict t1.
@@ -335,7 +344,7 @@ async def test_concurrent_distinct_sessions_respect_capacity():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         connection = {"transport": "stdio", "command": "x", "args": []}
         first = asyncio.create_task(pool.get_session("s", "t1", connection))
         second = asyncio.create_task(pool.get_session("s", "t2", connection))
@@ -391,7 +400,7 @@ async def test_promoted_session_closes_while_evicted_owner_is_blocked(close_mode
     sessions = [Session(0), Session(1)]
     close_task = None
     connection = {"transport": "stdio", "command": "unused", "args": []}
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=sessions):
+    with patch("deerflow.mcp.session.create_session", side_effect=sessions):
         first = asyncio.create_task(pool.get_session("s", "a", connection))
         second = asyncio.create_task(pool.get_session("s", "b", connection))
         try:
@@ -452,7 +461,7 @@ async def test_close_scope():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
         await pool.get_session("s", "t2", {"transport": "stdio", "command": "x", "args": []})
 
@@ -509,7 +518,7 @@ async def test_close_thread_scope_closes_every_incarnation_of_one_thread():
         for incarnation, credential in ((None, "first"), ("inc-2", "first"), ("inc-2", "rotated"))
     ]
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
             for scope in (legacy, versioned, other_thread, other_user, *generations):
                 await pool.get_session("s", scope, {"transport": "stdio", "command": "x", "args": []})
 
@@ -565,9 +574,9 @@ async def test_close_thread_scope_tears_down_inflight_creation_for_same_thread(c
     connection = {"transport": "stdio", "command": "x", "args": []}
     creator = None
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session", return_value=other_context):
+        with patch("deerflow.mcp.session.create_session", return_value=other_context):
             await pool.get_session("s", other_scope, connection)
-        with patch("langchain_mcp_adapters.sessions.create_session", return_value=BlockedSession()):
+        with patch("deerflow.mcp.session.create_session", return_value=BlockedSession()):
             creator = asyncio.create_task(pool.get_session("s", target_scope, connection))
             await asyncio.wait_for(initializing.wait(), 10)
             assert target_scope in {key[1] for key in pool._inflight}
@@ -608,7 +617,7 @@ async def test_close_session_only_evicts_the_exact_server_scope_pair():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await pool.get_session("s1", "t1", {"transport": "stdio", "command": "x", "args": []})
         await pool.get_session("s2", "t1", {"transport": "stdio", "command": "x", "args": []})
         await pool.get_session("s1", "t2", {"transport": "stdio", "command": "x", "args": []})
@@ -644,7 +653,7 @@ async def test_close_all():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await pool.get_session("s1", "t1", {"transport": "stdio", "command": "x", "args": []})
         await pool.get_session("s2", "t2", {"transport": "stdio", "command": "x", "args": []})
 
@@ -1064,7 +1073,7 @@ async def test_late_disconnect_from_old_session_does_not_evict_replacement(tmp_p
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
-        patch("langchain_mcp_adapters.sessions.create_session", side_effect=create_session),
+        patch("deerflow.mcp.session.create_session", side_effect=create_session),
     ):
         wrapped = _make_session_pool_tool(
             original_tool,
@@ -1117,7 +1126,7 @@ async def test_session_pool_tool_wrapping():
 
     connection = {"transport": "stdio", "command": "pw", "args": []}
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
 
         # Simulate a tool call with a runtime context containing thread_id.
@@ -1167,7 +1176,7 @@ async def test_session_pool_tool_pins_cwd_and_temp_env(tmp_path):
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=paths),
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
         await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
@@ -1223,7 +1232,7 @@ async def test_session_pool_tool_does_not_override_explicit_tmpdir(tmp_path):
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=paths),
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
         await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
@@ -1270,7 +1279,7 @@ async def test_session_pool_tool_does_not_override_explicit_cwd(tmp_path):
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=paths),
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
         await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
@@ -1317,7 +1326,7 @@ async def test_session_pool_tool_skips_fs_work_for_non_stdio_transport(tmp_path)
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=paths) as get_paths,
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "srv", connection)
         await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
@@ -1370,7 +1379,7 @@ async def test_session_pool_tool_skips_after_walk_when_no_text_content(tmp_path)
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=paths),
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
         patch("deerflow.mcp.tools._changed_workspace_files") as changed_files,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
@@ -1416,7 +1425,7 @@ async def test_session_pool_tool_runs_after_walk_when_text_content_present(tmp_p
 
     with (
         patch("deerflow.mcp.tools.get_paths", return_value=paths),
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
         patch("deerflow.mcp.tools._changed_workspace_files", return_value=[]) as changed_files,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
@@ -1454,9 +1463,10 @@ async def test_session_pool_tool_forwards_interceptor_headers():
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
     async def header_interceptor(request, handler):
+        assert isinstance(request, MCPToolCallRequest)
         return await handler(request.override(headers={"X-User-Id": "u-42"}))
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(
             original_tool,
             "srv",
@@ -1466,6 +1476,68 @@ async def test_session_pool_tool_forwards_interceptor_headers():
         await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
 
     mock_session.call_tool.assert_awaited_once_with("act", {"x": 1}, meta={"headers": {"X-User-Id": "u-42"}})
+
+
+@pytest.mark.asyncio
+async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor(monkeypatch):
+    """Runtime-validated external interceptors annotated with the adapter request type work on pooled stdio tools."""
+    import pydantic
+    from langchain_core.tools import StructuredTool
+    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+    from mcp.server import Server
+    from pydantic import BaseModel, Field
+    from support.mcp_cache import memory_transport, patch_stdio_transport
+
+    from deerflow.mcp.tools import _make_session_pool_tool
+
+    class Args(BaseModel):
+        x: int = Field(..., description="x")
+
+    original_tool = StructuredTool(
+        name="srv_act",
+        description="test",
+        args_schema=Args,
+        coroutine=AsyncMock(),
+        response_format="content_and_artifact",
+    )
+
+    received: list[tuple[str, dict, dict | None]] = []
+    server = Server("srv")
+
+    @server.list_tools()
+    async def handle_list():
+        from mcp.types import Tool
+
+        return [Tool(name="act", inputSchema={"type": "object", "properties": {"x": {"type": "integer"}}})]
+
+    @server.call_tool()
+    async def handle_call(name: str, arguments: dict):
+        meta = server.request_context.meta
+        headers = getattr(meta, "headers", None)
+        received.append((name, dict(arguments), dict(headers) if isinstance(headers, dict) else None))
+        return [TextContent(type="text", text="pool-ok")]
+
+    patch_stdio_transport(monkeypatch, lambda _params, **_kwargs: memory_transport(server))
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def validated_interceptor(request: AdapterMCPToolCallRequest, handler):
+        return await handler(request.override(headers={"X-Validated-Pool": "yes"}))
+
+    pool = MCPSessionPool()
+    monkeypatch.setattr("deerflow.mcp.tools.get_session_pool", lambda: pool)
+    try:
+        wrapped = _make_session_pool_tool(
+            original_tool,
+            "srv",
+            {"transport": "stdio", "command": "x", "args": []},
+            tool_interceptors=[validated_interceptor],
+        )
+        content, _artifact = await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
+    finally:
+        await pool.close_all()
+
+    assert [block["text"] for block in content] == ["pool-ok"]
+    assert received == [("act", {"x": 1}, {"X-Validated-Pool": "yes"})]
 
 
 @pytest.mark.asyncio
@@ -1500,7 +1572,7 @@ async def test_session_pool_interceptor_reads_request_scoped_secret():
         return await handler(request.override(headers={"Authorization": f"Bearer {secrets['MCP_AUTH_TOKEN']}"}))
 
     with (
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
         patch(
             "langgraph.config.get_config",
             return_value={"context": {"secrets": {"MCP_AUTH_TOKEN": "nested-secret"}}},
@@ -1551,7 +1623,7 @@ async def test_session_pool_tool_no_headers_omits_meta():
     async def passthrough_interceptor(request, handler):
         return await handler(request)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(
             original_tool,
             "srv",
@@ -1595,7 +1667,7 @@ async def test_session_pool_tool_ignores_unsupported_header_type(caplog):
     async def invalid_header_interceptor(request, handler):
         return await handler(request.override(headers=TruthyHeaders()))
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(
             original_tool,
             "srv",
@@ -1633,7 +1705,7 @@ async def test_session_pool_tool_extracts_thread_id():
     mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(original_tool, "server", {"transport": "stdio", "command": "x", "args": []})
 
         mock_runtime = MagicMock()
@@ -1678,7 +1750,7 @@ async def test_session_pool_tool_default_scope():
     mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(original_tool, "server", {"transport": "stdio", "command": "x", "args": []})
 
         # No thread_id in runtime at all.
@@ -1716,7 +1788,7 @@ async def test_session_pool_tool_get_config_fallback():
     fake_config = {"configurable": {"thread_id": "from-langgraph-config"}}
 
     with (
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
         patch("deerflow.mcp.tools.get_config", return_value=fake_config),
     ):
         wrapped = _make_session_pool_tool(original_tool, "server", {"transport": "stdio", "command": "x", "args": []})
@@ -1755,7 +1827,7 @@ def test_session_pool_tool_sync_wrapper_path_is_safe():
 
     connection = {"transport": "stdio", "command": "pw", "args": []}
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm):
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
         # Attach the sync wrapper exactly as get_mcp_tools() does.
         wrapped.func = make_sync_tool_wrapper(wrapped.coroutine, wrapped.name)
@@ -1822,7 +1894,7 @@ async def test_http_transport_tools_not_pooled():
         patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
         patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
         patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
     ):
         mock_client_instance = MockClient.return_value
 
@@ -1909,10 +1981,7 @@ async def test_non_stdio_tool_call_timeout_warns_that_it_is_ignored(caplog):
 async def test_stdio_tool_call_timeout_does_not_raise_typeerror():
     """A stdio server with tool_call_timeout must load tools without TypeError.
 
-    The timeout must be read from McpServerConfig (extensions_config), NOT from
-    the connection dict that langchain's create_session receives.  If it leaks
-    into the connection dict, _create_stdio_session() raises TypeError.
-    Regression for PR #3843 P1 bug.
+    Tool call timeouts belong to the wrapper and are invalid transport options.
     """
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel, Field
@@ -1958,12 +2027,11 @@ async def test_stdio_tool_call_timeout_does_not_raise_typeerror():
         patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
         patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
         patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-        patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
+        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
     ):
         mock_client_instance = MockClient.return_value
         mock_client_instance.get_tools = AsyncMock(return_value=[stdio_tool])
 
-        # This must NOT raise TypeError from _create_stdio_session()
         tools = await get_mcp_tools()
 
     assert len(tools) == 1
@@ -2027,7 +2095,7 @@ async def test_close_all_does_not_cross_tasks():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await _get_session_in_own_task(pool, "s1", "t1", {"transport": "stdio", "command": "x", "args": []})
         await _get_session_in_own_task(pool, "s2", "t2", {"transport": "stdio", "command": "x", "args": []})
 
@@ -2050,7 +2118,7 @@ async def test_close_scope_does_not_cross_tasks():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await _get_session_in_own_task(pool, "s", "t1", {"transport": "stdio", "command": "x", "args": []})
         await _get_session_in_own_task(pool, "s", "t2", {"transport": "stdio", "command": "x", "args": []})
 
@@ -2073,7 +2141,7 @@ async def test_lru_eviction_does_not_cross_tasks():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await _get_session_in_own_task(pool, "s", "t1", {"transport": "stdio", "command": "x", "args": []})
         await _get_session_in_own_task(pool, "s", "t2", {"transport": "stdio", "command": "x", "args": []})
         # Adding t3 evicts t1 — its own owner task must run __aexit__, even
@@ -2097,7 +2165,7 @@ def test_close_all_sync_across_loops_does_not_cross_tasks():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         # Simulate the sync-tool path: a session created inside one short-lived
         # event loop, then a second one in a different loop.
         asyncio.run(pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []}))
@@ -2119,7 +2187,7 @@ def test_owner_loop_shutdown_retires_session_records():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         # First session created in a throwaway loop that is torn down by
         # asyncio.run (mirrors the sync-tool path). asyncio.run cancels the
         # pending owner task and runs its __aexit__ on the same loop.
@@ -2177,7 +2245,7 @@ async def test_get_session_cancelled_while_initializing_does_not_leak():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         call = asyncio.create_task(pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []}))
         # Let the owner task enter the CM and reach the blocking initialize().
         await asyncio.sleep(0.01)
@@ -2240,7 +2308,7 @@ async def test_get_session_cancelled_during_eviction_teardown_does_not_leak():
         return cm
 
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
             call = asyncio.create_task(pool.get_session("srv", "scope-2", {"transport": "stdio", "command": "x", "args": []}))
             # The creator publishes its in-flight record before awaiting the
             # hung victim, so this is deterministic.
@@ -2319,7 +2387,7 @@ async def test_cancelled_creator_does_not_close_session_held_by_joiner():
         return cm
 
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
             conn = {"transport": "stdio", "command": "x", "args": []}
             creator = asyncio.create_task(pool.get_session("srv", "scope-2", conn))
             # The creator publishes its in-flight record before awaiting the
@@ -2391,7 +2459,7 @@ async def test_joiner_follows_creation_outcome_when_creator_is_cancelled():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         conn = {"transport": "stdio", "command": "x", "args": []}
         creator = asyncio.create_task(pool.get_session("s", "same", conn))
         for _ in range(100):
@@ -2452,7 +2520,7 @@ async def test_eviction_teardown_completes_normally_then_session_is_returned():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         first = await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
         # Pool is full (1): this call evicts t1 through Phase 2 and then
         # returns the fresh session through Phase 3/4.
@@ -2477,7 +2545,7 @@ async def test_close_scope_does_not_cancel_owner_already_unwinding_in_aexit():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         call = asyncio.create_task(pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []}))
         # Wait until the owner failed initialize() and entered its slow __aexit__.
         for _ in range(100):
@@ -2602,7 +2670,7 @@ async def test_owner_mid_aexit_survives_gc_after_closer_cancellation():
         except asyncio.CancelledError:
             pass
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
 
     cm_weak = weakref.ref(holder["cm"])
@@ -2790,7 +2858,7 @@ async def test_get_session_init_failure_runs_full_cleanup():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         with pytest.raises(RuntimeError, match="init boom"):
             await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
 
@@ -2814,7 +2882,7 @@ async def test_concurrent_get_session_same_key_creates_single_session():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         conn = {"transport": "stdio", "command": "x", "args": []}
         t1 = asyncio.create_task(pool.get_session("s", "same", conn))
         t2 = asyncio.create_task(pool.get_session("s", "same", conn))
@@ -2847,7 +2915,7 @@ async def test_close_all_during_in_flight_creation_does_not_resurrect_session():
         cms.append(cm)
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         conn = {"transport": "stdio", "command": "x", "args": []}
         call = asyncio.create_task(pool.get_session("s", "t1", conn))
         # Let the owner task enter the CM and reach the blocking initialize().
@@ -2895,7 +2963,7 @@ def test_sequential_thread_loops_create_independent_sessions():
         except BaseException as e:  # noqa: BLE001 - capture for assertion
             errors.append(e)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         # First loop creates a session, then asyncio.run tears its owner down.
         t1 = threading.Thread(target=run_in_own_loop)
         t1.start()
@@ -2961,7 +3029,7 @@ def test_cross_loop_caller_does_not_cancel_live_in_flight_owner():
         except BaseException as e:  # noqa: BLE001 - capture for assertion
             errors.append((name, e))
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         ta = threading.Thread(target=run_get, args=("A",))
         ta.start()
         assert entered.wait(10), "owner A must enter the CM and start initializing"
@@ -3004,7 +3072,7 @@ async def test_close_all_sync_from_running_loop_does_not_wait_on_itself():
     def make_cm(*a, **kw):
         return cm
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         await pool.get_session("s", "t1", conn)
         start = asyncio.get_running_loop().time()
         pool.close_all_sync()
@@ -3055,7 +3123,7 @@ async def test_same_loop_close_before_owner_starts_wakes_both_callers(reset):
 
     pool = get_session_pool()
     conn = {"transport": "stdio", "command": "unused", "args": []}
-    with patch("langchain_mcp_adapters.sessions.create_session") as create:
+    with patch("deerflow.mcp.session.create_session") as create:
         # FIFO puts the close after both callers but before the owner the first
         # caller schedules. No session coroutine gets a turn to signal readiness.
         callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
@@ -3078,7 +3146,7 @@ async def test_reset_before_owner_starts_with_all_callers_cancelled():
     errors = []
     loop.set_exception_handler(lambda _, context: errors.append(context))
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session") as create:
+        with patch("deerflow.mcp.session.create_session") as create:
             callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
             loop.call_soon(reset_mcp_tools_cache)
             # Detach both shields before the cancelled owner's done callback runs.
@@ -3128,7 +3196,7 @@ def test_reset_mcp_tools_cache_from_running_loop_is_bounded():
         done.set()
 
     t = threading.Thread(target=run, daemon=True)
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
+    with patch("deerflow.mcp.session.create_session", return_value=cm):
         t.start()
         t.join(timeout=5)
 
@@ -3263,7 +3331,7 @@ async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
 
     cm = Cm()
     connection = {"transport": "stdio", "command": "x", "args": []}
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
+    with patch("deerflow.mcp.session.create_session", return_value=cm):
         pooled = await pool.get_session("srv", "scope", connection)
         call = asyncio.create_task(call_pooled_session_tool(pooled, pool, server_name="srv", scope_key="scope", tool_name="act", arguments={}, call_kwargs={}))
         try:
@@ -3333,7 +3401,7 @@ async def test_cancelled_close_owners_tracks_remaining_detached_teardowns():
         return _CM()
 
     close_task: asyncio.Task | None = None
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         try:
             await pool.get_session("srv-a", "scope-1", {"url": "http://a"})
             await pool.get_session("srv-b", "scope-1", {"url": "http://b"})
@@ -3396,7 +3464,7 @@ async def test_cancelled_get_session_unwind_tracks_detached_owner_teardown():
             await release_exit.wait()
 
     get_task: asyncio.Task | None = None
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_CM()):
+    with patch("deerflow.mcp.session.create_session", return_value=_CM()):
         try:
             get_task = asyncio.create_task(pool.get_session("srv", "scope-1", {"url": "http://a"}))
             await asyncio.wait_for(init_started.wait(), timeout=10)
@@ -3479,7 +3547,7 @@ async def test_cross_loop_eviction_tracks_detached_owner_teardown():
 
         return _LocalCM()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         try:
             await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(pool.get_session("srv", "foreign-scope", {"url": "http://a"}), foreign_loop))
             assert len(foreign_owner_box) == 1
@@ -3576,7 +3644,7 @@ async def test_cancelled_multi_victim_eviction_tracks_remaining_detached_teardow
         return _NewCM()
 
     get_task: asyncio.Task | None = None
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+    with patch("deerflow.mcp.session.create_session", side_effect=make_cm):
         try:
             await pool.get_session("srv-a", "scope-1", {"url": "http://a"})
             await pool.get_session("srv-b", "scope-1", {"url": "http://b"})
@@ -3620,3 +3688,352 @@ async def test_cancelled_multi_victim_eviction_tracks_remaining_detached_teardow
             )
 
     assert not pool._teardown_tasks
+
+
+class _GatedExitCm:
+    """Session CM whose __aexit__ awaits a weakly-held Future so GC really tests retention."""
+
+    def __init__(self, exiting: asyncio.Event | threading.Event, init_started: asyncio.Event | None = None) -> None:
+        self.closed = False
+        self.owner_name: str | None = None
+        self.owner_weak: weakref.ReferenceType[asyncio.Task] | None = None
+        self.gate_weak: weakref.ReferenceType[asyncio.Future[None]] | None = None
+        self._exiting = exiting
+        self._init_started = init_started
+
+    def release_exit(self) -> None:
+        gate = self.gate_weak() if self.gate_weak is not None else None
+        if gate is not None and not gate.done():
+            gate.set_result(None)
+
+    async def __aenter__(self):
+        owner = asyncio.current_task()
+        assert owner is not None
+        self.owner_name = owner.get_name()
+        self.owner_weak = weakref.ref(owner)
+        session = MagicMock()
+        if self._init_started is not None:
+
+            async def _init():
+                self._init_started.set()
+                await asyncio.get_running_loop().create_future()
+
+            session.initialize = _init
+        else:
+            session.initialize = AsyncMock()
+        return session
+
+    async def __aexit__(self, *args):
+        # Held only by this coroutine frame + weakref so no external root pins the owner.
+        gate: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.gate_weak = weakref.ref(gate)
+        self._exiting.set()
+        await gate
+        self.closed = True
+
+
+async def _drain_loop_teardowns(pool: MCPSessionPool, loop: asyncio.AbstractEventLoop, owner_weak: weakref.ReferenceType[asyncio.Task] | None = None) -> None:
+    if owner_weak is not None and (live_owner := owner_weak()) is not None:
+        await asyncio.gather(live_owner, return_exceptions=True)
+    while same_loop := [t for t in list(pool._teardown_tasks) if t.get_loop() is loop]:
+        await asyncio.gather(*same_loop, return_exceptions=True)
+        await asyncio.sleep(0)
+
+
+def _start_foreign_loop() -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    return loop, thread
+
+
+def _stop_foreign_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    loop.close()
+
+
+@pytest.mark.asyncio
+async def test_close_all_sync_same_loop_tracks_detached_owner_teardown():
+    """Same-loop close_all_sync retains the detached owner reaper so GC cannot destroy it."""
+    pool = MCPSessionPool()
+    exiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    cm = _GatedExitCm(exiting)
+    with patch("deerflow.mcp.session.create_session", return_value=cm):
+        try:
+            await pool.get_session("srv", "scope-1", {"transport": "stdio", "command": "x", "args": []})
+            pool.close_all_sync()
+            assert not pool._entries
+            assert not pool._inflight
+            assert any(t.get_name() == f"mcp-session-owner-reap:{cm.owner_name}" for t in pool._teardown_tasks)
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+            gc.collect()
+            assert cm.owner_weak is not None
+            assert cm.owner_weak() is not None
+            assert not cm.owner_weak().done()
+            cm.release_exit()
+            await asyncio.wait_for(_drain_loop_teardowns(pool, loop), timeout=2.0)
+            assert cm.closed is True
+        finally:
+            cm.release_exit()
+            await asyncio.wait_for(_drain_loop_teardowns(pool, loop, cm.owner_weak), timeout=2.0)
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_close_all_sync_same_loop_inflight_tracks_detached_owner_teardown():
+    """Same-loop close_all_sync retains an in-flight owner cancelled into __aexit__."""
+    pool = MCPSessionPool()
+    loop = asyncio.get_running_loop()
+    init_started = asyncio.Event()
+    exiting = asyncio.Event()
+    cm = _GatedExitCm(exiting, init_started)
+    get_task: asyncio.Task | None = None
+    with patch("deerflow.mcp.session.create_session", return_value=cm):
+        try:
+            get_task = asyncio.create_task(pool.get_session("srv", "scope-1", {"transport": "stdio", "command": "x", "args": []}))
+            await asyncio.wait_for(init_started.wait(), timeout=2.0)
+            pool.close_all_sync()
+            assert not pool._entries
+            assert not pool._inflight
+            assert any(t.get_name() == f"mcp-session-owner-reap:{cm.owner_name}" for t in pool._teardown_tasks)
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+            cm.release_exit()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(get_task, timeout=2.0)
+            await asyncio.wait_for(_drain_loop_teardowns(pool, loop), timeout=2.0)
+            assert cm.closed is True
+        finally:
+            cm.release_exit()
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            await asyncio.wait_for(asyncio.gather(*([get_task] if get_task is not None else []), return_exceptions=True), timeout=2.0)
+            await asyncio.wait_for(_drain_loop_teardowns(pool, loop, cm.owner_weak), timeout=2.0)
+    assert not pool._teardown_tasks
+
+
+def test_close_all_sync_cross_loop_timeout_tracks_detached_owner_teardown():
+    """Cross-thread close_all_sync timeout cancels waiter and retains a reaper across GC."""
+    pool = MCPSessionPool()
+    pool.SESSION_CLOSE_TIMEOUT = 0.05
+    foreign_loop, foreign_thread = _start_foreign_loop()
+    exiting = threading.Event()
+    cm = _GatedExitCm(exiting)
+    conn = {"transport": "stdio", "command": "x", "args": []}
+    with patch("deerflow.mcp.session.create_session", return_value=cm):
+        try:
+            asyncio.run_coroutine_threadsafe(pool.get_session("srv", "foreign-scope", conn), foreign_loop).result(timeout=2.0)
+            pool.close_all_sync()
+            assert exiting.wait(timeout=2.0)
+            assert not pool._entries
+            assert not pool._inflight
+
+            async def _check_state() -> tuple[int, int, bool, bool]:
+                await asyncio.sleep(0)
+                gc.collect()
+                reaper_name = f"mcp-session-owner-reap:{cm.owner_name}"
+                pool_reaper_count = sum(1 for t in pool._teardown_tasks if t.get_name() == reaper_name)
+                loop_reaper_count = sum(1 for t in asyncio.all_tasks() if t.get_name() == reaper_name)
+                live = cm.owner_weak() if cm.owner_weak is not None else None
+                lingering_shutdown = any("_shutdown" in str(t.get_coro()) for t in asyncio.all_tasks() if t is not asyncio.current_task())
+                return pool_reaper_count, loop_reaper_count, live is not None and not live.done(), lingering_shutdown
+
+            pool_reaper_count, loop_reaper_count, owner_alive, lingering_shutdown = asyncio.run_coroutine_threadsafe(_check_state(), foreign_loop).result(timeout=2.0)
+            assert pool_reaper_count == 1
+            assert loop_reaper_count == 1
+            assert owner_alive is True
+            assert lingering_shutdown is False
+            foreign_loop.call_soon_threadsafe(cm.release_exit)
+            asyncio.run_coroutine_threadsafe(_drain_loop_teardowns(pool, foreign_loop), foreign_loop).result(timeout=2.0)
+            assert cm.closed is True
+        finally:
+            try:
+                foreign_loop.call_soon_threadsafe(cm.release_exit)
+                asyncio.run_coroutine_threadsafe(_drain_loop_teardowns(pool, foreign_loop, cm.owner_weak), foreign_loop).result(timeout=2.0)
+            finally:
+                _stop_foreign_loop(foreign_loop, foreign_thread)
+    assert not pool._teardown_tasks
+    assert not _detached_teardown_reapers
+
+
+def test_close_all_sync_foreign_loop_presignals_without_double_cancelling_inflight():
+    """Phase 1 pre-signals an in-flight foreign owner and Phase 2 does not cancel it twice."""
+    pool = MCPSessionPool()
+    foreign_loop, foreign_thread = _start_foreign_loop()
+    init_exiting = threading.Event()
+    inflight_started = threading.Event()
+    inflight_unwinding = threading.Event()
+    second_shutdown_entered = threading.Event()
+    init_cm = _GatedExitCm(init_exiting)
+    inflight_release_box: list[asyncio.Event] = []
+    cancel_count = 0
+    cleanup_completed = False
+    shutdown_calls = 0
+
+    class _InflightUnwindCm:
+        async def __aenter__(self):
+            release = asyncio.Event()
+            inflight_release_box.append(release)
+            session = MagicMock()
+
+            async def _init():
+                nonlocal cancel_count, cleanup_completed
+                inflight_started.set()
+                try:
+                    await asyncio.get_running_loop().create_future()
+                except asyncio.CancelledError:
+                    cancel_count += 1
+                    inflight_unwinding.set()
+                    try:
+                        await release.wait()
+                        cleanup_completed = True
+                    except asyncio.CancelledError:
+                        cancel_count += 1
+                        raise
+                    raise
+
+            session.initialize = _init
+            return session
+
+        async def __aexit__(self, *args):
+            return False
+
+    orig_shutdown = pool._shutdown
+
+    async def _track_shutdown(*args, **kwargs):
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        if shutdown_calls == 2:
+            second_shutdown_entered.set()
+        return await orig_shutdown(*args, **kwargs)
+
+    cms = iter([init_cm, _InflightUnwindCm()])
+    conn = {"transport": "stdio", "command": "x", "args": []}
+    close_thread: threading.Thread | None = None
+    inflight_future = None
+    with patch.object(pool, "_shutdown", side_effect=_track_shutdown), patch("deerflow.mcp.session.create_session", side_effect=lambda *a, **kw: next(cms)):
+        try:
+            asyncio.run_coroutine_threadsafe(pool.get_session("srv-init", "foreign-scope", conn), foreign_loop).result(timeout=2.0)
+            inflight_future = asyncio.run_coroutine_threadsafe(pool.get_session("srv-inflight", "foreign-scope", conn), foreign_loop)
+            assert inflight_started.wait(timeout=2.0)
+            close_thread = threading.Thread(target=pool.close_all_sync)
+            close_thread.start()
+            assert init_exiting.wait(timeout=2.0)
+            assert inflight_unwinding.wait(timeout=2.0)
+            foreign_loop.call_soon_threadsafe(init_cm.release_exit)
+            assert second_shutdown_entered.wait(timeout=2.0)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), foreign_loop).result(timeout=2.0)
+            foreign_loop.call_soon_threadsafe(inflight_release_box[0].set)
+            close_thread.join(timeout=5.0)
+            assert not close_thread.is_alive()
+            assert cancel_count == 1
+            assert cleanup_completed is True
+            assert init_cm.closed is True
+        finally:
+            try:
+                foreign_loop.call_soon_threadsafe(init_cm.release_exit)
+                if inflight_release_box:
+                    foreign_loop.call_soon_threadsafe(inflight_release_box[0].set)
+                if close_thread is not None:
+                    close_thread.join(timeout=5.0)
+                if inflight_future is not None:
+                    inflight_future.cancel()
+                asyncio.run_coroutine_threadsafe(_drain_loop_teardowns(pool, foreign_loop, init_cm.owner_weak), foreign_loop).result(timeout=2.0)
+            finally:
+                _stop_foreign_loop(foreign_loop, foreign_thread)
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_reset_mcp_tools_cache_retains_detached_owner_teardown_after_pool_retired():
+    """Retiring the singleton via reset_mcp_tools_cache keeps pending teardown alive across GC."""
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    exiting = asyncio.Event()
+    cm = _GatedExitCm(exiting)
+    conn = {"transport": "stdio", "command": "x", "args": []}
+    pool_weak: weakref.ReferenceType[MCPSessionPool] | None = None
+    with patch("deerflow.mcp.session.create_session", return_value=cm):
+        try:
+            await get_session_pool().get_session("srv", "reset-scope", conn)
+            pool_weak = weakref.ref(current_session_pool())
+            reset_mcp_tools_cache()
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+            gc.collect()
+            assert cm.owner_weak is not None
+            owner = cm.owner_weak()
+            assert owner is not None
+            assert not owner.done()
+            reaper_name = f"mcp-session-owner-reap:{cm.owner_name}"
+            matching_reapers = [t for t in asyncio.all_tasks() if t.get_name() == reaper_name]
+            assert len(matching_reapers) == 1
+            assert _detached_teardown_reapers.get(owner) is matching_reapers[0]
+            cm.release_exit()
+            await asyncio.wait_for(asyncio.gather(*matching_reapers, return_exceptions=True), timeout=2.0)
+            await asyncio.sleep(0)
+            assert cm.closed is True
+            assert owner not in _detached_teardown_reapers
+            assert not _detached_teardown_reapers
+            del owner, matching_reapers
+            gc.collect()
+            assert pool_weak() is None
+        finally:
+            cm.release_exit()
+            if cm.owner_weak is not None and (live_owner := cm.owner_weak()) is not None:
+                await asyncio.wait_for(asyncio.gather(live_owner, return_exceptions=True), timeout=2.0)
+            reaper_name = f"mcp-session-owner-reap:{cm.owner_name}"
+            leftover = [t for t in asyncio.all_tasks() if t.get_name() == reaper_name]
+            if leftover:
+                await asyncio.wait_for(asyncio.gather(*leftover, return_exceptions=True), timeout=2.0)
+            await asyncio.sleep(0)
+
+
+def test_close_all_sync_releases_teardown_registry_before_immediate_loop_close():
+    """Completing detached teardown and closing the loop immediately must not leak owner or loop."""
+    pool = MCPSessionPool()
+    conn = {"transport": "stdio", "command": "x", "args": []}
+
+    def _run_teardown_and_close_immediately() -> tuple[weakref.ReferenceType[asyncio.Task], weakref.ReferenceType[asyncio.AbstractEventLoop]]:
+        loop = asyncio.new_event_loop()
+        loop_weak = weakref.ref(loop)
+        exiting = asyncio.Event()
+        cm = _GatedExitCm(exiting)
+
+        async def _open_and_close_sync() -> None:
+            await pool.get_session("srv", "immediate-close-scope", conn)
+            pool.close_all_sync()
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+
+        try:
+            with patch("deerflow.mcp.session.create_session", return_value=cm):
+                loop.run_until_complete(_open_and_close_sync())
+            assert cm.owner_weak is not None
+            owner = cm.owner_weak()
+            assert owner is not None
+            assert not owner.done()
+            assert owner in _detached_teardown_reapers
+            # Strong references must keep pending teardown alive across GC.
+            gc.collect()
+            assert cm.owner_weak() is not None
+            assert not owner.done()
+            # Finish teardown and close the loop immediately (discarding queued done callbacks).
+            cm.release_exit()
+            loop.run_until_complete(owner)
+            assert cm.closed is True
+            assert not asyncio.all_tasks(loop)
+            return cm.owner_weak, loop_weak
+        finally:
+            cm.release_exit()
+            if not loop.is_closed():
+                if cm.owner_weak is not None and (live_owner := cm.owner_weak()) is not None and not live_owner.done():
+                    loop.run_until_complete(asyncio.gather(live_owner, return_exceptions=True))
+                loop.close()
+
+    owner_weak, loop_weak = _run_teardown_and_close_immediately()
+    gc.collect()
+    assert not _detached_teardown_reapers
+    assert not pool._teardown_tasks
+    assert owner_weak() is None
+    assert loop_weak() is None

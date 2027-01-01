@@ -25,6 +25,7 @@ import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
+import { StreamDisconnectedError } from "../api/api-client";
 import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
@@ -116,7 +117,9 @@ import {
   combineNativeApprovals,
   fetchToolApprovals,
   submitLiveApproval,
+  TOOL_APPROVAL_FEATURE_KEY,
   useToolApprovalFeature,
+  withEffectiveApprovalMode,
 } from "./tool-approvals";
 import type {
   AgentThread,
@@ -2165,6 +2168,13 @@ function getHttpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+function isApprovalModeRejected(error: unknown): boolean {
+  return (
+    getHttpStatus(error) === 422 &&
+    getStreamErrorMessage(error).includes("invalid_approval_mode")
+  );
+}
+
 export function getStreamErrorToastMessage(
   error: unknown,
   t: Translations,
@@ -2184,6 +2194,10 @@ export function getStreamErrorToastMessage(
   if (status !== undefined && status >= 500 && status < 600) {
     console.warn("Chat stream request failed:", getStreamErrorMessage(error));
     return t.conversation.streamServerError(status);
+  }
+
+  if (isApprovalModeRejected(error)) {
+    return t.humanInput.approval.modeNotAllowed;
   }
 
   const message = getStreamErrorMessage(error);
@@ -2861,7 +2875,11 @@ export function useThreadStream({
           ? current
           : { threadId: current.threadId, requestIds };
       });
-      scheduleActiveRunRejoinRetry(run);
+      if (run && error instanceof StreamDisconnectedError) {
+        completedRunIdsRef.current.add(run.run_id);
+      } else {
+        scheduleActiveRunRejoinRetry(run);
+      }
       setOptimisticMessages([]);
       setOptimisticThreadId(null);
       setLiveMessagesThreadId(null);
@@ -2869,6 +2887,13 @@ export function useThreadStream({
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
       toast.error(getStreamErrorToastMessage(error, t, true));
+      if (isApprovalModeRejected(error)) {
+        // The policy changed after it was cached. Reload it so that the
+        // composer shows, and the next send uses, a mode that is allowed.
+        void queryClient.invalidateQueries({
+          queryKey: TOOL_APPROVAL_FEATURE_KEY,
+        });
+      }
       pendingUsageBaselineMessageIdsRef.current = new Set(
         messagesRef.current
           .map(messageIdentity)
@@ -2918,6 +2943,10 @@ export function useThreadStream({
   const { isLoading: isThreadLoading, joinStream } = thread;
   const runInputAccount = useContext(AuthQueryScopeContext);
   const approvalFeature = useToolApprovalFeature(!!runInputAccount && !isMock);
+  const runSettings = useMemo(
+    () => withEffectiveApprovalMode(context, approvalFeature.data),
+    [context, approvalFeature.data],
+  );
   const liveApprovals = useQuery({
     queryKey: approvalsKey(onStreamThreadId ?? "", runInputAccount),
     queryFn: ({ signal }) => fetchToolApprovals(onStreamThreadId!, signal),
@@ -2989,7 +3018,7 @@ export function useThreadStream({
               context:
                 mode === "queue"
                   ? buildRunContext({
-                      settings: context,
+                      settings: runSettings,
                       threadId: targetThread,
                       locale,
                     })
@@ -3050,7 +3079,7 @@ export function useThreadStream({
       }
     },
     [
-      context,
+      runSettings,
       inputQuery.data?.active_run_id,
       locale,
       onStreamThreadId,
@@ -3618,7 +3647,7 @@ export function useThreadStream({
             // subagent's values/messages into the thread view (#4399).
             streamResumable: true,
             context: buildRunContext({
-              settings: { ...context, ...options?.resolvedSelection },
+              settings: { ...runSettings, ...options?.resolvedSelection },
               threadId,
               locale,
               extraContext,
@@ -3646,7 +3675,7 @@ export function useThreadStream({
       t.uploads.uploadingFiles,
       t.uploads.notReady,
       locale,
-      context,
+      runSettings,
       queryClient,
       humanMessageCount,
       persistedMessages,
@@ -3764,7 +3793,7 @@ export function useThreadStream({
           null,
           buildHitlApprovalSubmitOptions({
             threadId,
-            settings: context,
+            settings: runSettings,
             responses,
             extraContext: pausedContext?.extraContext,
             conversationReferences: pausedContext?.conversationReferences,
@@ -3805,7 +3834,7 @@ export function useThreadStream({
       }
     },
     [
-      context,
+      runSettings,
       queryClient,
       settlePendingApproval,
       stopThread,
@@ -3923,7 +3952,11 @@ export function useThreadStream({
           // Replaying a turn never carries conversation references: the grant
           // is per send, so a regenerate or edit runs without them unless the
           // user attaches them again.
-          context: buildRunContext({ settings: context, threadId, locale }),
+          context: buildRunContext({
+            settings: runSettings,
+            threadId,
+            locale,
+          }),
         });
         void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
         void queryClient.invalidateQueries({ queryKey: ["threads", "search"] });
@@ -3959,7 +3992,7 @@ export function useThreadStream({
       }
     },
     [
-      context,
+      runSettings,
       locale,
       humanMessageCount,
       persistedMessages,

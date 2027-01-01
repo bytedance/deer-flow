@@ -901,7 +901,7 @@ def _make_session_pool_tool(
             call_kwargs["read_timeout_seconds"] = timedelta(seconds=tool_call_timeout)
 
         if tool_interceptors:
-            from langchain_mcp_adapters.interceptors import MCPToolCallRequest
+            from deerflow.mcp.session import MCPToolCallRequest
 
             async def base_handler(request: MCPToolCallRequest) -> Any:
                 # Preserve interceptor-injected headers for stdio MCP calls by

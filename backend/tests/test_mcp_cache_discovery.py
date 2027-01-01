@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import patch_stdio_transport
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp import cache as cache_module
@@ -579,7 +580,7 @@ async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache,
             finally:
                 group.cancel_scope.cancel()
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio_client)
+    patch_stdio_transport(monkeypatch, stdio_client)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(discovery_cache.parent))
     monkeypatch.setattr("deerflow.mcp.user_config.get_paths", lambda: Paths(discovery_cache.parent))
 

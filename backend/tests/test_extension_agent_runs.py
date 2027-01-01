@@ -6186,9 +6186,17 @@ def workspace_provider(monkeypatch):
     config = AppConfig.model_validate({"sandbox": {"use": "deerflow.community.opensandbox:OpenSandboxProvider", "thread_workspace": {"size": "2Gi"}, "replicas": 1, "overflow_policy": "reject"}})
     monkeypatch.setattr("deerflow.community.opensandbox.provider.get_app_config", lambda: config)
     provider = OpenSandboxProvider()
-    remote = Mock(id="cleanup")
+    remote = Mock(id="cleanup", remote_id="cleanup-remote")
     remote._run.return_value = SimpleNamespace(exit_code=0)
     monkeypatch.setattr(provider, "_create_sandbox", Mock(return_value=remote))
+
+    # Keep hard-cap confirmation on the same fake lifecycle as creation.
+    def cleanup_status(remote_id):
+        assert remote_id == remote.remote_id
+        remote.destroy.assert_called()
+        return SimpleNamespace(status=SimpleNamespace(state="Terminated"))
+
+    monkeypatch.setattr(provider, "_new_deletion_manager", lambda: Mock(get_sandbox_info=cleanup_status))
     monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: provider)
     try:
         yield provider
