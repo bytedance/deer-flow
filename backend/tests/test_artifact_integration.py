@@ -321,7 +321,7 @@ def test_resumed_listing_uses_current_pii_policy(monkeypatch):
     assert original_page["artifacts"][0]["display_name"] == filename
 
     app_config.pii_redaction = PiiRedactionConfig(enabled=True, token_secret="test-secret-for-artifacts")
-    resumed_model = RecordingToolCallingModel(responses=[AIMessage(content="Done")])
+    resumed_model = RecordingToolCallingModel(responses=[AIMessage(content="Done", response_metadata={"id": "resp_redacted"})])
     resumed_graph = build_graph(resumed_model)
     resumed_graph.invoke({"messages": [HumanMessage("Show the same handle")]}, config)
 
@@ -334,6 +334,36 @@ def test_resumed_listing_uses_current_pii_policy(monkeypatch):
     assert replayed == {**original_page, "artifacts": [{**original_page["artifacts"][0], "display_name": label}]}
     assert not any(message.response_metadata.get("id") == "resp_unredacted" for message in messages)
     assert listing(resumed_graph.get_state(config).values["messages"]).content == original.content
+
+    def resume(response_metadata):
+        model = RecordingToolCallingModel(responses=[AIMessage(content="Done", response_metadata=response_metadata)])
+        build_graph(model).invoke({"messages": [HumanMessage("Show the same handle again")]}, config)
+        [request] = model.received
+        return request
+
+    def response_ids(request):
+        return [message.response_metadata["id"] for message in request if message.response_metadata.get("id", "").startswith("resp_")]
+
+    continued = resume({"id": "resp_continued"})
+    assert response_ids(continued)[-1:] == ["resp_redacted"]
+    assert listing(continued).content == listing(messages).content
+
+    # Detector changes can affect the earlier request even if this page looks identical.
+    app_config.pii_redaction = app_config.pii_redaction.model_copy(update={"redact_phone": False})
+    changed_detectors = resume({"id": "resp_changed_detectors"})
+    assert response_ids(changed_detectors) == []
+    assert listing(changed_detectors).content == listing(continued).content
+
+    app_config.pii_redaction = app_config.pii_redaction.model_copy(update={"token_secret": "changed-secret-for-artifacts"})
+    changed = resume({})
+    assert response_ids(changed) == []
+    assert listing(changed).content != listing(continued).content
+
+    # A replay without a usable response ID leaves the earlier provider chain stale.
+    replay = resume({"id": "resp_new_policy"})
+    assert response_ids(replay) == []
+    assert listing(replay).content == listing(changed).content
+    assert response_ids(resume({"id": "resp_final"}))[-1:] == ["resp_new_policy"]
 
 
 @pytest.mark.parametrize("name_source", ["explicit", "matches_old_fallback", "local", "mcp_image"])

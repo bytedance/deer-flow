@@ -709,19 +709,14 @@ def _convert_call_tool_result(
     return lc_content, artifact
 
 
-async def _named_image_result_interceptor(request: Any, handler: Callable[[Any], Any], *, tool_name_prefix: bool) -> Any:
+async def _named_resource_result_interceptor(request: Any, handler: Callable[[Any], Any], *, tool_name_prefix: bool) -> Any:
     """Keep ResourceLink names on remote agent calls before the adapter drops them."""
     from langchain_core.messages import ToolMessage
     from mcp.types import CallToolResult, ResourceLink
 
     result = await handler(request)
     call_id = getattr(getattr(request, "runtime", None), "tool_call_id", None)
-    if (
-        call_id
-        and isinstance(result, CallToolResult)
-        and not result.isError
-        and any(isinstance(item, ResourceLink) and item.name and (item.mimeType or "").startswith("image/") and str(item.uri).lower().startswith(("http://", "https://")) for item in result.content)
-    ):
+    if call_id and isinstance(result, CallToolResult) and not result.isError and any(isinstance(item, ResourceLink) and item.name and str(item.uri).lower().startswith(("http://", "https://")) for item in result.content):
         content, artifact = _convert_call_tool_result(result)
         name = f"{request.server_name}_{request.name}" if tool_name_prefix else request.name
         return ToolMessage(content=content, artifact=artifact, name=name, tool_call_id=call_id)
@@ -1281,7 +1276,7 @@ def _prepare_server_client(
     if transport != "stdio":
         # Outermost, so it sees the result after every other interceptor.
         tool_interceptors = [
-            partial(_named_image_result_interceptor, tool_name_prefix=tool_name_prefix),
+            partial(_named_resource_result_interceptor, tool_name_prefix=tool_name_prefix),
             _structured_only_text_interceptor,
             *tool_interceptors,
         ]
@@ -1713,7 +1708,7 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
         connection.update(auth=CurrentGrant(), httpx_client_factory=mcp_client_factory(server))
         view = config.model_copy(update={"mcp_servers": {name: server}})
         interceptors = [
-            partial(_named_image_result_interceptor, tool_name_prefix=server.tool_name_prefix),
+            partial(_named_resource_result_interceptor, tool_name_prefix=server.tool_name_prefix),
             _structured_only_text_interceptor,
             require_current_grant,
             *build_mcp_tool_interceptors(view, connection_scope="personal"),
