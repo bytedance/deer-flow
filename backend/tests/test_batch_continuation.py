@@ -4,12 +4,16 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import update
 from test_batch_dependencies import claim, create, finish
 from test_batch_dependencies import repo as _repo_fixture
 
+from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.run import RunRepository
+from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
+from deerflow.runtime import CancelOutcome, RunManager, RunStatus
 
 repo = _repo_fixture
 
@@ -220,6 +224,49 @@ async def test_recover_interrupted_source_keeps_results_and_independent_work(rep
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["interrupt", "rollback", None])
+@pytest.mark.parametrize("reason", ["orphan_recovered", "scheduled_task_orphan_recovered"])
+async def test_orphan_recovery_honors_cancellation_before_owner_heartbeat(repo, action, reason):
+    sessions = get_session_factory()
+    runs = RunRepository(sessions)
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=300, grace_seconds=0)
+    owner = RunManager(store=runs, worker_id="owner-worker", run_ownership_config=ownership)
+    peer = RunManager(store=runs, worker_id="peer-worker", run_ownership_config=ownership)
+    try:
+        run = await owner.create_or_reject("thread")
+        await owner.set_status(run.run_id, RunStatus.running)
+        await create(repo, [{"key": "read", "prompt": "Read"}, {"key": "write", "prompt": "Write", "depends_on": ["read"]}], run_id=run.run_id, user_id=run.user_id, continuation={"prompt": "Report"})
+        [read] = await claim(repo)
+        assert await finish(repo, read)
+
+        if action is not None:
+            assert await peer.cancel(run.run_id, action=action) == CancelOutcome.requested
+        # The owner dies before observing the request. Age only the lease and let
+        # the peer take over through the normal conditional terminal write.
+        async with sessions.begin() as session:
+            await session.execute(update(RunRow).where(RunRow.run_id == run.run_id).values(lease_expires_at=datetime.now(UTC) - timedelta(minutes=1)))
+        [recovered] = await peer.reconcile_orphaned_inflight_runs(error="Owner lease expired", stop_reason=reason)
+        assert recovered.run_id == run.run_id
+        stored = await runs.get(run.run_id, user_id=run.user_id)
+        assert (stored["status"], stored["stop_reason"], stored["cancel_action"]) == ("error", reason, action)
+
+        claimed = await claim(repo)
+        read, write = await repo.list_items("batch", user_id=run.user_id, include_result=True)
+        assert (read["status"], read["result"]) == ("succeeded", "A useful result")
+        if action is None:
+            assert [item["item_key"] for item in claimed] == ["write"]
+            assert write["attempt"] == 1
+        else:
+            assert not claimed
+            assert (write["status"], write["attempt"]) == ("cancelled", 0)
+            batch = await repo.get_batch("batch", user_id=run.user_id)
+            assert (batch["status"], batch["continuation_status"]) == ("cancelled", "cancelled")
+    finally:
+        await peer.shutdown()
+        await owner.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_interrupted_source_revokes_live_followup_without_starving_ready_work(repo):
     now = await completed_batch(repo, succeeded=False)
     [live] = await repo.claim_continuations(now=now, lease_owner="first", lease_seconds=30)
@@ -257,8 +304,6 @@ async def test_interrupted_source_revokes_live_followup_without_starving_ready_w
     ],
 )
 async def test_lease_renewal_observes_source_even_on_completion_fallback(repo, status, reason, cancel):
-    from deerflow.runtime import RunManager, RunStatus
-
     manager = RunManager(store=RunRepository(get_session_factory()))
     try:
         record = await manager.create_or_reject("thread", user_id="owner")

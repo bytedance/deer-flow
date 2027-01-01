@@ -131,8 +131,12 @@ hard-stop reason. Use the batch's cancellation control to stop an ordinary
 batch or cancel any eligible batch directly.
 
 After a Gateway crash, workers check the saved Run outcome when claiming
-work, renewing leases and leaving the execution queue. Completed results
-and independent batches are preserved. Cancellation cannot undo writes
+work, renewing leases and leaving the execution queue. If a peer saved an
+interrupt or rollback before the owner died, workers honor it even when
+lease recovery records the Run as an error. Lease expiry alone leaves
+accepted items runnable, including for scheduled Runs.
+
+Completed results and independent batches are preserved. Cancellation cannot undo writes
 already in progress. Older rollbacks saved without a rollback action are
 indistinguishable from ordinary errors.
 

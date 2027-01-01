@@ -32,6 +32,7 @@ from deerflow.persistence.scheduled_tasks.model import (
     ScheduledTaskRunStatus,
 )
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
+from deerflow.runtime.runs.schemas import SCHEDULED_TASK_ORPHAN_RECOVERY_STOP_REASON
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED
 from deerflow.scheduler.schedules import should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
@@ -1278,7 +1279,7 @@ class ScheduledTaskRunRepository:
                             candidate.run_id,
                             grace_seconds=lease_grace_seconds,
                             error=error,
-                            stop_reason="scheduled_task_orphan_recovered",
+                            stop_reason=SCHEDULED_TASK_ORPHAN_RECOVERY_STOP_REASON,
                         )
                         if claimed and self._recovery_terminal_publisher is not None:
                             target = self._recovery_terminal_publisher.authorize_takeover(

@@ -19,7 +19,7 @@ from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
-from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
+from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS, ORPHAN_RECOVERY_STOP_REASONS
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
 from deerflow.subagents.batch_runtime import BATCH_CANCEL_RUN_STATUSES, BATCH_CONTINUATION_NAMESPACE, BATCH_IGNORED_STOP_REASON, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
@@ -98,6 +98,8 @@ def _source_cancelled() -> ColumnElement[bool]:
         or_(
             RunRow.status.in_(BATCH_CANCEL_RUN_STATUSES),
             (RunRow.status == "error") & (RunRow.cancel_action == "rollback"),
+            # A peer persisted the interrupt, but the owner died before its next heartbeat.
+            (RunRow.status == "error") & RunRow.stop_reason.in_(ORPHAN_RECOVERY_STOP_REASONS) & (RunRow.cancel_action == "interrupt"),
             RunRow.status.in_(("success", "error")) & RunRow.stop_reason.in_(GOAL_RUN_HARD_STOP_REASONS),
         ),
     )
