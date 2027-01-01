@@ -340,7 +340,7 @@ class TestNormalizeFactsToConsolidate:
 
 
 class TestApplyUpdatesConsolidation:
-    @pytest.mark.parametrize("merged_content", ["Full-stack: React frontend, Python backend, PostgreSQL", "USER USES REACT"])
+    @pytest.mark.parametrize("merged_content", ["Full-stack: React frontend, Python backend, PostgreSQL", "USER USES REACT", "User uses React"])
     def test_consolidation_removes_sources_adds_merged(self, merged_content):
         updater = _make_updater(
             max_facts=100,
@@ -390,7 +390,7 @@ class TestApplyUpdatesConsolidation:
         consolidated = [f for f in result["facts"] if f.get("source") == "consolidation"]
         assert len(consolidated) == 1
         assert consolidated[0]["content"] == merged_content
-        if merged_content == "USER USES REACT":
+        if merged_content == "User uses React":
             assert consolidated[0]["lastConfirmedAt"] == confirmed_at
             assert consolidated[0]["confirmationCount"] == 2
         else:

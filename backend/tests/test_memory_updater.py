@@ -868,12 +868,34 @@ def test_import_memory_data_saves_and_returns_imported_memory() -> None:
 def test_import_over_existing_id_keeps_confirmation_only_for_matching_text() -> None:
     original = {"id": "fact_import", "content": "Use tabs", "lastConfirmedAt": "2026-03-20T00:00:00Z", "confirmationCount": 2}
     updater = _make_updater(memory=_make_memory([original]))
-    same = updater.import_memory_data(_make_memory([{"id": "fact_import", "content": " use TABS "}]), agent_name="researcher")
+    same = updater.import_memory_data(_make_memory([{"id": "fact_import", "content": " Use tabs "}]), agent_name="researcher")
     assert same["facts"][0]["lastConfirmedAt"] == original["lastConfirmedAt"]
     assert same["facts"][0]["confirmationCount"] == 2
     edited = updater.import_memory_data(_make_memory([{**original, "content": "Use spaces"}]), agent_name="researcher")
     assert "lastConfirmedAt" not in edited["facts"][0]
     assert "confirmationCount" not in edited["facts"][0]
+
+
+def test_import_of_a_case_different_path_drops_confirmation() -> None:
+    original = {"id": "fact_import", "content": "Config is /etc/Acme.ini", "lastConfirmedAt": "2026-03-20T00:00:00Z", "confirmationCount": 5}
+    updater = _make_updater(memory=_make_memory([original]))
+    imported = updater.import_memory_data(_make_memory([{"id": "fact_import", "content": "Config is /etc/acme.ini"}]), agent_name="researcher")
+    assert "lastConfirmedAt" not in imported["facts"][0]
+    assert "confirmationCount" not in imported["facts"][0]
+
+
+def test_tool_edit_of_a_unit_drops_confirmation_on_reload(tmp_path: Path) -> None:
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with closing(DeerMem(backend_config={"storage_path": str(tmp_path), "retrieval_adapter": ""})) as manager:
+        _, fact_id = manager.create_fact("Upload limit is 10 MB", **scope)
+        manager.confirm_fact(fact_id, **scope)
+        with patch("deerflow.agents.memory.tools.get_memory_manager", return_value=manager):
+            result = memory_update_tool.func(SimpleNamespace(context=scope), fact_id, content="Upload limit is 10 Mb")
+        assert json.loads(result)["status"] == "updated"
+        fact = manager.reload_memory(**scope)["facts"][0]
+        assert fact["content"] == "Upload limit is 10 Mb"
+        assert "lastConfirmedAt" not in fact
+        assert "confirmationCount" not in fact
 
 
 def test_update_memory_fact_rejects_duplicate_without_changing_storage(tmp_path: Path) -> None:
@@ -1296,7 +1318,7 @@ def test_tool_edit_invalidates_confirmation_on_reload(tmp_path: Path) -> None:
         manager.import_memory(_make_memory([seed]), **scope)
         confirmed = manager.confirm_fact("fact_old", **scope)
         assert _select_stale_candidates(confirmed, config) == []
-        retained = manager.update_fact("fact_old", content=" use TABS ", confidence=0.9, category="preference", **scope)
+        retained = manager.update_fact("fact_old", content=" Use tabs ", confidence=0.9, category="preference", **scope)
         assert retained["facts"][0]["lastConfirmedAt"] == confirmed["facts"][0]["lastConfirmedAt"]
         assert retained["facts"][0]["confirmationCount"] == 1
         with patch("deerflow.agents.memory.tools.get_memory_manager", return_value=manager):

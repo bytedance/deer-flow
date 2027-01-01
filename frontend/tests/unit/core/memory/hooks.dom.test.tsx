@@ -268,3 +268,47 @@ test("a stale confirm refreshes memory and does not retry confirmation", async (
     expectedContent: "Use tabs",
   });
 });
+
+test("a delayed confirm cannot bring back facts cleared after it", async () => {
+  const delayedConfirm = deferred<UserMemory>();
+  rs.mocked(api.loadMemory).mockResolvedValue(memory(["old fact"], 1));
+  rs.mocked(api.confirmMemoryFact).mockReturnValue(delayedConfirm.promise);
+  rs.mocked(api.clearMemory).mockResolvedValue(memory([], 3));
+
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: Infinity },
+      mutations: { retry: false, gcTime: Infinity },
+    },
+  });
+  clients.push(client);
+  function wrapper({ children }: { children: ReactNode }) {
+    return (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+  }
+  const { result } = renderHook(
+    () => ({
+      query: useMemory(),
+      clear: useClearMemory(),
+      confirm: useConfirmMemoryFact(),
+    }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.query.memory?.revision).toBe(1));
+
+  let confirming!: Promise<UserMemory>;
+  act(() => {
+    confirming = result.current.confirm.mutateAsync({ factId: "old fact" });
+  });
+  await act(async () => {
+    await result.current.clear.mutateAsync();
+  });
+  await act(async () => {
+    delayedConfirm.resolve(memory(["old fact"], 2));
+    await confirming;
+  });
+
+  await waitFor(() => expect(result.current.query.memory?.revision).toBe(3));
+  expect(result.current.query.memory?.facts).toEqual([]);
+});

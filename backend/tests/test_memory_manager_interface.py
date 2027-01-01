@@ -112,11 +112,24 @@ def test_minimal_backend_onboards_via_factory_with_only_add_get_context():
         manager.confirm_fact("x", user_id="u")
 
 
-def test_confirm_expectation_kwargs_omits_fields_for_legacy_signatures() -> None:
+def test_confirm_expectation_kwargs_never_drops_a_supplied_precondition() -> None:
     def legacy_confirm(fact_id: str, *, user_id: str) -> dict:
         return {}
 
-    assert confirm_expectation_kwargs(legacy_confirm, expected_revision=1, expected_content="Use tabs") == {}
+    def partial_confirm(fact_id: str, *, user_id: str, expected_revision: int | None = None) -> dict:
+        return {}
+
+    class _Uninspectable:
+        __signature__ = "unknown"
+
+        def __call__(self, fact_id: str) -> dict:
+            return {}
+
+    for confirm in (legacy_confirm, partial_confirm, _Uninspectable()):
+        assert confirm_expectation_kwargs(confirm) == {}
+        with pytest.raises(NotImplementedError):
+            confirm_expectation_kwargs(confirm, expected_revision=1, expected_content="Use tabs")
+    assert confirm_expectation_kwargs(partial_confirm, expected_revision=1) == {"expected_revision": 1}
     assert confirm_expectation_kwargs(MemoryManager.confirm_fact, expected_revision=1, expected_content="Use tabs") == {
         "expected_revision": 1,
         "expected_content": "Use tabs",

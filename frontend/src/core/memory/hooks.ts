@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 import { GatewayApiError } from "../api/errors";
 
@@ -18,6 +23,24 @@ import type {
   UserMemory,
 } from "./types";
 
+/**
+ * Mutations can finish out of order: a delayed Confirm may arrive after a
+ * Clear All. The document revision only grows, so an older response is ignored.
+ */
+async function storeMutationResult(
+  queryClient: QueryClient,
+  memory: UserMemory,
+) {
+  await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
+  queryClient.setQueryData<UserMemory>(["memory"], (cached) =>
+    cached?.revision != null &&
+    memory.revision != null &&
+    memory.revision < cached.revision
+      ? cached
+      : memory,
+  );
+}
+
 export function useMemory() {
   const { data, isLoading, error } = useQuery({
     queryKey: ["memory"],
@@ -31,10 +54,7 @@ export function useClearMemory() {
 
   return useMutation({
     mutationFn: () => clearMemory(),
-    onSuccess: async (memory) => {
-      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
-      queryClient.setQueryData<UserMemory>(["memory"], memory);
-    },
+    onSuccess: (memory) => storeMutationResult(queryClient, memory),
   });
 }
 
@@ -43,10 +63,7 @@ export function useDeleteMemoryFact() {
 
   return useMutation({
     mutationFn: (factId: string) => deleteMemoryFact(factId),
-    onSuccess: async (memory) => {
-      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
-      queryClient.setQueryData<UserMemory>(["memory"], memory);
-    },
+    onSuccess: (memory) => storeMutationResult(queryClient, memory),
   });
 }
 
@@ -55,10 +72,7 @@ export function useImportMemory() {
 
   return useMutation({
     mutationFn: (memory: UserMemory) => importMemory(memory),
-    onSuccess: async (memory) => {
-      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
-      queryClient.setQueryData<UserMemory>(["memory"], memory);
-    },
+    onSuccess: (memory) => storeMutationResult(queryClient, memory),
   });
 }
 
@@ -67,10 +81,7 @@ export function useCreateMemoryFact() {
 
   return useMutation({
     mutationFn: (input: MemoryFactInput) => createMemoryFact(input),
-    onSuccess: async (memory) => {
-      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
-      queryClient.setQueryData<UserMemory>(["memory"], memory);
-    },
+    onSuccess: (memory) => storeMutationResult(queryClient, memory),
   });
 }
 
@@ -85,10 +96,7 @@ export function useUpdateMemoryFact() {
       factId: string;
       input: MemoryFactPatchInput;
     }) => updateMemoryFact(factId, input),
-    onSuccess: async (memory) => {
-      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
-      queryClient.setQueryData<UserMemory>(["memory"], memory);
-    },
+    onSuccess: (memory) => storeMutationResult(queryClient, memory),
   });
 }
 
@@ -102,10 +110,7 @@ export function useConfirmMemoryFact() {
     }: { factId: string } & MemoryFactConfirmInput) =>
       confirmMemoryFact(factId, input),
     retry: false,
-    onSuccess: async (memory) => {
-      await queryClient.cancelQueries({ queryKey: ["memory"], exact: true });
-      queryClient.setQueryData<UserMemory>(["memory"], memory);
-    },
+    onSuccess: (memory) => storeMutationResult(queryClient, memory),
     onError: async (error) => {
       if (error instanceof GatewayApiError && error.status === 409) {
         await queryClient.invalidateQueries({

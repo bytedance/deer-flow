@@ -573,8 +573,13 @@ def _manual_fact_content_key(content: Any) -> str | None:
     return "\n".join(key.splitlines()) if key else None
 
 
+def _confirmed_content_key(content: Any) -> str | None:
+    """Identify the text a user confirmed. Unlike duplicate detection, case counts ("10 MB" is not "10 Mb")."""
+    return "\n".join(content.strip().splitlines()) or None if isinstance(content, str) else None
+
+
 def _reconcile_confirmation(original: dict[str, Any], updated: dict[str, Any]) -> None:
-    same_content = _manual_fact_content_key(original.get("content")) == _manual_fact_content_key(updated.get("content"))
+    same_content = _confirmed_content_key(original.get("content")) == _confirmed_content_key(updated.get("content"))
     for field in ("lastConfirmedAt", "confirmationCount"):
         if not same_content:
             updated.pop(field, None)
@@ -2880,7 +2885,7 @@ class MemoryUpdater:
                     }
                     for sid in source_ids:
                         source_fact = fact_index[sid]
-                        if _manual_fact_content_key(source_fact.get("content")) == _manual_fact_content_key(content) and source_fact.get("lastConfirmedAt"):
+                        if _confirmed_content_key(source_fact.get("content")) == _confirmed_content_key(content) and source_fact.get("lastConfirmedAt"):
                             _reconcile_confirmation(source_fact, new_fact)
                             break
                     # Propagate sourceError from any source fact so correction

@@ -947,6 +947,43 @@ def test_confirm_memory_fact_route_returns_409_for_stale_displayed_identity(tmp_
     assert "lastConfirmedAt" not in stored
 
 
+def test_confirm_memory_fact_route_rejects_preconditions_the_backend_cannot_enforce(tmp_path) -> None:
+    class _IdOnlyConfirm(DeerMem):
+        def confirm_fact(self, fact_id, *, agent_name=None, user_id=None):
+            return super().confirm_fact(fact_id, agent_name=agent_name, user_id=user_id)
+
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = _IdOnlyConfirm(backend_config={"storage_path": str(tmp_path)})
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        fact = client.post("/api/memory/facts", json={"content": "Use tabs", "category": "preference", "confidence": 0.8}).json()["facts"][0]
+        url = f"/api/memory/facts/{fact['id']}/confirm"
+        rejected = client.post(url, json={"expected_revision": fact["revision"], "expected_content": fact["content"]})
+        assert rejected.status_code == 501
+        assert "confirmationCount" not in client.get("/api/memory").json()["facts"][0]
+        confirmed = client.post(url)
+    assert confirmed.status_code == 200
+    assert confirmed.json()["facts"][0]["confirmationCount"] == 1
+
+
+def test_confirm_memory_fact_route_returns_404_for_malformed_deermem_id(tmp_path) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        response = client.post("/api/memory/facts/fact.1/confirm")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Memory fact 'fact.1' not found."
+
+
 def test_confirm_memory_fact_route_returns_501_for_noop_backend() -> None:
     app = make_authed_test_app()
     app.include_router(memory.router)

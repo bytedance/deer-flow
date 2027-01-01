@@ -76,10 +76,11 @@ def confirm_expectation_kwargs(
     expected_revision: int | None = None,
     expected_content: str | None = None,
 ) -> dict[str, Any]:
-    """Pass displayed fact identity only when the backend accepts those keywords.
+    """Return the displayed fact identity as keywords for ``confirm_fact``.
 
-    Older plugins and embedded callers that omit the fields keep the previous
-    ID-only confirm contract. An uninspectable callable is called the old way.
+    Callers that omit both fields keep the previous ID-only contract. A supplied
+    field the backend cannot accept, or whose signature cannot be inspected,
+    raises ``NotImplementedError`` so the precondition is never dropped silently.
     """
     candidates: dict[str, Any] = {}
     if expected_revision is not None:
@@ -90,15 +91,14 @@ def confirm_expectation_kwargs(
         return {}
     try:
         parameters = inspect.signature(confirm_fact).parameters
-    except (TypeError, ValueError):
-        return {}
+    except (TypeError, ValueError) as exc:
+        raise NotImplementedError("confirm_fact signature cannot be inspected for expected fields") from exc
     accepts_var_keyword = any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-    kwargs: dict[str, Any] = {}
-    for name, value in candidates.items():
+    for name in candidates:
         parameter = parameters.get(name)
-        if accepts_var_keyword or (parameter is not None and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)):
-            kwargs[name] = value
-    return kwargs
+        if not accepts_var_keyword and (parameter is None or parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)):
+            raise NotImplementedError(f"confirm_fact does not support {name}")
+    return candidates
 
 
 class MemoryCallbacks:
