@@ -228,6 +228,7 @@ class RunStore(abc.ABC):
         stop_reason: str | None = None,
         created_at: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
         lease_expires_at: str | None = None,
         idempotency_key: str | None = None,
@@ -316,6 +317,7 @@ class RunStore(abc.ABC):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> bool | None:
@@ -405,6 +407,7 @@ class RunStore(abc.ABC):
         first_human_message: str | None = None,
         error: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         pause_metadata: dict[str, Any] | None = None,
     ) -> bool | None:
         """Persist final completion fields.
@@ -542,12 +545,13 @@ class RunStore(abc.ABC):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> StatusFinalization:
         """Atomically finalize an active run unless cancellation won.
 
-        Include ``pause_metadata`` in the winning transition only.
+        Include ``pause_metadata`` and ``final_output`` in the winning transition only.
         With an owner, atomically require a live owner lease and return an
         explicit commit acknowledgment. Rejection without cancel_action is final,
         not permission to retry a weaker write. Exceptions/cancellation are unknown.
@@ -561,6 +565,7 @@ class RunStore(abc.ABC):
             error=error,
             stop_reason=stop_reason,
             **({"goal_verdict": goal_verdict} if goal_verdict is not None else {}),
+            **({"final_output": final_output} if final_output is not None else {}),
             **({"pause_metadata": pause_metadata} if pause_metadata is not None else {}),
         )
         return StatusFinalization(finalized=updated is True)
