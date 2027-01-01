@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import {
   handleRunStream,
@@ -45,6 +45,95 @@ test("approval mode is independent of reasoning and is sent with the run", async
   await expect
     .poll(() => body)
     .toMatchObject({ context: { tool_approval_mode: "auto" } });
+});
+
+async function openChatWithStoredFullMode(
+  page: Page,
+  policy: { enabled: boolean; allowed_modes: string[] },
+) {
+  mockLangGraphAPI(page);
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "deerflow.local-settings",
+      JSON.stringify({ context: { tool_approval_mode: "full" } }),
+    );
+  });
+  await page.route("**/api/features", (route) =>
+    route.fulfill({
+      json: { tool_approval: { default_mode: "ask", ...policy } },
+    }),
+  );
+  const sentModes: string[] = [];
+  await page.route("**/api/langgraph/threads/*/runs/stream", (route) => {
+    const body = route.request().postDataJSON() as {
+      context: { tool_approval_mode?: string };
+    };
+    const mode = body.context.tool_approval_mode;
+    sentModes.push(mode ?? "none");
+    // The Gateway checks the mode against the policy on every run.
+    return mode === undefined || policy.allowed_modes.includes(mode)
+      ? handleRunStream(route)
+      : route.fulfill({
+          status: 422,
+          json: { detail: { code: "invalid_approval_mode" } },
+        });
+  });
+  const loaded = page.waitForResponse("**/api/features");
+  await page.goto("/workspace/chats/new");
+  await loaded;
+  return {
+    sentModes,
+    permissions: page.getByRole("button", {
+      name: "Tool permissions",
+      exact: true,
+    }),
+    send: async () => {
+      await page
+        .getByPlaceholder(/how can i assist you/i)
+        .fill("Inspect the project");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+    },
+  };
+}
+
+test("a stored mode outside the policy does not block a run while approval is disabled", async ({
+  page,
+}) => {
+  const chat = await openChatWithStoredFullMode(page, {
+    enabled: false,
+    allowed_modes: ["ask", "auto"],
+  });
+  await chat.send();
+  await expect.poll(() => chat.sentModes).toEqual(["ask"]);
+  await expect(chat.permissions).toHaveCount(0);
+});
+
+test("a stored mode the policy no longer allows falls back to the shown default", async ({
+  page,
+}) => {
+  const chat = await openChatWithStoredFullMode(page, {
+    enabled: true,
+    allowed_modes: ["ask", "auto"],
+  });
+  await expect(chat.permissions).toHaveText("Ask");
+  await chat.send();
+  await expect.poll(() => chat.sentModes).toEqual(["ask"]);
+});
+
+test("a mode rejected after a policy change reloads the policy", async ({
+  page,
+}) => {
+  const policy = { enabled: true, allowed_modes: ["ask", "auto", "full"] };
+  const chat = await openChatWithStoredFullMode(page, policy);
+  await expect(chat.permissions).toHaveText("Full access");
+  policy.allowed_modes = ["ask", "auto"];
+  await chat.send();
+  await expect(
+    page.getByText("The selected tool permission mode is no longer allowed."),
+  ).toBeVisible();
+  await expect(chat.permissions).toHaveText("Ask");
+  await chat.send();
+  await expect.poll(() => chat.sentModes).toEqual(["full", "ask"]);
 });
 
 test("live child approval edits arguments, answers the owning run and revokes grants", async ({

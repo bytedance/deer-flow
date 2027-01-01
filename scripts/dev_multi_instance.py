@@ -86,7 +86,8 @@ def _is_browser_tool(tool: Any) -> bool:
 
 def _is_local_aio_sandbox(sandbox: Mapping[str, Any]) -> bool:
     """AIO sandboxes run as named Docker containers on this host unless a provisioner owns them."""
-    return "aio_sandbox" in str(sandbox.get("use") or "") and not sandbox.get("provisioner_url")
+    use = str(sandbox.get("use") or "").strip()
+    return (use == "aio" or "aio_sandbox" in use) and not sandbox.get("provisioner_url")
 
 
 def sandbox_container_prefix(state_dir: Path | str) -> str:

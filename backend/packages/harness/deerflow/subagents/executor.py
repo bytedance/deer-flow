@@ -1323,6 +1323,11 @@ class SubagentExecutor:
             middleware_kwargs["skill_authorization"] = skill_authorization
         if model_fallbacks:
             middleware_kwargs["model_fallbacks"] = model_fallbacks
+        from deerflow.models.factory import configured_output_cap
+
+        output_cap = configured_output_cap(model, model_config)
+        if output_cap is not None:
+            middleware_kwargs["output_cap"] = output_cap
         # Standalone executors have no parent view; durable batch workers pass
         # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both

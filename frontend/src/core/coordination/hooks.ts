@@ -1,6 +1,10 @@
 "use client";
 
-import { useQuery, type QueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { useContext } from "react";
 
 import { GatewayApiError } from "@/core/api/errors";
@@ -12,6 +16,7 @@ import {
   getCoordinationTask,
   getCoordinationTaskByThread,
   listCoordinationTasks,
+  listWorkerTaskInputs,
 } from "./api";
 import type { TaskSummary } from "./types";
 
@@ -92,16 +97,97 @@ export function useCoordinationTask(
   });
 }
 
-export function useCoordinationTaskByThread(
-  threadId?: string,
-  streamActive = false,
-) {
+// An accepted input can outlive a temporary 503 on either worker read.
+// Use React Query's bounded backoff, without retrying the submission.
+function retryWorkerRead(count: number, error: Error) {
+  return error instanceof GatewayApiError && error.status === 503
+    ? count < 2
+    : retry(count, error);
+}
+
+export function useWorkerTaskInputs(item?: TaskSummary) {
   const account = useContext(AuthQueryScopeContext);
+  const task = item?.task;
+  const latest = task?.latest_input_seq ?? 0;
+  const taskId = task?.id;
   return useQuery({
-    queryKey: [...COORDINATION_TASKS_QUERY_KEY, account, "worker", threadId],
-    queryFn: ({ signal }) => getCoordinationTaskByThread(threadId!, signal),
-    enabled: enabled(threadId),
-    retry,
-    refetchInterval: ({ state }) => pollWorker(state.data, streamActive),
+    queryKey: [
+      ...COORDINATION_TASKS_QUERY_KEY,
+      account,
+      "inputs",
+      taskId,
+      latest,
+      task?.status,
+      item?.execution?.run_id,
+    ],
+    queryFn: ({ signal }) => listWorkerTaskInputs(taskId!, latest, signal),
+    enabled:
+      enabled(taskId) &&
+      latest > 0 &&
+      task?.status !== "cancelled" &&
+      task?.status !== "cancelling",
+    retry: retryWorkerRead,
+    refetchInterval: ({ state }) =>
+      state.status !== "error" &&
+      state.data?.some((row) => row.status === "pending")
+        ? 5000
+        : false,
   });
+}
+
+type WorkerSummary = TaskSummary & { acceptedSequence?: number };
+
+export function useCoordinationTaskByThread(threadId?: string) {
+  const account = useContext(AuthQueryScopeContext);
+  const client = useQueryClient();
+  const queryKey = [
+    ...COORDINATION_TASKS_QUERY_KEY,
+    account,
+    "worker",
+    threadId,
+  ];
+  const query = useQuery<WorkerSummary>({
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const item = await getCoordinationTaskByThread(threadId!, signal);
+      const cached = client.getQueryData<WorkerSummary>(queryKey);
+      if (
+        cached?.task.id === item.task.id &&
+        (cached.acceptedSequence ?? 0) > (item.task.latest_input_seq ?? 0)
+      ) {
+        throw new Error(
+          "Worker summary has not reached the accepted input yet",
+        );
+      }
+      return item;
+    },
+    enabled: enabled(threadId),
+    retry: retryWorkerRead,
+    // An active run stream does not announce inputs queued from another client.
+    refetchInterval: ({ state }) =>
+      state.status !== "error" && state.data
+        ? pollWhileRunning([state.data])
+        : false,
+  });
+  function expectInput(taskId: string, sequence: number) {
+    // Keep the target with this account and thread across remounts. A
+    // successful read replaces it, even when the old worker was settled.
+    client.setQueryData<WorkerSummary>(queryKey, (cached) => {
+      if (
+        cached?.task.id !== taskId ||
+        sequence <= (cached.task.latest_input_seq ?? 0)
+      )
+        return undefined;
+      return {
+        ...cached,
+        acceptedSequence: Math.max(sequence, cached.acceptedSequence ?? 0),
+      };
+    });
+  }
+  return {
+    data: query.data,
+    error: query.error,
+    refetch: query.refetch,
+    expectInput,
+  };
 }

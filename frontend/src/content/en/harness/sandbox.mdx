@@ -175,14 +175,16 @@ The provisioner service is included in `docker/docker-compose-dev.yaml` and mana
 
 ## Path mappings
 
-The sandbox uses path mappings to bridge the host filesystem and the container's virtual filesystem. Two key mappings are always configured:
+For the local sandbox and Docker-based AIO sandbox, the host path for thread files is relative to the runtime home.
 
-| Host path                                   | Container path                               | Access     |
-| ------------------------------------------- | -------------------------------------------- | ---------- |
-| `skills/` (from `skills.path`)              | `/mnt/skills` (from `skills.container_path`) | Read-only  |
-| `.deer-flow/threads/{thread_id}/user-data/` | `/mnt/user-data/`                            | Read-write |
+| Host path                                               | Sandbox path                                 | Access     |
+| ------------------------------------------------------- | -------------------------------------------- | ---------- |
+| `skills/` (from `skills.path`)                          | `/mnt/skills` (from `skills.container_path`) | Read-only  |
+| `users/{user_id}/threads/{thread_directory}/user-data/` | `/mnt/user-data/`                            | Read-write |
 
-The skills directory is always mounted read-only. Threads write their working data (uploads, outputs, intermediate files) to `/mnt/user-data/`.
+If you omit `user_id`, both sandbox providers check the current user and then the storage owner for the embedded SDK call. If neither is available, they use `default`. See [Thread data storage](/docs/application/agents-and-threads#thread-data-storage) for a mixed-case thread ID example.
+
+The legacy path `threads/{thread_id}/user-data/` applies when you call `Paths.thread_dir` directly without a user ID.
 
 ### Custom mounts
 

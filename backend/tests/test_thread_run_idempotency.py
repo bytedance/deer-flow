@@ -408,7 +408,8 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
 
 
 @pytest.mark.anyio
-async def test_wait_peer_refreshes_status_after_owner_completes():
+@pytest.mark.parametrize("output", [None, {"output_status": "ready", "structured_response": {"ok": True}}])
+async def test_wait_peer_refreshes_status_after_owner_completes(output):
     """A cross-worker reuse must not keep admission-time running after END."""
     from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
@@ -461,11 +462,11 @@ async def test_wait_peer_refreshes_status_after_owner_completes():
             )
         )
         await asyncio.sleep(0.05)
-        await owner.set_status(first.run_id, RunStatus.success)
+        await owner.set_status(first.run_id, RunStatus.success, final_output=output)
         await bridge.publish_end(first.run_id)
         result = await asyncio.wait_for(wait_task, timeout=2)
 
-    assert result == {"status": "success", "error": None}
+    assert result == {"status": "success", "error": None, **(output or {})}
     assert reused.status == RunStatus.success
 
 
@@ -754,6 +755,74 @@ def _stub_app_config():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("payload", [{"input": {"messages": [{"role": "user", "content": "hello"}]}}, {"command": {"resume": {"answer": "approve"}}}], ids=["input", "resume"])
+async def test_final_response_schema_is_private_and_bound_to_key_across_workers(_stub_app_config, payload):
+    store = MemoryRunStore()
+    owner = _make_start_run_request(RunManager(store=store, worker_id="worker-a"))
+    peer = _make_start_run_request(RunManager(store=store, worker_id="worker-b"))
+    owner.path_params = peer.path_params = {"thread_id": "thread-1"}
+    if "command" in payload:
+        owner.app.state.checkpointer = await _pause_checkpoint(payload={"question": "Continue?"})
+
+    schema = {"type": "object", "title": "private-contract"}
+    body = RunCreateRequest(**payload, context={"final_response_schema": schema})
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", new_callable=AsyncMock) as worker,
+    ):
+        first = await services.start_run(body, "thread-1", owner, idempotency_key="http-run:same")
+        await first.task
+        assert body.context == {"final_response_schema": schema}
+        assert worker.await_args.kwargs["final_response_schema"] == '{"title":"private-contract","type":"object"}'
+        assert "final_response_schema" not in repr(worker.await_args.kwargs["config"])
+        assert "private-contract" not in repr(await store.get(first.run_id, user_id=None))
+        assert "schema_sha256" in first.idempotency_request
+        assert "schema_sha256" not in repr(thread_runs._record_to_response(first).model_dump())
+
+        reordered = RunCreateRequest(**payload, context={"final_response_schema": dict(reversed(schema.items()))})
+        replay = await services.start_run(reordered, "thread-1", peer, idempotency_key="http-run:same")
+        assert replay.run_id == first.run_id and replay.store_only
+        for context in ({}, {"final_response_schema": {"type": "object"}}):
+            with pytest.raises(HTTPException) as excinfo:
+                await services.start_run(RunCreateRequest(**payload, context=context), "thread-1", peer, idempotency_key="http-run:same")
+            assert excinfo.value.status_code == 409
+        worker.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("thread_scoped", "payload"),
+    [
+        (True, {"context": {"final_response_schema": None}}),
+        (True, {"config": {"context": {"final_response_schema": {"type": "object"}}}}),
+        (True, {"config": {"configurable": {"final_response_schema": {"type": "object"}}}}),
+        (False, {"context": {"final_response_schema": {"type": "object"}}}),
+    ],
+)
+async def test_reject_invalid_or_misplaced_output_schema_before_admission(_stub_app_config, thread_scoped, payload):
+    manager = RunManager(store=MemoryRunStore())
+    request = _make_start_run_request(manager)
+    request.path_params = {"thread_id": "thread-1"} if thread_scoped else {}
+    with patch("app.gateway.services.resolve_agent_factory") as factory, pytest.raises(HTTPException) as excinfo:
+        await services.start_run(RunCreateRequest(**payload), "thread-1", request)
+    assert excinfo.value.status_code == 422
+    factory.assert_not_called()
+    assert await manager.list_by_thread("thread-1") == []
+
+
+@pytest.mark.anyio
+async def test_unavailable_schema_validator_fails_before_admission(_stub_app_config):
+    manager = RunManager(store=MemoryRunStore())
+    request = _make_start_run_request(manager)
+    request.path_params = {"thread_id": "thread-1"}
+    with patch.object(services, "validate_final_response_schema", side_effect=RuntimeError("private detail")), pytest.raises(HTTPException) as excinfo:
+        await services.start_run(RunCreateRequest(context={"final_response_schema": {"type": "object"}}), "thread-1", request)
+    assert excinfo.value.status_code == 503
+    assert "private detail" not in excinfo.value.detail
+    assert await manager.list_by_thread("thread-1") == []
+
+
+@pytest.mark.anyio
 async def test_start_run_reuses_store_backed_running_row_without_attaching_worker(_stub_app_config):
     from app.gateway.services import start_run
 
@@ -785,6 +854,11 @@ async def test_start_run_reuses_store_backed_running_row_without_attaching_worke
             _make_start_run_request(peer),
             idempotency_key="http-run:same",
         )
+        request = _make_start_run_request(peer)
+        request.path_params = {"thread_id": "thread-1"}
+        with pytest.raises(HTTPException) as excinfo:
+            await start_run(RunCreateRequest(input=input_payload, context={"final_response_schema": {"type": "object"}}), "thread-1", request, idempotency_key="http-run:same")
+        assert excinfo.value.status_code == 409
 
     assert record.run_id == first.run_id
     assert record.idempotency_reused is True
