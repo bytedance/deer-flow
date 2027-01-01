@@ -77,7 +77,12 @@ export function textOfMessage(message: Message) {
     // body uses extractContentFromMessage, which joins multi-part content with "\n".
     const text = message.content
       .map((part) =>
-        typeof part === "string" ? part : part.type === "text" ? part.text : "",
+        typeof part === "string"
+          ? part
+          : (part.type === "text" || part.type === "input_text") &&
+              typeof part.text === "string"
+            ? part.text
+            : "",
       )
       .join("");
     return text.length > 0 ? text : null;
