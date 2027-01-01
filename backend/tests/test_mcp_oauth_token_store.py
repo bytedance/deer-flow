@@ -322,6 +322,46 @@ async def _cancel_after_rotation(endpoint, monkeypatch, call):
         await call
 
 
+def test_cancelled_in_memory_rotation_survives_manager_reuse(endpoint, monkeypatch):
+    manager = OAuthTokenManager.from_extensions_config(_config())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_cancel_after_rotation(endpoint, monkeypatch, manager.get_authorization_header(SERVER)))
+    peer = OAuthTokenManager.from_extensions_config(_config(), shared_manager=manager)
+    assert asyncio.run(peer.get_authorization_header(SERVER)) == "Bearer access-1"
+    _expire_access_tokens()
+    assert asyncio.run(peer.get_authorization_header(SERVER)) == "Bearer access-2"
+    assert endpoint.refresh_requests == ["refresh-0", "refresh-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_write", [False, True])
+async def test_cancel_during_lease_acquisition(session_factory, cipher, endpoint, monkeypatch, pending_write):
+    manager = _replica(session_factory, cipher)
+    store = manager._token_store
+    if pending_write:
+        _fail_next_writes(store, monkeypatch, count=2)
+        monkeypatch.setattr("deerflow.mcp.oauth._UNSAVED_ROTATION_RETRY_SECONDS", 0.0)
+        assert await manager.get_authorization_header(SERVER) == "Bearer access-1"
+    loop = asyncio.get_running_loop()
+    claim = store.claim
+
+    def claim_then_cancel(*args, **kwargs):
+        owner = claim(*args, **kwargs)
+        assert owner is not None
+        loop.call_soon_threadsafe(caller.cancel)  # Before the worker returns the lease.
+        return owner
+
+    monkeypatch.setattr(store, "claim", claim_then_cancel)
+    caller = asyncio.create_task(manager.get_authorization_header(SERVER))
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    (row,) = await asyncio.to_thread(_rows, session_factory)
+    assert row.refresh_lease_owner is None
+    assert endpoint.refresh_requests == (["refresh-0"] if pending_write else [])
+    assert await _replica(session_factory, cipher).get_authorization_header(SERVER) == "Bearer access-1"
+    assert endpoint.refresh_requests == ["refresh-0"]
+
+
 @pytest.mark.parametrize("miss_write", [False, True])
 def test_cancelled_tool_call_preserves_the_shared_rotation(session_factory, cipher, endpoint, monkeypatch, miss_write):
     manager = _replica(session_factory, cipher)
@@ -388,6 +428,54 @@ def test_cancelled_discovery_retries_a_missed_write_before_manager_replacement(s
     groups = asyncio.run(get_mcp_tools_by_server(config, personal_user_id=owner))
     assert endpoint.refresh_requests == ["refresh-0", "refresh-1"]
     assert SERVER in groups
+
+
+@pytest.mark.parametrize("cancel_batch", [True, False])
+def test_cancelled_discovery_drains_rotation_after_sibling_exits(session_factory, cipher, endpoint, monkeypatch, cancel_batch):
+    config = _config()
+    for name in ("first", "second"):
+        config.mcp_servers.update(_config(name=name, grant_type="client_credentials", token_url="https://auth.example.invalid/slow").mcp_servers)
+    set_mcp_oauth_token_store(McpOAuthTokenStore(SqlMcpOAuthTokenRepository(session_factory), cipher=cipher))
+    handle = endpoint.handle
+    slow = []
+    ready, deliver = asyncio.Barrier(4), asyncio.Event()
+
+    async def respond(request):
+        if request.url.path == "/slow":
+            slow.append(asyncio.current_task())
+            await ready.wait()
+            await asyncio.Future()
+        response = handle(request)  # The provider has already consumed refresh-0.
+        await ready.wait()
+        await deliver.wait()
+        return response
+
+    async def cancel_discovery():
+        discovery = asyncio.create_task(get_mcp_tools_by_server(config))
+        try:
+            async with asyncio.timeout(5):
+                await ready.wait()  # All three requests are in flight.
+                (discovery if cancel_batch else slow[0]).cancel()
+                await asyncio.wait(slow)
+                assert all(task.cancelled() for task in slow)
+                assert not discovery.done()
+                deliver.set()
+                await discovery
+        finally:
+            await ready.abort()
+            deliver.set()
+            for task in [discovery, *slow]:
+                task.cancel()
+            await asyncio.gather(discovery, *slow, return_exceptions=True)
+
+    monkeypatch.setattr(endpoint, "handle", respond)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cancel_discovery())  # A sync caller closes the event loop immediately.
+    (row,) = _rows(session_factory)
+    assert row.refresh_lease_owner is None
+    assert cipher.decrypt_text(row.refresh_token_enc) == "refresh-1"
+    assert asyncio.run(_replica(session_factory, cipher).get_authorization_header(SERVER)) == "Bearer access-1"
+    assert endpoint.refresh_requests == ["refresh-0"]
 
 
 @pytest.mark.asyncio

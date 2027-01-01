@@ -58,7 +58,7 @@ The `MemoryManager` contract at a glance:
 | Tier | Methods | Purpose |
 | --- | --- | --- |
 | Mandatory | `from_config` / `add` / `get_context` | Build the instance from `backend_config` and host hooks / queue conversations for write (debounced) / return injection-ready memory text |
-| Management ops | `search`, `get_memory`, `clear_memory`, `import_memory`, `create_fact` / `update_fact` / `delete_fact`, `add_nowait`, `cancel_by_agent`, `shutdown_flush` | Search & inspect, clear & import, fact CRUD for tool mode, emergency flush before summarization, cancel pending extraction, bounded drain on graceful shutdown |
+| Management ops | `search`, `get_memory`, `clear_memory`, `import_memory`, `create_fact` / `update_fact` / `delete_fact` / `confirm_fact`, `add_nowait`, `cancel_by_agent`, `shutdown_flush` | Search & inspect, clear & import, fact CRUD for tool mode, explicit human confirmation from Settings, emergency flush before summarization, cancel pending extraction, bounded drain on graceful shutdown |
 | Optional hooks | `warm`, `reload_memory`, `on_pre_compress` / `on_turn_start`, plus async variants | Startup warm-up, cache reload, future extension points |
 
 ### How to use it
@@ -195,6 +195,7 @@ Only `from_config` + `add` + `get_context` are mandatory. Everything else is opt
 | Tool mode (`memory_search` etc.) | `search()` with `supports_search = True`, plus `get_memory()` and the fact CRUD methods below | Flag/implementation consistency is enforced at instantiation. Tool mode does not install `MemoryMiddleware`, so the per-turn `add()` writes stop unless you set `requires_passive_writes_in_tool_mode = True` (the `add_nowait()` flush before summarization still runs, and by default it calls `add()`); `memory_add` reads `get_memory()` before calling `create_fact()` |
 | Inspect / clear / import memory | `get_memory()` / `clear_memory()` / `import_memory()` | Unimplemented ops raise "not supported". Return the DeerMem document shape, which the Gateway casts to `MemoryResponse` (`version`, `lastUpdated`, `user`, `history`, and `facts` whose entries carry `id` and `content`) |
 | Fact-level CRUD | `create_fact()` / `update_fact()` / `delete_fact()` | Backs `memory_add` / `memory_update` / `memory_delete` in tool mode. `create_fact` returns `(memory_data, fact_id)`; raise `KeyError` for an unknown fact id (HTTP 404) |
+| Fact confirmation | `confirm_fact()` | Settings > Memory Confirm button and `POST /api/memory/facts/{fact_id}/confirm`. Not a model-callable tool. Stamps `lastConfirmedAt` and increments `confirmationCount`; substantive text edits clear both fields; raise `KeyError` for an unknown fact id (HTTP 404) |
 | Buffered writes | `add_nowait()` / `shutdown_flush()` / `cancel_by_agent()` | The defaults only call `add()`, report the flush as done, and cancel nothing; override them if your `add()` buffers |
 | Startup warm-up (indexing, encoders, …) | `warm()`, returning `True` / `False` / `None` | `None` means nothing to warm; the log says "skipped" honestly |
 | Releasing connections and other resources | `close()` | Called on graceful shutdown |

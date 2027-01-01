@@ -86,6 +86,7 @@ async def _deliver(home: Path, channel_name: str, client: MagicMock) -> Outbound
 
 def _client() -> MagicMock:
     client = MagicMock()
+    client.aclose = AsyncMock()
     client.threads.create = AsyncMock(return_value={"thread_id": _THREAD_ID})
     client.threads.get = AsyncMock(return_value={"thread_id": _THREAD_ID})
     client.threads.update = AsyncMock(return_value={"thread_id": _THREAD_ID})

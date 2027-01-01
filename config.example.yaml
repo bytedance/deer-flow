@@ -1901,7 +1901,8 @@ sandbox:
   # (default: {}). Built-in providers keep their existing top-level fields;
   # validated and bound once at startup (Gateway, DeerFlowClient, or unbound get_sandbox_provider()).
   # options: {}
-  # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
+  # For providers whose catalog capability declares `supports_prewarm`
+  # (currently the built-in `aio` and `vefaas` providers): overlap likely
   # sandbox work with the first model call. Disabled by default; ignored by
   # other providers.
   prewarm: false
