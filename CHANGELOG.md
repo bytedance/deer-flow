@@ -77,9 +77,12 @@ This section accumulates work toward the **2.3.0** milestone
   keeping the prompt-cached prefix, the stored briefs and the tool APIs unchanged. On by
   default with the delegation ledger; documented in `docs/guide/subagents.md`. ([#9832])
 - **agents:** Administrators can share a custom agent with OIDC groups.
-  `auth.oidc.providers.<id>.groups_claim` names the claim that lists a user's groups;
-  memberships are replaced from it at every SSO login, stored per provider so two providers'
-  equally named groups stay separate, and an unset claim changes nothing. Shares are managed
+  `auth.oidc.providers.<id>.groups_claim` names the claim that lists a user's groups.
+  Each successful SSO login replaces the user's stored group memberships. Groups with the
+  same name from different providers stay separate. If an administrator removes `groups_claim`,
+  the user's next successful login through that provider clears their memberships, even if
+  the provider still sends the claim. The user may then lose access to agents shared
+  with those groups. Shares are managed
   with `GET` and `PUT /api/agents/{name}/shares`, which need an interactive admin session (a
   PAT gets 403) and `agent_storage.backend: db` (the file backend answers 409). Members see
   the agent with `shared: true` and run it with their own threads, memory and credentials;
@@ -111,6 +114,13 @@ This section accumulates work toward the **2.3.0** milestone
   unchanged; only new Pods from an updated provisioner image use the settings. In the PR's
   cluster measurement, `1`/`1` timings cut the median create-to-first-skill-read time from
   13.2 s to 7.2 s. Documented in `docs/guide/sandbox.md` and both provisioner READMEs. ([#9749])
+- **subagents:** Batch recovery can now avoid repeating external writes when the outcome
+  is unknown. To opt in, upgrade all batch workers, set
+  `subagent_batches.recovery_policy: conservative` and restart the Gateway. Each batch keeps
+  the policy in effect at submission (default `retry`). Under `conservative`, if a worker
+  stops after recording dispatch intent but before saving a result, or execution times out
+  after dispatch, the item becomes `outcome_unknown`. Neither the worker nor the user can
+  retry it. Dependent items and the follow-up wait while independent items can continue. ([#8011])
 - **sandbox:** Provider-specific sandbox settings get a validated home:
   `SandboxConfig.options` is a new startup-only mapping (default `{}`; changing it requires a
   Gateway restart), and `resolve_and_validate_sandbox_config()` in the new
@@ -2624,6 +2634,11 @@ This section accumulates work toward the **2.3.0** milestone
   keeps it unchanged, and the routing check now follows `bind_tools` conversion, including
   structured output replacing a model's default tools. ([#9704])
 
+- **mcp:** Concurrent callers waiting for the same OAuth token refresh now await a shared
+  completion signal on their own event loops. This leaves the default executor available
+  for DNS lookups and token storage, so waiting callers no longer stall the refresh.
+  Cancelling one caller's wait leaves the refresh running for the others. ([#6465])
+
 - **frontend:** Every built-in skill now has a curated zh-CN card in the Capability Center.
   The presentation catalog covered 10 of 23 public skills, so the rest fell back to raw skill
   IDs and English manifest descriptions, mixing languages on zh-CN cards; `bootstrap`,
@@ -2666,6 +2681,12 @@ This section accumulates work toward the **2.3.0** milestone
   site locale as fallback; posts available in only one language keep the existing language
   fallback, and canonical routes, sidebar and pagination navigation and the shell locale are
   unchanged. ([#9724])
+
+- **runtime:** Checkpoint writes and rollback deletions now require an active run lease.
+  This prevents a stale worker from overwriting or deleting checkpoints after another worker
+  takes over. PostgreSQL locks the run row, checks lease expiry with `clock_timestamp()`
+  and writes the checkpoint in the same transaction. With PostgreSQL run heartbeats enabled,
+  any legacy `checkpointer` override must use the same URL and schema as `database`. ([#8176])
 
 - **github-research:** The github-deep-research skill's `tree` output keeps every entry on one
   line. A repository path containing a newline or another nonprintable character, such as
@@ -7144,14 +7165,12 @@ This section accumulates work toward the **2.3.0** milestone
   longer build an invalid `ToolMessage` for a null id. A call whose id an
   ordinary call also carries is stripped before it can be answered by result,
   so the next request cannot advertise the id twice with two results.
-  A pause stored before
-  this change stays unresolvable; in-place recovery is tracked in [#8071]. That in-place
-  recovery now ships: polling a stored v1 pause whose call ids are null, blank or duplicated
-  shows the thread owner a reject-only card listing the affected tools, and "Reject all and
-  finish" sends the original ids in order — the Gateway accepts only an exact ordered
-  rejection of that single matching legacy pause, discards the paused calls without executing
-  them, and keeps recovery available even when the run was already marked answered, so the
-  conversation continues under the current approval policy.
+  For a stored v1 pause with null, blank or duplicate tool call IDs ([#8071]), the thread
+  owner can reject all affected calls and continue but cannot approve them. The approval
+  card lists the affected tools. Choosing **Reject all and finish** sends the original IDs
+  in order. The Gateway accepts only an exact, ordered rejection of the single matching
+  pause and discards the calls without running them. Recovery works even if the run was
+  already marked as answered. The conversation continues under the current approval policy.
   ([#8069], [#9987])
 
 - **runtime:** A HITL rejection, including the all-reject escape after approval is
@@ -8994,8 +9013,13 @@ This section accumulates work toward the **2.3.0** milestone
   permissions, never posts PR comments or statuses, and changes no existing required CI job,
   branch rule or release. Documented in `docs/guide/merge-queue-regression-pilot.md`. ([#9964])
 
-- **ci:** A pull request that changes only documentation can now skip the eight backend
-  unit-test shards. `scripts/ci_changed_scopes.py` computes a `docs_only` output when every
+- **scripts:** Maintainers can run `python scripts/pr_triage.py snapshot.json` to get a
+  suggested PR priority, supporting evidence and a next step as JSON. The command makes no
+  changes on GitHub. It sends the saved snapshot, including the full diff, to Codex, which
+  may process it remotely. Keep credentials and private data out of the snapshot. ([#8903])
+
+- **ci:** Eligible documentation-only pull requests can skip the backend unit-test matrix.
+  `scripts/ci_changed_scopes.py` computes a `docs_only` output when every
   changed path — checked against its real git file mode on the no-renames diff — falls in an
   explicit allowlist: root README translations, release notes and contributor prose, guide and
   planning Markdown, repository `AGENTS.md` files, and bilingual blog posts with their raster
@@ -24748,6 +24772,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#6456]: https://github.com/bytedance/deer-flow/pull/6456
 [#6458]: https://github.com/bytedance/deer-flow/pull/6458
 [#6463]: https://github.com/bytedance/deer-flow/pull/6463
+[#6465]: https://github.com/bytedance/deer-flow/pull/6465
 [#6466]: https://github.com/bytedance/deer-flow/pull/6466
 [#6467]: https://github.com/bytedance/deer-flow/pull/6467
 [#6470]: https://github.com/bytedance/deer-flow/pull/6470
@@ -25471,6 +25496,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8006]: https://github.com/bytedance/deer-flow/pull/8006
 [#8008]: https://github.com/bytedance/deer-flow/pull/8008
 [#8009]: https://github.com/bytedance/deer-flow/pull/8009
+[#8011]: https://github.com/bytedance/deer-flow/pull/8011
 [#8012]: https://github.com/bytedance/deer-flow/pull/8012
 [#8014]: https://github.com/bytedance/deer-flow/pull/8014
 [#8017]: https://github.com/bytedance/deer-flow/pull/8017
@@ -25544,6 +25570,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8170]: https://github.com/bytedance/deer-flow/pull/8170
 [#8171]: https://github.com/bytedance/deer-flow/pull/8171
 [#8174]: https://github.com/bytedance/deer-flow/pull/8174
+[#8176]: https://github.com/bytedance/deer-flow/pull/8176
 [#8183]: https://github.com/bytedance/deer-flow/pull/8183
 [#8184]: https://github.com/bytedance/deer-flow/pull/8184
 [#8185]: https://github.com/bytedance/deer-flow/pull/8185
@@ -25845,6 +25872,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8897]: https://github.com/bytedance/deer-flow/pull/8897
 [#8898]: https://github.com/bytedance/deer-flow/pull/8898
 [#8902]: https://github.com/bytedance/deer-flow/pull/8902
+[#8903]: https://github.com/bytedance/deer-flow/pull/8903
 [#8905]: https://github.com/bytedance/deer-flow/pull/8905
 [#8907]: https://github.com/bytedance/deer-flow/pull/8907
 [#8913]: https://github.com/bytedance/deer-flow/pull/8913

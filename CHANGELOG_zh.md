@@ -59,8 +59,10 @@
   重发未变化的账本，提示缓存前缀、已存储的简报与工具 API 都保持不变。随委派账本默认开启；
   文档见 `docs/guide/subagents.md`。([#9832])
 - **agents：** 管理员可以把自定义智能体分享给 OIDC 组。`auth.oidc.providers.<id>.groups_claim` 指定列出
-  用户所属组的声明；每次 SSO 登录都从中替换成员关系，并按 provider 存储，因此两个 provider 中同名的组保
-  持互不混淆，未设置声明时什么都不改变。分享通过 `GET` 与 `PUT /api/agents/{name}/shares` 管理，
+  用户所属组的声明。每次 SSO 登录成功后，系统都会替换该用户已保存的组成员关系。不同身份提供方的同名组
+  彼此独立。如果管理员移除 `groups_claim`，用户下次通过该提供方成功登录时，系统会清空该用户已保存的
+  组成员关系，即使提供方仍返回原来的声明。用户可能因此无法再使用分享给这些组的智能体。
+  分享通过 `GET` 与 `PUT /api/agents/{name}/shares` 管理，
   它们需要交互式管理员会话（PAT 得到 403）以及 `agent_storage.backend: db`（文件后端回答 409）。
   成员会看到带有 `shared: true` 的智能体，并用自己的线程、记忆与凭据运行它；同名时自己的智能体优先，
   写入回答 403，`update_agent` 工具拒绝操作。只有其属主仍是启用的管理员时分享才生效，
@@ -83,6 +85,11 @@
   两者的默认值仍为五秒。探针仍是沙箱端口上的 `GET /v1/sandbox`，存活探针不变；只有来自更新后 provisioner
   镜像的新 Pod 会使用这些设置。在该 PR 的集群测量中，`1`/`1` 的取值把从创建到首次读取技能的中位时间从
   13.2 s 降到 7.2 s。文档见 `docs/guide/sandbox.md` 与两份 provisioner README。([#9749])
+- **子智能体：** 为避免重复写入外部系统，可在升级所有批处理 worker 后设置
+  `subagent_batches.recovery_policy: conservative` 并重启 Gateway。每个批次沿用提交时的恢复策略
+  （默认为 `retry`）。在 `conservative` 模式下，如果 worker 在记录派发意图后、保存结果前停止，
+  或任务在派发后执行超时，系统会将该条目标记为 `outcome_unknown`。此时既不能自动重试，也不能
+  手动重试。依赖该条目的任务和主智能体的接续任务会等待，独立条目仍可继续执行。([#8011])
 - **沙箱：** 特定 provider 的沙箱设置有了经过校验的归属：`SandboxConfig.options` 是新增的仅在启动时读取
   的映射（默认 `{}`；修改它需要重启 Gateway），新文件 `deerflow/sandbox/config_validation.py` 中的
   `resolve_and_validate_sandbox_config()` 会把任何被接受的配置形态转换成一个不可变的
@@ -1901,6 +1908,10 @@
   绑定 Responses 的请求保持其不变，路由检查现在跟随 `bind_tools` 转换，包括结构化输出替换模型默认工具的
   情况。([#9704])
 
+- **MCP：** 并发调用方现在可以在各自的事件循环上等待同一次 OAuth 令牌刷新的完成信号。
+  这样默认执行器就有空闲线程处理 DNS 查询和令牌存储，刷新操作不会再被等待它的调用方阻塞。
+  单个调用方取消等待不会中断其他调用方的令牌刷新。([#6465])
+
 - **前端：** 每个内建技能现在在能力中心都有一张精修的 zh-CN 卡片。展示目录此前只覆盖 23 个公开技能中的
   10 个，其余的回退到原始技能 ID 与英文 manifest 描述，使 zh-CN 卡片混杂两种语言；`bootstrap`、
   `chart-visualization`、`claude-to-deerflow`、`code-documentation`、`consulting-analysis`、
@@ -1931,6 +1942,11 @@
   不会重新渲染。布局现在会在服务端准备好两份本地化页面映射，由一个小型客户端组件根据当前 `?lang=` 查询选
   择其中一份，并以站点 locale 作为兜底；仅有单一语言版本的文章仍沿用既有的语言兜底，规范化路由、
   侧边栏与分页导航以及站点外壳的 locale 保持不变。([#9724])
+
+- **运行时：** 写入检查点或在回滚时删除检查点都需要有效的运行租约，防止原 worker 在其他 worker
+  接管后覆盖或删除检查点。PostgreSQL 在同一事务中先锁定运行记录，再用 `clock_timestamp()`
+  检查租约是否过期，然后写入检查点。启用 PostgreSQL 运行心跳时，旧版 `checkpointer` 配置
+  必须与 `database` 使用相同的 URL 和 schema。([#8176])
 
 - **GitHub 研究：** github-deep-research 技能的 `tree` 输出现在让每个条目独占一行。
   含有换行符或其他不可打印字符的仓库路径（如 `note\nREADME.md`）此前会让 `format_tree` 把名称打印成两行，
@@ -4907,11 +4923,11 @@
   本可恢复，但现在同样会被拒绝，因为严格的提供方在重放对话时会拒绝空 id。这类调用现在会从模型
   响应中移除并附上一条可见的拒绝说明，而不是进入暂停；各拒绝路径也不再为 null id 构造无效的
   `ToolMessage`。与普通调用共用 id 的调用会在可被按结果应答之前先被剥离，因此下一个请求不会用
-  两个结果声明同一个 id。在此变更之前已存储的暂停仍无法恢复；原地恢复在 [#8071] 中跟进。
-  这一就地恢复能力现已落地：轮询 call id 为 null、空白或重复的已存储 v1 暂停时，线程属主会看到一张仅提供
-  拒绝选项的卡片，其中列出受影响的工具；“Reject all and finish”会按顺序发送原始 id——Gateway 只接受对这一
-  唯一匹配 legacy 暂停的精确按序拒绝，丢弃被暂停的调用而不执行它们，并且即使 run 已被标记为 answered 也
-  保持恢复可用，因此对话能在当前审批策略下继续。([#8069], [#9987])
+  两个结果声明同一个 id。对于工具调用 ID 为 null、空白或重复的已存储 v1 暂停（[#8071]），
+  线程属主可以拒绝所有受影响的调用并继续对话，但无法批准这些调用。审批卡片会列出受影响的工具。
+  选择 **Reject all and finish** 后，客户端会按原顺序发送原始 ID。Gateway 仅在暂停记录唯一匹配且
+  拒绝的调用 ID 和顺序与记录完全一致时接受请求，随后丢弃这些调用，不执行它们。即使该次运行已标记为
+  已应答，线程属主仍可通过这种方式恢复对话，后续对话遵循当前审批策略。([#8069], [#9987])
 
 
 - **运行时：** HITL 拒绝现在会随恢复运行写入对话的消息历史，而不是只存在于检查点状态中——
@@ -6223,7 +6239,11 @@
   从不发布 PR 评论或状态，也不改动任何现有的必需 CI 作业、分支规则或发布流程。
   文档见 `docs/guide/merge-queue-regression-pilot.md`。([#9964])
 
-- **CI：** 只变更文档的 pull request 现在可以跳过八个后端单元测试分片。当每一个变更路径——在无重命名的
+- **脚本：** 维护者可运行 `python scripts/pr_triage.py snapshot.json`，以 JSON 格式获取 PR 的
+  建议优先级、依据和下一步操作。该命令不会对 GitHub 做任何修改。它会将保存的快照（含完整 diff）
+  发送给 Codex，后者可能在远程处理这些数据。请勿在快照中包含凭据或私密数据。([#8903])
+
+- **CI：** 符合条件的纯文档 PR 可以跳过后端单元测试矩阵。当每一个变更路径——在无重命名的
   diff 上对照其真实 git 文件模式检查——都落在明确的允许列表中时，`scripts/ci_changed_scopes.py` 会计算
   `docs_only` 输出：根 README 翻译、发布说明与贡献者文档、指南与规划 Markdown、仓库的 `AGENTS.md` 文件，
   以及带位图图片的双语博客文章。混合的代码/文档变更、可执行文件、符号链接、模式或类型变更、
@@ -18631,6 +18651,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#6456]: https://github.com/bytedance/deer-flow/pull/6456
 [#6458]: https://github.com/bytedance/deer-flow/pull/6458
 [#6463]: https://github.com/bytedance/deer-flow/pull/6463
+[#6465]: https://github.com/bytedance/deer-flow/pull/6465
 [#6466]: https://github.com/bytedance/deer-flow/pull/6466
 [#6467]: https://github.com/bytedance/deer-flow/pull/6467
 [#6470]: https://github.com/bytedance/deer-flow/pull/6470
@@ -19354,6 +19375,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8006]: https://github.com/bytedance/deer-flow/pull/8006
 [#8008]: https://github.com/bytedance/deer-flow/pull/8008
 [#8009]: https://github.com/bytedance/deer-flow/pull/8009
+[#8011]: https://github.com/bytedance/deer-flow/pull/8011
 [#8012]: https://github.com/bytedance/deer-flow/pull/8012
 [#8014]: https://github.com/bytedance/deer-flow/pull/8014
 [#8017]: https://github.com/bytedance/deer-flow/pull/8017
@@ -19427,6 +19449,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8170]: https://github.com/bytedance/deer-flow/pull/8170
 [#8171]: https://github.com/bytedance/deer-flow/pull/8171
 [#8174]: https://github.com/bytedance/deer-flow/pull/8174
+[#8176]: https://github.com/bytedance/deer-flow/pull/8176
 [#8183]: https://github.com/bytedance/deer-flow/pull/8183
 [#8184]: https://github.com/bytedance/deer-flow/pull/8184
 [#8185]: https://github.com/bytedance/deer-flow/pull/8185
@@ -19728,6 +19751,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8897]: https://github.com/bytedance/deer-flow/pull/8897
 [#8898]: https://github.com/bytedance/deer-flow/pull/8898
 [#8902]: https://github.com/bytedance/deer-flow/pull/8902
+[#8903]: https://github.com/bytedance/deer-flow/pull/8903
 [#8905]: https://github.com/bytedance/deer-flow/pull/8905
 [#8907]: https://github.com/bytedance/deer-flow/pull/8907
 [#8913]: https://github.com/bytedance/deer-flow/pull/8913
