@@ -66,7 +66,27 @@ def transport(monkeypatch, tmp_path):
             requests.append({"image": image, **kwargs})
         return remote
 
+    class OfflineManager:
+        @classmethod
+        def create(cls, connection_config):
+            return cls()
+
+        def kill_sandbox(self, remote_id):
+            with lock:
+                remote = next((item for item in remotes if item.id == remote_id), None)
+            if remote is None:
+                raise RuntimeError(f"unknown offline remote: {remote_id}")
+            if remote.destroy_error:
+                raise RuntimeError("sentinel-private-sdk-error")
+
+        def get_sandbox_info(self, remote_id):
+            return SimpleNamespace(status=SimpleNamespace(state="Terminated"))
+
+        def close(self):
+            pass
+
     monkeypatch.setattr(provider_module, "_import_sdk", lambda: (SimpleNamespace(create=create), SimpleNamespace, SimpleNamespace))
+    monkeypatch.setattr(provider_module, "_import_manager", lambda: (OfflineManager, SimpleNamespace))
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
     skills_root = tmp_path / "skills"
     monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(skills_root))
@@ -295,6 +315,55 @@ def test_idle_reaping_forces_a_new_remote(transport, monkeypatch, tmp_path):
     assert all(row["success"] for row in rows)
     assert len(transport.remotes) == 2
     assert all(remote.destroy_calls == 1 for remote in transport.remotes)
+
+
+def test_failed_idle_reap_retire_fails_shutdown_and_records_jsonl(transport, monkeypatch, tmp_path):
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    original_factory = bench.PROVIDER_FACTORIES["opensandbox"]
+
+    def factory(config):
+        provider, snapshot = original_factory(config)
+        original_create = provider._create_sandbox
+
+        def create(*args, **kwargs):
+            sandbox = original_create(*args, **kwargs)
+            if len(transport.remotes) == 1:
+                transport.remotes[0].destroy_error = True
+            return sandbox
+
+        provider._create_sandbox = create
+        return provider, snapshot
+
+    monkeypatch.setitem(bench.PROVIDER_FACTORIES, "opensandbox", factory)
+    output = tmp_path / "idle-cleanup.jsonl"
+    with pytest.raises(RuntimeError, match="offline-remote-1"):
+        bench.main(
+            [
+                "--provider",
+                "opensandbox",
+                "--scenario",
+                "idle_timeout",
+                "--iterations",
+                "1",
+                "--warmup-iterations",
+                "0",
+                "--idle-timeout",
+                "1",
+                "--output",
+                str(output),
+            ]
+        )
+    text = output.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in text.splitlines()]
+    assert [row["warm_hit"] for row in rows[:-1]] == [False, False]
+    assert rows[-1]["scenario"] == "shutdown"
+    assert rows[-1]["success"] is False
+    assert "offline-remote-1" in rows[-1]["error"]
+    assert "sentinel-private-sdk-error" not in text
+    assert [remote.destroy_calls for remote in transport.remotes] == [1, 1]
+    assert summarize.main([str(output), "--json"]) == 1
 
 
 @pytest.mark.parametrize("extra", [["--fault-inject", "0"], ["--health-check-skip-seconds", "1"]])

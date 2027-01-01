@@ -301,12 +301,28 @@ def _make_opensandbox_provider(config: dict[str, Any]) -> tuple[Any, dict[str, A
             self._cleanup_failures: set[str] = set()
             super().__init__()
 
+        def _record_cleanup_failure(self, sandbox) -> None:
+            with self._lock:
+                self._cleanup_failures.add(sandbox.remote_id)
+
         def _destroy_quietly(self, sandbox, *, context: str) -> None:
             try:
                 sandbox.destroy()
             except Exception:
-                with self._lock:
-                    self._cleanup_failures.add(sandbox.remote_id)
+                self._record_cleanup_failure(sandbox)
+
+        def _retire(self, retiring_key: str, sandbox, *, reason: str, propagate: bool = False) -> bool:
+            # Invalidation, idle reaping, and eviction retire remotes through
+            # _retire() instead of _destroy_quietly(); keep unconfirmed ones
+            # visible to _check_cleanup().
+            try:
+                confirmed = super()._retire(retiring_key, sandbox, reason=reason, propagate=propagate)
+            except Exception:
+                self._record_cleanup_failure(sandbox)
+                raise
+            if not confirmed:
+                self._record_cleanup_failure(sandbox)
+            return confirmed
 
         def _check_cleanup(self) -> None:
             with self._lock:
@@ -330,8 +346,9 @@ def _make_opensandbox_provider(config: dict[str, Any]) -> tuple[Any, dict[str, A
             self._check_cleanup()
 
         def shutdown(self) -> None:
-            if self._shutdown_called:
-                return
+            with self._lock:
+                if self._shutdown_called:
+                    return
             super().shutdown()
             self._check_cleanup()
 
