@@ -6,11 +6,18 @@ import json
 import re
 from collections.abc import Iterator
 
+from markdown_it import MarkdownIt
+
 # A word boundary also accepts punctuation in unrelated XML/HTML tag names.
 # Keep the exact unfinished prefix for leading-summary cleanup.
 # Accept the self-closing delimiter without treating <think/other> as reasoning.
 _THINK_OPEN_PREFIX_RE = re.compile(r"<think(?=[\s>]|/>|$)", re.IGNORECASE)
 _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
+# Only block source ranges matter. Treat <think> as text, never as an HTML block.
+_MARKDOWN_BLOCKS = MarkdownIt("commonmark", {"html": False}).disable(["inline", "reference"])
+_LINE_BREAK_RE = re.compile(r"\r\n?|\n")
+_CODE_MARKER_RE = re.compile(r"`|~~~| {4}|\t")
+_INLINE_TOKEN_RE = re.compile(rf"`+|{_THINK_OPEN_PREFIX_RE.pattern}", re.IGNORECASE)
 
 
 # A bare link destination ends at whitespace. Task markers need a list prefix.
@@ -118,15 +125,42 @@ def _find_tag_end(text: str, start: int) -> int:
     return -1
 
 
-def _find_think_open(text: str, start: int) -> tuple[int, int] | None:
-    """Find the next complete opening tag without retrying its suffix at each prefix."""
-    match = _THINK_OPEN_PREFIX_RE.search(text, start)
-    if match is None:
-        return None
-    end = _find_tag_end(text, match.end())
-    if end < 0:
-        return None
-    return match.start(), end + 1
+def _markdown_think_open(text: str, start: int, candidate: re.Match[str], prefix: str) -> re.Match[str] | None:
+    """Parse through the candidate, growing the window only when it falls in code."""
+    offset = start - len(prefix)
+    stop = min(len(text), candidate.end() + 1)
+    while True:
+        source = prefix + text[start:stop]
+        lines = [offset, *(offset + m.end() for m in _LINE_BREAK_RE.finditer(source)), stop]
+        for token in _MARKDOWN_BLOCKS.parse(source):
+            if token.type == "inline" and token.map:
+                first, last = token.map
+                match = _think_in_prose(text, max(start, lines[first]), lines[last])
+                if match and match.end() < stop:
+                    return match
+        if stop == len(text):
+            return None
+        # Geometric growth bounds the total work even for many literal tags.
+        stop = min(len(text), stop + (stop - offset))
+
+
+def _think_in_prose(text: str, start: int, stop: int) -> re.Match[str] | None:
+    """Inline code cannot cross a Markdown block boundary."""
+    inline = ""
+    for token in _INLINE_TOKEN_RE.finditer(text, start, stop):
+        ticks = token[0]
+        if ticks.startswith("`"):
+            if not inline:
+                pos = token.start()
+                while pos and text[pos - 1] == "\\":
+                    pos -= 1
+                # An odd number of backslashes escapes only the first backtick.
+                inline = ticks[1:] if (token.start() - pos) % 2 else ticks
+            elif ticks == inline:
+                inline = ""
+        elif not inline:
+            return token
+    return None
 
 
 def _is_self_closing_think_tag(text: str, start: int, end: int) -> bool:
@@ -155,10 +189,10 @@ def _find_think_close(text: str, start: int) -> tuple[int, int] | None:
     return None
 
 
-def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
+def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, preserve_markdown_code: bool = False) -> str:
     """Remove inline reasoning ``<think>`` blocks from a model response.
 
-    Complete ``<think>...</think>`` blocks are always removed. Self-closing
+    With ``preserve_markdown_code``, tags inside code examples are literal. Self-closing
     ``<think/>`` tags are empty blocks and leave following text intact. A dangling,
     unclosed ``<think>`` open tag is treated as a model that was truncated
     mid-thought: when ``truncate_unclosed`` is True (the default, used by JSON
@@ -170,7 +204,18 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
     """
     parts: list[str] = []
     start = 0
-    while (opening := _find_think_open(text, start)) is not None:
+    while match := _THINK_OPEN_PREFIX_RE.search(text, start):
+        if preserve_markdown_code and _CODE_MARKER_RE.search(text, start, match.start()):
+            # Keep the preceding prose (including any list marker) and one non-space
+            # column for the removed tag. Only the new text is searched for tags.
+            prefix = parts[-1] + "x" if parts else ""
+            match = _markdown_think_open(text, start, match, prefix)
+            if match is None:
+                break
+        end = _find_tag_end(text, match.end())
+        if end < 0:
+            break
+        opening = match.start(), end + 1
         if _is_self_closing_think_tag(text, *opening):
             parts.append(text[start : opening[0]])
             start = opening[1]

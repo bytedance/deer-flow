@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.eviction import (
     EVICTION_POLICY_CONFIDENCE,
@@ -159,6 +161,81 @@ def test_hybrid_policy_keeps_recently_confirmed_fact_over_stale_high_confidence(
     assert evicted.fact_id == "stale_high"
     assert evicted.components["confidence"] == pytest.approx(0.9)
     assert evicted.components["confirmationFreshness"] < 0.13
+
+
+def test_hybrid_policy_keeps_fact_confirmed_via_public_path(tmp_path) -> None:
+    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    old = (datetime.now(UTC) - timedelta(days=365)).isoformat().replace("+00:00", "Z")
+    document = {
+        "version": "1.0",
+        "lastUpdated": old,
+        "user": {
+            "workContext": {"summary": "", "updatedAt": ""},
+            "personalContext": {"summary": "", "updatedAt": ""},
+            "topOfMind": {"summary": "", "updatedAt": ""},
+            "cognitiveStyle": {"summary": "", "updatedAt": ""},
+        },
+        "history": {
+            "recentMonths": {"summary": "", "updatedAt": ""},
+            "earlierContext": {"summary": "", "updatedAt": ""},
+            "longTermBackground": {"summary": "", "updatedAt": ""},
+        },
+        "facts": [
+            *[
+                {
+                    "id": f"high_{index}",
+                    "content": f"high {index}",
+                    "category": "preference",
+                    "confidence": 0.99,
+                    "createdAt": now,
+                    "source": "manual",
+                }
+                for index in range(8)
+            ],
+            {
+                "id": "stale_high",
+                "content": "stale high confidence",
+                "category": "preference",
+                "confidence": 0.9,
+                "createdAt": old,
+                "source": "manual",
+            },
+            {
+                "id": "to_confirm",
+                "content": "recently confirmed preference",
+                "category": "preference",
+                "confidence": 0.7,
+                "createdAt": old,
+                "source": "manual",
+            },
+        ],
+    }
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with closing(
+        DeerMem(
+            backend_config={
+                "storage_path": str(tmp_path),
+                "retrieval_adapter": "",
+                "token_counting": "char",
+                "fact_eviction_policy": EVICTION_POLICY_HYBRID_V1,
+                "max_facts": 10,
+            }
+        )
+    ) as manager:
+        manager.import_memory(document, **scope)
+        confirmed = manager.confirm_fact("to_confirm", **scope)
+        confirmed_fact = next(fact for fact in confirmed["facts"] if fact["id"] == "to_confirm")
+        assert confirmed_fact["confirmationCount"] == 1
+        assert confirmed_fact["lastConfirmedAt"]
+        assert confirmed_fact["content"] == "recently confirmed preference"
+        assert confirmed_fact["category"] == "preference"
+        assert confirmed_fact["confidence"] == 0.7
+        _, created_id = manager.create_fact("new useful context", category="context", confidence=0.8, **scope)
+        kept_ids = {fact["id"] for fact in manager.get_memory(**scope)["facts"]}
+
+    assert created_id is not None
+    assert "to_confirm" in kept_ids
+    assert "stale_high" not in kept_ids
 
 
 def test_hybrid_policy_uses_bounded_access_heat() -> None:
