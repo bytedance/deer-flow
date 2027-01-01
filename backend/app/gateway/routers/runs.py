@@ -15,12 +15,15 @@ from app.gateway.deps import get_feedback_repo, get_run_event_store, get_run_man
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
+    _refresh_store_backed_run,
     read_wait_run_result,
+    serialize_wait_run_status,
     sse_consumer,
     start_run_reporting_reuse,
     wait_for_run_completion,
 )
 from app.gateway.sse_headers import sse_response_headers
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.utils.thread_id import resolve_thread_id
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -67,16 +70,23 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
     started = await start_run_reporting_reuse(body, thread_id, request)
-    record = started.record
+    record, reused = started.record, started.reused
 
-    completed = True
-    if record.task is not None:
+    if getattr(record, "store_only", False) and not getattr(bridge, "supports_cross_process", False):
+        record = await _refresh_store_backed_run(run_mgr, record)
+        return serialize_wait_run_status(record)
+
+    if record.task is not None or getattr(record, "store_only", False):
         completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
+    else:
+        completed = True
 
     if completed:
-        return await read_wait_run_result(request, record)
+        record = await _refresh_store_backed_run(run_mgr, record)
+        if not reused:
+            return await read_wait_run_result(request, record)
 
-    return {"status": record.status.value, "error": record.error}
+    return serialize_wait_run_status(record)
 
 
 # ---------------------------------------------------------------------------
@@ -93,14 +103,16 @@ async def _resolve_run(run_id: str, request: Request) -> dict:
     return record
 
 
+# `run_events.seq` maps to a 32-bit INTEGER on PostgreSQL, so cursor values
+# above MAX_EVENT_SEQ fail at the driver instead of returning an empty page.
 @router.get("/{run_id}/messages")
 @require_permission("runs", "read")
 async def run_messages(
     run_id: str,
     request: Request,
     limit: int = Query(default=50, le=200, ge=1),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> dict:
     """Return paginated messages for a run (cursor-based).
 

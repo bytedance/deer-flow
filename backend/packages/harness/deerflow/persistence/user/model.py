@@ -39,6 +39,15 @@ class UserPreferenceRow(Base):
     value: Mapped[object] = mapped_column(JSON, nullable=True)
 
 
+class UserGroupRow(Base):
+    """A group the user's OIDC provider asserted at the user's last SSO login."""
+
+    __tablename__ = "user_groups"
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    group_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+
+
 class UserRow(Base):
     __tablename__ = "users"
 

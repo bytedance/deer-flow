@@ -293,7 +293,7 @@ def test_creator_stream_close_after_orphan_recovery_end_does_not_cancel(monkeypa
     async def scenario():
         recorder = _CancelRecorder()
 
-        async def orphan_recovered(record, run_mgr, bridge):
+        async def orphan_recovered(record, run_mgr, bridge, *, check_missing_stream=False):
             return "recovered"
 
         monkeypatch.setattr(

@@ -104,15 +104,22 @@ database:
 
 ### 线程数据目录
 
-每个线程在 `.deer-flow/threads/{thread_id}/` 下有一个专用目录：
+本地沙箱和基于 Docker 的 AIO 沙箱按用户和线程分目录存放文件。查找文件时，先打开宿主机上的运行时根目录（`DEER_FLOW_HOME`，从源码运行时通常为 `backend/.deer-flow/`）。
 
+```text
+users/{user_id}/threads/{thread_directory}/user-data/
+  uploads/     ← 用户上传的文件
+  outputs/     ← Agent 生成的产出物
+  workspace/   ← 会话工作文件
 ```
-.deer-flow/threads/{thread_id}/
-  user-data/
-    uploads/     ← 用户上传的文件
-    outputs/     ← Agent 生成的产出物
-    workspace/   ← 会话工作文件
-```
+
+沙箱优先使用显式传入的 `user_id`，其次使用当前用户的 ID，再尝试嵌入式 SDK 为本次调用指定的存储用户。三者都未指定时，沙箱使用默认用户 `default`。
+
+小写线程 ID 直接用作目录名 `{thread_directory}`。如果 ID 含大写字母，DeerFlow 会将整个 ID 的 ASCII 字节编码为十六进制，并在前面加上 `~`。例如，默认用户的 `Chat-1` 线程文件位于 `users/default/threads/~436861742d31/user-data/`。
+
+在沙箱内，通过 `/mnt/user-data/` 访问这些文件。使用 Docker Compose 时，可参照部署指南中的[数据持久化](/docs/application/deployment-guide#数据持久化)查找宿主机上的挂载目录。
+
+直接调用 `Paths.thread_dir` 时，如果省略 `user_id` 或传入 `user_id=None`，则使用旧布局。文件存放在 `threads/{thread_id}/user-data/` 下，目录名保留原始线程 ID。
 
 删除线程会移除其检查点数据，但用户数据目录会单独管理（取决于删除配置）。
 

@@ -57,7 +57,7 @@ DEER_FLOW_HOME: the topology that deployment.multi_instance: true targets.
 
 Commands:
   up [--skip-install] [--no-nginx]  Start containers, render the config, start A, then B, then nginx
-     [--smoke-model]                Use a deterministic local model for the cancellation check
+     [--smoke-model]                Use a local model for cancellation and agent artifact checks
   down                              Stop everything; delete the containers and harness data (logs are kept)
   status                            Show containers, Gateways and nginx
   logs [a|b|nginx|all] [-f]         Print the last 100 log lines (default a and b; all adds nginx; -f follows)

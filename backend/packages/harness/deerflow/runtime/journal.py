@@ -10,6 +10,9 @@ Key design decisions:
   the first eligible user prompt. A worker paused before its first model call
   records that prompt from the admitted input during finalization.
 - on_chain_start with parent_run_id=None emits a run.start trace marking root invocation.
+- on_chain_end with parent_run_id=None captures the latest root output; the owning
+  worker publishes the single authoritative run.end after the durable terminal
+  commit, because a root invocation finishing does not prove the run succeeded.
 - on_llm_end emits llm.ai.response in checkpoint-aligned AIMessage.model_dump() format
 - Token usage accumulated in memory, written to RunRow on run completion
 - Caller identification via tags injection (lead_agent / subagent:{name} / middleware:{name})
@@ -30,11 +33,13 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage, messages_from_dict
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage, convert_to_messages, messages_from_dict
 from langgraph.errors import GraphRecursionError
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import Command, StateSnapshot
 
 from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.skill_usage import MAX_SKILL_SNAPSHOT_CHARS, SKILL_USAGES_KEY
 from deerflow.runtime.events.catalog import (
     LLM_AI_RESPONSE_EVENT,
@@ -43,7 +48,6 @@ from deerflow.runtime.events.catalog import (
     LLM_TOOL_RESULT_EVENT,
     MEMORY_CONTEXT_EVENT,
     MIDDLEWARE_EVENT_PATTERN,
-    RUN_END_EVENT,
     RUN_ERROR_EVENT,
     RUN_START_EVENT,
 )
@@ -133,6 +137,12 @@ def _first_str(mapping: Any, *keys: str) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingLlmUsage:
+    model: str | None
+    reported_zero: bool
 
 
 @dataclass
@@ -299,6 +309,7 @@ def build_checkpoint_history_seed_events(
     *,
     thread_id: str,
     run_id_prefix: str,
+    checkpoint_id: str | None = None,
 ) -> list[dict]:
     """Serialize legacy checkpoint history for a thread's empty event feed.
 
@@ -306,11 +317,16 @@ def build_checkpoint_history_seed_events(
     grouping, but stamp migration-specific metadata so these rows are not
     misidentified as history inherited from another thread.
     """
+    # Hidden controls are absent from the feed. Pin the snapshot that owned
+    # them so replay can distinguish an inherited tail from a later wakeup.
+    metadata: dict[str, Any] = {"checkpoint_history_seed": True}
+    if checkpoint_id:
+        metadata["history_seed_checkpoint_id"] = checkpoint_id
     return _build_history_seed_events(
         messages,
         thread_id=thread_id,
         run_id_prefix=run_id_prefix,
-        seed_metadata={"checkpoint_history_seed": True},
+        seed_metadata=metadata,
     )
 
 
@@ -415,8 +431,10 @@ class RunJournal(BaseCallbackHandler):
         # Per-model token accumulator
         self._tokens_by_model: dict[str, dict[str, int]] = {}
 
-        # Dedup: LangChain may fire on_llm_end multiple times for the same run_id
+        # Only the first positive token report for a LangChain run_id is final.
         self._counted_llm_run_ids: set[str] = set()
+        # Already counted calls that can still receive tokens on replay.
+        self._pending_llm_usage: dict[str, _PendingLlmUsage] = {}
         self._counted_external_source_ids: set[str] = set()
         self._counted_message_llm_run_ids: set[str] = set()
         self._llm_response_callers: dict[str, str] = {}
@@ -429,12 +447,19 @@ class RunJournal(BaseCallbackHandler):
         self._skill_usages: dict[str, dict[str, Any]] = {}
 
         # Convenience fields
+        # Latest root graph output. The worker publishes the authoritative
+        # ``run.end`` from this after the durable RunRow reaches a terminal
+        # status; a goal continuation can invoke the root graph again, so the
+        # last capture wins.
+        self._latest_root_outputs: Any = None
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
         self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
+        self._admitted_prompt_messages: tuple[BaseMessage, ...] = tuple(message for message in (admitted_messages or ()) if isinstance(message, BaseMessage) and _is_prompt_candidate(message))
         self._first_human_message_captured = False
         self._captured_run_inputs: set[str] = set()
         self._terminal_task_results: set[str] = set()
+        self._terminal_task_result_ids: set[str] = set()
         self._msg_count = 0
         self._had_llm_error_fallback = False
         self._llm_error_fallback_message: str | None = None
@@ -449,6 +474,7 @@ class RunJournal(BaseCallbackHandler):
         self._llm_call_index = 0
         self._seen_llm_starts: set[str] = set()  # langchain run_ids that fired on_chat_model_start
         self._current_run_tool_call_names: dict[str, str] = {}
+        self._current_run_task_call_ids: set[str] = set()
         self._current_tool_result_ids: dict[str, str] = {}
         self._active_tool_names: dict[str, str] = {}
         self._persisted_ai_message_identities: set[str] = set()
@@ -522,17 +548,25 @@ class RunJournal(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         # Nested chain ends fire for internal graph nodes; only the root chain
-        # represents the user-visible run lifecycle.
+        # represents the root invocation whose output becomes ``run.end``.
         if parent_run_id is not None:
             return
         self._reconcile_final_tool_messages(outputs)
-        self._put(
-            event_type=RUN_END_EVENT.event_type,
-            category=RUN_END_EVENT.category,
-            content=outputs,
-            metadata={"status": "success"},
-        )
+        # Capture only. A root invocation finishing is not proof that the
+        # Gateway run succeeded: goal continuation, delivery verification or a
+        # later finalization failure can settle the RunRow differently. The
+        # owning worker publishes the single authoritative ``run.end`` after
+        # the durable terminal commit.
+        self._latest_root_outputs = outputs
         self._flush_sync()
+
+    def latest_root_outputs(self) -> Any:
+        """Latest root graph output captured for this Gateway run.
+
+        Later root invocations under the same run (a goal continuation) replace
+        the previous value, so the worker publishes the final output.
+        """
+        return self._latest_root_outputs
 
     def record_step_limit_outcome(self, error: GraphRecursionError, completed: StateSnapshot | None) -> None:
         """Record the worker's resolved outcome using the usual root callback."""
@@ -577,7 +611,7 @@ class RunJournal(BaseCallbackHandler):
         """A Gateway prompt can pause before the first lead model callback."""
         return bool(self._admitted_human_ids) and not self._first_human_message_captured
 
-    def record_initial_prompt(self, messages: Sequence[BaseMessage]) -> None:
+    def record_initial_prompt(self, messages: Sequence[BaseMessage], *, _admitted: bool = False) -> None:
         """Capture the most recent eligible input once, including a pre-model pause."""
         if self._first_human_message_captured:
             return
@@ -585,9 +619,164 @@ class RunJournal(BaseCallbackHandler):
             if self._is_initial_input(message):
                 persisted = restore_original_human_message(message)
                 self.set_first_human_message(self._message_text(persisted))
-                self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": "lead_agent"})
+                self._put(
+                    event_type=LLM_HUMAN_INPUT_EVENT.event_type,
+                    category=LLM_HUMAN_INPUT_EVENT.category,
+                    content=persisted.model_dump(),
+                    metadata={"caller": "lead_agent"},
+                    _admitted=_admitted,
+                )
                 self._record_message_summary(persisted, caller="lead_agent")
                 return
+
+    def record_pre_model_early_end(
+        self,
+        incoming_messages: Sequence[Any],
+        explicit_replies: Sequence[AIMessage] = (),
+        *,
+        extension_source: str | None = None,
+    ) -> None:
+        """Persist the user prompt and any explicit assistant reply for an early stop.
+
+        When an opted-in extension ``before_model`` / ``abefore_model`` hook
+        terminates before a lead model call, ``on_chat_model_start`` and
+        ``on_llm_end`` never fire for that turn. Recording the admitted prompt
+        and any newly added explicit assistant reply here keeps the event-sourced
+        message feed (``GET /messages/page``) and run summary counters aligned
+        with checkpoint state across both ``full`` and ``delta`` modes.
+
+        Cross-thread calls (e.g. a sync-only ``before_model`` running via
+        ``asyncio.to_thread``) marshal onto the journal's owner loop through
+        the same admitted-producer path as :meth:`record_middleware`.
+        """
+        incoming_snapshot = tuple(incoming_messages)
+        replies_snapshot = tuple(explicit_replies)
+        owner_loop = self._owner_loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if owner_loop is not None and running_loop is not owner_loop:
+            if owner_loop.is_closed() or not owner_loop.is_running():
+                logger.warning("Dropping cross-thread pre-model early-end event after run loop shutdown")
+                return
+            with self._producer_lock:
+                if not self._accepting_evidence:
+                    return
+                self._pending_producer_callbacks += 1
+                try:
+                    owner_loop.call_soon_threadsafe(
+                        partial(
+                            self._record_admitted_pre_model_early_end,
+                            incoming_snapshot,
+                            replies_snapshot,
+                            extension_source=extension_source,
+                        )
+                    )
+                except RuntimeError:
+                    self._pending_producer_callbacks -= 1
+                    logger.warning("Dropping cross-thread pre-model early-end event after run loop shutdown")
+            return
+
+        self._record_pre_model_early_end_inline(
+            incoming_snapshot,
+            replies_snapshot,
+            extension_source=extension_source,
+            admitted=False,
+        )
+
+    def _record_admitted_pre_model_early_end(
+        self,
+        incoming_messages: Sequence[Any],
+        explicit_replies: Sequence[AIMessage],
+        *,
+        extension_source: str | None = None,
+    ) -> None:
+        try:
+            self._record_pre_model_early_end_inline(
+                incoming_messages,
+                explicit_replies,
+                extension_source=extension_source,
+                admitted=True,
+            )
+        finally:
+            with self._producer_lock:
+                self._pending_producer_callbacks -= 1
+
+    def _record_pre_model_early_end_inline(
+        self,
+        incoming_messages: Sequence[Any],
+        explicit_replies: Sequence[AIMessage],
+        *,
+        extension_source: str | None = None,
+        admitted: bool = False,
+    ) -> None:
+        if self._closed or (not self._accepting_evidence and not admitted):
+            return
+        self.record_initial_prompt(
+            [message for message in incoming_messages if isinstance(message, BaseMessage)],
+            _admitted=admitted,
+        )
+        if not self._first_human_message_captured and self._admitted_prompt_messages:
+            self.record_initial_prompt(self._admitted_prompt_messages, _admitted=admitted)
+        # A middleware may have supplied a tool result without firing on_tool_end.
+        # Record it before any Steer input or early reply, as on_chat_model_start would.
+        self._reconcile_consumed_tool_messages(incoming_messages)
+        self._record_run_inputs(incoming_messages, caller="lead_agent", admitted=admitted)
+        for message in explicit_replies:
+            if not isinstance(message, AIMessage) or message.additional_kwargs.get("hide_from_ui") is True:
+                continue
+            identity = self._message_identity(message)
+            if identity is not None and identity in self._persisted_ai_message_identities:
+                continue
+            metadata: dict[str, Any] = {
+                "caller": "lead_agent",
+                "usage": {},
+                "latency_ms": None,
+                "llm_call_index": self._llm_call_index,
+                "extension_early_end": True,
+            }
+            if extension_source:
+                metadata["extension_source"] = extension_source
+            self._put(
+                event_type=LLM_AI_RESPONSE_EVENT.event_type,
+                category=LLM_AI_RESPONSE_EVENT.category,
+                content=message.model_dump(),
+                metadata=metadata,
+                _admitted=admitted,
+            )
+            if identity is not None:
+                self._persisted_ai_message_identities.add(identity)
+            self._record_message_summary(message, caller="lead_agent")
+
+    def _record_run_inputs(
+        self,
+        messages: Sequence[Any],
+        *,
+        caller: str,
+        admitted: bool = False,
+    ) -> None:
+        """Persist newly admitted user-visible Steer inputs for this run once."""
+        for m in messages:
+            if not isinstance(m, HumanMessage):
+                continue
+            input_id = m.additional_kwargs.get("run_input_id")
+            # Checkpoints retain earlier Steer inputs, but request IDs are run-local.
+            if not input_id or m.additional_kwargs.get("run_id") != self.run_id:
+                continue
+            if not _should_persist_human_input_message(m):
+                continue
+            if input_id not in self._captured_run_inputs:
+                persisted = restore_original_human_message(m)
+                self._put(
+                    event_type=LLM_HUMAN_INPUT_EVENT.event_type,
+                    category=LLM_HUMAN_INPUT_EVENT.category,
+                    content=persisted.model_dump(),
+                    metadata={"caller": caller},
+                    _admitted=admitted,
+                )
+                self._record_message_summary(persisted, caller=caller)
+                self._captured_run_inputs.add(input_id)
 
     def on_chat_model_start(
         self,
@@ -628,16 +817,7 @@ class RunJournal(BaseCallbackHandler):
                 self.record_initial_prompt(batch)
 
             for batch in messages:
-                for m in batch:
-                    input_id = m.additional_kwargs.get("run_input_id")
-                    # Checkpoints retain earlier Steer inputs, but request IDs are run-local.
-                    if not input_id or m.additional_kwargs.get("run_id") != self.run_id:
-                        continue
-                    if isinstance(m, HumanMessage) and input_id not in self._captured_run_inputs:
-                        persisted = restore_original_human_message(m)
-                        self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": caller})
-                        self._record_message_summary(persisted, caller=caller)
-                        self._captured_run_inputs.add(input_id)
+                self._record_run_inputs(batch, caller=caller)
 
     def on_llm_start(self, serialized: dict, prompts: list[str], *, run_id: UUID, parent_run_id: UUID | None = None, tags: list[str] | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
         # Fallback: on_chat_model_start is preferred. This just tracks latency.
@@ -659,6 +839,9 @@ class RunJournal(BaseCallbackHandler):
         response_events: list[dict] = []
         should_schedule_progress = False
         rid = str(run_id)
+        pending = self._pending_llm_usage.get(rid)
+        known_model = pending.model if pending else None
+        reported_zero = pending.reported_zero if pending else False
         callback_caller = self._identify_caller(tags)
         is_canonical_callback = rid not in self._counted_message_llm_run_ids
         caller = self._llm_response_callers.get(rid, callback_caller)
@@ -684,7 +867,8 @@ class RunJournal(BaseCallbackHandler):
             # callback returns, including nested token-detail mappings.
             usage_dict = deepcopy(dict(usage)) if usage else {}
             additional_kwargs = getattr(message, "additional_kwargs", None) or {}
-            if is_canonical_callback and isinstance(additional_kwargs, dict) and additional_kwargs.get("deerflow_error_fallback"):
+            is_fallback = isinstance(additional_kwargs, Mapping) and bool(additional_kwargs.get("deerflow_error_fallback"))
+            if is_canonical_callback and is_fallback:
                 self._had_llm_error_fallback = True
                 detail = additional_kwargs.get("error_detail")
                 reason = additional_kwargs.get("error_reason")
@@ -726,20 +910,34 @@ class RunJournal(BaseCallbackHandler):
                 )
             )
 
-            # Token accumulation (dedup by langchain run_id to avoid double-counting
-            # when the callback fires more than once for the same response)
-            if self._track_tokens:
+            # A call may have several generations or receive usage on a later callback.
+            if self._track_tokens and rid not in self._counted_llm_run_ids:
                 input_tk = usage_dict.get("input_tokens", 0) or 0
                 output_tk = usage_dict.get("output_tokens", 0) or 0
                 total_tk = usage_dict.get("total_tokens", 0) or 0
                 if total_tk == 0:
                     total_tk = input_tk + output_tk
-                if total_tk > 0 and rid not in self._counted_llm_run_ids:
+                per_call_model = _first_str(getattr(message, "response_metadata", None), "model_name", "model")
+                if total_tk == 0 and not is_fallback:
+                    # Model, usage and answer may arrive on different generations.
+                    known_model = known_model or per_call_model
+                    reported_zero = reported_zero or bool(usage_dict)
+                    if pending is None:
+                        if is_empty_stop_response(message):
+                            continue
+                        self._llm_call_count += 1
+                    updated = _PendingLlmUsage(known_model, reported_zero)
+                    if updated != pending:
+                        pending = updated
+                        self._pending_llm_usage[rid] = pending
+                        should_schedule_progress = True
+                elif total_tk > 0:
+                    if self._pending_llm_usage.pop(rid, None) is None:
+                        self._llm_call_count += 1
                     self._counted_llm_run_ids.add(rid)
                     self._total_input_tokens += input_tk
                     self._total_output_tokens += output_tk
                     self._total_tokens += total_tk
-                    self._llm_call_count += 1
 
                     if caller.startswith("subagent:"):
                         self._subagent_tokens += total_tk
@@ -748,12 +946,8 @@ class RunJournal(BaseCallbackHandler):
                     else:
                         self._lead_agent_tokens += total_tk
 
-                    # Per-model bucket
-                    response_metadata = getattr(message, "response_metadata", None) or {}
-                    per_call_model: str | None = None
-                    if isinstance(response_metadata, Mapping):
-                        per_call_model = response_metadata.get("model_name") or response_metadata.get("model")
-                    self._record_model_usage(per_call_model, input_tk, output_tk, total_tk, self._extract_cache_read(usage_dict))
+                    # A usage-only replay may omit the original model name.
+                    self._record_model_usage(per_call_model or known_model, input_tk, output_tk, total_tk, self._extract_cache_read(usage_dict))
 
                     should_schedule_progress = True
 
@@ -858,25 +1052,66 @@ class RunJournal(BaseCallbackHandler):
                 msg = cast(ToolMessage, output)
                 self._persist_tool_result_message(msg)
             elif isinstance(output, Command):
-                cmd = cast(Command, output)
-                messages = cmd.update.get("messages", [])
-                # A non-empty ``artifacts`` update is only produced on the
-                # success path (e.g. present_files returns an error ToolMessage
-                # without touching state when validation fails), so its
-                # presence is the artifact-production signal (#4272 slice 1).
-                artifacts = cmd.update.get("artifacts")
+                update = output.update
+                # ToolNode accepts goto-only commands and tuple-form channel
+                # writes in dict-state graphs. Preserve repeated writes rather
+                # than collapsing them into a dict. A list-form Command update
+                # is reserved for message-list graphs, not DeerFlow's state.
+                ordered = isinstance(update, tuple) and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update)
+                if isinstance(update, Mapping):
+                    # ToolNode validates mapping updates as message lists.
+                    if "messages" in update and not isinstance(update["messages"], list):
+                        return
+                    updates = update.items()
+                elif ordered:
+                    updates = update
+                else:
+                    updates = ()
+                messages: list[BaseMessage] = []
+                artifacts = []
+                for key, value in updates:
+                    if key == "messages":
+                        if ordered and not isinstance(value, list):
+                            value = [value]
+                        if not isinstance(value, list):
+                            continue
+                        # Reduce each write separately, just as the state does.
+                        # Removals of pre-existing history are outside the
+                        # callback's view, but removals of earlier local writes
+                        # must suppress those results before anything is saved.
+                        known_ids = {message.id for message in messages}
+                        write = []
+                        for raw_message in value:
+                            try:
+                                message = raw_message if isinstance(raw_message, BaseMessage) else convert_to_messages([raw_message])[0]
+                            except (TypeError, ValueError, NotImplementedError):
+                                logger.warning(f"on_tool_end {run_id}: invalid command update message: {type(raw_message)}")
+                                return
+                            if isinstance(message, RemoveMessage):
+                                if message.id != REMOVE_ALL_MESSAGES and message.id not in known_ids:
+                                    continue
+                            else:
+                                if isinstance(message, ToolMessage) and not message.id:
+                                    message.id = str(uuid4())
+                                    if isinstance(raw_message, dict):
+                                        raw_message["id"] = message.id
+                                known_ids.add(message.id)
+                            write.append(message)
+                        messages = add_messages(messages, write)
+                    # A non-empty artifacts update is the artifact-production
+                    # signal (#4272 slice 1); preserve every channel write.
+                    elif key == "artifacts" and isinstance(value, list):
+                        artifacts.extend(value)
                 artifact_tool_names: set[str] = set()
                 for message in messages:
-                    if isinstance(message, BaseMessage):
+                    if isinstance(message, ToolMessage):
                         self._persist_tool_result_message(message)
-                        if artifacts and isinstance(message, ToolMessage):
+                        if artifacts:
                             tool_call_id = getattr(message, "tool_call_id", None)
                             if isinstance(tool_call_id, str):
                                 tool_name = self._current_run_tool_call_names.get(tool_call_id)
                                 if tool_name:
                                     artifact_tool_names.add(tool_name)
-                    else:
-                        logger.warning(f"on_tool_end {run_id}: command update message is not BaseMessage: {type(message)}")
                 if artifacts:
                     artifact_tool_name = active_tool_name
                     if artifact_tool_name is None and len(artifact_tool_names) == 1:
@@ -952,7 +1187,10 @@ class RunJournal(BaseCallbackHandler):
             if not isinstance(tool_call_id, str) or not tool_call_id:
                 continue
             name = self._tool_call_value(tool_call, "name")
-            self._current_run_tool_call_names[tool_call_id] = str(name or "")
+            name_str = str(name or "")
+            self._current_run_tool_call_names[tool_call_id] = name_str
+            if name_str == "task":
+                self._current_run_task_call_ids.add(tool_call_id)
             # A newly emitted assistant call starts a distinct occurrence,
             # even when the provider reuses an earlier call ID in this run.
             self._current_tool_result_ids.pop(tool_call_id, None)
@@ -968,7 +1206,10 @@ class RunJournal(BaseCallbackHandler):
         """
         for tool_call_id, name in calls.items():
             if isinstance(tool_call_id, str) and tool_call_id:
-                self._current_run_tool_call_names[tool_call_id] = str(name or "")
+                name_str = str(name or "")
+                self._current_run_tool_call_names[tool_call_id] = name_str
+                if name_str == "task":
+                    self._current_run_task_call_ids.add(tool_call_id)
 
     def _persist_tool_result_message(self, message: BaseMessage) -> None:
         # Tool callbacks run before the graph reducer assigns missing ids.
@@ -981,6 +1222,8 @@ class RunJournal(BaseCallbackHandler):
 
             if read_subagent_result_metadata(message.additional_kwargs) is not None:
                 self._terminal_task_results.add(message.tool_call_id)
+                if isinstance(message.id, str) and message.id:
+                    self._terminal_task_result_ids.add(message.id)
         self._put(
             event_type=LLM_TOOL_RESULT_EVENT.event_type,
             category=LLM_TOOL_RESULT_EVENT.category,
@@ -999,7 +1242,11 @@ class RunJournal(BaseCallbackHandler):
         A real on_tool_end result wins over a cancellation/failure fallback.
         This never rewrites the model's earlier pending ToolMessage.
         """
-        if not self._closed and self._current_run_tool_call_names.get(message.tool_call_id) == "task" and message.tool_call_id not in self._terminal_task_results:
+        if self._closed or message.tool_call_id not in self._current_run_task_call_ids:
+            return
+        message_id = message.id if isinstance(message.id, str) and message.id else None
+        already_recorded = message_id in self._terminal_task_result_ids if message_id is not None else message.tool_call_id in self._terminal_task_results
+        if not already_recorded:
             self._persist_tool_result_message(message)
 
     def record_steered_response(self, message: AIMessage) -> None:
@@ -1008,13 +1255,16 @@ class RunJournal(BaseCallbackHandler):
             self._put(event_type=LLM_AI_RESPONSE_EVENT.event_type, category=LLM_AI_RESPONSE_EVENT.category, content=message.model_dump(), metadata={"caller": "lead_agent", "adjusted_by_input": True})
             self._record_message_summary(message, caller="lead_agent")
 
-    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage]) -> int:
+    def record_interrupted_ai_responses(self, messages: Iterable[AIMessage], *, failed: bool = False) -> int:
         """Persist visible streamed text that never reached ``on_llm_end``.
 
         The worker calls this only after its agent stream has closed and the run
-        has resolved to ``interrupted``. Completed callback responses win the
-        cancellation race by message identity, and repeated finalization is a
-        no-op. These feed events intentionally do not enter checkpoint state.
+        has resolved to ``interrupted``, or to ``error`` after an unexpected
+        cancellation (``failed=True``: the text was already shown to the user,
+        so it stays in the journal, tagged as a failed partial instead of an
+        interrupted one). Completed callback responses win the cancellation
+        race by message identity, and repeated finalization is a no-op. These
+        feed events intentionally do not enter checkpoint state.
         """
         recorded = 0
         for message in messages:
@@ -1031,7 +1281,8 @@ class RunJournal(BaseCallbackHandler):
                 content=message.model_dump(),
                 metadata={
                     "caller": "lead_agent",
-                    "interrupted": True,
+                    "interrupted": not failed,
+                    **({"failed": True} if failed else {}),
                     "latency_ms": None,
                     "llm_call_index": max(1, self._llm_call_index),
                     "partial": True,
@@ -1558,6 +1809,11 @@ class RunJournal(BaseCallbackHandler):
             bucket["cache_read_tokens"] = bucket.get("cache_read_tokens", 0) + cache_read_tokens
 
     @staticmethod
+    def _add_missing_usage(by_model: dict[str, dict[str, int]], model: str) -> None:
+        bucket = by_model.setdefault(model, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+        bucket["missing_usage_calls"] = bucket.get("missing_usage_calls", 0) + 1
+
+    @staticmethod
     def _extract_cache_read(usage_dict: dict) -> int:
         """Prompt-cache-hit input tokens from LangChain's normalized usage."""
         details = usage_dict.get("input_token_details") or {}
@@ -1615,8 +1871,7 @@ class RunJournal(BaseCallbackHandler):
             if count_call:
                 self._llm_call_count += 1
             if usage_missing:
-                bucket = self._tokens_by_model.setdefault(record.get("model_name") or "unknown", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
-                bucket["missing_usage_calls"] = bucket.get("missing_usage_calls", 0) + 1
+                self._add_missing_usage(self._tokens_by_model, record.get("model_name") or "unknown")
             self._total_input_tokens += input_tk
             self._total_output_tokens += output_tk
             self._total_tokens += total_tk
@@ -1940,19 +2195,25 @@ class RunJournal(BaseCallbackHandler):
         self._progress_dirty = False
         self._tokens_by_model.clear()
         self._counted_llm_run_ids.clear()
+        self._pending_llm_usage.clear()
         self._counted_external_source_ids.clear()
         self._counted_message_llm_run_ids.clear()
         self._llm_response_callers.clear()
         self._llm_start_times.clear()
         self._seen_llm_starts.clear()
         self._current_run_tool_call_names.clear()
+        self._current_run_task_call_ids.clear()
         self._current_tool_result_ids.clear()
+        self._terminal_task_results.clear()
+        self._terminal_task_result_ids.clear()
         self._persisted_ai_message_identities.clear()
         self._persisted_tool_message_identities.clear()
         self._produced_artifacts.clear()
         self._produced_artifact_keys.clear()
         self._last_ai_msg = None
+        self._latest_root_outputs = None
         self._first_human_msg = None
+        self._admitted_prompt_messages = ()
         self._llm_error_fallback_message = None
 
     async def close(self, *, flush: bool = True) -> None:
@@ -2066,6 +2327,12 @@ class RunJournal(BaseCallbackHandler):
 
     def get_completion_data(self) -> dict:
         """Return accumulated token and message data for run completion."""
+        by_model = {model: dict(usage) for model, usage in self._tokens_by_model.items()}
+        # A late report can resolve a missing call, even under a different
+        # model name. Apply pending markers only to this snapshot.
+        for pending in self._pending_llm_usage.values():
+            if not pending.reported_zero:
+                self._add_missing_usage(by_model, pending.model or "unknown")
         return {
             "total_input_tokens": self._total_input_tokens,
             "total_output_tokens": self._total_output_tokens,
@@ -2074,7 +2341,7 @@ class RunJournal(BaseCallbackHandler):
             "lead_agent_tokens": self._lead_agent_tokens,
             "subagent_tokens": self._subagent_tokens,
             "middleware_tokens": self._middleware_tokens,
-            "token_usage_by_model": {model: dict(usage) for model, usage in self._tokens_by_model.items()},
+            "token_usage_by_model": by_model,
             "message_count": self._msg_count,
             "last_ai_message": self._last_ai_msg,
             "first_human_message": self._first_human_msg,

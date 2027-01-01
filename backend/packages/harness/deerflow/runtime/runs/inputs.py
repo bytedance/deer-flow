@@ -1,7 +1,7 @@
 """Bounded, durable inputs belonging to one admitted Run.
 
-The run store serializes mutations with status/cancellation. Only the owning
-worker may acknowledge graph input; HTTP acceptance never writes a checkpoint.
+The run store serializes mutations with status/cancellation. The owning worker
+acknowledges live input. Recovery requires a durable graph receipt.
 """
 
 from __future__ import annotations
@@ -13,9 +13,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from deerflow.utils.time import now_iso
 
+from .manager import ORPHAN_RECOVERY_STOP_REASON
+
 MAX_INPUTS = 16
 MAX_INPUT_BYTES = 16 * 1024
 MAX_TOTAL_BYTES = 64 * 1024
+GRAPH_INVOCATION_KEY = "deerflow_graph_invocation_id"
 INPUT_CONTEXT_KEY = "__run_input_control"
 
 
@@ -25,6 +28,10 @@ class InputConflict(ValueError):
 
 class InputCancelled(InputConflict):
     """The atomic dispatch claim found an explicitly cancelled input."""
+
+
+def orphaned_run(row: dict) -> bool:
+    return row.get("status") == "error" and row.get("stop_reason") == ORPHAN_RECOVERY_STOP_REASON
 
 
 def empty_input_state() -> dict[str, Any]:
@@ -97,16 +104,34 @@ class RunInputs:
 
         await self._change(change, owned=True)
 
-    async def claim_steer(self, ids: list[str]) -> list[dict]:
+    async def claim_steer(self, ids: list[str], *, invocation_id: str | None = None) -> list[dict]:
         def change(state, row):
             if row.get("status") not in ("pending", "running") or row.get("cancel_action"):
                 raise InputConflict("Run stopped before applying input")
             for item in state["items"]:
                 if item["id"] in ids and item["mode"] == "steer" and item["status"] == "pending":
                     item["status"] = "applying"
+                    if invocation_id:
+                        # Kept outside public receipts. One Run can span several graph invocations.
+                        state.setdefault("steer_invocations", {})[item["id"]] = invocation_id
 
         state = await self._change(change, owned=True)
         return [x for x in state["items"] if x["id"] in ids and x["mode"] == "steer" and x["status"] == "applying"]
+
+    async def recover_steers(self, source: dict, outcomes: dict[str, str]) -> dict:
+        """Revalidate the orphan and claims after reading checkpoints outside the write lock."""
+        observed = source["run_inputs"].get("steer_invocations", {})
+
+        def change(state, row):
+            if not orphaned_run(row) or row["thread_id"] != source["thread_id"] or row.get("run_incarnation") != source.get("run_incarnation"):
+                raise InputConflict("Run changed during input recovery")
+            current = state.get("steer_invocations", {})
+            for item in state["items"]:
+                key = item["id"]
+                if key in outcomes and item["mode"] == "steer" and item["status"] == "applying" and current.get(key) == observed.get(key):
+                    item["status"] = outcomes[key]
+
+        return await self._change(change)
 
     async def close(self, delivered: set[str] | None = None) -> bool:
         def change(state, row):
@@ -129,6 +154,9 @@ class RunInputs:
         def change(state, row):
             state["closed"] = True
             for item in state["items"]:
+                # A stale worker can finish cleanup after another Gateway took over.
+                if item["status"] == "applying" and orphaned_run(row):
+                    continue
                 if item["status"] in ("pending", "applying"):
                     item["status"] = "not_applied"
 
@@ -143,6 +171,7 @@ class RunInputs:
                 return
             if item.get("run_id") not in (None, run_id):
                 raise InputConflict("Queued input already belongs to another Run")
+            item.pop("dispatch_claims", None)
             item["run_id"] = run_id
             stage = item.get("attachment_stage")
             # Keep polling admitted attachments until the worker publishes them.
@@ -180,6 +209,7 @@ class RunInputs:
             if require_unstarted and stage.get("publishing_attempt") == attempt:
                 return
             item.pop("run_id", None)
+            item.pop("dispatch_claims", None)
             item.update(status="not_applied", attachment_attempt=attempt + 1)
 
         state = await self._change(change)
@@ -205,16 +235,42 @@ class RunInputs:
                 raise InputConflict("Input not found or removed")
             if item["status"] == "cancelled":
                 raise InputCancelled("This input was cancelled")
+            if item["status"] == "applying" and orphaned_run(row):
+                raise InputConflict("Could not verify whether this input was applied")
             if item["status"] == "applied":
                 if not item.get("run_id"):
                     raise InputConflict("This input was already applied")
                 return
             if not retry and (row.get("status") != "success" or row.get("stop_reason") or item["mode"] != "queue" or item["status"] == "not_applied"):
                 raise InputConflict("Queued input requires an explicit retry")
+            if not item.get("run_id"):
+                # Retries may overlap or reconcile an uncertain start. A legacy
+                # dispatching item already has one unresolved claim.
+                previous = item.get("dispatch_claims", 1) if item["status"] == "dispatching" else 0
+                item["dispatch_claims"] = previous + 1
             item["status"] = "dispatching"
 
         state = await self._change(change)
         return next(x for x in state["items"] if x["id"] == input_id)
+
+    async def reject_dispatch(self, input_id: str, *, attempt: int) -> None:
+        """Reopen an unbound input only when every dispatch was definitively rejected."""
+
+        def change(state, row):
+            item = next(x for x in state["items"] if x["id"] == input_id)
+            if item["status"] != "dispatching" or item.get("run_id") or item.get("attachment_attempt", 0) != attempt:
+                return
+            stage = item.get("attachment_stage") or {}
+            if stage.get("published") or stage.get("publishing_attempt") == attempt:
+                return
+            claims = item.get("dispatch_claims", 0)
+            if claims > 1:
+                item["dispatch_claims"] = claims - 1
+            elif claims == 1:
+                item.pop("dispatch_claims")
+                item["status"] = "not_applied"
+
+        await self._change(change)
 
     async def cancel(self, input_id: str) -> dict:
         def change(state, row):

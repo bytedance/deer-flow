@@ -771,7 +771,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             # value, so doctor must not report it as a configured key. Without
             # the harness, the config checks already fail with the fix.
             try:
-                from deerflow.community.provider_credentials import is_template_placeholder
+                from deerflow.utils.provider_credentials import is_template_placeholder
             except ImportError:
                 return False
             return isinstance(value, str) and is_template_placeholder(value)
@@ -978,12 +978,13 @@ def check_sandbox(config_path: Path) -> list[CheckResult]:
                 )
             ]
 
-        sandbox_use = sandbox.get("use", "")
+        raw_use = sandbox.get("use")
+        sandbox_use = raw_use.strip() if isinstance(raw_use, str) else ""
         tools = data.get("tools") or []
         tool_names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
         results: list[CheckResult] = []
 
-        if "LocalSandboxProvider" in sandbox_use:
+        if sandbox_use == "local" or "LocalSandboxProvider" in sandbox_use or sandbox_use.startswith(("deerflow.sandbox.local:", "deerflow.sandbox.local.")):
             results.append(CheckResult("sandbox configured", "ok", "Local sandbox"))
             if "bash" in tool_names or sandbox.get("allow_host_bash"):
                 results.append(
@@ -994,7 +995,7 @@ def check_sandbox(config_path: Path) -> list[CheckResult]:
                         fix="Select an isolated sandbox provider to use Bash",
                     )
                 )
-        elif "AioSandboxProvider" in sandbox_use:
+        elif sandbox_use == "aio" or "AioSandboxProvider" in sandbox_use:
             results.append(CheckResult("sandbox configured", "ok", "Container sandbox"))
             if not sandbox.get("provisioner_url") and not (shutil.which("docker") or shutil.which("container")):
                 results.append(

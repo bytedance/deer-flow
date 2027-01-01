@@ -2168,6 +2168,18 @@ def test_model_overrides_none_is_a_noop(monkeypatch):
     assert FakeChatModel.captured_kwargs.get("max_tokens") == 4096
 
 
+@pytest.mark.parametrize("adapter", ["deerflow.models.openai_codex_provider:CodexChatModel", "deerflow.models.claude_provider:ClaudeChatModel"])
+def test_no_retry_override_also_limits_provider_attempts(monkeypatch, adapter):
+    captured = {}
+    provider = resolve_class(adapter, BaseChatModel)
+    _patch_factory(monkeypatch, _make_app_config([_make_model("single", use=adapter)]), _capturing_class(provider, captured))
+    factory_module.create_chat_model(name="single")
+    assert "retry_max_attempts" not in captured
+    factory_module.create_chat_model(name="single", model_overrides={"max_retries": 0})
+    assert captured["retry_max_attempts"] == 1
+    assert captured.get("max_retries", 0) == 0
+
+
 def test_codex_still_strips_overridden_max_tokens(monkeypatch):
     """Codex drops max_tokens even when it arrived via an override, so the
     provider-specific normalization still governs the merged value."""

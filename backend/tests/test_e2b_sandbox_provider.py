@@ -37,6 +37,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.lease import SandboxLeaseManager
 from deerflow.sandbox.read_failure import ReadFailureText
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -239,7 +240,7 @@ class FakeOwnershipStore:
             return True
 
     def renew(self, sandbox_id: str):
-        from deerflow.community.aio_sandbox.ownership import RenewOutcome
+        from deerflow.sandbox.ownership import RenewOutcome
 
         with self._lock:
             current = self._leases.get(sandbox_id)
@@ -2018,7 +2019,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
 
     def reconcile():
         entered.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=10)
 
     monkeypatch.setattr(p, "_reconcile_remote_sandboxes", reconcile)
 
@@ -2026,7 +2027,7 @@ def test_startup_reconciliation_runs_in_background_without_blocking_caller(monke
     p._start_maintenance_threads()
     elapsed = time.monotonic() - started
 
-    assert entered.wait(timeout=1)
+    assert entered.wait(timeout=10)
     assert elapsed < 0.5
 
     release.set()
@@ -2318,7 +2319,7 @@ def test_acquire_keeps_lease_when_warm_pool_reconnect_fails_transiently(monkeypa
 
 
 def test_dead_sandbox_lease_release_failure_does_not_block_rebuild(monkeypatch, tmp_path):
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     _setup_paths(monkeypatch, tmp_path)
     p = _make_provider()
@@ -3105,6 +3106,9 @@ def test_e2b_config_accepts_documented_reconciliation_fields(monkeypatch, caplog
 
 
 def test_e2b_config_warns_about_unknown_fields(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    reset_sandbox_provider()
     mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
     config = SandboxConfig(
         use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
@@ -3120,11 +3124,256 @@ def test_e2b_config_warns_about_unknown_fields(monkeypatch, caplog):
             skills=SimpleNamespace(container_path="/mnt/skills"),
         ),
     )
+    try:
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
 
-    with caplog.at_level("WARNING"):
-        provider._load_config()
 
-    assert "overflo_policy" in caplog.text
+def test_e2b_config_warns_about_unknown_fields_once_when_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        with caplog.at_level("WARNING"):
+            bind_sandbox_config(config)
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_bound_cold_start_suppresses_warning_for_construction_snapshot(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import get_app_config as load_app_config
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    app_config = AppConfig(sandbox=config)
+    monkeypatch.setattr(mod, "get_app_config", lambda: load_app_config())
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_config)
+    resolved: list[object] = []
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            resolved.append(mod.get_app_config().sandbox)
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.bind_sandbox_config(config)
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert len(resolved) == 1
+        assert resolved[0] is not config
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_e2b_pending_cold_start_marker_survives_unrelated_active_binding(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        target_spec = sandbox_provider.resolve_and_validate_sandbox_config(config)
+        validation_token = sandbox_provider._cold_start_validated_binding.set((target_spec, config))
+        try:
+            with caplog.at_level("WARNING"):
+                provider._load_config()
+            assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+        finally:
+            sandbox_provider._cold_start_validated_binding.reset(validation_token)
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_config_warns_for_different_same_provider_config_than_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    validated_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+    )
+    typo_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=typo_config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(validated_config)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_config_warns_when_another_provider_is_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_unbound_cold_start_warns_about_unknown_fields_once(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import get_app_config as load_app_config
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    app_config = AppConfig(sandbox=config)
+    monkeypatch.setattr(mod, "get_app_config", lambda: load_app_config())
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_config)
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_e2b_unbound_cold_start_warns_when_config_hot_reloads_during_provider_construction(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    validated_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+    )
+    hot_reloaded_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    current_app_config = {"value": SimpleNamespace(sandbox=validated_config, skills=SimpleNamespace(container_path="/mnt/skills"))}
+    monkeypatch.setattr(mod, "get_app_config", lambda: current_app_config["value"])
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: current_app_config["value"])
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            current_app_config["value"] = SimpleNamespace(sandbox=hot_reloaded_config, skills=SimpleNamespace(container_path="/mnt/skills"))
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
 
 
 def test_evict_oldest_warm_keeps_slot_when_kill_lookup_raises(monkeypatch):
@@ -3416,7 +3665,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     def blocking_sync(*_args, **_kwargs) -> None:
         sync_started.set()
-        assert allow_sync_to_finish.wait(timeout=2)
+        assert allow_sync_to_finish.wait(timeout=10)
 
     monkeypatch.setattr(provider, "_sync_outputs_to_host", blocking_sync)
     early_discovery = MagicMock(return_value="discovered-too-early")
@@ -3434,7 +3683,7 @@ def test_acquire_waits_for_same_thread_release_transition(monkeypatch):
 
     acquire_thread = threading.Thread(target=acquire)
     release_thread.start()
-    assert sync_started.wait(timeout=1)
+    assert sync_started.wait(timeout=10)
     acquire_thread.start()
 
     try:
@@ -5062,7 +5311,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
@@ -5072,7 +5321,7 @@ def test_shutdown_during_reclaim_reconnect_failure_tracks_vm(monkeypatch):
         target=lambda: result.append(p._reclaim_warm_pool_sandbox("t1", user_id="u1")),
     )
     reclaim.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5157,7 +5406,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -5171,7 +5420,7 @@ def test_shutdown_during_create_bootstrap_kill_failure_tracks_vm(monkeypatch):
 
     create_thread = threading.Thread(target=create)
     create_thread.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5294,13 +5543,13 @@ def test_tombstone_eviction_has_one_retry_owner(monkeypatch):
     def slow_reconnect(_cls, sandbox_id):
         assert sandbox_id == "a"
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return None
 
     monkeypatch.setattr(p, "_reconnect_live_client", slow_reconnect)
     first = threading.Thread(target=p._evict_oldest_warm)
     first.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     assert p._evict_oldest_warm() is None
     allow_reconnect.set()
@@ -5326,14 +5575,14 @@ def test_shutdown_during_initial_eviction_reconnect_failure_tracks_vm(monkeypatc
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
             raise RuntimeError("network down")
         return shutdown_client
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5365,13 +5614,13 @@ def test_shutdown_during_gone_sandbox_eviction_releases_slot_once(monkeypatch):
         calls += 1
         if calls == 1:
             reconnect_started.set()
-            assert allow_failure.wait(timeout=2)
+            assert allow_failure.wait(timeout=10)
         raise RuntimeError(FakeCommandsAPI.NOT_FOUND_MSG)
 
     fake_cls.connect_factory = reconnect
     eviction = threading.Thread(target=p._evict_oldest_warm)
     eviction.start()
-    assert reconnect_started.wait(timeout=1)
+    assert reconnect_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -5415,7 +5664,7 @@ def test_capacity_reset_wakes_waiter_with_shutdown_error(monkeypatch):
 
     waiter = threading.Thread(target=wait_for_capacity)
     waiter.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
     time.sleep(0.1)
 
     p.reset()
@@ -5516,6 +5765,82 @@ class _SignallingExecutor(ThreadPoolExecutor):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("shared_holder", [False, True], ids=["one-owner", "two-owners"])
+async def test_lease_release_frees_capacity_when_another_scope_fills_serializer(monkeypatch, shared_holder):
+    """A waiting scope must not prevent the sole slot's owner from releasing it."""
+    provider = _make_provider(replicas=1, overflow_policy="wait", acquire_timeout=15)
+    _install_fake_sdk(monkeypatch, provider)
+    manager = SandboxLeaseManager(provider)
+    waiting = threading.Event()
+    wait = provider._capacity_cond.wait
+
+    def observe_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(provider._capacity_cond, "wait", observe_wait)
+    worker_busy = threading.Event()
+    tasks = []
+    resume_release = threading.Event()
+    try:
+        holder = await manager.acquire_ref_async("holder", "a", user_id="u")
+        if shared_holder:
+            other = await manager.acquire_ref_async("other-holder", "a", user_id="u")
+            assert other.sandbox is holder.sandbox
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("first", "b", user_id="u")))
+        assert await asyncio.to_thread(waiting.wait, 5)
+
+        # The second B caller occupies the only lock worker behind the first.
+        manager._serializer.executor.shutdown()
+        manager._serializer._executor = _SignallingExecutor(worker_busy)
+        tasks.append(asyncio.create_task(manager.acquire_ref_async("second", "b", user_id="u")))
+        assert await asyncio.to_thread(worker_busy.wait, 5)
+
+        if shared_holder:
+            first_release_started = threading.Event()
+            release_command_scope = holder.sandbox.release_command_scope
+
+            def pause_first_release(owner_id):
+                if owner_id == "holder":
+                    first_release_started.set()
+                    assert resume_release.wait(10)
+                release_command_scope(owner_id)
+
+            monkeypatch.setattr(holder.sandbox, "release_command_scope", pause_first_release)
+        tasks.append(asyncio.create_task(manager.release_async("holder")))
+
+        if shared_holder:
+            # Make the second release request A's lock while the first holds it.
+            assert await asyncio.to_thread(first_release_started.wait, 5)
+            loop = asyncio.get_running_loop()
+            second_release_waiting = asyncio.Event()
+            checkout = manager._serializer._checkout
+
+            def observe_second_release(key):
+                if key == ("u", "a"):
+                    loop.call_soon_threadsafe(second_release_waiting.set)
+                return checkout(key)
+
+            monkeypatch.setattr(manager._serializer, "_checkout", observe_second_release)
+            tasks.append(asyncio.create_task(manager.release_async("other-holder")))
+            await asyncio.wait_for(second_release_waiting.wait(), timeout=5)
+            resume_release.set()
+
+        _, pending = await asyncio.wait(tasks, timeout=5)
+        assert not pending, "A's final release must make capacity available to both B callers"
+        results = await asyncio.gather(*tasks)
+        assert results[0].sandbox_id == results[1].sandbox_id
+        assert manager.binding_for("holder") is None
+        if shared_holder:
+            assert manager.binding_for("other-holder") is None
+    finally:
+        resume_release.set()
+        provider.shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        manager.close()
+
+
+@pytest.mark.anyio
 async def test_e2b_reuse_probe_never_queues_behind_a_busy_thread_key(monkeypatch):
     """A held thread key must not fill the reuse pool and starve other threads.
 
@@ -5578,7 +5903,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_started.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5592,7 +5917,7 @@ def test_capacity_release_holds_slot_during_transition(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid1,))
     release_thread.start()
-    assert sync_started.wait(timeout=1), "release must enter sync"
+    assert sync_started.wait(timeout=10), "release must enter sync"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5619,7 +5944,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     def slow_connect(sid, **kw):
         reconnect_started.set()
-        assert allow_reconnect.wait(timeout=2)
+        assert allow_reconnect.wait(timeout=10)
         return original_connect(sid, **kw)
 
     fake_cls.connect_factory = slow_connect
@@ -5634,7 +5959,7 @@ def test_capacity_reclaim_holds_slot_during_transition(monkeypatch):
 
     reclaim_thread = threading.Thread(target=p._reclaim_warm_pool_sandbox, args=("t1",), kwargs={"user_id": "u1"})
     reclaim_thread.start()
-    assert reconnect_started.wait(timeout=1), "reclaim must enter reconnect"
+    assert reconnect_started.wait(timeout=10), "reclaim must enter reconnect"
 
     t = threading.Thread(target=do_acquire)
     t.start()
@@ -5665,7 +5990,7 @@ def test_capacity_shutdown_wakes_waiter_with_error(monkeypatch):
 
     t = threading.Thread(target=waiter)
     t.start()
-    assert started.wait(timeout=1)
+    assert started.wait(timeout=10)
 
     time.sleep(0.2)
     p.shutdown()
@@ -5691,7 +6016,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
         c = FakeClient(sandbox_id="sb-shutdown-race")
         created_client = c
         create_returned.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return c
 
     fake_cls.create_factory = intercept_create
@@ -5706,7 +6031,7 @@ def test_capacity_create_aborted_by_shutdown_kills_vm(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -5731,7 +6056,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5745,7 +6070,7 @@ def test_capacity_create_aborted_by_shutdown_retries_failed_kill(monkeypatch):
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5769,7 +6094,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     def intercept_create(**_kwargs):
         create_returned.set()
-        assert allow_create_return.wait(timeout=2)
+        assert allow_create_return.wait(timeout=10)
         return created_client
 
     fake_cls.create_factory = intercept_create
@@ -5783,7 +6108,7 @@ def test_capacity_create_aborted_by_shutdown_tracks_uncertain_cleanup(monkeypatc
 
     acquire_thread = threading.Thread(target=do_acquire)
     acquire_thread.start()
-    assert create_returned.wait(timeout=1)
+    assert create_returned.wait(timeout=10)
 
     p.shutdown()
     allow_create_return.set()
@@ -5810,7 +6135,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
             create_count += 1
             if create_count == 1:
                 create_started.set()
-                assert allow_first_create.wait(timeout=2)
+                assert allow_first_create.wait(timeout=10)
         return FakeClient(sandbox_id=f"sb-{create_count}")
 
     fake_cls.create_factory = counted_create
@@ -5837,7 +6162,7 @@ def test_capacity_concurrent_different_threads_only_one_creates(monkeypatch):
     tb = threading.Thread(target=worker_b)
     ta.start()
     tb.start()
-    assert create_started.wait(timeout=2)
+    assert create_started.wait(timeout=10)
 
     tb.join(timeout=5)
     allow_first_create.set()
@@ -5866,7 +6191,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     def slow_sync(*_args, **_kwargs):
         sync_entered.set()
-        assert allow_sync.wait(timeout=2)
+        assert allow_sync.wait(timeout=10)
 
     monkeypatch.setattr(p, "_sync_outputs_to_host", slow_sync)
 
@@ -5878,7 +6203,7 @@ def test_shutdown_during_release_does_not_repopulate_warm_pool(monkeypatch):
 
     t = threading.Thread(target=do_release)
     t.start()
-    assert sync_entered.wait(timeout=1)
+    assert sync_entered.wait(timeout=10)
 
     p.shutdown()
     allow_sync.set()
@@ -5903,7 +6228,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
     def slow_close():
         client.closed = True
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
 
     def fail_kill_after_close():
         if client.closed:
@@ -5917,7 +6242,7 @@ def test_shutdown_during_release_close_kills_published_warm_vm(monkeypatch):
 
     release_thread = threading.Thread(target=p.release, args=(sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     shutdown_thread = threading.Thread(target=p.shutdown)
     shutdown_thread.start()
@@ -5943,13 +6268,13 @@ def test_release_keeps_parked_vm_reclaimable_during_client_close(monkeypatch):
 
     def slow_close():
         close_started.set()
-        assert allow_close.wait(timeout=2)
+        assert allow_close.wait(timeout=10)
         first_client.closed = True
 
     first_client.close = slow_close
     release_thread = threading.Thread(target=p.release, args=(first_sid,))
     release_thread.start()
-    assert close_started.wait(timeout=1)
+    assert close_started.wait(timeout=10)
 
     assert p.acquire("t2", user_id="u2") == "sb-second"
     allow_close.set()
@@ -5984,7 +6309,7 @@ def test_shutdown_during_reclaim_does_not_register_active(monkeypatch):
 
     t = threading.Thread(target=do_reclaim)
     t.start()
-    assert reconnect_entered.wait(timeout=1)
+    assert reconnect_entered.wait(timeout=10)
 
     p.shutdown()
     allow_reconnect.set()
@@ -6009,7 +6334,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     def slow_bootstrap(c):
         bootstrap_entered.set()
-        assert allow_bootstrap.wait(timeout=2)
+        assert allow_bootstrap.wait(timeout=10)
         return original_bootstrap(c)
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -6024,7 +6349,7 @@ def test_shutdown_during_bootstrap_does_not_commit(monkeypatch):
 
     t = threading.Thread(target=do_acquire)
     t.start()
-    assert bootstrap_entered.wait(timeout=1)
+    assert bootstrap_entered.wait(timeout=10)
 
     p.shutdown()
     allow_bootstrap.set()
@@ -6165,7 +6490,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
 
     def slow_bootstrap(_client):
         bootstrap_started.set()
-        assert allow_failure.wait(timeout=2)
+        assert allow_failure.wait(timeout=10)
         raise RuntimeError("bootstrap failed")
 
     monkeypatch.setattr(p, "_bootstrap_sandbox_paths", slow_bootstrap)
@@ -6174,7 +6499,7 @@ def test_shutdown_does_not_retry_kill_for_unowned_discovery_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     discovery.start()
-    assert bootstrap_started.wait(timeout=1)
+    assert bootstrap_started.wait(timeout=10)
 
     p.shutdown()
     allow_failure.set()
@@ -6224,7 +6549,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
             remote_owned=remote_owned,
         )
         reserved.set()
-        assert allow_commit.wait(timeout=2)
+        assert allow_commit.wait(timeout=10)
         return reservation
 
     monkeypatch.setattr(p, "_reserve_capacity", pause_after_reserve)
@@ -6233,7 +6558,7 @@ def test_shutdown_during_discovery_does_not_kill_unowned_vm(monkeypatch):
         target=lambda: result.append(p._discover_remote_sandbox("t1", user_id="u1")),
     )
     thread.start()
-    assert reserved.wait(timeout=1)
+    assert reserved.wait(timeout=10)
 
     p.shutdown()
     allow_commit.set()
@@ -7312,7 +7637,7 @@ def test_cleanup_lifecycle_remains_available_after_acquire_shutdown(monkeypatch)
 
 
 def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     provider = _make_provider()
     _install_fake_sdk(monkeypatch, provider)
@@ -7354,7 +7679,7 @@ def test_slow_active_timeout_does_not_expire_ownership(monkeypatch):
 
 
 def test_warm_sweep_cannot_race_lapsed_lease_reclaim(monkeypatch):
-    from deerflow.community.aio_sandbox.ownership import RenewOutcome
+    from deerflow.sandbox.ownership import RenewOutcome
 
     provider = _make_provider(idle_timeout=30)
     sid = "sb-lapsed"

@@ -1275,7 +1275,7 @@ class TestDbRunEventStoreWriteLock:
         await close_engine()
 
     @pytest.mark.anyio
-    async def test_idle_thread_keeps_no_write_lock(self, tmp_path):
+    async def test_idle_thread_keeps_no_write_lock(self, tmp_path, request):
         import gc
 
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
@@ -1284,6 +1284,11 @@ class TestDbRunEventStoreWriteLock:
         url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
         s = DbRunEventStore(get_session_factory())
+
+        # Each collection below then scans only this test's objects, not the
+        # heap of every module the suite has imported so far.
+        gc.freeze()
+        request.addfinalizer(gc.unfreeze)
 
         # Once every writer drains, a thread keeps no lock, so the registry
         # does not grow with every thread the singleton store ever wrote.
@@ -1354,9 +1359,10 @@ class TestMakeRunEventStore:
     """Tests for the make_run_event_store factory function."""
 
     @pytest.mark.anyio
-    async def test_memory_backend_default(self):
+    async def test_no_config_without_database_uses_memory(self, monkeypatch):
         from deerflow.runtime.events.store import make_run_event_store
 
+        monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: None)
         store = make_run_event_store(None)
         assert type(store).__name__ == "MemoryRunEventStore"
 
@@ -1372,21 +1378,25 @@ class TestMakeRunEventStore:
         assert type(store).__name__ == "MemoryRunEventStore"
 
     @pytest.mark.anyio
-    async def test_db_backend_with_engine(self, tmp_path):
-        from unittest.mock import MagicMock
-
+    async def test_default_chat_history_survives_sqlite_restart(self, tmp_path):
+        from deerflow.config.run_events_config import RunEventsConfig
         from deerflow.persistence.engine import close_engine, init_engine
         from deerflow.runtime.events.store import make_run_event_store
 
         url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
+        try:
+            store = make_run_event_store(RunEventsConfig())
+            await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message", content="hello")
+        finally:
+            await close_engine()
 
-        config = MagicMock()
-        config.backend = "db"
-        config.max_trace_content = 10240
-        store = make_run_event_store(config)
-        assert type(store).__name__ == "DbRunEventStore"
-        await close_engine()
+        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
+        try:
+            messages = await make_run_event_store().list_messages("t1")
+            assert [message["content"] for message in messages] == ["hello"]
+        finally:
+            await close_engine()
 
     @pytest.mark.anyio
     async def test_db_backend_no_engine_falls_back(self):
@@ -1881,6 +1891,16 @@ class TestGetMessageSeqs:
                 category="message",
                 content={"type": "human", "id": "u1__user", "content": "hello"},
             )
+            # A pre-serialized message can repeat a key. Python reads the last
+            # id, so the first row for result-1 must win on both query paths.
+            await s.put(
+                thread_id="t1",
+                run_id="r1",
+                event_type="llm.tool.result",
+                category="message",
+                content='{"type":"tool","id":"old","id":"result-1","tool_call_id":"call_1"}',
+                metadata={"content_is_json": True},
+            )
             await s.put(
                 thread_id="t1",
                 run_id="r1",
@@ -1896,15 +1916,15 @@ class TestGetMessageSeqs:
                 content={"type": "human", "id": "ignored"},
             )
 
-            assert await s.get_message_seqs("t1", ["message:u1", "message:result-1", "message:ignored"]) == {
-                "message:u1": 1,
-                "message:result-1": 2,
-            }
+            wanted = ["message:u1", "message:result-1", "message:ignored"] + [f"message:missing-{i}" for i in range(29)]
+            for count in (31, 32):
+                assert await s.get_message_seqs("t1", wanted[:count]) == {"message:u1": 1, "message:result-1": 2}
         finally:
             await close_engine()
 
     @pytest.mark.anyio
-    async def test_db_store_only_decodes_rows_that_can_match(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("count", [2, 32])
+    async def test_db_store_only_decodes_rows_that_can_match(self, tmp_path, monkeypatch, count):
         """Rows that cannot hold a wanted identity must not be fetched and
         JSON-decoded in Python.
 
@@ -1949,18 +1969,16 @@ class TestGetMessageSeqs:
 
             monkeypatch.setattr(db_module, "json", SimpleNamespace(loads=counting_loads, dumps=real_json.dumps, JSONDecodeError=real_json.JSONDecodeError))
 
-            # "message:in-flight" is not in the feed: without the SQL
-            # prefilter it would defeat the early exit and decode all rows.
-            assert await s.get_message_seqs("t1", ["message:u1", "message:in-flight"]) == {"message:u1": 1}
+            # Missing ids prevent an early exit from masking a full scan.
+            wanted = ["message:u1"] + [f"message:in-flight-{i}" for i in range(count - 1)]
+            assert await s.get_message_seqs("t1", wanted) == {"message:u1": 1}
             assert len(decoded) == 1
         finally:
             await close_engine()
 
     @pytest.mark.anyio
     async def test_db_store_resolves_an_id_the_sql_prefilter_cannot_express(self, tmp_path):
-        """An id carrying LIKE wildcards or JSON-escaped characters cannot be
-        matched as a raw substring of the stored JSON — the lookup must fall
-        back to the full scan for the whole wanted set, not silently miss."""
+        """Resolve both JSON-escaped ids and sets too large for a LIKE per id."""
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
         from deerflow.runtime.events.store.db import DbRunEventStore
 
@@ -1968,15 +1986,21 @@ class TestGetMessageSeqs:
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
         try:
             s = DbRunEventStore(get_session_factory())
-            await s.put(
-                thread_id="t1",
-                run_id="r1",
-                event_type="llm.human.input",
-                category="message",
-                content={"type": "human", "id": 'odd%wild"card', "content": "hello"},
-            )
-
+            for content in (
+                {"type": "human", "id": 'odd%wild"card', "content": "hello"},
+                "plain text",
+                '{"nested":' + "[" * 10_000 + "]" * 10_000 + "}",  # Too deep for the JSON decoder.
+                {"type": "human", "id": "m0__user", "content": "first"},
+                {"type": "human", "id": "m1023", "content": "last"},
+                {"type": "human", "id": "m0", "content": "edited"},
+                {"type": "human", "id": "m42", "content": "legacy", "additional_kwargs": {"score": float("nan")}},
+            ):
+                await s.put(thread_id="t1", run_id="r1", event_type="llm.human.input", category="message", content=content)
             assert await s.get_message_seqs("t1", ['message:odd%wild"card']) == {'message:odd%wild"card': 1}
+
+            # One LIKE per checkpoint id would exceed SQLite's expression depth.
+            wanted = [f"message:m{i}" for i in range(1024)]
+            assert await s.get_message_seqs("t1", wanted) == {"message:m0": 4, "message:m1023": 5, "message:m42": 7}
         finally:
             await close_engine()
 
@@ -2083,3 +2107,112 @@ class TestStampMessagesWithSeq:
         messages = [{"type": "human", "id": "u1", "content": "hi"}]
 
         assert await stamp_messages_with_seq(_Broken(), "t1", messages) == messages
+
+
+# -- sequence allocation range --
+
+
+async def _make_store_at_seq_watermark(backend: str, tmp_path, watermark: int):
+    """Build a store whose next allocation starts at ``watermark + 1``."""
+    if backend == "memory":
+        event_store = MemoryRunEventStore()
+        event_store._seq_counters["t1"] = watermark
+        return event_store
+    if backend == "jsonl":
+        from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
+
+        event_store = JsonlRunEventStore(base_dir=tmp_path / "jsonl")
+        path = tmp_path / "jsonl" / "threads" / "t1" / "runs" / ".seq-watermark"
+        path.parent.mkdir(parents=True)
+        path.write_text(str(watermark), encoding="utf-8")
+        return event_store
+    from deerflow.persistence.engine import get_session_factory, init_engine
+    from deerflow.persistence.models.run_event import RunEventThreadSeqRow
+    from deerflow.runtime.events.store.db import DbRunEventStore
+
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'test.db'}", sqlite_dir=str(tmp_path))
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        session.add(RunEventThreadSeqRow(thread_id="t1", seq=watermark))
+        await session.commit()
+    return DbRunEventStore(session_factory)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
+@pytest.mark.parametrize("overflow_path", ["put", "put_batch", "put_if_absent"])
+async def test_stores_reject_seq_allocation_past_max_event_seq(tmp_path, backend, overflow_path):
+    from deerflow.constants import MAX_EVENT_SEQ
+    from deerflow.runtime.events.store.base import RunEventSequenceExhaustedError
+
+    event_store = await _make_store_at_seq_watermark(backend, tmp_path, MAX_EVENT_SEQ - 1)
+    try:
+        at_limit = await event_store.put(
+            thread_id="t1",
+            run_id="r1",
+            event_type="human_message",
+            category="message",
+            content="at-limit",
+        )
+        assert at_limit["seq"] == MAX_EVENT_SEQ
+
+        overflow = {
+            "thread_id": "t1",
+            "run_id": "r1",
+            "event_type": "ai_message",
+            "category": "message",
+            "content": "overflow",
+        }
+        with pytest.raises(RunEventSequenceExhaustedError):
+            if overflow_path == "put":
+                await event_store.put(**overflow)
+            elif overflow_path == "put_batch":
+                await event_store.put_batch([overflow, {**overflow, "content": "overflow-2"}])
+            else:
+                await event_store.put_if_absent(**overflow)
+
+        messages = await event_store.list_messages("t1", user_id=None)
+        assert [message["seq"] for message in messages] == [MAX_EVENT_SEQ]
+    finally:
+        if backend == "db":
+            from deerflow.persistence.engine import close_engine
+
+            await close_engine()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
+async def test_stores_reject_batch_that_would_overrun_the_last_seq_slot(tmp_path, backend):
+    from deerflow.constants import MAX_EVENT_SEQ
+    from deerflow.runtime.events.store.base import RunEventSequenceExhaustedError
+
+    event_store = await _make_store_at_seq_watermark(backend, tmp_path, MAX_EVENT_SEQ - 1)
+    try:
+        events = [
+            {
+                "thread_id": "t1",
+                "run_id": "r1",
+                "event_type": "ai_message",
+                "category": "message",
+                "content": f"batch-{index}",
+            }
+            for index in range(2)
+        ]
+        with pytest.raises(RunEventSequenceExhaustedError):
+            await event_store.put_batch(events)
+
+        assert await event_store.list_messages("t1", user_id=None) == []
+
+        at_limit = await event_store.put(
+            thread_id="t1",
+            run_id="r1",
+            event_type="human_message",
+            category="message",
+            content="at-limit",
+        )
+        assert at_limit["seq"] == MAX_EVENT_SEQ
+    finally:
+        if backend == "db":
+            from deerflow.persistence.engine import close_engine
+
+            await close_engine()

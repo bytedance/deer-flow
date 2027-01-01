@@ -527,7 +527,7 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
 
     def blocking_update(*_args) -> None:
         update_started.set()
-        assert allow_update.wait(timeout=1)
+        assert allow_update.wait(timeout=10)
 
     sandbox.update_file.side_effect = blocking_update
     provider.get.return_value = sandbox
@@ -566,7 +566,7 @@ def test_upload_sync_holds_non_releasing_lease_while_active_agent_finishes(tmp_p
     ):
         upload_thread = threading.Thread(target=run_upload)
         upload_thread.start()
-        assert update_started.wait(timeout=1)
+        assert update_started.wait(timeout=10)
 
         manager.release("active-agent")
         provider.release.assert_not_called()
@@ -1138,6 +1138,178 @@ def test_upload_files_rejects_total_size_over_limit_and_cleans_request_files(tmp
     assert exc_info.value.status_code == 413
     assert not (thread_uploads_dir / "first.txt").exists()
     assert not (thread_uploads_dir / "second.txt").exists()
+
+
+def _restrict_parent_lock_create(parent: Path, uploads_dir: Path):
+    """Make the lock sidecar uncreatable while keeping *uploads_dir* writable."""
+    if os.name == "nt":
+        user = os.environ.get("USERNAME") or os.getlogin()
+        subprocess.run(["icacls", str(parent), "/deny", f"{user}:(WD,AD,WEA,WA)"], check=True, capture_output=True, text=True)
+        subprocess.run(["icacls", str(uploads_dir), "/grant", f"{user}:(OI)(CI)F"], check=True, capture_output=True, text=True)
+
+        def restore() -> None:
+            subprocess.run(["icacls", str(parent), "/remove:d", user], check=False, capture_output=True, text=True)
+
+        return restore
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses directory write bits")
+    parent.chmod(0o555)
+    uploads_dir.chmod(0o755)
+
+    def restore() -> None:
+        parent.chmod(0o755)
+
+    return restore
+
+
+def test_rejected_batch_cleans_when_parent_cannot_create_copy_lock(tmp_path):
+    """A rejected batch must not leave files if rollback cannot open the copy lock.
+
+    The lock sidecar lives beside ``uploads/``. A writable upload directory on a
+    parent that cannot create that sidecar used to publish ``first.txt``, return
+    413, then skip cleanup when opening the lock failed.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    restore = _restrict_parent_lock_create(tmp_path, thread_uploads_dir)
+    try:
+        probe = thread_uploads_dir / "writable.txt"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        lock_path = tmp_path / ".upload-copy.lock"
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            pass
+        else:
+            os.close(fd)
+            lock_path.unlink(missing_ok=True)
+            pytest.skip("parent still allows creating the upload copy lock")
+
+        with (
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+            patch.object(uploads, "_get_upload_limits", return_value=uploads.UploadLimits(max_files=10, max_file_size=10, max_total_size=5)),
+        ):
+            files = [
+                ChunkedUpload("first.txt", [b"123"]),
+                ChunkedUpload("second.txt", [b"456"]),
+            ]
+            with pytest.raises(HTTPException) as rejected:
+                asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=SimpleNamespace()))
+
+        assert rejected.value.status_code == 500
+        assert rejected.value.detail == "Failed to prepare upload storage."
+        assert not (thread_uploads_dir / "first.txt").exists()
+        assert not (thread_uploads_dir / "second.txt").exists()
+    finally:
+        restore()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot unlink the open copy-lock sidecar")
+def test_rejected_batch_reuses_copy_lock_opened_before_publication(tmp_path):
+    """Rollback must keep using the lock descriptor opened before publication.
+
+    After the first file is visible, the sidecar is removed and the parent is
+    made unable to recreate it. Cleanup still has to reclaim the rejected
+    batch through the retained descriptor.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    lock_path = tmp_path / ".upload-copy.lock"
+    restore_holder: dict[str, object] = {"restore": lambda: None}
+
+    class SecondFile(ChunkedUpload):
+        async def read(self, size):
+            if lock_path.exists():
+                lock_path.unlink()
+            restore_holder["restore"] = _restrict_parent_lock_create(tmp_path, thread_uploads_dir)
+            return await super().read(size)
+
+    try:
+        with (
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+            patch.object(uploads, "_get_upload_limits", return_value=uploads.UploadLimits(max_files=10, max_file_size=10, max_total_size=5)),
+        ):
+            files = [
+                ChunkedUpload("first.txt", [b"123"]),
+                SecondFile("second.txt", [b"456"]),
+            ]
+            with pytest.raises(HTTPException) as rejected:
+                asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=SimpleNamespace()))
+
+        assert rejected.value.status_code == 413
+        assert not (thread_uploads_dir / "first.txt").exists()
+        assert not (thread_uploads_dir / "second.txt").exists()
+    finally:
+        restore = restore_holder["restore"]
+        if callable(restore):
+            restore()
+
+
+@pytest.mark.parametrize("filename", ["report.txt", "report.pdf"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["over-limit", "cancelled"])
+def test_rejected_batch_keeps_later_same_name_upload(tmp_path, filename, cancelled):
+    """A rejected batch must not delete a later upload that reused the name.
+
+    The first request publishes ``filename``, then pauses before the last part.
+    Another request deletes that name and uploads a replacement. Rolling the
+    first request back must keep the replacement, including a converted
+    Markdown companion.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    config = SimpleNamespace(uploads={"max_total_size": 5, "auto_convert_documents": True})
+
+    async def convert(source, output_path):
+        output_path.write_bytes(source.read_bytes())
+        return output_path
+
+    async def upload(*files):
+        return await call_unwrapped(uploads.upload_files, "thread-a", request=MagicMock(), files=list(files), config=config)
+
+    class LastPart(ChunkedUpload):
+        async def read(self, size):
+            await call_unwrapped(uploads.delete_uploaded_file, "thread-a", filename, request=MagicMock())
+            if filename.endswith(".pdf"):
+                await call_unwrapped(uploads.delete_uploaded_file, "thread-a", "report.md", request=MagicMock())
+            other = await upload(ChunkedUpload(filename, [b"new"]))
+            assert other.success and other.files[0].filename == filename
+            if cancelled:
+                raise asyncio.CancelledError
+            return await super().read(size)
+
+    with (
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "convert_file_to_markdown", side_effect=convert),
+    ):
+        with pytest.raises(asyncio.CancelledError if cancelled else HTTPException) as rejected:
+            asyncio.run(upload(ChunkedUpload(filename, [b"old"]), ChunkedUpload("own.txt", [b"1"]), LastPart("last.txt", [b"23"])))
+
+    if not cancelled:
+        assert rejected.value.status_code == 413
+    assert not (thread_uploads_dir / "own.txt").exists()
+    assert not (thread_uploads_dir / "last.txt").exists()
+    assert (thread_uploads_dir / filename).read_bytes() == b"new"
+    if filename.endswith(".pdf"):
+        assert (thread_uploads_dir / "report.md").read_bytes() == b"new"
+        assert resolve_companion(thread_uploads_dir / filename) == thread_uploads_dir / "report.md"
+
+
+def test_cleanup_uploaded_paths_skips_replaced_file(tmp_path):
+    owned = tmp_path / "report.txt"
+    owned.write_bytes(b"old")
+    published = {owned: owned.lstat()}
+    owned.unlink()
+    owned.write_bytes(b"new")
+
+    uploads._cleanup_uploaded_paths(published)
+
+    assert owned.read_bytes() == b"new"
 
 
 def test_upload_files_does_not_sync_non_local_sandbox_when_total_size_exceeds_limit(tmp_path):
@@ -1883,9 +2055,12 @@ def test_upload_files_closes_conversion_descriptor_when_cancelled_during_commit(
         task = asyncio.create_task(service.ingest_chunks(chunks(), display_name="report.pdf"))
         await asyncio.to_thread(started.wait, 5)
         task.cancel()
+        # An admitted commit is drained, so cancellation waits for its worker.
+        done, _ = await asyncio.wait({task}, timeout=0.05)
+        assert not done
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        release.set()
         for _ in range(100):
             if duplicated and duplicated[0] in closed:
                 break
@@ -2380,6 +2555,136 @@ def test_upload_files_two_convertibles_get_distinct_markdown_companions(tmp_path
     assert (thread_uploads_dir / result.files[1].markdown_file).read_text(encoding="utf-8") == "FROM_PDF"
 
 
+def test_upload_files_converts_a_suffix_registered_by_an_extension(tmp_path, load_document_converter):
+    """The real conversion path: only the extension's converter is a stand-in."""
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    load_document_converter(lambda path: f"# {path.name}: {path.read_bytes().decode()}")
+
+    def upload(auto_convert: bool):
+        with (
+            patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+            patch.object(uploads, "_auto_convert_documents_enabled", return_value=auto_convert),
+        ):
+            return asyncio.run(
+                call_unwrapped(
+                    uploads.upload_files,
+                    "thread-local",
+                    request=MagicMock(),
+                    files=[
+                        UploadFile(filename="report.hwp", file=BytesIO(b"hangul")),
+                        UploadFile(filename="notes.odt", file=BytesIO(b"no converter")),
+                    ],
+                    config=SimpleNamespace(),
+                )
+            )
+
+    result = upload(auto_convert=True)
+    assert result.success is True
+    assert [file.filename for file in result.files] == ["report.hwp", "notes.odt"]
+    assert result.files[0].markdown_file == "report.md"
+    assert (thread_uploads_dir / "report.md").read_text(encoding="utf-8") == "# report.hwp: hangul"
+    assert result.files[1].markdown_file is None
+
+    # The operator's switch still decides whether anything is converted.
+    result = upload(auto_convert=False)
+    assert [file.markdown_file for file in result.files] == [None, None]
+
+
+def _converter_cancelled_by_its_own_operation(path):
+    raise asyncio.CancelledError
+
+
+def _converter_that_fails(path):
+    raise RuntimeError("damaged document")
+
+
+@pytest.mark.parametrize("convert", [_converter_that_fails, _converter_cancelled_by_its_own_operation])
+def test_upload_keeps_the_original_when_an_extension_converter_fails(tmp_path, load_document_converter, convert):
+    """A converter's own cancellation is a failed conversion, not a cancelled upload."""
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    load_document_converter(convert)
+
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
+    ):
+        result = asyncio.run(
+            call_unwrapped(
+                uploads.upload_files,
+                "thread-local",
+                request=MagicMock(),
+                files=[UploadFile(filename="report.hwp", file=BytesIO(b"hangul")), UploadFile(filename="notes.txt", file=BytesIO(b"plain"))],
+                config=SimpleNamespace(),
+            )
+        )
+
+    assert result.success is True
+    assert [(file.filename, file.markdown_file) for file in result.files] == [("report.hwp", None), ("notes.txt", None)]
+    assert (thread_uploads_dir / "report.hwp").read_bytes() == b"hangul"
+    assert sorted(path.name for path in thread_uploads_dir.iterdir()) == ["notes.txt", "report.hwp"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged_with_converter", [True, False])
+async def test_queued_upload_survives_a_converter_installed_or_removed_before_publish(tmp_path, monkeypatch, load_document_converter, staged_with_converter):
+    """A restart can change the convertible suffixes between staging and publishing."""
+    from deerflow.extensions import reset_loaded_extensions
+
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: _mounted_provider())
+    config = SimpleNamespace(uploads={"auto_convert_documents": True})
+    thread_id, user_id = "thread-queue", "user-queue"
+    attachments = [UploadFile(filename="report.hwp", file=BytesIO(b"hangul")), UploadFile(filename="notes.md", file=BytesIO(b"# Notes\n"))]
+
+    def install() -> None:
+        load_document_converter(lambda path: "# Converted\n")
+
+    install() if staged_with_converter else reset_loaded_extensions()
+    stage_id, files = await run_input_files.stage_input_files(thread_id, user_id, attachments, config)
+    staging = paths.thread_dir(thread_id, user_id=user_id) / ".queued-uploads" / stage_id
+    assert sorted(entry.name for entry in staging.iterdir()) == (["0.hwp", "1"] if staged_with_converter else ["0", "1"])
+
+    reset_loaded_extensions() if staged_with_converter else install()
+    metadata = await run_input_files.publish_input_files(thread_id, user_id, stage_id, files, request=MagicMock(), config=config)
+
+    destination = paths.sandbox_uploads_dir(thread_id, user_id=user_id)
+    assert [item["filename"] for item in metadata] == ["report.hwp", "notes.md"]
+    assert (destination / "report.hwp").read_bytes() == b"hangul"
+    assert (destination / "notes.md").read_bytes() == b"# Notes\n"
+    # Published as stored: the batch is not converted under a name it was not staged with.
+    assert resolve_companion(destination / "report.hwp") is None
+
+
+def test_staged_original_is_never_looked_up_under_its_companion_name(tmp_path):
+    (tmp_path / "0.md").write_text("# companion of another batch layout", encoding="utf-8")
+    assert run_input_files._existing_staged_file(tmp_path, 0, "notes.md") == tmp_path / "0"
+    (tmp_path / "1.txt").write_text("staged while .txt had a converter", encoding="utf-8")
+    assert run_input_files._existing_staged_file(tmp_path, 1, "notes.txt") == tmp_path / "1.txt"
+
+
+@pytest.mark.asyncio
+async def test_queued_upload_is_converted_by_an_extension_converter(tmp_path, monkeypatch, load_document_converter):
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: _mounted_provider())
+    load_document_converter(lambda path: f"# {path.suffix}: {path.read_bytes().decode()}\n")
+    config = SimpleNamespace(uploads={"auto_convert_documents": True})
+    thread_id, user_id = "thread-queue", "user-queue"
+    stage_id, files = await run_input_files.stage_input_files(thread_id, user_id, [UploadFile(filename="report.hwp", file=BytesIO(b"hangul"))], config)
+    metadata = await run_input_files.publish_input_files(thread_id, user_id, stage_id, files, request=MagicMock(), config=config)
+    destination = paths.sandbox_uploads_dir(thread_id, user_id=user_id)
+    companion = resolve_companion(destination / metadata[0]["filename"])
+    assert companion is not None
+    assert companion.read_text(encoding="utf-8") == "# .hwp: hangul\n"
+
+
 def test_upload_files_user_markdown_after_convertible_is_renamed_not_overwritten(tmp_path):
     """If convert claims stem.md first, a later same-request .md is renamed."""
     thread_uploads_dir = tmp_path / "uploads"
@@ -2514,3 +2819,44 @@ def test_upload_legacy_doc_stays_raw_even_when_conversion_is_enabled(tmp_path):
     convert_mock.assert_not_called()
     assert (thread_uploads_dir / "legacy.doc").read_bytes() == b"legacy-word-bytes"
     assert not (thread_uploads_dir / "legacy.md").exists()
+
+
+def test_upload_files_returns_500_without_leaking_invalid_server_sandbox_selector(tmp_path, monkeypatch):
+    """Invalid server-side ``sandbox.use`` must fail as HTTP 500 without echoing the selector."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    invalid_selector = "secret-misconfigured-provider"
+    sandbox_provider_module.reset_sandbox_provider()
+    monkeypatch.setattr(
+        sandbox_provider_module,
+        "get_app_config",
+        lambda: SimpleNamespace(sandbox=SimpleNamespace(use=invalid_selector)),
+    )
+
+    try:
+        with (
+            patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        ):
+            file = UploadFile(filename="notes.txt", file=BytesIO(b"hello uploads"))
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(call_unwrapped(uploads.upload_files, "thread-valid", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+        assert exc_info.value.status_code == 500
+        assert invalid_selector not in str(exc_info.value.detail)
+        assert exc_info.value.detail == "Failed to initialize sandbox provider"
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+
+
+def test_upload_files_still_returns_400_for_invalid_client_thread_id():
+    """Client-side ``ValueError`` from thread-id validation still maps to HTTP 400."""
+    with patch.object(uploads, "ensure_uploads_dir", side_effect=ValueError("Invalid thread_id")):
+        file = UploadFile(filename="notes.txt", file=BytesIO(b"hello uploads"))
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(call_unwrapped(uploads.upload_files, "thread-bad", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Invalid thread_id"

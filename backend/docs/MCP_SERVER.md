@@ -14,6 +14,22 @@ DeerFlow supports configurable MCP servers and skills to extend its capabilities
 3. Configure each server’s command, arguments, and environment variables as needed.
 4. Restart the application to load and register MCP tools.
 
+### Static headers for HTTP and SSE servers
+
+In `extensions_config.json`, an environment variable reference must occupy the
+entire header value. DeerFlow sends `"Bearer $MCP_DISCOVERY_TOKEN"` literally,
+which can cause a `401` during tool discovery.
+
+For bearer authentication, put the full header value in the backend environment.
+In `.env`, quote the value so shell scripts preserve the space after `Bearer`.
+
+```dotenv
+MCP_DISCOVERY_AUTHORIZATION="Bearer <discovery-token>"
+```
+
+Use `"Authorization": "$MCP_DISCOVERY_AUTHORIZATION"` in the server's `headers`
+and restart DeerFlow. Use a separate variable for each distinct credential.
+
 ## Image results and model capabilities
 
 For a model configured with `supports_vision: false`, image blocks returned by
@@ -93,6 +109,84 @@ reference), discovery inherits the Gateway's working directory and pooled calls
 use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
+
+## Execution identity for per-user tools
+
+An embedded client without a caller still stores files under `default`.
+Its lead agent and direct Tasks skip personal tools and user-mapped stdio
+discovery. Ordinary HTTP/SSE calls with `user_auth` follow the existing
+`on_missing` policy for anonymous callers. They deny the call by default or
+forward static headers when the operator selects `passthrough`. An explicit
+`user_id="default"` selects that user's mapping as usual. Static servers still
+work without a caller. The embedded client can reuse a compiled graph for
+the same caller. Switching callers or enabling per-user authentication on
+a selected server in the configuration file requires a fresh graph.
+Anonymous turns also use a separate static stdio session from the named
+`default` user, even on the same thread. Hosts still need to isolate
+thread history and storage when serving unrelated callers.
+
+Durable `batch_task` workers also keep anonymous execution separate from
+the storage bucket. Anonymous items can use shared tools, skip personal
+and user-mapped stdio discovery, and retain an anonymous caller for file
+checks. A named batch can use the polling graph's personal catalog when
+the graph identity matches the execution owner. Otherwise the worker
+uses its usual graphless catalog selection. The graph's callbacks and
+authentication proof never accompany the selector.
+A retry cannot switch between anonymous and named `default`. Automatic
+follow-up and workers that require account verification need a named owner.
+Older batches retain their recorded owner. Drain pending work and upgrade
+all workers together before submitting anonymous batches.
+
+An omitted caller can inherit the current request identity. An explicit
+`user_id=None` in run context keeps the turn anonymous even on a reused
+worker. Authenticated Agent Server identity still takes precedence.
+Model selection (`model:use`), tool filtering, tool calls and sandbox checks pass
+`None` to authorization providers for anonymous callers, including when a
+direct Task selects a model.
+If your policy relied on the storage fallback, review its anonymous rules.
+Pass `user_id="default"` only for the named user.
+Plugin model tools require a named caller because their handlers receive
+a user principal. ACP workspaces use the same storage bucket as the sandbox
+in both standalone and embedded graphs. The run context's thread takes
+precedence over checkpoint coordinates. Invalid graph workspace IDs stop
+the call before process launch.
+
+The SDK captures the caller and
+host authentication when the stream first advances. Knowledge providers
+receive a verified identity only if it matches that turn's non-anonymous
+caller. Resuming or closing the stream under another request cannot change
+that proof. Each step restores the host's context before returning control.
+An agent credential grant also requires its own execution owner, even if
+an anonymous turn shares the same storage bucket.
+
+The embedded client discovers only the caller's enabled personal connections
+selected by the agent's `mcp_plugins`. Omitting the list includes all eligible
+connections. An empty list skips personal discovery. Explicit installation IDs
+must be unique across deployment and personal entries, including disabled ones.
+A deployment server takes precedence over a personal server with the same runtime name.
+
+Before reusing a graph, the client rechecks explicit installation IDs even
+for anonymous callers. During personal discovery, it checks the selection
+again against the latest personal configuration. Editing an excluded
+connection leaves discovery and reuse unaffected unless it changes the
+selection. A duplicate discovered on the second read also removes an
+ambiguous deployment tool from that turn. The client pairs deployment
+tools with their published configuration and refreshes a cached graph when
+a selected deployment endpoint changes, even under the same name.
+If a selected deployment server fails discovery, the client can still use
+healthy tools immediately. Later turns retry only selected missing servers.
+Readers share a retry and recheck installation IDs after waiting. If an edit
+interrupts discovery, only tools with matching configurations and session
+bindings remain available for that turn. An unselected failure
+does not prevent graph reuse. Selected personal connection changes and
+retries after incomplete discovery take effect on the next turn. A successful empty tool
+list and a connection omitted by policy both allow reuse. For privileged
+connections the client checks current access before reuse and rebuilds
+when the authorized catalog changes. Tool calls still check access.
+
+For standalone graphs, pass the caller in the run context. The legacy
+`configurable.user_id` field alone selects storage during graph assembly
+and does not supply an MCP caller or authorization principal.
 
 ## Per-user stdio credentials
 
@@ -492,6 +586,19 @@ the task alive and recognize its ID after DeerFlow reconnects. Status and cancel
 must therefore persist its own tasks; multi-instance deployments should
 normally use an independently running HTTP/SSE service.
 
+For deployment servers, DeerFlow saves a destination fingerprint with each
+task. HTTP and SSE use the transport and exact URL. Stdio uses the configured
+command, arguments, working directory and environment, before adding the
+thread workspace. Changing an HTTP credential or a timeout alone preserves
+the binding. Keep the same remote task namespace behind that destination.
+DeerFlow cannot detect a different backend or tenant behind an unchanged URL.
+
+If the destination changes or cannot be verified, polling and cancellation
+mark the local task as failed without contacting the replacement. The original
+remote job may still be running. Before upgrading, finish or cancel outstanding
+deployment tasks created without a destination fingerprint. Personal server
+names and agent credential references already bind their destinations.
+
 A task-enabled server that fails or times out during tool discovery is skipped
 like any other MCP server: its submit tool is absent, other servers keep their
 tools, and the server returns on the next MCP tool reload. After the server
@@ -499,11 +606,14 @@ recovers, an administrator can force that reload with the cache-reset endpoint
 (`POST /api/mcp/cache/reset`, described above) instead of editing the config or
 restarting the Gateway; a config change or restart also reloads it. A server
 that answers discovery without one of its configured raw tools is a
-configuration error instead: no MCP tools load until the names match.
+configuration error. This blocks initial discovery. During a selective
+retry, the embedded client keeps the previously available tools.
 
 For deployment-level HTTP/SSE servers with `task_toolsets`, discovery, ordinary
 tool calls, and background submit/status/cancel calls share the cached access
-token, rotated refresh token, and refresh lock for one Gateway process lifetime.
+token, rotated refresh token, and loop-independent refresh-completion signal for
+one Gateway process lifetime. A thread lock protects only short state transitions;
+callers waiting for refresh completion suspend on their own event loops.
 Tool-cache resets and rediscovery keep that state. Token rotation does not
 modify the parsed configuration or trigger the startup-snapshot drift guard;
 real operator configuration changes still require a restart.
@@ -522,16 +632,48 @@ instead of retrying forever; if the user had requested cancellation, it also
 ends as `failed` because the remote task can no longer be reached. Restoring
 the same definition does not revive an already terminal task.
 
-When `user_auth` is enabled on an HTTP/SSE server, background status and
-cancellation calls use the persisted task owner's configured credential,
-including after a Gateway restart.
+On a static stdio server, ordinary calls and durable submit, status and
+cancel calls reuse the same live session for the same caller, thread
+incarnation and event loop. New tasks record whether the caller was anonymous
+so a worker can select the correct session even when the storage owner is
+`default`. Older records keep their stored owner. A restart or another event
+loop opens a new session, so the server must still persist its task handles.
+Remote task IDs must be unique per server and storage owner across sessions
+and threads. This includes anonymous and named `default` calls that share a
+storage bucket. DeerFlow rejects a duplicate ID without cancelling the
+original task.
+If the server starts requiring owner credentials, outstanding anonymous tasks
+fail without using the named user's credentials. Check anonymous task status
+with `list_background_tasks` in an anonymous turn. Listing and cancellation
+separate anonymous and named tasks even on the same thread. The Gateway
+requires an owner to launch a notification run, so it marks anonymous
+notifications as `dead_letter` and leaves the task result intact.
+Upgrade all workers together before accepting anonymous tasks.
+Existing named-only repositories keep their list and cancel signatures,
+including for the named `default` account. To accept anonymous work, custom
+repositories must declare an `anonymous` keyword on both `list_by_thread`
+and `request_cancel` and filter by it before pagination or cancellation.
+Wrappers can preserve the signature with `functools.wraps`. The service
+rejects unsupported anonymous work before contacting the remote server.
+The built-in SQL repository supports both caller types.
+
+When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
+task requires an identified caller, even with `on_missing: "passthrough"`.
+DeerFlow rejects anonymous submissions before contacting the remote tool.
+Submission uses the execution owner's mapping even when a different host
+user invokes the tool with an explicit runtime. Background status and
+cancellation use that same owner's configured credential, including after
+a Gateway restart. Driving a worker from another request does not transfer
+that request's authentication.
 Only the user ID is carried from the task record; no request credential is stored.
 An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task
 credentials and are unavailable to later background polls; use configured
 authentication for a task toolset. `headers_from_context` follows the same
-rule: submit is awaited inside the Agent run and carries the mapped headers,
-while status and cancel polls skip them and authenticate with the server's
+rule. Submit uses the explicit tool runtime's request headers, even if a
+different run invokes the tool. A missing key follows `on_missing` without
+borrowing a value from the outer run. Status and cancel polls skip those
+headers and authenticate with the server's
 static/OAuth credentials or the owner's configured `user_auth` credential — so
 `headers_from_context.on_missing: "deny"` guards the submit but not
 those polls. Declaring both on one server logs a warning at startup.
@@ -593,14 +735,21 @@ token and refresh token in the `mcp_oauth_tokens` table (migration
 - Gateway replicas share one chain. Before refreshing, a replica re-reads the
   row and uses a peer's still-valid access token. Otherwise it claims the
   refresh with a 30-second lease, so only one replica calls the token endpoint
-  and the others wait for its result. The holder renews the lease while the
-  token request runs (HTTP timeouts bound each read, not the whole response)
-  and abandons a request after 120 seconds. No row lock is held during the
-  token request.
-- If the new tokens cannot be stored (the database is briefly unavailable),
-  the process keeps using them, retries storing them every few seconds, and
-  stores them before its next refresh, so nobody falls back to the refresh
-  token it already consumed.
+  and the others wait for its result. The holder renews the lease through
+  the token request and the database write. The request has a 120-second
+  limit and holds no row lock.
+- Cancelling a run that owns the refresh lets the Gateway finish the request
+  and save any rotated tokens before the run exits. The cancelled run never
+  calls the tool. Runs waiting for that refresh can cancel immediately.
+  If cancellation arrives while acquiring the lease, DeerFlow releases
+  any newly acquired lease without starting a token request.
+- If the database fails to save the new tokens, the Gateway retries the write
+  once under the same lease. It never repeats the token request for this retry.
+  Each write, lease renewal and release caps PostgreSQL statement time or
+  SQLite lock waits at two seconds, respecting shorter database limits.
+- If both writes fail, the current token manager keeps the new tokens and
+  retries on later calls. If that manager is discarded before it can save
+  them, a later discovery may still need a new refresh token.
 - A stored access token is reused only by processes that request it the same
   way (`extra_token_params` such as `resource`, and the response-field
   settings). After such a change the next request refreshes from the stored
@@ -624,9 +773,15 @@ token and refresh token in the `mcp_oauth_tokens` table (migration
   another instance stored, the error also says that every instance needs the
   same `DEER_FLOW_CREDENTIALS_KEY`.
 - `client_credentials` tokens are not stored; each process requests its own.
-- Tokens stay in process memory, as before, with `database.backend: memory`,
-  in the embedded `DeerFlowClient` (no Gateway), or when the credentials key
-  cannot be loaded. If the database cannot be read or written, the refresh
+- Without a token store (`database.backend: memory` or an embedded
+  `DeerFlowClient`), discovery reuses in-memory rotations for the same owner,
+  server and connection settings. Cancellation skips a queued refresh
+  and lets an in-flight one finish within the 120-second request limit.
+  The session pool retains the 128 most recent connections alongside those
+  still in use. Eviction, a pool reset or a restart can require a new seed.
+- If the credentials key cannot be loaded, only callers sharing the same
+  token manager state can reuse an in-memory rotation.
+  If the database cannot be read or written, the refresh
   fails instead of consuming a refresh token that nothing records; a still-valid
   access token keeps working.
 - A declared multi-instance deployment (`deployment.multi_instance: true`) with
@@ -650,14 +805,15 @@ Enable enforcement on the deployment server in `extensions_config.json`:
     "ticketing": {
       "type": "http",
       "url": "https://ticketing.example/mcp",
-      "headers": {"Authorization": "Bearer $MCP_DISCOVERY_TOKEN"},
+      "headers": {"Authorization": "$MCP_DISCOVERY_AUTHORIZATION"},
       "agent_auth": true
     }
   }
 }
 ```
 
-Tool discovery still uses the server's static headers or server-level OAuth.
+Tool discovery still uses the server's
+[static headers](#static-headers-for-http-and-sse-servers) or server-level OAuth.
 Use a discovery credential limited to listing tools. Calls to a protected
 server always require an agent grant; there is no passthrough to discovery
 credentials. Default Lead, bootstrap runs and owners without a matching grant
@@ -844,7 +1000,7 @@ Each entry maps an HTTP header name to a key of the run request's
          "enabled": true,
          "type": "http",
          "url": "https://mcp.example.com/mcp",
-         "headers": { "Authorization": "Bearer $MCP_DISCOVERY_TOKEN" },
+         "headers": { "Authorization": "$MCP_DISCOVERY_AUTHORIZATION" },
          "headers_from_context": {
             "enabled": true,
             "headers": {
@@ -877,8 +1033,9 @@ The caller supplies the values on each run request:
   returned unmasked by `GET /api/mcp/config`. The values travel out-of-band with
   each run and are stripped from persisted run configuration, API responses, and
   trace payloads.
-- The server's static `headers` are used for startup tool discovery. A mapped
-  header replaces the static one for that tool call, as shown above for
+- Startup tool discovery uses the server's
+  [static headers](#static-headers-for-http-and-sse-servers). A mapped header
+  replaces the static one for that tool call, as shown above for
   `Authorization`. Header names are matched case-insensitively, so a mapped
   `Authorization` still replaces a static `authorization` instead of putting a
   second copy of the field on the wire. Mapping one header under two spellings
@@ -969,7 +1126,18 @@ node injects the runtime into any tool parameter named `runtime`, which is how
 both the pooled stdio wrapper and `langchain-mcp-adapters`' HTTP/SSE tool
 receive it. When the call originates outside a tool node, fall back to
 `langgraph.runtime.get_runtime()` (see
-`deerflow/mcp/context_headers.py::_current_runtime`).
+`deerflow/mcp/context_headers.py::_current_runtime`). Durable status and cancel
+calls run outside the polling graph. Both runtime sources are absent there,
+so handle the missing runtime explicitly. The ordinary task driver supplies
+the stored owner for implicit user and storage lookups, including for static
+connections. Anonymous tasks use the default storage bucket without a named
+user. Inline submission still has access to the submitting run.
+
+Custom callers for the ordinary task driver can declare an optional
+`submit_runtime` keyword parameter to receive the live runtime on submission.
+A wrapper that accepts only `**kwargs` may forward to an older caller, so
+the driver requires the explicit parameter or a signature preserved with
+`functools.wraps`. The driver never retries a submission on a signature error.
 
 Supply the credential on each run request through `config.context.secrets`:
 
@@ -1067,6 +1235,10 @@ cache keyed by server name. Entries contain the tools, server configuration
 snapshot, normalized interceptor chain, and any pooled stdio session binding.
 Browser-authorized tools are discovered for the signed-in user within each run.
 
+- **Concurrency.** Each server starts tool discovery as soon as its own initial
+  OAuth lookup finishes. Servers without OAuth can start immediately. The
+  cache waits for the discovery batch to finish and publishes successful
+  results in configuration order, regardless of which server responded first.
 - **Reuse.** On every (re)initialization, a server's cached tools are reused only
   when its configuration snapshot and global interceptor chain are unchanged
   *and* it still owns the process's current binding. The chain is checked against

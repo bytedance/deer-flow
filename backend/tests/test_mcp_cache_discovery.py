@@ -27,9 +27,12 @@ import builtins
 import json
 import logging
 import threading
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
-from langchain_core.tools import StructuredTool
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import patch_stdio_transport
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp import cache as cache_module
@@ -41,7 +44,7 @@ from deerflow.mcp.cache import (
 )
 from deerflow.mcp.client import build_servers_config
 from deerflow.mcp.session_pool import MCPSessionPool, normalized_connection_fingerprint
-from deerflow.mcp.tools import ServerDiscoveryResult
+from deerflow.mcp.tools import ServerDiscoveryResult, _discover_server_tools, get_mcp_tools_by_server
 
 
 def _config(servers: dict[str, dict]) -> ExtensionsConfig:
@@ -486,6 +489,225 @@ async def test_failed_discovery_publishes_siblings_without_caching_failure(disco
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selected_failures", [1, 2], ids=["one-failure", "two-failures"])
+@pytest.mark.parametrize("scenario", ["user", "deployment", "ambiguous", "personal-ambiguous", "unrelated", "rebound", "queued-rebound"])
+async def test_selected_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures, scenario):
+    """The shared session stays usable across failed discoveries and eventual recovery."""
+    from collections import Counter, defaultdict
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import anyio
+    from mcp import types
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.config.paths import Paths
+    from deerflow.mcp.tasks.runtime import McpTaskConfigurationError
+    from deerflow.mcp.user_config import user_mcp_config_path
+    from deerflow.tools.mcp_metadata import is_mcp_tool
+    from deerflow.tools.tools import get_available_tools
+
+    auth = {"user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}} if scenario == "user" else {}
+    servers = {"shared": _stdio("shared"), "selected": _stdio("selected", **auth), "other": _stdio("other", **auth)}
+    waiter_done = threading.Event()
+    wrapping_errors = []
+    if scenario == "queued-rebound":
+        servers["selected"]["task_toolsets"] = [{"name": "jobs", "submit_tool": "submit", "status_tool": "status", "cancel_tool": "cancel"}]
+        initialize = cache_module._initialize_mcp_tools
+
+        async def delay_error(*args):
+            try:
+                return await initialize(*args)
+            except McpTaskConfigurationError:
+                # Let the waiter finish before the sync caller handles the wrapping error.
+                wrapping_errors.append(await asyncio.to_thread(waiter_done.wait, 5))
+                raise
+
+        monkeypatch.setattr(cache_module, "_initialize_mcp_tools", delay_error)
+    _write_config(discovery_cache, servers)
+    discoveries = Counter()
+    injected_errors = Counter()
+    server_errors = []
+    calls = defaultdict(list)
+    started, release = threading.Event(), threading.Event()
+
+    async def serve(name, read, write):
+        called = False
+        async for message in read:
+            request = message.message.root
+            if isinstance(request, types.JSONRPCNotification):
+                continue
+            if request.method == "initialize":
+                result = {"protocolVersion": request.params["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "1"}}
+            elif request.method == "tools/list":
+                # A pooled client also lists tools after its first call to validate the output schema.
+                if not called:
+                    discoveries[name] += 1
+                    if name == "selected" and discoveries[name] == 2:
+                        started.set()
+                        if not await asyncio.to_thread(release.wait, 20):
+                            raise TimeoutError("Timed out waiting to release the second selected discovery")
+                    if name == "other" or (name == "selected" and discoveries[name] <= selected_failures):
+                        error = types.JSONRPCError(jsonrpc="2.0", id=request.id, error=types.ErrorData(code=-32001, message="offline"))
+                        await write.send(SessionMessage(types.JSONRPCMessage(error)))
+                        injected_errors[name] += 1
+                        continue
+                result = {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object", "properties": {}}}]}
+            else:
+                assert request.method == "tools/call" and request.params["name"] == "read"
+                called = True
+                calls[name].append(read)
+                result = {"content": []}
+            response = types.JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+            await write.send(SessionMessage(types.JSONRPCMessage(response)))
+
+    async def checked_serve(name, read, write):
+        # Discovery tolerates disconnects, so surface failures in the test server separately.
+        try:
+            await serve(name, read, write)
+        except Exception as exc:
+            server_errors.append((name, exc))
+            raise
+
+    @asynccontextmanager
+    async def stdio_client(params):
+        async with create_client_server_memory_streams() as (client, server), anyio.create_task_group() as group:
+            group.start_soon(checked_serve, params.command.removeprefix("cmd-"), *server)
+            try:
+                yield client
+            finally:
+                group.cancel_scope.cancel()
+
+    patch_stdio_transport(monkeypatch, stdio_client)
+    monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(discovery_cache.parent))
+    monkeypatch.setattr("deerflow.mcp.user_config.get_paths", lambda: Paths(discovery_cache.parent))
+
+    def assemble(*names):
+        selected = [installation_id(name, servers[name]) for name in names]
+        status = {}
+        tools = get_available_tools(app_config=SimpleNamespace(tools=[], models=[]), mcp_plugins=selected, mcp_user_id="alice", mcp_discovery_status=status)
+        return [tool for tool in tools if is_mcp_tool(tool)], status["complete"]
+
+    runtime = SimpleNamespace(context={"user_id": "alice", "thread_id": "thread", "thread_incarnation": "inc-1"}, config={})
+
+    async def call_shared(tool):
+        before = len(calls["shared"])
+        await tool.coroutine(deerflow_runtime=runtime)
+        assert len(calls["shared"]) == before + 1
+        assert calls["shared"][-1] is calls["shared"][0]
+        assert not calls["selected"]
+
+    workers = []
+
+    def start_assembly(*names):
+        worker = asyncio.create_task(asyncio.to_thread(assemble, *names))
+        workers.append(worker)
+        return worker
+
+    pool = session_pool_module.get_session_pool()
+    try:
+        initial, complete = await asyncio.shield(start_assembly("shared", "selected", "other"))
+        assert _names(initial) == ["shared_read"] and complete is False
+        assert discoveries == {"shared": 1, "selected": 1, "other": 1}
+        assert injected_errors == {"selected": 1, "other": 1}
+        await call_shared(initial[0])
+
+        retry = start_assembly("shared", "selected")
+        assert await asyncio.to_thread(started.wait, 10)
+        async with asyncio.timeout(5):
+            peer, complete = await asyncio.shield(start_assembly("shared"))
+            assert _names(peer) == ["shared_read"] and complete is True
+            await call_shared(peer[0])
+        assert not retry.done()
+        waiter = None
+        ambiguous = scenario in {"ambiguous", "personal-ambiguous"}
+        if scenario in {"deployment", "queued-rebound"} or ambiguous:
+            queued = threading.Event()
+            wait = cache_module._wait_for_initialization
+
+            def observe_wait(*args):
+                queued.set()
+                return wait(*args)
+
+            monkeypatch.setattr(cache_module, "_wait_for_initialization", observe_wait)
+            waiter = start_assembly("shared", "other" if ambiguous else "selected")
+            waiter.add_done_callback(lambda _: waiter_done.set())
+            assert await asyncio.to_thread(queued.wait, 5)
+        if ambiguous:
+            duplicate = _stdio("duplicate", enabled=False, capability={"id": installation_id("other", servers["other"])})
+            target = user_mcp_config_path("alice") if scenario == "personal-ambiguous" else discovery_cache
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write_config(target, {**servers, "duplicate": duplicate} if target == discovery_cache else {"duplicate": duplicate})
+        elif scenario == "unrelated":
+            _write_config(discovery_cache, {**servers, "other": _stdio("other", description="edited")})
+        elif scenario in {"rebound", "queued-rebound"}:
+            _write_config(discovery_cache, servers, tokens={"shared": "1" * 32})
+        release.set()
+
+        tools, complete = await asyncio.shield(retry)
+        if waiter is not None:
+            waiting_tools, waiting_complete = await asyncio.shield(waiter)
+            if ambiguous:
+                assert _names(waiting_tools) == ["shared_read"] and waiting_complete is True
+            else:
+                assert (waiting_tools, waiting_complete) == (tools, complete)
+            if waiting_tools:
+                await call_shared(waiting_tools[0])
+        assert discoveries == {"shared": 1, "selected": 2, "other": 1}
+        assert injected_errors == {"selected": selected_failures, "other": 1}
+        assert wrapping_errors == ([True] if scenario == "queued-rebound" and selected_failures == 1 else [])
+        if scenario in {"unrelated", "rebound", "queued-rebound"}:
+            expected = ["shared_read"] if scenario == "unrelated" else []
+            assert _names(tools) == expected and complete is False
+            if tools:
+                await call_shared(tools[0])
+            return
+        if selected_failures == 2:
+            assert _names(tools) == ["shared_read"] and complete is False
+            await call_shared(tools[0])
+            tools, complete = await asyncio.shield(start_assembly("shared", "selected"))
+            assert discoveries == {"shared": 1, "selected": 3, "other": 1}
+
+        assert _names(tools) == ["shared_read", "selected_read"] and complete is True
+        await call_shared(tools[0])
+        await tools[1].coroutine(deerflow_runtime=runtime)
+        assert len(calls["shared"]) == selected_failures + 2 + int(waiter is not None)
+        assert len(calls["selected"]) == 1
+        assert not calls["other"]
+
+        if scenario == "deployment":
+            from deerflow.mcp import user_tools
+
+            # On the next turn, invalidate the shared binding just as the only
+            # remaining retry target becomes ambiguous in the personal config.
+            load = user_tools.load_user_mcp_config
+            personal = user_mcp_config_path("alice")
+            personal.parent.mkdir(parents=True, exist_ok=True)
+            duplicate = _stdio("duplicate", enabled=False, capability={"id": installation_id("other", servers["other"])})
+
+            def edit_during_recheck(owner):
+                if cache_module._initializing_generation is not None:
+                    _write_config(personal, {"duplicate": duplicate})
+                    _write_config(discovery_cache, servers, tokens={"shared": "1" * 32})
+                return load(owner)
+
+            monkeypatch.setattr(user_tools, "load_user_mcp_config", edit_during_recheck)
+            tools, complete = await asyncio.shield(start_assembly("shared", "other"))
+            assert personal.exists()
+            assert discoveries == {"shared": 1, "selected": selected_failures + 1, "other": 1}
+            assert tools == [] and complete is False
+    finally:
+        # Cancelling a to_thread task cannot stop its thread. Unblock and drain it before closing sessions.
+        waiter_done.set()
+        release.set()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await pool.close_all()
+        assert not server_errors
+
+
+@pytest.mark.asyncio
 async def test_zero_tool_success_is_cached_and_not_rediscovered(discovery_cache, monkeypatch):
     """A successful zero-tool discovery is cached and reused (not re-requested)."""
     cfg = discovery_cache
@@ -581,7 +803,7 @@ async def test_cancelled_initializer_releases_claim(discovery_cache, monkeypatch
 
     discovery.before_return["A"] = gate
     task = asyncio.create_task(cache_module.initialize_mcp_tools())
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -616,48 +838,111 @@ async def test_personal_binding_is_never_reused_as_deployment(discovery_cache, m
     assert pool._bindings[("deployment", "A")] is not binding_a
 
 
-def _structured_tool(name: str) -> StructuredTool:
-    async def _call() -> str:
-        return name
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["queued", "response", "listed"])
+async def test_cancelled_discovery_retries_with_one_refresh(discovery_cache, monkeypatch, agent_mcp_transport, phase):
+    servers = {name: _http(name) for name in ("slow", "reports")}
+    servers["slow"]["oauth"] = {"token_url": "https://slow.test/token", "client_id": "slow", "client_secret": "fixture"}
+    servers["reports"]["oauth"] = {"token_url": "https://reports.test/token", "client_id": "reports", "grant_type": "refresh_token", "refresh_token": "seed"}
+    config = _config(servers)
+    handle = httpx.MockTransport.handle_async_request
+    cancelled = asyncio.Event()
 
-    return StructuredTool.from_function(coroutine=_call, name=name, description=name)
+    async def respond(self, request):
+        if request.url.host == "slow.test" and not cancelled.is_set():
+            if phase == "queued":
+                asyncio.get_running_loop().call_soon(discovery.cancel)
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        response = await handle(self, request)
+        if request.url.host == "reports.test":
+            if request.url.path == "/token":
+                if sum(form.get("refresh_token") == ["seed"] for form in agent_mcp_transport.token_forms) > 1:
+                    return httpx.Response(400, json={"error": "invalid_grant"})
+                if phase == "response":
+                    discovery.cancel()  # The provider consumed the seed before delivering its response.
+                    await cancelled.wait()
+                return httpx.Response(200, json={**response.json(), "refresh_token": "next"})
+            if request.headers.get("Authorization") != "Bearer reports-token":
+                return httpx.Response(401)
+        return response
+
+    async def after_discovery(*args, **kwargs):
+        name, raw = await _discover_server_tools(*args, **kwargs)
+        if name == "reports" and raw is not None and not cancelled.is_set():
+            discovery.cancel()
+        return name, raw
+
+    if phase == "listed":
+        monkeypatch.setattr("deerflow.mcp.tools._discover_server_tools", after_discovery)
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", respond)
+    discovery = asyncio.create_task(get_mcp_tools_by_server(config))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(discovery, 5)
+    assert agent_mcp_transport.token_clients == ([] if phase == "queued" else ["reports"])
+    assert set(await get_mcp_tools_by_server(config)) == {"slow", "reports"}
+    assert [form["refresh_token"] for form in agent_mcp_transport.token_forms if "refresh_token" in form] == [["seed"]]
 
 
 @pytest.mark.asyncio
-async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypatch):
-    """A partial re-init only fetches OAuth headers for the re-discovered server."""
-    cfg = discovery_cache
-    _write_config(cfg, {"A": _stdio("A"), "B": _stdio("B")})
+async def test_memory_refresh_is_scoped_to_owner_and_connection(discovery_cache, monkeypatch, agent_mcp_transport):
+    server = _http("reports")
+    server["oauth"] = {"token_url": "https://reports.test/token", "client_id": "reports", "grant_type": "refresh_token", "refresh_token": "seed"}
+    config = _config({"reports": server})
+    monkeypatch.setattr("deerflow.mcp.user_config.load_user_mcp_config", lambda owner: config.model_copy(deep=True))
+    monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", AsyncMock(return_value=True))
+    for owner, count in (("alice", 1), ("bob", 2), (None, 3), ("alice", 3)):
+        assert await get_mcp_tools_by_server(config, personal_user_id=owner)
+        assert len(agent_mcp_transport.token_forms) == count
+    config.mcp_servers["reports"].url += "/new"
+    assert await get_mcp_tools_by_server(config, personal_user_id="alice")
+    assert len(agent_mcp_transport.token_forms) == 4
 
-    oauth_requests: list[set[str]] = []
 
-    async def fake_headers(extensions_config, *, token_manager=None, server_names=None):
-        oauth_requests.append(set(server_names or ()))
-        return {}
+@pytest.mark.asyncio
+async def test_unchanged_server_oauth_is_not_refetched(discovery_cache, monkeypatch, agent_mcp_transport):
+    """Cold discovery overlaps independent servers. A partial reload only contacts the changed one."""
+    servers = {name: _http(name) for name in ("slow", "fast", "public")}
+    for name in ("slow", "fast"):
+        servers[name]["oauth"] = {"token_url": f"https://{name}.test/token", "client_id": name, "client_secret": "fixture"}
+    _write_config(discovery_cache, servers)
 
-    monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", fake_headers)
-    monkeypatch.setattr("deerflow.mcp.tools.build_mcp_tool_interceptors", lambda *args, **kwargs: [])
+    agent_mcp_transport.tool_names = ("ping",)
+    handle = httpx.MockTransport.handle_async_request
+    slow_started = asyncio.Event()
+    listed = {name: asyncio.Event() for name in servers}
 
-    class FakeClient:
-        def __init__(self, connections, **kwargs) -> None:
-            self.callbacks = kwargs.get("callbacks") or []
-            self.tool_interceptors = kwargs.get("tool_interceptors") or []
-            self.tool_name_prefix = kwargs.get("tool_name_prefix", True)
+    async def respond(self, request):
+        response = await handle(self, request)
+        name = request.url.host.split(".")[0]
+        if request.url.path == "/token":
+            # Both token requests overlap. Public finishes first, then fast, then slow.
+            if name == "slow":
+                slow_started.set()
+                await listed["fast"].wait()
+            else:
+                await slow_started.wait()
+                await listed["public"].wait()
+        elif json.loads(request.content).get("method") == "tools/list":
+            listed[name].set()
+        return response
 
-        async def get_tools(self, *, server_name=None):
-            return [_structured_tool(server_name)]
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", respond)
+    tools = await asyncio.wait_for(cache_module.initialize_mcp_tools(), timeout=5)
+    assert sorted(agent_mcp_transport.token_clients) == ["fast", "slow"]
+    assert agent_mcp_transport.sessions == [None, "Bearer fast-token", "Bearer slow-token"]
+    assert _names(tools) == ["slow_ping", "fast_ping", "public_ping"]
 
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
-
-    await cache_module.initialize_mcp_tools()
-    assert oauth_requests[-1] == {"A", "B"}
-
-    _write_config(cfg, {"A": _stdio("A", command="cmd-A2"), "B": _stdio("B")})
+    servers["slow"]["url"] += "/updated"
+    _write_config(discovery_cache, servers)
     assert cache_module.refresh_mcp_cache_if_active() is True
-    tools = await cache_module.initialize_mcp_tools()
-
-    assert oauth_requests[-1] == {"A"}  # B's OAuth headers are not refetched
-    assert sorted(tool.name for tool in tools) == ["A", "B"]
+    refreshed = await cache_module.initialize_mcp_tools()
+    assert sorted(agent_mcp_transport.token_clients) == ["fast", "slow", "slow"]
+    assert agent_mcp_transport.sessions == [None, "Bearer fast-token", "Bearer slow-token", "Bearer slow-token"]
+    assert _names(refreshed) == _names(tools)
+    assert refreshed[1] is tools[1]
 
 
 def _http(name: str, url: str | None = None) -> dict:

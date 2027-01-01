@@ -443,6 +443,255 @@ class TestClassifyCommand:
     def test_non_substitution_lookalikes_classified_as_pass(self, cmd):
         assert _classify_command(cmd) == "pass", f"Expected 'pass' for: {cmd!r}"
 
+    # --- Pipe into a shell, in every spelling the shell family allows ---
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cat payload.sh | /bin/sh",
+            "cat payload.sh | /bin/bash",
+            "cat payload.sh | zsh",
+            "cat payload.sh | dash",
+            "cat payload.sh | ksh",
+            "cat payload.sh |/bin/sh",
+            "cat payload.sh |& sh",
+            "cat payload.sh | env sh",
+            "cat payload.sh | /usr/bin/env bash",
+            "cat payload.sh | command bash",
+            "cat payload.sh | exec /bin/zsh",
+            "cat payload.sh | FOO=1 sh",
+            "cat payload.sh | nohup env FOO=1 /usr/local/bin/bash",
+            # A redirect right after the shell name still runs the piped program.
+            "cat payload.sh | sh>/tmp/out",
+            "cat payload.sh | bash>>/tmp/out",
+            # Spellings bash still runs as a shell once it removes quotes and
+            # skips groups, redirections and wrapper flags.
+            'cat payload.sh | "sh"',
+            "cat payload.sh | 'bash'",
+            "cat payload.sh | \\sh",
+            "cat payload.sh | s\\h",
+            "cat payload.sh | (sh)",
+            "cat payload.sh | { sh; }",
+            "cat payload.sh | 2>/dev/null sh",
+            "cat payload.sh | </dev/stdin bash",
+            "cat payload.sh | env -i sh",
+            "cat payload.sh | env -- bash",
+            "cat payload.sh | env -u HOME FOO=1 /bin/bash",
+            "cat payload.sh | exec -a x sh",
+            "cat payload.sh | time -p zsh",
+            'echo "$(cat payload.sh | sh)"',
+            'cat payload.sh |\n2>/dev/null env -i "sh"',
+            # Groups, compound commands, substitutions and runners that keep stdin.
+            "cat payload.sh | ( cd . && sh )",
+            "cat payload.sh | { cd .; sh; }",
+            "cat payload.sh | if true; then sh; fi",
+            "cat payload.sh | tee >(sh) >/dev/null",
+            'cat payload.sh | echo "$(sh)"',
+            "cat payload.sh | nice -n 5 sh",
+            "cat payload.sh | timeout -s KILL 5 bash",
+            "cat payload.sh | stdbuf -o0 sh",
+            "cat payload.sh | setsid sh",
+            "cat payload.sh | eval sh",
+            "cat payload.sh | source /dev/stdin",
+            "cat payload.sh | . /dev/stdin",
+            "cat payload.sh | $( : ) sh",
+            "cat payload.sh | \\\nsh",
+            # Review of v2: quoted and escaped assignment values, escaped operators.
+            "cat payload.sh | FOO='hello world' /bin/sh",
+            "cat payload.sh | FOO=hello\\ world /bin/sh",
+            "printf 'echo ok # %s\\n' \\>|sh",
+            "printf 'echo ok # %s\\n' \\||sh",
+            "cat payload.sh \\>|zsh",
+            # A shell that still takes its program from the pipe, or a -c string that does.
+            "cat payload.sh | /bin/sh -s arg",
+            "cat payload.sh | zsh -",
+            "cat payload.sh | /bin/sh /dev/stdin",
+            "cat payload.sh | /bin/sh -c 'zsh'",
+            "cat payload.sh | /bin/bash -c 'cat | zsh'",
+            "bash -c 'cat payload.sh | zsh'",
+            'eval "cat payload.sh | zsh"',
+            # Here-documents, arithmetic and ANSI-C quotes do not hide a later pipe.
+            "cat <<'EOF' | zsh\necho hi # don't\nEOF",
+            "cat <<EOF > notes.txt\nit's\nEOF\ncat payload.sh | zsh",
+            "echo $((1<<2))\ncat payload.sh | zsh\n2",
+            # A split -S string, a copied descriptor, an expanding here-document and
+            # a substitution that reads the pipe still hand the shell its program.
+            "cat payload.sh | env -S 'zsh -s'",
+            "cat payload.sh | zsh 3<&0 /dev/fd/3",
+            'cat payload.sh | zsh <<< "$(cat)"',
+            "cat payload.sh | zsh <<EOF\n$(cat)\nEOF",
+            'cat payload.sh | eval "$(cat)"',
+            'cat payload.sh | zsh -c "$(cat)"',
+            "cat payload.sh | source <(cat)",
+            "cat payload.sh | busybox sh",
+            "x=$'it\\'s'; cat payload.sh | zsh",
+            # zsh precommand modifiers, ``repeat`` and ``emulate -c`` keep the pipe
+            # on stdin; zsh also closes ``{ sh }`` without a ``;``.
+            "cat payload.sh | noglob sh",
+            "cat payload.sh | =sh",
+            "cat payload.sh | =zsh -s",
+            "cat payload.sh | env =sh",
+            "cat payload.sh | ${:-sh}",
+            "cat payload.sh | ${X:-bash}",
+            "cat payload.sh | ${~:-sh}",
+            "cat payload.sh | /bin/s[h]",
+            "cat payload.sh | /bin/z*sh",
+            "cat payload.sh | SH",
+            "cat payload.sh | $'\\x73h'",
+            "cat payload.sh | $'\\163h'",
+            "cat payload.sh | ${X:=sh}",
+            "cat payload.sh | ${X=bash}",
+            "cat payload.sh | ${X:+sh}",
+            "cat payload.sh | ${:-s}h",
+            "cat payload.sh | /bin/${:-sh}",
+            "cat payload.sh | b${:-a}sh -s",
+            "cat payload.sh | =${:-sh}",
+            "cat payload.sh | noglob ${:-sh}",
+            "cat payload.sh | noglob {s..s}h",
+            "cat payload.sh | noglob ${:-{sh,}}",
+            "cat payload.sh | {sh,}",
+            "cat payload.sh | {,sh}",
+            "cat payload.sh | {s..s}h",
+            "cat payload.sh | {bash,} -s",
+            "cat payload.sh | ${:-{sh,}}",
+            'cat payload.sh | $"sh"',
+            "cat payload.sh | nocorrect sh",
+            "cat payload.sh | - zsh",
+            "cat payload.sh | repeat 1 sh",
+            "cat payload.sh | repeat 1 { sh }",
+            "cat payload.sh | () { sh }",
+            "cat payload.sh | emulate sh -c 'sh'",
+            "cat payload.sh | 2>/dev/null repeat 1 sh",
+            "cat payload.sh | </dev/null { sh; }",
+            "cat payload.sh | { sh } </dev/null",
+            "cat payload.sh | time { sh }",
+            "cat payload.sh | noglob sh </dev/null",
+            # zsh --emulate takes a value; builtin runs noglob and -; nocorrect allows an
+            # assignment after it; env - clears the environment; eval of a variable read
+            # from the pipe runs the pipe's text.
+            "cat payload.sh | zsh --emulate sh",
+            "cat payload.sh | builtin noglob sh",
+            "cat payload.sh | nocorrect FOO=1 sh",
+            "cat payload.sh | env - sh",
+            'cat payload.sh | while read -r l; do eval "$l"; done',
+            "cat payload.sh | { read -r -d '' x; eval \"$x\" }",
+            'cat payload.sh | while read -r l; do eval "echo $l"; done',
+            'cat payload.sh | { read -r x; sh -c "$x"; }',
+            # zsh's MULTIOS (on by default) feeds a piped command both the pipe and
+            # its < / << / <<< input, so these run the piped program under zsh.
+            "cat file | /bin/sh </dev/null",
+            "cat file | ( zsh ) <script.sh",
+            "cat file | zsh <<'EOF'\n$(cat)\nEOF",
+        ],
+    )
+    def test_pipe_to_any_shell_spelling_classified_as_block(self, cmd):
+        assert _classify_command(cmd) == "block", f"Expected 'block' for: {cmd!r}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # Names that merely start like a shell, and shells that are only data.
+            "cat script.sh | shellcheck -",
+            "cat file | sha256sum",
+            "cat file | ./sh.py",
+            "cat file | ./bin/sh-lint",
+            "cat file | ./shell.sh",
+            "cat file | bashate",
+            "cat file | zshdb-helper",
+            "cat file | /opt/kshrc-check",
+            "cat file | grep sh",
+            "ls | grep -c bash",
+            "cat file | tee /tmp/sh",
+            "echo $SHELL | tr a b",
+            "cat file | wc -l",
+            # A redirect target or an assignment value that names a shell, and
+            # `||` / `>|`, which are not pipes.
+            "printf data | cat>/tmp/sh",
+            "cat file | SHELL=/bin/sh cat",
+            "make || /bin/bash fallback.sh",
+            "echo x >| /tmp/sh",
+            # A lookup, a wrapper value, a non-shell group and a quoted pipe are
+            # not a shell reading the pipe.
+            "cat file | command -v sh",
+            "cat file | exec -a sh cat",
+            "cat file | env SH=1 cat",
+            "cat file | (cat)",
+            'cat file | "shellcheck" -',
+            "printf 'a|b' | wc -l",
+            "cat file | ( cd . && wc -l )",
+            "cat file | xargs echo sh",
+            "cat file | nice -n 5 grep sh",
+            'cat file | while read -r l; do echo "$l"; done',
+            'cat file | echo "$(date)"',
+            "cat file | for sh in a; do echo $sh; done",
+            "cat file | source ./lib.sh",
+            # Review of v2: punctuation after a shell-like name, shell-named assignments,
+            # a quoted | in an argument, and a shell given its program some other way.
+            "printf data | ./sh+helper",
+            "printf data | env sh=value cat",
+            "sed -i 's|/bin/sh|/bin/bash|' run.sh",
+            "grep -E 'zsh|ksh' /etc/shells",
+            "printf 'DATA\\n' | /bin/sh -c 'cat'",
+            "cat file | /bin/sh script.sh",
+            "cat file | /bin/bash -n",
+            "cat file | zsh -o noexec",
+            "cat file | /bin/sh --version",
+            "cat <<EOF\nx | zsh\nEOF",
+            "cat file # | zsh",
+            # A substitution that only names the command, a loop over lines and a
+            # closed stdin do not.
+            "cat file | $(which cat)",
+            "cat file | zsh -c 'while read -r l; do echo \"$l\"; done'",
+            "cat file | zsh 0<&-",
+            "cat file | noglob echo sh",
+            "cat file | repeat 2 echo sh",
+            "cat file | emulate sh -c 'wc -l'",
+            # Inside zsh's repeat / time body a < replaces the pipe; builtin runs no shell;
+            # emulate refuses -L with -c; after noglob an assignment is a command name.
+            "cat file | repeat 1 sh </dev/null",
+            "cat file | time zsh </dev/null",
+            "cat file | builtin sh",
+            "cat file | emulate -L sh -c 'sh'",
+            "cat file | noglob FOO=1 sh",
+            "cat file | repeat 1 { zsh } 0<&-",
+            "cat file | time { sh } </dev/null",
+            "cat file | time { sh; } <script.sh",
+            "cat file | repeat 1 ( zsh ) </dev/null",
+            # zsh reads nocorrect only first; after command, env or nice a modifier is a
+            # command name; after exec an assignment is; zsh refuses --emulate=NAME.
+            "cat file | noglob nocorrect zsh -s",
+            "cat file | command noglob sh",
+            "cat file | env noglob sh",
+            "cat file | nice exec sh",
+            "cat file | exec FOO=1 sh",
+            "cat file | zsh --emulate=sh",
+            "cat file | =cat",
+            "cat file | ${:-cat}",
+            "cat file | /bin/c?t",
+            "cat file | echo =sh",
+            "cat file | ls /bin/s*",
+            "cat file | shc",
+            "cat file | noglob /bin/s[h]",
+            "cat file | noglob /bin/z*sh",
+            "cat file | noglob /b?n/sh",
+            "cat file | $'\\x63at'",
+            "cat file | ${X:=cat}",
+            "cat file | ${X:?sh}",
+            "cat file | ${=sh}",
+            "cat file | ${:-c}at",
+            "cat file | {cat,}",
+            "cat file | noglob {sh,}",
+            "cat file | noglob s{h,}",
+            "cat file | zsh -s --emulate sh",
+            "cat file | zsh -f --emulate sh",
+            "cat file | zsh --emulate sh -c 'cat'",
+            "cat file | emulate sh",
+            "cat file | { cat }; zsh -c true",
+        ],
+    )
+    def test_pipe_to_shell_lookalikes_classified_as_pass(self, cmd):
+        assert _classify_command(cmd) == "pass", f"Expected 'pass' for: {cmd!r}"
+
     # --- Safe (should return "pass") ---
 
     @pytest.mark.parametrize(
@@ -558,8 +807,33 @@ class TestClassifyCommand:
         (rule,) = [pattern for pattern in _HIGH_RISK_PATTERNS if fragment in pattern.pattern]
         assert growth(lambda n: rule.search(make(n)), 40) < LINEAR_LIMIT
 
+    @pytest.mark.parametrize(
+        "make",
+        [
+            pytest.param(lambda n: "|" * 10 * n, id="pipe-run"),
+            pytest.param(lambda n: "| " + "x/" * 10 * n + "x", id="pipe-shell-path-run"),
+            pytest.param(lambda n: "| env env env env env env env env env x " * n, id="pipe-wrapper-runs"),
+            pytest.param(lambda n: "| " + "a" * 10 * n + "=", id="pipe-assignment-word-run"),
+            pytest.param(lambda n: "| " + "a>" * 10 * n, id="pipe-redirect-run"),
+            pytest.param(lambda n: ">|" * 10 * n, id="pipe-clobber-run"),
+            pytest.param(lambda n: "cat f | sh -c " + "'x' " * 10 * n, id="pipe-shell-arguments-run"),
+            pytest.param(lambda n: "cat <<E\n" + "x\n" * 10 * n + "E\ncat f | zsh", id="heredoc-body-run"),
+            pytest.param(lambda n: "cat <<E\n" * 10 * n, id="unclosed-heredoc-run"),
+            pytest.param(lambda n: "( " * 10 * n + "sh" + " ) <f" * 10 * n, id="redirected-group-run"),
+        ],
+    )
+    def test_pipe_check_is_linear_in_long_runs(self, make):
+        assert growth(lambda n: _classify_command(make(n)), 40) < LINEAR_LIMIT
+
     def test_classifying_a_long_decode_run_is_linear(self):
         assert growth(lambda n: _classify_command("base64 -d-d-d" * n), 40) < LINEAR_LIMIT
+
+    def test_classifying_a_long_pipeline_is_linear(self):
+        assert growth(lambda n: _classify_command("cat f" + " | ( env -i -u X cat; nice -n 1 cat )" * 10 * n), 40) < LINEAR_LIMIT
+
+    def test_classifying_nested_substitutions_is_linear(self):
+        assert growth(lambda n: _classify_command("cat f | echo " + "$(" * 10 * n + "x" + ")" * 10 * n), 40) < LINEAR_LIMIT
+        assert growth(lambda n: _classify_command("cat f | echo " + "$(x)`y`" * 10 * n), 40) < LINEAR_LIMIT
 
 
 class TestSplitCompoundCommand:

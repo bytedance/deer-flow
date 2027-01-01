@@ -7,6 +7,9 @@ RAGFlow supplies them. These are retrieval-time snapshots retained with the
 conversation, including sources forwarded by ordinary `task` subagents; they
 remain inspectable after reloading the conversation. An excerpt is not a live
 copy of the full document: changes in RAGFlow do not rewrite past evidence.
+When a chunk is blank or only its citation header and a truncation marker
+would fit, `knowledge_search` skips it and tries the next result. A shorter
+document title can leave room for the excerpt.
 Missing source records are shown as unavailable rather than turned into guessed
 links. Source snapshots do not add a knowledge-management page or expose the
 RAGFlow API key. Durable batch exports and standalone Markdown files do not
@@ -308,9 +311,9 @@ Mutations for one checkout are serialized through a process lock.
 Failed extension operations restore dependency files and configuration atomically with
 their original file permissions, preserving access for a Gateway that reads them through
 group permissions.
-The initial manager surface is create/remove rather than in-place upgrade: to change an
-installed source, save
-its private `plugins[].config`, remove it, reinstall the new pin, and restore that config.
+`make extension-upgrade SOURCE=...` changes the version or the source of an installed
+extension, for example from a Git commit to `deerflow-extension-acme==1.2.0` from the package
+index. It keeps the private `plugins[].config` and the enabled state.
 
 Local-directory installs are copied into
 `backend/extensions/sources/<normalized-distribution>/`; this deployable snapshot, rather

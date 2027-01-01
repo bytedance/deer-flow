@@ -73,7 +73,7 @@ async def test_audio_tool_reports_error_without_payload_in_agent_messages(transp
     # Stub only the external session and filesystem root. Discovery, wrapping,
     # pooling, graph execution, result conversion, and error handling stay real.
     monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", fake_session)
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", fake_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", fake_session)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path))
     connection = {"transport": "stdio", "command": "offline-audio-fixture"} if transport == "stdio" else {"transport": transport, "url": "https://example.com/mcp"}
     discovered = await load_mcp_tools(None, connection=connection, server_name="speech", tool_name_prefix=True)

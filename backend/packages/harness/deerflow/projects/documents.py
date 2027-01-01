@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from deerflow.config.paths import Paths
 from deerflow.uploads.manager import normalize_filename
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
-from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
+from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown, is_convertible_suffix
 from deerflow.utils.file_io import await_drained, run_file_io
 from deerflow.utils.text_detection import is_text_file_by_content
 
@@ -419,7 +419,7 @@ async def ensure_converted_markdown(repo: ProjectDocumentRepository, paths: Path
     if not auto_convert:
         return None, "conversion_disabled"
     original, derived = await run_file_io(resolve_document_paths, paths, user_id=user_id, relpath=row["stored_relpath"], name=row["name"])
-    if original.suffix.lower() not in CONVERTIBLE_EXTENSIONS:
+    if not is_convertible_suffix(original.suffix):
         return None, "binary"
     if await run_file_io(derived.is_file):
         return derived, None
@@ -477,6 +477,8 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
     (``CONVERTIBLE_EXTENSIONS``) takes the conversion path — or the
     ``conversion_disabled`` decline — BEFORE the text heuristic: a
     null-free head (e.g. an ASCII85 PDF) must never be raw-served as text.
+    A suffix converted by an extension takes the conversion path too, and
+    falls back to the text heuristic when that yields no companion.
     Genuine text extensions keep the sampled-head heuristic (no
     ``mime``/``is_text`` columns exist by design, §6.1).
     """
@@ -485,21 +487,27 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
     original, derived = await run_file_io(resolve_document_paths, paths, user_id=user_id, relpath=row["stored_relpath"], name=row["name"])
     if await run_file_io(derived.is_file):
         return derived, None
-    if original.suffix.lower() in CONVERTIBLE_EXTENSIONS:
-        return await ensure_converted_markdown(repo, paths, user_id=user_id, row=row, auto_convert=auto_convert)
+    reason = "binary"
+    if is_convertible_suffix(original.suffix):
+        converted, reason = await ensure_converted_markdown(repo, paths, user_id=user_id, row=row, auto_convert=auto_convert)
+        # A suffix an extension converts (.rtf, .eml) was served by the text
+        # heuristic before the extension was installed. It keeps that when
+        # conversion is off or fails; a built-in suffix never falls through.
+        if converted is not None or reason == "content_missing" or original.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+            return converted, reason
     if await run_file_io(is_text_file_by_content, original):
         return original, None
-    return None, "binary"
+    return None, reason
 
 
 #: Bounded decode window: reads stop once the requested character page is full.
 _TEXT_READ_CHUNK = 65536
 
-#: Bounded process-local LRU of decoded character counts, keyed by content
-#: identity ``(document_id, sha256)``. Documents are immutable within a row's
-#: lifetime (§6.2/§10.9) and ids are never reused, so a purge simply orphans
-#: an entry until LRU eviction — no invalidation hook needed.
-_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str], int] = OrderedDict()
+#: The original and its Markdown companion share a document ID and original
+#: hash, but can have different character counts. Cache each serving path
+#: separately so a conversion retry cannot reuse the text fallback's count.
+#: IDs are never reused, so purged entries expire by LRU eviction.
+_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str, Path], int] = OrderedDict()
 _CHAR_COUNT_CACHE_MAX = 256
 _CHAR_COUNT_CACHE_LOCK = threading.Lock()
 
@@ -544,8 +552,8 @@ def _count_text_chars(path: Path) -> int:
 
 
 def _cached_char_count(document_id: str, sha256: str, path: Path) -> int:
-    """Worker-thread: character count of an immutable document, cached by content identity."""
-    key = (document_id, sha256)
+    """Worker-thread: count the decoded characters in the file serving this read."""
+    key = (document_id, sha256, path)
     with _CHAR_COUNT_CACHE_LOCK:
         cached = _CHAR_COUNT_CACHE.get(key)
         if cached is not None:

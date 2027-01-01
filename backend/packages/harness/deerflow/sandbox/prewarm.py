@@ -1,4 +1,4 @@
-"""Optional AIO and veFaaS sandbox startup owned by the same lease as its agent execution."""
+"""Optional sandbox startup owned by the same lease as its agent execution."""
 
 from __future__ import annotations
 
@@ -13,8 +13,9 @@ from langchain_core.messages import HumanMessage
 
 from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
 from deerflow.config import get_app_config
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox.acquire_serialization import AcquireSerializerClosed
+from deerflow.sandbox.catalog import resolve_sandbox_capabilities
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.lease import (
     SANDBOX_PREWARM_CONTEXT_KEY,
@@ -24,19 +25,30 @@ from deerflow.sandbox.lease import (
     sandbox_lease_owner,
     sandbox_prewarm_cleanup_registered,
 )
-from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
+from deerflow.sandbox.sandbox_provider import (
+    SandboxProvider,
+    get_active_sandbox_binding,
+    get_initialized_sandbox_provider,
+    get_sandbox_provider,
+)
 from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
-_PREWARM_PROVIDER_SUFFIXES = (
-    ":AioSandboxProvider",
-    ":VeFaaSSandboxProvider",
-)
 
+def _supports_prewarm_provider(sandbox: object) -> bool:
+    """Whether the provider selected by *sandbox* declares prewarm support.
 
-def _supports_prewarm_provider(sandbox_use: object) -> bool:
-    return isinstance(sandbox_use, str) and sandbox_use.endswith(_PREWARM_PROVIDER_SUFFIXES)
+    When a process-wide startup binding is active, its pinned capability is
+    authoritative even if ``config.yaml`` was hot-reloaded to another provider;
+    otherwise resolve capabilities from the full sandbox config (fail closed).
+    """
+    binding = get_active_sandbox_binding()
+    if binding is not None:
+        return binding.capabilities.supports_prewarm
+    if sandbox is None:
+        return False
+    return resolve_sandbox_capabilities(sandbox).supports_prewarm
 
 
 _CODE_FENCE_RE = re.compile(r"```")
@@ -134,16 +146,16 @@ class SandboxPrewarm:
             if config is None:
                 config = await asyncio.to_thread(get_app_config)
             sandbox = config.sandbox
-            if not getattr(sandbox, "prewarm", False) or not _supports_prewarm_provider(getattr(sandbox, "use", None)):
+            if not getattr(sandbox, "prewarm", False) or not _supports_prewarm_provider(sandbox):
                 return None
             # Startup policy is run-scoped, but authorization must be fresh;
             # claiming later does not replace the ordinary tool's fresh gate.
             await authorize_sandbox_execution_async(context=self.context, app_config=await safe_app_config_async())
             self.provider = get_initialized_sandbox_provider()
             if self.provider is None:
-                # Only AIO and veFaaS opt in here; their constructors perform
-                # filesystem/store/backend setup, so keep that work off the
-                # model's event loop.
+                # Only providers whose catalog capability opts into prewarm reach
+                # here; their constructors perform filesystem/store/backend setup,
+                # so keep that work off the model's event loop.
                 self.provider = await run_sync_lifecycle_operation(get_sandbox_provider)
             self.manager = get_sandbox_lease_manager(self.provider)
             limit = getattr(sandbox, "prewarm_max_concurrent", 1)
@@ -227,7 +239,7 @@ def start_sandbox_prewarm(state: dict[str, Any], runtime: Any) -> None:
     thread_id = context.get("thread_id")
     if owner_id is None or not isinstance(thread_id, str) or not thread_id or not should_prewarm_sandbox(state):
         return
-    snapshot = dict(context)
+    snapshot = runtime_authorization_context(runtime)
     handle = SandboxPrewarm(owner_id, thread_id, resolve_runtime_user_id(runtime), snapshot)
     handle.task = asyncio.create_task(handle.acquire(), name=f"sandbox-prewarm:{owner_id}")
     context[SANDBOX_PREWARM_CONTEXT_KEY] = handle

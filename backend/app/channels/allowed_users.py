@@ -95,6 +95,22 @@ def parse_allowed_users[UserId: Hashable](
     return frozenset(user_ids)
 
 
+def parse_dingtalk_allowed_users(allowed_users: Any, *, logger: logging.Logger) -> frozenset[str] | None:
+    """Parse DingTalk staff IDs with the shared fail-closed allowlist semantics.
+
+    Staff IDs are often all digits, so integer entries are accepted as text.
+    """
+    return parse_allowed_users(
+        allowed_users,
+        parse_user_id=parse_string_or_int_user_id,
+        logger=logger,
+        channel_name="DingTalk",
+        expected_id="a DingTalk staff ID (senderStaffId)",
+        valid_id_name="staff ID",
+        warn_on_scalar_separators=True,
+    )
+
+
 def parse_string_or_int_user_id(entry: Any) -> str | None:
     """A user ID from a non-blank string or an integer, else ``None``.
 

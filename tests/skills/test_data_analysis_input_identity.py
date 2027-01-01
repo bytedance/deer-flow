@@ -2,6 +2,7 @@
 
 import os
 import runpy
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -64,16 +65,10 @@ def test_cache_reopen_keeps_all_duplicate_inputs(analysis, tmp_path):
     scope = analysis["main"].__globals__
     scope["CACHE_DIR"] = str(tmp_path / "cache")
 
-    def load_csv(con, paths):
-        table_map = {}
-        for file in paths:
-            analysis["_load_csv"](con, file, table_map)
-        return table_map
-
     # Exercise the production generation manifest and read-only reopening.
-    scope["load_files"] = load_csv
     for _ in range(2):
-        with analysis["open_analysis_cache"](files) as (con, restored):
+        with analysis["open_analysis_cache"](files) as (con, restored, complete):
+            assert complete
             assert restored == {"report": "report", "report_1": "report_1"}
             output = analysis["action_query"](
                 con,
@@ -111,10 +106,92 @@ def test_cache_identity_preserves_file_boundaries(analysis, tmp_path):
 
 
 def test_relocating_the_same_named_inputs_reuses_cache(analysis, tmp_path):
-    first = csv_file(tmp_path / "first", "report.csv", 1)
-    relocated = csv_file(tmp_path / "other", "report.csv", 1)
-    assert analysis["compute_files_hash"]([first]) == analysis["compute_files_hash"](
-        [relocated]
+    first = tmp_path / "year=2025" / "sales.csv"
+    first.parent.mkdir()
+    first.write_bytes(b"id,year\n1,2020\n2,2021\n")
+    relocated = tmp_path / first.name
+    relocated.write_bytes(first.read_bytes())
+    key = analysis["compute_files_hash"]([str(first)])
+    # The pre-#9215 loader cached two 2025 rows under this key for these bytes.
+    legacy_key = "c7c61b7761d92a6173ad13c644ade10132e26384be48da6769d9e56604d6c279"
+    assert key != legacy_key
+    assert key == analysis["compute_files_hash"]([str(relocated)])
+
+
+def test_csv_integer_columns_named_key_and_value(analysis, tmp_path):
+    path = tmp_path / "pairs.csv"
+    path.write_bytes(b"key,value\n1,2\n3,4\n5,6\n")
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        rows = con.execute('SELECT "key", "value" FROM pairs ORDER BY 1').fetchall()
+    assert rows == [(1, 2), (3, 4), (5, 6)]
+
+
+@pytest.mark.parametrize("literal", ["0xff", "0b110"])
+def test_late_csv_fraction_keeps_incompatible_values_as_text(analysis, tmp_path, literal):
+    path = tmp_path / "sales.csv"
+    path.write_bytes(
+        b"mixed,amount\n" + b"10,10\n" * 21000 + f"{literal},\n1.25,1.25\n".encode()
+    )
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        rows = con.execute(
+            "SELECT mixed, amount, count(*) FROM sales GROUP BY ALL"
+        ).fetchall()
+    assert set(rows) == {("10", 10.0, 21000), (literal, None, 1), ("1.25", 1.25, 1)}
+
+
+def test_late_csv_fractions_survive_import_and_cache_reuse(analysis, tmp_path):
+    path = tmp_path / "sales.csv"
+    path.write_bytes(b"amount\n" + b"10\n" * 21000 + b"0.49\n")
+    files = [str(path)]
+    scope = analysis["main"].__globals__
+    scope["CACHE_DIR"] = str(tmp_path / "cache")
+    for _ in range(2):
+        with analysis["open_analysis_cache"](files) as (con, _, _):
+            total = con.execute("SELECT sum(amount) FROM sales").fetchone()[0]
+            assert total == pytest.approx(210000.49, abs=1e-6)
+        scope["load_files"] = lambda *_: pytest.fail("expected a cache hit")
+    # The old loader cached 210000 for these exact bytes.
+    legacy_key = "1cebf99c5b6aec72a0f3399203257494bf6311ebe0c32247beb8a991b3d88b75"
+    assert analysis["compute_files_hash"](files) != legacy_key
+
+
+def test_late_csv_decimals_keep_large_integers_and_other_types(analysis, tmp_path):
+    directory = tmp_path / "year=2025"
+    directory.mkdir()
+    path = directory / "sales[1].csv"
+    path.write_bytes(
+        b'year,"net""amount",rate,active,wide,shifted\n'
+        + b"1999,9007199254740993,12,true,9007199254740993,10\n" * 21000
+        + b"1999,9007199254740992,1e2,0,1e18,9007199253e9\n"
+        + b"1999,1.25e-9,0.00000000000000000001,false,1e-21,1.0_1\n"
+    )
+    with duckdb.connect() as con:
+        tables, _ = analysis["load_files"](con, [str(path)])
+        table = tables[path.stem]
+        result = con.execute(
+            f'''SELECT min(year), sum(active), count(distinct "net""amount"),
+                       max("net""amount"), min("net""amount"), min(rate), max(rate),
+                       min(shifted), max(shifted)
+                FROM "{table}"'''
+        ).fetchone()
+        # 19 integer digits plus 21 fractional digits exceed DuckDB's limit.
+        assert set(con.execute(f'SELECT DISTINCT wide FROM "{table}"').fetchall()) == {
+            ("9007199254740993",),
+            ("1e18",),
+            ("1e-21",),
+        }
+    assert result == (
+        1999,
+        21000,
+        3,
+        9007199254740993,
+        Decimal("1.25e-9"),
+        Decimal("1e-20"),
+        100,
+        Decimal("1.01"),
+        9007199253000000000,
     )
 
 
@@ -297,7 +374,8 @@ def test_csv_import_reads_only_the_named_file(analysis, tmp_path, requested, nei
     csv_file(selected.parent, selected.name, 20)
     csv_file(other.parent, other.name, 900)
     with duckdb.connect() as con:
-        tables = analysis["load_files"](con, [str(selected)])
+        tables, complete = analysis["load_files"](con, [str(selected)])
+        assert complete
         table = tables[selected.stem]
         assert con.execute(f'SELECT value FROM "{table}"').fetchall() == [(20,)]
 
@@ -321,6 +399,35 @@ def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):
         assert "  mean    : 15.0000" in summary
         assert "  unique  : 2" in summary
         assert "    Alice: 2 (66.7%)" in summary
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_inspect_keeps_multiline_names_on_one_line(analysis, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.delattr(duckdb.DuckDBPyConnection, "fetchdf")
+
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE sales AS SELECT 'a\r\nb' AS "order\nnote" """)
+        lines = analysis["action_inspect"](con, {"Q1\rsales": "sales"}).splitlines()
+
+    assert r'Table: Q1\rsales (SQL name: "sales")' in lines
+    assert r"  order\nnote: 1 / 1" in lines
+    assert any(line.startswith(r"order\nnote") and "VARCHAR" in line for line in lines)
+    sample = lines.index("Sample data (first 5 rows):")
+    assert lines[sample + 1].strip() == r"order\nnote"
+    assert lines[sample + 2].strip() == r"a\r\nb"
+
+
+def test_summary_keeps_multiline_names_and_values_on_one_line(analysis):
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE sales AS SELECT 'a\r\nb' AS "order\nnote" """)
+        summary = analysis["action_summary"](con, "Q1\rsales", {"Q1\rsales": "sales"})
+
+    lines = summary.splitlines()
+    assert r"Statistical Summary: Q1\rsales" in lines
+    assert r"--- order\nnote (VARCHAR) ---" in lines
+    assert r"  top     : a\r\nb" in lines
+    assert r"    a\r\nb: 1 (100.0%)" in lines
 
 
 def test_excel_paths_and_sheet_names_are_bound_as_values(analysis, tmp_path):

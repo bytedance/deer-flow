@@ -43,6 +43,14 @@ messages keep leading indentation and discard trailing whitespace. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
 
+When the turn ends with `ask_clarification`, `--print` writes the formatted
+clarification question to stdout; `--json` carries the same text in the
+`ask_clarification` tool event.
+
+DeerFlow exits with status `2` for empty or whitespace-only piped input.
+If reading or decoding the input fails, DeerFlow exits with status `1` before
+opening a session. `--json` also emits a single error record.
+
 `deerflow threads list` reuses the configured checkpointer and prints each
 thread's full id, latest checkpoint time, and title. Pass a returned id with
 `--resume=THREAD`; the `=` form also keeps ids that begin with `-` from being
@@ -54,8 +62,16 @@ word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
 
+Like `--print`, the plain-text `deerflow threads list` table replaces characters
+that stdout cannot encode with `?`.
+
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
+
+When stdout is not UTF-8, as on Windows when it is redirected or piped and uses
+the ANSI code page, `--json` records escape non-ASCII characters (`✅`), and
+`--print` replaces the characters the code page cannot encode with `?` instead
+of failing. Set `PYTHONUTF8=1` to write UTF-8 instead.
 
 If no TTY is available and no headless flag is given, `deerflow` prints guidance
 instead of hanging.

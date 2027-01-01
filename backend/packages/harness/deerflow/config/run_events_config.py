@@ -36,10 +36,10 @@ class RunEventsConfig(BaseModel):
         return self
 
     backend: str = Field(
-        default="memory",
+        default="db",
         pattern=RUN_EVENTS_BACKEND_PATTERN,
         description=(
-            "Storage backend for run events. 'memory' for development (no persistence), 'db' for production (SQL queries), 'jsonl' for lightweight single-node persistence, "
+            "Storage backend for chat history and execution traces. 'db' uses the configured database (default), 'memory' loses events on restart, 'jsonl' provides single-node file storage, "
             "or the name of a store an enabled extension registers (resolved at Gateway startup)."
         ),
     )
