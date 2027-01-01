@@ -2285,8 +2285,14 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
   followedRunId: { current: string | null },
+  streamAbort: { current: AbortController },
 ): T {
   let readFinishesRun = false;
+  // Aborts when the chat is left, or when Stop ends this stream.
+  const newStreamSignal = (unmountSignal: AbortSignal | undefined) => {
+    streamAbort.current = new AbortController();
+    return combineAbortSignals(unmountSignal, streamAbort.current.signal);
+  };
   async function* endWithUnmount<Part>(
     stream: AsyncIterable<Part>,
     signal: AbortSignal | undefined,
@@ -2322,7 +2328,7 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         options?: Parameters<typeof runs.joinStream>[2],
       ) => {
         followedRunId.current = runId;
-        const unmountSignal = getUnmountSignal();
+        const unmountSignal = newStreamSignal(getUnmountSignal());
         const nextOptions =
           options instanceof AbortSignal
             ? { signal: combineAbortSignals(options, unmountSignal) }
@@ -2344,7 +2350,9 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       ) => {
         // A message submitted after the chat was left is still sent.
         const current = getUnmountSignal();
-        const unmountSignal = current?.aborted ? undefined : current;
+        const unmountSignal = newStreamSignal(
+          current?.aborted ? undefined : current,
+        );
         return endWithUnmount(
           runs.stream(threadId, assistantId, {
             ...payload,
@@ -2507,10 +2515,13 @@ export function useThreadStream({
   // onCreated fires only for runs this hook submitted. A failed submit stays
   // with the submit flow; only SDK reconnects are handed to recovery.
   const submittedRunIdRef = useRef<string | null>(null);
-  // The run whose reply is being read, until it ends or a stop is accepted. The
+  // The run whose reply is being read, until that stream ends. The
   // SDK's own pointer is missing while a gap is repaired, and can outlive a
   // failed reply.
   const followedRunIdRef = useRef<string | null>(null);
+  // Ends only this view's stream. The SDK's stop also cancels the run in the
+  // tab's reconnect pointer, which can be another one.
+  const streamAbortRef = useRef(new AbortController());
   // The run whose stop has no answer yet.
   const stoppingRunIdRef = useRef<string | null>(null);
 
@@ -2714,6 +2725,7 @@ export function useThreadStream({
         baseClient,
         () => unmountAbortRef.current?.signal,
         followedRunIdRef,
+        streamAbortRef,
       ),
     [baseClient],
   );
@@ -3273,6 +3285,14 @@ export function useThreadStream({
     const pendingReplay = pendingPreparedReplayRef.current;
     const turn = localTurnAnchorRef.current;
     const runId = unfollowedActiveRunId ?? followedRunIdRef.current;
+    // Already stopped. A new join starts a new stream, and a new chat has no
+    // thread yet while the SDK creates it.
+    if (
+      onStreamThreadId &&
+      !unfollowedActiveRunId &&
+      streamAbortRef.current.signal.aborted
+    )
+      return;
     // A late answer must not touch the next reply or another chat. A run that
     // was only polled is checked against the poll, which sees it end.
     const isStillShown = () =>
@@ -3294,17 +3314,14 @@ export function useThreadStream({
       }
       // The runs list can still call it active, which would rejoin it.
       completedRunIdsRef.current.add(runId);
-      // The SDK would cancel the run again.
+      // So would the tab's reconnect pointer.
       clearReconnectRun(stoppedThreadId, runId);
     }
     if (!runId || isStillShown()) {
-      // No second cancel for this stream or poll. If the run is joined again,
-      // Stop works again.
       if (unfollowedActiveRunId) setPollUnfollowedActiveRun(false);
-      followedRunIdRef.current = null;
       await stopThreadAndInvalidateCaches(
         queryClient,
-        () => thread.stop(),
+        () => (runId ? streamAbortRef.current.abort() : thread.stop()),
         stoppedThreadId,
         isMock,
       );
@@ -3318,6 +3335,7 @@ export function useThreadStream({
     clearPreparedReplayMasks,
     displayThreadId,
     isMock,
+    onStreamThreadId,
     queryClient,
     settlePendingApproval,
     t.inputBox.stopUnconfirmed,

@@ -33,6 +33,7 @@ const NOT_ON_THIS_WORKER = {
 
 const clientMockState = rs.hoisted(() => ({
   cancel: rs.fn(async (..._args: unknown[]): Promise<void> => undefined),
+  createThread: rs.fn(),
   getHistory: rs.fn(
     async (
       _threadId: string,
@@ -66,6 +67,7 @@ rs.mock("@/core/api", () => {
       stream: clientMockState.stream,
     },
     threads: {
+      create: clientMockState.createThread,
       getHistory: clientMockState.getHistory,
       getState: async () => ({ values: {} }),
     },
@@ -139,7 +141,7 @@ function renderThread(
       }),
     {
       wrapper: createWrapper(queryClient),
-      initialProps: { threadId: "thread-1" },
+      initialProps: { threadId: "thread-1" as string | undefined },
     },
   );
   return { queryClient, ...rendered };
@@ -1029,6 +1031,79 @@ test("Stop works again when a run is joined again after an accepted stop", async
   expect(result.current.thread.isLoading).toBe(false);
   unmount();
 });
+
+test("Stop works while a new chat is created after an accepted stop", async () => {
+  mockGateway();
+  clientMockState.createThread.mockImplementation(
+    ({ signal }: { signal: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () =>
+          reject(new DOMException("AbortError", "AbortError")),
+        );
+      }),
+  );
+  const { result, rerender, unmount } = renderThread();
+  await flushFrames();
+  await send(result, "Count");
+  act(() => void result.current.thread.stop());
+  await flushFrames();
+  rerender({ threadId: undefined });
+  await flushFrames();
+  await send(result, "Count");
+  expect(clientMockState.createThread).toHaveBeenCalledTimes(1);
+  expect(result.current.thread.isLoading).toBe(true);
+
+  act(() => void result.current.thread.stop());
+  await flushFrames();
+  expect(result.current.thread.isLoading).toBe(false);
+  unmount();
+});
+
+test.each(["polled", "sent", "waiting to join again"])(
+  "an accepted stop leaves the next run in another view alone (%s)",
+  async (run) => {
+    const gateway = mockGateway();
+    let accept!: () => void;
+    gateway.cancel = () =>
+      new Promise((resolve) => {
+        accept = () => resolve(new Response(null, { status: 202 }));
+      });
+    if (run === "polled") gateway.start();
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (run === "polled") {
+      clientMockState.getHistory.mockResolvedValue([]);
+      act(() => gateway.end());
+      gateway.status = "running";
+      await flushFrames();
+    } else await send(result, "Count");
+    if (run === "waiting to join again") {
+      gateway.failures = Infinity;
+      gateway.fail = () => new Response("", { status: 503 });
+      act(() => gateway.connection.error(new TypeError("network error")));
+      await waitSeconds(1);
+    }
+    act(() => void result.current.thread.stop());
+
+    // The other view joins the next run, and the tab's pointer names that one.
+    window.sessionStorage.clear();
+    gateway.failures = 0;
+    gateway.start();
+    const other = renderThread();
+    await flushFrames();
+    accept();
+    await flushFrames();
+    if (run === "waiting to join again") {
+      act(() => void result.current.thread.stop());
+      await waitSeconds(8);
+    }
+    expect(clientMockState.cancel.mock.calls).toEqual([["thread-1", "run-1"]]);
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe("run-2");
+    expect(other.result.current.thread.isLoading).toBe(true);
+    unmount();
+    other.unmount();
+  },
+);
 
 test.each([
   [202, "sent", "during the next reply"],
