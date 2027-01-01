@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from _router_auth_helpers import make_authed_test_app
-from langgraph_sdk.client import LangGraphClient
 from support.run_start import reporting_reuse
 
+from app.channels.gateway_client import ChannelGatewayClient
 from app.channels.manager import ChannelManager
 from app.channels.message_bus import InboundMessage, MessageBus
 from app.channels.store import JsonChannelStore
@@ -73,7 +73,7 @@ async def test_channel_consumes_error_sse_and_releases_dedupe_after_final_publis
     bus.subscribe_outbound(capture)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test/api") as http:
         await manager._handle_streaming_chat(
-            LangGraphClient(http),
+            ChannelGatewayClient(http),
             inbound,
             "thread-1",
             "lead_agent",
@@ -144,7 +144,7 @@ async def test_channel_reports_a_step_limit_stop_instead_of_a_generic_failure(mo
     outbound = []
     bus.subscribe_outbound(outbound.append)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test/api") as http:
-        await manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": "Write the report"})
+        await manager._handle_streaming_chat(ChannelGatewayClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": "Write the report"})
 
     final = outbound[-1]
     assert final.is_final

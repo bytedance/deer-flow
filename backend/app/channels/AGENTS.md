@@ -2,8 +2,8 @@
 
 Each provider module adapts one chat platform to the shared `MessageBus` and
 `ChannelManager`. Channels are Gateway clients: they create threads and runs through
-the LangGraph-compatible HTTP API with `langgraph-sdk`, and the Gateway owns the
-thread lifecycle. Provider setup, flow diagrams and operator notes are in
+`ChannelGatewayClient` over HTTP and SSE. The Gateway owns the thread lifecycle.
+Provider setup, flow diagrams and operator notes are in
 [IM_CHANNEL_CONNECTIONS.md](../../docs/IM_CHANNEL_CONNECTIONS.md) and
 [GITHUB_AGENTS.md](../../docs/GITHUB_AGENTS.md).
 

@@ -31,6 +31,7 @@ from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.context_budget_middleware import delivered_model_request
 from deerflow.agents.middlewares.context_window import ends_with_final_turn_notice
+from deerflow.subagents.turn_budget import TurnCounter
 from deerflow.utils.messages import FINAL_TURN_MESSAGE_NAME
 
 FINAL_TURN_NOTICE = (
@@ -70,7 +71,12 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
         self._max_turns = max_turns
         self._report_at = report_at
         self._turn = 0
+        self._counter: TurnCounter | None = None
         self._report_reason: str | None = None
+
+    def use_turn_counter(self, counter: TurnCounter) -> None:
+        """Follow the count that ends the run, when turns and not steps end it."""
+        self._counter = counter
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {"max_turns": self._max_turns}
@@ -79,9 +85,10 @@ class FinalTurnMiddleware(AgentMiddleware[AgentState]):
         """Return the notice to send and the stop reason it stands for, if any."""
         # On the first turn there is no earlier work to report, so a notice
         # would only keep the agent from acting at all.
-        if self._turn <= 1:
+        turn = self._turn if self._counter is None else self._counter.started
+        if turn <= 1:
             return None
-        if self._turn >= self._max_turns:
+        if turn >= self._max_turns:
             return FINAL_TURN_NOTICE, "turn_capped"
         if self._report_at is not None and time.monotonic() >= self._report_at:
             return TIME_LIMIT_NOTICE, "time_capped"

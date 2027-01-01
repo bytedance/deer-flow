@@ -96,7 +96,7 @@ async def test_resource_link_captured_by_agent_graph(transport, mime, suffix, mo
     # Replace only the external MCP session and the filesystem base directory.
     # Discovery, pooling/call protection, tool execution, and capture are real.
     monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", fake_session)
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", fake_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", fake_session)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: paths)
     connection = {"transport": "stdio", "command": "offline-mcp-fixture"} if transport == "stdio" else {"transport": "streamable_http", "url": "https://example.com/mcp"}
     discovered = await load_mcp_tools(
@@ -198,7 +198,7 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
         yield Session()
 
     monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", fake_session)
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", fake_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", fake_session)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path))
     budget = ToolOutputBudgetMiddleware(ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=300))
 
