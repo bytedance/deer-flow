@@ -204,6 +204,8 @@ test("a stale confirm refreshes the fact and does not retry the unseen version",
       createdAt: "2026-03-18T00:00:00Z",
       source: "manual",
       revision: 1,
+      lastConfirmedAt: "2026-03-19T00:00:00Z",
+      confirmationCount: 1,
     },
   ]);
   const refreshed = memory([
@@ -232,6 +234,7 @@ test("a stale confirm refreshes the fact and does not retry the unseen version",
 
   mount();
   await screen.findByText("Use tabs");
+  expect(screen.getByText(/Confirmed/)).toBeTruthy();
 
   fireEvent.click(
     screen.getByRole("button", { name: enUS.settings.memory.confirmFact }),
@@ -245,6 +248,7 @@ test("a stale confirm refreshes the fact and does not retry the unseen version",
     expectedContent: "Use tabs",
   });
   await screen.findByText("Use spaces");
+  expect(screen.queryByText(/Confirmed/)).toBeNull();
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalledWith(
       enUS.settings.memory.confirmFactStale,

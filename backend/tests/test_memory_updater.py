@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,6 +16,7 @@ from support.scaling import LINEAR_LIMIT, growth
 from deerflow.agents.memory import MemoryConflictError
 from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
+from deerflow.agents.memory.backends.deermem.deermem.core.eviction import _confirmation_freshness
 from deerflow.agents.memory.backends.deermem.deermem.core.prompt import format_conversation_for_update
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import (
     FileMemoryStorage,
@@ -29,8 +31,10 @@ from deerflow.agents.memory.backends.deermem.deermem.core.updater import (
     _extract_text,
     _normalize_memory_update_fact,
     _parse_memory_update_response,
+    _select_stale_candidates,
 )
 from deerflow.agents.memory.manager import LangfuseMemoryCallbacks
+from deerflow.agents.memory.tools import memory_update_tool
 from deerflow.trace_context import get_current_trace_id, request_trace_context
 
 
@@ -856,9 +860,20 @@ def test_import_memory_data_saves_and_returns_imported_memory() -> None:
     updater = _make_updater(storage=storage)
     result = updater.import_memory_data(imported_memory, agent_name="researcher")
 
-    assert storage.save_calls == [("researcher", None, None)]
+    assert storage.save_calls == [("researcher", None, 0)]
     assert storage.load_calls[-1] == ("researcher", None)
     assert result == imported_memory
+
+
+def test_import_over_existing_id_keeps_confirmation_only_for_matching_text() -> None:
+    original = {"id": "fact_import", "content": "Use tabs", "lastConfirmedAt": "2026-03-20T00:00:00Z", "confirmationCount": 2}
+    updater = _make_updater(memory=_make_memory([original]))
+    same = updater.import_memory_data(_make_memory([{"id": "fact_import", "content": " use TABS "}]), agent_name="researcher")
+    assert same["facts"][0]["lastConfirmedAt"] == original["lastConfirmedAt"]
+    assert same["facts"][0]["confirmationCount"] == 2
+    edited = updater.import_memory_data(_make_memory([{**original, "content": "Use spaces"}]), agent_name="researcher")
+    assert "lastConfirmedAt" not in edited["facts"][0]
+    assert "confirmationCount" not in edited["facts"][0]
 
 
 def test_update_memory_fact_rejects_duplicate_without_changing_storage(tmp_path: Path) -> None:
@@ -1226,12 +1241,23 @@ def test_confirm_memory_fact_rejects_stale_displayed_revision_after_peer_edit(tm
         assert "lastConfirmedAt" not in stored["facts"][0]
 
 
-def test_confirm_memory_fact_rejects_concurrent_edit_of_displayed_revision(tmp_path: Path) -> None:
+class _PausedFullSaveStorage(_PausedFileStorage):
+    apply_changes = MemoryStorage.apply_changes
+
+    def save(self, memory_data, agent_name=None, **scope):
+        self.ready.set()
+        assert self.resume.wait(timeout=10)
+        return super().save(memory_data, agent_name, **scope)
+
+
+@pytest.mark.parametrize("storage_class", [_PausedFileStorage, _PausedFullSaveStorage])
+@pytest.mark.parametrize(("replace_fact", "with_expectations"), [(False, True), (True, True), (True, False)])
+def test_confirm_memory_fact_rejects_concurrent_content_change(tmp_path: Path, storage_class: type[FileMemoryStorage], replace_fact: bool, with_expectations: bool) -> None:
     config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
     scope = {"user_id": "alice", "agent_name": "researcher"}
     with (
         closing(DeerMem(backend_config=config)) as peer,
-        closing(DeerMem(backend_config={**config, "storage_class": f"{__name__}._PausedFileStorage"})) as writer,
+        closing(DeerMem(backend_config={**config, "storage_class": f"{__name__}.{storage_class.__name__}"})) as writer,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         _, fact_id = peer.create_fact("Use tabs", **scope)
@@ -1239,23 +1265,50 @@ def test_confirm_memory_fact_rejects_concurrent_edit_of_displayed_revision(tmp_p
         pending = pool.submit(
             writer.confirm_fact,
             fact_id,
-            expected_revision=displayed["revision"],
-            expected_content=displayed["content"],
+            **({"expected_revision": displayed["revision"], "expected_content": displayed["content"]} if with_expectations else {}),
             **scope,
         )
         try:
             assert writer._storage.ready.wait(timeout=10)
-            committed = peer.update_fact(fact_id, content="Use spaces", **scope)
+            if replace_fact:
+                peer.delete_fact(fact_id, **scope)
+                committed = peer.import_memory(_make_memory([{**displayed, "content": "Use spaces"}]), **scope)
+                assert committed["facts"][0]["revision"] == displayed["revision"] == 1
+            else:
+                committed = peer.update_fact(fact_id, content="Use spaces", **scope)
         finally:
             writer._storage.resume.set()
         with pytest.raises(MemoryConflictError) as exc:
             pending.result()
         assert isinstance(exc.value.__cause__, MemoryFactRevisionConflict)
         stored = peer.reload_memory(**scope)
+        assert stored == committed
         assert stored["facts"][0]["content"] == "Use spaces"
-        assert stored["facts"][0]["revision"] == committed["facts"][0]["revision"]
         assert "confirmationCount" not in stored["facts"][0]
         assert "lastConfirmedAt" not in stored["facts"][0]
+
+
+def test_tool_edit_invalidates_confirmation_on_reload(tmp_path: Path) -> None:
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    config = _memory_config(staleness_age_days=30)
+    with closing(DeerMem(backend_config={"storage_path": str(tmp_path), "retrieval_adapter": ""})) as manager:
+        seed = {"id": "fact_old", "content": "Use tabs", "createdAt": "2000-01-01T00:00:00Z"}
+        manager.import_memory(_make_memory([seed]), **scope)
+        confirmed = manager.confirm_fact("fact_old", **scope)
+        assert _select_stale_candidates(confirmed, config) == []
+        retained = manager.update_fact("fact_old", content=" use TABS ", confidence=0.9, category="preference", **scope)
+        assert retained["facts"][0]["lastConfirmedAt"] == confirmed["facts"][0]["lastConfirmedAt"]
+        assert retained["facts"][0]["confirmationCount"] == 1
+        with patch("deerflow.agents.memory.tools.get_memory_manager", return_value=manager):
+            result = memory_update_tool.func(SimpleNamespace(context=scope), "fact_old", content="Use spaces")
+        assert json.loads(result)["status"] == "updated"
+        stored = manager.reload_memory(**scope)
+        fact = stored["facts"][0]
+        assert fact["content"] == "Use spaces"
+        assert "confirmationCount" not in fact
+        assert "lastConfirmedAt" not in fact
+        assert _confirmation_freshness(fact, now=datetime.now(UTC), half_life_days=30) < 0.1
+        assert _select_stale_candidates(stored, config) == [fact]
 
 
 def test_confirm_memory_fact_matching_displayed_identity_on_live_storage(tmp_path: Path) -> None:

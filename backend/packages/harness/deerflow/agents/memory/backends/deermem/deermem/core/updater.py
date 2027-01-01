@@ -573,6 +573,15 @@ def _manual_fact_content_key(content: Any) -> str | None:
     return "\n".join(key.splitlines()) if key else None
 
 
+def _reconcile_confirmation(original: dict[str, Any], updated: dict[str, Any]) -> None:
+    same_content = _manual_fact_content_key(original.get("content")) == _manual_fact_content_key(updated.get("content"))
+    for field in ("lastConfirmedAt", "confirmationCount"):
+        if not same_content:
+            updated.pop(field, None)
+        elif field in original:
+            updated.setdefault(field, original[field])
+
+
 def _raise_if_duplicate_fact_content(memory_data: dict[str, Any], content_key: str | None, *, exclude_id: str | None = None) -> None:
     """Reject a candidate fact whose normalized content already exists.
 
@@ -1148,8 +1157,12 @@ class MemoryUpdater:
             if fact_id in seen_import_ids:
                 raise DuplicateFactIdError(f"Duplicate fact id {fact_id!r} in memory import")
             seen_import_ids.add(fact_id)
+        current = self.get_memory_data(agent_name, user_id=user_id) if agent_name is not None else {}
+        current_by_id = {str(fact.get("id")): fact for fact in current.get("facts", []) if isinstance(fact, dict)}
+        for fact in memory_data["facts"]:
+            if fact["id"] in current_by_id:
+                _reconcile_confirmation(current_by_id[fact["id"]], fact)
         if agent_name is not None and getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes:
-            current = self.get_memory_data(agent_name, user_id=user_id)
             incoming_facts = copy.deepcopy(memory_data.get("facts", []))
             if not isinstance(incoming_facts, list) or any(not isinstance(fact, dict) for fact in incoming_facts):
                 raise ValueError("memory_data.facts")
@@ -1161,7 +1174,6 @@ class MemoryUpdater:
                 agent_name=agent_name,
                 user_id=user_id,
             )
-            current_by_id = {str(fact.get("id")): fact for fact in current.get("facts", []) if isinstance(fact, dict)}
             upsert_revisions = {fact["id"]: (int(current_by_id[fact["id"]].get("revision") or 1) if fact["id"] in current_by_id else None) for fact in incoming_facts}
             # Backup revisions describe the exported snapshot; writes use the
             # current snapshot's preconditions, including the fact payload.
@@ -1213,7 +1225,7 @@ class MemoryUpdater:
                 agent_name=agent_name,
                 user_id=user_id,
             )
-        if not self._storage.save(memory_data, agent_name, user_id=user_id):
+        if not self._save_memory_to_file(memory_data, agent_name, user_id=user_id, expected_revision=int(current.get("revision") or 0) if agent_name is not None else None):
             raise OSError("Failed to save imported memory data")
         self._record_capacity_decision(
             capacity_decision,
@@ -1445,6 +1457,7 @@ class MemoryUpdater:
             if not normalized_content:
                 raise ValueError("content")
             updated_fact["content"] = normalized_content
+            _reconcile_confirmation(original, updated_fact)
         if category is not None:
             updated_fact["category"] = category.strip() or "context"
         if confidence is not None:
@@ -1506,8 +1519,9 @@ class MemoryUpdater:
             raise ValueError("agent_name")
         incremental = getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes
         if incremental and hasattr(self._storage, "get_fact"):
-            original = self._storage.get_fact(fact_id, agent_name=agent_name, user_id=user_id)
+            # Pin the manifest before reading the fact so even a same-revision replacement forces a retry.
             memory_data = self.get_memory_data(user_id=user_id)
+            original = self._storage.get_fact(fact_id, agent_name=agent_name, user_id=user_id)
         else:
             memory_data = self.get_memory_data(agent_name, user_id=user_id)
             original = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
@@ -1530,8 +1544,12 @@ class MemoryUpdater:
             if not incremental:
                 updated_memory = dict(memory_data)
                 updated_memory["facts"] = [updated_fact if fact.get("id") == fact_id else fact for fact in memory_data["facts"]]
-                if self._save_memory_to_file(updated_memory, agent_name, user_id=user_id, expected_revision=revision):
-                    return updated_memory
+                try:
+                    if self._save_memory_to_file(updated_memory, agent_name, user_id=user_id, expected_revision=revision):
+                        return updated_memory
+                except MemoryManifestRevisionConflict:
+                    if attempt == 2:
+                        raise
                 if attempt == 2:
                     raise OSError(f"Failed to save memory data after confirming fact '{fact_id}'")
             else:
@@ -1541,7 +1559,6 @@ class MemoryUpdater:
                         agent_name=agent_name,
                         user_id=user_id,
                         expected_manifest_revision=revision,
-                        allow_manifest_rebase=True,
                     )
                 except MemoryManifestRevisionConflict:
                     if attempt == 2:
@@ -1551,7 +1568,7 @@ class MemoryUpdater:
 
             memory_data = self.reload_memory_data(agent_name, user_id=user_id)
             current = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
-            if current is None or current != original or not _matches_displayed_confirmation(current, expected_revision=expected_revision, expected_content=expected_content):
+            if current != original:
                 raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during confirm")
         raise AssertionError("bounded fact confirm retry did not return or raise")
 
@@ -2861,6 +2878,11 @@ class MemoryUpdater:
                         "source": "consolidation",
                         "consolidatedFrom": list(source_ids),
                     }
+                    for sid in source_ids:
+                        source_fact = fact_index[sid]
+                        if _manual_fact_content_key(source_fact.get("content")) == _manual_fact_content_key(content) and source_fact.get("lastConfirmedAt"):
+                            _reconcile_confirmation(source_fact, new_fact)
+                            break
                     # Propagate sourceError from any source fact so correction
                     # context (what went wrong and why) is not silently lost.
                     source_errors = list(dict.fromkeys(e for sid in source_ids if isinstance((e := fact_index[sid].get("sourceError")), str) and e.strip()))
