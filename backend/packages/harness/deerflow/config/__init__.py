@@ -14,6 +14,7 @@ from .tracing_config import (
     is_tracing_enabled,
     validate_enabled_tracing_providers,
 )
+from .web_cache_config import WebCacheConfig
 
 __all__ = [
     "get_app_config",
@@ -21,6 +22,7 @@ __all__ = [
     "Paths",
     "get_paths",
     "SkillsConfig",
+    "WebCacheConfig",
     "ExtensionsConfig",
     "KnowledgeBaseConfig",
     "get_extensions_config",

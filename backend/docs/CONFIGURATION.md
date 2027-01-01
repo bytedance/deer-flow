@@ -3250,6 +3250,37 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 | `computer_use.secrets` | `{}` | Up to 32 entries mapping a reference name (letters, digits, `_`, `.`, `-`; 1–64 characters) to a bare environment variable name, never `$NAME`; exposes approval-gated `computer_type_secret` when not empty |
 
 
+## Web tool replay cache and singleflight
+
+Optional in-flight request coalescing and deterministic SQLite snapshot replay
+for `group: web` tools (`web_search`, `web_fetch`). Disabled by default and
+hot-reloadable on subsequent tool assemblies.
+
+```yaml
+web_cache:
+  mode: live                    # live | record | record_or_replay | replay_only
+  singleflight: false           # coalesce identical concurrent in-flight calls
+  db_path: web_replay_cache.db  # relative to DEER_FLOW_HOME unless absolute or ':memory:'
+  ttl_seconds: null             # positive finite seconds or null for frozen snapshots
+```
+
+| Field | Default | Constraints |
+| --- | --- | --- |
+| `web_cache.mode` | `"live"` | `"live"`, `"record"`, `"record_or_replay"`, or `"replay_only"` |
+| `web_cache.singleflight` | `false` | Boolean; coalesces identical concurrent calls across parallel subagents |
+| `web_cache.db_path` | `"web_replay_cache.db"` | Non-empty path (resolved under `DEER_FLOW_HOME` when relative) or `":memory:"` |
+| `web_cache.ttl_seconds` | `null` | Finite float `> 0` or `null` (booleans rejected) |
+
+Environment overrides (`DEER_FLOW_WEB_CACHE_MODE`,
+`DEER_FLOW_WEB_CACHE_SINGLEFLIGHT`, `DEER_FLOW_WEB_CACHE_DB`,
+`DEER_FLOW_WEB_CACHE_TTL_SECONDS`) take precedence over `config.yaml`, enabling
+reproducible A/B harness evaluations (#9534) without editing operator config.
+Sensitive parameters (`api_key`, `token`, `authorization`, `headers`, `proxy`)
+and transport-only timeouts are stripped before hashing and persistence, and
+upstream exceptions or error responses (HTTP >= 400 / `"Error: ..."` /
+`{"error": ...}`) are never persisted.
+
+
 ## Best Practices
 
 1. **Place `config.yaml` in project root** - Set `DEER_FLOW_PROJECT_ROOT` if the runtime starts elsewhere

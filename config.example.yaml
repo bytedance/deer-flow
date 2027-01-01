@@ -1617,6 +1617,23 @@ tool_artifacts:
   resolve_handles_in_args: true
 
 # ============================================================================
+# Web Tool Singleflight & Deterministic Replay Cache (Opt-in)
+# ============================================================================
+# Optional in-flight request coalescing and SQLite snapshot replay for
+# `group: web` tools (`web_search`, `web_fetch`). Disabled by default so
+# existing deployments see no behavior or disk changes.
+# Environment overrides (useful for deterministic A/B harness runs):
+#   DEER_FLOW_WEB_CACHE_MODE=live|record|record_or_replay|replay_only
+#   DEER_FLOW_WEB_CACHE_SINGLEFLIGHT=true|false
+#   DEER_FLOW_WEB_CACHE_DB=/path/to/web_replay_cache.db
+#   DEER_FLOW_WEB_CACHE_TTL_SECONDS=3600
+web_cache:
+  mode: live                    # live | record | record_or_replay | replay_only
+  singleflight: false           # coalesce identical concurrent web_search/web_fetch calls
+  db_path: web_replay_cache.db  # resolved under DEER_FLOW_HOME unless absolute or ':memory:'
+  ttl_seconds: null             # optional TTL in seconds; null keeps frozen snapshots indefinitely
+
+# ============================================================================
 # Suggestions Configuration
 # ============================================================================
 # Show one editable next-message suggestion in the empty composer when a

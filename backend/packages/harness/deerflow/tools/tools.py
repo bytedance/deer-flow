@@ -1,7 +1,10 @@
 import copy
+import functools
+import inspect
 import itertools
 import logging
 import threading
+from typing import Any
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -10,6 +13,7 @@ from pydantic import BaseModel
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.config.tool_config import ToolConfig
+from deerflow.config.web_cache_config import resolve_effective_web_cache_config
 from deerflow.constants import CONVERSATION_TOOL_USE
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
 from deerflow.mcp.user_config import McpDiscoveryStatus
@@ -32,6 +36,7 @@ from deerflow.tools.builtins import (
 )
 from deerflow.tools.mcp_metadata import tag_mcp_tool
 from deerflow.tools.sync import make_sync_tool_wrapper
+from deerflow.tools.web_cache import get_active_web_cache, get_shared_web_cache
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +117,124 @@ def _clone_tool_with_description(tool: BaseTool, description: str) -> BaseTool:
         return tool.model_copy(update={"description": description})
     cloned = copy.copy(tool)
     cloned.description = description
+    return cloned
+
+
+def _extract_web_tool_cache_args(
+    callable_obj: object,
+    tool_name: str,
+    cfg_extra: dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[str | None, dict[str, Any]]:
+    """Extract the primary query/URL argument and semantic extra params for caching."""
+    bound_args: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(callable_obj)
+        bound = sig.bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        bound_args = dict(bound.arguments)
+    except (TypeError, ValueError):
+        bound_args = dict(kwargs)
+        if args:
+            bound_args["__pos_0__"] = args[0]
+
+    preferred_keys = ("url", "query") if tool_name == "web_fetch" else ("query", "url")
+    primary_key: str | None = None
+    primary_val: str | None = None
+    for candidate in preferred_keys:
+        val = bound_args.get(candidate)
+        if isinstance(val, str):
+            primary_key = candidate
+            primary_val = val
+            break
+    if primary_val is None:
+        for key, val in bound_args.items():
+            if isinstance(val, str):
+                primary_key = key
+                primary_val = val
+                break
+
+    params = dict(cfg_extra)
+    for key, val in bound_args.items():
+        if key != primary_key:
+            params[key] = val
+    return primary_val, params
+
+
+def _wrap_web_tool_with_cache(tool: BaseTool, cfg: ToolConfig, app_config: AppConfig) -> BaseTool:
+    """Return a cloned web tool wrapped with singleflight/replay caching when opted in."""
+    if cfg.group != "web":
+        return tool
+
+    active_ctx_cache = get_active_web_cache()
+    effective_cfg = resolve_effective_web_cache_config(getattr(app_config, "web_cache", None))
+    if active_ctx_cache is None and not effective_cfg.is_active:
+        return tool
+
+    bound_cache = (
+        active_ctx_cache
+        if active_ctx_cache is not None
+        else get_shared_web_cache(
+            db_path=effective_cfg.resolved_db_path(),
+            mode=effective_cfg.mode,
+            singleflight=effective_cfg.singleflight,
+            ttl_seconds=effective_cfg.ttl_seconds,
+        )
+    )
+    provider_id = cfg.use
+    tool_name = tool.name
+    cfg_extra = dict(cfg.model_extra or {})
+
+    updates: dict[str, Any] = {}
+    orig_coro = getattr(tool, "coroutine", None)
+    orig_func = getattr(tool, "func", None)
+
+    if orig_coro is not None:
+
+        @functools.wraps(orig_coro)
+        async def _cached_coro(*args: Any, **kwargs: Any) -> Any:
+            cache = get_active_web_cache() or bound_cache
+            primary, params = _extract_web_tool_cache_args(orig_coro, tool_name, cfg_extra, args, kwargs)
+            if primary is None:
+                return await orig_coro(*args, **kwargs)
+            result, _hit, _coalesced = await cache.get_or_fetch_async(
+                tool_name,
+                provider_id,
+                primary,
+                lambda: orig_coro(*args, **kwargs),
+                params=params,
+            )
+            return result
+
+        updates["coroutine"] = _cached_coro
+
+    if orig_func is not None:
+
+        @functools.wraps(orig_func)
+        def _cached_func(*args: Any, **kwargs: Any) -> Any:
+            cache = get_active_web_cache() or bound_cache
+            primary, params = _extract_web_tool_cache_args(orig_func, tool_name, cfg_extra, args, kwargs)
+            if primary is None:
+                return orig_func(*args, **kwargs)
+            result, _hit, _coalesced = cache.get_or_fetch_sync(
+                tool_name,
+                provider_id,
+                primary,
+                lambda: orig_func(*args, **kwargs),
+                params=params,
+            )
+            return result
+
+        updates["func"] = _cached_func
+
+    if not updates:
+        return tool
+    if isinstance(tool, BaseModel):
+        return tool.model_copy(update=updates)
+    cloned = copy.copy(tool)
+    for attr, value in updates.items():
+        setattr(cloned, attr, value)
     return cloned
 
 
@@ -243,6 +366,7 @@ def get_available_tools(
                 loaded.name,
                 cfg.use,
             )
+        loaded = _wrap_web_tool_with_cache(loaded, cfg, config)
         loaded = _ensure_sync_invocable_tool(loaded)
         if budget_note is not None and loaded.name == "write_file" and hasattr(loaded, "description"):
             description = getattr(loaded, "description", "") or ""

@@ -71,6 +71,7 @@ from deerflow.config.tool_search_config import ToolSearchConfig, load_tool_searc
 from deerflow.config.typesafe_config import TypeSafeConfig, load_typesafe_config_from_dict
 from deerflow.config.verification_config import VerificationConfig
 from deerflow.config.voice_input_config import VoiceInputConfig
+from deerflow.config.web_cache_config import WebCacheConfig
 from deerflow.env import load_selected_env_file
 from deerflow.extensions.loader import ExtensionSpec
 
@@ -326,6 +327,7 @@ class AppConfig(BaseModel):
     tool_output: ToolOutputConfig = Field(default_factory=ToolOutputConfig, description="Tool output budget protection configuration")
     tool_artifacts: ToolArtifactConfig = Field(default_factory=ToolArtifactConfig, description="Tool-artifact handle registry configuration (issue #4676)")
     tool_search: ToolSearchConfig = Field(default_factory=ToolSearchConfig, description="Tool search / deferred loading configuration")
+    web_cache: WebCacheConfig = Field(default_factory=WebCacheConfig, description="Opt-in web_search / web_fetch singleflight coalescing and deterministic SQLite replay cache")
     title: TitleConfig = Field(default_factory=TitleConfig, description="Automatic title generation configuration")
     summarization: SummarizationConfig = Field(default_factory=SummarizationConfig, description="Conversation summarization configuration")
     task_continuity: TaskContinuityConfig = Field(default_factory=TaskContinuityConfig, description="Thread-local notes and compacted-source recall")
