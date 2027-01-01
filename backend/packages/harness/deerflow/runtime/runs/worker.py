@@ -109,11 +109,13 @@ from deerflow.runtime.serialization import serialize
 from deerflow.runtime.stream_bridge import StreamBridge
 from deerflow.runtime.stream_modes import normalize_stream_modes, to_langgraph_stream_modes
 from deerflow.runtime.user_context import get_current_user, get_effective_user_id, resolve_runtime_user_id
+from deerflow.runtime.visible_conversation import project_visible_message
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS, register_sandbox_prewarm_cleanup
 from deerflow.scheduler.runtime import SCHEDULER_CAPABILITY_CONTEXT_KEY, SchedulerRunCapability
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_id
 from deerflow.tracing import inject_langfuse_metadata
 from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.llm_text import extract_response_text, strip_think_blocks_outside_json_strings
 from deerflow.utils.messages import message_to_text
 from deerflow.workspace_changes import capture_workspace_snapshot, get_changed_output_paths, record_workspace_changes
 from deerflow.workspace_changes.types import WorkspaceSnapshot
@@ -1297,6 +1299,7 @@ async def run_agent(
     interrupt_before: list[str] | Literal["*"] | None = None,
     interrupt_after: list[str] | Literal["*"] | None = None,
     knowledge_scope: dict[str, Any] | None = None,
+    final_response_schema: str | None = None,
 ) -> None:
     """Execute an agent in the background, publishing events to *bridge*."""
 
@@ -1307,7 +1310,7 @@ async def run_agent(
     event_store = ctx.event_store
     run_events_config = ctx.run_events_config
     thread_store = ctx.thread_store
-    stage_terminal = event_store is not None or (checkpointer is not None and run_manager.heartbeat_enabled)
+    stage_terminal = final_response_schema is not None or event_store is not None or (checkpointer is not None and run_manager.heartbeat_enabled)
     terminal_status_kwargs = {"persist": False} if stage_terminal else {}
     # The active run row must cover the last run-owned checkpoint write.
     record.terminal_commit_pending = stage_terminal
@@ -1374,6 +1377,7 @@ async def run_agent(
     goal_evaluator_model: Any | None = None
     delivery_content: dict[str, Any] | None = None
     goal_completion: _GoalCompletionCandidate | None = None
+    final_output: dict[str, Any] | None = None
     pending_pause = False
     detected_input_request: dict[str, Any] | None = None
     streamed_input_request = False
@@ -2102,6 +2106,26 @@ async def run_agent(
                 pending_pause = True
                 remember_approval(streamed_interrupts)
 
+        async def prepare_final_output(schema: str) -> dict[str, Any] | None:
+            from deerflow.runtime.runs.structured_output import format_final_response
+
+            if pending_pause or detected_input_request or (record.goal_verdict or {}).get("stand_down_reason") == "blocked:needs_user_input":
+                return {"output_status": "needs_input"}
+            if not record.final_checkpoint_id or snapshot_capture_failed or (goal_participated and goal_completion is None):
+                return None
+            snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": "", "checkpoint_id": record.final_checkpoint_id}})
+            if _checkpoint_id(snapshot) != record.final_checkpoint_id:
+                return None
+            messages = snapshot.values.get("messages") or []
+            if snapshot.interrupts or (snapshot.next and (interrupt_before or interrupt_after)) or _ends_on_human_input_request(messages):
+                return {"output_status": "needs_input"}
+            if snapshot.next or snapshot.tasks or record.abort_event.is_set() or record.ownership_lost:
+                return None
+            answer = _final_run_answer(messages, pre_existing_message_ids, graph_input)
+            if not answer:
+                return None
+            return await format_final_response(schema, answer, app_config=ctx.app_config, model_name=effective_model, thread_id=thread_id, journal=journal)
+
         def _fallback_scope(chunk: Any, mode: str) -> set[str] | None:
             """Message IDs allowed to decide this run's fallback for one frame.
 
@@ -2433,6 +2457,11 @@ async def run_agent(
                             await run_manager.index_input_request(run_id)
                     except Exception:
                         logger.debug("Failed to inspect trailing human_input_request for run %s (non-fatal)", run_id, exc_info=True)
+                if final_response_schema is not None and not stop_reason and not record.abort_event.is_set() and not record.ownership_lost:
+                    try:
+                        final_output = await prepare_final_output(final_response_schema)
+                    except Exception as exc:
+                        logger.warning("Could not determine final output for run %s (%s)", run_id, type(exc).__name__)
             cancel_action = await run_manager.set_status_if_not_cancelled(
                 run_id,
                 RunStatus.error if delivery_error else (RunStatus.waiting_for_input if pending_pause else RunStatus.success),
@@ -2810,15 +2839,14 @@ async def run_agent(
                         # let lease recovery rewrite it as an error with a synthetic
                         # zero receipt.
                         if record.abort_event.is_set():
-                            if scheduled_goal is not None or record.status == RunStatus.success:
-                                # A cancel may arrive while receipt or scheduled
-                                # cleanup is awaiting I/O. Apply the accepted action
-                                # to a still-staged success, including
-                                # rollback, before committing any terminal outcome.
+                            if scheduled_goal is not None or record.status == RunStatus.success or (final_response_schema is not None and record.status == RunStatus.waiting_for_input):
+                                # Heartbeat may have observed a cancellation during
+                                # receipt or scheduled cleanup, before the terminal CAS.
                                 await _finish_cancellation(record.abort_action, restore_checkpoint=not checkpoint_rollback_completed)
                             await run_manager.persist_current_status(run_id)
                         else:
-                            cancel_action = await run_manager.set_status_if_not_cancelled(run_id, record.status, error=record.error, stop_reason=record.stop_reason, goal_verdict=record.goal_verdict)
+                            output_fields = {"final_output": final_output} if final_output is not None and record.status in (RunStatus.success, RunStatus.waiting_for_input) else {}
+                            cancel_action = await run_manager.set_status_if_not_cancelled(run_id, record.status, error=record.error, stop_reason=record.stop_reason, goal_verdict=record.goal_verdict, **output_fields)
                             if cancel_action is not None:
                                 await _finish_cancellation(cancel_action)
                                 await run_manager.persist_current_status(run_id)
@@ -3387,6 +3415,20 @@ async def _clear_completed_goal(
         return
     except ConflictError:
         return
+
+
+def _final_run_answer(messages: list[Any], existing_ids: set[str], graph_input: Any) -> str | None:
+    """Never fall back to a previous answer, a caller-supplied message or a tool result."""
+    from deerflow.runtime.runs.structured_output import is_complete_answer
+
+    if not messages or not isinstance(last := messages[-1], AIMessage) or not is_complete_answer(last):
+        return None
+    if not last.id or last.id in existing_ids or any(_message_id(message) == last.id for message in _graph_input_messages(graph_input)):
+        return None
+    if project_visible_message(last, include_provider_text=True) is None:
+        return None
+    # The conversation preview strips literal <think> tags even inside JSON strings.
+    return strip_think_blocks_outside_json_strings(extract_response_text(last.content)).strip()
 
 
 async def _pin_run_checkpoint(record: RunRecord, checkpointer: Any, invocation_id: str | None) -> None:

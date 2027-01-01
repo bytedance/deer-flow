@@ -1,4 +1,4 @@
-"""One-call schema worker, launched by file path in an isolated Python process.
+"""Single-use schema worker launched by file path in an isolated Python process.
 
 Only bounded JSON input and fixed status words cross the pipes. Expensive schema
 checking and regex validation must never execute on the Gateway loop or its GIL.
@@ -7,7 +7,7 @@ checking and regex validation must never execute on the Gateway loop or its GIL.
 import json
 import sys
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
 
 def _reject_constant(value):
@@ -35,7 +35,7 @@ def main():
         _check_inline(schema)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
-    except Exception:
+    except (ValueError, SchemaError):
         print("invalid_schema", flush=True)
         return
     print("ready", flush=True)
@@ -47,7 +47,7 @@ def main():
         structured = json.loads(content, parse_constant=_reject_constant)
         json.dumps(structured, allow_nan=False)
         validator.validate(structured)
-    except Exception:
+    except (ValueError, ValidationError):
         print("invalid_output", flush=True)
         return
     print("valid", flush=True)
