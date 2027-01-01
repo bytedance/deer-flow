@@ -29,6 +29,8 @@ Scope model (mirrors the structural guardrails):
   same allowlist as ``ToolResultSanitizationMiddleware`` (first-party web tools
   by name, MCP tools via their ``deerflow_mcp`` tag), so redacted text is what
   enters model context in the first place;
+* stored artifact listings are projected under the current policy on each
+  model request, including when a thread resumes with a new policy;
 * subagents are covered because ``build_subagent_runtime_middlewares`` reuses
   this base;
 * The memory-enqueue path is covered by the follow-up slice (#5577):
@@ -79,9 +81,11 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from deerflow.agents.middlewares.message_utils import requires_input_sanitization
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_result_sanitization_middleware import _REMOTE_CONTENT_TOOL_NAMES
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
+from deerflow.tools.artifact_registry import project_artifact_list_result
 from deerflow.tools.mcp_metadata import is_mcp_tool
 
 logger = logging.getLogger(__name__)
@@ -522,7 +526,7 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
             "detectors": sorted(detector.name for detector in self._detectors),
         }
 
-    # -- model-call boundary: genuine user messages ---------------------------
+    # -- model-call boundary: user messages and artifact listing history ------
 
     def _process_request(self, request: ModelRequest) -> ModelRequest:
         redactor = _Redactor(self._detectors, self._token_key)
@@ -531,7 +535,15 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
         summary = state.get("summary_text")
         redacted_summary = redactor.redact(summary) if isinstance(summary, str) else summary
         changed = False
+        listing_changed = False
         for index, msg in enumerate(messages):
+            if isinstance(msg, ToolMessage):
+                if (content := project_artifact_list_result(msg, redactor.redact)) is not None:
+                    additional_kwargs = dict(msg.additional_kwargs)
+                    append_tool_transform(additional_kwargs, "pii_redaction", by="PiiRedactionMiddleware")
+                    messages[index] = msg.model_copy(update={"content": content, "additional_kwargs": additional_kwargs})
+                    listing_changed = True
+                continue
             if not isinstance(msg, HumanMessage) or not requires_input_sanitization(msg):
                 continue
             try:
@@ -558,6 +570,10 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
             )
             changed = True
         updates = {}
+        if listing_changed:
+            # The provider may still have the old, unredacted result in its chain.
+            messages = [without_response_chain_id(message) for message in messages]
+            changed = True
         if changed:
             updates["messages"] = messages
         if redacted_summary != summary:

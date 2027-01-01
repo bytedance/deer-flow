@@ -526,6 +526,7 @@ def extract_artifacts_from_result(
     3. ``content`` blocks of type ``file`` / ``image`` with a top-level ``url``
        or legacy ``source.url`` become ``file`` / ``image`` entries. A present
        top-level URL takes precedence, with MIME metadata from the same shape.
+       MCP image names are carried in the artifact, keyed by the block URL.
     4. ``content`` text blocks and plain-string results are scanned
        conservatively for sandbox paths and remote file URLs (gated by
        ``detect_refs_in_text``).
@@ -575,7 +576,11 @@ def extract_artifacts_from_result(
             entry["display_name_explicit"] = True
 
     artifact = result.artifact
+    image_resource_names = {}
     if artifact is not None and isinstance(artifact, dict):
+        names = artifact.get("image_resource_names")
+        if isinstance(names, dict):
+            image_resource_names = names
         structured = artifact.get("structured_content")
         if structured:
             found: list[tuple[str, str]] = []
@@ -633,9 +638,11 @@ def extract_artifacts_from_result(
                 continue
             url = source.get("url")
             if isinstance(url, str) and url and _is_referenceable_url(url):
+                name = image_resource_names.get(url) if block_type == "image" else None
                 _add_unique(
                     artifact_type="file" if block_type == "file" else "image",
                     display_name=_display_name_for_ref(url),
+                    explicit_name=name if isinstance(name, str) else None,
                     real_ref=url,
                     mime_type=source.get("mime_type") if isinstance(source.get("mime_type"), str) else None,
                 )
@@ -708,6 +715,29 @@ def _encode_listing_json(value: object) -> str:
 
 def _encode_artifact_page(rows: list[dict[str, str]], next_cursor: str | None) -> str:
     return _encode_listing_json({"artifacts": rows, "next_cursor": next_cursor})
+
+
+def project_artifact_list_result(message: ToolMessage, redact: Callable[[str], str]) -> str | None:
+    """Reapply the active policy to the decoded labels in a stored list result."""
+    if not (isinstance(message.artifact, dict) and message.artifact.get(ARTIFACT_LIST_RESULT_KEY) is True and isinstance(message.content, str)):
+        return None
+    try:
+        page = json.loads(message.content)
+    except (ValueError, RecursionError):
+        return None
+    rows = page.get("artifacts") if isinstance(page, dict) else None
+    if not isinstance(rows, list):
+        return None
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for field in ("display_name", "source_tool"):
+            label = row.get(field)
+            if isinstance(label, str) and (redacted := redact(label)) != label:
+                row[field] = redacted
+                changed = True
+    return _encode_listing_json(page) if changed else None
 
 
 def _fit_listing_label(label: str, budget: int) -> str:

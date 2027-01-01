@@ -17,7 +17,7 @@ from deerflow.agents.thread_state import ThreadState
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import Paths
 from deerflow.mcp.session_pool import MCPSessionPool
-from deerflow.mcp.tools import _RawServerDiscovery, _wrap_discovered_server_tools
+from deerflow.mcp.tools import _RawServerDiscovery, _wrap_discovered_server_tools, get_mcp_tools
 
 
 @pytest_asyncio.fixture
@@ -82,7 +82,7 @@ async def test_resource_link_captured_by_agent_graph(transport, mime, suffix, mo
                 content=[
                     ResourceLink(
                         type="resource_link",
-                        name="report",
+                        name=f"named-export.{suffix}",
                         uri=url,
                         mimeType=mime,
                     )
@@ -99,28 +99,30 @@ async def test_resource_link_captured_by_agent_graph(transport, mime, suffix, mo
     monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", fake_session)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: paths)
     connection = {"transport": "stdio", "command": "offline-mcp-fixture"} if transport == "stdio" else {"transport": "streamable_http", "url": "https://example.com/mcp"}
-    discovered = await load_mcp_tools(
-        None,
-        connection=connection,
-        server_name="reports",
-        tool_name_prefix=True,
-    )
-    wrapped = _wrap_discovered_server_tools(
-        ExtensionsConfig(),
-        "reports",
-        connection,
-        _RawServerDiscovery(discovered, []),
-        tool_name_prefix=True,
-        session_init_timeout=None,
-        pool=session_pool,
-        binding=None,
-        ownership_domain="deployment",
-        connection_scope="deployment",
-    )
+    if transport == "stdio":
+        discovered = await load_mcp_tools(None, connection=connection, server_name="reports", tool_name_prefix=True)
+        wrapped = _wrap_discovered_server_tools(
+            ExtensionsConfig(),
+            "reports",
+            connection,
+            _RawServerDiscovery(discovered, []),
+            tool_name_prefix=True,
+            session_init_timeout=None,
+            pool=session_pool,
+            binding=None,
+            ownership_domain="deployment",
+            connection_scope="deployment",
+        )
+        tools = list(wrapped.tools)
+    else:
+        tools = await get_mcp_tools(
+            ExtensionsConfig.model_validate({"mcpServers": {"reports": {"type": transport, "url": connection["url"]}}}),
+            session_pool=session_pool,
+        )
     model = build_single_tool_call_model(tool_name="reports_export", tool_args={}, tool_call_id="export-1")
     graph = create_agent(
         model=model,
-        tools=list(wrapped.tools),
+        tools=tools,
         middleware=[ArtifactCaptureMiddleware()],
         state_schema=ThreadState,
         context_schema=dict,
@@ -145,6 +147,8 @@ async def test_resource_link_captured_by_agent_graph(transport, mime, suffix, mo
     assert entry["artifact_type"] == ("image" if mime.startswith("image/") else "file")
     assert entry["mime_type"] == mime
     assert entry["tool_name"] == "reports_export"
+    assert entry["display_name"] == f"named-export.{suffix}"
+    assert entry["display_name_explicit"] is True
 
 
 def _tool_text(message: ToolMessage) -> str:

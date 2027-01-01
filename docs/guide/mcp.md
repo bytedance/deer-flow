@@ -43,6 +43,8 @@ Free-text artifact capture treats `/mnt/user-data/...` segments as part of their
 
 When an earlier result has been compacted or its handle is missing from the automatic list, the lead agent can call `list_tool_artifacts()` to browse retained files and images. For example, call `list_tool_artifacts(type="image")` and then `list_tool_artifacts(type="image", cursor="i.8f2a1b3c")` if the first page returns that `next_cursor`. Pages are newest first and have up to 20 entries. A smaller tool output budget can produce shorter pages. A `null` cursor ends the listing. If an anchor has been evicted, start again without a cursor.
 
+Named MCP image links keep their resource names in the listing. Display names derived from URLs omit query strings and fragments. When a thread resumes with PII redaction enabled, retained listing results use the current redaction policy in model requests.
+
 Pass a returned handle directly to a tool that accepts the underlying path or URL, for example `read_file(path="art_8f2a1b3c")`. The lookup covers only the current agent's retained registry in the current thread, which defaults to 100 entries. An `available` status means the handle has not been marked as consumed. The destination tool checks whether the file or URL is still usable. The list tool is available to ordinary lead agents when artifact capture, model context injection, and handle resolution are enabled and the tool is authorized.
 
 DeerFlow supports configurable MCP servers and skills to extend its capabilities.

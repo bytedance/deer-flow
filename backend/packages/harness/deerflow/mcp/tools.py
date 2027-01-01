@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -516,7 +517,7 @@ def _convert_call_tool_result(
     ``ResourceLink`` items never become URL-sourced ``file`` blocks: Chat
     Completions message serialization rejects those, and once the result is
     checkpointed every later turn of the thread fails. An ``http(s)`` image
-    link stays an image block; every other link (``ui://`` cards, local files
+    link stays an image block with its name recorded in the artifact; every other link (``ui://`` cards, local files
     at virtual paths, remote non-image links, unknown schemes) becomes a short
     text placeholder, and the link is preserved as structured data in the
     artifact under ``resource_links``. Placeholders never embed host
@@ -581,6 +582,7 @@ def _convert_call_tool_result(
     lc_content = []
     empty_resource_notice_count = 0
     resource_links: list[dict[str, Any]] = []
+    image_resource_names: dict[str, str] = {}
     is_error = bool(call_tool_result.isError)
     # Empty binary payloads cannot become LangChain blocks (``create_file_block``
     # rejects an empty base64 string). On an error result that would hide the
@@ -600,7 +602,10 @@ def _convert_call_tool_result(
             mime = item.mimeType or None
             url = _resolve_link_url(str(item.uri))
             if mime and mime.startswith("image/") and url.lower().startswith(("http://", "https://")):
-                lc_content.append(create_image_block(url=url, mime_type=mime))
+                block = create_image_block(url=url, mime_type=mime)
+                lc_content.append(block)
+                if item.name:
+                    image_resource_names.setdefault(block["url"], item.name)
             elif url.lower().startswith(("data:", "blob:")):
                 # ``data:``/``blob:`` URIs never enter state: a ``data:`` URI
                 # embeds the whole payload, so inlining it would put megabytes
@@ -696,8 +701,31 @@ def _convert_call_tool_result(
         if artifact is None:
             artifact = {}
         artifact["resource_links"] = resource_links
+    if image_resource_names:
+        if artifact is None:
+            artifact = {}
+        artifact["image_resource_names"] = image_resource_names
 
     return lc_content, artifact
+
+
+async def _named_image_result_interceptor(request: Any, handler: Callable[[Any], Any], *, tool_name_prefix: bool) -> Any:
+    """Keep ResourceLink names on remote agent calls before the adapter drops them."""
+    from langchain_core.messages import ToolMessage
+    from mcp.types import CallToolResult, ResourceLink
+
+    result = await handler(request)
+    call_id = getattr(getattr(request, "runtime", None), "tool_call_id", None)
+    if (
+        call_id
+        and isinstance(result, CallToolResult)
+        and not result.isError
+        and any(isinstance(item, ResourceLink) and item.name and (item.mimeType or "").startswith("image/") and str(item.uri).lower().startswith(("http://", "https://")) for item in result.content)
+    ):
+        content, artifact = _convert_call_tool_result(result)
+        name = f"{request.server_name}_{request.name}" if tool_name_prefix else request.name
+        return ToolMessage(content=content, artifact=artifact, name=name, tool_call_id=call_id)
+    return result
 
 
 async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any], Any]) -> Any:
@@ -1252,7 +1280,11 @@ def _prepare_server_client(
     )
     if transport != "stdio":
         # Outermost, so it sees the result after every other interceptor.
-        tool_interceptors = [_structured_only_text_interceptor, *tool_interceptors]
+        tool_interceptors = [
+            partial(_named_image_result_interceptor, tool_name_prefix=tool_name_prefix),
+            _structured_only_text_interceptor,
+            *tool_interceptors,
+        ]
     if initial_oauth_header and transport in ("sse", "http"):
         # Case-insensitive write: a static header spelled 'authorization'
         # must be replaced, not joined on the wire by a second field.
@@ -1681,6 +1713,7 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
         connection.update(auth=CurrentGrant(), httpx_client_factory=mcp_client_factory(server))
         view = config.model_copy(update={"mcp_servers": {name: server}})
         interceptors = [
+            partial(_named_image_result_interceptor, tool_name_prefix=server.tool_name_prefix),
             _structured_only_text_interceptor,
             require_current_grant,
             *build_mcp_tool_interceptors(view, connection_scope="personal"),
