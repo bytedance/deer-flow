@@ -343,11 +343,12 @@ backend/
 deployments run the Gateway embedded runtime; the file is kept for LangGraph
 tooling, Studio, or direct LangGraph Server compatibility.
 
-To start the optional standalone development server and open its Studio URL:
+Use the `studio` extra to start the standalone development server, then open
+the Studio URL it prints.
 
 ```bash
 cd backend
-uv run langgraph dev --allow-blocking
+uv run --extra studio langgraph dev --allow-blocking
 ```
 
 Run it from `backend/` so the CLI discovers `langgraph.json`. The in-memory
@@ -360,9 +361,9 @@ stamped by the server, and normal assistant-version selection remains available.
 Before the locked local runtime loads its persisted development store, DeerFlow
 repairs legacy assistant rows and version history so older metadata cannot
 reactivate server-only privileges or be discarded by runtime startup cleanup.
-Run `uv sync` after dependency changes; this compatibility path requires the
-declared LangGraph runtime versions and warns when the persisted-store contract
-does not match its expectations.
+Run `uv sync --extra studio` after dependency changes to keep the declared
+LangGraph runtime versions installed. DeerFlow warns when the persisted-store
+contract does not match its expectations.
 The same file-based custom-app loading path used by this command is covered by
 the backend regression suite.
 

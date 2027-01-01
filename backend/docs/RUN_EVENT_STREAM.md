@@ -226,8 +226,8 @@ not gate SSE recovery.
 | `run.start` | `trace` | Root `on_chain_start()` |
 | `run.error` | `error` | `on_chain_error()` |
 | `llm.human.input` | `message` | First eligible human prompt admitted to this run, plus each Steer update once in the run that received it. A run paused before its first model call records the prompt when it pauses. Hidden wakeups and continuations skip earlier prompts. |
-| `llm.ai.response` | `message` | `on_llm_end()` |
-| `llm.tool.result` | `message` | `on_tool_end()` |
+| `llm.ai.response` | `message` | `on_llm_end()` or an explicit reply from an extension that ends the turn before a model call. |
+| `llm.tool.result` | `message` | `on_tool_end()` or a result supplied by middleware. The journal records the result before the next model call or an extension’s early reply. |
 | `llm.error` | `trace` | `on_llm_error()` |
 | `context:memory` | `context` | `record_memory_context()` |
 | `middleware:{tag}` | `middleware` | `record_middleware()` |
