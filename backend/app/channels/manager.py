@@ -336,6 +336,9 @@ def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
 
 
+_DEFAULT_PROXY_PORTS = {"http": 80, "https": 443}
+
+
 def _no_proxy_entry_matches(target: httpx.URL, entry: str) -> bool:
     if entry == "*":
         return True
@@ -350,10 +353,14 @@ def _no_proxy_entry_matches(target: httpx.URL, entry: str) -> bool:
     elif entry.startswith("["):
         pattern_str = f"all://{entry}"
     else:
+        host_part = entry.rsplit(":", 1)[0] if entry.count(":") == 1 else entry
         try:
-            addr = ipaddress.ip_address(entry)
+            addr = ipaddress.ip_address(host_part)
         except ValueError:
-            pattern_str = f"all://{entry}" if entry.lower() == "localhost" else f"all://*{entry}"
+            if host_part.lower() == "localhost" or entry.startswith("*"):
+                pattern_str = f"all://{entry}"
+            else:
+                pattern_str = f"all://*{entry}"
         else:
             pattern_str = f"all://[{entry}]" if addr.version == 6 else f"all://{entry}"
     try:
@@ -362,7 +369,8 @@ def _no_proxy_entry_matches(target: httpx.URL, entry: str) -> bool:
         return False
     if pattern.scheme not in ("", "all") and pattern.scheme != target.scheme:
         return False
-    if pattern.port is not None and pattern.port != target.port:
+    target_port = target.port if target.port is not None else _DEFAULT_PROXY_PORTS.get(target.scheme)
+    if pattern.port is not None and pattern.port != target_port:
         return False
     pat_host = pattern.host
     if not pat_host or pat_host == "*":
