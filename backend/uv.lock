@@ -3230,22 +3230,20 @@ wheels = [
 
 [[package]]
 name = "opensandbox"
-version = "1.3.1"
+version = "1.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
-    { name = "cryptography" },
     { name = "httpcore" },
     { name = "httpx" },
     { name = "httpx-sse" },
     { name = "opentelemetry-api" },
     { name = "pydantic" },
-    { name = "pyjwt", extra = ["crypto"] },
     { name = "python-dateutil" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/62/d2/e829f639c996ba8c0ccde6a8c7c998a7f8771010f247851fb99cda0cb860/opensandbox-1.3.1.tar.gz", hash = "sha256:4bbddb710c20a84eb14e13e132ff466fecc434d29e91c2032e6f82bbe89c7501", size = 356995, upload-time = "2026-12-14T03:33:14.596Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/31/bf2384f04f8af32e979d945381e2f30715219da59d265062272d0515774d/opensandbox-1.3.2.tar.gz", hash = "sha256:dc8ec3d3974c0214f6d6d577baf5815f76395cbcabbe171db395f70fc971e1bb", size = 374762, upload-time = "2026-12-30T04:37:14.012Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/96/62b8dc5c58bc44e8e1ef01c46aebb94fafcb4ac836ff7c497b2abc73b27f/opensandbox-1.3.1-py3-none-any.whl", hash = "sha256:a82fb6a8e909ea4a8b20d745b500c79acbae7504e9b905a64b2e15cf37794356", size = 773705, upload-time = "2026-12-14T03:33:13.452Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/e4/7f15f28003cbc7b663e36865ce1a87cc62c2f0475d175bdb4019b99a224f/opensandbox-1.3.2-py3-none-any.whl", hash = "sha256:4060dc5ce8fed0f2a43a5ca899cb01bb9a7dd3f4cf25c0c9471f247f5c733d04", size = 802719, upload-time = "2026-12-30T04:37:12.152Z" },
 ]
 
 [[package]]
