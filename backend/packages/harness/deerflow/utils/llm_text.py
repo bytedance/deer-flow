@@ -125,14 +125,23 @@ def _find_tag_end(text: str, start: int) -> int:
     return -1
 
 
-def _markdown_prose(text: str, start: int) -> Iterator[tuple[int, int]]:
-    """Keep source offsets for prose blocks, excluding code even inside lists and quotes."""
-    source = text[start:]
-    lines = [start, *(start + m.end() for m in _LINE_BREAK_RE.finditer(source)), len(text)]
-    for token in _MARKDOWN_BLOCKS.parse(source):
-        if token.type == "inline" and token.map:
-            first, stop = token.map
-            yield lines[first], lines[stop]
+def _markdown_think_open(text: str, start: int, candidate: re.Match[str], prefix: str) -> re.Match[str] | None:
+    """Parse through the candidate, growing the window only when it falls in code."""
+    offset = start - len(prefix)
+    stop = min(len(text), candidate.end() + 1)
+    while True:
+        source = prefix + text[start:stop]
+        lines = [offset, *(offset + m.end() for m in _LINE_BREAK_RE.finditer(source)), stop]
+        for token in _MARKDOWN_BLOCKS.parse(source):
+            if token.type == "inline" and token.map:
+                first, last = token.map
+                match = _think_in_prose(text, max(start, lines[first]), lines[last])
+                if match and match.end() < stop:
+                    return match
+        if stop == len(text):
+            return None
+        # Geometric growth bounds the total work even for many literal tags.
+        stop = min(len(text), stop + (stop - offset))
 
 
 def _think_in_prose(text: str, start: int, stop: int) -> re.Match[str] | None:
@@ -195,18 +204,12 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, preserve_ma
     """
     parts: list[str] = []
     start = 0
-    blocks = None
-    stop = 0
     while match := _THINK_OPEN_PREFIX_RE.search(text, start):
-        # Skip reasoning before parsing Markdown so fences in a thinking preamble
-        # cannot swallow the answer. Plain replies need no Markdown parsing.
-        if preserve_markdown_code and blocks is None and _CODE_MARKER_RE.search(text, start, match.start()):
-            blocks = _markdown_prose(text, start)
-        if blocks is not None:
-            match = _think_in_prose(text, start, stop)
-            while match is None and (block := next(blocks, None)):
-                first, stop = block
-                match = _think_in_prose(text, max(first, start), stop)
+        if preserve_markdown_code and _CODE_MARKER_RE.search(text, start, match.start()):
+            # Keep the preceding prose (including any list marker) and one non-space
+            # column for the removed tag. Only the new text is searched for tags.
+            prefix = parts[-1] + "x" if parts else ""
+            match = _markdown_think_open(text, start, match, prefix)
             if match is None:
                 break
         end = _find_tag_end(text, match.end())
@@ -224,10 +227,6 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, preserve_ma
             break
         parts.append(text[start : opening[0]])
         start = closing[1]
-        # A fence inside multiline reasoning can change every subsequent block boundary.
-        if blocks is not None and _LINE_BREAK_RE.search(text, opening[0], start):
-            blocks = None
-            stop = 0
     parts.append(text[start:])
     return "".join(parts).strip()
 

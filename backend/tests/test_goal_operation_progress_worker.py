@@ -172,10 +172,12 @@ async def test_worker_text_only_turns_preserve_original_counter(mode, prefix):
     "contents",
     [
         [f"<think>attempt {i}</think>Still working" for i in range(3)],
+        [f"Still working<think>one</think>    <think>attempt {i}</think>" for i in range(3)],
+        [f"Still working<think>one</think>\t<think>attempt {i}</think>" for i in range(3)],
         [f"# Heading `\n<think>attempt {i}</think>Still working" for i in range(3)],
         [[{"type": "reasoning", "text": thought}, {"type": "text", "text": "Still working"}] for thought in ("<think>", "plan", "retry")],
     ],
-    ids=["inline", "heading", "structured"],
+    ids=["inline", "spaces", "tab", "heading", "structured"],
 )
 async def test_worker_ignores_changing_thoughts_for_text_only_progress(mode, contents):
     saver = InMemorySaver()

@@ -162,6 +162,20 @@ def test_think_blocks_after_markdown_boundaries_are_not_inline_code(prefix):
     assert strip_think_blocks(f"{prefix}\n<think>private</think>Answer", preserve_markdown_code=True) == f"{prefix}\nAnswer"
 
 
+def test_reasoning_in_a_list_preserves_the_following_code_fence():
+    text = "1. Example:<think>draft</think>\n    ~~~xml\n    <think>\n    ~~~\n\nDone"
+    assert strip_think_blocks(text, preserve_markdown_code=True) == "1. Example:\n    ~~~xml\n    <think>\n    ~~~\n\nDone"
+
+
+def test_markdown_parsing_work_is_bounded_across_multiline_thoughts(monkeypatch):
+    parse = Mock(wraps=llm_text._MARKDOWN_BLOCKS.parse)
+    monkeypatch.setattr(llm_text._MARKDOWN_BLOCKS, "parse", parse)
+    text = "Use `x`.<think>draft\nfoo</think>\n\n" * 120
+
+    assert strip_think_blocks(text, preserve_markdown_code=True) == ("Use `x`.\n\n" * 120).strip()
+    assert sum(len(call.args[0]) for call in parse.call_args_list) <= 2 * len(text)
+
+
 def test_strip_think_blocks_removes_complete_block() -> None:
     assert strip_think_blocks("before<think>reasoning</think>after") == "beforeafter"
 
