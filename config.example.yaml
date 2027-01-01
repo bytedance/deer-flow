@@ -877,6 +877,22 @@ models:
   #   temperature: 0.7
   #   supports_vision: true
 
+  # Example: AI API (aiapi.network) (OpenAI-compatible)
+  # A prepaid API with models from several labs. Model ids are bare names such as
+  # deepseek-v4.1-flash; browse them at https://aiapi.network/models and set
+  # supports_vision to match the model you choose.
+  # - name: aiapi-network-deepseek-v4.1-flash
+  #   display_name: DeepSeek V4.1 Flash (AI API, aiapi.network)
+  #   use: langchain_openai:ChatOpenAI
+  #   model: deepseek-v4.1-flash
+  #   api_key: $AI_API_KEY
+  #   base_url: https://api.aiapi.network/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   temperature: 0.7
+  #   supports_vision: true
+
   # Example: vLLM 0.19.0 (OpenAI-compatible, with reasoning toggle)
   # DeerFlow's vLLM provider preserves vLLM reasoning across tool-call turns and
   # toggles Qwen-style reasoning by writing
