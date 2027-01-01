@@ -1,6 +1,8 @@
 """Static import boundaries for the standalone harness and the backend."""
 
 import ast
+import importlib.machinery
+import importlib.util
 from functools import lru_cache
 from pathlib import Path
 
@@ -229,49 +231,369 @@ def _literal_fromlist_entries(call: ast.Call) -> list[str]:
     return [elt.value for elt in fromlist.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value and elt.value != "*"]
 
 
-def _private_framework_imports(filepath: Path) -> dict[str, int]:
-    tree = ast.parse(filepath.read_text(encoding="utf-8"), filename=str(filepath))
-    aliases: dict[str, set[str]] = {}
-    targets: dict[str, int] = {}
+def _has_nonempty_fromlist(call: ast.Call) -> bool:
+    fromlist = call.args[3] if len(call.args) > 3 else next((kw.value for kw in call.keywords if kw.arg == "fromlist"), None)
+    if fromlist is None:
+        return False
+    if isinstance(fromlist, ast.Constant):
+        return bool(fromlist.value)
+    if isinstance(fromlist, (ast.List, ast.Tuple, ast.Set)):
+        return bool(fromlist.elts)
+    return True
 
-    def record(target: str, lineno: int) -> None:
+
+def _is_relative_builtin_import(call: ast.Call) -> bool:
+    level = call.args[4] if len(call.args) > 4 else next((kw.value for kw in call.keywords if kw.arg == "level"), None)
+    return isinstance(level, ast.Constant) and isinstance(level.value, int) and level.value > 0
+
+
+@lru_cache(maxsize=4096)
+def _is_module_path(dotted: str) -> bool:
+    """Return True when *dotted* resolves to a real module/package on disk without importing submodules."""
+    parts = dotted.split(".")
+    if not parts or any(not part or part == "__pycache__" for part in parts):
+        return False
+    try:
+        spec = importlib.util.find_spec(parts[0])
+    except (ImportError, ValueError):
+        return False
+    if spec is None:
+        return False
+    if len(parts) == 1:
+        return True
+    search_dirs = [Path(location) for location in (spec.submodule_search_locations or ())]
+    if not search_dirs:
+        return False
+    ext_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+    for index, part in enumerate(parts[1:], start=1):
+        is_last = index == len(parts) - 1
+        next_dirs: list[Path] = []
+        found_leaf = False
+        for directory in search_dirs:
+            pkg_dir = directory / part
+            if pkg_dir.is_dir():
+                if (pkg_dir / "__init__.py").is_file() or any(child.name != "__pycache__" and (child.is_dir() or child.suffix == ".py" or child.name.endswith(ext_suffixes)) for child in pkg_dir.iterdir()):
+                    next_dirs.append(pkg_dir)
+            if is_last and ((directory / f"{part}.py").is_file() or any((directory / f"{part}{ext}").is_file() for ext in ext_suffixes)):
+                found_leaf = True
+        if is_last:
+            return bool(next_dirs) or found_leaf
+        if not next_dirs:
+            return False
+        search_dirs = next_dirs
+    return False
+
+
+def _bound_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for elt in target.elts for name in _bound_target_names(elt)]
+    if isinstance(target, ast.Starred):
+        return _bound_target_names(target.value)
+    return []
+
+
+def _param_names(args: ast.arguments) -> list[str]:
+    names = [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+    if args.vararg:
+        names.append(args.vararg.arg)
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
+
+
+def _assignment_pairs(target: ast.AST, value: ast.expr) -> list[tuple[str, ast.expr]]:
+    if isinstance(target, ast.Name):
+        return [(target.id, value)]
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+        return [pair for t_elt, v_elt in zip(target.elts, value.elts) for pair in _assignment_pairs(t_elt, v_elt)]
+    return []
+
+
+class _PrivateFrameworkScanner(ast.NodeVisitor):
+    _DYNAMIC_IMPORT_FUNCS = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
+
+    def __init__(self) -> None:
+        self.targets: dict[str, int] = {}
+        # Each scope is (kind, all_import_aliases, module_aliases) where an
+        # empty set means the name is locally bound and shadows outer scopes.
+        self._scopes: list[tuple[str, dict[str, set[str]], dict[str, set[str]]]] = []
+
+    def _record(self, target: str, lineno: int) -> None:
         parts = target.split(".")
         if _is_framework_package(parts[0]) and any(_is_private_segment(part) for part in parts[1:]):
-            targets.setdefault(target, lineno)
+            self.targets.setdefault(target, lineno)
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                record(alias.name, alias.lineno)
-                root = alias.name.partition(".")[0]
-                aliases.setdefault(alias.asname or root, set()).add(alias.name if alias.asname else root)
-        elif isinstance(node, ast.ImportFrom) and not node.level:
-            for alias in node.names:
-                target = f"{node.module}.{alias.name}"
-                record(target, alias.lineno)
-                # A from-import can bind a class such as BaseTool. Only follow module-style names.
-                if alias.name != "*" and alias.name == alias.name.lower():
-                    aliases.setdefault(alias.asname or alias.name, set()).add(target)
+    def _lookup(self, name: str, *, modules_only: bool) -> set[str]:
+        index = 2 if modules_only else 1
+        current = self._scopes[-1][index]
+        if name in current:
+            return current[name]
+        for kind, names, modules in reversed(self._scopes[:-1]):
+            if kind == "class":
+                continue
+            table = modules if modules_only else names
+            if name in table:
+                return table[name]
+        return set() if modules_only else {name}
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and _is_private_segment(node.attr):
-            for target in _attribute_chain_paths(node, aliases, require_import=True):
-                # Skip member access on a class/constant reached through a module alias (e.g. `tools.BaseTool._...`).
-                if all(part == part.lower() for part in target.split(".")[1:-1]):
-                    record(target, node.lineno)
-        elif isinstance(node, ast.Call):
-            name = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
-            if isinstance(name, ast.Constant) and isinstance(name.value, str):
-                func_paths = _attribute_chain_paths(node.func, aliases)
-                if "importlib.import_module" in func_paths:
-                    pkg_node = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "package"), None)
-                    package = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else None
-                    record(_resolve_dynamic_import_target(name.value, package), node.lineno)
-                elif any(path in ("__import__", "builtins.__import__") for path in func_paths):
-                    record(name.value, node.lineno)
-                    for entry in _literal_fromlist_entries(node):
-                        record(f"{name.value}.{entry}", node.lineno)
-    return targets
+    def _resolve_name_paths(self, node: ast.expr) -> list[str]:
+        attrs: list[str] = []
+        current: ast.AST = node
+        while isinstance(current, ast.Attribute):
+            attrs.append(current.attr)
+            current = current.value
+        if not isinstance(current, ast.Name):
+            return []
+        roots = sorted(self._lookup(current.id, modules_only=False))
+        suffix = list(reversed(attrs))
+        return [".".join([root, *suffix]) for root in roots]
+
+    def _dynamic_import_return_modules(self, call: ast.Call) -> set[str]:
+        name = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "name"), None)
+        if not (isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value):
+            return set()
+        func_paths = self._resolve_name_paths(call.func)
+        if "importlib.import_module" in func_paths:
+            pkg_node = call.args[1] if len(call.args) > 1 else next((kw.value for kw in call.keywords if kw.arg == "package"), None)
+            package = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else None
+            return {_resolve_dynamic_import_target(name.value, package)}
+        if any(path in ("__import__", "builtins.__import__") for path in func_paths) and not _is_relative_builtin_import(call):
+            return {name.value if _has_nonempty_fromlist(call) else name.value.partition(".")[0]}
+        return set()
+
+    def _resolve_module_expr(self, node: ast.expr) -> set[str]:
+        while isinstance(node, ast.NamedExpr):
+            node = node.value
+        attrs: list[str] = []
+        current: ast.AST = node
+        while isinstance(current, ast.Attribute):
+            attrs.append(current.attr)
+            current = current.value
+        if isinstance(current, ast.Name):
+            roots = self._lookup(current.id, modules_only=True)
+        elif isinstance(current, ast.Call):
+            roots = self._dynamic_import_return_modules(current)
+        else:
+            return set()
+        if not attrs:
+            return set(roots)
+        suffix = list(reversed(attrs))
+        return {candidate for root in roots if _is_module_path(candidate := ".".join([root, *suffix]))}
+
+    def _collect_scope_bindings(
+        self,
+        nodes: list[ast.AST],
+        *,
+        initial_locals: list[str] | None = None,
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]], list[tuple[str, ast.expr]]]:
+        names: dict[str, set[str]] = {}
+        modules: dict[str, set[str]] = {}
+        nonlocal_names: set[str] = set()
+        assignments: list[tuple[str, ast.expr]] = []
+
+        def mark_local(name: str) -> None:
+            names.setdefault(name, set())
+            modules.setdefault(name, set())
+
+        for local in initial_locals or ():
+            mark_local(local)
+
+        def walk_shallow(node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                mark_local(node.name)
+                return
+            if isinstance(node, ast.Lambda):
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if node.generators:
+                    walk_shallow(node.generators[0].iter)
+                return
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                nonlocal_names.update(node.names)
+                return
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self._record(alias.name, alias.lineno)
+                    root = alias.name.partition(".")[0]
+                    bound = alias.asname or root
+                    target = alias.name if alias.asname else root
+                    names.setdefault(bound, set()).add(target)
+                    modules.setdefault(bound, set()).add(target)
+                return
+            if isinstance(node, ast.ImportFrom):
+                if node.level:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            mark_local(alias.asname or alias.name)
+                    return
+                for alias in node.names:
+                    target = f"{node.module}.{alias.name}"
+                    self._record(target, alias.lineno)
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    names.setdefault(bound, set()).add(target)
+                    if _is_module_path(target):
+                        modules.setdefault(bound, set()).add(target)
+                    else:
+                        modules.setdefault(bound, set())
+                return
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    for name in _bound_target_names(target):
+                        mark_local(name)
+                    assignments.extend(_assignment_pairs(target, node.value))
+            elif isinstance(node, ast.AnnAssign):
+                for name in _bound_target_names(node.target):
+                    mark_local(name)
+                if node.value is not None:
+                    assignments.extend(_assignment_pairs(node.target, node.value))
+            elif isinstance(node, ast.NamedExpr):
+                mark_local(node.target.id)
+                assignments.append((node.target.id, node.value))
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                for name in _bound_target_names(node.target):
+                    mark_local(name)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        for name in _bound_target_names(item.optional_vars):
+                            mark_local(name)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                mark_local(node.name)
+            elif isinstance(node, ast.MatchAs) and node.name:
+                mark_local(node.name)
+            elif isinstance(node, ast.MatchStar) and node.name:
+                mark_local(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                mark_local(node.rest)
+
+            for child in ast.iter_child_nodes(node):
+                walk_shallow(child)
+
+        for stmt in nodes:
+            walk_shallow(stmt)
+
+        for name in nonlocal_names:
+            if not names.get(name):
+                names.pop(name, None)
+            if not modules.get(name):
+                modules.pop(name, None)
+        return names, modules, assignments
+
+    def _visit_scope(self, kind: str, nodes: list[ast.AST], *, initial_locals: list[str] | None = None) -> None:
+        names, modules, assignments = self._collect_scope_bindings(nodes, initial_locals=initial_locals)
+        self._scopes.append((kind, names, modules))
+        try:
+            changed = True
+            while changed and assignments:
+                changed = False
+                for target_name, value in assignments:
+                    resolved_mods = self._resolve_module_expr(value)
+                    if resolved_mods:
+                        mod_set = modules.setdefault(target_name, set())
+                        if not resolved_mods.issubset(mod_set):
+                            mod_set.update(resolved_mods)
+                            names.setdefault(target_name, set()).update(resolved_mods)
+                            changed = True
+                    func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
+                    if func_paths:
+                        name_set = names.setdefault(target_name, set())
+                        if not func_paths.issubset(name_set):
+                            name_set.update(func_paths)
+                            changed = True
+            for node in nodes:
+                self.visit(node)
+        finally:
+            self._scopes.pop()
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self._visit_scope("module", list(node.body))
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+            self.visit(default)
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg):
+            if arg is not None and arg.annotation is not None:
+                self.visit(arg.annotation)
+        if node.returns is not None:
+            self.visit(node.returns)
+        self._visit_scope("function", list(node.body), initial_locals=_param_names(node.args))
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for base in node.bases:
+            self.visit(base)
+        for keyword in node.keywords:
+            self.visit(keyword)
+        self._visit_scope("class", list(node.body))
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+            self.visit(default)
+        self._visit_scope("function", [node.body], initial_locals=_param_names(node.args))
+
+    def _visit_comprehension(self, generators: list[ast.comprehension], elements: list[ast.AST]) -> None:
+        if generators:
+            self.visit(generators[0].iter)
+        comp_locals = [name for gen in generators for name in _bound_target_names(gen.target)]
+        body: list[ast.AST] = []
+        for idx, gen in enumerate(generators):
+            if idx > 0:
+                body.append(gen.iter)
+            body.extend(gen.ifs)
+        body.extend(elements)
+        self._visit_scope("function", body, initial_locals=comp_locals)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node.generators, [node.key, node.value])
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if _is_private_segment(node.attr):
+            for module_path in sorted(self._resolve_module_expr(node.value)):
+                self._record(f"{module_path}.{node.attr}", node.lineno)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+        if isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value:
+            func_paths = self._resolve_name_paths(node.func)
+            if "importlib.import_module" in func_paths:
+                pkg_node = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "package"), None)
+                package = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else None
+                self._record(_resolve_dynamic_import_target(name.value, package), node.lineno)
+            elif any(path in ("__import__", "builtins.__import__") for path in func_paths) and not _is_relative_builtin_import(node):
+                self._record(name.value, node.lineno)
+                for entry in _literal_fromlist_entries(node):
+                    self._record(f"{name.value}.{entry}", node.lineno)
+        self.generic_visit(node)
+
+
+def _private_framework_imports(filepath: Path) -> dict[str, int]:
+    tree = ast.parse(filepath.read_text(encoding="utf-8"), filename=str(filepath))
+    scanner = _PrivateFrameworkScanner()
+    scanner.visit(tree)
+    return scanner.targets
 
 
 def _private_framework_violations(files: list[Path], allowlist: set[tuple[str, str]]) -> list[str]:
@@ -293,17 +615,51 @@ def test_private_framework_guard_allows_public_imports_and_instance_attributes(t
     allowed.write_text(
         "import langgraph_sdk as sdk\n"
         "import langgrapher\n"
+        "import langchain_core.messages.utils as utils\n"
         "import langchain_core.tools as tools\n"
         "from langgraph_sdk import __version__ as version\n"
+        "from langchain_core.messages.utils import logger\n"
         "from langchain_core.tools import BaseTool\n"
         "from .langgraph_adapter import _helper\n"
         "client = sdk.get_client()\n"
         "client._transport, sdk.__version__, BaseTool._to_args_and_kwargs.__code__, tools.BaseTool._to_args_and_kwargs, langgrapher._helper\n"
+        "logger._log, utils.logger._log\n"
         "getattr(client, '_client', None)\n"
         "langgraph_client._state\n",
         encoding="utf-8",
     )
     assert _private_framework_imports(allowed) == {}
+
+
+def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path):
+    scoped = tmp_path / "scoped.py"
+    scoped.write_text(
+        "import langgraph as outer\n"
+        "def uses_langgraph():\n"
+        "    import langgraph as pkg\n"
+        "    return pkg\n"
+        "def uses_os():\n"
+        "    import os as pkg\n"
+        "    return pkg._exit\n"
+        "def shadows_with_param(outer):\n"
+        "    return outer._private\n"
+        "def shadows_with_local():\n"
+        "    outer = object()\n"
+        "    return outer._private\n"
+        "class Scope:\n"
+        "    import langgraph as cls_pkg\n"
+        "    def method(self):\n"
+        "        return cls_pkg._private\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(scoped) == {}
+
+    leak = tmp_path / "leak.py"
+    leak.write_text(
+        "import langgraph as outer\ndef inner():\n    return outer._internal\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(leak) == {"langgraph._internal": 3}
 
 
 def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
@@ -315,7 +671,8 @@ def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
         "import langgraph_sdk as sdk\n"
         "sdk._async.LangGraphClient\n"
         "from langchain_core import messages as msg\n"
-        "msg.utils._convert()\n",
+        "msg.utils._convert()\n"
+        "from langgraph._internal._constants import *\n",
         encoding="utf-8",
     )
     assert _private_framework_imports(source) == {
@@ -324,6 +681,7 @@ def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
         "langchain_openai.chat_models.base._create_usage_metadata": 3,
         "langgraph_sdk._async": 5,
         "langchain_core.messages.utils._convert": 7,
+        "langgraph._internal._constants.*": 8,
     }
 
 
@@ -342,7 +700,17 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         'dyn_import("langgraph_sdk", None, None, ("_positional_private",))\n'
         '__import__("langgraph", fromlist=["graph", "__version__"])\n'
         'importlib.import_module("langchain_core.messages")\n'
-        'other.import_module("langgraph._private")\n',
+        'other.import_module("langgraph._private")\n'
+        'base = load("langchain_openai.chat_models.base")\n'
+        "symbol = base._create_usage_metadata\n"
+        'direct = importlib.import_module("langchain_openai.chat_models.base")._convert_delta_to_message_chunk\n'
+        'leaf = __import__("langchain_openai.chat_models.base", fromlist=["ChatOpenAI"])\n'
+        "leaf._format_message_content\n"
+        'utils_mod = load("langchain_core.messages.utils")\n'
+        "utils_mod.logger._log\n"
+        "def isolated():\n"
+        "    base = object()\n"
+        "    return base._not_a_module\n",
         encoding="utf-8",
     )
     assert _private_framework_imports(source) == {
@@ -353,6 +721,9 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         "langgraph.pregel._task_status": 8,
         "langgraph._fromlist_private": 9,
         "langgraph_sdk._positional_private": 10,
+        "langchain_openai.chat_models.base._create_usage_metadata": 15,
+        "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 16,
+        "langchain_openai.chat_models.base._format_message_content": 18,
     }
 
 
