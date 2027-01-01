@@ -3155,6 +3155,7 @@ class TestEnsureAgent:
             None,
             None,
             False,
+            None,  # max_turns
         )
 
         client._agent_cache = _CachedAgent(key, mock_agent, None)
@@ -7189,3 +7190,111 @@ class TestBugAgentInvalidationInconsistency:
                 client.update_skill("s1", enabled=False)
 
         assert client._agent_cache is None
+
+
+class TestClientTurnBudget:
+    @pytest.fixture
+    def budget_client(self, offline_client, monkeypatch):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        client, _ = offline_client
+        calls = []
+
+        def read_record(index: int) -> str:
+            calls.append(index)
+            return str(index)
+
+        class Reader(FakeToolCallingModel):
+            def _generate(self, messages, **kwargs):
+                start = max(i for i, msg in enumerate(messages) if isinstance(msg, HumanMessage))
+                count = sum(isinstance(msg, ToolMessage) for msg in messages[start:])
+                if count == next(int(line) for line in messages[start].content.splitlines() if line.isdecimal()):
+                    reply = AIMessage(content="finished")
+                else:
+                    reply = AIMessage(content="", tool_calls=[{"name": "read_record", "args": {"index": count}, "id": f"read-{count}"}])
+                return ChatResult(generations=[ChatGeneration(message=reply)])
+
+        tool = StructuredTool.from_function(read_record, description="Read a record")
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kw: Reader(responses=[]))
+        monkeypatch.setattr(client, "_get_tools", lambda **kw: [tool])
+        return client, calls
+
+    @pytest.mark.parametrize("invalid", [0, -1, True, False, 2.5, "3"])
+    def test_invalid_budget(self, client, invalid):
+        with pytest.raises(ValueError, match="max_turns"):
+            client.chat("hello", max_turns=invalid)
+
+    def test_mutually_exclusive_limits(self, client):
+        with pytest.raises(ValueError, match="recursion_limit"):
+            list(client.stream("hello", max_turns=2, recursion_limit=100))
+
+    def test_cache_and_checkpoint_reuse(self, budget_client):
+        client, calls = budget_client
+        original = client._app_config.lead_agent.max_turns
+        assert client.chat("7", thread_id="budget", max_turns=8) == "finished"
+        graph = client._agent
+        assert client.chat("7", thread_id="budget", max_turns=8) == "finished"
+        assert client._agent is graph
+        assert calls == list(range(7)) * 2
+        assert client._app_config.lead_agent.max_turns == original
+
+    def test_switch_between_turn_and_raw_budgets(self, budget_client):
+        from langgraph.errors import GraphRecursionError
+
+        client, calls = budget_client
+        with pytest.raises(GraphRecursionError):
+            list(client.stream("3", max_turns=2))
+        assert calls == [0, 1]
+        assert client.chat("3", max_turns=4) == "finished"
+        assert client.chat("7", recursion_limit=250) == "finished"
+        with pytest.raises(GraphRecursionError, match="100"):
+            client.chat("7")
+
+    def test_one_turn_allows_an_answer_but_no_second_model_call(self, budget_client):
+        from langgraph.errors import GraphRecursionError
+
+        client, calls = budget_client
+        assert client.chat("0", max_turns=1) == "finished"
+        with pytest.raises(GraphRecursionError, match="max_turns=1"):
+            client.chat("1", max_turns=1)
+        assert calls == [0]
+        assert client.chat("1", max_turns=2) == "finished"
+
+    def test_overlapping_streams(self, budget_client):
+        client, calls = budget_client
+        first = client.stream("1", max_turns=2)
+        try:
+            for event in first:
+                if calls:
+                    break
+            assert calls == [0]
+            assert client.chat("1", max_turns=2) == "finished"
+            assert list(first)[-1].type == "end"
+            assert calls == [0, 0]
+        finally:
+            first.close()
+
+    @pytest.mark.parametrize("left_limit", [2, 4])
+    def test_concurrent_calls_with_custom_hooks(self, budget_client, left_limit):
+        from langchain.agents.middleware import AgentMiddleware
+
+        client, calls = budget_client
+        barrier = threading.Barrier(2, timeout=15)
+        rounds = []
+
+        class Synchronize(AgentMiddleware):
+            def before_model(self, state, runtime):
+                rounds.append(runtime.context["thread_id"])
+                if rounds.count(runtime.context["thread_id"]) == 1:
+                    barrier.wait()
+
+            def after_model(self, state, runtime):
+                return None
+
+        client._middlewares = [Synchronize()]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(client.chat, str(limit - 1), thread_id=thread, max_turns=limit) for thread, limit in (("left", left_limit), ("right", 4))]
+            assert [job.result(timeout=30) for job in jobs] == ["finished", "finished"]
+        assert sorted(rounds) == ["left"] * left_limit + ["right"] * 4
+        assert sorted(calls) == sorted([*range(left_limit - 1), 0, 1, 2])
