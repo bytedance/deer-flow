@@ -579,6 +579,17 @@ class TestCheckLLMAuth:
         assert doctor.check_llm_auth(cfg) == []
         assert doctor.check_llm_package(cfg) == []
 
+    def test_missing_extra_provider_is_not_fixed_with_uv_add(self, tmp_path, monkeypatch):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text("config_version: 5\nmodels:\n  - name: local\n    use: langchain_ollama:ChatOllama\n    model: qwen3:32b\n")
+        monkeypatch.setitem(sys.modules, "langchain_ollama", None)
+
+        [result] = doctor.check_llm_package(cfg)
+
+        assert result.status == "fail"
+        assert "--extra ollama" in result.fix
+        assert "uv add" not in result.fix
+
 
 # ---------------------------------------------------------------------------
 # check_web_search

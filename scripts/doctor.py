@@ -601,13 +601,13 @@ def check_llm_package(config_path: Path) -> list[CheckResult]:
                     __import__(top_level)
                     results.append(CheckResult(label, "ok"))
                 except ImportError:
-                    results.append(
-                        CheckResult(
-                            label,
-                            "fail",
-                            fix=f"cd backend && uv add {pip_name}",
-                        )
-                    )
+                    from detect_uv_extras import _PROVIDER_EXTRAS
+
+                    # Optional providers ship as uv extras that `make dev` installs from
+                    # config.yaml; `uv add` would rewrite pyproject.toml and uv.lock.
+                    extra = _PROVIDER_EXTRAS.get(top_level)
+                    fix = f"Run 'make dev', or: cd backend && uv sync --locked --all-packages --inexact --extra {extra}" if extra else f"cd backend && uv add {pip_name}"
+                    results.append(CheckResult(label, "fail", fix=fix))
     except Exception as exc:
         results.append(CheckResult("LLM package check", "fail", str(exc)))
 
