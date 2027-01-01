@@ -1983,10 +1983,12 @@ is attempted, and the container is recycled instead of being returned to the
 warm pool. Session-level cleanup does not clear that quarantine because a
 timed-out create may commit after cleanup has already returned.
 
-`prewarm` is disabled by default and applies only to asynchronous AIO and veFaaS runs with
-an unconditional outer execution-lease cleanup: the Gateway/embedded run worker
-and native subagent executor. Direct `create_deerflow_agent(...).ainvoke()` and
-`.astream()` calls retain ordinary lazy acquisition even when this setting is on.
+`prewarm` is disabled by default and applies only to providers whose sandbox
+catalog capability declares `supports_prewarm` (currently the built-in `aio` and
+`vefaas` providers), with an unconditional outer execution-lease cleanup: the
+Gateway/embedded run worker and native subagent executor. Direct
+`create_deerflow_agent(...).ainvoke()` and `.astream()` calls retain ordinary
+lazy acquisition even when this setting is on.
 For likely sandbox turns (for example, code fences or explicit shell commands),
 startup can overlap the first model call. Authorization is checked before
 speculation and checked again when a tool uses the sandbox. The acquisition
@@ -2315,6 +2317,26 @@ acquisition raises `SandboxCapacityExceededError` before calling the SDK. This
 can protect a namespace ResourceQuota only when one Gateway process owns the
 provider and `replicas` does not exceed the quota's pod capacity.
 
+Without `thread_workspace`, the sandbox holds the thread's remote files.
+If an eviction is still deleting that sandbox, the Gateway returns HTTP 503
+and keeps the local thread data. Retry thread deletion after the eviction
+finishes. When retrying a failed deletion, the provider waits up to
+`ready_timeout` for termination or a 404. An unconfirmed retry keeps the
+slot occupied until deletion is confirmed or the original lifetime expires.
+
+With `overflow_policy: reject`, the provider also waits for confirmation
+after warm eviction, thread cleanup or failed setup of a newly created
+sandbox. If the server accepts the deletion but a temporary status check
+failure prevents confirmation, the Gateway returns HTTP 503 for thread
+deletion and keeps the local data for a retry.
+
+At capacity, a later acquisition rechecks unconfirmed deletions before
+rejecting the request or evicting another sandbox. If an earlier holder of
+the requested workspace occupies the last slot, the provider can terminate
+that holder before reserving the slot. Handoff checks known holders missing
+from the claim listing and waits for stopping holders to finish. If their
+status is unavailable, retry the acquisition later.
+
 **boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
 
 ```yaml
@@ -2436,18 +2458,16 @@ configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
 The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
 8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
-`boxd`, `tenki`), though the standard Docker Compose launcher
-(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
-`scripts/doctor.py` and `scripts/setup_wizard.py`), `lark-cli`
-runtime detection, and provisioner startup checks still require full
-`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
-catalog, but is not supported by `make docker-start` yet). Sandbox prewarm
-resolves the same catalog descriptors, so the `aio` and `vefaas` short IDs opt
-into speculation exactly like their full class paths; unregistered custom
-providers keep the legacy `:AioSandboxProvider` / `:VeFaaSSandboxProvider`
-class-name opt-in. Blank, unknown, or malformed `sandbox.use` values — and any
-class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
-gating;
+`boxd`, `tenki`). The standard Docker Compose launcher (`make docker-start` /
+`scripts/sandbox-mode.sh`) recognizes short ID `aio` and both the canonical and
+legacy AIO class paths; `scripts/doctor.py` recognizes those AIO spellings and
+the `local` short ID, and `scripts/dev_multi_instance.py` recognizes the same
+AIO spellings, while the setup wizard writes canonical class paths and treats
+`local` as local. Sandbox
+prewarm and `lark-cli` runtime detection use the catalog descriptors for all
+built-in identifiers. Blank, unknown, or malformed
+`sandbox.use` values — and any class path inside the `deerflow.sandbox.local`
+namespace — fail closed for Bash gating;
 unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
 (`True` or `False`) on their `SandboxProvider` subclass (capability checks never
 import modules on the event loop, so the declaration takes effect once the

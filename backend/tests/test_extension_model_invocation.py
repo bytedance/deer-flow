@@ -506,17 +506,17 @@ async def test_pending_caller_cancellation_at_invocation_entry_propagates(host):
 async def test_validation_deadline_does_not_block_event_loop(host, monkeypatch, exit_kind):
     import time
 
-    from deerflow.extensions import model_invocation
+    from deerflow.utils import model_schema
 
     processes = []
-    popen = model_invocation.subprocess.Popen
+    popen = model_schema.subprocess.Popen
 
     def track_process(*args, **kwargs):
         process = popen(*args, **kwargs)
         processes.append(process)
         return process
 
-    monkeypatch.setattr(model_invocation.subprocess, "Popen", track_process)
+    monkeypatch.setattr(model_schema.subprocess, "Popen", track_process)
     schema = {"type": "object", "properties": {"value": {"type": "string", "pattern": "^(a+)+$"}}}
     host.model.ainvoke.return_value = AIMessage(content='{"value":"' + "a" * 30 + '!"}')
     loaded, services, _ = await host.start([GRANT])

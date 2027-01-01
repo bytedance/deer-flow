@@ -206,6 +206,29 @@ test("textOfMessage concatenates object and bare-string content parts", () => {
   );
 });
 
+test("textOfMessage preserves a prompt containing only native input text", () => {
+  const message = {
+    type: "human",
+    content: [{ type: "input_text", text: "Analyze the screenshot" }],
+  } as unknown as Message;
+
+  expect(textOfMessage(message)).toBe("Analyze the screenshot");
+  expect(textOfMessage({ ...message, type: "ai" } as Message)).toBeNull();
+});
+
+test("textOfMessage preserves native input text in human prompt history", () => {
+  const message = {
+    type: "human",
+    content: [
+      { type: "input_text", text: "Analyze the screenshot" },
+      { type: "input_image", image_url: "https://example.com/x.png" },
+      { type: "text", text: " and summarize." },
+    ],
+  } as unknown as Message;
+
+  expect(textOfMessage(message)).toBe("Analyze the screenshot and summarize.");
+});
+
 test("textOfMessage returns null when array content has no text", () => {
   const message = {
     id: "ai-1",

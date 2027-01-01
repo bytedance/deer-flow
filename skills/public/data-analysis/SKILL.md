@@ -73,6 +73,12 @@ This returns:
 - Row count per sheet/file
 - Sample data (first 5 rows)
 
+CSV columns that look like integers in the initial sample are checked for
+fractions in later rows. If fractions appear, the column stays as text when
+large integers and fractions together need more than DuckDB's 38 decimal
+digits or the chosen numeric type cannot read every value (for example,
+`0xff` mixed with `1.25`). Check the reported type before aggregating the column.
+
 ### Step 3: Read the User's Data Documentation
 
 If the user provided a data dictionary or notes with the data, read them before writing SQL. They define codes, units and business rules, such as what counts as a valid order, that `inspect` cannot show.

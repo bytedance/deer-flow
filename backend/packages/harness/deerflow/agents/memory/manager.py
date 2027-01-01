@@ -70,6 +70,37 @@ def context_query_kwargs(get_context: Callable[..., str], query: str | None) -> 
     return {}
 
 
+def confirm_expectation_kwargs(
+    confirm_fact: Callable[..., Any],
+    *,
+    expected_revision: int | None = None,
+    expected_content: str | None = None,
+) -> dict[str, Any]:
+    """Return the displayed fact identity as keywords for ``confirm_fact``.
+
+    Callers that omit both fields keep the previous ID-only contract. A supplied
+    field the backend cannot accept, or whose signature cannot be inspected,
+    raises ``NotImplementedError`` so the precondition is never dropped silently.
+    """
+    candidates: dict[str, Any] = {}
+    if expected_revision is not None:
+        candidates["expected_revision"] = expected_revision
+    if expected_content is not None:
+        candidates["expected_content"] = expected_content
+    if not candidates:
+        return {}
+    try:
+        parameters = inspect.signature(confirm_fact).parameters
+    except (TypeError, ValueError) as exc:
+        raise NotImplementedError("confirm_fact signature cannot be inspected for expected fields") from exc
+    accepts_var_keyword = any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+    for name in candidates:
+        parameter = parameters.get(name)
+        if not accepts_var_keyword and (parameter is None or parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)):
+            raise NotImplementedError(f"confirm_fact does not support {name}")
+    return candidates
+
+
 class MemoryCallbacks:
     """Observability hooks for memory backends. Default implementations are
     no-ops; override the ones you need. The pre-LLM-call hook
@@ -548,6 +579,26 @@ class MemoryManager(BaseModel):
     ) -> dict[str, Any]:
         """Update one fact by id (preserving omitted fields). Default: unsupported."""
         raise NotImplementedError(f"update_fact not supported by {type(self).__name__}")
+
+    def confirm_fact(
+        self,
+        fact_id: str,
+        *,
+        agent_name: str | None = None,
+        user_id: str | None = None,
+        expected_revision: int | None = None,
+        expected_content: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an explicit human confirmation of one fact.
+
+        Implementations stamp ``lastConfirmedAt`` to now and increment
+        ``confirmationCount`` (at least 1) while preserving content, category,
+        and confidence. When ``expected_revision`` or ``expected_content`` is
+        supplied, a mismatch with the stored fact is a conflict and the fact is
+        left unchanged. Omitting both keeps the previous ID-only contract.
+        Default: unsupported.
+        """
+        raise NotImplementedError(f"confirm_fact not supported by {type(self).__name__}")
 
     # B-class: no agent-side caller yet -- signatures only, for future scenarios.
     # Default no-op so callers can invoke unconditionally without gating. (The

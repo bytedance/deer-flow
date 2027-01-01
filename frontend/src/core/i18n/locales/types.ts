@@ -2254,6 +2254,11 @@ export interface Translations {
       factDeleteConfirmTitle: string;
       factDeleteConfirmDescription: string;
       factDeleteSuccess: string;
+      confirmFact: string;
+      confirmFactSuccess: string;
+      confirmFactStale: string;
+      factConfirmed: string;
+      factConfirmationCount: string;
       factContentLabel: string;
       factCategoryLabel: string;
       factConfidenceLabel: string;

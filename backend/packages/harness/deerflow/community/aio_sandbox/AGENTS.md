@@ -11,7 +11,7 @@ python -m pytest tests -q -k "aio_sandbox or sandbox_quarantine or remote_sandbo
 make test-blocking-io
 ```
 
-## Ownership across Gateways
+## Ownership across Gateways (`deerflow.sandbox.ownership`)
 
 - **Ownership controls reaping.** Check authorization separately.
 - **Fail closed** if the store cannot confirm ownership or release.

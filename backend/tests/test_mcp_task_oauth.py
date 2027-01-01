@@ -285,7 +285,7 @@ async def test_task_transports_share_discovery_token(task_config, rotating_serve
         connections.append(connection)
         yield SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock(return_value="ok"))
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
     assert await caller.call_tool(server_name="reports", tool_name="status_report", arguments={}, user_id="user-1", thread_id="thread-1") == "ok"
     assert connections[0]["transport"] == transport
     assert connections[0]["headers"] == {"Authorization": "Bearer access-1"}

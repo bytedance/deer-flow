@@ -1,11 +1,137 @@
 """Core behavior tests for MCP client server config building."""
 
+import json
 import logging
+from datetime import timedelta
+from unittest.mock import Mock, patch
 
+import httpx
 import pytest
+from mcp.server import Server
+from mcp.types import Implementation
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import memory_transport
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp.client import build_server_params, build_servers_config
+from deerflow.mcp.session import create_session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connection", "message"),
+    [
+        ({}, "Missing 'transport'"),
+        ({"transport": "ftp"}, "Unsupported transport: ftp"),
+        ({"transport": "stdio"}, "'command' parameter is required for stdio"),
+        ({"transport": "stdio", "command": "fixture"}, "'args' parameter is required for stdio"),
+        ({"transport": "sse"}, "'url' parameter is required for SSE"),
+        ({"transport": "http"}, "'url' parameter is required for Streamable HTTP"),
+        ({"transport": "websocket"}, "'url' parameter is required for Websocket"),
+    ],
+)
+async def test_create_session_rejects_invalid_connections(connection, message):
+    with pytest.raises(ValueError, match=message):
+        async with create_session(connection):
+            pytest.fail("Invalid connection opened")
+
+
+@pytest.mark.asyncio
+async def test_stdio_session_expands_only_braced_env_values(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("MCP_VALUE", "fixture")
+    monkeypatch.delenv("MCP_UNSET", raising=False)
+    env = {"TOKEN": "${MCP_VALUE}:$MCP_VALUE:${MCP_UNSET}"}
+    connection = {
+        "transport": "stdio",
+        "command": "server",
+        "args": ["${MCP_VALUE}"],
+        "env": env,
+        "cwd": tmp_path,
+        "encoding": "ascii",
+        "encoding_error_handler": "replace",
+    }
+    with patch("deerflow.mcp.session.stdio_client", return_value=memory_transport(Server("local"))) as connect:
+        async with create_session(connection) as session:
+            assert (await session.initialize()).serverInfo.name == "local"
+
+    (params,) = connect.call_args.args
+    assert params.command == "server" and params.args == ["${MCP_VALUE}"]
+    assert params.cwd == tmp_path
+    assert (params.encoding, params.encoding_error_handler) == ("ascii", "replace")
+    assert params.env == {"TOKEN": "fixture:$MCP_VALUE:${MCP_UNSET}"}
+    assert env == {"TOKEN": "${MCP_VALUE}:$MCP_VALUE:${MCP_UNSET}"}
+    assert "TOKEN" in caplog.text and "fixture" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_websocket_session_uses_sdk_streams():
+    with patch("mcp.client.websocket.websocket_client", return_value=memory_transport(Server("socket"))) as connect:
+        async with create_session({"transport": "websocket", "url": "ws://example.test/mcp", "session_kwargs": None}) as session:
+            assert (await session.initialize()).serverInfo.name == "socket"
+    connect.assert_called_once_with(url="ws://example.test/mcp")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport", "options", "timeout", "read"),
+    [
+        ("sse", {}, 5, 300),
+        ("sse", {"timeout": 2.5, "sse_read_timeout": timedelta(seconds=18)}, 2.5, 18),
+        ("http", {}, 30, 300),
+        ("streamable_http", {"timeout": timedelta(seconds=1.5), "sse_read_timeout": 20}, 1.5, 20),
+        ("streamable-http", {"timeout": 3, "sse_read_timeout": 19.5}, 3, 19.5),
+    ],
+)
+async def test_remote_session_passes_http_options_and_closes_client(agent_mcp_transport, transport, options, timeout, read):
+    headers = {"Authorization": "Bearer discovery-secret"}
+    auth = httpx.Auth()
+    client = httpx.AsyncClient(headers=headers, auth=auth)
+    factory = Mock(return_value=client)
+    connection = {"transport": transport, "url": f"https://mcp.example/{transport}", "headers": headers, "auth": auth, "httpx_client_factory": factory, **options}
+
+    async with create_session(connection) as session:
+        assert agent_mcp_transport.sessions == []
+        await session.initialize()
+        await session.list_tools()
+    assert client.is_closed
+    factory.assert_called_once_with(headers=headers, timeout=httpx.Timeout(timeout, read=read), auth=auth)
+    assert agent_mcp_transport.sessions == ["Bearer discovery-secret"]
+    assert agent_mcp_transport.discoveries == ["Bearer discovery-secret"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminate", [True, False])
+async def test_http_session_termination_and_client_info(terminate):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if request.method == "GET":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {}, "serverInfo": {"name": "test", "version": "1"}}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result}, headers={"Mcp-Session-Id": "one"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    info = Implementation(name="test-client", version="2")
+    connection = {
+        "transport": "http",
+        "url": "https://mcp.example/mcp",
+        "httpx_client_factory": Mock(return_value=client),
+        "session_kwargs": {"client_info": info},
+    }
+    if not terminate:
+        connection["terminate_on_close"] = False
+    async with create_session(connection) as session:
+        await session.initialize()
+        assert not client.is_closed
+    assert client.is_closed
+    assert json.loads(requests[0].content)["params"]["clientInfo"]["name"] == "test-client"
+    assert [r.headers["mcp-session-id"] for r in requests if r.method == "DELETE"] == (["one"] if terminate else [])
 
 
 def test_build_server_params_stdio_success():
@@ -373,7 +499,6 @@ def test_build_server_params_excludes_tool_call_timeout():
 
 def test_parallel_search_example_is_explicitly_opt_in_and_uses_anonymous_http_transport():
     """The shipped example must not enable or authenticate the optional free server."""
-    import json
     from pathlib import Path
 
     example = json.loads((Path(__file__).parents[2] / "extensions_config.example.json").read_text())
