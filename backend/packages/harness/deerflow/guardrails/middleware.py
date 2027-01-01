@@ -15,6 +15,7 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.audit_context import GUARDRAIL_RECORDER_CONTEXT_KEY, resolve_audit_recorder
 from deerflow.authz.outcome import AuthorizationOutcome, put_authorization_outcome
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.guardrails.oap_adapter import adapt_guardrail_provider
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason, GuardrailRequest
 from deerflow.runtime.events.catalog import MIDDLEWARE_GUARDRAIL_TAG
 from deerflow.runtime.user_context import resolve_runtime_owner
@@ -22,6 +23,18 @@ from deerflow.runtime.user_context import resolve_runtime_owner
 logger = logging.getLogger(__name__)
 
 _REASON_MESSAGE_LIMIT = 500
+
+
+def _validated_decision(decision: object, *, method_name: str) -> GuardrailDecision:
+    """Reject a verdict that is not a ``GuardrailDecision`` with a real ``bool`` allow.
+
+    ``GuardrailDecision`` is a plain dataclass, so a custom or remote provider can
+    return ``GuardrailDecision(allow="false")`` or a non-decision object; a truthy
+    non-bool would otherwise be read as an allow and bypass ``fail_closed``.
+    """
+    if not isinstance(decision, GuardrailDecision) or type(decision.allow) is not bool:
+        raise TypeError(f"GuardrailProvider.{method_name} must return GuardrailDecision with a bool allow")
+    return decision
 
 
 class GuardrailMiddleware(AgentMiddleware[AgentState]):
@@ -34,7 +47,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
     """
 
     def __init__(self, provider: GuardrailProvider, *, fail_closed: bool = True, passport: str | None = None):
-        self.provider = provider
+        self.provider = adapt_guardrail_provider(provider)
         self.fail_closed = fail_closed
         self.passport = passport
 
@@ -189,7 +202,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         context = self._resolve_context(request)
         gr = self._build_request(request, context)
         try:
-            decision = self.provider.evaluate(gr)
+            decision = _validated_decision(self.provider.evaluate(gr), method_name="evaluate")
         except GraphBubbleUp:
             # Preserve LangGraph control-flow signals (interrupt/pause/resume).
             raise
@@ -239,7 +252,7 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         context = self._resolve_context(request)
         gr = self._build_request(request, context)
         try:
-            decision = await self.provider.aevaluate(gr)
+            decision = _validated_decision(await self.provider.aevaluate(gr), method_name="aevaluate")
         except GraphBubbleUp:
             # Preserve LangGraph control-flow signals (interrupt/pause/resume).
             raise
