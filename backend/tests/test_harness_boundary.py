@@ -22,7 +22,6 @@ BANNED_PREFIXES = ("app.",)
 
 # RFC #10115: prune each dependency as its caller moves to a public API.
 PRIVATE_FRAMEWORK_IMPORTS = {
-    ("app/channels/manager.py", "langgraph_sdk._async.LangGraphClient"),
     ("app/gateway/hitl_approval.py", "langgraph._internal._constants.NULL_TASK_ID"),
     ("packages/harness/deerflow/models/assistant_payload_replay.py", "langchain_openai.chat_models.base._format_message_content"),
     ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils"),
@@ -318,6 +317,26 @@ def _assignment_pairs(target: ast.AST, value: ast.expr) -> list[tuple[str, ast.e
     return []
 
 
+def _enclosing_header_exprs(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        exprs: list[ast.AST] = [
+            *node.decorator_list,
+            *node.args.defaults,
+            *(d for d in node.args.kw_defaults if d is not None),
+        ]
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg):
+            if arg is not None and arg.annotation is not None:
+                exprs.append(arg.annotation)
+        if node.returns is not None:
+            exprs.append(node.returns)
+        return exprs
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords]
+    if isinstance(node, ast.Lambda):
+        return [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+    return []
+
+
 @dataclass
 class _ScopeFrame:
     kind: str  # "module", "function", "class"
@@ -347,6 +366,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     """
 
     _DYNAMIC_IMPORT_FUNCS = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
+    _MAX_UNINSTALLED_MODULE_CANDIDATES = 64
 
     def __init__(self) -> None:
         self.targets: dict[str, int] = {}
@@ -358,33 +378,43 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             self.targets.setdefault(target, lineno)
 
     def _lookup_nonlocal(self, start_idx: int, name: str, *, modules_only: bool) -> set[str]:
+        result: set[str] = set()
         for outer in reversed(self._scopes[1:start_idx]):
-            if outer.kind != "function":
+            if outer.kind != "function" or name in outer.globals_:
                 continue
             table = outer.modules if modules_only else outer.names
+            if name in outer.nonlocals_:
+                result.update(table.get(name, set()))
+                continue
             if name in table:
-                return table[name]
-        return set()
+                return result | table[name]
+        return result
 
     def _lookup(self, name: str, *, modules_only: bool) -> set[str]:
+        result: set[str] = set()
         idx = len(self._scopes) - 1
         while idx >= 0:
             frame = self._scopes[idx]
             table = frame.modules if modules_only else frame.names
-            if frame.kind == "class":
-                if table.get(name):
-                    return table[name]
-            elif name in table:
-                return table[name]
             if name in frame.globals_:
                 mod_table = self._scopes[0].modules if modules_only else self._scopes[0].names
-                return mod_table.get(name, set() if modules_only else {name})
+                result.update(table.get(name, set()))
+                result.update(mod_table.get(name, set()))
+                if not modules_only and name not in mod_table:
+                    result.add(name)
+                return result
             if name in frame.nonlocals_:
-                return self._lookup_nonlocal(idx, name, modules_only=modules_only)
+                result.update(table.get(name, set()))
+                result.update(self._lookup_nonlocal(idx, name, modules_only=modules_only))
+                return result
+            if frame.kind == "class":
+                result.update(table.get(name, set()))
+            elif name in table:
+                return result | table[name]
             idx -= 1
             while idx > 0 and self._scopes[idx].kind == "class":
                 idx -= 1
-        return set() if modules_only else {name}
+        return result if (modules_only or result) else {name}
 
     def _resolve_name_paths(self, node: ast.expr) -> list[str]:
         if isinstance(node, ast.NamedExpr):
@@ -420,36 +450,59 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             return {name.value if _has_nonempty_fromlist(call) else name.value.partition(".")[0]}
         return set()
 
-    def _resolve_module_expr(self, node: ast.expr) -> set[str]:
+    def _resolve_module_candidates(
+        self,
+        node: ast.expr,
+        *,
+        edge_deps: dict[tuple[str, str], set[int]] | None = None,
+    ) -> dict[str, set[int]]:
+        def merge(dst: dict[str, set[int]], src: dict[str, set[int]]) -> None:
+            for path, deps in src.items():
+                if path in dst:
+                    dst[path] |= deps
+                else:
+                    dst[path] = set(deps)
+
         if isinstance(node, ast.NamedExpr):
-            return self._resolve_module_expr(node.value)
+            return self._resolve_module_candidates(node.value, edge_deps=edge_deps)
         if isinstance(node, ast.IfExp):
-            return self._resolve_module_expr(node.body) | self._resolve_module_expr(node.orelse)
+            out = self._resolve_module_candidates(node.body, edge_deps=edge_deps)
+            merge(out, self._resolve_module_candidates(node.orelse, edge_deps=edge_deps))
+            return out
         if isinstance(node, ast.BoolOp):
-            return set().union(*(self._resolve_module_expr(value) for value in node.values))
+            out: dict[str, set[int]] = {}
+            for value in node.values:
+                merge(out, self._resolve_module_candidates(value, edge_deps=edge_deps))
+            return out
         attrs: list[str] = []
         current: ast.AST = node
         while isinstance(current, ast.Attribute):
             attrs.append(current.attr)
             current = current.value
         if isinstance(current, ast.Name):
-            roots = self._lookup(current.id, modules_only=True)
+            roots = {path: set(edge_deps.get((current.id, path), set())) if edge_deps is not None else set() for path in self._lookup(current.id, modules_only=True)}
         elif isinstance(current, ast.Call):
-            roots = self._dynamic_import_return_modules(current)
+            roots = {path: set() for path in self._dynamic_import_return_modules(current)}
         elif isinstance(current, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
-            roots = self._resolve_module_expr(current)
+            roots = self._resolve_module_candidates(current, edge_deps=edge_deps)
         else:
-            return set()
+            return {}
         if not attrs:
-            return set(roots)
+            return roots
+        attr_id = id(node)
         suffix = list(reversed(attrs))
-        resolved: set[str] = set()
-        for root in roots:
+        resolved: dict[str, set[int]] = {}
+        for root, deps in roots.items():
+            if attr_id in deps:
+                continue
             candidate = ".".join([root, *suffix])
             status = _module_path_status(candidate)
             if status is True or (status is None and all(part == part.lower() for part in suffix)):
-                resolved.add(candidate)
+                merge(resolved, {candidate: deps | {attr_id}})
         return resolved
+
+    def _resolve_module_expr(self, node: ast.expr) -> set[str]:
+        return set(self._resolve_module_candidates(node))
 
     def _collect_scope(
         self,
@@ -474,6 +527,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
 
         def collect_comp_walrus(node: ast.AST) -> None:
             if isinstance(node, ast.Lambda):
+                for expr in _enclosing_header_exprs(node):
+                    collect_comp_walrus(expr)
                 return
             if isinstance(node, ast.NamedExpr):
                 mark_local(node.target.id)
@@ -484,8 +539,15 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         def walk_shallow(node: ast.AST) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 mark_local(node.name)
+                for expr in _enclosing_header_exprs(node):
+                    walk_shallow(expr)
                 return
             if isinstance(node, ast.Lambda):
+                for expr in _enclosing_header_exprs(node):
+                    walk_shallow(expr)
+                return
+            if isinstance(node, getattr(ast, "TypeAlias", ())):
+                mark_local(node.name.id)
                 return
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 if not is_comprehension:
@@ -560,11 +622,6 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         for stmt in nodes:
             walk_shallow(stmt)
 
-        for name in globals_ | nonlocals_:
-            if not names.get(name):
-                names.pop(name, None)
-            if not modules.get(name):
-                modules.pop(name, None)
         return _ScopeFrame(kind=kind, names=names, modules=modules, globals_=globals_, nonlocals_=nonlocals_), assignments
 
     def _visit_scope(
@@ -576,23 +633,29 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         is_comprehension: bool = False,
     ) -> None:
         frame, assignments = self._collect_scope(kind, nodes, initial_locals=initial_locals, is_comprehension=is_comprehension)
+        edge_deps: dict[tuple[str, str], set[int]] = {}
         self._scopes.append(frame)
         try:
             changed = True
             while changed and assignments:
                 changed = False
                 for target_name, value in assignments:
-                    resolved_mods = self._resolve_module_expr(value)
+                    resolved_mods = self._resolve_module_candidates(value, edge_deps=edge_deps)
                     if resolved_mods:
                         mod_set = frame.modules.setdefault(target_name, set())
-                        if target_name in frame.globals_:
-                            mod_set.update(self._scopes[0].modules.get(target_name, set()))
-                        elif target_name in frame.nonlocals_:
-                            mod_set.update(self._lookup_nonlocal(len(self._scopes) - 1, target_name, modules_only=True))
-                        if not resolved_mods.issubset(mod_set):
-                            mod_set.update(resolved_mods)
-                            frame.names.setdefault(target_name, set()).update(resolved_mods)
-                            changed = True
+                        name_set = frame.names.setdefault(target_name, set())
+                        for path, deps in resolved_mods.items():
+                            key = (target_name, path)
+                            if path not in mod_set:
+                                if len(mod_set) >= self._MAX_UNINSTALLED_MODULE_CANDIDATES and _module_path_status(path) is None:
+                                    continue
+                                mod_set.add(path)
+                                name_set.add(path)
+                                edge_deps[key] = set(deps)
+                                changed = True
+                            elif not deps and edge_deps.get(key):
+                                edge_deps[key] = set()
+                                changed = True
                     func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
                     if func_paths:
                         name_set = frame.names.setdefault(target_name, set())
@@ -608,17 +671,10 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         self._visit_scope("module", list(node.body))
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        for decorator in node.decorator_list:
-            self.visit(decorator)
         for type_param in getattr(node, "type_params", ()):
             self.visit(type_param)
-        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
-            self.visit(default)
-        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg):
-            if arg is not None and arg.annotation is not None:
-                self.visit(arg.annotation)
-        if node.returns is not None:
-            self.visit(node.returns)
+        for expr in _enclosing_header_exprs(node):
+            self.visit(expr)
         self._visit_scope("function", list(node.body), initial_locals=_param_names(node.args))
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -628,19 +684,15 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         self._visit_function(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        for decorator in node.decorator_list:
-            self.visit(decorator)
         for type_param in getattr(node, "type_params", ()):
             self.visit(type_param)
-        for base in node.bases:
-            self.visit(base)
-        for keyword in node.keywords:
-            self.visit(keyword)
+        for expr in _enclosing_header_exprs(node):
+            self.visit(expr)
         self._visit_scope("class", list(node.body))
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
-            self.visit(default)
+        for expr in _enclosing_header_exprs(node):
+            self.visit(expr)
         self._visit_scope("function", [node.body], initial_locals=_param_names(node.args))
 
     def _visit_comprehension(self, generators: list[ast.comprehension], elements: list[ast.AST]) -> None:
@@ -851,6 +903,89 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         encoding="utf-8",
     )
     assert _private_framework_imports(comp_shadow) == {}
+
+    cyclic_optional = tmp_path / "cyclic_optional.py"
+    cyclic_optional.write_text(
+        "import langchain_optional as models\n"
+        "models = models.chat_models\n"
+        "models.ChatModel\n"
+        "import langchain_optional as a\n"
+        "b = a.chat_models\n"
+        "a = b.base\n"
+        "a._helper\n"
+        "import langchain_optional as fan\n" + "".join(f"fan = fan.s{i}\n" for i in range(16)) + "fan.PublicClass\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(cyclic_optional) == {
+        "langchain_optional._helper": 7,
+        "langchain_optional.chat_models.base._helper": 7,
+    }
+
+    declared_union = tmp_path / "declared_union.py"
+    declared_union.write_text(
+        "import langchain_openai.chat_models.base as pkg\n"
+        "def cond_global(enabled):\n"
+        "    global pkg\n"
+        "    if enabled:\n"
+        "        import os as pkg\n"
+        "    return pkg._create_usage_metadata\n"
+        "def outer_nonlocal(enabled):\n"
+        "    import langchain_openai.chat_models.base as nl\n"
+        "    def mid():\n"
+        "        nonlocal nl\n"
+        "        if enabled:\n"
+        "            import os as nl\n"
+        "        def leaf():\n"
+        "            nonlocal nl\n"
+        "            return nl._convert_delta_to_message_chunk\n"
+        "        return leaf\n"
+        "class ClassFallback:\n"
+        "    helper = pkg._format_message_content\n"
+        "    import os as pkg\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(declared_union) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 6,
+        "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 15,
+        "langchain_openai.chat_models.base._format_message_content": 18,
+    }
+
+    header_walrus = tmp_path / "header_walrus.py"
+    header_walrus.write_text(
+        "import langchain_openai.chat_models.base as base\n"
+        "def f(x=(d_alias := base), *, y=(kw_alias := base)):\n"
+        "    pass\n"
+        "def g(x: (ann_alias := base)) -> (ret_alias := base):\n"
+        "    pass\n"
+        "@dec(dec_alias := base)\n"
+        "def h():\n"
+        "    pass\n"
+        "lam = lambda x=(lam_alias := base): x\n"
+        "class Sub((cls_alias := base).Base, metaclass=(meta_alias := base)):\n"
+        "    pass\n"
+        "[(lambda y=(comp_lam := base): y) for _ in [1]]\n"
+        "d_alias._d\n"
+        "kw_alias._kw\n"
+        "ann_alias._ann\n"
+        "ret_alias._ret\n"
+        "dec_alias._dec\n"
+        "lam_alias._lam\n"
+        "cls_alias._cls\n"
+        "meta_alias._meta\n"
+        "comp_lam._comp\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(header_walrus) == {
+        "langchain_openai.chat_models.base._d": 13,
+        "langchain_openai.chat_models.base._kw": 14,
+        "langchain_openai.chat_models.base._ann": 15,
+        "langchain_openai.chat_models.base._ret": 16,
+        "langchain_openai.chat_models.base._dec": 17,
+        "langchain_openai.chat_models.base._lam": 18,
+        "langchain_openai.chat_models.base._cls": 19,
+        "langchain_openai.chat_models.base._meta": 20,
+        "langchain_openai.chat_models.base._comp": 21,
+    }
 
 
 def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
