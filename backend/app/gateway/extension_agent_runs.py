@@ -620,11 +620,11 @@ class _BoundAgentRuns:
             return None
 
     async def coordination_approval_pending(self, *, thread_id, checkpoint_id, frozen_input):
-        from app.gateway.deps import get_checkpointer
+        from app.gateway.deps import get_thread_state_store
         from app.gateway.hitl_approval import matches_unconsumed_approval, worker_approval_checkpoint
 
         async with self._request("threads:read", thread_id) as request:
-            checkpoint = await worker_approval_checkpoint(get_checkpointer(request), thread_id, checkpoint_id)
+            checkpoint = await worker_approval_checkpoint(get_thread_state_store(request), thread_id, checkpoint_id)
             return checkpoint is not None and matches_unconsumed_approval(checkpoint, frozen_input["command"], frozen_input.get("resumed_interrupt_id"))
 
     async def coordination_artifacts(self, *, thread_id, run_id):

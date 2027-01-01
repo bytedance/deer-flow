@@ -2319,9 +2319,22 @@ async def test_worker_recovers_delta_approval_on_shutdown(worker_gateway, monkey
 
 
 @pytest.mark.asyncio
+async def test_coordination_approval_uses_installed_thread_state_store(host):
+    control, request, _ = host
+    state = request.app.state
+    state.thread_store = SimpleNamespace(check_access=AsyncMock(return_value=True))
+    state.thread_state_store = SimpleNamespace(aget_checkpoint=AsyncMock(return_value=None))
+    runs = control.bind(request)
+
+    assert not await runs.coordination_approval_pending(thread_id="worker", checkpoint_id="pause", frozen_input={})
+    state.thread_state_store.aget_checkpoint.assert_awaited_once_with({"configurable": {"thread_id": "worker", "checkpoint_ns": ""}})
+
+
+@pytest.mark.asyncio
 async def test_worker_approval_requires_title_or_history_only_updates():
     from app.gateway.hitl_approval import worker_approval_checkpoint
     from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN
+    from deerflow.runtime import LangGraphThreadStateStore
 
     parent = SimpleNamespace(
         metadata={WORKER_CHECKPOINT_RUN: "asking"},
@@ -2335,28 +2348,31 @@ async def test_worker_approval_requires_title_or_history_only_updates():
         pending_writes=[],
     )
     saver = SimpleNamespace(aget_tuple=AsyncMock(side_effect=lambda config: parent if config["configurable"].get("checkpoint_id") == "pause" else head))
-    assert await worker_approval_checkpoint(saver, "worker", "head") is parent
+    store = LangGraphThreadStateStore(saver)
+    pause = await store.aget_checkpoint(head.parent_config)
+    assert pause.checkpoint_id == "pause"
+    assert await worker_approval_checkpoint(store, "worker", "head") == pause
     head.checkpoint["channel_versions"]["messages"] = "v2"
-    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") is None
     head.metadata["writes"] = {"runtime_interrupt_title": {"title": "Report"}}
-    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") is None
     head.checkpoint["channel_versions"]["messages"] = "v1"
     head.pending_writes = [("other", "messages", [])]
-    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") is None
     head.pending_writes = []
     head.metadata["writes"] = {"other": {}}
-    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") is None
 
     head.metadata["writes"] = {"runtime_run_duration": {}}
     head.checkpoint["channel_values"] = {}
     head.checkpoint["channel_versions"] = {"messages": "v2"}
-    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") is None
     head.checkpoint["channel_versions"] = {"messages": "v1"}
-    assert await worker_approval_checkpoint(saver, "worker", "head") is parent
-    assert await worker_approval_checkpoint(saver, "worker", "pause") is parent
-    assert await worker_approval_checkpoint(saver, "worker", "sibling") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") == pause
+    assert await worker_approval_checkpoint(store, "worker", "pause") == pause
+    assert await worker_approval_checkpoint(store, "worker", "sibling") is None
     parent.metadata[WORKER_CHECKPOINT_RUN] = "other"
-    assert await worker_approval_checkpoint(saver, "worker", "head") is None
+    assert await worker_approval_checkpoint(store, "worker", "head") is None
 
 
 @pytest.mark.asyncio

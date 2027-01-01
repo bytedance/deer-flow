@@ -8,7 +8,7 @@ from deerflow_extension_api.agent_runs import AgentRunError, ExecutionFence
 
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
-from deerflow.runtime.goal import goal_waits_for_external_result, read_thread_goal
+from deerflow.runtime.goal import goal_waits_for_external_result
 from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
 
 logger = logging.getLogger(__name__)
@@ -155,6 +155,8 @@ class BatchContinuations:
                 logger.warning("Batch %s follow-up cancellation failed for run %s (non-fatal)", batch_id, run_id, exc_info=True)
 
     async def source_finished(self, record):
+        from app.gateway.deps import get_app_thread_state_store
+
         if record.stop_reason == "goal_wakeup_superseded":
             return
         hard_stopped = record.stop_reason in GOAL_RUN_HARD_STOP_REASONS
@@ -170,6 +172,6 @@ class BatchContinuations:
                     await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
                 except Exception:
                     logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
-        goal = await read_thread_goal(self.app.state.checkpointer, record.thread_id)
+        goal = await get_app_thread_state_store(self.app).aread_goal(record.thread_id)
         if goal and goal.get("status") == "active" and goal.get("created_at"):
             await repo.suppress_thread_continuations(record.thread_id, goal_created_at=goal["created_at"])

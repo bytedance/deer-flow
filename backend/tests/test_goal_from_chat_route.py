@@ -34,6 +34,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.gateway.routers import threads
+from deerflow.runtime.goal import read_thread_goal
 from deerflow.runtime.goal_synthesis import GoalSynthesisError, GoalSynthesisUnclear
 from deerflow.runtime.runs.manager import ConflictError
 
@@ -175,7 +176,7 @@ def test_from_chat_busy_precheck_409s_before_any_llm_call(monkeypatch):
     synthesis.assert_not_awaited()
     assert run_manager.reservations == 0
     # Nothing was saved.
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_precheck_failure_degrades_to_synthesis(monkeypatch):
@@ -246,7 +247,7 @@ def test_from_chat_pending_clarification_422s_before_synthesis(monkeypatch):
     assert response.json()["detail"] == {"code": "pending_clarification"}
     synthesis.assert_not_awaited()
     assert run_manager.reservations == 0
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_rejects_pending_tool_approval(monkeypatch):
@@ -269,7 +270,7 @@ def test_from_chat_rejects_pending_tool_approval(monkeypatch):
     assert response.json()["detail"]["code"] == "approval_pending"
     synthesis.assert_not_awaited()
     assert run_manager.reservations == 0
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_answered_clarification_is_not_pending(monkeypatch):
@@ -335,7 +336,7 @@ def test_from_chat_unclear_422s_without_leaking_the_model_reason(monkeypatch):
     assert response.json()["detail"] == {"code": "unclear"}
     assert "sk-secret" not in body and "provider-side note" not in body
     assert run_manager.reservations == 0
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_synthesis_failure_502s(monkeypatch):
@@ -347,7 +348,7 @@ def test_from_chat_synthesis_failure_502s(monkeypatch):
 
     assert response.status_code == 502
     assert response.json()["detail"] == {"code": "synthesis_failed"}
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_success_saves_goal_through_the_reservation_path(monkeypatch):
@@ -364,7 +365,7 @@ def test_from_chat_success_saves_goal_through_the_reservation_path(monkeypatch):
     assert goal["objective"] == objective
     assert goal["status"] == "active"
     assert run_manager.reservations == 1
-    saved = asyncio.run(threads.read_thread_goal(checkpointer, "t-fc"))
+    saved = asyncio.run(read_thread_goal(checkpointer, "t-fc"))
     assert saved is not None and saved["objective"] == objective
 
 
@@ -401,7 +402,7 @@ def test_from_chat_save_conflict_409s_like_put(monkeypatch):
 
     assert response.status_code == 409
     assert response.json()["detail"] == _PUT_BUSY_DETAIL
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_denied_model_is_rejected_before_synthesis(monkeypatch):
@@ -432,7 +433,7 @@ def test_from_chat_denied_model_is_rejected_before_synthesis(monkeypatch):
     assert seen == [(None, False)]
     synthesis.assert_not_awaited()
     assert run_manager.reservations == 0
-    assert asyncio.run(threads.read_thread_goal(checkpointer, "t-fc")) is None
+    assert asyncio.run(read_thread_goal(checkpointer, "t-fc")) is None
 
 
 def test_from_chat_allowed_model_reaches_synthesis(monkeypatch):
@@ -473,7 +474,7 @@ def test_from_chat_checkpoint_moved_during_synthesis_409s_goal_changed(monkeypat
     assert response.status_code == 409
     assert response.json()["detail"] == {"code": "goal_changed"}
     # The user's newer goal survived: the stale objective was never written.
-    saved = asyncio.run(threads.read_thread_goal(checkpointer, "t-fc"))
+    saved = asyncio.run(read_thread_goal(checkpointer, "t-fc"))
     assert saved is not None and saved["objective"] == newer_goal_objective
 
 

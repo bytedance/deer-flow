@@ -32,7 +32,7 @@ from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
 from app.gateway.checkpoint_lineage import checkpoint_configurable, checkpoint_exists, checkpoint_messages
-from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
+from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, get_thread_state_store, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
     INTERNAL_OWNER_USER_ID_HEADER_NAME,
@@ -81,6 +81,7 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
+    LangGraphThreadStateStore,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -91,6 +92,7 @@ from deerflow.runtime import (
     StreamGap,
     StreamProducerLeaseState,
     ThreadOperationKind,
+    ThreadStateStore,
     UnsupportedStrategyError,
     build_state_mutation_graph,
     run_agent,
@@ -98,11 +100,9 @@ from deerflow.runtime import (
 )
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
-    CheckpointModeMismatchError,
-    checkpoint_tuple_uses_delta,
     inject_checkpoint_mode,
 )
-from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_state_schema
+from deerflow.runtime.checkpoint_state import graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
@@ -2027,112 +2027,6 @@ def _state_accessor_graph(agent_factory: Any, assistant_id: str | None, mode: st
         return graph
 
 
-class _RawCheckpointSnapshot:
-    """StateSnapshot-shaped view over a raw checkpoint tuple (full mode only).
-
-    ``next``/``tasks`` are not derivable without the compiled graph and
-    degrade to empty; everything the read endpoints serialize (values,
-    metadata, config ancestry, created_at) comes straight from the tuple.
-    """
-
-    __slots__ = ("checkpoint_exists", "config", "values", "metadata", "parent_config", "created_at", "tasks", "tasks_known", "next", "channel_versions")
-
-    def __init__(self, config: dict[str, Any], tup: Any | None) -> None:
-        self.checkpoint_exists = tup is not None
-        saved_config = getattr(tup, "config", None)
-        self.config = (saved_config if isinstance(saved_config, Mapping) else None) or config
-        raw_checkpoint = getattr(tup, "checkpoint", None)
-        checkpoint = raw_checkpoint if isinstance(raw_checkpoint, Mapping) else {}
-        channel_values = checkpoint.get("channel_values")
-        self.values = dict(channel_values) if isinstance(channel_values, Mapping) else {}
-        raw_metadata = getattr(tup, "metadata", None)
-        self.metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
-        self.parent_config = getattr(tup, "parent_config", None)
-        self.created_at = checkpoint.get("ts") or self.metadata.get("created_at", "")
-        self.tasks: tuple = ()
-        self.tasks_known = False
-        self.next: tuple = ()
-        versions = checkpoint.get("channel_versions")
-        self.channel_versions = dict(versions) if isinstance(versions, dict) else None
-
-
-class _RawCheckpointReadAccessor:
-    """Degraded full-mode read accessor for when the agent factory is down.
-
-    Full-mode checkpoints persist complete ``channel_values``, so reads do not
-    need the compiled graph. The fail-closed delta gate still applies: delta
-    checkpoints are rejected with :class:`CheckpointModeMismatchError` instead
-    of being served as partial state. Writes are unsupported — mutation paths
-    keep using the graph-backed accessor.
-    """
-
-    def __init__(self, checkpointer: Any, mode: str) -> None:
-        self.checkpointer = checkpointer
-        self.mode = mode
-
-    @staticmethod
-    def _gate(tup: Any) -> None:
-        metadata = getattr(tup, "metadata", None)
-        if metadata is not None and not isinstance(metadata, Mapping):
-            return
-        if checkpoint_tuple_uses_delta(tup):
-            raise CheckpointModeMismatchError("Thread requires delta mode; materialize and convert its checkpoints before using full mode.")
-
-    async def aget(self, config: dict[str, Any]) -> _RawCheckpointSnapshot:
-        tup = await self.checkpointer.aget_tuple(config)
-        self._gate(tup)
-        return _RawCheckpointSnapshot(config, tup)
-
-    async def aget_with_pending_writes(self, config: dict[str, Any]) -> CheckpointStateRead:
-        """Full-mode degraded read retaining task confidence from the same tuple."""
-
-        tup = await self.checkpointer.aget_tuple(config)
-        self._gate(tup)
-        if tup is None:
-            return CheckpointStateRead(None, None, (), True, True, False, "empty", {})
-        helper = CheckpointStateAccessor(graph=None, checkpointer=self.checkpointer, mode="full")
-        snapshot = _RawCheckpointSnapshot(config, tup)
-        materializable = helper._has_materializable_shape(tup)
-        classification = await helper._classify_head(tup) if materializable else "unresolved"
-        writes, writes_known, statuses = helper._read_pending_task_statuses(tup, snapshot)
-        raw_config = getattr(tup, "config", None)
-        raw_configurable = raw_config.get("configurable", {}) if isinstance(raw_config, Mapping) else {}
-        configurable = raw_configurable if isinstance(raw_configurable, Mapping) else {}
-        raw_checkpoint = getattr(tup, "checkpoint", None)
-        checkpoint = raw_checkpoint if isinstance(raw_checkpoint, Mapping) else {}
-        checkpoint_id = configurable.get("checkpoint_id") or checkpoint.get("id")
-        return CheckpointStateRead(snapshot, checkpoint_id if isinstance(checkpoint_id, str) else None, writes, writes_known, False, False, classification, statuses)
-
-    async def ahistory(self, config: dict[str, Any], *, limit: int | None = None) -> list[_RawCheckpointSnapshot]:
-        if limit is not None and limit <= 0:
-            return []
-        result: list[_RawCheckpointSnapshot] = []
-        before = None
-        walk_config = config
-        if config.get("configurable", {}).get("checkpoint_id"):
-            # Pregel's get_state_history treats config.checkpoint_id as the
-            # inclusive start of the walk, while alist(before=...) is
-            # exclusive — fetch the anchor explicitly so the degraded path
-            # matches the graph path.
-            before = config
-            walk_config = {
-                **config,
-                "configurable": {k: v for k, v in config.get("configurable", {}).items() if k != "checkpoint_id"},
-            }
-            anchor = await self.checkpointer.aget_tuple(before)
-            self._gate(anchor)
-            if anchor is not None:
-                result.append(_RawCheckpointSnapshot(config, anchor))
-        if limit is None or len(result) < limit:
-            remaining = None if limit is None else limit - len(result)
-            async for tup in self.checkpointer.alist(walk_config, before=before, limit=remaining):
-                self._gate(tup)
-                result.append(_RawCheckpointSnapshot(config, tup))
-                if limit is not None and len(result) >= limit:
-                    break
-        return result
-
-
 def build_checkpoint_state_accessor(
     request: Request,
     *,
@@ -2140,7 +2034,7 @@ def build_checkpoint_state_accessor(
     assistant_id: str | None = None,
     checkpoint_id: str | None = None,
     checkpoint_ns: str = "",
-) -> tuple[CheckpointStateAccessor, dict[str, Any]]:
+) -> tuple[ThreadStateStore, dict[str, Any]]:
     """Build the mode-selected lead graph used for materialized checkpoint state."""
     ctx = get_run_context(request)
     try:
@@ -2183,10 +2077,10 @@ def build_checkpoint_state_accessor(
             thread_id,
             exc_info=True,
         )
-        return _RawCheckpointReadAccessor(ctx.checkpointer, ctx.checkpoint_channel_mode), config
-    accessor = CheckpointStateAccessor.bind(
-        graph,
+        return LangGraphThreadStateStore(ctx.checkpointer, ctx.checkpoint_channel_mode), config
+    accessor = LangGraphThreadStateStore(
         ctx.checkpointer,
+        graph=graph,
         store=ctx.store,
         mode=ctx.checkpoint_channel_mode,
     )
@@ -2200,7 +2094,7 @@ async def abuild_checkpoint_state_accessor(
     assistant_id: str | None = None,
     checkpoint_id: str | None = None,
     checkpoint_ns: str = "",
-) -> tuple[CheckpointStateAccessor, dict[str, Any]]:
+) -> tuple[ThreadStateStore, dict[str, Any]]:
     """Async variant of :func:`build_checkpoint_state_accessor`.
 
     Identical accessor construction, but the agent-factory assembly — which
@@ -2255,7 +2149,7 @@ async def build_thread_checkpoint_state_accessor(
     checkpoint_id: str | None = None,
     checkpoint_ns: str = "",
     fail_closed: bool = False,
-) -> tuple[CheckpointStateAccessor, dict[str, Any]]:
+) -> tuple[ThreadStateStore, dict[str, Any]]:
     """Single resolution boundary for state endpoints.
 
     Thread metadata -> assistant_id -> effective assistant graph. Materializing
@@ -2347,13 +2241,13 @@ async def apply_checkpoint_to_run_config(
     if checkpoint_map is not None:
         read_config["configurable"]["checkpoint_map"] = checkpoint_map
 
-    checkpointer = get_checkpointer(request)
+    state_store = get_thread_state_store(request)
     try:
-        checkpoint_tuple = await checkpointer.aget_tuple(read_config)
+        exists = await state_store.aexists(read_config)
     except Exception as exc:
         logger.exception("Failed to validate checkpoint %s for thread %s", checkpoint_id, sanitize_log_param(thread_id))
         raise HTTPException(status_code=500, detail="Failed to validate checkpoint") from exc
-    if checkpoint_tuple is None:
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Checkpoint {checkpoint_id} not found")
 
     configurable = config.setdefault("configurable", {})
@@ -2393,7 +2287,8 @@ async def ensure_checkpoint_history_seeded(
         return
 
     checkpoint_config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-    if await get_checkpointer(request).aget_tuple(checkpoint_config) is None:
+    state_store = get_thread_state_store(request)
+    if not await state_store.aexists(checkpoint_config):
         return
 
     async def read_head() -> Any:
@@ -2408,7 +2303,7 @@ async def ensure_checkpoint_history_seeded(
     async with reserve_history_seed(request, thread_id) as reservation:
         if reservation is not None and await event_store.list_messages(thread_id, limit=1, user_id=None):
             return
-        if await get_checkpointer(request).aget_tuple(checkpoint_config) is None:
+        if not await state_store.aexists(checkpoint_config):
             return
 
         snapshot = await read_head()
@@ -3613,8 +3508,8 @@ async def start_run_reporting_reuse(
                             # turn a retry into an unvalidated new replay.
                             if replay_head is None:
                                 raise HTTPException(409, "Replay target changed. Prepare the replay again.")
-                            current = await get_checkpointer(request).aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
-                            if current is None or current.checkpoint["id"] != replay_head:
+                            current = await get_thread_state_store(request).aget_checkpoint({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+                            if current is None or current.checkpoint_id != replay_head:
                                 raise HTTPException(409, "Replay target changed. Prepare the replay again.")
                         if check_queue:
                             await check_queue(record.run_id)

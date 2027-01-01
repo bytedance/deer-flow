@@ -24,6 +24,7 @@ from app.gateway.checkpoint_lineage import (
     resolve_channel_versions,
     resolve_stamp_candidate_versions,
 )
+from deerflow.runtime import LangGraphThreadStateStore
 from deerflow.runtime.checkpoint_state import CheckpointStateUnavailable
 
 THREAD_ID = "thread-1"
@@ -557,9 +558,7 @@ def test_degraded_raw_read_accessor_classifies_via_carried_versions() -> None:
         head = await saver.aget_tuple(config)
         await _post_strip_writes(saver, head)
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
-        raw = _RawCheckpointReadAccessor(saver, "full")
+        raw = LangGraphThreadStateStore(saver, "full")
         leaf_snap = await raw.aget(config)
         parent_config = getattr(leaf_snap, "parent_config", None)
         parent_snap = await raw.aget(parent_config) if isinstance(parent_config, dict) else None
@@ -600,10 +599,8 @@ def test_degraded_raw_pending_read_happy_path_projects_valid_writes() -> None:
                 self.reads.append(config.get("configurable", {}).get("checkpoint_id"))
                 return tup
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
         saver = Saver()
-        read = await _RawCheckpointReadAccessor(saver, "full").aget_with_pending_writes({})
+        read = await LangGraphThreadStateStore(saver, "full").aget_with_pending_writes({})
 
         assert read.snapshot.values["messages"][0].content == "visible"
         assert read.checkpoint_id == _RAW_HEAD_ID
@@ -631,10 +628,8 @@ def test_degraded_raw_pending_read_reads_duration_parent_at_most_once() -> None:
                 self.reads.append(checkpoint_id)
                 return parent if checkpoint_id == _RAW_PARENT_ID else head
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
         saver = Saver()
-        read = await _RawCheckpointReadAccessor(saver, "full").aget_with_pending_writes({})
+        read = await LangGraphThreadStateStore(saver, "full").aget_with_pending_writes({})
 
         assert read.head_classification == "duration_only"
         assert saver.reads == [None, _RAW_PARENT_ID]
@@ -668,9 +663,7 @@ def test_degraded_raw_pending_read_tolerates_malformed_shapes(config_value, chec
             async def aget_tuple(self, _config):
                 return tup
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
-        read = await _RawCheckpointReadAccessor(Saver(), "full").aget_with_pending_writes({})
+        read = await LangGraphThreadStateStore(Saver(), "full").aget_with_pending_writes({})
 
         assert read.snapshot is not None
         assert read.head_classification == "unresolved"

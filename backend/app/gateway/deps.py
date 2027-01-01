@@ -42,10 +42,12 @@ from deerflow.runtime import (
     ORPHAN_RECOVERY_STOP_REASON,
     STARTUP_ORPHAN_RECOVERY_ERROR,
     ConflictError,
+    LangGraphThreadStateStore,
     RunContext,
     RunManager,
     StreamBridge,
     ThreadOperationKind,
+    ThreadStateStore,
 )
 from deerflow.runtime.events.store.base import RunEventStore
 from deerflow.runtime.runs.store.base import RunStore
@@ -1730,6 +1732,21 @@ get_project_document_repo = _require("project_document_repo", "Projects")
 def get_store(request: Request):
     """Return the global store (may be ``None`` if not configured)."""
     return getattr(request.app.state, "store", None)
+
+
+def get_app_thread_state_store(app: FastAPI) -> ThreadStateStore:
+    """Resolve the same reader for requests and background continuations."""
+    store = getattr(app.state, "thread_state_store", None)
+    if store is not None:
+        return store
+    checkpointer = getattr(app.state, "checkpointer", None)
+    if checkpointer is None:
+        raise HTTPException(status_code=503, detail="Checkpointer not available")
+    return LangGraphThreadStateStore(checkpointer, getattr(app.state, "checkpoint_channel_mode", "full"))
+
+
+def get_thread_state_store(request: Request) -> ThreadStateStore:
+    return get_app_thread_state_store(request.app)
 
 
 def get_thread_store(request: Request) -> ThreadMetaStore:
