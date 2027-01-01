@@ -60,8 +60,9 @@ async def test_invoke_acp_agent_setup_does_not_block_event_loop(monkeypatch, tmp
             captured["prompt"] = kwargs
 
     @contextlib.asynccontextmanager
-    async def fake_spawn_agent_process(client, command, *args, env=None, cwd=None):
+    async def fake_spawn_agent_process(client, command, *args, env=None, cwd=None, transport_kwargs=None):
         captured["cwd"] = cwd
+        captured["transport_kwargs"] = transport_kwargs
         # An agent process that stays alive for the whole exchange.
         yield _Connection(), SimpleNamespace(stderr=None, wait=asyncio.Event().wait)
 
@@ -79,5 +80,6 @@ async def test_invoke_acp_agent_setup_does_not_block_event_loop(monkeypatch, tmp
     expected_cwd = tmp_path / "threads" / "thread-1" / "acp-workspace"
     assert result == "(no response)"
     assert captured["cwd"] == str(expected_cwd)
+    assert captured["transport_kwargs"] == {"limit": acp_tool._ACP_STREAM_READER_LIMIT}
     assert captured["new_session"]["mcp_servers"] == [{"name": "test-server", "type": "http", "url": "https://example.test/mcp", "headers": []}]
     assert expected_cwd.is_dir()
