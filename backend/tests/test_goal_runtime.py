@@ -110,6 +110,15 @@ def test_goal_preserves_literal_think_tags_in_markdown():
     assert goal.latest_visible_assistant_signature([first]) != goal.latest_visible_assistant_signature([last])
 
 
+def test_goal_ignores_fences_inside_reasoning_after_inline_code():
+    prefix = "Use `x`.<think>draft\n~~~xml\n</think>\n~~~\n"
+    first = AIMessage(content=prefix + "<think>first</think>\n~~~")
+    second = AIMessage(content=prefix + "<think>second</think>\n~~~")
+
+    assert goal.format_visible_conversation([first]) == "Assistant: Use `x`.\n~~~\n<think>first</think>\n~~~"
+    assert goal.latest_visible_assistant_signature([first]) != goal.latest_visible_assistant_signature([second])
+
+
 def _file_task_messages():
     return [
         HumanMessage(content="Summarize harvest.csv into outputs/summary.json"),

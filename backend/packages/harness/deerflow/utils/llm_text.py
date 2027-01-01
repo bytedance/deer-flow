@@ -15,6 +15,7 @@ _THINK_OPEN_PREFIX_RE = re.compile(r"<think(?=[\s>]|/>|$)", re.IGNORECASE)
 _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
 # Only block source ranges matter. Treat <think> as text, never as an HTML block.
 _MARKDOWN_BLOCKS = MarkdownIt("commonmark", {"html": False}).disable(["inline", "reference"])
+_LINE_BREAK_RE = re.compile(r"\r\n?|\n")
 _CODE_MARKER_RE = re.compile(r"`|~~~| {4}|\t")
 _INLINE_TOKEN_RE = re.compile(rf"`+|{_THINK_OPEN_PREFIX_RE.pattern}", re.IGNORECASE)
 
@@ -127,7 +128,7 @@ def _find_tag_end(text: str, start: int) -> int:
 def _markdown_prose(text: str, start: int) -> Iterator[tuple[int, int]]:
     """Keep source offsets for prose blocks, excluding code even inside lists and quotes."""
     source = text[start:]
-    lines = [start, *(start + m.end() for m in re.finditer(r"\r\n?|\n", source)), len(text)]
+    lines = [start, *(start + m.end() for m in _LINE_BREAK_RE.finditer(source)), len(text)]
     for token in _MARKDOWN_BLOCKS.parse(source):
         if token.type == "inline" and token.map:
             first, stop = token.map
@@ -223,6 +224,10 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, preserve_ma
             break
         parts.append(text[start : opening[0]])
         start = closing[1]
+        # A fence inside multiline reasoning can change every subsequent block boundary.
+        if blocks is not None and _LINE_BREAK_RE.search(text, opening[0], start):
+            blocks = None
+            stop = 0
     parts.append(text[start:])
     return "".join(parts).strip()
 
