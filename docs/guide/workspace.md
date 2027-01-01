@@ -58,6 +58,9 @@ a running task when those controls are available.
 A steer pending at the final check before tool dispatch sends the agent back
 to the model with the new input so it can reconsider the planned actions.
 
+If your connection drops partway through a reply, keep the tab open. The chat
+tries to pick up where it left off without sending your question again.
+
 When a chat recovers a gap in its live stream, it keeps the submitted question
 visible while it reloads the saved conversation and resumes the same run.
 
@@ -75,6 +78,10 @@ can appear even if the settings finish loading after the reply. Stopped or
 failed replies do not trigger suggestions. Switching chats or models, attaching
 a file, or adding a quote dismisses the suggestion, even if it is still loading.
 Searching the model picker keeps the suggestion available.
+
+With the composer empty, press **Up** to recall earlier prompts from the
+loaded chat history and **Down** to move forward. Recall includes text from
+OpenAI `input_text` blocks but leaves out attachments.
 
 Fill in selected template fields before sending or using **Send update**.
 You can send bracketed text you type yourself, including

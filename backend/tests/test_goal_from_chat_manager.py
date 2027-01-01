@@ -26,8 +26,8 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from langgraph_sdk._async import LangGraphClient
 
+from app.channels.gateway_client import ChannelGatewayClient
 from app.channels.manager import ChannelManager
 from app.channels.message_bus import InboundMessage, InboundMessageType, MessageBus
 from app.channels.store import JsonChannelStore
@@ -312,7 +312,7 @@ async def test_from_chat_switch_during_handoff_never_runs_in_new_thread(monkeypa
                 entered.set()
                 await release.wait()
             return httpx.Response(200, json={"goal": {"objective": objective, "status": "active"}})
-        if request.method == "POST" and path == "/threads":
+        if request.method == "POST" and path == "/api/threads":
             return httpx.Response(200, json={"thread_id": "t-2"})
         if request.method == "GET" and pause_at == "preload":
             entered.set()
@@ -331,8 +331,8 @@ async def test_from_chat_switch_during_handoff_never_runs_in_new_thread(monkeypa
             await release.wait()
 
     manager.bus.subscribe_outbound(pause_confirmation)
-    async with httpx.AsyncClient(base_url="http://gateway:8001") as http:
-        manager._client = LangGraphClient(http)
+    async with httpx.AsyncClient(base_url="http://gateway:8001/api") as http:
+        manager._client = ChannelGatewayClient(http)
         pending = asyncio.create_task(manager._handle_message(_msg("/goal from-chat")))
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
@@ -375,8 +375,8 @@ async def test_from_chat_reports_actual_run_admission(monkeypatch, tmp_path, cha
     replies = _captured_replies(manager)
     msg = replace(_msg("/goal from-chat"), channel_name=channel, metadata={"message_id": "goal-1", "conversation_id": "C1"})
     assert await manager._claim_inbound(msg)
-    async with httpx.AsyncClient(base_url="http://gateway:8001") as http:
-        manager._client = LangGraphClient(http)
+    async with httpx.AsyncClient(base_url="http://gateway:8001/api") as http:
+        manager._client = ChannelGatewayClient(http)
         await manager._handle_message(msg)
 
     assert len([request for request in calls if "/runs/" in request.url.path]) == 1

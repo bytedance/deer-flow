@@ -32,6 +32,7 @@ dependencies = [
     "markdown-it-py>=4.2.0",
     "markdownify>=1.2.2",
     "markitdown[all,xlsx]>=0.0.1a2",
+    "mcp>=1.30.0,<2",
     "packaging>=24.2",
     "pydantic>=2.12.5",
     "pyyaml>=6.0.3",
