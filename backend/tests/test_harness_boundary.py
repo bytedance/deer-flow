@@ -381,12 +381,32 @@ def _merge_states(
 
 
 class _PrivateFrameworkScanner(ast.NodeVisitor):
+    """Intraprocedural AST guard for private LangChain/LangGraph imports.
+
+    Covers static/dynamic imports with literal module strings, lexical scopes
+    (module/function/class/lambda/comprehension, ``global``/``nonlocal``),
+    disk-verified module paths (with lowercase fallback for uninstalled extras),
+    and intraprocedural control flow. Intentionally out of scope: interprocedural
+    dataflow, container/object attribute mutation, and non-literal dynamic names.
+    """
+
     _DYNAMIC_IMPORT_FUNCS = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
 
     def __init__(self) -> None:
         self.targets: dict[str, int] = {}
         self._scopes: list[_ScopeFrame] = []
         self._break_exits: list[tuple[int, list[tuple[dict[str, set[str]], dict[str, set[str]]]]]] = []
+        self._except_entries: list[tuple[int, list[tuple[dict[str, set[str]], dict[str, set[str]]]]]] = []
+
+    def _record_except_state(self) -> None:
+        depth = len(self._scopes)
+        for scope_depth, states in self._except_entries:
+            if scope_depth == depth:
+                states.append(self._scopes[-1].snapshot())
+
+    def _defer_callable(self, body: list[ast.AST], params: list[str]) -> None:
+        owner = next(frame for frame in reversed(self._scopes) if frame.kind != "class")
+        owner.deferred.append(("function", body, params))
 
     def _record(self, target: str, lineno: int) -> None:
         parts = target.split(".")
@@ -572,6 +592,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         frame = self._scopes[-1]
         frame.names[name] = set()
         frame.modules[name] = set()
+        self._record_except_state()
 
     def _bind_expression(self, name: str, value: ast.expr) -> None:
         frame = self._scopes[-1]
@@ -579,6 +600,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
         frame.modules[name] = set(resolved_mods)
         frame.names[name] = resolved_mods | func_paths
+        self._record_except_state()
 
     def _visit_scope(self, kind: str, nodes: list[ast.AST], *, initial_locals: list[str] | None = None) -> None:
         globals_, nonlocals_, locals_ = self._scan_scope_declarations(nodes, initial_locals=initial_locals)
@@ -606,6 +628,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             target = alias.name if alias.asname else root
             frame.names[bound] = {target}
             frame.modules[bound] = {target}
+        self._record_except_state()
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         frame = self._scopes[-1]
@@ -626,6 +649,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 frame.modules[bound] = {target}
             else:
                 frame.modules[bound] = set()
+        self._record_except_state()
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
@@ -647,6 +671,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         for name, mods, all_names in resolved_pairs:
             frame.modules[name] = mods
             frame.names[name] = all_names
+        if resolved_pairs:
+            self._record_except_state()
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self.visit(node.annotation)
@@ -755,13 +781,43 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         self._visit_with(node.items, node.body)
 
+    def _replay_finally(
+        self,
+        finalbody: list[ast.stmt],
+        start_state: tuple[dict[str, set[str]], dict[str, set[str]]],
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        frame = self._scopes[-1]
+        owner = next(scope for scope in reversed(self._scopes) if scope.kind != "class")
+        deferred_len = len(owner.deferred)
+        saved_breaks = self._break_exits
+        saved_excepts = self._except_entries
+        self._break_exits = []
+        self._except_entries = []
+        try:
+            frame.restore(start_state)
+            for stmt in finalbody:
+                self.visit(stmt)
+            return frame.snapshot()
+        finally:
+            del owner.deferred[deferred_len:]
+            self._break_exits = saved_breaks
+            self._except_entries = saved_excepts
+
     def _visit_try(self, node: ast.Try | ast.TryStar) -> None:
         frame = self._scopes[-1]
         before = frame.snapshot()
-        for stmt in node.body:
-            self.visit(stmt)
+        active_breaks = self._break_exits[-1][1] if self._break_exits and self._break_exits[-1][0] == len(self._scopes) else None
+        breaks_start = len(active_breaks) if active_breaks is not None else 0
+        try_states: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = [before]
+        self._except_entries.append((len(self._scopes), try_states))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+                try_states.append(frame.snapshot())
+        finally:
+            self._except_entries.pop()
         after_try = frame.snapshot()
-        handler_entry = self._merge_frame_states([before, after_try])
+        handler_entry = self._merge_frame_states([*try_states, after_try])
         all_exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = [after_try]
         live_exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
         for handler in node.handlers:
@@ -786,16 +842,20 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         normal_state = self._merge_frame_states(live_exits) if live_exits else before
         if node.finalbody:
             # Scan cleanup against exceptional/terminating exits too, then
-            # propagate only normally continuing bindings past the try block.
+            # propagate pending break exits and normally continuing bindings through finally.
+            breaks_before_finally = len(active_breaks) if active_breaks is not None else 0
             frame.restore(self._merge_frame_states([handler_entry, *all_exits]))
             for stmt in node.finalbody:
                 self.visit(stmt)
+            if active_breaks is not None and breaks_before_finally > breaks_start:
+                pending_breaks = active_breaks[breaks_start:breaks_before_finally]
+                if _always_terminates(node.finalbody):
+                    del active_breaks[breaks_start:breaks_before_finally]
+                else:
+                    post_break = self._replay_finally(node.finalbody, self._merge_frame_states(pending_breaks))
+                    active_breaks[breaks_start:breaks_before_finally] = [post_break]
             if live_exits:
-                frame.restore(normal_state)
-                deferred_before = len(frame.deferred)
-                for stmt in node.finalbody:
-                    self.visit(stmt)
-                del frame.deferred[deferred_before:]
+                frame.restore(self._replay_finally(node.finalbody, normal_state))
             else:
                 frame.restore(before)
         else:
@@ -843,7 +903,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         if node.returns is not None:
             self.visit(node.returns)
         self._bind_non_module(node.name)
-        self._scopes[-1].deferred.append(("function", list(node.body), _param_names(node.args)))
+        self._defer_callable(list(node.body), _param_names(node.args))
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
@@ -866,7 +926,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def visit_Lambda(self, node: ast.Lambda) -> None:
         for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
             self.visit(default)
-        self._scopes[-1].deferred.append(("function", [node.body], _param_names(node.args)))
+        self._defer_callable([node.body], _param_names(node.args))
 
     def _visit_comprehension(self, generators: list[ast.comprehension], elements: list[ast.AST]) -> None:
         if generators:
@@ -1077,6 +1137,31 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
     )
     assert _private_framework_imports(loop_break_else) == {
         "langchain_openai.chat_models.base._create_usage_metadata": 6,
+    }
+
+    method_before_import = tmp_path / "method_before_import.py"
+    method_before_import.write_text(
+        "class Late:\n    def run(self):\n        return base._create_usage_metadata\nimport langchain_openai.chat_models.base as base\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(method_before_import) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 3,
+    }
+
+    break_through_finally = tmp_path / "break_through_finally.py"
+    break_through_finally.write_text(
+        "for _ in [1]:\n    try:\n        import langgraph_sdk as client\n        break\n    finally:\n        client = client.get_client()\nclient._transport\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(break_through_finally) == {}
+
+    try_intermediate_except = tmp_path / "try_intermediate_except.py"
+    try_intermediate_except.write_text(
+        "base = None\ntry:\n    import langchain_openai.chat_models.base as base\n    fail()\n    base = None\nexcept RuntimeError:\n    base._create_usage_metadata\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(try_intermediate_except) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 7,
     }
 
 
