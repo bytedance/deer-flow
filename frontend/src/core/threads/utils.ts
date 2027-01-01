@@ -76,14 +76,16 @@ export function textOfMessage(message: Message) {
     // Flat join ("") for single-line consumers (input box, titles); the rendered
     // body uses extractContentFromMessage, which joins multi-part content with "\n".
     const text = message.content
-      .map((part) =>
-        typeof part === "string"
-          ? part
-          : (part.type === "text" || part.type === "input_text") &&
-              typeof part.text === "string"
-            ? part.text
-            : "",
-      )
+      .map((part) => {
+        if (typeof part === "string") {
+          return part;
+        }
+        const block = part as { type?: string; text?: unknown };
+        return (block.type === "text" || block.type === "input_text") &&
+          typeof block.text === "string"
+          ? block.text
+          : "";
+      })
       .join("");
     return text.length > 0 ? text : null;
   }
