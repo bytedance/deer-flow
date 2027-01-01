@@ -581,6 +581,15 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             current = current.value
         if isinstance(current, ast.Name):
             roots = sorted(self._lookup(current.id, modules_only=False))
+        elif isinstance(current, ast.Call):
+            roots_set = self._dynamic_import_return_modules(current)
+            if any(path in self._GETATTR_FUNCS for path in self._resolve_name_paths(current.func)) and len(current.args) >= 2:
+                attr_node = current.args[1]
+                if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str) and attr_node.value:
+                    roots_set.update(f"{base}.{attr_node.value}" for base in self._resolve_name_paths(current.args[0]))
+                if len(current.args) >= 3:
+                    roots_set.update(self._resolve_name_paths(current.args[2]))
+            roots = sorted(roots_set)
         elif isinstance(current, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
             roots = self._resolve_name_paths(current)
         else:
@@ -646,6 +655,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                         status, resolved_path = _resolve_module_path(candidate)
                         if status is True or (status is None and attr_node.value == attr_node.value.lower()):
                             merge(roots, {resolved_path: base_deps | {call_id}})
+                if len(current.args) >= 3:
+                    merge(roots, self._resolve_module_candidates(current.args[2], edge_deps=edge_deps))
         elif isinstance(current, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
             roots = self._resolve_module_candidates(current, edge_deps=edge_deps)
         else:
@@ -1337,6 +1348,13 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         'ga(base, "_getattr_alias", None)\n'
         'hasattr(base, "_hasattr_check")\n'
         'getattr(msg_pkg, "utils")._via_getattr_mod\n'
+        'fallback_mod = getattr(base, "missing", base)\n'
+        "fallback_mod._via_getattr_default\n"
+        'getattr(base, "missing", base)._via_getattr_default_chain\n'
+        '__import__("importlib").import_module("langgraph._via_chained_importlib")\n'
+        '__import__("importlib").import_module("langchain_openai.chat_models.base")._via_chained_return\n'
+        'getattr(__import__("importlib"), "import_module")("langgraph._via_getattr_importlib")\n'
+        'getattr(other, "missing", load)("langgraph._via_getattr_default_loader")\n'
         "def dual_loader(legacy):\n"
         "    if legacy:\n"
         "        loader = __import__\n"
@@ -1362,9 +1380,15 @@ def test_private_framework_guard_flags_literal_dynamic_imports(tmp_path):
         "langchain_openai.chat_models.base._getattr_alias": 23,
         "langchain_openai.chat_models.base._hasattr_check": 24,
         "langchain_core.messages.utils._via_getattr_mod": 25,
-        "langgraph._from_dual_loader": 29,
-        "langchain_openai._from_dual_return": 31,
-        "langchain_openai.chat_models.base._from_dual_return": 31,
+        "langchain_openai.chat_models.base._via_getattr_default": 27,
+        "langchain_openai.chat_models.base._via_getattr_default_chain": 28,
+        "langgraph._via_chained_importlib": 29,
+        "langchain_openai.chat_models.base._via_chained_return": 30,
+        "langgraph._via_getattr_importlib": 31,
+        "langgraph._via_getattr_default_loader": 32,
+        "langgraph._from_dual_loader": 36,
+        "langchain_openai._from_dual_return": 38,
+        "langchain_openai.chat_models.base._from_dual_return": 38,
     }
 
 
