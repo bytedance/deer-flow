@@ -12,6 +12,67 @@
 本节累积面向 **2.3.0** 里程碑（[2.3.0](https://github.com/bytedance/deer-flow/milestone/4)）的工作。
 
 ### 新增
+- **扩展 API：** 扩展中间件新增显式的可选（opt-in）合同：可在首次模型调用之前结束回合。此前`IsolatedMiddleware`动态生成的包装子类会丢失LangCh
+  ain的`__can_jump_to__`元数据，在`before_model`/`abefore_model`上声明`@hook_config(can_jump_to=["end
+  "])`的扩展会被静默忽略。宿主现在只在这两个钩子上转发`"end"`；其他跳转边与目标（`"model"`、`"tools"`、`before_agent`、`after_mod
+  el`、`after_agent`）一律不接线，运行期不支持的`jump_to`请求会被剥离并给出警告级`Diagnostic`，而不是抛出路由`KeyError`或绕过每轮初始化
+  、响应守卫与退出清理。未携带助手消息的前置模型提前结束会追加带中间件注入溯源的兜底`AIMessage("Noresponsegenerated")`；网关`RunJournal`
+  会记录已接纳的提示词、中间件补写的工具结果、Steer输入与显式回复，使检查点与事件流视图保持一致。文档见`backend/docs/RUN_EVENT_STREAM.md`。([#9961])
+- **沙箱：** 核心沙箱消费方现在通过能力目录（catalog）解析provider行为，而不是硬编码名称，运维工具也接受内置短ID。沙箱预热放弃了对`AioSandboxProv
+  ider`/`VeFaaSSandboxProvider`类名后缀的白名单，改用`resolve_sandbox_capabilities(...)`，即使热重载之后也遵循启动绑定
+  时固定的`supports_prewarm`，并对空白或未知的provider失败关闭；`lark-cli`检测改为按`lark_cli_runtime_mode`能力（`remo
+  te_probe`、`local_mount`、`none`）分支，因此裸的`"aio_sandbox"`子串不再匹配，只含空白字符的`provisioner_url`会在不发网络
+  请求的情况下失败关闭。`scripts/sandbox-mode.sh`、Docker启动器、`scripts/doctor.py`与`bench_prewarm.py`识别短ID
+  `aio`以及规范与遗留的AIO类路径，E2B/VeFaaS在统一校验报告过未知键之后不再重复该警告。AST边界守卫把community沙箱导入与provider名称字面量挡在核心
+  模块之外。文档见`docs/guide/sandbox.md`。([#10113])
+- **扩展：** 运行时安装的扩展可以存放于持久目录而不是代码检出。设置`DEER_FLOW_EXTENSIONS_DIR`后，`deerflowextensionsinstall`
+  会把包写入`<dir>/installs/<distribution>/site-packages`，并在`<dir>/manifest.json`中记录该条目及其来源信息——精确
+  版本、`artifact_sha256`摘要、安装器与解析出的依赖——因此虚拟环境与`config.yaml`永不被写入，`config.yaml`可以保持为只读的ConfigMa
+  p或绑定挂载。启动时Gateway把覆盖层的`site-packages`追加在宿主条目之后，因此镜像内的版本胜出；manifest条目在`plugins:`列表之后合并，`con
+  fig.yaml`中的条目胜出；未满足的依赖要求会报告诊断，以`--required`安装的扩展在执行`deerflowextensionsdisable`之前会使启动失败。当镜像
+  或`config.yaml`已提供该发行包或依赖冲突时，安装会被拒绝；升级会在重写manifest之前原子化发布。Compose与Helm在`/var/lib/deer-flow/
+  extensions`挂载持久卷。([#9768])
+- **沙箱：** 沙箱配置现在在每个进程内、任何提供方构造之前完成校验与绑定。Gateway启动此前只在`langgraph_runtime()`内部校验沙箱设置，而启动时即执行的R
+  edisCluster预热在此之前已调用过`get_sandbox_provider()`，因此无效配置可能先构建出提供方，且携带不兼容沙箱配置的第二个host或嵌入式客户端会悄悄
+  混用进程级全局状态。新增的`bind_sandbox_config()`、`check_sandbox_config_compatible()`、`get_active_sandb
+  ox_binding()`与`SandboxConfigBindingError`由`deerflow.sandbox`导出，跟踪唯一活跃的`EffectiveSandboxBin
+  dingSpec`：等价的规范化配置复用该绑定，冲突的候选在改动任何全局状态、单例或提供方之前快速失败并给出不含机密的错误，热重载`config.yaml`时绑定与提供方保持固定直
+  至重启。Gateway的校验现在先于RedisCluster预热运行，`DeerFlowClient`在发布候选配置之前先校验并绑定，若单例应用失败则回滚。文档见`docs/gui
+  de/sandbox.md`与`backend/docs/CONFIGURATION.md`。([#9761])
+- **agents：** 压缩之后，委派上下文会保留已完成任务结果的可读摘录。摘要可能记录了三份子智能体报告已完成，却丢掉了埋在报告中段的引文，而委派账本的120字符预览只显示每份简
+  报的结尾，lead由此失去了它当初委派任务所要的证据。当压缩导致某个可见的已完成任务的结果引用在活跃工具消息中缺失时，`DurableContextMiddleware`现在会渲染
+  一个单独的`Additionaltaskexcerpts`区块：符合条件的任务共享账本6,000字符预算的剩余空间，每份已存储的简报最多显示前400个转义后的字符，标签与分隔符计入
+  同一预算，并应用既有的PII脱敏。摘录位于自己的持久区块中，因此首次压缩加入它们时无需重发未变化的账本，提示缓存前缀、已存储的简报与工具API都保持不变。随委派账本默认开启；文档见
+  `docs/guide/subagents.md`。([#9832])
+- **agents：** 管理员可以把自定义智能体分享给OIDC组。`auth.oidc.providers.<id>.groups_claim`指定列出用户所属组的声明；每次SSO
+  登录都从中替换成员关系，并按provider存储，因此两个provider中同名的组保持互不混淆，未设置声明时什么都不改变。分享通过`GET`与`PUT/api/agents/{n
+  ame}/shares`管理，它们需要交互式管理员会话（PAT得到403）以及`agent_storage.backend:db`（文件后端回答409）。成员会看到带有`share
+  d:true`的智能体，并用自己的线程、记忆与凭据运行它；同名时自己的智能体优先，写入回答403，`update_agent`工具拒绝操作。只有其属主仍是启用的管理员时分享才生效，
+  且一个组不能持有来自不同属主的两个同名智能体。迁移`0070`新增`user_groups`与`agent_shares`。文档见`backend/docs/API.md`与`ba
+  ckend/docs/SSO.md`。([#9705])
+- **渠道：** 定时任务结果可以推送到钉钉私聊，与飞书、企业微信、微信和QQ看齐。设置→通知新增“钉钉（仅私聊）”开关，默认关闭；群聊永不接收通知，任务与Goal通知还需要逐事件开
+  关。私聊必须绑定当前机器人：在用户发送新的`/connect`码之前，较旧的绑定会把开关藏在一个提示与“关联私聊”按钮之后。`GET/api/channels/providers`
+  报告`private_notification_ready`与`private_notification_restricted`（在`allowed_users`之外：无开关），偏
+  好设置端点接受并返回`dingtalk`，`null`将其重置为关闭。每条排队通知都记录其绑定与机器人，并在启动之前、即将发送之前各复查一次，因此断开连接或切换机器人会让已在排队等
+  待的通知停止。连接失败抛出`ChannelUnavailable`并重试；过期绑定经由新增的`InvalidNotificationTarget`终局失败。([#9692])
+- **沙箱：** 运维人员现在可以调节新AIO沙箱Pod的就绪轮询速度。provisioner此前把两个就绪探针字段都固定为五秒，因此已经在提供HTTP服务的沙箱仍会让Gateway
+  在Service上等待。`provisioner.sandboxReadinessProbe.initialDelaySeconds`与`periodSeconds`在Helm中独
+  立设置各字段（渲染时校验；初始延迟可为0，周期至少为1），独立运行的provisioner则接受`SANDBOX_READINESS_INITIAL_DELAY_SECONDS`与
+  `SANDBOX_READINESS_PERIOD_SECONDS`，在启动时校验。两者的默认值仍为五秒。探针仍是沙箱端口上的`GET/v1/sandbox`，存活探针不变；只有来
+  自更新后provisioner镜像的新Pod会使用这些设置。在该PR的集群测量中，`1`/`1`的取值把从创建到首次读取技能的中位时间从13.2s降到7.2s。文档见`docs/g
+  uide/sandbox.md`与两份provisionerREADME。([#9749])
+- **沙箱：** 特定provider的沙箱设置有了经过校验的归属：`SandboxConfig.options`是新增的仅在启动时读取的映射（默认`{}`；修改它需要重启Gatew
+  ay），新文件`deerflow/sandbox/config_validation.py`中的`resolve_and_validate_sandbox_config()`会把任
+  何被接受的配置形态转换成一个不可变的`EffectiveSandboxBindingSpec`，带确定性的SHA-256`config_fingerprint`，加载时不导入任何p
+  roviderSDK。全部8个内置描述符都拒绝未知的选项键，因此`sandbox.options`下的拼写错误会快速失败；遗留键与options的四情形冲突矩阵会带着弃用警告迁移顶
+  层遗留键，只在两种写法的规范值一致时同时接受二者，并对两种写法哈希出相同结果。错误只报告字段路径，绝不报告原始值；`hide_input_in_errors`覆盖沙箱配置模型；`a
+  io`短ID在校验时获得与完整类路径相同的provisioner环境校验。解析必须在同步启动期间或工作线程中运行，绝不能在事件循环上运行。文档见`backend/docs/CONF
+  IGURATION.md`。([#9581])
+- **模型：** 模型档案可以通过`models[].request_admission.tokens_per_minute`（在必需的`requests_per_minute`之外
+  ）选择加入共享的滚动令牌预算；`output_reserve_tokens`（默认0）为每次尝试预留固定额度。每个提示都会离线估算——系统内容加上绑定的工具或旧式function声
+  明，经LangChain的估算器计算，并带有基于长度的回退与至少计1个令牌的最低收费——缓存命中不消耗任何额度。在FIFO锁之下，队首请求的权重会对照滚动60秒预算检查，与RPM节
+  流及组内共享的429冷却一起生效，因此一个账户的预算跨线程与事件循环保持一致，过大的估算会在本地失败而不发出请求。失败的尝试保留其预留，因此中间件重试会重新进入准入，流回退消耗一次
+  预留。共享同一预算的档案使用显式`group`；移除两个键即恢复仅RPM的行为。文档见`backend/docs/CONFIGURATION.md`。([#9666])
 - **搜索：** Serply 的 `web_search` 在 `search`、`news` 与 `scholar` 垂直领域上支持部署级的
   `include_domains` 与 `exclude_domains` 过滤器，遵循共享的 DuckDuckGo 域名规则：每个列表至多 10 个域名，
   精确匹配主机或子域名，且排除优先。过滤在本地基于原始结果 URL 进行，先于 `max_results` 的应用，保持原有顺序，
@@ -39,18 +100,14 @@
   持有控制权时，指针与键盘输入才会到达桌面（`local_cua_driver` 会话显示 “Live view
   unavailable”）。能力中心新增 Computer Use 面板，显示运行时、就绪状态与每个带稳定代码的阻塞项，
   并只在 backend 允许宿主安装处显示 Install 按钮；能力列表携带可选的 `computer_use` 对象，列表与
-  `install()` 使用相同的安装条件。运维人员可在 `computer_use.secrets` 中将密钥引用名映射到
-  环境变量名。`computer_type_secret` 按引用输入密钥，Gateway 在执行时读取密钥值并将其发送给
-  桌面运行时。输入操作的工具参数、审批卡片、`ToolMessage`、检查点、护栏输入、追踪和日志中
-  均不包含密钥值。对于后续观察，DeerFlow 仅在无障碍树文本中对与当前密钥值完全匹配的内容
-  脱敏。屏幕截图仍可能显示密钥，环境变量变更或删除后，旧值也不再脱敏。注册该工具需要将
-  `computer_type_secret` 加入 `hitl_approval.always_ask_tools`。
-  在 Kubernetes 上，`docker/provisioner/desktop.py` 和 Helm chart 的 `computerUse.desktop`
-  配置会生成非特权桌面 Deployment 和 Service，并始终包含入站和出站 NetworkPolicy。网络隔离依赖
-  集群的 CNI 执行这些策略。出站策略允许访问 DNS 和公网，内置规则会排除私有、链路本地、
-  元数据、回环和 NAT64 映射网段。若 Pod 或 Service 的 CIDR 超出这些范围，需将其显式加入
-  Helm 的 `computerUse.desktop.networkPolicy.extraBlockedCIDRs` 或 provisioner 的
-  `DESKTOP_EGRESS_BLOCKED_CIDRS`。桌面镜像由运维人员提供，没有默认值。
+  `install()` 共享其安装闸控。`computer_type_secret` 按引用输入运维配置的密钥：
+  `computer_use.secrets` 把引用名称映射到环境变量名称，Gateway 在工具运行时读取该值，而该值绝不
+  出现在工具参数、审批卡片、`ToolMessage` 内容、检查点、护栏输入、追踪或日志中——后续观察中的
+  确切出现位置会被脱敏，且注册要求在 `hitl_approval.always_ask_tools` 中加入
+  `computer_type_secret`。`config_version` 升至 70。对于 Kubernetes，
+  `docker/provisioner/desktop.py` 及其在 `computerUse.desktop` 下的 Helm 对应物渲染一个非特权桌面
+  Deployment、一个 Service 以及无法禁用的出口与入口 NetworkPolicies：出口放行 DNS 与公共互联网，
+  但阻断集群内部、链路本地、元数据、回环与 NAT64 映射网段，桌面镜像由运维提供，没有默认值。
   `docker/desktop-bridge/` 新增纯 MIT 的 `remote_cua` 运行时——Xvfb 上的 Firefox ESR 驱动 MIT 的
   `cua-driver`，其后的 bridge 提供 `CuaRemoteBackend` 已经使用的接口，按会话标签保持一条驱动连接，
   只转发八个工具及其参数，在前台交付输入，把按元素标记输入转换为先点击后输入，并在每次对话后
@@ -61,11 +118,9 @@
 - **扩展：** 扩展现在可以为 DeerFlow 自身不读取的上传格式注册转换器。`deerflow-extension-api` 新增的
   `DocumentConverterRegistry` 能力（0.2.15 升至 0.2.16，增量式）允许 `install()` 调用
   `document_converter(name, suffixes, convert)`，传入一个把单个文件转换为 Markdown 文本的同步可调用对象；注册表会拒绝畸形名称或后缀、
-  DeerFlow 自行转换的后缀、`.md` 伴随后缀以及重复的转换器名称或后缀，注册失败会带原因中止扩展加载。
-  执行转换时，`CONVERTIBLE_EXTENSIONS` 中的格式由 DeerFlow 自行处理。Gateway 上传文件和读取项目文档时，
-  无论是内置格式还是扩展支持的格式，都需要启用 `uploads.auto_convert_documents: true` 才会生成 Markdown。
-  内嵌客户端的 `upload_files` 仅对扩展转换器应用此设置，即使关闭该选项也会尝试转换内置格式。如果在文件暂存后、
-  发布前安装或移除了对应的转换器，队列中的原文件仍会发布，但不会为受影响的格式生成 Markdown 伴随文件。
+  DeerFlow 自行转换的后缀、`.md` 伴随后缀以及重复的转换器名称或后缀，注册失败会带原因中止扩展加载。转换后的后缀在 Gateway 上传、内嵌客户端的
+  `upload_files` 与项目文档读取中，走与内置格式相同的 Markdown 伴随流程，而 `CONVERTIBLE_EXTENSIONS` 中的格式仍始终由 DeerFlow
+  自行转换；只有运维者以 `uploads.auto_convert_documents: true` 主动启用时才会运行第三方解析器，且在转换器安装或移除之前暂存的文件在重启后仍会转换。
   `TestRegistry(document_converters=True)` 会为扩展测试记录注册。文档见 `backend/docs/FILE_UPLOAD.md`、
   `backend/docs/API.md` 与前端扩展参考。([#9465])
 
@@ -73,9 +128,9 @@
   前将基于字符的原始估算与模型的 `context_window` 比较；多字节文本（尤其是 CJK）会让估算偏低，因此一个请求可能通过护栏检查，却仍被 provider 以 400 上下
   文长度错误拒绝。护栏现在把请求消息、静态系统提示与绑定的工具 schema 一起计数，并且当先前一条助手消息携带 provider 上报的用量总量时，按
   `SummarizationMiddleware` 已有的做法上调估算（钳制到 1.25 倍），使被低估的请求在到达 provider 之前就被裁剪，而不是让该轮失败。
-  `trim_messages_to_budget` 和工具输出摘要步骤都使用护栏的计数器，确保裁剪过程中的估算口径一致。
-  丢弃消息单元后，内置计数器可跳过部分全量统计。通过 `token_counter=` 传入的自定义计数器仍会收到
-  完整的剩余消息列表。文档见 `backend/docs/summarization.md`。([#9415])
+  `trim_messages_to_budget` 与工具输出摘要步骤接受护栏的计数器，使整个裁剪循环在同一尺度上测量——每次丢弃后重新统计完整的存活列表，而不是累加各分片的计数；普通可
+  调用计数器（`DeerFlowSummarizationMiddleware` 已使用的 `token_counter=` 约定）在请求原样通过或被裁剪时都继续工作。文档见
+  `backend/docs/summarization.md`。([#9415])
 
 - **扩展：** 扩展现在可以显式发现宿主可选的注册能力，而不必桩掉无关的注册表方法，并且无需
   harness 即可测试这一路径。`deerflow-extension-api` 0.2.15（增量式；`ExtensionRegistry` 不变，
@@ -95,17 +150,20 @@
   时切换过去。在档案中加入 `fallbacks: [backup-model]` 后，当一次瞬态失败耗尽其重试预算、突发
   速率限制命中、返回了空响应或熔断器打开时，运行会按声明顺序、一层深度在第一个可用的备份模型上
   继续；上下文溢出、认证、配额与一般性错误绝不切换，因为它们对请求是确定性的，而不是发生中断的
-  证据。加载配置时，系统会拒绝空白名称、重复项和自引用。每次装配智能体时，系统会对未知模型名
-  发出警告并跳过该项，逐一检查调用方对其余备份模型的 `model:use` 权限，并预先构建已授权的模型。
-  即使主模型恢复，本次运行仍继续使用备份模型。所选模型保存在本次运行的上下文中，因此各次运行
-  即使共享缓存的编译图，也不会继承彼此的回退状态。切换后以备份模型的配置为准。
+  证据。该链在每次智能体装配时解析一次：未知名称、模型自身与重复项会在警告下跳过，每个条目都会
+  对照调用方的 `model:use` 授权重新检查，因此回退绝不是绕过；每个备份模型都预先构建，因此错误
+  路径绝不会在失败中途构造 provider。切换对运行的剩余部分是粘性的，即使主模型恢复也是如此；其
+  进度保存在运行上下文中，因此共享缓存编译图的运行不会继承彼此的回退。切换遵循其落点的模型：
   更小的 `context_window` 会在首次调用备份之前重新应用于外发请求，备份自身的视觉能力决定内容
   规范化，熔断器以模型为键，因此备份由全新的熔断器守护，而主模型的失败历史得以保留。每次切换
   都会发出一个 `llm_model_fallback` 自定义流事件，指明失败的模型、所选回退与原因——Web 客户端
   以 toast 形式显示——且运行元数据记录已解析的链。回退继承运行的思考与推理力度请求，但不继承
   主档案的采样覆盖；中间件发布策略按名称、provider、模型与 provider 设置的哈希携带有序链——绝不
-  携带凭证值。范围覆盖 lead 智能体、内嵌的 `DeerFlowClient` 运行与子智能体。此变更将
-  `config_version` 升至 70。文档见 `backend/docs/CONFIGURATION.md`。([#9252])
+  携带凭证值。范围覆盖 lead 智能体、内嵌的 `DeerFlowClient` 运行与子智能体。配置校验拒绝空、
+  重复与自引用条目，且 `config_version` 升至 70。文档见 `backend/docs/CONFIGURATION.md`回退激活现在会在绑定请求、修改`state
+  .active`或将回退标记为已尝试之前，先检查每个回退自身的熔断器，因此熔断器已打开的回退不再毒化运行的其余部分——被跳过的回退保持未尝试状态，恢复之后仍可被探测；当请求准备失败
+  或回退事件发出抛出任何异常（包括`asyncio.CancelledError`）时，`half_open`探针都会被释放，而不是让熔断器卡死在`half_open`且没有过期时间
+  、后续每次调用都以`CircuitBreakerOpen`快速失败。([#9252], [#9644])
 
 - **模型：** 受管 provider 列表新增 `minimax-token-plan` 与 `minimax-cn-token-plan` 预设，对应
   MiniMax 的 Token Plan 端点（`https://api.minimax.io/v1` 与 `https://api.minimax.cn/v1`）——它们
@@ -126,7 +184,10 @@
   否则工具拒绝写入。被阻止写入时的载荷省略覆盖 `edits` 字段，审批卡片按提交顺序为每次编辑渲染
   一个 diff。在 Gemini 上，该工具经 `parameters_json_schema` 绑定，因为 provider 的 OpenAPI 转换
   丢掉了批次参数的可选形态，且该包装现在适用于每个 Gemini 模型，而不仅是 3.8 Flash。文档见
-  `docs/guide/sandbox.md`。([#9190])
+  `docs/guide/sandbox.md`单次`str_replace`编辑现在对照同一份锁定的快照校验，而不是各自读取：写前读取标记以及（启用时的）完整HarnessGuar
+  dPython/JSON候选检查，都在写入任何内容之前于沙箱文件锁下的一次读取上运行，因此一次成功的编辑恰好执行一次读取与一次写入——HarnessGuard此前会额外添加第三次完
+  整读取并把替换计算两遍，而在AIO上每次读取都会重新下载文件——现在即使旧文本仍然匹配，过期的读取标记也会阻断编辑，从而关闭了另一位写入者在预检与编辑之间改动文件的窗口。`writ
+  e_file`、以相同名称注册的替换工具，以及带显式注入内容读取器的单次编辑，保留其原有预检检查。([#9190], [#9404])
 
 - **博客：** 文章可以列出多位作者。文章 MDX front matter 中的 `authors` 数组，每个条目含必填的
   `name` 加可选的 `url` 与 `email`，会在博客列表与文章页面的标题下渲染：带 URL 的名称成为
@@ -178,7 +239,11 @@
   UTF-16 `mention_spans` 跨文本编辑跟踪所选 worker，并以 409 拒绝含义不明的重复标题编辑，而不是悄悄重新绑定；输入润色通过保留的 `[[DEERFLOW_REF_N]]` 占位符对所选
   引用做往返处理，若润色破坏映射则失败关闭。`MentionPicker` 新增可搜索的 Background workers 分组（按标题、状态、目标片段或任务 ID）；已发送消息显示可点击的
   `WorkerReferenceChip` 徽章，点击可重新打开 worker 面板；草稿仍持有内联引用时，忙碌轮次的提交被阻止。文档见 `docs/guide/knowledge-retrieval.md`。
-  ([#8959])
+  mention跨度现在能在模型控制前缀之后存活：`workerReferenceMetadata`此前针对完整的composer文本计算UTF-16`mention_spans`，
+  而`modelTaskInput()`会剥离该前缀并修剪前导空白，于是未平移的跨度会让该引用在后端校验中被丢弃，或者——当两个后台worker共用同一标题时——把第一个worker
+  的跨度重新绑定到第二个出现位置；mention现在跟随被移除前缀的精确偏移，主聊天页与自定义智能体聊天页在显示与编辑时恢复该偏移，而完全位于前缀内的mention会被丢弃，而不是落
+  到带相同标签的纯文本上。
+  ([#8959], [#9833])
 
 - **前端：** 后台 worker 在主对话中获得一等公民的 Web UI 界面。`BackgroundTaskReceiptCard` 渲染在 `start_background_task` 工具消息上，带有实时状
   态更新与一键 `View` 入口；可折叠的浮动 `SessionRelationsCard` 列出线程的活跃与历史 worker；可调大小的 `WorkerThreadPanel` 抽屉打开 worker 的实时进度
@@ -197,7 +262,10 @@
   `POST /api/coordination/tasks/{task_id}/resume` 要求 `expected_execution_id`，以 409 拒绝过期的暂停卡片；已完结的 worker 可以通过一
   条 follow-up 重新打开。`GET /api/threads/{thread_id}/coordination-tasks` 列出线程的 worker；Gateway 准入会剥离客户端伪造的 worker 与
   唤醒元数据，并从受管 worker 中剥离递归分派工具；删除父线程需要 `runs:cancel` 才能取消活跃的子 worker；迁移 `0068_coordination_parent_thread` 新增父
-  线程、标题与唤醒状态列。([#8957])
+  线程、标题与唤醒状态列`waiting_for_input`暂停唤醒不再在其遮蔽它的中断回复仍可能回滚时就被当作过期而退役：当一条未准入的resumeexecution（`admi
+  tting`、无`run_id`）等待准入期间，`reconcile_wakeup()`、`suppress_wakeup()`、`bind_admitted_wakeup()`与
+  `consume_wakeup_for_start()`会在任务树锁下推迟这条未投递的唤醒，而经由`abort_unadmitted_resume()`的回滚会向恢复流程发出信号，
+  使父对话仍能收到暂停通知；已经准入的唤醒run若在开始之前被中断，仍保留其`run_id`记录以供栅栏使用，但可以在该resume回滚之后重试。([#8957], [#9871])
 
 - **扩展：** 扩展现在可以提供运行事件存储，方式与其提供知识 provider 相同。`ExtensionRegistry.run_event_store(name, factory)` 加入
   `deerflow-extension-api`（0.2.13 升至 0.2.14，增量式；默认返回 `False`），宿主会把注册的工厂收集进 `LoadedExtensions`。
@@ -799,7 +867,9 @@
   ([#8009])
 
 - **摘要：** 内置压缩提示现在会引导摘要器保留仍在生效的用户需求、原样的批准用语、行动条件以及
-  明确的修改要求。显式配置的 `summarization.summary_prompt` 仍然优先生效。([#8114])
+  明确的修改要求。显式配置的 `summarization.summary_prompt` 仍然优先生效提示词现在还要求在每一条保留的决策、偏好与建议旁边给出内联来源，使`[tool
+  result]RecommendedB`与其后的`[usermessage]ChoseB`保持区分，把助手建议标记为`[assistant]`，并在来源缺失或仅继承自更早摘要时使用
+  `[sourceunclear]`；这些标签在反复压缩之后仍然幸存，且描述的是对话历史而非授权。([#8114], [#9409])
 
 
 - **沙箱：** 对上传文件与工作区文件的短区间 `read_file` 调用，在结果包含 1–40 行且带行号视图
@@ -907,10 +977,17 @@
 
 ### 变更
 
+- **工作区：** 聊天composer中的追问建议chips被替换为单个可编辑的下一条消息建议。在普通聊天或自定义智能体聊天中成功回复之后，空的composer可以把它显示为灰色占
+  位文本；没有明确下一步时保持通常的占位符。Tab或Accept会把建议复制进可编辑草稿，只有正常的发送动作会提交，Esc或开始输入会让它在当轮消失。chips与追加/替换对话框已被
+  移除；提示词改为预测用户的下一条消息，路由返回至多包含一个字符串的数组，并过滤斜杠命令与结构化引用。`suggestions.enabled`是唯一的设置：既有的`max_sugg
+  estions`配置与请求计数（`n`）被忽略，config端点只返回`enabled`。已停止或失败的回复不触发任何东西，编辑、附加文件或切换聊天会丢弃挂起的结果。([#9256])
+
 - **Checkpoint：** DeltaChannel 部署现在要求 `langgraph-checkpoint` 4.3.0、
   SQLite saver 3.1.2 和 Postgres saver 3.1.3，排除会在重放时重排并行写入或
   丢失分页祖先历史的版本。顺序和 Postgres 分页契约在回归时现在会直接失败，
-  不再跳过。([#8139])
+  不再跳过随后Postgressaver的版本下限进一步升至`langgraph-checkpoint-postgres>=3.2.1,<3.3`：在3.1.3上，一次未关闭的che
+  ckpoint列举会在其让出（yield）期间一直持有saver的锁，因此即使连接空闲，第二个池化读取也只能等待；而3.2.1（上游langgraph#9638）让池化操作使用独立
+  的连接，并保持单连接访问的串行化。([#8139], [#9949])
 
 
 - **智能体：** 运行时决策改为立足于结构化证据，而非文本启发式。延迟加载的 MCP 工具 schema 现在
@@ -920,12 +997,748 @@
   `requires_user_action: "run_once_now"` 回复，该回复指向任务卡片上的 Run once now 按钮。工具执行
   状态会投影到仅请求使用的 JSON 中，从而在提供方序列化后得以保留；回执与技能结论也不再是
   预先确定的。([#7986])
-- **依赖：** 安装 `deerflow-harness` 不再连带安装 `kubernetes>=30.0.0`。provisioner 的
-  `docker/provisioner/app.py` 和 `docker/provisioner/desktop.py` 都使用 Kubernetes 客户端，
-  provisioner 镜像会直接安装它。后端根包在 `dev` 依赖组中保留该客户端，供 provisioner 测试使用。([#9437])
+- **依赖：** 安装 `deerflow-harness` 不再连带安装 Kubernetes 客户端：`kubernetes>=30.0.0` 已从其默认依赖中移除，因为没有任何
+  harness 运行时模块导入它——只有 `docker/provisioner/app.py` 和 provisioner 测试会导入，而 provisioner 镜像直接安装该客户
+  端。后端根包把它保留在 `dev` 组中，因此 provisioner 测试仍可运行，又不会把它强加给每个 harness 使用方。([#9437])
 
 
 ### 修复
+
+- **上传：** 被拒绝或取消的上传批次不再删除同一会话中后来复用同名文件的更新上传。回滚原本会解除失败批次发布过的全部路径的链接，而当某个文件名先被删除、随后又被一次成功的上传复用
+  时，这些过期路径仍会匹配到新文件——回滚旧批次因此删掉了后来的文件；开启转换时还会连带删除其转换出的Markdown伴随文件与归属记录，而此时后来的请求早已报告成功。回滚现在只移除
+  身份仍与失败批次发布时记录一致的文件；仍属于失败批次的文件照常清理，原有`413`或取消结果不变。([#10134])
+
+- **摘要：** 压缩输入现在保留工具执行状态，而不只是工具文本。`_summary_source_text`此前用`get_buffer_string()`渲染`ToolMessa
+  ge`历史，而它只携带文本，因此一次失败的`read_file`与一次成功读取内容恰好包含相同诊断文本的文件，会产出完全相同的摘要器提示，摘要无法区分失败与成功。现在每个`Tool
+  Message`都会在文档提取、`get_buffer_string()`与`redact_text()`之前，经由既有的`tool_result_for_model()`投影到请
+  求本地副本上，因此模型视图的JSON信封在未修改的工具内容旁边携带`deerflow_tool_meta.status`；审批通知与内容变换得到保留，存储的检查点消息绝不被改动，未
+  盖章的工具消息按原样渲染，PII过滤遵循当前策略，因此被脱敏的审批编辑保持隐藏。([#10114])
+
+- **模型：** 位于OpenAI兼容端点之后的Gemini思考模型现在能在非流式响应与流式回放之间保留工具调用思考签名，因此多轮工具调用线程不再以HTTP400`INVALID_A
+  RGUMENT`失败。在`langchain-openai`锁定于1.2.1的情况下，`PatchedChatOpenAI`会把工具调用解析进结构化的`AIMessage.tool
+  _calls`与`tool_call_chunks`而不填充`additional_kwargs`，且它只查找顶层的`thought_signature`，而不是Google嵌套的
+  `extra_content.google.thought_signature`，因此两条路径都丢失了签名。适配器现在在`_create_chat_result`与`_conver
+  t_chunk_to_generation_chunk`中把签名元数据捕获到`__deerflow_openai_tool_signatures__`之下，以调用槽位、id与函数名
+  为键，因此块拼接与检查点序列化能保留签名，同时不会拼接流式重复，也不会仅凭元数据增量凭空造出工具调用；`_get_request_payload`则按每次出现恢复嵌套与顶层两种拼写
+  ，而不打乱重复的`tool_call_id`、`ChatMessage`序数或`use_responses_api`载荷。这个仅用于回放的元数据键会从交给记忆提取及其PII脱敏的消
+  息副本中剥离。([#9701])
+
+- **agents：** 压缩不再抢救被后续更新完全取代的durable-context更新。每一批文件写入工具都会追加一条重复所有可见句柄的注册表更新，而摘要器此前会抢救最后一次完
+  整刷新之后的每一条更新，因此一个线程在对话被摘要之后的很长时间里仍可能保留多个过时的注册表。抢救现在会在截断点的摘要一侧反向扫描候选，只有当该分区内更晚的正文重述了其全部字段时才丢
+  弃一条更新，字段对照渲染器所拥有的标题定义来核验；部分被覆盖的更新、skill行，以及任何可能被单独抢救的消息——当前问题、其引用、系统指令、动态提醒——所依赖的内容都保留，不可读
+  的记录会保守地终止扫描。幸存的消息保持其内容、id与顺序，下一次请求从幸存的注册表重新计算Artifact增量。([#9389])
+
+- **沙箱：** 沙箱获取的回滚不再与默认执行器死锁。同步的写前读检查可能在等待一次进行中的沙箱获取所持有的scope锁时占满最后一个默认worker；此时若调用方取消，或provi
+  der返回了一个没有存活客户端的id，尚未绑定资源的回滚就需要一个属于自己的默认worker，双方都无法推进。两条回滚路径现在都改在租约管理器已有的清理执行器上运行，期间管理器继续
+  持有scope锁，因此在空闲检查与归还之间没有其他属主能绑定该资源；取消仍会排空provider任务并向上传播。当provider被替换时，其旧管理器立即停止接受新的获取，但为已获
+  准入的调用方保留该执行器，并在最后一次回滚结束后将其关闭，不阻塞事件循环。([#9992])
+
+- **调度器：** 启动响应晚于租约过期恢复才到达的cron任务会保留恢复出的槽位，而不是回退到已经错过的那一分钟。对于每分钟运行一次的任务，调度器可能在09:30:59轮询，而Ga
+  teway在09:31:01才准入启动；随后租约过期时，恢复会正确地把下一次运行设为09:32，但迟到的响应之后会把09:31写回任务，使其立即再次到期，于是同一次触发运行了两次。
+  这个在`next_run_at`越过某次计划触发进入队列的时刻之后保住恢复槽位的游标守卫，此前只适用于固定时刻的cron表达式；现在它覆盖每一条cron表达式，包括`*****`。
+  手动运行、`interval`任务与一次性任务保持既有行为。([#9852])
+
+- **审批：** 浏览器不再会在策略变更后把自己锁在无法发起运行的状态。composer会存储所选的工具权限模式并随每次运行发送，而Gateway即使在`hitl_approval`
+  被禁用时也会对照`hitl_approval.allowed_modes`校验它——这正是composer隐藏Tool权限菜单的状态——因此存储的`full`会让每次发送都以422
+  `invalid_approval_mode`失败，且没有UI可以修复它。被禁用的闸门现在会忽略不合策略的模式而不是拒绝它；启用的闸门仍以422应答。composer现在发送策略允
+  许的模式，回退到`default_mode`——或在最严格的允许模式更宽松时使用它——同时保留存储的选择以备后用。拒绝了全部暂停调用的运行会以仅拒绝（reject-only）方式重
+  新启用闸门，因此其后它使用Ask并拒绝需要审批的调用。([#10034])
+
+- **运行时：** 运行journal现在能为`ToolNode`与`StateGraph`实际产出的`Command`形态记录工具结果与Artifact回执。`on_tool_en
+  d`回调此前假定每个工具`Command`都携带映射更新，因此只做goto的命令会在缺失更新时抛出`AttributeError`，而由有序`(channel,value)`通道写
+  入元组构成的更新也以同样方式失败；LangChain会记录并抑制回调错误，因此journal悄悄错过了工具结果事件与任何`artifacts`回执。该回调现在同时处理映射更新与有序
+  元组写入——对每次`messages`写入单独用`add_messages`归并，对更早的本地写入遵循`RemoveMessage`，为没有id的`ToolMessage`分配id
+  ，并保留重复的`artifacts`写入——而没有消息或Artifact更新的命令让journal保持不变，消息与Artifact既有的列表契约也得到保留。([#10070])
+
+- **agents：** durable-context更新不再在每新增一个Artifact时重述整个Artifact注册表。此前每多追加一个Artifact，都会附加一条隐藏更新，
+  重复此前列出的每个句柄以及注册表说明，因此每轮写一个文件的线程在压缩有机会缩小列表之前，要为整个列表再付一次代价。在绑定模型的请求副本上，纯Artifact更新现在被投影为自上一个
+  可见列表以来新增或变更的行，置于`##Artifacthandlechanges`标题之下，而逐句柄的替换规则在durable权威契约中只说明一次；新快照仅在Artifact注入启
+  用时固定`artifact_updates=by_handle_v1`协议，因此升级线程既不改变其缓存的提示前缀，也不改变其重放链。删除、重排、截断的显示窗口、畸形或重复的句柄以及
+  混合更新仍保留完整列表，存储的检查点消息不变。([#9400])
+
+- **typesafe：** 深层嵌套的工具参数不再绕过TypeSafe的执行前闸门，并发评估也不再破坏其决策缓存。`_strict_json_failure`以迭代方式校验输入，任
+  意深度的字典与列表都能通过预检，但随后的`json.dumps`会抛出未被捕获的`RecursionError`，以provider错误的形式逃出`TypeSafeGuardrai
+  lProvider._prepare`（与`OpenAIDecisionsGuardrailProvider`共享）：在`fail_closed=false`下工具未经评估便直接运
+  行，在`fail_closed=true`下则产生`oap.evaluator_error`拒绝，而不是本地的`state_unusable`拒绝。现在`RecursionErro
+  r`会与`TypeError`、`ValueError`一同被捕获，因此两种模式下深层嵌套的输入都会在本地被拒绝。其共享的`OrderedDict`缓存在`_cache_get`与
+  `_cache_put`周围加上了`threading.Lock`：并行执行器线程的调用此前会在FIFO驱逐上产生竞态，引发一个以虚假拒绝形式浮出的`KeyError:'dicti
+  onaryisempty'`；现在覆盖写入会把条目移到驱逐队列的尾部，因此刚刷新的决策不会第一个被驱逐。([#9930])
+
+- **摘要：** 默认压缩触发阈值改为按运行模型的上下文窗口取值，而不是固定的32,000token，因此长运行不再在几乎每次模型调用之前都触发摘要。`config.example.
+  yaml`中的比例触发默认取运行模型所声明`context_window`的80%，并受新的`summarization.max_trigger_tokens`设置（默认16000
+  0）封顶，这样百万token级的模型不会在首次摘要之前累积数十万token。`ContextBudgetMiddleware`会预留该运行实际请求的输出上限——包括`$VAR`、带
+  引号或被provider改名等各种形式的`max_tokens`——比例从剩余的空间起算，因此摘要会为答案留出空间。未声明窗口的模型仍在32,000token时触发，而不是永不触发
+  。已有的`config.yaml`保留其触发设置，`makeconfig-upgrade`也不会给已有的比例触发添加上限。([#9995])
+
+- **项目：** `read_project_document`的分页在文档转换重试成功之后不再提供陈旧的字符数。字符数缓存此前以文档id与原始文件的SHA-256为键，而原始文本与
+  其转换出的Markdown共享同一个值，因此一次兜底读取会把原始文本的长度播进缓存，之后的Markdown读取便继承了它：更长的Markdown可能在第一页报告`truncated
+  :false`并藏起剩余内容，更短的则可能承诺并不存在的页。缓存键现在包含实际提供内容的文件路径，因此原始文本与Markdown各自保留独立的字符数；LRU大小、加锁与工具的响应形
+  状保持不变。([#9583])
+
+- **MCP：** `MCPSessionPool.close_all_sync()`在拆除过程中不再丢失已分离的MCP会话属主；此前在`gc.collect()`之下，一个进行中的
+  属主任务可能在`__aexit__`中途被销毁并泄漏stdio子进程。同循环路径此前只发出关闭信号便返回，没有保留进行中的属主；在异属主循环上，超时或失败的等待会吞掉错误并让fut
+  ure在未取消的状态下被丢弃，且各属主是在阻塞等待的内部逐一收到信号的，因此第一个缓慢的属主会拖慢之后每一次关闭。现在关闭信号会在任何等待之前广播给所有已分离的属主，进行中的属主通
+  过两个循环上的`_track_owner_teardown`与`_track_detached_owner`得到保留，超时的future会被取消，因此`_shutdown`不会在属
+  主循环上留下无人跟踪的残留。([#9917])
+
+- **前端：** 从展开的受管worker聊天发出的follow-up现在能在失败后留存，而不是消失。composer此前在发送时触发`sendMessage()`并清空文本域，因此
+  网络或Gateway故障会永久丢失文本，而对已被接受的输入收到`409`之后重发，会生成全新的随机`message_id`，可能为下一轮排队重复的指令。Send与Queue现在使用
+  持久化的任务输入端点，并把请求ID随草稿一同保存：失败时文本保持可见，收到确认后清空；重新加载或流结束后原样重发会复用该ID，编辑则启用新的ID；待处理输入列表会跨重载显示已排队的
+  follow-up，在任务停止时标记未准入的输入，并且不再混入run回执。([#9872])
+
+- **Docker：** `makedocker-init`现在预拉取`config.yaml`中配置的`sandbox.image`，而不是硬编码的`all-in-one-sand
+  box:latest`，因此被固定的或来自镜像仓库的镜像才真正是沙箱将要运行的镜像。新增的只读查找脚本`scripts/sandbox-image.sh`与`setup-sandb
+  ox.sh`共享，负责解析所配置的值，对无法忠实解析的取值——环境变量引用、YAML锚点、块标量或畸形引号——以非零码退出，而不是悄悄回退到公开默认值。缓存检测检查确切的镜像引用，
+  因此digest固定与隐式`:latest`的条目无需接触注册表即可复用；拉取失败现在会使init失败而不是报告就绪，带BOM前缀的`config.yaml`也不再被归类为本地模式
+  而跳过预拉取。([#9741])
+
+- **网关：** 当HTTP调用方断开连接时，运行取消与先取消后流式的等待端点不再在终态化中途取消worker。两个端点此前在运行管理器已请求取消之后直接awaitworker任务，
+  因此取消等待者会对worker造成第二次取消，其`CancelledError`被吞掉，仿佛worker已正常完成。现在两条等待路径都会屏蔽（shield）worker任务，同时调
+  用方的取消仍然向外传播，终态化与清理会完整跑完，而自身以被取消结束的worker仍会应答`204`。([#10026])
+
+- **运行时：** 智能体在等待一个已被取消的子任务的run，现在会以`error`结束并携带可重试的消息与一个`error`事件，而不是以`interrupted`收场。传播上来的
+  `asyncio.CancelledError`此前被无条件视为有意的停止，因此即使没有人请求停止，流式客户端也既得不到答案也得不到失败说明。`run_agent`现在只在中止标志
+  已置位（用户中断、回滚或协同关停）、`coordination_shutdown`已置位或宿主任务自身正在被取消时才报告中断；任何其他`CancelledError`都走通用异常路
+  径，包括沙箱租约清理、生产者租约释放，以及一次仍会让位于与之竞争的真实取消的终态写入。([#9941])
+
+- **TUI：** `deerflow--print`在一轮以`ask_clarification`结束时写出澄清问题，而不是一个空行。print路径此前只收集AI消息内容，而问题存
+  放在该轮末尾的`ToolMessage`中，因此通过脚本读取stdout的调用方只得到一个换行符，尽管`--json`已经携带了该工具事件。`_RunOutcome`现在会记录`a
+  sk_clarification`工具事件的内容并将其作为答案返回，取代同一轮中较早的AI文本；非澄清类工具结果仍被忽略，`--json`输出不变。([#10005])
+
+- **运行时：** Redis流重放不再在每一批上都重新读取保留窗口的边界载荷。订阅者的游标检查与`XREAD`现在运行在同一个只返回元数据的Lua事务中：完整收到的批次通过一次有界
+  的尾部查找证明游标早于窗口，而更大的窗口则把游标与流的实际边界比较，以区分id之间的有效位置与缺口，因此当客户端重放255条消息加END时，一条已被消费的256KiB事件不再再次经
+  网络传输。首次使用经由`EVAL`，其后使用`EVALSHA`；当出现`NOSCRIPT`、缺少scripting权限或未知的脚本命令时，原有的范围事务会在同一ACL下重试，而不是
+  让重放失败。([#10021])
+
+- **运行时：** `RunInputControl`现在按派发消息id为子智能体委托状态建立键，因此一个复用provider首个工具调用id（例如`call_0`）的steer后续
+  轮次，不再与仍在运行的后台委托发生冲突。子智能体跟踪（`children`、`pending_calls`、`finished_calls`）、执行绑定、回执消息id与延迟用量条目
+  此前都以裸`call_id`为键：新轮次会复用旧轮次的`ChildInputGate`与结果id，`add_messages`会原地覆盖挂起的`ToolMessage`，`stop
+  _children()`会泄漏第一个子智能体，回执消息相互覆盖，且子智能体的token用量被记到错误的轮次上。跟踪现在以`(dispatch_message_id,call_id)
+  `为键并带向后兼容的回退，`task_tool`把派发消息id传入`child()`与`bind_execution()`，而`attribute_deferred_subagen
+  t_usage`在回退之前按`(id,tool_call_id)`匹配发出调用的`AIMessage`。([#10047])
+
+- **调度器：** 已完结的循环定时任务在迟到的启动簿记提交时保持其已清空的`next_run_at`。在`set_next_run()`中，`protect_terminal`守卫
+  此前位于固定时间的`cron`分支内部，因此一个已耗尽`max_runs`并在迟到的`update_after_launch(...,protect_terminal=True)`
+  提交之前设置了`next_run_at=None`的`interval`任务或非固定时间`cron`任务（例如`*/5****`），会让过期的未来时间戳被写回，留下一个仍被排期再次
+  触发的`completed`任务。该守卫现在紧跟在无操作相等性检查之后、任何调度类型分支之前运行，因此`interval`、非固定时间`cron`与固定时间`cron`任务都保持`
+  next_run_at=None`。([#10044])
+
+- **持久化：** 把LangGraph自有的表从`alembicrevision--autogenerate`中隐藏的迁移过滤器此前只列出了Postgrescheckpointer
+  的表名，因此在真实SQLite数据库上autogenerate会提议删除`writes`（SQLitecheckpointer的表）以及`store`与`store_migrati
+  ons`（两个后端上的Store）——应用了这种revision的人会丢失检查点写入与Store。`persistence/migrations/_env_filters.py`中
+  的`LANGGRAPH_OWNED_TABLES`现在还覆盖`writes`、`store`、`store_migrations`以及Store的`store_vectors`与`
+  vector_migrations`。一个测试会询问已安装的`SqliteSaver`与`SqliteStore`实际创建哪些表，因此LangGraph的重命名或新增会让测试套件失
+  败，而不是留待未来某个自动生成的revision出问题；另一个测试断言没有任何DeerFlow表使用被过滤的名称——否则过滤器会把它从autogenerate中悄悄隐藏。运行时没有
+  任何变化——该过滤器只作用于alembic——而`makemigrate-rev`从未受影响，因为它对照的是一次性数据库。([#10032])
+
+- **threads：** 离开一个聊天后，其读取会继续运行：历史读取、运行读取与侧聊查找此前不携带中止信号，而共享的LangGraph客户端一次排队四个thread请求与四个run
+  请求，因此一个排队中的读取可能在下一个聊天打开之后才开始，而带信号的读取也会在持有其队列槽位的同时按退避重试。聊天页面现在会在layouteffect清理中、于页面关闭或另一个聊天
+  打开时中止这些读取，并且API客户端不再重试已被中止的读取。用于完成一次运行的历史读取永远不会被中止，因为SDK需要它来调用`onFinish`；被中止的流不再算作已完成的运行，而
+  被中止的侧聊查找会结束第一次侧聊发送，不为被离开的聊天创建侧聊，并保留composer草稿。([#10025])
+
+- **数据分析：** 当有限的边界值与它们并列出现时，data-analysis的JSON导出此前会静默丢弃DATE或TIMESTAMP键为`infinity`或`-infinity
+  `的MAP条目：DuckDB的Python客户端把两种键都转换为同一个Pythonmin/max`date`/`datetime`，而`fetchall()`在既有JSON键检查运
+  行之前就构建了字典，因此CLI写出一份被截断的报告并以0退出。导出之前，`analyze.py`会用带类型的SQL探针校验任意深度上MAP键类型为DATE、TIMESTAMP、TI
+  MESTAMP_S、TIMESTAMP_MS或TIMESTAMPTZ的每一列，抛出指名该列并建议`map_entries(<column>)`或键`CAST`的`ValueErro
+  r`，且这一切发生在读取行或打开文件之前。多语句SQL经同一守护路径校验其最后一条语句，覆盖DuckDB2.x上的`RETURNING`，并在1.x上于读取之前就使非SELECT导
+  出失败；无关的ROW列与有限的DATE/TIMESTAMP键照常导出。([#9826])
+
+- **认证：** 浏览器仍持有被管理员禁用账号的会话Cookie时，`/login`会返回500而不是登录页，并且在该Cookie被清除之前，任何人都无法在该浏览器中用其他账号登录；
+  `/workspace`（会把被禁用账号重定向到`/login`）、`/setup`与`/auth/callback`以同样方式失败。原因位于认证页面的服务端布局：它渲染了`Aut
+  hDisabledContext.Provider`，而该context位于一个`"useclient"`模块中，因此在服务端它到达时只是一个不带`Provider`的裸引用。现在
+  由一个小的客户端组件`AuthDisabledProvider`代替渲染，`/login`会以200响应，返回“Thisaccounthasbeendisabled.Contact
+  youradministrator.”以及正常的登录表单，因此可以用其他账号登录。面向智能体的认证指南点名了这个陷阱，因为单元测试无法复现它。([#10024])
+
+- **知识：** 通用知识检索工具此前在失败时会丢弃provider的HTTP状态：`deerflow/knowledge/tools.py`中的`execute_knowledge
+  _search()`捕获provider异常并返回通用的脱敏错误字符串与`artifact=None`，因此即使`RAGFlowKnowledgeProvider`（`RAGFlo
+  wAPIError`）或抛出`httpx.HTTPStatusError`的扩展`RetrievalProvider`携带了状态码，`knowledge_search`、`know
+  ledge_entries_search`与`entity_relations_search`仍会把每一个provider的4xx/5xx归类为`error_type="unkno
+  wn"`。处理函数现在会从`exc.status_code`（回退到`exc.response.status_code`）提取经过校验的整数状态码并返回`deerflow_http
+  _response`artifact，因此工具结果元数据能依据结构化证据把失败归类为`auth`、`not_found`、`rate_limited`、`transient`与`i
+  nternal`。非4xx/5xx的取值、非HTTP异常——包括消息文案提到HTTP状态码或其`__cause__`/`__context__`为HTTP错误的异常——以及`Per
+  missionError`的范围拒绝仍保持`artifact=None`；脱敏后的错误文本、警告日志与知识源注册保持不变。([#9998])
+
+- **运行时：** 在`messages`流模式下，Redisstream桥此前为每个token帧等待一次`EVAL`往返，因此一旦RedisRTT超过token间隔，run图就必须
+  等每一个token写入完成后才能推进，一次1500token的爆发要流式传输35秒。token级的`messages`帧（包括带子图命名空间的`messages|...`与`mes
+  sages-tuple`）现在按run排队，并由单个写入任务以非事务的管道化`EVAL`批次（至多256帧）排空，同时保留每帧的生产者租约检查、每个事件一个streamID以及FI
+  FO顺序。`values`、`updates`、`metadata`与`error`帧保持同步，并会先冲刷已排队的帧，因此写入与租约失败会在下一次`publish()`时浮现；队列
+  仍受`stream_bridge.queue_maxsize`限制，`publish_end()`与租约释放会先行冲刷，中止则丢弃已排队的帧，同一爆发现在2.8秒即可完成。文档见`
+  config.example.yaml`与`backend/docs/STREAMING.md`。([#9967])
+
+- **MCP：** Gateway重启会重建MCP配置快照，而部署任务只保存了服务器名称，因此当该名称被重新指向另一个服务时，worker会把已保存的任务ID发给接替者，进而可能接受
+  接替者的结果或取消一个无关的作业。普通部署任务现在会在提交时把目标指纹存入`driver_data`：HTTP与SSE绑定传输方式与精确URL，stdio绑定配置的命令、参数、工作
+  目录以及在线程工作区加入之前的环境。轮询与取消会先校验指纹，当目标已变化或无法校验时不联系接替者，直接把本地任务标记为`failed`；已存储的智能体凭据引用还要求服务器使用智能体
+  认证。轮换凭据或修改超时不会破坏绑定；升级前存储的任务会在下一次轮询或取消时失败。([#9970])
+
+- **skillscan：** SkillScan的密钥令牌模式此前会漏掉紧挨着CJK文本书写的API密钥。`skills/skillscan/orchestrator.py`中的`
+  _SECRET_TOKEN_PATTERNS`依赖`\b`，而在Python的`str`模式中CJK字母属于Unicode词字符，因此`密钥是sk-...`在token旁边没有词边
+  界：CRITICAL级的`secret-cloud-token`发现缺失，技能未被阻断，`contains_sensitive_package_content`又把文本继续送给了评
+  审模型。六个云token模式（AWS`AKIA`/`ASIA`、GitHub`ghp_`/细粒度PAT、Slack`xoxb-`、OpenAI`sk-`、Google`AIza`）
+  现在以`re.ASCII`编译，因此`\b`只把ASCII字母、数字与`_`视作词字符，而嵌在更长ASCII单词内部的token仍被忽略——PII脱敏中间件此前已在它自己那份模式中
+  修复过同样的成因。([#9981])
+
+- **agents：** 压缩现在会保留附着在当前问题上的引用与随行上下文。装配器会把引用的段落作为一条隐藏的人类消息紧挨着问题发送，而压缩此前只抢救问题本身，因此几次大规模读取之后
+  ，写入器只能看到问题，被引用的段落只存活在摘要之中。压缩现在会在切分历史之前定位问题及其附带的引用，并按ID以原始顺序保留它们，即便中间隔着日期或记忆提醒也不例外；这一反向扫描与请
+  求裁剪共享，后者继续使用最早的索引，且切分点保持原位，因此早期的工具交换仍会被摘要。原始消息保留其输入封装与PII脱敏，更晚的问题会让先前的引用自然淘汰，摘要器则在其发布策略中声明
+  这一保留规则。文档见`backend/docs/summarization.md`。([#9976])
+
+- **循环检测：** 循环检测在统计重复的`str_replace`尝试时现在会考虑文件版本，而改写工具描述也不再绕过上限。此前首次匹配的编辑无论两次之间文件是否变化都计为相同的重试
+  ，因此编辑六个待处理条目的智能体在四次后便止步于`loop_capped`，而改写过描述的编辑却能让六个全部成功——若无任何匹配，十二次失败还会在没有警告的情况下跑完。首次匹配的替
+  换现在会比较最近一次有效`read_file`结果中的目标版本，因此针对新版本的编辑计为进展；比较`write_file`与`str_replace`时会忽略合法的UI描述而保持非
+  法描述的可区分性，同一首次匹配编辑的已确认失败会跨文件版本累计，直到一次成功的重试结束连击；写入之后错误类别发生变化时，相同请求的计数也不再被重置。文档见`backend/docs
+  /LOOP_DETECTION.md`。([#9971])
+
+- **RAGFlow：** RAGFlow工具失败时保持provider的HTTP状态可被机器读取。`RAGFlowClient._request()`此前抛出`RAGFlowAPI
+  Error`或`RAGFlowProtocolError`时不携带数字状态码，且`knowledge_search_tool`与`list_knowledge_bases_tool
+  `都返回纯错误文本并带`artifact=None`，因此`normalize_tool_message()`会把每一个HTTP失败——401、403、404、408、429、5x
+  x——归类为`error_type="unknown"`，下游重试逻辑无法区分认证失败、速率限制与瞬时故障。`RAGFlowError`现在携带可选的`status_code`，且
+  仅在HTTP错误分支中设置（2xx业务码、非法JSON、超时与连接错误仍保持`None`），两个工具会对400–599响应传递`deerflow_http_response`状态a
+  rtifact，而凭据与数据集UUID的脱敏、错误文本、直接字符串辅助函数以及成功的`knowledge_sources`artifact均保持不变，与Jina、Browserle
+  ss、Webz、InfoQuest、You.com和LightRAG已遵循的契约一致。([#9989])
+
+- **子智能体：** 属主循环无法排空的子代理checkpoint运行时不再永久留在注册表里。`subagent_checkpoint_runtime()`此前只在`runtime.
+  closed`为真时才移除进程级的`_runtimes`条目，因此当隔离的子代理循环已经停止、`_on_isolated_loop(runtime.stop,...)`抛出`Run
+  timeError("Subagentcheckpointownerloopstoppedbeforeitsresourcesweredrained")`时，过期条目仍存活于`id
+  (parent_saver)`之下：`has_checkpoint_runtimes()`与`capture_checkpoint_runtime()`持续解析到已失效的运行时，而
+  针对被复用saverid的后续注册会以`alreadyinstalledforthisparentsaver`失败。拆除现在总会在`finally`块中注销该运行时并设置`runt
+  ime.closing=True`，因此更早捕获的派发上下文仍被既有的`closing`检查拦下而不会触达已失效的saver，`RuntimeError`也仍会向调用方传播。([#9926])
+
+- **协调器：** 在工具审批上暂停的受管协调worker，其审批回复在进入图之前失败时现在能够恢复。`_drive()`此前只识别澄清回复，于是一条在进入图之前失败的`comman
+  d.resume`会落到`settle()`：有排队输入时，该回复被标记为`superseded`，下一次准入会撞上`409approval_pending`，worker因此卡在
+  拒绝恢复请求的状态；没有排队输入时，任务失败而暂停本身完好无损。现在，当原始审批仍待处理时，worker会回到`waiting_for_input`，并且只有在校验中断与动作ID相
+  互匹配、且历史自所观察的检查点向下延续之后，才重新打开该暂停；对更早审批的回答会让新暂停保持待处理。当只剩下检查点时，拒绝会以完整与增量两种模式、连同其更早的回答恢复原始任务，并保
+  留标题与缓存的历史；面板与展开的聊天会渲染该决定。([#9834])
+
+- **调度器：** 当两个Gatewayworker扫描同一发件箱时，通知投递会遵循各自计划的重试时间。`claim_due_deliveries()`此前仅凭`status='pe
+  nding'`认领行，因此当一个worker发送失败并安排了重试之后，该行会在第二个worker完成其批次认领之前翻转回`pending`并带上未来的`available_at`—
+  —第二个worker便会立即发送它，而仍然宕机的接收方会在一次轮询中烧光整个重试预算，而不是等待退避期结束。认领的`UPDATE...RETURNING`现在还要求`availab
+  le_at<=now`，因此worker会跳过对等方已重新调度或搁置的行，同时仍能认领该批次中其余到期的行，且不引入任何新的查询、锁或schema变更；在滚动升级期间，较旧的wor
+  ker仍可提前重试。([#9932])
+
+- **调度器：** 定时任务表单现在按Gateway的时区规则而非浏览器的规则解析本地时间输入，因此为同一本地时刻创建的一次性任务与每日任务不会再相隔一小时启动，编辑会话中创建的任务
+  也不会再把它挪动一小时。表单通过新的只读`POST/api/scheduled-tasks/preview-time`（需要`threads:read`；个人访问令牌还需要`sch
+  edules:read`）为一次性输入与截止时间预览并提交精确的UTC时刻，当浏览器的tzdata与服务端不一致时会同时显示两种解读结果，并在保存或复制之前要求重新进行一次预览；c
+  ron预览在保留表达式的同时显示首次触发时刻。`preview-cron`取消了256字符上限，个人任务响应携带`local_times`，创建、PATCH与Resume接受`ex
+  pected_next_run_at`/`expected_updated_at`并在不匹配时回答`409task_changed`。文档见`docs/guide/schedule
+  d-tasks.md`。([#9899])
+
+- **内存：** 在缺乏按智能体管理能力的后端上，按智能体作用域的记忆写入现在失败关闭，与`memory_get`一致。`memory_add`、`memory_update`与`m
+  emory_delete`此前把命名智能体的请求直接转发给后端，因此在诸如`HonchoMemoryManager`这样的管理器上、以某个命名智能体发起的调用会先执行一次`get_
+  memory`读取，然后在写入时失败；这三个工具现在在任何后端调用之前，都会经由`_agent_scope_error()`运行同样的严格`supports_agent_scope
+  d_managementisnotTrue`检查，并且不发起任何客户端调用即返回JSON错误，非布尔真值的capability标志同样失败关闭。`memory_add`的快速路径重
+  复预检现在也会捕获`get_memory`抛出的`NotImplementedError`，因此实现了`create_fact`而未实现`get_memory`的后端仍然工作，并继
+  续负责自己后端侧的去重。文档见`docs/guide/memory.md`。([#9861])
+
+- **运行时：** 手动线程压缩不再覆盖仍持有未落定中断的检查点。`runtime/context_compaction.py`中的历史遍历此前停在第一个`__resume__`写入
+  处并把待处理工作守卫标记为已满足，因此恢复并行暂停中的一个分支、恢复一个任务内先后两次`interrupt()`调用中的第一次、或恢复较旧检查点的唯一任务，都会让`compact_
+  thread_context`成功，而同级或更晚的暂停仍然存活并被静默丢弃。`_analyze_checkpoint_interrupt_writes()`现在只在该任务还产生了非
+  控制输出、`__no_writes__`或`__error__`写入，或在更新的检查点上存在匹配的任务`__resume__`时，才把该任务的`__interrupt__`落定；遍
+  历会跨检查点累积已恢复的任务，而不是短路返回，且`NULL_TASK_ID`的resume写入会停止祖先扫描，而不掩盖被检查检查点上未解决的中断。已落定的暂停、已回答的非头部中断与
+  静态断点照旧压缩。([#9883])
+
+- **infoquest：** InfoQuest工具现在会解释访问被拒的原因，并指明可切换到的备选provider。此前InfoQuestAPI返回的HTTP403在搜索时只表现为
+  一个通用的HTTP异常，而在网页抓取时会把provider的响应体带进对话。`web_search`与`image_search`现在返回`InfoQuestdeniedacces
+  s(HTTP403).Checkaccountpermissionsandregionalavailability.Theoperatorcanswitchweb_searchto
+  DuckDuckGoinconfig.yaml.`，`web_fetch`则指向JinaAIReader；状态artifact及其`auth`分类保持不变，403响应体不会进入工具
+  结果与诊断日志，且警告携带请求的traceID，因此运维无需开启DEBUG即可对照定位这次拒绝。DeerFlow从不自行把查询转发给备选provider——由运维替换`config
+  .yaml`中受影响的条目。文档见`docs/guide/configuration.md`。([#9936])
+
+- **调度器：** 固定的每日cron在IANA时区规则变更后仍保持其本地日期。在`Africa/Casablanca`于某一个tzdata版本下计划在09:30运行的任务，此前只存
+  储其下一次运行的UTC时刻；当更新的版本把当天的本地时间推后一小时，存储的时刻会映射到前一个本地日期，于是调度器把同一天的报告启动了两次并耗尽`max_runs`。现在推进一次运行
+  时，会把该次触发的原始本地时间与偏移记录进新增的可空列`scheduled_tasks.cron_cursor_local`（迁移`0072_scheduled_cron_curs
+  or`），并跳过已被消费的日期；恢复、队列过期与启动失败推进遵循同一游标，迁移之前保存的行在偏移小于12小时时回退到最近日期估计，而编辑cron表达式即使在UTC时刻相同的情况下也
+  会替换存储的日期。文档见`docs/guide/scheduled-tasks.md`。([#9895])
+
+- **沙箱：** 沙箱租约清理不再占用锁持有者所需要的默认执行器。`SandboxLeaseManager`的异步释放与取消路径此前通过卸载到默认执行器来等待按作用域划分的锁，因此一
+  旦每个工作线程都阻塞在那个等待上，必须在锁释放之前完成获取或回滚沙箱的持有者就永远无法运行，双方都陷入停滞。清理现在首先以非阻塞方式尝试作用域锁——即使其他作用域占满了所有序列化w
+  orker，空闲的作用域也能释放容量——而受争用的作用域通过新的不使用执行器的`hold_async_without_worker`等待，阻塞式清理则运行在专用的`sandbox-
+  lease-cleanup`执行器上；绑定会在锁下重新检查，且即使调用者被取消，清理也会被排空。([#9827])
+
+- **沙箱：** 本地沙箱上的`download_file`现在显示与智能体写入时相同的虚拟路径。`LocalSandbox.write_file`会在可执行内容中把虚拟的`/mnt
+  /...`路径翻译成宿主路径，使脚本能跑在宿主解释器下，`read_file`会还原这些路径，但`download_file`此前返回磁盘上的原始字节，因此下载同一脚本会泄露宿主绝
+  对路径——`DEER_FLOW_HOME`、账号名与线程目录——并与`read_file`显示的内容不一致。`download_file`现在与`read_file`共享反向解析辅
+  助函数，只还原智能体写入的UTF-8文件中经过校验的已翻译区间，区间跟踪借助每个区间的SHA-256指纹在追加之后仍然有效，因此原样文档、既有的二进制前缀与非UTF-8下载保持字节
+  级一致；`max_bytes`上限及其`EFBIG`错误作用于实际返回的已还原字节。([#9460])
+
+- **批处理：** PostgreSQLworker认领持久批次条目时，不再锁定它永远用不到的每个候选批次。`claim_items`此前在检查调用的条目上限之前就锁定了所有符合条件
+  批次的父行，因此当两个批次各有一条排队条目时，第一个worker会同时持有两把锁，并发的`claim_items(limit=1)`在第一个事务提交之前一直返回空列表，使peer在
+  存在就绪工作时闲置。PostgreSQLworker现在按创建顺序读取候选ID——由迁移0071新增的`ix_subagent_batches_claim_order`索引支撑——
+  并在访问每个批次时重新检查其资格、以`FORUPDATESKIPLOCKED`取得该批次的父行锁，因此worker未走到的批次仍对peer保持可用，而越过已满批次继续扫描以触达就绪
+  工作的行为也依然有效。SQLite读取路径保持不变。([#9470])
+
+- **主智能体：** 主智能体现在以轮次而非原始LangGraphsuper-step数作为预算。WebUI此前在提交、重新生成与HITL恢复时发送硬编码的`recursion_li
+  mit:1000`，而由于每个中间件钩子都会编译为自己的图节点，一轮要耗费16–18个super-step，因此一个普通任务会在大约55–60轮后以`stop_reason=rec
+  ursion_capped`停止。新增的`lead_agent.max_turns`（默认`50`；`null`表示禁用）会根据运行实际装配的中间件链换算成`recursion_l
+  imit`，并在模型边界处强制执行，由同一次运行内的Goal续跑共享，并为每次新运行重置；显式的每请求`recursion_limit`仍作为原始super-step覆盖优先生效，
+  顶层`recursion_limit`则仍是兜底。WebUI不再发送该选项，而自定义过上限的部署经config版本72迁移后仍保留原始super-step预算，该迁移固定`max_
+  turns:null`。文档见`backend/docs/CONFIGURATION.md`与`backend/docs/API.md`；Helmvalues携带默认值。([#9490])
+
+- **agents：** 动态上下文注入再次只附加到真正的用户消息上。`DynamicContextMiddleware`此前选取最后一条合格的用户消息作为首次注入提醒、日期/记忆I
+  D交换与午夜刷新的目标，而追加在提示之后的隐藏框架HumanMessage——`conversation_references`信封、`subagent-result`与`exte
+  nsion-input`消息——会被当作目标或记忆查询来源，于是隐藏的引用信封成了这一轮，真正的用户提问却被忽略。`_is_user_injection_target`现在要求共享
+  的`is_genuine_user_message`判定，隐藏的HumanInputCard回复仍是有效目标；首轮与午夜两条路径都会跳过服务器钉住的`CURRENT_RUN_PRE
+  _EXISTING_MESSAGE_IDS_KEY`集合中的消息，因此只有隐藏消息的唤醒会跳过注入，而不是重放一条已被回答过的用户轮次。完整模式的检查点回放在所选检查点快照与头部不
+  同时，会从该快照推导运行前边界，因此重新生成运行的回放提示保持其原始客户端ID且依然合格。([#9663])
+
+- **agents：** Responses与Ollama的无可视文本终止现在会被分类，而不再作为空响应重试。在推理块内耗尽`max_output_tokens`（`status="
+  incomplete"`）或因`content_filter`停止的OpenAIResponses调用，以及在仍在思考时命中`done_reason="length"`的原生Oll
+  ama调用，此前都不产生结束原因，因此回复被当作空的`stop`处理：`LLMErrorHandlingMiddleware`会重试被截断的调用、回退到`fallback_mode
+  ls`，或用通用的`deerflow_error_fallback`替换回复，而长度与安全守卫从未运行。`finish_reason()`现在也读取Ollama的`done_rea
+  son`与Responses的`incomplete_details.reason`；`ModelLengthFinishReasonMiddleware`增加了`OllamaLe
+  ngthDetector(only_empty=True)`运行时检测器，因此仅有思考内容的长度截断会得到`stop_reason="model_length_capped"`与输
+  出上限提示；`TerminalResponseMiddleware`——现在也位于子智能体链上——在没有已注册检测器处理空的非stop回复时，发出一条指明终止原因的可视兜底回复，不
+  重试也不回退。正常的空补全仍重试一次。([#9441])
+
+- **模型：** 发送到ResponsesAPI的function工具现在默认`strict:false`，除非工具显式选择加入。ChatCompletions把缺失的`strict
+  `读作非严格，而Responses端点把它读作“schema允许即严格”，在严格模式下模型可以持续书写工具调用参数而永不终止——空白流会超过流超时仍在持续，却不触发超时。`Guar
+  dedChatOpenAI`会在调用方未设置`strict`的Responses载荷（`use_responses_api`/`output_version:responses/v
+  1`）中，给function工具打上`strict:false`，显式的`strict:true`保持原样，ChatCompletions载荷则不作改动。文档见`backend/d
+  ocs/CONFIGURATION.md`。([#9865])
+
+- **agents：** 工具输出预算步骤现在只把文本块计入预算，因此携带说明文字的非文本块不再被悄悄从工具结果中丢弃。`_split_budgetable_content()`此前
+  把任何带字符串`text`字段的内容块都当作可预算文本，把带说明文字的`image_url`、`reasoning`、`output_text`、未知或provider私有块折叠进
+  替换文本；当消息的剩余内容因此为空时会跳过透传守卫，`_patch_tool_message`仅凭替换文本重建内容，丢弃了该块——混入JSON时JSON照常外置，但带说明文字的块消
+  失了。现在只有`type`缺失（旧式无类型文本字典）、为`text`或为`input_text`且载荷为字符串的块才计入预算，媒体、推理与未知块保留在替换文本旁边的留存内容中；同一
+  分类也修正了`_message_text()`与`_tool_message_over_budget()`/`_needs_budget()`预扫描，它们此前同样把说明文字计为输出
+  。标准MCP图片块与内建图片生产者从不设置`text`，因此暴露面是自定义工具、扩展与非标准provider。([#9659])
+
+- **运行时：** full模式的回滚现在会保留已完成工具的状态，而不只是它的回执。当下一个检查点永远不会被保存时，工具可以完成并留下待处理写入；而在`full`模式下取消后续轮次并
+  回滚时，只有`messages`被恢复：重新附加的待处理写入保留了工具的回执，但其其他字段——reducer历史、图像状态、自定义标记——悄悄回退到父检查点，于是下一轮跑在过期的历
+  史上。full回滚现在复用delta路径的`_pending_tool_updates`，通过`Overwrite`恢复已完成工具的已物化伴随字段，并把运行前的消息列表放在最后赋值
+  ，使部分批次无法替换整个对话；其他通道仍从父检查点继承，delta恢复与待处理写入的重新附加保持不变。([#9847])
+
+- **网关：** 重新生成与编辑并重跑拒绝把回退跨越隐藏的后台更新。当一次协调唤醒在单独的run上追加了一条隐藏提示和一条助手回答之后，准备路由会把原始问题选为重放基点，同时把目标r
+  un解析为唤醒run，于是提交会回退掉消息端点仍在显示的消息，并复制用户的提示。当重放会移除一个独立的后台run时，两条路由现在都以HTTP409回应，同时跨journal各页检查
+  最新已确认的输入，并保留原始可见问题作为编辑基点；分支与历史种子保留被继承的消息，包括最后一条回答之后的隐藏提示，谱系遍历在定位更早的种子时持有最近的重放基点，提交会在幂等键下重新
+  检查目标，不匹配时回答`Replaytargetchanged`。([#9858])
+
+- **渠道：** IM回复不再附带工具已拒绝的`present_files`批次中的文件。渠道此前直接从每次调用的参数中读取所请求的路径，因此当一个包含用户原始上传的混合批次被拒绝时
+  ，回复仍会附带被拒绝的文件——顶层`status`保持`success`，拒绝只体现在内容里。提取现在会把每个结果与同一assistant消息内它的`present_files`调
+  用配对，因此复用调用ID的provider无法使更早的成功失效；经`status:error`、错误的`deerflow_tool_meta`状态或`Error:`文本拒绝的批次，
+  无论自动文件列表还是外发附件都会跳过，而流式工具帧只有在其ID恰好只对应一个调用时才能补上缺失的结果，含义不明的调用会被一并跳过。之后成功的重试仍会交付文件。([#9633])
+
+- **infoquest：** InfoQuest的`web_search`、`web_fetch`与`image_search`在失败时让provider的HTTP状态保持机器可读
+  。客户端此前只返回错误字符串，因此`normalize_tool_message`把每一个4xx/5xx的provider响应——401、403、404、408、429、500、5
+  02、503、504——都分类为`unknown`，下游的进度与错误处理策略无法区分认证失败、速率限制与瞬时中断。新增的`InfoQuestHTTPFailure``str`子类携
+  带状态码，同时保持客户端的字符串返回契约；工具现在返回`content_and_artifact`，把4xx/5xx状态放进`deerflow_http_response`工具制品
+  ；意外载荷、传输失败与非4xx状态仍是不带状态的纯字符串，直接调用方不受影响。文档见`docs/guide/context.md`。([#9722])
+
+- **子智能体：** 主智能体的响应因派发上限而丢失全部工具调用时，现在会给出回答，而不是以上限提示收尾。当`subagents.max_total_per_run`被用尽时，`Su
+  bagentLimitMiddleware`会移除剩余的`task`调用并附加其提示；一条只包含`task`调用的响应便再无可运行的内容，运行就此结束，用户在六个结果已全部收集的情
+  况下收到的却是`[SUBAGENTLIMITREACHED]`而非回答。一次运行中的首次此类截断会在`runtime.context`中记录一个收尾状态，新的`SubagentLi
+  mitWrapUpMiddleware`会在终端清理钩子运行之前跳回模型一次——附带一条仅写入请求的提示，要求它基于已有的结果作答并说明未覆盖的部分；仍然只请求`task`的模型照
+  旧结束运行。([#9726])
+
+- **审批：** 拒绝一个工具可能已经运行过的审批，现在不再声称`Thetoolwasnotexecuted.`。检查点可能在授权之后、工具结果保存之前重放一次审批，因此恢复期间的拒
+  绝无法判断副作用是否已经发生。拒绝答复现在会说明工具未在本次尝试中运行；当该请求此前已被授权时，还会补充说明更早的结果未知——请检查副作用。`record_decision`会在审
+  计响应中保留`prior_authorization`标记，使之跨越多次重复拒绝存在，而不保留可用的grant；处理失败也不再声称审批服务宕机。被拒绝的`task`会以审批拒绝（`
+  subagent_approval_denied`）的形式落定在委派账本中，结果排在冗长的用户反馈之前，因此拒绝不再建议更改计划后重试；普通取消保留该提示。([#9822])
+
+- **数据分析：** 部分失败的Excel导入不再作为完整生成被缓存。data-analysis读取器此前会跳过不可读的工作簿或失败的工作表，但仍发布缓存，于是后续的`query`仅
+  凭可读的表回答`Cachehit!Usingcompletecachedgeneration`，而一次临时的读取失败会跨运行持续存在。`load_files`现在报告完整性：部分导
+  入保持私有且不缓存，让下一条命令重试它；`inspect`在列出表之前停止，因为恢复的工作表可能取一个曾临时指向CSV的SQL名称；部分导入下的失败查询或缺失汇总表会引导智能体重新
+  运行`inspect`，而不是列出可能切换来源的表名。Excel缓存键带版本（`.xls`与`.xlsx`为`complete-excel-v1`），因此较旧的部分生成会重建一次。
+  文档见`docs/guide/skills-and-tools.md`。([#9825])
+
+- **模型：** OpenAI类型的模型现在为每个事件循环保留一个异步连接池。lead智能体与其子智能体运行在不同的循环上，而锁定的langchain-openai1.2.1会在所有
+  设置相同的模型之间共享一个异步HTTP客户端，于是一次拿到了在另一个循环上打开的连接的调用会以`Connectionerror.`（`RuntimeError:...boundto
+  adifferenteventloop`）失败或挂起。新增的`models/openai_connections.py`为每个循环只构建一次池，设置相同的模型在循环内仍共享连接，而
+  已关闭循环的池会被丢弃，且不会关闭其他地方活跃请求正在使用的连接。除非调用者传入了自己的HTTP客户端、SDK客户端或代理，`GuardedChatOpenAI`都会安装该池，覆盖
+  来自`config.yaml`的`ChatOpenAI`及构建于其上的适配器（Gemini网关、MindIE、MiniMax、vLLM），代理设置、socket选项与超时保持Lan
+  gChain所选择的值。([#9866])
+
+- **TUI：** 管道输入读取失败不再以traceback逃出无头CLI。在严格的UTF-8解码器下，管道消息中的一个无效字节会在现有错误处理器之外抛出`UnicodeDecode
+  Error`，让JSON消费者面对空的流，并在stderr上留下一份Pythontraceback。两条无头路径现在都在会话打开之前于各自的处理器的内部解析提示词：`--print
+  `与`--cli`打印一段简短的诊断信息，`--json`还会额外发出一条终结错误记录，三者都以退出状态1退出，而空输入或纯空白输入仍保持退出状态2。([#9905])
+
+- **子智能体：** 在`timeout_seconds`到期时仍在工作的子代理，现在会把它最后的一段时间用在撰写报告上，而不是只给主智能体留下一条超时错误。在限额的最后五分之一时间
+  内（至多3分钟），每次模型请求都会携带一条仅随该请求发送的`[TIMEALMOSTUP]`提示，告诉模型停止调用工具、基于已有内容撰写报告并说明尚未完成的部分；`FinalTurn
+  Middleware`接收一个由执行器超时计算出的`report_at`截止时间，时钟只在模型调用之前读取，限额本身保持不变。按时交付的报告会以`completed`返回，并带上新
+  的`time_capped`停止原因——该原因已加入子代理状态契约、前端停止原因列表与子代理文档——而直接返回工具给出的完整答案会清除该标记。([#9903])
+
+- **模型：** DeepSeek与Moonshot/Kimi档案在修复一次畸形工具调用之后，不再拒绝每一个后续轮次。`PatchedChatDeepSeek._get_reques
+  t_payload`此前会剥离任何携带`deerflow_error_fallback`标记的assistant消息，即使它仍持有工具调用，从而使`DanglingToolCall
+  Middleware`与之配对的合成错误`ToolMessage`变成孤儿，于是下一个请求以`[user,tool,user]`的形式到达并以HTTP400失败（`Messages
+  withrole'tool'mustbearesponsetoaprecedingmessagewith'tool_calls'`）。请求准备现在逐项清理工具调用——畸形条目被丢弃
+  而同批有效的调用保留其配对结果，仍有调用存留的消息保持原样，纯文本的回退消息仍与其现已配对的结果一起被移除。`assistant_payload_replay`签名现在包含`inv
+  alid_tool_calls`并镜像provider序列化器（剥离思考块、空内容规范化、DeepSeek文本扁平化），因此`reasoning_content`会恢复到正确的消息
+  上。([#9813])
+
+- **YouCom：** You.com的`web_search`工具在失败时保持provider的HTTP状态可被机器读取。该工具现在返回`content_and_artifact
+  `，并把HTTP错误响应的状态码记录进`deerflow_http_response`工具Artifact，因此`normalize_tool_message`会把401归类为认证
+  失败、429归类为速率限制、500归类为内部错误、503归类为瞬时故障，而不是把所有失败一并归为`unknown`；只有数字状态进入Artifact，HTTP错误日志不再倾倒响应体
+  ，传输故障与`Noresultsfound`之类的业务错误则不带状态。直接调用者仍收到同样的JSON错误字符串。([#9814])
+
+- **MCP：** 在MCPOAuthprovider消耗了一个刷新令牌之后取消运行，可能会丢弃它的替换令牌：被取消的运行会在新令牌写回之前放弃共享的交换，于是下一个运行或副本收到`
+  invalid_grant`，用户不得不重新授权该连接。一旦某个运行认领了共享刷新，它现在会在取消传播之前完成交换与写回——工具调用本身绝不运行，而其他等待该刷新的运行仍可立即取消
+  。如果第一次保存失败，属主会在同一租约下把同一写入重试一次，而不重新请求令牌；如果两次都失败，当前管理器会保留待处理的轮换，而不是在发现时被丢弃。共享刷新保存、租约续期与释放会把每
+  条PostgreSQL语句和SQLite锁等待都限制在两秒内；120秒的令牌请求超时以及任何更短的数据库设置仍然适用。([#9877])
+
+- **调度器：** 在Gateway重启期间取消通知投递worker，会把已认领批次中其后所有通知都搁浅。worker一次认领至多十条通知并按顺序发送，取消一次缓慢的发送会让未触碰的
+  通知在`sending`中停留至多十分钟，而另一台就绪的Gateway无法认领它们。现在收到取消时，worker会用一次有界的更新把未触碰的认领退回`pending`——一秒的as
+  yncio超时；由于该超时无法打断SQLite写入者等待，`busy_timeout`被限制在300毫秒，并在池化连接被复用之前恢复原值。只有仍持有原始认领令牌的行才会被释放，被释
+  放的通知保留其重试与停放预算，对端可在下一次轮询时认领它们；被打断的发送保留其恢复策略，释放失败仍会回退到过期认领清扫。([#9889])
+
+- **协调器：** 轮次已准入但尚未开始的受管协调worker，在Gateway关停或孤儿恢复打断它时没有任何可恢复的检查点：`settle()`会把未开始的execution标记为
+  `superseded`，后继者只带着follow-up文本运行——静默丢弃原始任务目标与前置依赖结果——而任务却报告`succeeded`。现在有一个持久标记跟踪启动前已准入的w
+  orker轮次，并在原生run开始时被原子地消耗；被打断的被标记轮次，其后继者会收到原始的冻结消息，其后按顺序接上任何排队输入；被替换的尝试被排除在输入回执之外，调用者看到的是消费
+  了其消息的那次运行。已开始但被打断且没有安全检查点的轮次会显式失败，线程输入列表把其未被消费的消息标记为`not_applied`，聊天因此停止轮询；用户取消、澄清回复与审批回复保
+  持其语义。([#9873])
+
+- **运行时：** Gateway重启之后，只要同一线程上还有更晚的运行处于活跃状态，用原始`Idempotency-Key`重试已完成的运行就会返回HTTP409——回放此前只查询
+  本地的进行中状态，因此重启后的worker或共享同一数据库的peer看不到那条持久记录。在制品归档下载期间发起同样的重试，会报告`interrupt`/`rollback`下存在活
+  跃的检查点写入；而切换线程后的渠道重新投递会报告忙碌，而不是键不匹配。`RunManager`现在在拒绝或替换本地工作之前，先通过memory与SQL运行存储上新增的`find_i
+  dempotent_run`为解析出的确切属主查找持久化的键，并在复用已存储结果之前检查原始线程，因此已完成的运行可以回放而不触碰更晚的工作；新键仍走正常准入，请求发生变化时仍返回
+  409。([#9505])
+
+- **内存：** 优雅关停期间，`MemoryUpdateQueue.flush_sync(timeout)`可能丢失排队的压缩前记忆快照，或在工作仍在途时报告成功。单趟排空此前只要
+  遇到重新武装的防抖计时器抢先认领了新排队的工作、或刷新期间又有条目到达，就立即返回`False`，即使超时预算尚有剩余；`is_processing`与`pending_count
+  `在两次独立的加锁中被读取，因此一个竞争的计时器线程可能让`flush_sync`返回`True`，而LLM抽取仍在守护线程上运行——进程退出会杀掉它；worker忙碌时发起的`a
+  dd_nowait`/`flush_nowait`调用每次都会派生一个多余的`Timer(0)`线程。`flush_sync`现在在有截止时间约束的循环中排空，每次迭代在`_loc
+  k`下做一次原子检查，并在启动关停刷新之前取消防抖计时器；忙碌时发起的`add_nowait`/`flush_nowait`调用方只为活跃worker的后续处理设置`_reproc
+  ess_pending`。([#9458])
+
+- **内存：** DeerMem的兜底分词器——只要可选的`jieba``memory-zh`extra未安装就会被使用——此前只识别ASCII单词与CJK表意文字，因此西里尔文、韩
+  文、阿拉伯文与带重音的拉丁文文本几乎分不出任何token。在可选加入的`fact_dedup_enabled`写入门控下，`ПользовательлюбитRust`与`Поль
+  зовательненавидитRust`这样的俄语事实都被归约为`rust`，相矛盾的新事实被合并进旧事实而从未存储；在`retrieval_relevance_enabled
+  `下，俄语或韩语查询对同语言事实得分为0.0。现在一个词是同一文字类别中字母与数字的连续段——拉丁文（含带重音的形式）、CJK表意文字或任何其他文字——并附带其组合附加符号与零宽连
+  接符，因此`Pythonを`仍产出`Python`与`を`；CJK连续段仍切分为二元组，两个分词器共用新增的`core/word_runs.py`，ASCII与CJKtoken保持
+  不变。([#9603])
+
+- **制品：** 引用远程媒体或现代文档URL的工具结果此前会被持久制品注册表丢弃：自由文本匹配器只认识一小批office、压缩包与图片后缀，包含`https://files.exa
+  mple/render.mp4`的工具结果产生不了句柄，文件在上下文压缩后即不可用，而同一URL以`.pdf`或`.pptx`结尾时却能正常注册。`_REMOTE_FILE_EXT
+  ENSION_PATTERN`现在覆盖常见的图片、音频、视频、文档与启用宏的Office后缀（`.webp`、`.svg`、`.tiff`、`.avif`、`.heic`、`.mp
+  3`、`.wav`、`.flac`、`.mp4`、`.mov`、`.webm`、`.mkv`、`.odt`、`.ods`、`.odp`、`.rtf`、`.epub`、`.pptm`
+  、`.docm`、`.xlsm`），仍以结尾锚定，因此查询串与片段保留在引用中，`video.mp4x`或`video.mp4/download`不会匹配。带类型的`file`/`
+  image`块若重复了自由文本扫描已发现的URL，现在会原地用其类型与MIME元数据充实该条目，保留其句柄与位置。([#9647])
+
+- **认证：** 首次SSO登录会把整个Gatewayworker卡死。`OIDCService`此前在异步的`/api/v1/auth/oauth/{provider}`与`/ap
+  i/v1/auth/callback/{provider}`路由内同步构造`httpx.AsyncClient`，而构造函数会在事件循环上通过`ssl.create_default
+  _context`加载CA证书包，阻塞其他请求、流与渠道协程直到完成。客户端现在改为在`OIDCService._get_http()`中惰性创建，TLS信任通过`awaitasy
+  ncio.to_thread(httpx.create_ssl_context)`在事件循环之外加载；并发的首次登录按每个服务的`asyncio.Lock`串行化并共享同一个SSL
+  上下文与客户端，未构建客户端时`close()`是无操作，而close之后的迟到`_get_http()`会抛出异常，而不是创建一个无人关闭的客户端。超时、TLS校验与错误消息不变
+  。([#9449])
+
+- **代理策略：** `control_plane_trust_env()`此前把两类常见的Kubernetes与云VPC控制面端点误判为外部流量，`HTTP_PROXY`/`HTT
+  PS_PROXY`因此会拦截它们。`provisioner.deerflow.svc.cluster.local`这类KubernetesserviceFQDN落入了点分主机名启发
+  式，而RFC6598共享地址段IP（`100.64.0.0/10`，Pod网络、Tailscale与VPC广泛使用）未被`ipaddress`标记为私有、回环或链路本地，于是两者都
+  被路由到环境代理。`*.cluster.local`主机名现在绕过代理；IP字面量——包括IPv4映射的`::ffff:100.64.x.x`写法——除非`address.is_g
+  lobal`成立，否则也绕过代理；公网地址保持不变。该策略由Gateway健康检查、渠道与AIOSandbox后端共享。([#9642])
+
+- **沙箱：** 在Linux与macOS之外的主机上，`LocalSandbox.write_file`此前用`open(path,"w",encoding="utf-8")`原地
+  覆盖文件，而它会在写入之前截断文件，因此`new_str`携带孤立代理项（半个emoji）的`str_replace`会在目标已被清空之后才抛出`UnicodeEncodeErro
+  r`——工具报告了错误，文件却没了，下一次`str_replace`以`Stringtoreplacenotfound`失败。原地写入路径现在先把内容编码为UTF-8，再以二进制模
+  式写入，因此编码错误在文件打开之前就已抛出，原始内容保持完好。Linux与macOS仍发布原子文件修订版，追加仍使用文本模式，换行符按给定内容原样写入，`write_file`的大
+  小守卫不变。([#9426])
+
+- **网关：** 从较早的回复分支线程不再为留在源工作区中的文件继承artifact路径。分支此前会跳过针对历史回复的尽力而为的工作区复制，却在可见检查点与用于重新生成的检查点中都记
+  录源线程的`artifacts`通道，因此即使分支已经呈现出一份新的、可下载的报告，创建分享链接仍会以HTTP422失败——快照捕获试图读取一个从未被复制过的较早文件。从最新回复以
+  外的任何回复分支时，`branch_values()`现在会从两个检查点中省略被继承的`artifacts`条目；最新回复的分支保留其既有复制行为，快照捕获仍会拒绝分支所列出的不可
+  用或不安全文件。既有分支不受影响，`docs/guide/sharing.md`记载了历史分支的快照只包含该分支中呈现过的文件。([#9860])
+
+- **jina：** JinaReader客户端现在把整个Markdown正文只是单个词`undefined`的HTTP200信封视为其既有的空响应错误，而不是一个成功的来源。抓取P
+  DF时可能返回真实的元数据——`Title:`、`URLSource:`、`PublishedTime:`——而`MarkdownContent:`中只有`undefined`，`
+  web_fetch`工具此前会把它当作页面文本传递下去，于是研究运行引用了一个其内容从未被读过的来源。该检查只对以`Title:`开头的Reader信封运行，因此只是提到`unde
+  fined`的较长段落仍然有效。它不恢复文档也不挑选回退来源；调用方得到`Error:JinaAPIreturnedemptyresponse`，可以识别证据缺失。([#9685])
+
+- **调度器：** 定时任务编辑器不再显示空白时区，也不再对浏览器接受但未列入`Intl.supportedValuesOf("timeZone")`的已保存时区抛出`RangeEr
+  ror`。选择器始终只包含一次`UTC`，并保留受支持的已保存或检测到的时区的原始拼写，因此即便浏览器只列出规范名称，`US/Eastern`仍可选择；只有选项中缺失的已保存名称才
+  会被探测，若浏览器无法使用它，编辑器仍显示该名称并保持不变，而标题、指令、间隔与cron表达式仍可编辑，无结束时间的间隔或cron任务也可以复制。保持日程不变时会以相同精度比较，从
+  而保留原始的一次性时间戳。编辑或复制一次性运行或结束时间仍要求浏览器支持该时区。文档见`docs/guide/scheduled-tasks.md`。([#9791])
+
+- **agents：** `DynamicContextMiddleware`注入的仅请求上下文现在能到达经`use_previous_response_id=True`继续的Ope
+  nAIResponses运行。适配器只发送最后一条携带`resp_`id的assistant消息之后的消息，并从provider存储的响应重建更早的轮次，因此位于该边界之前的UI区
+  域设置、客户端上下文、项目回退与worker引用注入被悄悄省略，模型一直看到的是provider的过期副本——例如用户已切换到`zh-CN`后仍偏好`en-US`。当仅请求上下文位
+  于继续边界之前、worker引用组装改写了其之前的历史，或该上下文的SHA-256指纹与服务器拥有的`dynamic_context_response_fingerprints`检
+  查点通道中有界`resp_`id映射不一致或缺失时，中间件会在请求副本上清空响应链id，使完整历史得以回放；上下文未变时保持继续。已存储的消息保留其id，未启用`use_respo
+  nses_api`/`use_previous_response_id`的部署不受影响。文档见`backend/docs/ARCHITECTURE.md`。([#9677])
+
+- **内存：** 在已满的DeerMem存储中修正一条事实不再驱逐无关的事实。`_apply_updates`此前在应用批次的`factsToRemove`之前就执行`max_fac
+  ts`上限，因此在容量满时它把被修正的事实与其替换一起计数，驱逐了排名最低的事实，然后才落地删除——留下一条无关事实消失。现在删除落地之后，更新器会对批次的候选重新施加同样的容量策
+  略（不含已删除的事实），重新填回腾出的空位，因此在容量满时的修正会替换其目标且不驱逐其他任何事实。哪些删除落地仍由第一次裁剪决定；其修正被拒绝但目标仍被存储的替换会继续被扣留，因此
+  新事实永远不会与它所矛盾的事实并排存放；审计会记录重新填充的决定。影子模式运行同样的重新填充，因此`wouldEvict`比较的是两次完整运行。([#9671])
+
+- **持久化：** 失败的SQLiteAlembic命令不再让数据库停留在半途的变更状态。每条在线命令现在都在一个显式事务中运行其schema变更与版本更新，因此从`0070_gro
+  up_shared_agents`降级到`0068_coordination_parent_thread`时被`0069_batch_recovery`守卫拒绝的降级会整体回滚——
+  此前`0070`对`agent_shares`与`user_groups`的删除在守卫运行之前就已提交，使数据库停在`0069`且表已被删除，直到Gateway重启才把空表重新创建
+  出来。升级或降级到当前修订（完整ID或唯一前缀）的无操作命令会在另一个写入者旁边的读快照中运行，`-1`之类的相对步进在`BEGINIMMEDIATE`写入者下解析，`curren
+  t`保持只读，`ensure_version`只在版本表缺失时加锁，`stamp`（包括`purge=True`）保留写入路径，引导期的`sqlite_reserve_migrat
+  ion_writer`预留则被移除。PostgreSQL不受影响；文档见`backend/docs/CONFIGURATION.md`。([#9824])
+
+- **扩展：** 扩展兼容性监视器现在接受Registry新增的`not_applicable`报告状态，而不是拒绝一份原本可信的完整报告。在schemav1中，该状态在集成运行之前
+  记录一次已被证实的ExtensionAPI不匹配；此前校验会以`ReportError:unknownstatus'not_applicable'`失败并丢弃该报告。对于必需宿主，
+  该不匹配现在被归类为已确认的回归，并在既有的`extension-compat-regression`标签下管理一个issue，issue正文说明集成未运行；可选宿主的不匹配仅作参
+  考，列在工作流摘要新增的`OptionalhostAPImismatches`区块中，不打开issue。新鲜度、全覆盖、CI链接与未知状态的校验保持不变，跟踪issue仍然只在出现
+  真实通过的结果或该组合离开报告时关闭。([#9848])
+
+- **持久化：** 文件智能体存储的缓存签名现在覆盖定义内容，而不是文件时间戳。`FileAgentStore.signature()`此前返回`(user_id,name,conf
+  ig.yamlst_mtime)`，因此保持时间戳不变的已提交配置更新——粗糙的mtime粒度、同一时钟刻内的写入、保留时间戳的恢复——会保留旧令牌，而仅编辑`SOUL.md`完全
+  不会改变它；`build_github_agent_registry()`以该令牌作为缓存键，因此webhook路由继续使用过期的绑定，而`store.get()`已经读到新的定义
+  。签名现在对发现的每个智能体的`config.yaml`与`SOUL.md`内容做SHA-256摘要，可选的soul以存在标记参与其中，并返回排序后的`(user_id,name,
+  digest)`元组——与SQL存储已采用的有效定义契约相同。缓存失效相关的docstring与`docs/GITHUB_AGENTS.md`删除了mtime粒度警示。([#9787])
+
+- **循环检测：** 循环检测现在能区分glob过滤器选中不同文件的`grep`重试。按规范化参数分组的成功重试此前把`*.py`、`**/*.py`与`./*.py`视为同一目标，
+  因此跨文件类型搜索某个词——针对一个glob连续得到四个空结果——可能在智能体尝试`**/*.yaml`（唯一匹配所在）之前就停止运行。成功的`grep`调用现在按路径、模式与文件
+  范围分组：沙箱在任意深度都解析出相同匹配集的glob（如`*.py`与`**/*.py`）仍计在一起，而仅限根目录的glob与递归glob分开计数，因此切换范围能让运行继续存活。换
+  用不同扩展名可以触达嵌套的匹配，而在等价glob之间循环仍会在第三次重试后警告、第五次之前停止。文档见`backend/docs/LOOP_DETECTION.md`。([#9781])
+
+- **agents：** 启用`tool_progress`时，触发警告后恢复正常的工具不再把过期的提示留在模型面前。三次搜索无结果会触发警告；当第四次搜索在下次模型调用之前成功时，
+  工具虽然回到`active`且失败计数被重置，但模型仍同时看到有用的结果与声称搜索一无所获的提示。有用的结果现在会撤销当前运行中该工具尚未处理的警告——其他工具的警告保持不变，即使
+  文本相同；恢复之后再次出现的警告仍会到达模型。状态更新与入队在同一个锁下进行，recorder回调位于锁外；模型出错或响应为空后的重试只恢复仍然有效的提示。阈值与需显式启用（opt
+  -in）的默认值保持不变。([#9784])
+
+- **沙箱：** 远程AIO沙箱Pod的冷收养现在会在第一次工具调用到达之前校验该Pod。没有缓存客户端的Gateway此前可能发布一个正在终止或已被替换的Pod，而一次不可读的状态
+  可能被误当作空槽位并触发冲突的创建。Provisioner响应现在证实Pod就绪状态与Service创建证明，而获取在注册之前要求这一证明：404状态回退为存在性检查，只在Pod不
+  存在时才创建；健康的候选者要通过UID、创建时Service绑定、Ready与策略校验，加上一次无重定向的`GET/v1/sandbox`探测，然后在客户端发布之前、在持有所有权的
+  情况下做最终状态复查。已确认的失败使用既有的按UID条件的恢复与隔离区；不确定时推迟获取，而失去所有权之后，获取会推迟到在途工作排空为止。没有新增Service权限或配置。([#9263])
+
+- **agents：** 因省略占位符而被拒绝的`str_replace`现在会被打上被阻断写入的标记，因此其超长参数不再搭上后续每一次模型请求。`ReadBeforeWriteMi
+  ddleware`此前对单次编辑的`new_str`占位符返回不带`WRITE_BLOCK_KEY`元数据的裸`ToolMessage`，而`_batch_version_chec
+  k()`中批量`edits[]`的拒绝完全绕过了门控检查；由于`elide_blocked_write_payloads()`仅凭该键识别被阻断的调用，拒绝结果始终未被省略，一条3
+  2,000字符的`old_str`在运行的每一轮都被重发。占位符检测现在对单次与批量编辑都在文件检查与沙箱获取之前运行，拒绝结果经由`_blocked_result()`路由，从而
+  携带`WRITE_BLOCK_KEY`与`TOOL_META_KEY`；后续请求会用确定性的`[payloadelided:...]`占位符省略超长的`old_str`，而存储的历
+  史与较短的`new_str`保持完整。([#9802])
+
+- **前端：** 聊天头部的token总量现在会在回复仍在流式输出时计入子智能体用量。子智能体调用可能出现在Gateway的滚动合计中而不新增父消息，因此即使线程的真实用量持续攀升，
+  计数器仍停留在最后一条消息的总量上。在启用头部总量且正在流式输出期间，两个聊天页面会在可见且获得焦点时每五秒轮询一次既有的`include_active=true`用量快照；有效的
+  快照会替换估算值，包括快照报告为零的情况，流结束后头部回到已结算的用量，并由一次延迟刷新覆盖首次读取之后才落地的最终写入。当`run_events.track_token_usag
+  e`关闭时，响应携带`active_usage_tracked:false`，此时头部继续使用“已结算加可见”的估算。上下文与每轮次的显示仍使用各自的数据源。文档见`docs/gu
+  ide/context.md`。([#9735])
+
+- **MCP：** 内嵌客户端的MCP发现现在只重试某一轮真正选中的缺失服务器。当A健康而B、C的发现失败时，重试B此前会清空已发布的服务器目录、再次联络C，并让只需要A的并发读取者
+  等待B的会话。发现现在让A保留其既有会话，看到同一失败的读取者共享对B的一次重试，而第二次失败时两者都仍能调用A，由后续轮次再重试B。等待之后会重新检查InstallationID
+  ，因此被禁用副本的歧义ID会把该服务器从重试中移除；当配置编辑打断发现时，客户端只返回其配置与会话绑定仍然匹配的缓存工具。冷发现、失效后的重建以及Gateway刷新策略保持其原有范
+  围。文档见`backend/docs/MCP_SERVER.md`。([#9804])
+
+- **技能：** `claude-to-deerflow`技能脚本现在能对开启强制登录的Gateway完成认证。它们此前不发送任何凭据，因此`POST/api/threads`以40
+  3`CSRFtokenmissing`失败、`GET/api/models`以401失败，而`chat.sh`会静默退出，因为线程ID解析在`set-e`下于错误信息打印之前就失败
+  了。`chat.sh`与`status.sh`现在会发送`Authorization:Bearer$DEERFLOW_TOKEN`——经stdin以`-H@-`管道传给`curl`
+  ，使令牌不进入进程列表——且只在接受PAT的路由上发送（threads、runs、history、agents）；models、skills与memory永不接收它，未设置该变量时
+  请求保持不变。`status.shthread<id>`改为向history路由POST，并以退出码1将HTTP状态输出到stderr；`chat.sh`会打印线程创建错误并提示设
+  置`DEERFLOW_TOKEN`。`SKILL.md`与`docs/guide/skills-and-tools.md`记载了该令牌及其作用域。([#9775])
+
+- **MCP：** 当同步重置在协程启动之前取消了会话创建属主时，MCP会话等待者不再挂起。两个调用方可以共享同一次会话创建；该循环上的重置会分离并取消属主任务，而由于Python从
+  未进入该协程，其异常处理器无法结算共享的future，于是即使替换池已经开始服务，两个调用方仍在等待。属主的done回调现在会通过为该次创建捕获的future唤醒等待者，因为注册表
+  可能已在同一个键下持有替换者。缓存重置会退役该绑定，调用方由此得到`StaleMCPBindingError`并能重建其工具；而保持绑定有效的关闭会话则传播取消；已完成的结果或初始
+  化错误不受影响，会话拆除仍留在属主任务中。([#9670])
+
+- **后端：** 无状态的`POST/api/runs/wait`现在遵循与线程作用域路由相同的重用运行与存储支撑规则。它此前忽略`started.reused`，于是重用的已完成运
+  行返回的是检查点`messages`，而不是持久的`{"status":"success","error":None}`信封——更晚一次运行的线程状态冒充了被重用运行的结果；而一条
+  没有本地任务的`store_only`记录会立即用过期的内存内`running`快照作答，而不是等待对端持有的运行。无状态路由现在会为非跨进程的存储支撑句柄刷新持久状态，在跨进程桥
+  上订阅直到终态`END`，完成后从存储刷新，并为重用的运行返回`serialize_wait_run_status`。共享的`_refresh_store_backed_run`辅
+  助函数从`thread_runs.py`移到`services.py`；轮询响应与错误信息脱敏保持不变。文档见`backend/docs/API.md`。([#9648])
+
+- **子智能体：** 子智能体在`max_turns`预算耗尽时仍在调用工具的，现在会把最后一个回合用于撰写报告，而不是丢掉已完成的工作。恢复此前取最后一条`AIMessage`的文
+  本——对工具调用而言通常为空——因此主智能体只得到`Taskfailed(capped:turnbudget)`，而其已完成的工具结果被丢弃。在最后一个允许的回合上，请求现在以一条
+  提示收尾——停止调用工具，报告哪些已完成、哪些未完成——该提示附加在各个守卫之后；超出预算的请求丢弃的是提示而不是工具结果，且只有提示确实发出时运行才被标记为`turn_cappe
+  d`。不授予额外回合，`max_turns:1`不会得到提示；过去会重启的`batch_task`条目现在返回其部分结果并标记`turn_capped`。文档见子智能体指南。([#9790])
+
+- **调度器：** 加载定时任务的历史页不再为它从不返回的行统计启动次数。列表查询此前在SQLite排序的同时对每个匹配的occurrence投影相关的运行编号表达式，因此为高频任务
+  打开默认50行的页面会把编号计数求值数千次——在2,880个occurrence下中位耗时473ms。`list_by_task`现在先按创建时间/ID顺序选出该页匹配的occur
+  renceID，再在同一条语句内针对该页连接投影出的运行编号与已启动运行，使同一加载降到中位21ms；运行编号仍统计整个任务的启动次数而非可见页或状态过滤后的范围，且页面在SQLi
+  te与PostgreSQL上逐字节一致。([#9777])
+
+- **子智能体：** 工具调用参数包含非有限浮点数的子智能体步骤不再破坏子智能体步骤历史。`inf`、`-inf`或`nan`之类的取值——来自`json.loads("1e400"
+  )`、`-inf`logprob或除零——在实时`custom`事件中显示正常，但持久化的`subagent.step`行保留了原始数字，而历史端点经由Starlette严格的`J
+  SONResponse`返回存储行，后者抛出`ValueError:OutofrangefloatvaluesarenotJSONcompliant`，导致历史无法加载。`buil
+  d_subagent_step`现在把未截断的结构化参数送入规范的`serialize_lc_object`序列化器，因此持久化参数携带与实时事件相同的JSON安全取值（非有限浮点
+  数变为`null`），并在此后重新应用8192字符的参数上限，因为`null`比`NaN`更长；已超限的预览保持逐字节一致，有限值与原始chunk数据不受影响，终端/原始事件过滤保
+  持不变。([#9776])
+
+- **扩展：** `CompletedRunEvidenceReader.read_events()`不再在完整事件可被获取之前就用预览替换已完成运行的事件。大于剩余页预算约一半的事
+  件此前会得到有界预览且游标越过它前进，因此即使空页上仅有一个240kB的结果也会丢失内容，RunPostmortem在读取带有出错工具结果的已封存运行时报告`Toolfailure
+  s:0`并附上`evidence_truncated`警示。reader现在会度量包含游标与`has_more`在内的序列化后页面，当完整事件会溢出一个非空页时提前结束该页，把事件
+  完整保留给下一页；超大事件仍会得到有界预览。结构化结果在紧凑JSON序列化期间可能缩短，因此存储的JSON字段最多可按两倍页预算获取，而没有存储摘要的旧式事件在被包含时会进行一次校
+  验。([#9766])
+
+- **工具：** `task`上过长的`acceptance_criteria`列表或列出的`batch_task`条目现在会被拒绝，而不是被悄悄截短。该字段此前声明时没有上限，超过
+  文档记载的20×500限制的列表会抵达`normalize_acceptance_criteria`，它把每条验收标准截到500字符并丢弃第二十条之后的一切，对模型毫无提示，而同一
+  工具的`item_template`路径对完全相同的输入早已拒绝。`task`参数与`BatchTaskItem`现在在各自的schema中声明同样的界限（`maxItems:20
+  `、`items.maxLength:500`，并在描述中说明），且`task`在派发前进行防护——`batch_task`逐条检查并点名违规项——返回可操作的错误，提示缩短列表或
+  拆分派发。解析不强制这些界限，因此对先前版本所接受批次的检查点回放仍然匹配；截断仅保留给已经持久化的行。([#9772])
+
+- **任务接续：** `history_search`再次能在归档历史中找到单个汉字。CJK连续段按二元组索引，因此当一条消息被压缩进归档后，对单个字符的精确FTStoken查找——
+  `预`、`十`、`元`——什么也匹配不到，尽管活跃消息仍能以子串方式找到它。当查询的唯一关键字是一个汉字时（以`\p{Script=Han}`匹配，因此基本表意文字区块之外的`々`
+  、`〡`或`﨑`等字符也能工作），归档查找现在会以子串方式扫描存储的`words`列并返回匹配的摘录，因此既有归档无需迁移即可继续可搜索。相关性模式以索引文档长度近似单项排名、以行
+  ID作为平局决胜，批次与角色范围限定及最新优先的排序保持不变，其余所有查询形态仍走FTStoken匹配。文档见`docs/task-continuity.md`。([#9684])
+
+- **Vercel 部署：** `vercel-deploy`技能的`detect_framework()`此前会在部署时误判项目。六个框架检查传入的是以`/`结尾的前缀，而`has
+  _dep()`却在原始`package.json`文本中grep斜杠之后的收尾引号，于是`@remix-run/react`这样的真实框架包永远匹配不上，而`"name":"nex
+  t"`这样的非依赖字符串却会匹配。`has_dep()`现在通过`python3`/`python`的`json.load`读取解码后的dependency与devDependen
+  cy键，当`PATH`上没有Python时，退而使用一个能处理`\uXXXX`转义与UTF-8BOM的POSIX`LC_ALL=Cawk`扫描器；若两个解析器都读不了已存在的man
+  ifest，部署会在上传之前带着stderr诊断停止，而没有`package.json`的静态HTML照常部署。`@shopify/hydrogen`的检查排在Remix与Reac
+  tRouter之前，因此Hydrogen应用保持`framework=hydrogen`；宽泛的`@scope/`通配改为显式包名加上命令边界层面的`scripts.build`检
+  查，因此仅客户端的包与显式`vitebuild`的项目仍会发送`framework=vite`对同一检测的后续加固：`has_build_cmd`现在以引号感知的方式对`scrip
+  ts.build`分词，并在命令位置匹配可执行文件，因此带路径前缀的构建（如`./node_modules/.bin/vitebuild`）能够匹配，而作为其他命令参数出现的词（`
+  echoSkippingsanitybuild&&vitebuild`）不再匹配；显式的`sanitybuild`与`storybookbuild`命令现在优先于`@sanity/
+  core`/`@sanity/cli`与Storybook包提示；畸形的`package.json`（尾随逗号、非对象根、`NaN`/`Infinity`、部分解析器输出）在`py
+  thon3`、`python`与严格的POSIX`awk`递归下降解析器三条路径上都会在上传之前以`cannotparse`诊断使部署失败，而不是上传`framework=null
+  `；合法的`{}`manifest与静态HTML部署仍然可用。([#9656], [#9794])
+
+- **agents：** 在计划模式中，用户明确要求todo列表时不再败给`write_todos`的最小步骤数。指引此前自相矛盾：CRITICALRULES写着“DONOTuset
+  histoolforsimpletasks(<3steps)”而没有任何例外，而“WhentoUse”把“Userexplicitlyrequestsatodolist”列为触发条
+  件，工具描述的IMPORTANT行又说只有复杂任务才符合条件——对于一个用户要求跟踪的两步任务，关键规则很可能占上风。系统提示规则现在改为“Unlesstheuserasksfor
+  atodolist,DONOTusethistoolforsimpletasks(<3steps);justcompletethemdirectly”，工具描述则加上“orwhen
+  theuserasksforatodolist”。仅提示文本变更：没有明确请求的短任务仍然不生成todo列表。([#9443])
+
+- **agents：** 更改任何`HarnessGuardConfig`设置现在都会改变组装指纹。`HarnessGuardMiddleware`——默认在主智能体与子智能体链路上
+  启用，带有八个行为开关——从未实现`release_policy_parameters()`，因此`collect_release_policies()`会把它遗漏，`descri
+  be_middleware()`回退到属性探测并只报告`{"probed":true}`，于是仅`harness_guard`设置不同的两个组装会共享同一个指纹，这与中间件契约相悖
+  。该中间件现在按`TokenBudgetMiddleware`、`ReadBeforeWriteMiddleware`与`ToolOutputBudgetMiddleware`的方
+  式声明`{"config":...}`，因此每个开关都进入指纹，显式给出的默认配置与隐式默认散列出相同的结果。([#9737])
+
+- **调度器：** 重命名cron任务不再跳过其待触发的occurrence。一个原样回传任务既有`schedule_spec`与`timezone`的PATCH——客户端仅改标题却
+  重发这些字段——会从墙钟时间重新计算`next_run_at`，因此落在两次轮询之间的编辑会存入明天的运行时间，而今天的运行永远无人认领。`_recompute_schedule`
+  现在在有效的cronPATCH重复已启用任务的类型、spec与时区时保留已存储的下一个occurrence；提交的定义仍会被计算并校验，因此修改表达式或时区仍会重新调度。对于cro
+  n从未被规范化的已存储行，会在副本上规范化后再比较，因此有效编辑仍可替换畸形的历史定义；恢复（resume）与终态重新激活保持不变。([#9759])
+
+- **MCP：** 匿名调用嵌入式SDK的调用方不再拾取`default`账户的个人MCP工具。工具目录此前由匿名与命名调用方共享的存储桶决定，因此匿名会话使用的是命名账户的个人连接
+  ；委托任务的worker可能传入自己的上下文，而缓存的图会跨连接变更存活。调用方现在在流的首次推进时被捕获，贯穿委托与清理过程保持不变，并在步骤之间恢复宿主——省略caller可继
+  承宿主，显式传入`None`保持匿名——个人工具在目录变更后刷新，状态与取消操作在图之外使用已保存的调用方，匿名与命名任务记录在分页与取消之前即已分开，直接调用也会恢复ACP工作区
+  选择。宿主仍隔离线程历史与存储；匿名任务列举与取消接受显式的`anonymous`参数。([#9743])
+
+- **运行时：** 跟进消息不再丢弃在崩溃前刚刚完成的工具结果。当工具写入已到达checkpointer但下一个检查点始终未提交时，线程读取能看到这些结果，而新的输入却从已提交的检查
+  点出发，把它们落在了后面。在当前线程头部发送普通跟进消息时，运行worker现在会把末尾工具批次已完成的结果带到新的用户消息之前：它将可见结果与回滚快照中的待写入消息进行匹配——包
+  括`ToolMessage`对象与字典形式，畸形条目逐条跳过——并用匹配到的taskID恢复伴随的状态更新（如`viewed_images`与`artifacts`），对由redu
+  cer支撑的字段使用`Overwrite`。显式输入字段优先，未完成的工具保持未完成，审批恢复、显式检查点回放与编辑重试仍走各自的既有路径。([#9740])
+
+- **模型：** 两份畸形的本地CLI凭据不再产生错误的模型请求。`load_codex_cli_credential`此前用`data.get("account_id")ortok
+  ens.get("account_id","")`解析账户，于是一个truthy但不可用的顶层值——空白或非字符串——会短路并遮蔽有效的嵌套`tokens.account_id`，
+  且周围的空白会进入`ChatGPT-Account-ID`头；回退循环现在返回第一个去除空白后非空的字符串。ClaudeCode的`expiresAt`校验此前接受`bool`与非
+  有限浮点数，因为`bool`是`int`的子类，于是`"expiresAt":false`或`NaN`绕过了过期检查，过期凭据仍可使用；`credential_loader`现在拒
+  绝布尔值与非有限浮点数，并跳过该凭据文件。([#9687])
+
+- **agents：** 以含纯字符串的列表存储的工具结果——例如`input_image`块旁回放的截图说明文字——不再使整个线程在ChatCompletions模型上被拒绝。字符
+  串作为整个工具结果有效，但作为列表的一项无效——ChatCompletions在工具消息中只接受`text`部分——而且由于结果存放在检查点里，线程的每一个后续轮次也都会被拒绝。当
+  langchain-openai的路由把调用送往ChatCompletions时，`ModelContentCompatibilityMiddleware`现在会把`ToolMes
+  sage`列表中的每个字符串项包装为`text`部分，保持顺序与既有块；检查点保留原始列表，绑定Responses的请求保持其不变，路由检查现在跟随`bind_tools`转换，包
+  括结构化输出替换模型默认工具的情况。([#9704])
+
+- **前端：** 每个内建技能现在在能力中心都有一张精修的zh-CN卡片。展示目录此前只覆盖23个公开技能中的10个，其余的回退到原始技能ID与英文manifest描述，使zh-CN
+  卡片混杂两种语言；`bootstrap`、`chart-visualization`、`claude-to-deerflow`、`code-documentation`、`cons
+  ulting-analysis`、`find-skills`、`github-deep-research`、`music-generation`、`newsletter-gener
+  ation`、`surprise-me`、`vercel-deploy`、`video-generation`与`web-design-guidelines`现在都在`skill-
+  presentation.ts`中带有zh-CN标题、摘要与图标。英文卡片与自定义或集成技能不变，搜索本就匹配展示的标题与摘要。目录契约测试现在对照`skills/public`断
+  言完整性，因此新增公开技能而不带zh-CN卡片元数据会使CI失败，而不是悄悄回归。([#9680])
+
+- **DeepSeek：** DeepSeek的`web_search`在失败时让provider的HTTP状态保持机器可读。非2xx响应此前只把状态放进JSON错误文本，因此工具结
+  果元数据把401、429与503一律分类为`unknown`，ToolProgress对重复的速率限制只显示一条通用提示。该工具现在返回`content_and_artifact`
+  ，并在HTTP错误上附加带数字状态的`deerflow_http_response`制品，馈入既有的分类器：401/403映射到`auth`，429映射到`rate_limited
+  `，408/503映射到`transient`，500映射到`internal`，302保持`unknown`。普通调用仍返回相同的JSON字符串，HTTP200响应内部的生成错误
+  即使正文提到429也不携带状态制品，模型可见内容与重试策略不变。文档见`docs/guide/context.md`。([#9714])
+
+- **调度器：** 在SQLite上，用户在到期前几秒暂停或重新安排的定时任务不再照样被认领并派发。`claim_due_tasks`此前用`FORUPDATESKIPLOCKED`
+  选取候选，而SQLite会忽略它：在暂停或重新安排事务持有写者时启动的轮询读到的是编辑前快照，该编辑提交后轮询把租约写到过期行上，派发了任务并把其状态翻回`running`。认领现
+  在会在读取候选之前执行`BEGINIMMEDIATE`——`_serialize_owner_quota`已经使用的模式——因此候选读取能观察到认领之前提交的每一次编辑；Postg
+  reSQL不变，因为`FORUPDATESKIPLOCKED`在那里已经串行化，且没有API或schema变更。([#9693])
+
+- **博客：** 博客侧边栏的“最新文章”（RecentPosts）标题现在会跟随文章语言。通过文章的语言链接在中英文之间切换时，此前只会更新文章本身，而“最新文章”列表仍停留在站点
+  语言：博客布局在服务端渲染`getBlogIndexData()`时没有传入偏好语言，且共享的Next.js布局在仅搜索参数变化时不会重新渲染。布局现在会在服务端准备好两份本地化页
+  面映射，由一个小型客户端组件根据当前`?lang=`查询选择其中一份，并以站点locale作为兜底；仅有单一语言版本的文章仍沿用既有的语言兜底，规范化路由、侧边栏与分页导航以及站点
+  外壳的locale保持不变。([#9724])
+
+- **GitHub 研究：** github-deep-research技能的`tree`输出现在让每个条目独占一行。含有换行符或其他不可打印字符的仓库路径（如`note\nREAD
+  ME.md`）此前会让`format_tree`把名称打印成两行，于是列表里出现了一个并不存在的顶层文件，读取列表的智能体可能对这个幻影条目采取行动。含不可打印字符或反斜杠的名称现
+  在使用Python带引号的`repr()`形式，使真实换行与字面`\n`序列保持区分；缩进与目录`/`标记留在引号之外，普通Unicode名称打印不变，文件请求仍使用原始路径。文档
+  见`docs/guide/skills-and-tools.md`。([#9661])
+
+- **知识：** 通用知识工具不再因配置兜底而阻塞Gateway事件循环。当运行上下文不携带`app_config`快照时，`execute_knowledge_search`此前会
+  内联调用`get_app_config()`，而该调用每次执行都会stat并哈希配置文件，因此这一兜底阻塞了共享事件循环，而其他异步工具早已通过`asyncio.to_thread
+  `解析配置。兜底现在改为等待`asyncio.to_thread(get_app_config)`；上下文中显式的`AppConfig`快照会完全跳过加载，provider查找、作
+  用域校验与检索行为保持不变。`tests/blocking_io/test_knowledge_tools_offloop.py`中的严格Blockbuster锚点会用临时配置文件
+  驱动全部三个通用工具（`knowledge_search`、`knowledge_entries_search`、`entity_relations_search`），断言一次循环
+  外的兜底加载，以及显式快照下零次加载。([#9608])
+
+- **制品：** 同一Markdown行内返回的两个沙箱文件不再坍缩成一个损坏的制品引用。形如`[月报](/mnt/user-data/outputs/report.md)和[明细]
+  (/mnt/user-data/outputs/data.csv)`的工具结果会让注册表捕获一个以`report.md)和[明细](/mnt/user-data/outputs/d
+  ata.csv)`结尾的单一路径，因此经由句柄读取失败，而畸形路径在检查点重载后仍然存留。注册表现在会在裸路径扫描之前用markdown-it的`parseLinkDestinat
+  ion`解析`[label](destination)`目标，使相邻链接与尾随散文不进入所捕获的路径，同时成对与转义的括号仍正常工作；尾随反斜杠不再能转义换行符并吞掉下一行的路径，
+  本地与远程目的地共用`](`之后不得有空白的检查，而位于后续链接标签中的路径会被跳过。只有新捕获的Markdown引用会变化。([#9638])
+
+- **协调器：** 会话内的`cancel_background_task`工具现在会在不可逆的取消围栏落盘之前检查调用方的权限。`CoordinationWorkers.cance
+  l`此前不做权限检查就写入围栏——REST路由要求`runs:cancel`，工具路径却不要求——因此一个未持有`runs:cancel`的会话可以直接取消排队中或`waiting
+  _for_clarification`的任务；而对运行中的任务，围栏先落盘、`runs.cancel`随后以403回应，把任务搁浅在`cancelling`，直到权限恢复。`Gat
+  ewayAgentRunsHost.authorize_cancellation`会为正确的属主校验绑定宿主的句柄，并在写入任何内容之前施加既有的检查——对已签发上限与现行策略取交
+  集后的`runs:cancel`与`runs:read`，外加会话、宿主与设置状态；REST路由与工具都经由它。在检查与围栏之间被撤回的权限仍会把任务留在`cancelling`，
+  直到权限恢复（`backend/docs/task-coordination-state.md`）。([#9610])
+
+- **运行时：** 生产者丢失后，每条SSE订阅与`/wait`调用现在都能结束，而不只是第一个恢复的读取者。当生产者在提交终态运行之后、写入`END`之前死亡时，第一个读取者会在心
+  跳上恢复并删除过期的生产者跟踪键，而其他订阅者与重连客户端继续在被保留的流上等待：已删除的标记与仍存活的传统生产者无法区分。`cleanup_expired_producer`现在
+  在同一个Lua脚本中向被保留的流追加缺失的`END`并清掉过期的跟踪，因此任何读取者都能观察到完成；活跃生产者守卫仍然不触碰存活与未跟踪的流，相互竞争的恢复会复用既有的END检查（
+  包括可选的传统扫描），因此至多写入一个标记，被保留的条目保持其原有过期时间，而已经删除的流保持缺席。该行为仍由`stream_bridge.producer_lease_recov
+  ery_enabled`门控。文档见`backend/docs/STREAMING.md`。([#9641])
+
+- **RAGFlow：** RAGFlow引用不再携带读者看不见的证据。当一份很长的文档标题消耗掉`knowledge_search`引用预算的大部分时，格式化器会在第一个摘录配额不
+  足一字符的命中处停下，而当只剩一字符的余量时，它可能追加一条摘录全部由`…`截断标记构成的引用。`format_retrieval_sources`现在在添加条目或消耗其引用编号之
+  前先检查摘录：空白分块与只含标记的文本会被跳过、改用下一个命中，因此较短的标题仍能被完整引用，而真正的单字符答案保留其引用。文档见`docs/guide/knowledge-ret
+  rieval.md`。([#9613])
+
+- **制品：** 工具结果中的远程PowerPoint链接现在能获得持久的制品句柄。注册表的远程文件匹配器此前覆盖PDF、Word、Excel、图片与压缩包URL，却漏掉了`.ppt
+  `与`.pptx`：`https://files.example/lesson.pptx?token=abc`这样的下载链接产生不了句柄，在上下文压缩后即不可用，而同一路径上的PD
+  F链接却一直正常。`_REMOTE_FILE_EXTENSION_PATTERN`现在以不区分大小写的方式接受`ppt`与`pptx`，且匹配仍锚定在URL路径上，因此`?toke
+  n=abc`或`#slide=2`这类查询串与片段保持原样。([#9643])
+
+- **TUI：** 当stdout的读取方已经退出时，Windows上的无头CLI命令能干净退出。`--print`、`--json`与`threadslist`此前只捕获`Brok
+  enPipeError`，而Windows把失败的写入报告为带`errno.EINVAL`的`OSError`，因此把输出经管道传给一个已退出的进程，会在答案产出之后以traceb
+  ack收场。关闭管道检查现在在Windows上接受`EINVAL`：命令以状态1退出，解释器关停时的刷新保持安静；其他`OSError`仍会抛出，而Linux与macOS在`EIN
+  VAL`上仍保持抛出。([#9628])
+
+- **沙箱：** 沙箱预热现在接受目录短ID。`deerflow/sandbox/prewarm.py`中的预热准入此前仍只匹配完整的`:AioSandboxProvider`/`:
+  VeFaaSSandboxProvider`类路径后缀，因此`sandbox.use:aio`或`vefaas`加上`sandbox.prewarm:true`会悄悄跳过推测执行，
+  尽管provider目录正是为这一判定发布了`supports_prewarm`。`_supports_prewarm_provider()`现在经由目录描述符的`supports
+  _prewarm`能力解析已注册的provider——短ID、规范工厂与遗留别名——因此`aio`与`vefaas`短ID与其完整类路径一样选择加入推测执行；未注册的自定义prov
+  ider仍以类名选择加入，而`local`、`e2b`或未知ID仍会跳过。`backend/docs/CONFIGURATION.md`不再把预热列为仅完整类路径的消费者。([#9607])
+
+- **模型：** Gemini请求现在按调用出现位置跨轮次配对工具结果。provider可能在每次响应上都合法地把工具调用编号为`call_0`，当多轮对话记录重复同一个`tool_
+  call_id`时，`ChatGoogleGenerativeAI._parse_chat_history`会为每条`AIMessage`从下标零开始扫描所有`ToolMessag
+  e`且不消费已匹配的条目，因此更晚的轮次会把第一轮的陈旧工具输出当作自己的`FunctionResponse`回放，而真正的结果被丢弃——或者更晚的结果被挂到更早的已中断调用上。`
+  GeminiChatModel._prepare_request`现在按出现位置隔离：ID唯一且因果有序的对话记录零拷贝直接通过，否则每条`ToolMessage`与其前面最近一轮
+  的未闭合出现位置配对（当并行调用共享同一ID时优先匹配工具名称），配对发生在携带每次调用思考签名的浅消息拷贝上，而`Gemini38FlashChatModel._restore_
+  tool_call_ids`会把内部ID映射回原始线上值，保持每轮的结果顺序。([#9546])
+
+- **Unbrowse：** Unbrowse的`web_fetch`在失败时让两个HTTP状态都可被机器读取。它此前返回纯错误字符串（`response_format="conte
+  nt"`），因此UnbrowseAPI错误（401/403/429/500/503）与目标页的`metadata.statusCode`在`normalize_tool_resul
+  t()`接触到它们之前就被丢弃，错误分类退回`error_type="unknown"`，而不是`auth`、`rate_limited`、`not_found`、`transie
+  nt`或`internal`。该工具现在返回`content_and_artifact`：provider的`4xx/5xx`失败——由能在deepcopy中存活的`Unbrows
+  eHTTPFailure`错误字符串携带——以及有效的目标页状态码，都会记录一个携带状态的`deerflow_http_response`制品；而非HTTP错误（JSON-RPC错
+  误、MCP`isError`、网络故障、缺失API密钥、被阻止的URL）与`3xx`重定向保持`artifact=None`，而不是从文字中猜测状态。面向模型的文本保持不变。文档见
+  `docs/guide/context.md`。([#9577])
+
+- **数据分析：** 当stdout无法编码Unicode时，数据分析CLI不再让一次成功的运行失败。在Windows上，管道可能使用CP1252之类的旧式代码页，因此在`inspe
+  ct`、`query`或`summary`中打印`茶`这样的单元格值——或导出文件的Unicode名称（如`报告.json`）——会抛出`UnicodeEncodeError`并以
+  `1`退出，而此时导出已把目标文件写出。`analyze.py`现在会在流支持时用`errors="backslashreplace"`重新配置stdout，因此CP1252会把`
+  café茶`显示为`café\u8336`，而UTF-8流与导出的文件保留原文；不支持`reconfigure`的流保持原样。失败的SQL查询现在会在stderr上报告错误并以`1
+  `退出、不向stdout打印任何内容，使`--output-file`处已有的文件保持原样，而不是暗示它已被重写。文档见`docs/guide/skills-and-tools.m
+  d`。([#9615])
+
+- **沙箱：** 本地沙箱的`grep`现在会报告它跳过的长行，而不是默默跳过对它们的搜索。`find_grep_matches`此前会丢弃超过2,000字符的行来约束正则开销，且不
+  做任何说明，因此模型在合成日志上把`SYNC_RETRY`事件数成两次而不是三次。现在即使更短的行有匹配，结果也会追加跳过了多少长行；普通关键词搜索会让模型用`literal=tr
+  ue`再搜索一次，重试标识携带在工具制品中，使该确认与发起它的调用配对。`literal=true`重试也会搜索长行并报告覆盖情况——零命中时给出文件与行数——而不断增长的日志、发
+  生匹配的符号链接或被跳过的文件会把结果标记为不完整，而不是暗示确定无误。只有`LocalSandbox.grep`接收覆盖参数，因此provider覆盖保持其原始签名。文档见`do
+  cs/guide/sandbox.md`。([#9582])
+
+- **sofya：** Sofya的`web_search`与`web_fetch`在失败时让provider的HTTP状态可被机器读取。两个工具此前捕获`httpx.HTTPSta
+  tusError`后只返回不带制品的错误字符串，因此`normalize_tool_message()`会把每个非2xx——401无效密钥、429速率限制、503服务中断——都标记
+  为`error_type="unknown"`，使进度守卫与循环检测无法区分它们。两个工具现在使用`response_format="content_and_artifact"`，
+  在HTTP失败时记录携带状态码的`deerflow_http_response`制品，`normalize_tool_message()`将其分类为`auth`（401/403）、
+  `rate_limited`（429）、`transient`（408/502/503/504）或`internal`（其他5xx）。面向模型的错误文本保持不变，provider响
+  应体不进入制品，而成功搜索、畸形的2xx载荷与传输错误保持`artifact=None`。文档见`docs/guide/context.md`。([#9591])
+
+- **运行时：** `GET/api/threads/{thread_id}`现在在一次saver操作中同时物化检查点快照与其待处理写入，因此保留策略清理或并发的head移动无法再让
+  两次读取互相矛盾，也不会把持有已存储错误或未回答interrupt的线程报告为`idle`。`deerflow/runtime/checkpoint_state.py`中新增的`C
+  heckpointStateRead`与`CheckpointStateAccessor.aget_with_pending_writes()`经由按图解析的saver从一次元组读
+  取返回状态、待处理写入与归一化后的任务状态，在当前LangGraph与1.2.9–1.2.11快照API上都保持strict-msgpack与Pydanticreducer行为。待
+  处理的interrupt现在优先于已存储的状态；所选检查点上的`__resume__`会被尊重，因此已回答的问题不会在恢复失败后被复活；interrupt恢复以所选检查点的父谱系为
+  界；回放保持其`409`谱系完整性契约，而最新head被移动时会进行重试，而不是与原始元组混在一起。([#9585])
+
+- **网关：** 当分页`offset`越过SQL整数范围时，列表端点现在回答`422`而不是`500`。项目文档、回收站文档、定时任务运行、控制台运行、子智能体批次条目、线程搜索（
+  `POST/threads/search`）、线程任务、项目线程文件、项目线程与协调worker制品此前声明`offset`时只带`ge=0`，因此从`2**63`起的值会直接进入
+  SQL`OFFSET`，数据库驱动抛出`OverflowError:PythoninttoolargetoconverttoSQLiteINTEGER`，记录堆栈跟踪并暴露出`50
+  0`。`offset`查询参数——以及线程搜索上的请求体字段——现在携带`le=2**63-1`，即协调路由已经施加的界限，因此越界的offset成为普通的校验错误，而不超过`2*
+  *63-1`的每个值行为如前。从不触及SQL的`rules_offset`与`before_seq`/`after_seq`游标被刻意保持不变此前被排除在该上限之外的seq游标终究
+  会抵达SQL：`run_events.seq`在PostgreSQL上是32位`INTEGER`（SQLite上为64位），因此线程、run与项目消息及事件端点上的`before_
+  seq`与`after_seq`——外加`ProjectRuleRetirement.source_message_seq`——现在带有`le=2**31-1`，子代理批次的`po
+  sition`路径参数则获得`le=2**63-1`，超出任一边界一个单位即回答422，而不是以驱动器的`OverflowError`使请求失败。([#9587], [#9948])
 
 - **智能体：** 上下文裁剪现在会把携带无效或原始 provider 工具调用的 assistant 消息与其工具结果保持配对。
   `message_units` 此前只在结构化 `tool_calls` 非空时才把随后的 `ToolMessage` 归入同一单元，因此一个未通过
@@ -943,7 +1756,9 @@
   保持可区分；仅含 ASCII 的查询分词结果与之前完全一致。查询包含汉字、假名或谚文的成功 `web_search` 调用，
   还必须在包括 `time_range` 等过滤器在内的同一个有序目标上达成一致，才会计为同一次尝试；混合查询仅大小写
   不同的重试仍计为同一个循环目标，而 `最新`、`查询` 或 `tips` 之类的常见修饰词不再掩盖重试。分组仍是启发式的，
-  仍可能漏检换措辞的情况；相关限制已记录于 `backend/docs/LOOP_DETECTION.md`。([#9544])
+  仍可能漏检换措辞的情况；相关限制已记录于 `backend/docs/LOOP_DETECTION.md`过滤器作用域现在也会区分非CJK重试：一条英文查询横跨`day`、`wee
+  k`、`month`与`year`尝试时会逐个跑遍所有时间窗口，而不是折叠成一个在第四次空搜索后就停止的目标；`max_results`则移出过滤器作用域，因为provider可以
+  覆盖所请求的数量，因此只改变请求数量的重试仍会在返回结果不再变化时停止。([#9544], [#9612])
 
 - **工具：** `tool_search` 中以结尾锚定的正则查询现在能匹配延迟工具的名称。此前裸查询先在名称与描述拼接后的文本上匹配，
   工具名称只在该匹配之上再检查，因此 `^alpha_search$` 与 `_search$` 什么都找不到：即使描述为空，名称之后也会留一个
@@ -968,7 +1783,9 @@
   `POST /api/agents`、`POST /api/agents/import` 与 `GET /api/agents/check`，并且两个存储都拒绝在定义的首次
   写入时铸造保留名；仅含 `memory.json` 的目录不算既有智能体，而当名称无人持有时 `PUT /api/agents/{name}`
   仍回答 `404`。较旧 POSIX 版本存储下来的保留名保持可读、可编辑且可删除，而 `reviewer` 与 `a1-b2` 之类的
-  普通名称不受影响。([#9572])
+  普通名称不受影响运维者的文件到SQL迁移保留专用的`SqlAgentStore.import_existing()`路径，使已存储的保留名定义以幂等方式迁移——重跑会跳过已导入的行
+  ，源文件保持原位；文件存储的首次写入守卫现在只查询目标用户的`config.yaml`，因此共享定义或仅含`memory.json`的目录不再授权铸造每用户的保留名，而既有的用户自
+  有定义保持可编辑。([#9572], [#9616])
 
 - **认证：** 重复邮箱的注册在被拒绝之前不再消耗 bcrypt CPU。`LocalAuthProvider.create_user` 会
   先查询邮箱，并在 `hash_password_async` 运行之前抛出既有的 `email_already_exists` 错误，因此对
@@ -983,7 +1800,10 @@
   表与分页列表响应会返回 `error` 字符串：对 `recursion_capped`，它解释步骤上限，可用时包含有效
   的 `recursion_limit`，并建议发送一条消息以继续；任何其他失败返回通用的 “Run failed.” 摘要，使
   原始异常文本保持私密。非错误运行省略该字段，`stop_reason` 仍是程序化信号。文档见
-  `backend/docs/API.md`。([#9519])
+  `backend/docs/API.md``/wait`响应与运行worker现在遵循同一契约：`serialize_wait_run_status`对每个失败的运行都返回非空`e
+  rror`——记录的消息非空时用它，没有存下解释的`recursion_capped`记录用步骤上限解释（已知时带有效的`recursion_limit`），否则用通用的“Runf
+  ailed.”摘要，`__error__.message`与之保持一致——而消息文本为空的worker异常会存为“`<Type>`failedwithoutanerrormessa
+  ge”，因此持久化记录与流的`error`帧都不会携带空字符串。([#9519], [#9619])
 
 - **Telegram：** 当 Telegram Bot API 在 60 秒内联等待预算内给出确认的 `RetryAfter` 时，附件上传会重试一次。
   洪泛等待 429 意味着 Telegram 在处理之前就拒绝了上传，因此单次重试不会重复照片或文档；而提示超过预算、缺少提示、
@@ -995,12 +1815,14 @@
   会携带 `dispatch_message_id`，并且它会被复制进持久化 `subagent.*` 事件的内容与元数据。运行事件端点
   （`GET /api/threads/{thread_id}/runs/{run_id}/events`）接受 `dispatch_message_id` 过滤器，它会在分页上限之前
   与 `task_id` 组合；不携带该参数的请求仍读取旧数据行，而未声明该过滤器的扩展提供的存储会以 HTTP 501 回应派发查询。
-  `RUN_EVENT_STREAM.md` 与 `run_event_stream_contract.json` 记载了该字段。([#9566])
+  `RUN_EVENT_STREAM.md` 与 `run_event_stream_contract.json` 记载了该字段WebUI现在以同样方式界定子任务卡片的作用域：展开的
+  卡片用发出它的`dispatch_message_id`与工具调用ID请求步骤历史（因此模型都复用了`call_0`的两次派发无法再显示彼此的步骤），审批之后卡片查询实际执行该任务
+  的运行，而无法归属于某一次派发的步骤会被标记为不可用，同时结果与用量保持可见。([#9566], [#9594])
 
 - **Artifact：** 工具结果中纯字符串列表项内的文件引用现在会被 Artifact 注册表捕获。LangChain 工具可以返回诸如
   `["Saved", "/mnt/user-data/uploads/notes.txt"]` 的列表；此前两个字符串都被跳过，而结果仍被记录为已处理，
   因此一旦原始消息离开上下文，后续工具调用就没有该文件的持久句柄。字符串项现在走与显式文本块相同的文本扫描器，
-  混合结果按引用顺序去重。设置 `detect_refs_in_text=false` 可禁用文本扫描。([#9575])
+  混合结果按引用顺序保留且不重复，而 `detect_refs_in_text` 仍会抑制文本提取。([#9575])
 
 - **Webz：** Webz.io 的 `web_search` 工具在失败时保持 provider 的 HTTP 状态可被机器读取。它现在会把状态码作为
   工具 Artifact（`deerflow_http_response`）返回，因此工具结果的元数据会把失败归类为认证失败（401）、
@@ -1037,7 +1859,9 @@
 - **TUI：** 当 stdout 在非 UTF-8 编码（例如 Windows ANSI 代码页）下被重定向或经管道输出时，
   无头的 `--print` 与 `--json` 不再因 `UnicodeEncodeError` 崩溃：`--print` 会把代码页无法编码的字符替换为
   `?`，`--json` 则转义非 ASCII 字符，使 JSON 记录对读取它的脚本保持无损，仅在 stdout 为 UTF-8 时才原样
-  保留非 ASCII 字符。`PYTHONUTF8=1` 时仍以 UTF-8 输出。文档见 `backend/docs/TUI.md`。([#9557])
+  保留非 ASCII 字符。`PYTHONUTF8=1` 时仍以 UTF-8 输出。文档见 `backend/docs/TUI.md`纯文本的`deerflowthreadslist
+  `表格现在也走同一套stdout不可编码处理策略，因此单个标题里代码页无法编码的字符——例如经GBK管道输出的表情符号——不再以`UnicodeEncodeError`丢弃整份列表
+  ；无法编码的标题字符会打印为`?`，UTF-8下标题保持原样，而`--json`路径（在本变更之前就已提前返回）与存储的标题不受影响。([#9557], [#9906])
 
 - **批处理：** 子智能体批次的 JSONL 结果导出现在按条目 `position` 键集翻页，而不是按递增的 `OFFSET` 翻页。
   每页查询现在会连同所有者与线程一起过滤 `(batch_id, position)` 索引，并在该页开始流式输出之前释放连接，
@@ -1049,14 +1873,15 @@
   `\r` 与 `\n`——即查询结果已经应用的可见转义——而不是把一行拆散到多行输出；DuckDB 仍接收原
   始标识符。文档见 `docs/guide/skills-and-tools.md`。([#9402])
 
-- **协调器：** 删除父对话时，如果 OpenSandbox 无法预留清理容量，Gateway 会返回 HTTP 503，
-  活跃的子 worker 继续运行。OpenSandbox 可通过可选的 `prepare_thread_storage_deletion` 钩子，
-  在停止 worker 前预留容量并检查远端沙箱的健康状态，待 worker 停止后再清理存储。对于不支持
-  该钩子的旧版 provider，若清理存储时容量不足，Gateway 也会返回 HTTP 503，但此时 worker
-  任务的状态已是 `cancelled`，对应运行的状态已是 `interrupted`。两种失败都会保留父级链接和
-  待处理的唤醒请求以便重试。Gateway 仅在存储和检查点均清理成功后才清除它们。持有删除预留期间，
-  新的 worker 输入、暂停回复、重开已完成的 worker、在父对话下新建任务以及运行准入请求都会收到
-  HTTP 409（“Parent conversation is being deleted”）。重放已接受的输入仍会返回原始回执。([#9501])
+- **协调器：** 当沙箱清理失败时，删除父对话会保持其子 worker 完好。删除流程此前会在触碰沙箱存储
+  之前取消活跃 worker、分离已完成的 worker 并清除待定唤醒，因此一次失败的清理（例如 OpenSandbox
+  容量 503）会让线程存活但其 worker 已被拆除。沙箱 provider 现在可以通过可选的
+  `prepare_thread_storage_deletion` 钩子预先预留清理容量：OpenSandbox 在 worker 关停之前准备并
+  健康检查远端，只在之后才清除它；一次性 provider 仍在 worker 关停之后删除；而 Gateway 只在预留
+  成立之后才停止活跃 worker。父级链接与待定唤醒只在存储与 checkpoint 清理成功之后才分离，因此失
+  败的删除会保留 worker、链接与唤醒以便重试。删除预留持有期间，新的 worker 输入、暂停回复、已完
+  成 worker 的重开、父对话下的新任务与运行准入都会应答 HTTP 409（“Parent conversation is being
+  deleted”），而已被接受输入的重放仍返回其原始回执。([#9501])
 
 - **Artifact：** 对于经由 `RunnableConfig` 传递线程 ID 的 SDK 调用方，Artifact 捕获现在可以
   工作。`ArtifactCaptureMiddleware` 此前只从运行时上下文——Gateway 所用的载体——读取线程 ID，
@@ -1091,7 +1916,8 @@
   头的更长分块当作累积快照，因此以 “1” 然后 “12 records” 流式输出的回复会渲染成 “12 records” 而
   不是 “112 records”，而 “谢” 之后跟着 “谢你” 会在流式预览中丢失重复的首字符。`AIMessageChunk`
   载荷现在总是按消息 ID 作为增量追加；其他助手载荷保留累积文本兼容性，最终的 `values` 快照仍会
-  纠正回复。([#9532])
+  纠正回复来自工具步骤的早期`values`快照不再赢得最后一次编辑：更新的助手文本只有在其到达晚于该快照且Gateway以`end`结束流时才替换快照的回答，因此显示“112rec
+  ords”的预览不再在最后一次编辑时回退为工具步骤的“Letmecheck.”；取消与提前的EOF保留快照的回答，推理块不会进入回复，而澄清问题与附件仍来自快照。([#9532], [#9602])
 
 - **网关：** 当一个拥有相同或更短标签的后台 worker 在编辑后幸存时，编辑消息不再重新附加该编辑已
   删除的技能或扩展提及。提及修剪此前把 worker 的 `@label` 区间计为技能的区间，因此把 “Use
@@ -1223,7 +2049,7 @@
 - **模型：** 拒绝函数参数中根级 `oneOf` 的 OpenAI 兼容端点，不再在首个模型轮次之前就拒用 `str_replace` 工具。该工具的 schema 把单次编辑与批量编
   辑的互斥表达为顶层 `oneOf`，而某些端点会以 HTTP 400（`invalid_function_parameters`）回应这一声明，因此绑定沙箱工具后连一句普通的
   “Hello” 都会失败。`GuardedChatOpenAI` 现在在构建请求时只从 `str_replace` 声明中丢弃该根级 `oneOf`，同时覆盖嵌套的 Chat
-  Completions functions 与内联的 Responses 工具。护栏只修改声明的副本。审批提示、运行时校验和 Gemini 保留完整的 schema，其他工具与嵌套约束
+  Completions functions 与内联的 Responses 工具；声明是复制的，因此审批提示、运行时校验与其他 provider 保留完整 schema，其他工具与嵌套约束
   不受影响，沙箱在执行时仍会拒绝混合或不完整的编辑。工厂还改为按解析后的类身份选择护栏，而不是精确匹配 `langchain_openai:ChatOpenAI` 这一 use 字符串，从
   而覆盖 `langchain_openai.chat_models` 与 `chat_models.base` 导入路径，同时不干扰自定义子类。([#9453])
 
@@ -1242,9 +2068,10 @@
   包装器——`ClaudeChatModel` 现在继承自它——在 `bind_tools()` 与请求序列化两处，对浅拷贝的对象型 input schema 剥除这些根级组合器，因此嵌套
   约束（`new_str` 下与每个 `edits` 条目下的 `not` schema）、Anthropic 内置的服务端工具以及提示缓存 `cache_control` 断点都得以保
   留，调用方自有的工具字典不受影响。模型工厂会把解析出的任何 `ChatAnthropic` 类路由到该护栏，因此托管与向导式 Claude profile，以及直接的
-  `langchain_anthropic:ChatAnthropic` 与 `langchain_anthropic.chat_models:ChatAnthropic` 配置都被覆盖。
-  Gemini 和运行时校验仍使用完整的 schema。`GuardedChatOpenAI` 会单独移除发往 OpenAI 的请求中
-  `str_replace` 的根级 `oneOf`。([#9442])
+  `langchain_anthropic:ChatAnthropic` 与 `langchain_anthropic.chat_models:ChatAnthropic` 配置都被覆盖；
+  完整 schema 仍会送达 OpenAI、Gemini 与运行时校验以元组而非列表到达护栏的工具集合现在也会被清洗：`bind_tools()`与`_get_request_pa
+  yload()`中的`isinstance(...,list)`检查此前会跳过它们，因此绑定的`str_replace`schema仍可能携带根级`oneOf`并以同样的HTTP4
+  00让该轮失败。([#9442], [#9467])
 
 - **运行时：** 批次唤醒现在会启动一个新的 Goal 轮次，而不是复用等待中的 Goal 的上一轮次。当一个
   已完成的批次唤醒处于 `external_wait` 的 Goal，且唤醒轮次只以工具结果结束——因为批次工具自身提
@@ -1977,7 +2804,9 @@
   `OllamaLengthDetector()` 检查消息——与其他地方相同的 provider 归一化信号：
   `finish_reason="length"`、`stop_reason="max_tokens"`、`finish_reason="MAX_TOKENS"`、Responses API 的
   `incomplete_details.reason="max_output_tokens"`，以及 Ollama 的 `done_reason="length"`。达到长度上限
-  的响应以 HTTP 503 (`Failed to polish input`) 拒绝，而不是当作完整润色返回。([#8839])
+  的响应以 HTTP 503 (`Failed to polish input`) 拒绝，而不是当作完整润色返回每个长度检测器现在都在自己的异常守卫内运行：误读异常`response
+  _metadata`形状的检测器会被记录并按不匹配处理，其余检测器继续检查，因此该路由保持统一的HTTP503失败契约，而不是暴露一个裸500；检测器元组在模块级别只构建一次，消息
+  注解收紧为`AIMessage`。([#8839], [#9445])
 
 - **脚本：** 在 shell 导出限制性包镜像的主机上，`make config-upgrade`、`make dev` 与 config-version
   测试会在升级 `config.yaml` 之前失败。`scripts/config-upgrade.sh` 中的两个内联 Python 步骤此前用裸
@@ -2120,7 +2949,9 @@
   包含子智能体用量的 lead 预算毫无贡献，且 `TokenUsageMiddleware` 与
   `CompletedSubagentUsageMiddleware` 都存在此遗漏。回溯现在会先跨过 durable-context 更新再覆盖
   工具批次；真正的用户消息仍会终止回溯，因此由 `attribute_deferred_subagent_usage` 计费的被
-  steer 的任务不会被重复计数。([#8978])
+  steer 的任务不会被重复计数持久化的todo提醒与清除计划的通告现在以同样方式被跳过（`is_todo_reminder_message`），因此一个恰好在PlanMode重新
+  注入todo列表之前结束的`task`——例如在压缩移除了原始`write_todos`调用之后——仍会把其子智能体用量计入lead预算；真实用户消息（包括steer回执），以及仅
+  复用`todo_reminder`名称、带`hide_from_ui`却无有效来源的调用方消息，仍会终止这次遍历。([#8978], [#9592])
 
 - **网关：** 使用相同 key 的 `/runs/stream` 重试不再取消它所重试的运行。用更早请求的 `Idempotency-Key`
   重试 `POST /api/threads/{thread_id}/runs/stream` 会复用该运行，但在拥有该运行的 worker 上，重试收到
@@ -3730,15 +4561,20 @@
   本可恢复，但现在同样会被拒绝，因为严格的提供方在重放对话时会拒绝空 id。这类调用现在会从模型
   响应中移除并附上一条可见的拒绝说明，而不是进入暂停；各拒绝路径也不再为 null id 构造无效的
   `ToolMessage`。与普通调用共用 id 的调用会在可被按结果应答之前先被剥离，因此下一个请求不会用
-  两个结果声明同一个 id。在此变更之前已存储的暂停仍无法恢复；原地恢复在 [#8071] 中跟进。
-  ([#8069])
+  两个结果声明同一个 id。在此变更之前已存储的暂停仍无法恢复；原地恢复在 [#8071] 中跟进。这一就地恢复能力现已落地：轮询callid为null、空白或重复的已存储v1暂停时
+  ，线程属主会看到一张仅提供拒绝选项的卡片，其中列出受影响的工具；“Rejectallandfinish”会按顺序发送原始id——Gateway只接受对这一唯一匹配legacy暂停的
+  精确按序拒绝，丢弃被暂停的调用而不执行它们，并且即使run已被标记为answered也保持恢复可用，因此对话能在当前审批策略下继续。
+  ([#8069], [#9987])
 
 
 - **运行时：** HITL 拒绝现在会随恢复运行写入对话的消息历史，而不是只存在于检查点状态中——
   包括审批被关闭后的“全部拒绝”逃生路径，以及暂停期间受控工具发生变化时的同一路径。([#8073])
 
 
-- **摘要：** vLLM 压缩在检查触发条件与估算应保留的历史量时，会把回放给模型的推理 token 计入。([#8077])
+- **摘要：** vLLM 压缩在检查触发条件与估算应保留的历史量时，会把回放给模型的推理 token 计入DeepSeek、MiMo、MiniMax与StepFun适配器现在在检查
+  触发条件与估算保留量时以同样的方式计入其回放的`reasoning_content`（vLLM的`reasoning`字段在存在时仍优先，LangChainv1reasoning块
+  被排除，因为ChatCompletions会在回放之前丢弃它，Responses-API绑定不增加回放成本），因此一段其隐藏推理把它推过触发线的历史——653个计数令牌此前被读作2
+  8——会被压缩，而不是悄悄超出预算。([#8077], [#9679])
   
 
 - **网关：** 同一用户对同一次运行重复提交反馈时，现在返回 409 而不是 500。
@@ -4052,7 +4888,10 @@
   最终更新及其回复兜底都会被拒绝，运行中卡片停留在最后一次流式内容或只剩 `▉`。
   现在卡片不再转义中日韩字符，并按其在请求中占用的字节计算预算。流式更新只显示能
   放下的部分；更长的最终回答会在同一条消息下以最多 10 张卡片按行续发，重试会从
-  已送达的卡片之后继续。([#7798])
+  已送达的卡片之后继续被卡片切分切断的围栏代码块现在在每张卡片上都渲染为代码，而不再把围栏泄漏进正文：`_split_card_text`逐行跟踪开启的围栏（三个及以上反引号或波浪线
+  标记，无论是否缩进；信息串中含反引号的反引号围栏仍视为行内代码），在一张卡片末尾对未完成文本的仍开启块予以关闭，并在下一张卡片顶部以相同的标记、缩进与语言标签重新开启；闭合行会计入
+  卡片预算，绝不会在会留下空块的位置切分，过长的行会在其最后一个内容行处切分而不是切在围栏行内。超出`FEISHU_MAX_CARDS_PER_REPLY`而被裁剪的最后一张卡片会重
+  新开启它所延续的块，截断标记位于该块之内。([#7798], [#9783])
   
 
 - **子智能体：** 受委托任务的对话模型改为在事件循环之外构建。
@@ -4673,6 +5512,40 @@
 
 ### 安全
 
+- **沙箱：** 受限AIO沙箱的出口代理现在拒绝可能让请求绕过其策略的畸形分帧。Latin-1上标字符或过长的`Content-Length`此前会使处理程序崩溃而不是返回400；
+  请求行中的裸LF/CR、块扩展或尾块能把第二个请求夹带过单请求规则；重复的TLSSNI扩展或重复的`host_name`会让解析器碰巧保留的那一个条目决定允许列表检查；IPv4字面
+  量的十六进制、十进制、八进制、简写、WHATWG与Unicode-IDNA写法能绕过IP字面量封锁；而authority解析器会接受userinfo、路径后缀以及被改写为默认端口的
+  `:0`端口。`Content-Length`与块大小现在按严格ASCII校验，请求行与尾块遵循RFC9110、分帧头作为尾块出现即被拒绝，SNI解析在遇到重复、空白与IP字面量时
+  失败关闭，非标准IPv4筛查镜像`url_safety.py`的行为而sidecar仍仅用标准库，authority解析只接受严格的RFC3986`host[:port]`。([#9884])
+
+- **社区工具：** 构造的URL无法再利用Python的RFC3986解析器与浏览器及受托fetch服务所用的WHATWG解析器之间的差异，绕过`deerflow.communit
+  y.url_safety`中共享的SSRF防护。`_parse_url()`现在拒绝ASCII控制字符（CPython会静默剥离tab、CR与LF，导致`http://loc\ta
+  lhost/`的切分方式不同）、authority中的反斜杠（WHATWG把`\`视为路径分隔符，因此`http://169.254.169.254\@8.8.8.8/`会直接连到
+  元数据地址）、多个`@`分隔符、空白字符、userinfo中的裸方括号、百分号编码的主机名与IPv6zoneID，并对端口进行校验，非ASCII或超出范围的数字一律按失败处理。`_
+  normalize_hostname()`应用完整的UTS#46重映射与IDNA2008编码，因此全角数字、软连字符、零宽字符与带圈数字不再能规范化成环回或元数据字面量，而合法的国
+  际化域名仍经PunycodeA-label解析。`safe_public_result_url()`现在与其他校验器一样经由同一条严格解析路径。([#9801])
+
+- **社区工具：** SSRF防护中依托DNS的那一半此前会接受那些只有DNS之前的筛查才能识别为受阻的主机拼写。`resolve_public_addresses()`——支撑`v
+  alidate_public_http_url`、`validate_delegated_backend_url`、个人MCP固定transport与浏览器出口——此前不应用`_i
+  s_public_url_host()`已经使用的任何主机名与字面量规范化，因此`*.localhost`子域、`127。0。0。1`这类UnicodeIDNA句点写法，以及非规范
+  IPv4字面量（`0x7f000001`、`2130706433`、`0177.0.0.1`、`127.1`）会落进DNS，只要查到公网记录就被接受，而客户端随后连接的却是回环、私
+  有或元数据目标。共享的`_normalize_hostname()`、`_is_blocked_hostname()`与`_embedded_ipv4()`辅助函数现在为每个入口提
+  供同一事实来源：受阻名称与非规范字面量在任何查询之前即被拒绝，`_decode_result_ipv4()`拒绝Python的`int()`会解析的下划线、加号与全角数字写法，而I
+  Pv6中内嵌的IPv4（映射、6to4、NAT64`64:ff9b::/96`、IPv4兼容）则在`is_blocked_address()`中为每个调用方筛查。([#9717])
+
+- **MCP：** 挂载的沙箱此前能借stdioMCP临时目录准备触及宿主目录。沙箱拥有线程工作区，可以把`.mcp`或`.mcp/tmp`替换为符号链接；`_prepare_std
+  io_workspace`与`_prepare_stdio_connection`随后会创建链接目标并以`0o700`chmod，再把它作为`TMPDIR`/`TMP`/`TEMP
+  `导出给stdio子进程，而工作区辅助函数会吞掉`OSError`并保留该路径。`deerflow/mcp/stdio_workspace.py`中新增的`ensure_stdio
+  _tmp_dir`会以`O_NOFOLLOW|O_DIRECTORY`相对上一级目录描述符逐级创建目录，并经由持有的描述符chmod——没有`dir_fd`的宿主（Windows）
+  按路径拒绝链接与junction——要求解析出的目录留在工作区之内，并在链接被拒绝、任一层级是文件或`mkdir`/`chmod`失败时抛出异常，而不是记录日志后继续。准备之后才换
+  入的链接仍是一个检查与使用之间的窗口。([#9723])
+
+- **提示词注入：** 被不可见或形近字符藏匿的拦截标签不再能穿过不受信任标签过滤器。`neutralize_untrusted_tags()`——用户输入、工具结果与子智能体快照共
+  享的过滤器——此前精确匹配拦截标签与`---BEGIN/ENDUSERINPUT---`标记，因此名称中夹带零宽空格的标签（`<sys\u200btem>`）、使用全角尖括号的标签
+  （＜system＞），或是小写或以零宽字符填充的边界标记，都会未经转义地到达模型并可能冒充框架指令。该模式现在接受括号之内与标签字母之间的不可见字符（零宽与方向性标记、词连接符、B
+  OM），并把形近括号转义为数字实体；边界标记现在不区分大小写地匹配，并照旧改写为`[BEGINUSERINPUT]`/`[ENDUSERINPUT]`。不带拦截标签名称的全角括号或
+  不可见字符保持原样，标签名称内的全角字母也仍不匹配。([#9523])
+
 - **子智能体：** 子智能体批次文件验收现在以所有者的实时主体授权，而不是提交时记录的声明。针对
   `file:` 准则的完成后检查此前从批次的 `execution_spec` 快照构建其沙箱授权，因此批次服务已剥离
   的——或运行中途发生变化的——OAuth 或 ABAC 属性仍可能授权 `sandbox:execute`，并且在条目运行期间
@@ -4680,12 +5553,14 @@
   时主体，拒绝与批次所有者不匹配的主体，且运行中途的撤销会使检查被拒绝：已完成的条目保留其结果
   而没有验收判定，该拒绝会与普通检查器失败分开记录。([#9313])
 
-- **沙箱：** bash 审计会阻止通过管道将命令送入 `sh`、`bash`、`dash`、`ksh` 或 `zsh` 执行。
-  检查可识别 `/bin/sh` 等绝对路径、`|&` 以及由 `env`、`command`、`exec` 或 `VAR=value` 赋值
-  包装的命令。`_classify_command` 会处理引号、转义和 heredoc 正文，跟踪经过命令组、命令替换
-  或进程替换的管道输入，重新检查 `eval` 与 `-c` 字符串，并解析 zsh 前置命令修饰符、`emulate`
-  和标准输入重定向。`| shellcheck` 或 `| sha256sum` 等名称相似的命令仍可通过，长输入的扫描
-  耗时仍随输入长度线性增长。([#9492])
+- **沙箱：** bash 审计现在会阻止通往任何 shell 拼写的管道，而不仅是 `| sh` 与 `| bash`。审计的
+  管道规则此前只识别这两个名称，因此 `| zsh`、`| dash` 与 `| ksh` 都能通过，`| /bin/sh`、`|&
+  sh` 以及藏在 `env`、`command`、`exec` 或 `VAR=value` 赋值之后的同样管道也能通过；被管道传入的
+  字节会作为 shell 程序运行。`_classify_command` 现在按 bash 的方式对命令做词法分析，并在任一阶
+  段会把其管道当作 shell 运行时予以阻止：引号、转义与 heredoc 正文都会被遵循，被管道接续的组以
+  及命令替换或进程替换会继承该管道，`eval` 与 `-c` 字符串会被重新检查，zsh 前置命令修饰符、
+  `emulate` 与 stdin 重定向会被解析。`| shellcheck` 或 `| sha256sum` 这类形似的名称仍然放行，且
+  扫描在长输入上保持线性。([#9492])
 
 - **Provisioner：** Provisioner 创建的 Kubernetes Pod 中的沙箱容器不再能重新获取特权。它运行不
   受信任的模型生成代码，但此前创建时带有 `allowPrivilegeEscalation: true` 且没有 `capabilities`
@@ -4870,6 +5745,18 @@
 
 ### 文档
 
+- **扩展：** 扩展参考与贡献者指南现在说明了注册API的演进方式。harness扩展参考中新增的`EvolvingtheregistrationAPI`一节承诺在当前兼容窗口内保
+  持十一个`ExtensionRegistry`方法稳定，并将新的扩展点引向一个带类型化`lookup_capability`的小型可选加入能力协议，而不是新增基线方法；提案需说明注
+  册与拒绝语义、生命周期假设，以及首个导出该能力的版本。可选能力一节新增了一个受保护导入的示例——仅当契约导出它时才注册文档转换器——并解释`@extension(api=...)`
+  与包元数据声明的是支持所需行为的最老版本，而不是引入某个可选能力的版本；`knowledge_provider`与`workspace_search`加入方法表，契约docstri
+  ng现在把该标记称为一个最低版本——其默认值用于保护子类，而非独立注册表。([#9727])
+
+- **网站：** 网站部署文档现在与发布实际上线的方式一致。`docs/guide/deployment.md`、`website-deploy.yml`workflow注释与`sc
+  ripts/deploy_website.py`docstring不再把`website-production`环境描述为等待必需的审核人：匹配workflowpush过滤器的已合
+  并变更会先进入staging再进入production，无需人工批准，且GitHub只保留最新的等待运行。指南说明了剩余风险——任何有写权限的人都可以批准`frontend/**`
+  或其他被过滤路径下的变更，而一旦合并它就会在deerflow.tech上与`GITHUB_OAUTH_TOKEN`等运行时设置并肩运行，因此审查pullrequest是最后一道检查
+  ——并解释了如何通过为环境添加必需审核人来恢复人工门禁。workflow行为、CODEOWNERS规则与脚本逻辑均无变化。([#9782])
+
 - **沙箱：** 新的第三方沙箱 provider 默认采用独立的外部包，而不是新的 `deerflow/community/` 目录。`CONTRIBUTING.md` 说明了这一政策，
   并把 `config.yaml` 中的 `sandbox: {use: "pkg.mod:Class"}` 展示为当前配置外部 provider 的方式；在沙箱控制面稳定之后，外部包计划
   与扩展注册表及 `deer-flow-registry` 集成。后端沙箱、工具与社区贡献者指南现在把自己的 provider 覆盖描述为既有的树内 provider。([#9438])
@@ -4886,7 +5773,15 @@
 - **扩展：** 扩展现在遵循提案先行的工作流。新增的 `.github/ISSUE_TEMPLATE/extension-proposal.yml` issue 表单收集用途、功能、与 DeerFlow
   的集成、仓库托管与维护者；`AGENTS.md`、`CONTRIBUTING.md`、`docs/guide/` 下的指南以及
   `docs/full-stack-plugins.md` 描述了该工作流，以及面向组织托管扩展可用的仓库、CI 与发布支持。`examples/README.md`
-  与运维者指南把全部 17 个独立发布的扩展链接到它们各自的仓库与 PyPI 包，安装命令也同步更新。([#9117])
+  与运维者指南把全部 17 个独立发布的扩展链接到它们各自的仓库与 PyPI 包，安装命令也同步更新表单现在还要求专门的单行`Repositorydescription`（1–350
+  字符），自动化provisioning工作流会将其逐字写入GitHub仓库，因此详细的`Descriptionandusecase`叙述不再被截断用作仓库描述提案表单与贡献者指南现
+  在按`deer-flow-devops`与`deer-flow-registry`中的实现描述完整生命周期：自动开通草案会为GitHubissue作者提议Maintainacces
+  s，而不再解析自由填写的maintainer字段；合并之后依次是经过评审的初始化/导入PR与一次性的PyPITrustedPublisher设置；版本变更PR构建候选wheel，在
+  requiredhosts上完成验证，并在打标签时复用可信的主CI证据；当匹配的GitHubRelease与稳定的PyPIwheel出现后，DevOps会开启一份Registry注
+  册草案；`required_hosts`接受精确的正式版本、`current-main`或`dev:<完整SHA>`；RegistryCI会在精确的宿主commit上独立安装已发布
+  的wheel（经验证的ExtensionAPI不匹配会报告`not_applicable`，而不是通过）；准入仍是维护者的人工决定，且只回写带证据的`verified_hosts`
+  ；Marketplace则推荐带有已验证宿主证据的最新已注册发布版。Issue表单的字段ID、标签、选项与校验保持不变，仅作参考的仓库应填写在用例中而不是仓库字段里。
+  ([#9117], [#9636], [#9938])
 
 - **veFaaS 沙箱：** 配置参考新增完整的 BytePlus veFaaS 沙箱示例，部署指南的 provider 表格列出
   `VeFaaSSandboxProvider`，且文档中所有 BytePlus veFaaS 链接现在都带有 DeerFlow UTM 参数。
@@ -4920,6 +5815,56 @@
 
 ### 内部
 
+- **子智能体：** 子代理派发现在把可选的应用配置与子代理允许列表从lead提示词和任务预检直接透传给注册表，而不再针对可选值的各个组合分别分支。被调用方保留其默认值，行为不变——
+  显式的空允许列表仍然拒绝全部子代理——且提示词与预检不再需要手工保持同步。([#9816])
+
+- **测试：** 最慢的后端测试套件把大部分墙上时间花在重复搭建环境与等待生产轮询间隔上：独立的选项维度被乘成完整的组合，用例启动全新的解释器或Gateway，测试在真实的租约与宽限
+  期内睡等。最慢的49个测试文件现在把独立选项两两配对而不是相乘，每个列表都带有注明共享检查点的注释；每个套件共享一个进程、schema或服务器，而崩溃与锁类用例仍各享其用；并在等待
+  时长并非断言本身之处缩短轮询间隔与宽限期。这49个文件从2,134s降到1,111s，最慢的CI分片从9m09s降到7m23s；`test_batch_owner_restart`
+  、`test_mcp_agent_auth_restart`与`test_migration_0069_batch_recovery`中少数选项组合不再端到端运行，每一处都与配对操
+  作所共享的一项拒绝检查绑定。([#10051])
+
+- **CI：** 四worker的CI布局让时序敏感的测试在负载下失败：一看到数据行显示`success`就启动新运行的旧版审批辅助函数撞上409，而使用150ms租约的租约拆除测试
+  在100ms的停顿下过期。`_wait_run_terminal`现在在返回之前join该运行，租约测试改用1s租约并观察1.5个租约周期，排队执行预算放宽到2秒，必须成功的等待获
+  得十秒上限，而预期超时保持原有上限，因此通过的测试在其事件到达时立即返回。`ci_test_workers.py`还会在worker结束之后、runner重新空闲时单独重跑至多五个
+  失败的测试：此时通过的测试变为一条“Flakytest”警告，再次失败的测试让job失败，而崩溃、收集错误或超过五个失败会跳过重试。([#10050])
+
+- **CI：** 后端单元测试CI矩阵从八个runner缩减为四个，每个runner通过新的`backend/scripts/ci_test_workers.py`按核心数各启动一个
+  worker，且每个worker领取整文件切分，因此一个runner只导入自己的文件，而不是八个job各自收集全部1,400个测试文件。每个worker获得自己的PostgreSQ
+  L数据库与Redis数据库编号，挂起15分钟的worker会被停止并打印其日志，`shard_durations.py`从job步骤读取矩阵大小，因此每周的耗时刷新继续工作；`fi
+  le_shards`派发输入已被移除，因为整文件切分成为默认。最慢的分片从13分钟降至9分钟，每次完整运行的runner时间从93分钟降至36分钟，释放了其他拉取请求正在排队的jo
+  b槽位；本地`maketest`保留其八个按用例均衡的分片。([#10048])
+
+- **CI：** CI新增一个仅出报告的合并队列回归试点。`.github/merge-queue-regressions.json`列出精选的pytest选择器（85个后端用例）与
+  Playwright模型选择用例，每一项都带有一个人工复查日期；一个独立的`MergeQueueRegressionPilot`workflow——手动触发外加`merge_gro
+  up:checks_requested`——会在将完整组合与其基线做diff之后，针对确切的merge-group候选SHA运行它们，并上传绑定候选SHA的JSON与JUnitar
+  tifact，使失败与证据不完整或缺失保持可区分。该workflow只持只读权限，从不发布PR评论或状态，也不改动任何现有的必需CI作业、分支规则或发布流程。文档见`docs/gu
+  ide/merge-queue-regression-pilot.md`。([#9964])
+
+- **CI：** 只变更文档的pullrequest现在可以跳过八个后端单元测试分片。当每一个变更路径——在无重命名的diff上对照其真实git文件模式检查——都落在明确的允许列表中
+  时，`scripts/ci_changed_scopes.py`会计算`docs_only`输出：根README翻译、发布说明与贡献者文档、指南与规划Markdown、仓库的`AG
+  ENTS.md`文件，以及带位图图片的双语博客文章。混合的代码/文档变更、可执行文件、符号链接、模式或类型变更、未知diff与CI配置保持既有策略，后端契约文档、后端套件会读取的网
+  站指南与打包技能也是如此，而push与手动运行永远不符合条件。随后，既有的`default-install-collection`任务会运行聚焦的agent指南与live-test
+  文档契约，而不是完整收集，分片只在`docs_only=='true'`时跳过。该策略已记录于`CONTRIBUTING.md`。([#9886])
+
+- **CI：** 定时运行的ExtensionCompatWatchworkflow在`REPORT_URL`输入未设置时不再以`ValueError:unknownurltype:
+  ''`失败。该workflow传入`REPORT_URL:${{inputs.report_url||''}}`，因此环境变量中是空字符串，而`scripts/validate_e
+  xtension_compat.py`中的`os.environ.get("REPORT_URL",DEFAULT_REPORT_URL)`返回的是这个空字符串而不是注册表默认值，
+  随后`urllib.request.urlopen`拒绝了它。该查找现在改用`orDEFAULT_REPORT_URL`，把空值视为未设置，因此watcher会回退到默认的报告UR
+  L。([#9731])
+
+- **测试：** 两个后端测试不再依赖开发者自己的`config.yaml`。`test_create_support_bundle_writes_ai_triage_entrypo
+  ints`期望`config_missing`，但遗留的配置回退解析到了harness安装来源的检出目录，因此仓库根目录下被gitignore的`config.yaml`顶替了临时
+  项目（CI从不生成它）；autousefixture现在会屏蔽这些遗留候选并清除`DEER_FLOW_CONFIG_PATH`。`test_task_tool_sandbox_po
+  licy_resolves_offloop`此前只在task-tool模块上为`is_host_bash_allowed`打补丁，而子智能体注册表经由自己的导入与真实沙箱策略过滤`
+  bash`，导致以`Unknownsubagenttype'bash'`失败；注册表中的那份引用现在也会被打补丁。([#9769])
+
+- **测试：** 扩展宿主检查套件补上了评审后续关于放置与agent-run保证的用例。`tests/test_extension_placement_guarantees.py`中
+  的录制模型现在会捕获`bind_tools`收到了什么，并且每个可见性用例都断言`web_fetch`在第一轮被绑定，因此在伪造工具调用驱动运行的情况下，空的模型工具列表再也无法空
+  洞地通过。共享的`remote`fixture移到`backend/tests/conftest.py`，`test_extension_agent_runs.py`不再导入其他模
+  块的fixture，两个消费方文件都能在`--import-mode=importlib`下收集。新增的过期检查点用例固定了两个行为：经较新回合已移走的生产检查点读取制品会以412
+  失败关闭，畸形id以422失败。无生产代码改动。([#9655])
+
 - **依赖：** 在前端锁文件中把 `papaparse` 从 5.7.0 升级到 5.7.1。([#9589])
 
 - **基准测试：** 新增成对的 live 基准，检查被纠正的 DeerMem 事实能否在子智能体交接中幸存。
@@ -4929,8 +5874,8 @@
   须经由生产 `task` schema 只把纠正后的 basename 派发给真实的 `SubagentExecutor` worker，该
   worker 读取文件一次并返回其字节与行数计数；grader 独立于 worker 的报告检查实际文件并统计读取
   次数。`report.json` 记录每个阶段的 token 用量、墙上时间与工具计数，任何检查失败时运行以退出码
-  1 结束。按照基准 README 配置 provider 后，在干净工作区的 `backend/` 目录中运行
-  `uv run python -m scripts.benchmark.context_snapshot.handoff --output-dir ../.handoff-run --repetitions 2`。([#9541])
+  1 结束。用 `uv run python -m scripts.benchmark.context_snapshot.handoff` 运行；基准 README 记
+  载了范围与限制。([#9541])
 
 - **测试：** MCP agent-auth 重启测试现在让一个回环监听器跨越 Gateway 启动、SIGKILL 与重启保持打
   开，并把它的文件描述符传给两个 Uvicorn 进程，而不是在读取端口号之后关闭一个临时套接字、让另一
@@ -4940,7 +5885,8 @@
   `backend/tests/test_mcp_cache_discovery.py` 中的新用例先以两个失败的用户作用域 stdio 服务器加
   一个共享服务器完成组装，然后收窄选择并重新组装；在正被恢复的服务器停在 `tools/list` 时，一个
   并发读取方选中并调用共享工具。恢复之后，两个被选中的工具都可调用，且全部三个共享的
-  `tools/call` 请求都走同一条池化连接。无生产代码变更。([#9493])
+  `tools/call` 请求都走同一条池化连接。无生产代码变更同一参数化场景现在还覆盖第二种发现失败的情况：当所选的用户作用域stdio服务器出错两次时，每个请求仍在单个池化会话
+  上带着不完整的目录调用共享工具，而第三次请求会恢复两个工具。([#9493], [#9599])
 
 - **测试：** Gateway 关停套件现在真正运行其 MCP 排空场景，并固定“运行超出排空预算时的记忆刷写”行为。
   `test_lifespan_closes_mcp_sessions_created_during_run_drain` 此前定义了一个 `asyncio` 场景却没有执行它，因此即使关
@@ -18538,10 +19484,12 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9252]: https://github.com/bytedance/deer-flow/pull/9252
 [#9254]: https://github.com/bytedance/deer-flow/pull/9254
 [#9255]: https://github.com/bytedance/deer-flow/pull/9255
+[#9256]: https://github.com/bytedance/deer-flow/pull/9256
 [#9258]: https://github.com/bytedance/deer-flow/pull/9258
 [#9260]: https://github.com/bytedance/deer-flow/pull/9260
 [#9261]: https://github.com/bytedance/deer-flow/pull/9261
 [#9262]: https://github.com/bytedance/deer-flow/pull/9262
+[#9263]: https://github.com/bytedance/deer-flow/pull/9263
 [#9264]: https://github.com/bytedance/deer-flow/pull/9264
 [#9272]: https://github.com/bytedance/deer-flow/pull/9272
 [#9273]: https://github.com/bytedance/deer-flow/pull/9273
@@ -18580,30 +19528,44 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9379]: https://github.com/bytedance/deer-flow/pull/9379
 [#9382]: https://github.com/bytedance/deer-flow/pull/9382
 [#9385]: https://github.com/bytedance/deer-flow/pull/9385
+[#9389]: https://github.com/bytedance/deer-flow/pull/9389
 [#9390]: https://github.com/bytedance/deer-flow/pull/9390
 [#9391]: https://github.com/bytedance/deer-flow/pull/9391
+[#9400]: https://github.com/bytedance/deer-flow/pull/9400
 [#9402]: https://github.com/bytedance/deer-flow/pull/9402
+[#9404]: https://github.com/bytedance/deer-flow/pull/9404
 [#9405]: https://github.com/bytedance/deer-flow/pull/9405
 [#9408]: https://github.com/bytedance/deer-flow/pull/9408
+[#9409]: https://github.com/bytedance/deer-flow/pull/9409
 [#9410]: https://github.com/bytedance/deer-flow/pull/9410
 [#9412]: https://github.com/bytedance/deer-flow/pull/9412
 [#9413]: https://github.com/bytedance/deer-flow/pull/9413
 [#9414]: https://github.com/bytedance/deer-flow/pull/9414
 [#9415]: https://github.com/bytedance/deer-flow/pull/9415
+[#9426]: https://github.com/bytedance/deer-flow/pull/9426
 [#9427]: https://github.com/bytedance/deer-flow/pull/9427
 [#9429]: https://github.com/bytedance/deer-flow/pull/9429
 [#9437]: https://github.com/bytedance/deer-flow/pull/9437
 [#9438]: https://github.com/bytedance/deer-flow/pull/9438
+[#9441]: https://github.com/bytedance/deer-flow/pull/9441
 [#9442]: https://github.com/bytedance/deer-flow/pull/9442
+[#9443]: https://github.com/bytedance/deer-flow/pull/9443
+[#9445]: https://github.com/bytedance/deer-flow/pull/9445
+[#9449]: https://github.com/bytedance/deer-flow/pull/9449
 [#9453]: https://github.com/bytedance/deer-flow/pull/9453
 [#9454]: https://github.com/bytedance/deer-flow/pull/9454
+[#9458]: https://github.com/bytedance/deer-flow/pull/9458
+[#9460]: https://github.com/bytedance/deer-flow/pull/9460
 [#9465]: https://github.com/bytedance/deer-flow/pull/9465
 [#9466]: https://github.com/bytedance/deer-flow/pull/9466
+[#9467]: https://github.com/bytedance/deer-flow/pull/9467
+[#9470]: https://github.com/bytedance/deer-flow/pull/9470
 [#9471]: https://github.com/bytedance/deer-flow/pull/9471
 [#9473]: https://github.com/bytedance/deer-flow/pull/9473
 [#9485]: https://github.com/bytedance/deer-flow/pull/9485
 [#9486]: https://github.com/bytedance/deer-flow/pull/9486
 [#9489]: https://github.com/bytedance/deer-flow/pull/9489
+[#9490]: https://github.com/bytedance/deer-flow/pull/9490
 [#9492]: https://github.com/bytedance/deer-flow/pull/9492
 [#9493]: https://github.com/bytedance/deer-flow/pull/9493
 [#9494]: https://github.com/bytedance/deer-flow/pull/9494
@@ -18612,10 +19574,12 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9501]: https://github.com/bytedance/deer-flow/pull/9501
 [#9502]: https://github.com/bytedance/deer-flow/pull/9502
 [#9503]: https://github.com/bytedance/deer-flow/pull/9503
+[#9505]: https://github.com/bytedance/deer-flow/pull/9505
 [#9506]: https://github.com/bytedance/deer-flow/pull/9506
 [#9513]: https://github.com/bytedance/deer-flow/pull/9513
 [#9518]: https://github.com/bytedance/deer-flow/pull/9518
 [#9519]: https://github.com/bytedance/deer-flow/pull/9519
+[#9523]: https://github.com/bytedance/deer-flow/pull/9523
 [#9527]: https://github.com/bytedance/deer-flow/pull/9527
 [#9529]: https://github.com/bytedance/deer-flow/pull/9529
 [#9532]: https://github.com/bytedance/deer-flow/pull/9532
@@ -18623,6 +19587,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9541]: https://github.com/bytedance/deer-flow/pull/9541
 [#9543]: https://github.com/bytedance/deer-flow/pull/9543
 [#9544]: https://github.com/bytedance/deer-flow/pull/9544
+[#9546]: https://github.com/bytedance/deer-flow/pull/9546
 [#9552]: https://github.com/bytedance/deer-flow/pull/9552
 [#9556]: https://github.com/bytedance/deer-flow/pull/9556
 [#9557]: https://github.com/bytedance/deer-flow/pull/9557
@@ -18637,4 +19602,156 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#9572]: https://github.com/bytedance/deer-flow/pull/9572
 [#9573]: https://github.com/bytedance/deer-flow/pull/9573
 [#9575]: https://github.com/bytedance/deer-flow/pull/9575
+[#9577]: https://github.com/bytedance/deer-flow/pull/9577
+[#9581]: https://github.com/bytedance/deer-flow/pull/9581
+[#9582]: https://github.com/bytedance/deer-flow/pull/9582
+[#9583]: https://github.com/bytedance/deer-flow/pull/9583
+[#9585]: https://github.com/bytedance/deer-flow/pull/9585
+[#9587]: https://github.com/bytedance/deer-flow/pull/9587
 [#9589]: https://github.com/bytedance/deer-flow/pull/9589
+[#9591]: https://github.com/bytedance/deer-flow/pull/9591
+[#9592]: https://github.com/bytedance/deer-flow/pull/9592
+[#9594]: https://github.com/bytedance/deer-flow/pull/9594
+[#9599]: https://github.com/bytedance/deer-flow/pull/9599
+[#9602]: https://github.com/bytedance/deer-flow/pull/9602
+[#9603]: https://github.com/bytedance/deer-flow/pull/9603
+[#9607]: https://github.com/bytedance/deer-flow/pull/9607
+[#9608]: https://github.com/bytedance/deer-flow/pull/9608
+[#9610]: https://github.com/bytedance/deer-flow/pull/9610
+[#9612]: https://github.com/bytedance/deer-flow/pull/9612
+[#9613]: https://github.com/bytedance/deer-flow/pull/9613
+[#9615]: https://github.com/bytedance/deer-flow/pull/9615
+[#9616]: https://github.com/bytedance/deer-flow/pull/9616
+[#9619]: https://github.com/bytedance/deer-flow/pull/9619
+[#9628]: https://github.com/bytedance/deer-flow/pull/9628
+[#9633]: https://github.com/bytedance/deer-flow/pull/9633
+[#9636]: https://github.com/bytedance/deer-flow/pull/9636
+[#9638]: https://github.com/bytedance/deer-flow/pull/9638
+[#9641]: https://github.com/bytedance/deer-flow/pull/9641
+[#9642]: https://github.com/bytedance/deer-flow/pull/9642
+[#9643]: https://github.com/bytedance/deer-flow/pull/9643
+[#9644]: https://github.com/bytedance/deer-flow/pull/9644
+[#9647]: https://github.com/bytedance/deer-flow/pull/9647
+[#9648]: https://github.com/bytedance/deer-flow/pull/9648
+[#9655]: https://github.com/bytedance/deer-flow/pull/9655
+[#9656]: https://github.com/bytedance/deer-flow/pull/9656
+[#9659]: https://github.com/bytedance/deer-flow/pull/9659
+[#9661]: https://github.com/bytedance/deer-flow/pull/9661
+[#9663]: https://github.com/bytedance/deer-flow/pull/9663
+[#9666]: https://github.com/bytedance/deer-flow/pull/9666
+[#9670]: https://github.com/bytedance/deer-flow/pull/9670
+[#9671]: https://github.com/bytedance/deer-flow/pull/9671
+[#9677]: https://github.com/bytedance/deer-flow/pull/9677
+[#9679]: https://github.com/bytedance/deer-flow/pull/9679
+[#9680]: https://github.com/bytedance/deer-flow/pull/9680
+[#9684]: https://github.com/bytedance/deer-flow/pull/9684
+[#9685]: https://github.com/bytedance/deer-flow/pull/9685
+[#9687]: https://github.com/bytedance/deer-flow/pull/9687
+[#9692]: https://github.com/bytedance/deer-flow/pull/9692
+[#9693]: https://github.com/bytedance/deer-flow/pull/9693
+[#9701]: https://github.com/bytedance/deer-flow/pull/9701
+[#9704]: https://github.com/bytedance/deer-flow/pull/9704
+[#9705]: https://github.com/bytedance/deer-flow/pull/9705
+[#9714]: https://github.com/bytedance/deer-flow/pull/9714
+[#9717]: https://github.com/bytedance/deer-flow/pull/9717
+[#9722]: https://github.com/bytedance/deer-flow/pull/9722
+[#9723]: https://github.com/bytedance/deer-flow/pull/9723
+[#9724]: https://github.com/bytedance/deer-flow/pull/9724
+[#9726]: https://github.com/bytedance/deer-flow/pull/9726
+[#9727]: https://github.com/bytedance/deer-flow/pull/9727
+[#9731]: https://github.com/bytedance/deer-flow/pull/9731
+[#9735]: https://github.com/bytedance/deer-flow/pull/9735
+[#9737]: https://github.com/bytedance/deer-flow/pull/9737
+[#9740]: https://github.com/bytedance/deer-flow/pull/9740
+[#9741]: https://github.com/bytedance/deer-flow/pull/9741
+[#9743]: https://github.com/bytedance/deer-flow/pull/9743
+[#9749]: https://github.com/bytedance/deer-flow/pull/9749
+[#9759]: https://github.com/bytedance/deer-flow/pull/9759
+[#9761]: https://github.com/bytedance/deer-flow/pull/9761
+[#9766]: https://github.com/bytedance/deer-flow/pull/9766
+[#9768]: https://github.com/bytedance/deer-flow/pull/9768
+[#9769]: https://github.com/bytedance/deer-flow/pull/9769
+[#9772]: https://github.com/bytedance/deer-flow/pull/9772
+[#9775]: https://github.com/bytedance/deer-flow/pull/9775
+[#9776]: https://github.com/bytedance/deer-flow/pull/9776
+[#9777]: https://github.com/bytedance/deer-flow/pull/9777
+[#9781]: https://github.com/bytedance/deer-flow/pull/9781
+[#9782]: https://github.com/bytedance/deer-flow/pull/9782
+[#9783]: https://github.com/bytedance/deer-flow/pull/9783
+[#9784]: https://github.com/bytedance/deer-flow/pull/9784
+[#9787]: https://github.com/bytedance/deer-flow/pull/9787
+[#9790]: https://github.com/bytedance/deer-flow/pull/9790
+[#9791]: https://github.com/bytedance/deer-flow/pull/9791
+[#9794]: https://github.com/bytedance/deer-flow/pull/9794
+[#9801]: https://github.com/bytedance/deer-flow/pull/9801
+[#9802]: https://github.com/bytedance/deer-flow/pull/9802
+[#9804]: https://github.com/bytedance/deer-flow/pull/9804
+[#9813]: https://github.com/bytedance/deer-flow/pull/9813
+[#9814]: https://github.com/bytedance/deer-flow/pull/9814
+[#9816]: https://github.com/bytedance/deer-flow/pull/9816
+[#9822]: https://github.com/bytedance/deer-flow/pull/9822
+[#9824]: https://github.com/bytedance/deer-flow/pull/9824
+[#9825]: https://github.com/bytedance/deer-flow/pull/9825
+[#9826]: https://github.com/bytedance/deer-flow/pull/9826
+[#9827]: https://github.com/bytedance/deer-flow/pull/9827
+[#9832]: https://github.com/bytedance/deer-flow/pull/9832
+[#9833]: https://github.com/bytedance/deer-flow/pull/9833
+[#9834]: https://github.com/bytedance/deer-flow/pull/9834
+[#9847]: https://github.com/bytedance/deer-flow/pull/9847
+[#9848]: https://github.com/bytedance/deer-flow/pull/9848
+[#9852]: https://github.com/bytedance/deer-flow/pull/9852
+[#9858]: https://github.com/bytedance/deer-flow/pull/9858
+[#9860]: https://github.com/bytedance/deer-flow/pull/9860
+[#9861]: https://github.com/bytedance/deer-flow/pull/9861
+[#9865]: https://github.com/bytedance/deer-flow/pull/9865
+[#9866]: https://github.com/bytedance/deer-flow/pull/9866
+[#9871]: https://github.com/bytedance/deer-flow/pull/9871
+[#9872]: https://github.com/bytedance/deer-flow/pull/9872
+[#9873]: https://github.com/bytedance/deer-flow/pull/9873
+[#9877]: https://github.com/bytedance/deer-flow/pull/9877
+[#9883]: https://github.com/bytedance/deer-flow/pull/9883
+[#9884]: https://github.com/bytedance/deer-flow/pull/9884
+[#9886]: https://github.com/bytedance/deer-flow/pull/9886
+[#9889]: https://github.com/bytedance/deer-flow/pull/9889
+[#9895]: https://github.com/bytedance/deer-flow/pull/9895
+[#9899]: https://github.com/bytedance/deer-flow/pull/9899
+[#9903]: https://github.com/bytedance/deer-flow/pull/9903
+[#9905]: https://github.com/bytedance/deer-flow/pull/9905
+[#9906]: https://github.com/bytedance/deer-flow/pull/9906
+[#9917]: https://github.com/bytedance/deer-flow/pull/9917
+[#9926]: https://github.com/bytedance/deer-flow/pull/9926
+[#9930]: https://github.com/bytedance/deer-flow/pull/9930
+[#9932]: https://github.com/bytedance/deer-flow/pull/9932
+[#9936]: https://github.com/bytedance/deer-flow/pull/9936
+[#9938]: https://github.com/bytedance/deer-flow/pull/9938
+[#9941]: https://github.com/bytedance/deer-flow/pull/9941
+[#9948]: https://github.com/bytedance/deer-flow/pull/9948
+[#9949]: https://github.com/bytedance/deer-flow/pull/9949
+[#9961]: https://github.com/bytedance/deer-flow/pull/9961
+[#9964]: https://github.com/bytedance/deer-flow/pull/9964
+[#9967]: https://github.com/bytedance/deer-flow/pull/9967
+[#9970]: https://github.com/bytedance/deer-flow/pull/9970
+[#9971]: https://github.com/bytedance/deer-flow/pull/9971
+[#9976]: https://github.com/bytedance/deer-flow/pull/9976
+[#9981]: https://github.com/bytedance/deer-flow/pull/9981
+[#9987]: https://github.com/bytedance/deer-flow/pull/9987
+[#9989]: https://github.com/bytedance/deer-flow/pull/9989
+[#9992]: https://github.com/bytedance/deer-flow/pull/9992
+[#9995]: https://github.com/bytedance/deer-flow/pull/9995
+[#9998]: https://github.com/bytedance/deer-flow/pull/9998
+[#10005]: https://github.com/bytedance/deer-flow/pull/10005
+[#10021]: https://github.com/bytedance/deer-flow/pull/10021
+[#10024]: https://github.com/bytedance/deer-flow/pull/10024
+[#10025]: https://github.com/bytedance/deer-flow/pull/10025
+[#10026]: https://github.com/bytedance/deer-flow/pull/10026
+[#10032]: https://github.com/bytedance/deer-flow/pull/10032
+[#10034]: https://github.com/bytedance/deer-flow/pull/10034
+[#10044]: https://github.com/bytedance/deer-flow/pull/10044
+[#10047]: https://github.com/bytedance/deer-flow/pull/10047
+[#10048]: https://github.com/bytedance/deer-flow/pull/10048
+[#10050]: https://github.com/bytedance/deer-flow/pull/10050
+[#10051]: https://github.com/bytedance/deer-flow/pull/10051
+[#10070]: https://github.com/bytedance/deer-flow/pull/10070
+[#10113]: https://github.com/bytedance/deer-flow/pull/10113
+[#10114]: https://github.com/bytedance/deer-flow/pull/10114
+[#10134]: https://github.com/bytedance/deer-flow/pull/10134
