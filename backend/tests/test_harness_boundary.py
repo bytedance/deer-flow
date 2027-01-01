@@ -635,6 +635,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self.visit(node.annotation)
         if node.value is None:
+            if not isinstance(node.target, ast.Name):
+                self.visit(node.target)
             return
         self.visit(node.value)
         if isinstance(node.target, ast.Name):
@@ -684,7 +686,9 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         frame = self._scopes[-1]
         before = frame.snapshot()
         for _ in range(2):
-            if target is not None:
+            if target is None:
+                self.visit(header_expr)
+            else:
                 for name in _bound_target_names(target):
                     self._bind_non_module(name)
                 if not isinstance(target, ast.Name):
@@ -749,12 +753,23 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         all_exits.append(else_snap)
         if not (_always_terminates(node.body) or _always_terminates(node.orelse)):
             live_exits.append(else_snap)
+        normal_state = self._merge_frame_states(live_exits) if live_exits else before
         if node.finalbody:
+            # Scan cleanup against exceptional/terminating exits too, then
+            # propagate only normally continuing bindings past the try block.
             frame.restore(self._merge_frame_states([handler_entry, *all_exits]))
             for stmt in node.finalbody:
                 self.visit(stmt)
+            if live_exits:
+                frame.restore(normal_state)
+                deferred_before = len(frame.deferred)
+                for stmt in node.finalbody:
+                    self.visit(stmt)
+                del frame.deferred[deferred_before:]
+            else:
+                frame.restore(before)
         else:
-            frame.restore(self._merge_frame_states(live_exits) if live_exits else before)
+            frame.restore(normal_state)
 
     def visit_Try(self, node: ast.Try) -> None:
         self._visit_try(node)
@@ -770,6 +785,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         exhaustive = False
         for case in node.cases:
             frame.restore(before)
+            self.visit(case.pattern)
             for name in _pattern_bound_names(case.pattern):
                 self._bind_non_module(name)
             if case.guard is not None:
@@ -787,6 +803,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
+        for type_param in getattr(node, "type_params", ()):
+            self.visit(type_param)
         for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
             self.visit(default)
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg):
@@ -806,6 +824,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
+        for type_param in getattr(node, "type_params", ()):
+            self.visit(type_param)
         for base in node.bases:
             self.visit(base)
         for keyword in node.keywords:
@@ -964,6 +984,41 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
     assert _private_framework_imports(optional_pkg) == {
         "langchain_optional.chat_models._helper": 4,
         "langchain_optional.chat_models._sub_helper": 5,
+    }
+
+    try_finally_rebind = tmp_path / "try_finally_rebind.py"
+    try_finally_rebind.write_text(
+        "import langgraph_sdk as client\ntry:\n    client = client.get_client()\nfinally:\n    pass\nclient._transport\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(try_finally_rebind) == {}
+
+    try_finally_cleanup = tmp_path / "try_finally_cleanup.py"
+    try_finally_cleanup.write_text(
+        "import langgraph_sdk as client\ndef run():\n    try:\n        return 1\n    finally:\n        client._async\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(try_finally_cleanup) == {"langgraph_sdk._async": 6}
+
+    match_pattern = tmp_path / "match_pattern.py"
+    match_pattern.write_text(
+        "import langchain_openai.chat_models.base as base\n"
+        "import langgraph_sdk as sdk\n"
+        "def check(value):\n"
+        "    match value:\n"
+        "        case base._create_usage_metadata:\n"
+        "            return 1\n"
+        "        case sdk._async():\n"
+        "            return 2\n"
+        "def capture(value):\n"
+        "    match value:\n"
+        "        case sdk if sdk._ok:\n"
+        "            return 3\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(match_pattern) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 5,
+        "langgraph_sdk._async": 7,
     }
 
 
