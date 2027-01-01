@@ -12,8 +12,6 @@ cleanup does not depend on the cancelling event loop running a done callback.
 Cleanup can also await lock release without occupying a worker.
 """
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import os

@@ -1231,6 +1231,10 @@ def _normalize_host_option_value_for_view(value: Any) -> Any:
     if value is None or type(value) in (bool, int, float, str, bytes):
         return value
     if isinstance(value, enum.Enum) and type(value.value) in (type(None), bool, int, float, str, bytes):
+        try:
+            hash(value)
+        except TypeError:
+            return value.value
         return value
     if isinstance(value, SecretStr):
         raw = value.get_secret_value()

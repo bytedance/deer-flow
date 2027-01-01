@@ -234,6 +234,18 @@ hints = typing.get_type_hints(SandboxProvider.sync_agent_skills)
 assert hints["projection"] is SkillProjectionPathsProtocol
 async_hints = typing.get_type_hints(SandboxProvider.sync_agent_skills_async)
 assert async_hints["projection"] is SkillProjectionPathsProtocol
+for target in (
+    AcquireSerializer.has_pending,
+    AcquireSerializer.hold,
+    AcquireSerializer.try_hold,
+    AcquireSerializer.hold_async,
+    AcquireSerializer.hold_async_without_worker,
+    AcquireSerializer.run_on_executor,
+    WarmPoolLifecycleMixin,
+    WarmPoolLifecycleMixin._destroy_warm_entry,
+):
+    resolved_hints = typing.get_type_hints(target)
+    assert resolved_hints, f"expected non-empty type hints for {target}"
 
 provider = _StandaloneProvider()
 try:
@@ -1111,6 +1123,42 @@ def test_config_view_available_during_direct_and_prebound_cold_start_constructio
             get_sandbox_provider()
         assert get_active_sandbox_binding() is None
         assert get_active_provider_config_view() is None
+
+        # 6. Unhashable scalar Enum (e.g. case-insensitive StrEnum overriding __eq__):
+        #    host normalizes to underlying immutable str on both direct and pre-bound cold starts,
+        #    while standalone SandboxProviderConfigView still rejects it strictly.
+        import enum
+
+        class _CaseInsensitiveRegion(enum.StrEnum):
+            REGION_A = "region-a"
+
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, str) and self.value.lower() == other.lower()
+
+        with pytest.raises(TypeError, match=r"options\.region"):
+            SandboxProviderConfigView(provider_id="x", factory_path=factory_path, options={"region": _CaseInsensitiveRegion.REGION_A})
+
+        unhashable_sandbox_cfg = SandboxConfig(use=factory_path, options={"region": _CaseInsensitiveRegion.REGION_A})
+        unhashable_app_cfg = AppConfig(sandbox=unhashable_sandbox_cfg)
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_app_config", lambda: unhashable_app_cfg)
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.resolve_class", lambda path, base: _RegionExternalProvider)
+
+        # Direct unbound cold start succeeds and exposes exact str "region-a".
+        reset_sandbox_provider()
+        direct_unhashable = get_sandbox_provider()
+        assert isinstance(direct_unhashable, _RegionExternalProvider)
+        assert direct_unhashable.region == "region-a"
+        assert direct_unhashable.seen_view is not None
+        assert type(direct_unhashable.seen_view.options["region"]) is str
+
+        # Pre-bound cold start also succeeds and exposes exact str "region-a".
+        reset_sandbox_provider()
+        bind_sandbox_config(unhashable_sandbox_cfg)
+        prebound_unhashable = get_sandbox_provider()
+        assert isinstance(prebound_unhashable, _RegionExternalProvider)
+        assert prebound_unhashable.region == "region-a"
+        assert prebound_unhashable.seen_view is not None
+        assert type(prebound_unhashable.seen_view.options["region"]) is str
     finally:
         reset_sandbox_provider()
 
