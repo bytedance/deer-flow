@@ -14,6 +14,7 @@ from app.gateway.deps import (
     get_subagent_batch_repo,
     get_subagent_batch_service,
 )
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import ThreadId
 
 router = APIRouter(prefix="/api/threads/{thread_id}/subagent-batches", tags=["subagent-batches"])
@@ -125,6 +126,17 @@ async def retry_batch_item(thread_id: ThreadId, batch_id: str, item_id: str, req
     if item is None:
         raise HTTPException(status_code=409, detail="Only failed items of a batch that is not cancelled can be retried")
     return item
+
+
+@router.post("/{batch_id}/items/{item_id}/resume-dependents")
+@require_permission("threads", "write", owner_check=True)
+async def resume_batch_dependents(thread_id: ThreadId, batch_id: str, item_id: str, request: Request) -> dict[str, int]:
+    """Requeue ready direct dependents that were blocked before their first lease."""
+    repo, user_id, _batch = await _owned_batch(request, thread_id, batch_id)
+    count = await await_drained(repo.resume_dependents(batch_id, item_id, user_id=user_id, thread_id=thread_id))
+    if count is None:
+        raise HTTPException(status_code=409, detail="This batch or prerequisite cannot resume dependents")
+    return {"resumed": count}
 
 
 @router.get("/{batch_id}/results.jsonl")

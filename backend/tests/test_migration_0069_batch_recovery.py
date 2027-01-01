@@ -16,7 +16,8 @@ from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.model import UserGroupRow, UserRow
 
-HEAD = "0072_scheduled_cron_cursor"
+HEAD = "0073_batch_dependency_state"
+SCHEDULED_CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
 GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
@@ -52,6 +53,7 @@ async def assert_sharing_preserved(conn):
     # Check before bootstrap can recreate empty tables and advance the version.
     assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
     await assert_claim_order_index(conn, True)
+    assert (await conn.execute(sa.text("SELECT dependency_state FROM subagent_batch_items"))).scalar_one() is None
     assert (await conn.execute(sa.text("SELECT user_id, provider, group_name FROM user_groups"))).one() == ("u", "oidc", "team")
     assert (await conn.execute(sa.text("SELECT agent_id, provider, group_name, agent_name FROM agent_shares"))).one() == ("a", "oidc", "team", "helper")
 
@@ -78,6 +80,15 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
             await assert_claim_order_index(conn, True)
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [SCHEDULED_CRON_CURSOR_REVISION]
+            columns = await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("subagent_batch_items")})
+            assert "dependency_state" not in columns
+            assert {"attempt_id", "dispatch_started_at"} <= columns
+            assert {"user_groups", "agent_shares"} <= set(await conn.run_sync(lambda sync: sa.inspect(sync).get_table_names()))
+            await assert_claim_order_index(conn, True)
+            assert "cron_cursor_local" in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("scheduled_tasks")})
         await asyncio.to_thread(command.downgrade, cfg, UPSTREAM_HEAD)
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [UPSTREAM_HEAD]
@@ -169,6 +180,7 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
             await assert_upstream_data(conn, expected_provider, expected_coordination)
             assert (await conn.execute(sa.text("SELECT recovery_policy FROM subagent_batches"))).scalar_one() is None
             assert tuple((await conn.execute(sa.text("SELECT status,result,attempt_id,dispatch_started_at FROM subagent_batch_items"))).one()) == ("succeeded", "old report", None, None)
+            assert (await conn.execute(sa.text("SELECT dependency_state FROM subagent_batch_items"))).scalar_one() is None
             expected_generation = 7 if previous in RETRY_GENERATION_REVISIONS else None
             assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == expected_generation
         async with engine.begin() as conn:
