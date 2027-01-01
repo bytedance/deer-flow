@@ -334,6 +334,47 @@ class TestSymlinkEscapes:
         assert "/mnt/data/nested/linked-dir/" in entries
         assert "/mnt/data/dir-link" not in entries
 
+    def test_list_dir_skips_cyclic_symlinks_inside_mount(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        (mount_dir / "visible.txt").write_text("hello", encoding="utf-8")
+        _symlink_to(mount_dir / "loop_b", mount_dir / "loop_a")
+        _symlink_to(mount_dir / "loop_a", mount_dir / "loop_b")
+        _symlink_to(mount_dir / "self_loop", mount_dir / "self_loop")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        assert sandbox.list_dir("/mnt/data", max_depth=2) == ["/mnt/data/visible.txt"]
+
+    def test_symlink_loop_root_raises_eloop_without_leaking_host_path(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        _symlink_to(mount_dir / "loop_b", mount_dir / "loop_a")
+        _symlink_to(mount_dir / "loop_a", mount_dir / "loop_b")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        for operation in (
+            lambda: sandbox.list_dir("/mnt/data/loop_a"),
+            lambda: sandbox.glob("/mnt/data/loop_a", "*"),
+            lambda: sandbox.grep("/mnt/data/loop_a", "hello"),
+        ):
+            with pytest.raises(OSError) as exc_info:
+                operation()
+            assert exc_info.value.errno == errno.ELOOP
+            assert exc_info.value.filename == "/mnt/data/loop_a"
+            assert str(mount_dir) not in str(exc_info.value)
+
     def test_list_dir_raises_when_path_is_missing(self, tmp_path):
         mount_dir = tmp_path / "mount"
         mount_dir.mkdir()

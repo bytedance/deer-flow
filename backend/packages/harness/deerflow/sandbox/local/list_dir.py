@@ -1,3 +1,5 @@
+import errno
+import os
 from pathlib import Path
 
 from deerflow.sandbox.search import ignore_rules_for
@@ -25,7 +27,10 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
             permissions. Callers must not treat this as an empty listing.
     """
     result: list[str] = []
-    root_path = Path(path).resolve()
+    try:
+        root_path = Path(path).resolve()
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path) from exc
     rules = ignore_rules_for(root_path, user_data=user_data)
 
     if not root_path.is_dir():
@@ -52,13 +57,16 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
                     item_resolved = item.resolve()
                     if not _is_within_root(item_resolved):
                         continue
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
                 post_fix = "/" if item_resolved.is_dir() else ""
                 result.append(str(item_resolved) + post_fix)
                 continue
 
-            item_resolved = item.resolve()
+            try:
+                item_resolved = item.resolve()
+            except (OSError, RuntimeError):
+                continue
             if not _is_within_root(item_resolved):
                 continue
 

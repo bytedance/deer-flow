@@ -314,7 +314,10 @@ def find_glob_matches(
 ) -> tuple[list[str], bool]:
     matches: list[str] = []
     truncated = False
-    root = root.resolve()
+    try:
+        root = root.resolve()
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(root)) from exc
 
     if not root.exists():
         raise FileNotFoundError(root)
@@ -547,7 +550,10 @@ def find_grep_matches(
     """
     matches: list[GrepMatch] = []
     truncated = False
-    root = root.resolve()
+    try:
+        root = root.resolve()
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(root)) from exc
 
     if not root.exists():
         raise FileNotFoundError(root)
