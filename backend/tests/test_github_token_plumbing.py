@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from langgraph_sdk.errors import ConflictError
 
+from app.channels.gateway_client import GatewayConflictError
 from app.channels.manager import ChannelManager
 from app.channels.message_bus import InboundMessage, InboundMessageType, MessageBus
 from app.channels.store import JsonChannelStore
@@ -23,17 +23,6 @@ def _new_aio_sandbox():
 
     with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
         return AioSandbox("test", "https://sandbox.example")
-
-
-def _make_conflict_error(detail: str = "thread_id already exists") -> ConflictError:
-    """Mint a ConflictError that matches what langgraph_sdk would raise on a
-    409 from ``POST /threads``. Constructing the SDK error directly requires
-    an httpx.Response with an attached Request, so this helper hides the
-    boilerplate.
-    """
-    req = httpx.Request("POST", "http://gateway/api/threads")
-    resp = httpx.Response(409, json={"detail": detail}, request=req)
-    return ConflictError(detail, response=resp, body={"detail": detail})
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +518,7 @@ async def test_create_thread_without_preferred_id_omits_thread_id_kwarg() -> Non
 @pytest.mark.asyncio
 async def test_create_thread_handles_race_on_preferred_id() -> None:
     """Two concurrent deliveries for the same (repo, number) collide on the
-    deterministic thread id. The losing writer hits a 409 ConflictError
+    deterministic thread id. The losing writer hits a 409 GatewayConflictError
     from the underlying thread_store; we verify the thread actually exists
     and reuse the deterministic id rather than dropping the run.
     """
@@ -540,7 +529,7 @@ async def test_create_thread_handles_race_on_preferred_id() -> None:
         class threads:
             @staticmethod
             async def create(**kwargs):
-                raise _make_conflict_error()
+                raise GatewayConflictError(httpx.Response(409, json={"detail": "thread_id already exists"}))
 
             @staticmethod
             async def get(thread_id, **kwargs):
@@ -566,13 +555,13 @@ async def test_create_thread_non_conflict_failure_propagates_and_does_not_poison
     """Regression pin for willem-bd #1 on PR #3754.
 
     A transient DB/network failure on threads.create (anything other than a
-    409 ConflictError) must propagate cleanly. Previously this branch
+    409 GatewayConflictError) must propagate cleanly. Previously this branch
     swallowed bare Exception and wrote ``preferred_thread_id`` into the
     store, mapping every subsequent webhook for the same (repo, PR) to a
     thread that never existed — runs.create then 404'd forever with no
     retry path.
 
-    The narrow ``except ConflictError`` lets non-conflict failures surface
+    The narrow ``except GatewayConflictError`` lets non-conflict failures surface
     so the caller fails the delivery cleanly and the store stays clean.
     """
     manager = _new_manager()
@@ -582,7 +571,7 @@ async def test_create_thread_non_conflict_failure_propagates_and_does_not_poison
         class threads:
             @staticmethod
             async def create(**kwargs):
-                # Anything that is NOT ConflictError: connection error, 500
+                # Anything that is NOT GatewayConflictError: connection error, 500
                 # from the underlying store, JSON decode error, etc.
                 raise RuntimeError("HTTP 500: Failed to create thread")
 
@@ -606,7 +595,7 @@ async def test_create_thread_non_conflict_failure_propagates_and_does_not_poison
 
 @pytest.mark.asyncio
 async def test_create_thread_conflict_with_get_failure_propagates_and_does_not_poison_store() -> None:
-    """If ConflictError fires but the follow-up threads.get also fails, the
+    """If GatewayConflictError fires but the follow-up threads.get also fails, the
     store underneath is in an inconsistent state. Surfacing the failure is
     better than caching a mapping to a thread that may not exist — every
     future delivery on this issue/PR would 404 forever.
@@ -618,7 +607,7 @@ async def test_create_thread_conflict_with_get_failure_propagates_and_does_not_p
         class threads:
             @staticmethod
             async def create(**kwargs):
-                raise _make_conflict_error()
+                raise GatewayConflictError(httpx.Response(409, json={"detail": "thread_id already exists"}))
 
             @staticmethod
             async def get(thread_id, **kwargs):

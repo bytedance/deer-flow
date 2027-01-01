@@ -58,6 +58,7 @@ from mcp import ClientSession
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
+from deerflow.mcp.oauth import DiscoveryOAuthStates
 from deerflow.mcp_scope import mcp_scope_belongs_to_thread
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,7 @@ class MCPSessionPool:
     SESSION_CLOSE_TIMEOUT = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS  # disconnect + synchronous foreign-loop close bound
 
     def __init__(self) -> None:
+        self.discovery_oauth = DiscoveryOAuthStates()
         # Each entry: (session, owning_loop, owner_task, close_event).
         self._entries: OrderedDict[
             tuple[str, str, asyncio.AbstractEventLoop, MCPPoolDomain],
@@ -487,7 +489,7 @@ class MCPSessionPool:
         expected_binding: ServerBinding,
     ) -> None:
         """Own one MCP session and fence promotion against binding replacement."""
-        from langchain_mcp_adapters.sessions import create_session
+        from deerflow.mcp.session import create_session
 
         cm = create_session(connection)
         try:
