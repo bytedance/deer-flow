@@ -18,6 +18,7 @@ import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -286,6 +287,13 @@ class ExtensionManager:
                         ["uv", "remove", "--project", str(self.backend_dir), "--group", "extensions", "--frozen", "--", stale_source],
                         self.backend_dir,
                     )
+                    # uv add merges its requirement into these, which keeps the
+                    # extras. One command for both would loosen the new pin.
+                    if extras := _extras_without_version(stale_source, specs_before):
+                        _run_uv(
+                            ["uv", "add", "--project", str(self.backend_dir), "--group", "extensions", "--frozen", "--", *extras],
+                            self.backend_dir,
+                        )
                 _run_uv(
                     [
                         "uv",
@@ -846,13 +854,32 @@ def _overriding_source(distribution: str, pyproject: Path) -> str | None:
     return None
 
 
+def _extras_without_version(distribution: str, specs: tuple[str, ...]) -> list[str]:
+    """Return the requirements of *distribution* that select extras, without version and URL."""
+    kept = []
+    for spec in specs:
+        if _distribution_name_from_spec(spec) != _normalize_distribution(distribution):
+            continue
+        requirement = Requirement(spec)
+        if requirement.extras:
+            marker = f"; {requirement.marker}" if requirement.marker else ""
+            kept.append(f"{requirement.name}[{','.join(sorted(requirement.extras))}]{marker}")
+    return kept
+
+
 def _member_inheriting_source(distribution: str, backend_dir: Path) -> str | None:
     """Return a workspace member that depends on *distribution* through the root source entry.
 
     ``uv remove`` drops that entry without a look at the members.
     """
     root = backend_dir.resolve()
+    with (root / "pyproject.toml").open("rb") as stream:
+        excluded = tomllib.load(stream).get("tool", {}).get("uv", {}).get("workspace", {}).get("exclude", [])
     for member in sorted(_workspace_member_dirs(root) - {root}):
+        name = member.relative_to(root, walk_up=True).as_posix()
+        # Like uv, match the text of the path: "x/**" does not exclude "x".
+        if any(fnmatchcase(name, pattern) for pattern in excluded):
+            continue
         pyproject = member / "pyproject.toml"
         if not pyproject.is_file() or distribution in map(_normalize_distribution, _uv_sources(pyproject)):
             continue
@@ -866,7 +893,7 @@ def _member_inheriting_source(distribution: str, backend_dir: Path) -> str | Non
             document.get("tool", {}).get("uv", {}).get("dev-dependencies", []),
         ]
         if any(isinstance(spec, str) and _distribution_name_from_spec(spec) == distribution for specs in declared for spec in specs):
-            return member.relative_to(root).as_posix()
+            return name
     return None
 
 
