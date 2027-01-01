@@ -1438,6 +1438,15 @@ def test_chat_completions_converts_human_input_image_blocks_for_request_view(sup
         pytest.param("data:image/png;base64,iVBOR\nw0KGgo=", "[Resource (image/png)]", id="newline-in-image-data-uri"),
         pytest.param("data:image/png;base64,   ", "[Resource (image/png)]", id="whitespace-image-data-uri"),
         pytest.param("data:image/png;base64,iVBORw0KGgo=\n", "[Resource (image/png)]", id="trailing-newline-image-data-uri"),
+        pytest.param("data:image/png;base64,iVBORw0KGgo", "[Resource (image/png)]", id="truncated-base64-data-uri"),
+        pytest.param("data:image/png;base64,not!valid@b64=", "[Resource (image/png)]", id="invalid-base64-chars"),
+        pytest.param("data:image/png;base64,====", "[Resource (image/png)]", id="padding-only-base64"),
+        pytest.param("https://", "[Resource (image/png) available at https://]", id="hostless-https"),
+        pytest.param("http://", "[Resource (image/png) available at http://]", id="hostless-http"),
+        pytest.param("https://example.com:bad/a.png", "[Resource (image/png) available at https://example.com:bad/a.png]", id="invalid-port-https"),
+        pytest.param("https:// /a.png", "[Resource (image/png) available at https:// /a.png]", id="whitespace-hostname"),
+        pytest.param("https://example.com/a\nb.png", "[Resource (image/png) available at https://example.com/a\nb.png]", id="newline-in-https-url"),
+        pytest.param(" https://example.com/a.png", "[Resource (image/png) available at  https://example.com/a.png]", id="leading-space-https-url"),
     ],
 )
 def test_input_image_non_fetchable_url_downgrades_to_placeholder(kind, url, expected):
@@ -1533,6 +1542,18 @@ def test_captioned_image_neutralizes_injection_tags_on_direct_messages():
             id="file-data-whitespace",
         ),
         pytest.param(
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0", "filename": "report.pdf"},
+            {"type": "text", "text": "[Resource: report.pdf (unknown type)]"},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0", "filename": "report.pdf"},
+            id="file-data-truncated-base64",
+        ),
+        pytest.param(
+            {"type": "input_file", "file_url": "https://", "filename": "hostless.pdf"},
+            {"type": "text", "text": "[Resource: hostless.pdf (unknown type) available at https://]"},
+            {"type": "text", "text": "[Resource: hostless.pdf (unknown type) available at https://]"},
+            id="hostless-file-url",
+        ),
+        pytest.param(
             {"type": "input_file", "file_url": None, "file_id": "file-pdf-2", "filename": "report.pdf"},
             {"type": "file", "file": {"file_id": "file-pdf-2"}},
             {"type": "input_file", "file_id": "file-pdf-2", "filename": "report.pdf"},
@@ -1603,6 +1624,8 @@ def test_cross_provider_anthropic_and_gemini_accept_snapshot_responses_blocks():
                 content=[
                     {"type": "input_text", "text": "Review attachments"},
                     {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+                    {"type": "input_image", "image_url": "HTTPS://example.com/upper.png"},
+                    {"type": "input_image", "image_url": "https://example.com/a\nb.png"},
                     {"type": "input_image", "file_id": "file-img-1"},
                     {"type": "input_file", "file_id": "file-pdf-1", "filename": "report.pdf"},
                 ]
@@ -1617,13 +1640,87 @@ def test_cross_provider_anthropic_and_gemini_accept_snapshot_responses_blocks():
     _, anthropic_formatted = _format_messages(anthropic_prepared.messages)
     anthropic_types = [part["type"] for part in anthropic_formatted[0]["content"]]
     assert "image" in anthropic_types
+    assert {"type": "image", "source": {"type": "url", "url": "https://example.com/upper.png"}} in anthropic_formatted[0]["content"]
     assert "input_image" not in anthropic_types and "input_file" not in anthropic_types
 
     gemini_model = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key="synthetic-test-key")
     gemini_prepared = _run_sync(middleware, _model_request([snapshot_msg], model=gemini_model))
     _, gemini_history = _parse_chat_history(gemini_prepared.messages)
     assert any(getattr(part, "inline_data", None) is not None for part in gemini_history[0].parts)
+    assert any("HTTPS://example.com/upper.png" in (getattr(part, "text", None) or "") for part in gemini_history[0].parts)
     assert any("report.pdf" in (getattr(part, "text", None) or "") for part in gemini_history[0].parts)
+
+
+async def test_gemini_agenerate_downgrades_remote_and_malformed_snapshot_input_images_without_blocking(monkeypatch):
+    """Remote HTTPS and malformed ``input_image`` blocks in a parent snapshot
+    must downgrade to placeholders before reaching ``GeminiChatModel._agenerate``
+    so the Gemini serializer never runs a synchronous ``requests.get`` on the
+    event loop or raises on truncated base64 / hostless URLs."""
+    from types import SimpleNamespace
+
+    import requests
+    from google.genai import types as genai_types
+
+    from deerflow.models.gemini import GeminiChatModel
+    from deerflow.subagents.context_snapshot import ParentContextSnapshot
+
+    def fail_sync_http(*args, **kwargs):
+        pytest.fail(f"Unexpected synchronous HTTP call during async Gemini request: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(requests, "get", fail_sync_http)
+    monkeypatch.setattr(requests.Session, "request", fail_sync_http)
+
+    parent_state = {
+        "messages": [
+            HumanMessage(
+                content=[
+                    {"type": "input_text", "text": "Inspect these images"},
+                    {"type": "input_image", "image_url": "https://example.com/slow-chart.png"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo"},
+                    {"type": "input_image", "image_url": "https://"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+                ]
+            )
+        ]
+    }
+    snapshot_msg = ParentContextSnapshot.from_state(parent_state).to_message()
+    original_content = list(snapshot_msg.content)
+
+    gemini_model = GeminiChatModel(model="gemini-2.5-flash", google_api_key="synthetic-test-key")
+    captured_contents: list = []
+
+    async def fake_generate_content(*, model, contents, config):
+        captured_contents.append(contents)
+        return genai_types.GenerateContentResponse(
+            candidates=[
+                genai_types.Candidate(
+                    content=genai_types.Content(role="model", parts=[genai_types.Part(text="Gemini answer")]),
+                    finish_reason=genai_types.FinishReason.STOP,
+                )
+            ]
+        )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content)))
+    object.__setattr__(gemini_model, "client", fake_client)
+
+    middleware = ModelContentCompatibilityMiddleware(supports_vision=True)
+    prepared = await _run_async(middleware, _model_request([snapshot_msg], model=gemini_model))
+    generation = await gemini_model._agenerate(prepared.messages)
+
+    assert generation.generations[0].message.content == "Gemini answer"
+    assert len(captured_contents) == 1
+    parts = captured_contents[0][0].parts
+    inline_blobs = [part.inline_data for part in parts if getattr(part, "inline_data", None) is not None]
+    texts = [part.text for part in parts if getattr(part, "text", None)]
+    assert len(inline_blobs) == 1
+    assert inline_blobs[0].mime_type == "image/png"
+    combined_text = "\n".join(texts)
+    assert "Inspect these images" in combined_text
+    assert "[Resource (unknown type) available at https://example.com/slow-chart.png]" in combined_text
+    assert "[Resource (unknown type)]" in combined_text
+    assert "[Resource (unknown type) available at https://]" in combined_text
+    assert snapshot_msg.content == original_content
+    assert await _run_async(middleware, prepared) is prepared
 
 
 @pytest.mark.parametrize("use_responses_api", [False, True], ids=["chat-completions", "responses"])

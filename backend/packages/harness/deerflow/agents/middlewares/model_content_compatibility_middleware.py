@@ -49,11 +49,14 @@ rewriting the *request view* at the model boundary:
   gets the move: with an unknown capability the images stay in the tool
   message, because a text-only model rejects an image in a user message.
 - for non-Responses API models, OpenAI Responses ``input_image`` blocks carry
-  the same image URL scheme gating as standard ``image`` blocks and are
-  rewritten to ``image_url`` blocks on user messages (and tool messages for
-  non-Chat-Completions providers) or to a text note when stored only as a
-  provider file ID or placed on an assistant message (which Chat Completions
-  and Anthropic reject for image inputs).
+  the same image URL scheme, hostname, and base64 payload validation as
+  standard ``image`` blocks and are rewritten to ``image_url`` blocks on user
+  messages (and tool messages for non-Chat-Completions providers), or to a
+  text note when stored only as a provider file ID or placed on an assistant
+  message (which Chat Completions and Anthropic reject for image inputs). For
+  native Gemini (``ChatGoogleGenerativeAI``), remote http(s) ``input_image``
+  URLs also downgrade to the resource placeholder so the adapter never runs a
+  synchronous ``requests.get`` on the event loop.
 - OpenAI Responses ``input_file`` blocks keep valid http(s) ``file_url`` and
   ``file_id``/``file_data`` payloads on Responses API requests; non-http or
   malformed ``file_url`` values downgrade to a text placeholder on every model.
@@ -125,6 +128,8 @@ application.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
@@ -138,6 +143,7 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai.chat_models.base import BaseChatOpenAI
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
@@ -156,11 +162,12 @@ _IMAGE_BLOCK_TYPES = frozenset({"image", "image_url", "input_image"})
 # (Responses API also allows ``"original"``, which Chat Completions rejects).
 _CHAT_COMPLETIONS_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
 # Base64 data URIs accepted by provider file/image adapters. Requiring a real
-# ``image/*`` MIME type and non-empty, whitespace/newline-free payload prevents
-# adapters like Anthropic's ``_format_image`` and Gemini's ``_bytes_from_b64``
-# from raising on malformed or line-wrapped ``data:`` URIs.
-_IMAGE_DATA_URI_RE = re.compile(r"^data:image/[^;,\s]+;base64,\S+\Z")
-_BASE64_DATA_URI_RE = re.compile(r"^data:[^/;\s]+/[^;,\s]+(?:;[^;,\s]+)*;base64,\S+\Z")
+# ``image/*`` MIME type and non-empty, whitespace/newline-free valid base64
+# payload prevents adapters like Anthropic's ``_format_image`` and Gemini's
+# ``_bytes_from_b64`` from raising on malformed, truncated, or line-wrapped
+# ``data:`` URIs.
+_IMAGE_DATA_URI_RE = re.compile(r"^data:image/[^;,\s]+;base64,(?P<data>\S+)\Z")
+_BASE64_DATA_URI_RE = re.compile(r"^data:[^/;\s]+/[^;,\s]+(?:;[^;,\s]+)*;base64,(?P<data>\S+)\Z")
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -180,10 +187,25 @@ def _neutralize(value: str | None) -> str | None:
 
 
 def _is_http_url(url: str) -> bool:
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
     try:
-        return urlparse(url).scheme.lower() in ("http", "https")
+        parsed = urlparse(url)
+        _ = parsed.port
     except ValueError:
         return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
+def _has_valid_base64_data_uri(value: str, pattern: re.Pattern[str]) -> bool:
+    match = pattern.match(value)
+    if match is None:
+        return False
+    try:
+        decoded = base64.b64decode(match.group("data"), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return bool(decoded)
 
 
 def _accepts_http_file_urls(model: Any) -> bool:
@@ -222,9 +244,11 @@ def _is_fetchable_image_url(url: str) -> bool:
         # persisted URL must not raise on every model call and re-brick
         # the thread this middleware exists to heal.
         return False
+    if scheme not in _FETCHABLE_IMAGE_SCHEMES:
+        return False
     if scheme == "data":
-        return bool(_IMAGE_DATA_URI_RE.match(url))
-    return scheme in _FETCHABLE_IMAGE_SCHEMES
+        return _has_valid_base64_data_uri(url, _IMAGE_DATA_URI_RE)
+    return _is_http_url(url)
 
 
 def _uses_openai_responses_api(model: Any, *, text_only_tools: bool) -> bool:
@@ -288,6 +312,13 @@ def _sanitize_block(
                     return block
                 if message_role == "assistant":
                     return {"type": "text", "text": _UNSENDABLE_ASSISTANT_IMAGE_TEXT}
+                if isinstance(model, ChatGoogleGenerativeAI) and isinstance(image_url, str) and _is_http_url(image_url):
+                    # ``langchain_google_genai`` resolves remote ``image_url``
+                    # values with synchronous ``requests.get`` (no timeout) on
+                    # the calling thread, including inside ``_agenerate``.
+                    # Downgrade remote ``input_image`` URLs to a text reference
+                    # so historical snapshot images cannot block the event loop.
+                    return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(_str_or_none(block.get("mime_type"))), url=_neutralize(model_visible_location(image_url)))}
                 image = _chat_completions_image(block)
                 if image is None:
                     return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
@@ -313,7 +344,7 @@ def _sanitize_block(
             if file_id:
                 return {"type": "file", "file": {"file_id": file_id}}
             safe_filename = _neutralize(filename)
-            if safe_filename and file_data and _BASE64_DATA_URI_RE.match(file_data):
+            if safe_filename and file_data and _has_valid_base64_data_uri(file_data, _BASE64_DATA_URI_RE):
                 return {"type": "file", "file": {"file_data": file_data, "filename": safe_filename}}
         return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type))}
     if block_type == "text-plain":
@@ -480,6 +511,9 @@ def _chat_completions_image(block: dict) -> dict | None:
         image_url = block.get("image_url")
         if not (isinstance(image_url, str) and image_url):
             return None
+        if image_url.lower().startswith(("http://", "https://")):
+            scheme, rest = image_url.split("://", 1)
+            image_url = f"{scheme.lower()}://{rest}"
         detail = block.get("detail")
         if isinstance(detail, str) and detail in _CHAT_COMPLETIONS_IMAGE_DETAILS:
             return {"type": "image_url", "image_url": {"url": image_url, "detail": detail}}
