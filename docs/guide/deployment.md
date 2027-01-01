@@ -569,12 +569,12 @@ To release a build by hand, package it with
 
 The default `make dev` topology uses DeerFlow's Gateway-embedded runtime and
 does not require LangGraph Studio. To inspect and test the registered lead-agent
-graph with the standalone development server, run the command from `backend/`
-so the CLI discovers `langgraph.json`:
+graph with the standalone development server, enable the `studio` extra and
+run the CLI from `backend/` so it discovers `langgraph.json`.
 
 ```bash
 cd backend
-uv run langgraph dev --allow-blocking
+uv run --extra studio langgraph dev --allow-blocking
 ```
 
 The command prints the local API and Studio UI URLs. This in-memory server is
@@ -589,9 +589,9 @@ assistants it creates, and normal assistant-version selection remains available.
 Before the locked local runtime loads its persisted development store, DeerFlow
 repairs legacy assistant rows and version history so historical client metadata
 cannot restore server privileges or be discarded by the runtime's startup
-cleanup. Keep the backend dependencies synchronized with `uv sync`; this
-compatibility path requires the declared LangGraph runtime versions and logs a
-warning if the persisted-store contract no longer matches its expectations.
+cleanup. Run `uv sync --extra studio` after dependency changes to keep the
+declared LangGraph runtime versions installed. DeerFlow logs a warning if the
+persisted-store contract no longer matches its expectations.
 The documented command uses LangGraph's file-based custom-app loader, which is
 also covered directly by DeerFlow's regression tests.
 

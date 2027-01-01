@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
+from typing import NamedTuple
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +15,35 @@ from deerflow.persistence.tool_approvals.model import ToolApprovalRow
 
 class ApprovalConflict(ValueError):
     pass
+
+
+class ApprovalIdentityMismatch(ApprovalConflict):
+    """The recorded answer belongs to another request or another tool call.
+
+    An answer is bound to the request and the tool call it was given for.
+    When the answer a row records is for a different call, it cannot
+    authorize this one, so the caller is told instead of running an
+    operation that nobody answered.
+    """
+
+
+class SettledApproval(NamedTuple):
+    """The outcome of a terminal write.
+
+    ``decision`` is the decision that is in effect afterwards.
+
+    ``settled_here`` reports that this call performed the transition to the
+    terminal state. A call that finds the approval already settled did not
+    settle it, so the operation it refers to may already have taken effect
+    and must not run again.
+
+    ``row`` is the row as it stands after the write, so the answer it records
+    can be recovered without reading it back.
+    """
+
+    decision: str
+    settled_here: bool
+    row: dict
 
 
 class ApprovalStore:
@@ -116,22 +146,91 @@ class ApprovalStore:
         if row is None or row["fingerprint"] != fingerprint or row["status"] not in ("decided", "consumed") or row["response"] != response:
             raise ApprovalConflict("Approval expired, was cancelled, or already has a different answer")
 
-    async def finish(self, request_id, *, scope, decision, response=None) -> None:
+    @staticmethod
+    def _terminal_values(row, *, decision, response, resolve=None):
+        """The terminal values for an observed row, or None when it is already terminal.
+
+        A recorded human answer is authoritative, so a decided row may only be
+        consumed with the answer that was recorded for it. A consumed row is
+        terminal: the same decision is idempotent, a different one is refused.
+
+        An audit row is different. It records an automatic outcome rather than
+        a human answer, so a replayed rejection may settle it with a different
+        decision, which is how the row stops carrying a usable thread grant.
+        The evidence that an earlier authorization happened is kept by adding
+        it to the recorded response, so a later read still sees it.
+        """
+        if resolve is not None:
+            decision = resolve(row, decision)
+        if row["kind"] == "audit":
+            values = {"status": "consumed", "decision": decision}
+            if response is not None:
+                # Evidence is added to the recorded response; a recorded answer
+                # is never replaced by it.
+                merged = {**(row["response"] or {}), **copy.deepcopy(response)}
+                values["response"] = merged
+            return values
+        if row["status"] == "consumed":
+            if row["decision"] != decision or (response is not None and row["response"] != response):
+                raise ApprovalConflict("Approval already settled with a different decision")
+            return None
+        if row["status"] == "decided":
+            recorded = (row["response"] or {}).get("responses") or []
+            options = {item.get("option_id") for item in recorded if isinstance(item, dict)}
+            if options and decision not in options:
+                raise ApprovalConflict("Approval already has a different answer")
+            if response is not None and row["response"] is not None and row["response"] != response:
+                raise ApprovalConflict("Approval already has a different answer")
+        values = {"status": "consumed", "decision": decision}
+        if response is not None:
+            values["response"] = copy.deepcopy(response)
+        return values
+
+    async def finish(self, request_id, *, scope, decision, response=None, resolve=None) -> SettledApproval:
+        """Compare-and-set the terminal state of an approval.
+
+        A pending request may be consumed, and a decided request may be
+        consumed with the answer that was recorded for it. A terminal write
+        never replaces a recorded answer with a different decision, and it
+        never changes an already-effective decision.
+
+        The result reports whether this call moved the approval into its
+        terminal state. A call that finds the approval already settled reports
+        ``settled_here`` as false, so the caller can tell a write it won from
+        a replay of a write that already happened. The operation a replay
+        refers to may already have taken effect, so it must not run again.
+
+        If supplied, resolve is a synchronous, side-effect-free decision
+        function evaluated against the same row used for each CAS attempt.
+        """
         if self.sf is None:
             async with self.lock:
                 row = self.rows.get(request_id)
                 if row is None or not self._matches(row, scope) or row["status"] not in ("pending", "decided", "consumed"):
                     raise ApprovalConflict("Approval is no longer active")
-                row.update(status="consumed", decision=decision, response=copy.deepcopy(response) if response is not None else row["response"])
-            return
-        values = {"status": "consumed", "decision": decision}
-        if response is not None:
-            values["response"] = copy.deepcopy(response)
-        async with self.sf() as session:
-            result = await session.execute(update(ToolApprovalRow).where(*self._scope(scope), ToolApprovalRow.request_id == request_id, ToolApprovalRow.status.in_(("pending", "decided", "consumed"))).values(**values))
-            await session.commit()
-            if result.rowcount != 1:
+                values = self._terminal_values(row, decision=decision, response=response, resolve=resolve)
+                if values is None:
+                    return SettledApproval(decision=row["decision"], settled_here=False, row=copy.deepcopy(row))
+                settled_here = row["status"] != "consumed"
+                row.update(**values)
+                return SettledApproval(decision=row["decision"], settled_here=settled_here, row=copy.deepcopy(row))
+        for _ in range(3):
+            row = await self.get(request_id, scope=scope)
+            if row is None or row["status"] not in ("pending", "decided", "consumed"):
                 raise ApprovalConflict("Approval is no longer active")
+            values = self._terminal_values(row, decision=decision, response=response, resolve=resolve)
+            if values is None:
+                return SettledApproval(decision=row["decision"], settled_here=False, row=row)
+            settled_here = row["status"] != "consumed"
+            # The status is part of the comparison, so a write that raced with
+            # a decision or another terminal write matches nothing and is
+            # re-evaluated against the state that actually landed.
+            async with self.sf() as session:
+                result = await session.execute(update(ToolApprovalRow).where(*self._scope(scope), ToolApprovalRow.request_id == request_id, ToolApprovalRow.status == row["status"]).values(**values))
+                await session.commit()
+                if result.rowcount == 1:
+                    return SettledApproval(decision=values["decision"], settled_here=settled_here, row={**row, **values})
+        raise ApprovalConflict("Approval was settled by another writer")
 
     async def cancel_run(self, run_id, *, scope):
         if self.sf is None:

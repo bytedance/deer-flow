@@ -71,8 +71,8 @@ def compute_files_hash(files: list[str]) -> str:
         hasher.update(name)
         extension = os.path.splitext(file_path)[1].lower()
         if extension == ".csv":
-            # Older imports could take rows from a glob match or values from Hive paths.
-            hasher.update(b"literal-csv-path-v2\0")
+            # Older imports could round late fractional values to integers.
+            hasher.update(b"csv-fractions-v3\0")
         elif extension in (".xls", ".xlsx"):
             # Older Excel generations could include only the sheets that succeeded.
             hasher.update(b"complete-excel-v1\0")
@@ -416,6 +416,84 @@ def _csv_source(file_path: str):
             yield glob.escape(str(alias))
 
 
+def _csv_integer_casts(
+    con: duckdb.DuckDBPyConnection, staging: str, names: list[str]
+) -> str:
+    """Choose casts for columns DuckDB's sample classified as integers."""
+    # COLUMNS expands each aggregate once per column, in file order. Positive
+    # exponents can expand short tokens. Negative ones add decimal places
+    # (1.25e-9 needs 11). Ignore digit separators only for these estimates.
+    stats = con.execute(
+        rf"""
+        SELECT max(length(COLUMNS($1)) +
+                   CASE WHEN contains(COLUMNS($1), 'e') OR contains(COLUMNS($1), 'E')
+                   THEN coalesce(try_cast(regexp_extract(replace(COLUMNS($1), '_', ''),
+                            'e[+]?([0-9]+)', 1, 'i') AS INTEGER), 0)
+                   ELSE 0 END),
+               max(CASE WHEN contains(COLUMNS($1), '.')
+                          OR contains(COLUMNS($1), 'e-')
+                          OR contains(COLUMNS($1), 'E-')
+                   THEN length(rtrim(regexp_extract(replace(COLUMNS($1), '_', ''),
+                            '\.([0-9]+)', 1), '0'))
+                      - coalesce(try_cast(regexp_extract(replace(COLUMNS($1), '_', ''),
+                            'e([+-]?[0-9]+)', 1, 'i') AS INTEGER), 0)
+                   ELSE 0 END)
+        FROM {staging}
+        """,
+        [names],
+    ).fetchone()
+    casts = []
+    n = len(names)
+    for name, width, scale in zip(names, stats[:n], stats[n:]):
+        column = _quote_identifier(name)
+        dtype = "BIGINT"
+        if scale > 0:
+            # Match DuckDB's usual floating-point inference for short values.
+            # A DOUBLE can collapse distinct integers beyond 2**53.
+            if width <= sys.float_info.dig and scale <= -sys.float_info.min_10_exp:
+                dtype = "DOUBLE"
+            elif scale <= 38:
+                dtype = f"DECIMAL(38,{scale})"
+            else:
+                dtype = "VARCHAR"
+            # DOUBLE rejects some integer literals (0xff), and a short token
+            # such as 1e18 can need more integer digits than a DECIMAL has.
+            if dtype != "VARCHAR" and con.execute(
+                f"SELECT 1 FROM {staging} WHERE {column} IS NOT NULL "
+                f"AND TRY_CAST({column} AS {dtype}) IS NULL LIMIT 1"
+            ).fetchone():
+                dtype = "VARCHAR"
+        casts.append(f"CAST({column} AS {dtype}) AS {column}")
+    return ", ".join(casts)
+
+
+def _create_csv_table(con: duckdb.DuckDBPyConnection, table: str, source) -> None:
+    reader = "read_csv_auto(?, hive_partitioning = false)"
+    schema = con.execute(f"SELECT * FROM {reader} LIMIT 0", [source]).description
+    names = [name for name, dtype, *_ in schema if str(dtype) == "BIGINT"]
+    if not names:
+        con.execute(f"CREATE TABLE {table} AS SELECT * FROM {reader}", [source])
+        return
+
+    # Preserve the original fields until we can check for late fractions.
+    # Infer and cast from the same rows, without reopening the file per column.
+    staging = _quote_identifier(f"csv_{uuid.uuid4().hex}")
+    # DuckDB can interpret a dict with exactly "key" and "value" as a MAP.
+    types = [
+        "VARCHAR" if str(dtype) == "BIGINT" else str(dtype) for _, dtype, *_ in schema
+    ]
+    con.execute(
+        f"CREATE TEMP TABLE {staging} AS SELECT * "
+        "FROM read_csv_auto(?, hive_partitioning = false, types = ?)",
+        [source, types],
+    )
+    try:
+        casts = _csv_integer_casts(con, staging, names)
+        con.execute(f"CREATE TABLE {table} AS SELECT * REPLACE ({casts}) FROM {staging}")
+    finally:
+        con.execute(f"DROP TABLE {staging}")
+
+
 def _load_csv(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
 ) -> None:
@@ -425,10 +503,7 @@ def _load_csv(
 
     try:
         with _csv_source(file_path) as source:
-            con.execute(
-                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?, hive_partitioning = false)",
-                [source],
-            )
+            _create_csv_table(con, _quote_identifier(table_name), source)
         table_map[alias] = table_name
         row_count = con.execute(
             f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"

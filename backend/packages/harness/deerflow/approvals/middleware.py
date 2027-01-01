@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
@@ -23,6 +23,8 @@ from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with
 from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, EDIT_DETAIL_BYTES
 from deerflow.approvals.policy import action_fingerprint, canonical_json, digest, effective_outcome, is_routine_tool, permits_thread_grant, resolve_mode, tool_descriptor
 from deerflow.approvals.reviewer import REVIEW_POLICY_VERSION, review_operation
+from deerflow.approvals.runtime import InvalidApprovalArguments
+from deerflow.approvals.store import ApprovalIdentityMismatch
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.utils.messages import get_original_user_content_text
 
@@ -274,6 +276,14 @@ class ToolApprovalMiddleware(AgentMiddleware):
         }
 
     def _validate_response(self, plan, response):
+        """The decision a response carries for this call, and its arguments.
+
+        Only the identity of the answer is checked here: that the response
+        answers this request and this tool call, and that the option is one
+        the call can honour. The arguments are validated separately, once the
+        answer that is in effect is known, because a winning edit may supply
+        arguments that the proposal did not have.
+        """
         responses = response.get("responses") if isinstance(response, Mapping) else None
         if not isinstance(responses, list):
             raise ValueError("Invalid approval response.")
@@ -286,19 +296,20 @@ class ToolApprovalMiddleware(AgentMiddleware):
             raise ValueError("Unsupported approval decision.")
         if decision == "approve_thread" and not plan["grant_allowed"]:
             raise ValueError("This tool does not support a persistent thread grant.")
-        args = response.get("args") if decision == "edit" else plan["args"]
-        if not isinstance(args, dict):
-            raise ValueError("Edited arguments must be a JSON object.")
-        if len(canonical_json(args).encode()) > self.policy.max_payload_bytes:
-            raise ValueError("Edited arguments exceed the approval size limit.")
+        return decision, response
+
+    def _arguments_valid(self, plan, args):
+        """Apply the same checks to supplied and recorded arguments."""
+        if not isinstance(args, dict) or len(canonical_json(args).encode()) > self.policy.max_payload_bytes:
+            return False
         schema = plan["descriptor"]["schema"]
-        Draft202012Validator(schema).validate(args)
-        # Injected runtime fields are never editable, even when the provider's
-        # public JSON schema permits additional properties.
+        try:
+            Draft202012Validator(schema).validate(args)
+        except ValidationError:
+            return False
         properties = schema.get("properties")
-        if isinstance(properties, dict) and set(args) - set(properties):
-            raise ValueError("Edited arguments contain unknown or injected fields.")
-        return decision, args
+        # Even a schema that allows additional properties cannot expose injected fields.
+        return not isinstance(properties, dict) or set(args) <= properties.keys()
 
     async def _decide(self, request, plan):
         context = _context(request)
@@ -332,15 +343,32 @@ class ToolApprovalMiddleware(AgentMiddleware):
         else:
             return denial(request, "This runtime does not support approval resume.")
         try:
-            decision, args = self._validate_response(plan, response)
+            decision, answer = self._validate_response(plan, response)
         except Exception:
             return denial(request, "Invalid, stale, or schema-incompatible approval response.")
+        args = answer.get("args") if decision == "edit" else plan["args"]
         prior_authorization = False
+        feedback = answer.get("value", "") if decision == "reject" else ""
         if bridge is not None:
-            prior_authorization = await bridge.record_decision(plan, decision, arguments=args)
+            try:
+                recorded = await bridge.record_decision(plan, decision, arguments=args, validate_arguments=self._arguments_valid)
+            except ApprovalIdentityMismatch:
+                return denial(request, "The recorded approval answer does not match this call.")
+            except InvalidApprovalArguments:
+                return denial(request, "The approval arguments do not match the tool schema.")
+            prior_authorization = recorded.prior_authorization
+            decision = recorded.decision
+            if not recorded.dispatch and decision in ("approve", "approve_thread", "edit", "allow"):
+                return denial(request, "This operation was already approved and may already have run. Check for side effects before retrying.", execution_uncertain=True)
+            args = recorded.arguments if decision == "edit" else plan["args"]
+            if recorded.feedback is not None:
+                feedback = recorded.feedback
         if decision == "reject":
-            reason = next((item.get("value", "") for item in response["responses"] if item.get("request_id") == plan["request_id"]), "")
-            return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(reason)[:2000])
+            return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(feedback)[:2000])
+        if decision not in ("approve", "approve_thread", "edit"):
+            return denial(request, "The approval did not authorize this operation.", execution_uncertain=prior_authorization)
+        if bridge is None and not self._arguments_valid(plan, args):
+            return denial(request, "The approval arguments do not match the tool schema.")
         # The handler includes mandatory authorization and guardrail middleware;
         # it evaluates the edited arguments as well as the original ones.
         edit = _approval_edit(plan["args"], args, redact=self.app_config.pii_redaction.enabled) if decision == "edit" else None
