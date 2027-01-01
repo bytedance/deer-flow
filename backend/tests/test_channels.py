@@ -15180,6 +15180,37 @@ async def test_run_client_private_https_gateway_loads_custom_ca_while_bypassing_
         await client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url,no_proxy,expect_proxy",
+    [
+        ("http://gateway.example.com/api", "*,localhost", False),
+        ("http://gateway.example.com/api", "localhost, * ,backend", False),
+        ("http://gateway.example.com/api", ".example.com", False),
+        ("http://example.com/api", ".example.com", True),
+        ("http://gateway.example.com/api", "example.com", False),
+        ("http://badexample.com/api", "example.com", True),
+        ("http://gateway.example.com:8080/api", "http://gateway.example.com:8080", False),
+        ("http://gateway.example.com:9090/api", "http://gateway.example.com:8080", True),
+        ("http://203.0.113.42/api", "203.0.113.0/24", False),
+    ],
+)
+async def test_run_client_matches_httpx_no_proxy_wildcard_and_domain_rules(monkeypatch, url, no_proxy, expect_proxy):
+    from app.channels.manager import _make_channel_gateway_client
+
+    proxy = "http://proxy.example.com:8080"
+    monkeypatch.setenv("http_proxy", proxy)
+    monkeypatch.setenv("no_proxy", no_proxy)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    with patch("httpx.AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport) as transport:
+        client = _make_channel_gateway_client(url, {})
+    try:
+        transport.assert_called_once_with(retries=5, proxy=proxy if expect_proxy else None)
+    finally:
+        await client.aclose()
+
+
 def test_importing_channel_manager_loads_no_sandbox_provider_stack() -> None:
     """The proxy policy must not drag the sandbox package into every Gateway boot."""
     code = "import sys\nimport app.channels.manager\nprint(','.join(sorted(name for name in sys.modules if name.startswith('deerflow.community.aio_sandbox'))))\n"

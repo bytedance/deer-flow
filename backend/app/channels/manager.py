@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -22,7 +23,7 @@ from html import escape
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote, urlparse
-from urllib.request import getproxies, proxy_bypass
+from urllib.request import getproxies
 
 import httpx
 from deerflow_extension_api.agent_runs import AgentRunError
@@ -335,19 +336,66 @@ def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
 
 
+def _no_proxy_entry_matches(target: httpx.URL, entry: str) -> bool:
+    if entry == "*":
+        return True
+    if "/" in entry and "://" not in entry:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+            return ipaddress.ip_address(target.host) in network
+        except ValueError:
+            return False
+    if "://" in entry:
+        pattern_str = entry
+    elif entry.startswith("["):
+        pattern_str = f"all://{entry}"
+    else:
+        try:
+            addr = ipaddress.ip_address(entry)
+        except ValueError:
+            pattern_str = f"all://{entry}" if entry.lower() == "localhost" else f"all://*{entry}"
+        else:
+            pattern_str = f"all://[{entry}]" if addr.version == 6 else f"all://{entry}"
+    try:
+        pattern = httpx.URL(pattern_str)
+    except httpx.InvalidURL:
+        return False
+    if pattern.scheme not in ("", "all") and pattern.scheme != target.scheme:
+        return False
+    if pattern.port is not None and pattern.port != target.port:
+        return False
+    pat_host = pattern.host
+    if not pat_host or pat_host == "*":
+        return True
+    if pat_host.startswith("*."):
+        suffix = pat_host[1:]
+        return target.host.endswith(suffix) and len(target.host) > len(suffix)
+    if pat_host.startswith("*"):
+        domain = pat_host[1:]
+        return target.host == domain or target.host.endswith(f".{domain}")
+    return target.host == pat_host
+
+
+def _resolve_env_proxy(base_url: str) -> str | None:
+    proxies = getproxies()
+    target = httpx.URL(base_url)
+    for raw in proxies.get("no", "").split(","):
+        entry = raw.strip()
+        if entry and _no_proxy_entry_matches(target, entry):
+            return None
+    proxy = proxies.get(target.scheme) or proxies.get("all")
+    if proxy and "://" not in proxy:
+        proxy = f"http://{proxy}"
+    return proxy
+
+
 def _make_channel_gateway_client(base_url: str, headers: Mapping[str, str]) -> ChannelGatewayClient:
     trust_env = control_plane_trust_env(base_url)
     request_headers = httpx.Headers(headers)
     proxy = None
     if trust_env:
         # An explicit retry transport disables HTTPX's automatic proxy selection.
-        url = urlparse(base_url)
-        proxies = getproxies()
-        hostport = f"{url.hostname}:{url.port}" if url.port else (url.hostname or "")
-        if hostport and not proxy_bypass(hostport):
-            proxy = proxies.get(url.scheme) or proxies.get("all")
-            if proxy and "://" not in proxy:
-                proxy = f"http://{proxy}"
+        proxy = _resolve_env_proxy(base_url)
         if key := os.getenv("LANGGRAPH_API_KEY"):
             request_headers.setdefault("X-Api-Key", key.strip().strip("\"'"))
 
