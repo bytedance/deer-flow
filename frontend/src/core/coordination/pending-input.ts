@@ -1,6 +1,10 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
-import { hasOpenHumanInputRequest } from "@/core/messages/human-input";
+import {
+  hasOpenHumanInputRequest,
+  parseHitlApprovalRequest,
+  type HitlApprovalRequest,
+} from "@/core/messages/human-input";
 import { isHiddenFromUIMessage } from "@/core/messages/utils";
 
 import type { PendingInput, TaskSummary } from "./types";
@@ -28,6 +32,32 @@ export function workerPauseKey(
     pendingInput?.interrupt_id,
     pendingInput?.request?.request_id,
   ]);
+}
+
+export function workerApprovalState(
+  execution: TaskSummary["execution"] | undefined,
+  requests: readonly HitlApprovalRequest[] = [],
+) {
+  // A recovered task can still have the original checkpoint interrupt,
+  // including decisions that can no longer be admitted. Its request ID can
+  // also be in the set of already answered stream requests.
+  const pending = execution?.pending_input;
+  const recovered =
+    execution?.status === "waiting_for_input" &&
+    pending?.kind === "hitl_approval" &&
+    pending.request?.allowed_decisions?.length === 1 &&
+    pending.request.allowed_decisions[0] === "reject"
+      ? parseHitlApprovalRequest(pending.request)
+      : null;
+  if (!recovered || !execution || recovered.transport === "live")
+    return { approvalRequests: requests };
+  return {
+    approvalRequests: [
+      recovered,
+      ...requests.filter((request) => request.transport === "live"),
+    ],
+    approvalExecutionId: execution.id,
+  };
 }
 
 export function workerReplyState(

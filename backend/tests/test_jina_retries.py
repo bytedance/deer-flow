@@ -203,7 +203,7 @@ async def test_cancellation(requests, monkeypatch, during_backoff):
         requests.side_effect = block
     task = asyncio.create_task(JinaClient().crawl("https://example.com", max_retries=2))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)

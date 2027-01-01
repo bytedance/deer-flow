@@ -57,8 +57,10 @@ from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, 
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.approvals.protocol import ApprovalIdentity, LegacyRejection
 from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -110,6 +112,7 @@ from deerflow.runtime.keyed_lock import KeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
 from deerflow.runtime.runs.naming import resolve_root_run_name
 from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS
+from deerflow.runtime.runs.structured_output import parse_output_float, validate_final_response_schema
 from deerflow.runtime.secret_context import (
     LegacyRunMetadataSecretError,
     redact_config_secrets,
@@ -213,6 +216,7 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             COMPUTER_OBSERVATION_MARKER_KEY,
             COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
+            APPROVED_ARGS_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
             TOOL_OUTPUT_BLOB_KEY,
@@ -1314,6 +1318,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "__run_guardrail_recorder",
             "__run_input_control",
             "__tool_approval_runtime",
+            "_legacy_approval_rejection",
             "langgraph_auth_user",
             "langgraph_auth_user_id",
             THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -2780,7 +2785,6 @@ async def start_run_reporting_reuse(
     except LegacyRunMetadataSecretError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     request_identity = _run_idempotency_request(body)
-    idempotency_request = request_identity if idempotency_key and request_identity["kind"] == "resume" else None
 
     stream_modes = normalize_stream_modes(body.stream_mode)
     bridge = get_stream_bridge(request)
@@ -2793,7 +2797,7 @@ async def start_run_reporting_reuse(
     admission_run_id: str | None = None
     producer_lease_started = False
     producer_lease_handed_off = False
-    validated_approval_request_ids: dict[str, str] | None = None
+    validated_approval_request_ids: ApprovalIdentity | None = None
 
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
 
@@ -2851,10 +2855,38 @@ async def start_run_reporting_reuse(
     from app.gateway.coordination_workers import direct_worker_run, managed_task
     from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, WORKER_CHECKPOINT_RUN
 
+    if isinstance(body_config, dict) and any(isinstance(section, dict) and "final_response_schema" in section for section in (body_config, body_config.get("context"), body_config.get("configurable"))):
+        raise HTTPException(422, "Pass final_response_schema only in the top-level context")
+    has_schema = "final_response_schema" in body_context
+    if has_schema and getattr(request.state, "coordination_execution_id", None):
+        raise HTTPException(422, "Managed worker runs do not accept final_response_schema")
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
+            if has_schema:
+                raise HTTPException(422, "Managed worker runs do not accept final_response_schema")
             record, reused = await direct_worker_run(request, task_id, body, idempotency_key)
             return RunStart(record, created=False, reused=reused)
+
+    final_response_schema = None
+    if has_schema:
+        if getattr(request, "path_params", {}).get("thread_id") != thread_id:
+            raise HTTPException(422, "final_response_schema requires a thread-scoped run")
+        body_context = dict(body_context)
+        try:
+            schema = body_context.pop("final_response_schema")
+            if isinstance(request, Request):
+                # FastAPI has already rounded floating-point tokens in the parsed body.
+                schema = json.loads(await request.body(), parse_float=parse_output_float)["context"]["final_response_schema"]
+            final_response_schema = await validate_final_response_schema(schema)
+        except ValueError as exc:
+            raise HTTPException(422, "Invalid or unsupported context.final_response_schema") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Response schema validation unavailable") from exc
+        body = body.model_copy(update={"context": body_context})
+        request_identity["schema_sha256"] = hashlib.sha256(final_response_schema.encode()).hexdigest()
+    # The private digest also identifies unkeyed structured runs while the
+    # owning worker has staged a status but has not committed its result.
+    idempotency_request = request_identity if has_schema or (idempotency_key and request_identity["kind"] == "resume") else None
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -2899,7 +2931,10 @@ async def start_run_reporting_reuse(
                     read_config=read_config,
                     enabled=app_config.hitl_approval.enabled,
                     body=body,
+                    worker=bool(getattr(request.state, "coordination_execution_id", None)),
                 )
+                if isinstance(validated_approval_request_ids, LegacyRejection):
+                    run_ctx = replace(run_ctx, legacy_approval_rejection=True)
                 resume_map = getattr(validated_approval_request_ids, "resume_map", None)
                 if isinstance(resume_map, dict):
                     graph_input = Command(resume=resume_map)
@@ -2952,6 +2987,14 @@ async def start_run_reporting_reuse(
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
         await apply_checkpoint_to_run_config(config, body=body, thread_id=thread_id, request=request)
+        if resume_checkpoint_id := getattr(validated_approval_request_ids, "resume_checkpoint_id", None):
+            from app.gateway.hitl_approval import recovered_worker_approval_actions
+
+            config["configurable"]["checkpoint_id"] = resume_checkpoint_id
+            run_ctx = replace(run_ctx, resolve_worker_approval=recovered_worker_approval_actions)
+            # Reapply only the verified updates above the original interrupt.
+            if title := getattr(validated_approval_request_ids, "resume_title", None):
+                graph_input = Command(resume=graph_input.resume, update={"title": title})
 
         # Merge DeerFlow-specific context overrides into both ``configurable`` and ``context``.
         # The ``context`` field is a custom extension for the langgraph-compat layer
@@ -2960,10 +3003,14 @@ async def start_run_reporting_reuse(
         merge_run_context_overrides(config, getattr(body, "context", None), internal=is_internal_caller)
         from deerflow.approvals.policy import resolve_mode
 
-        try:
-            resolve_mode(app_config.hitl_approval, config.get("context") or {})
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
+        # The mode only steers an enabled gate, and clients hide the selector
+        # while it is off, so a mode saved under an earlier policy must not
+        # reject the run. The all-reject escape ignores the mode as well.
+        if app_config.hitl_approval.enabled:
+            try:
+                resolve_mode(app_config.hitl_approval, config.get("context") or {})
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
         if not is_internal_caller:
             # ``body.config`` is free-form and copied verbatim by
             # ``build_run_config``; scrub internal-only keys smuggled there.
@@ -3387,6 +3434,7 @@ async def start_run_reporting_reuse(
                     interrupt_before=body.interrupt_before,
                     interrupt_after=body.interrupt_after,
                     knowledge_scope=admitted_knowledge_scope,
+                    **({"final_response_schema": final_response_schema} if has_schema else {}),
                     **incarnation_kwargs,
                 )
             finally:
@@ -3508,21 +3556,14 @@ async def start_run_reporting_reuse(
                         # a different request for the run already admitted.
                         raise HTTPException(status_code=409, detail="Idempotency-Key already used with a different request") from exc
 
-                record = await admit_run()
-
-                # Reading the shared flag here is safe only because
-                # goal_thread_lock keeps a same-worker retry on this thread out
-                # of admission until this check is done; a peer retry gets its
-                # own store-only handle. Callers use RunStart, not the flag.
-                if record.idempotency_reused:
+                def check_reused_request(record: RunRecord) -> None:
                     stored = record.kwargs or {}
                     stored_input = stored.get("input")
                     stored_idempotency_request = record.idempotency_request or _legacy_stored_idempotency_request(stored)
+                    matches_idempotency_request = stored_idempotency_request == idempotency_request
                     if request_identity["kind"] == "resume":
-                        matches_idempotency_request = stored_idempotency_request == idempotency_request
                         matches_input = True
                     else:
-                        matches_idempotency_request = stored_idempotency_request is None
                         # New runs persist the admitted, canonical message snapshot
                         # so a scope display cannot be rewritten through the run
                         # record. Accept the raw request as well for records written
@@ -3543,6 +3584,14 @@ async def start_run_reporting_reuse(
                             status_code=409,
                             detail="Idempotency-Key already used with a different request",
                         )
+
+                record = await admit_run()
+                # Reading the shared flag here is safe only because
+                # goal_thread_lock keeps a same-worker retry on this thread out
+                # of admission until this check is done; a peer retry gets its
+                # own store-only handle. Callers use RunStart, not the flag.
+                if record.idempotency_reused:
+                    check_reused_request(record)
                     if request_identity["kind"] == "resume" and _is_retryable_resume_start_failure(record):
                         # The original request never attached a worker. Preserve
                         # idempotency for real execution outcomes, but let this
@@ -3550,7 +3599,8 @@ async def start_run_reporting_reuse(
                         await _discard_failed_resume_admission(request, run_mgr, record)
                         record = await admit_run()
                         if record.idempotency_reused:
-                            # A concurrent identical retry won the replacement.
+                            # A concurrent retry may have won with a different schema.
+                            check_reused_request(record)
                             return RunStart(record, created=False, reused=True)
                     else:
                         return RunStart(record, created=False, reused=True)
@@ -3575,7 +3625,7 @@ async def start_run_reporting_reuse(
                 answered_approval = None
                 try:
                     if command and command.get("resume") is not None:
-                        from app.gateway.hitl_approval import _all_reject, _responses_of, current_approval_request_ids, mark_approval_answered
+                        from app.gateway.hitl_approval import _all_reject, _responses_of, current_approval_request_ids, has_waiting_for_input_run, mark_approval_answered
 
                         responses = _responses_of(command)
                         answered_approval = await mark_approval_answered(
@@ -3584,7 +3634,8 @@ async def start_run_reporting_reuse(
                             expected_request_ids=(validated_approval_request_ids if responses is not None else None),
                         )
                         if answered_approval is None and responses is not None:
-                            if not _all_reject(responses):
+                            # A different waiting row is a lost compare-and-swap, even if the old checkpoint is still visible.
+                            if not _all_reject(responses) or (isinstance(validated_approval_request_ids, LegacyRejection) and await has_waiting_for_input_run(request, thread_id)):
                                 # Competing or stale approvals fail closed.
                                 raise HTTPException(status_code=409, detail={"code": "no_pending_approval", "message": "No resumable pause exists for this thread"})
                             # A crashed attempt may have consumed the run row while
@@ -4006,20 +4057,53 @@ async def sse_consumer(
                 await await_drained(run_mgr.cancel(record.run_id))
 
 
+def _requested_final_output(record: RunRecord) -> bool:
+    identity = getattr(record, "idempotency_request", None)
+    return isinstance(identity, dict) and "schema_sha256" in identity
+
+
+def public_run_outcome(record: RunRecord) -> tuple[str, dict[str, Any]]:
+    """Only expose a requested result together with the acknowledged terminal status."""
+    status = record.status.value
+    if record.status not in (RunStatus.success, RunStatus.waiting_for_input):
+        return status, {}
+    output = getattr(record, "final_output", None)
+    if not isinstance(output, dict) and not _requested_final_output(record):
+        return status, {}
+    if not getattr(record, "terminal_status_persisted", False) or (getattr(record, "terminal_commit_pending", False) and output is None):
+        return RunStatus.running.value, {}
+    if getattr(record, "ownership_lost", False) or not isinstance(output, dict):
+        return status, {}
+    if output.get("output_status") == "ready" and isinstance(output.get("structured_response"), dict):
+        return status, {"output_status": "ready", "structured_response": output["structured_response"]}
+    if output.get("output_status") in ("invalid", "needs_input"):
+        return status, {"output_status": output["output_status"]}
+    return status, {}
+
+
 async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str, Any]:
-    if record.status != RunStatus.error and record.final_checkpoint_id and not record.ownership_lost:
+    status, output = public_run_outcome(record)
+    if status != record.status.value:
+        return serialize_wait_run_status(record)
+    if record.status != RunStatus.error and getattr(record, "final_checkpoint_id", None) and not getattr(record, "ownership_lost", False):
         try:
             accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=record.thread_id, assistant_id=record.assistant_id, checkpoint_id=record.final_checkpoint_id)
             snapshot = await accessor.aget(config)
             if checkpoint_exists(snapshot):
-                return serialize_channel_values_for_api(snapshot.values)
+                values = serialize_channel_values_for_api(snapshot.values)
+                if _requested_final_output(record):
+                    # A graph channel with the same name cannot supply a run result.
+                    values.pop("output_status", None)
+                    values.pop("structured_response", None)
+                values.update(output)
+                return values
         except Exception:
             logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
     return serialize_wait_run_status(record)
 
 
 async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    """Refresh a hydrated record's status and output from the same durable row."""
     if not getattr(record, "store_only", False):
         return record
     store = getattr(run_mgr, "_store", None)
@@ -4027,13 +4111,15 @@ async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
     if get is None:
         return record
     try:
-        row = get(record.run_id)
+        row = get(record.run_id, user_id=record.user_id) if _requested_final_output(record) else get(record.run_id)
         if hasattr(row, "__await__"):
             row = await row
     except Exception:
         logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
         return record
     if not isinstance(row, dict):
+        return record
+    if row.get("final_output") is not None and (row.get("thread_id") != record.thread_id or row.get("user_id") != getattr(record, "user_id", None)):
         return record
     raw_status = row.get("status")
     if raw_status:
@@ -4045,6 +4131,8 @@ async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
         record.error = row.get("error")
     if "stop_reason" in row:
         record.stop_reason = row.get("stop_reason")
+    if "final_output" in row:
+        record.final_output = row["final_output"]
     return record
 
 
@@ -4061,7 +4149,8 @@ def format_step_limit_fallback_message(recursion_limit: int | None = None) -> st
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     """Return durable status and the error envelope recognized by the SDK."""
     if record.status != RunStatus.error:
-        return {"status": record.status.value, "error": record.error}
+        status, output = public_run_outcome(record)
+        return {"status": status, "error": record.error, **output}
     is_step_limit = getattr(record, "stop_reason", None) == "recursion_capped"
     error = record.error if isinstance(record.error, str) and record.error.strip() else None
     if error is None:

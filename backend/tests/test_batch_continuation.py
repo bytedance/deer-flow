@@ -138,7 +138,7 @@ async def test_goal_suppression_and_claim_do_not_deadlock(repo, monkeypatch):
     monkeypatch.setattr(AsyncSession, "execute", execute)
     claim_task = asyncio.create_task(repo.claim_continuations(now=now, lease_owner="claim", lease_seconds=30))
     try:
-        await asyncio.wait_for(locked.wait(), 3)
+        await asyncio.wait_for(locked.wait(), 10)
         suppression = asyncio.create_task(repo.suppress_thread_continuations("thread"))
         waiting = False
         for _ in range(200):

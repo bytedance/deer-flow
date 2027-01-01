@@ -17,6 +17,7 @@ from wizard.steps import llm as llm_step
 from wizard.steps import search as search_step
 from wizard.writer import (
     build_minimal_config,
+    is_local_sandbox_use,
     read_env_file,
     write_config_yaml,
     write_env_file,
@@ -519,6 +520,28 @@ class TestBuildMinimalConfig:
         tool_names = [t["name"] for t in data.get("tools", [])]
         assert "bash" not in tool_names
 
+    @pytest.mark.parametrize(
+        "sandbox_use",
+        [
+            "local",
+            "deerflow.sandbox.local:LocalSandboxProvider",
+            "deerflow.sandbox.local:CustomLocal",
+        ],
+    )
+    def test_local_sandbox_short_id_and_namespace_omit_bash_tool(self, sandbox_use):
+        content = build_minimal_config(
+            provider_use="langchain_openai:ChatOpenAI",
+            model_name="gpt-4o",
+            display_name="OpenAI",
+            api_key_field="api_key",
+            env_var="OPENAI_API_KEY",
+            sandbox_use=sandbox_use,
+            include_bash_tool=True,
+        )
+        data = yaml.safe_load(content)
+        tool_names = [t["name"] for t in data.get("tools", [])]
+        assert "bash" not in tool_names
+
     def test_can_enable_container_sandbox_and_bash(self):
         content = build_minimal_config(
             provider_use="langchain_openai:ChatOpenAI",
@@ -1008,6 +1031,24 @@ class TestEnvFileHelpers:
 # ---------------------------------------------------------------------------
 # writer.py — write_config_yaml
 # ---------------------------------------------------------------------------
+
+
+class TestIsLocalSandboxUse:
+    @pytest.mark.parametrize(
+        ("sandbox_use", "expected"),
+        [
+            ("local", True),
+            ("  local  ", True),
+            ("deerflow.sandbox.local:LocalSandboxProvider", True),
+            ("deerflow.sandbox.local:CustomLocal", True),
+            ("deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider", True),
+            ("aio", False),
+            ("deerflow.community.aio_sandbox:AioSandboxProvider", False),
+            (None, False),
+        ],
+    )
+    def test_is_local_sandbox_use(self, sandbox_use, expected):
+        assert is_local_sandbox_use(sandbox_use) is expected
 
 
 class TestWriteConfigYaml:

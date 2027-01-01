@@ -2,6 +2,18 @@
 
 DeerFlow now includes a first-class scheduled-task MVP in the workspace.
 
+When you enter a one-time schedule, a recurring cron schedule or an end time,
+the form shows the Gateway's next run or cutoff in the selected timezone and
+in UTC. If your browser uses different timezone rules, the form also shows
+what your browser would display for that instant. Wait for the preview before
+saving. If the next cron occurrence passes, review the refreshed preview and
+save again. For a custom cron with a random field (`R`), the preview shows
+an example. The task list shows the time selected when you save.
+
+The task list and editor use the saved next run. Duplicating a task creates
+a new schedule. A copy keeps an explicit instant, while a local time without
+an offset is previewed under the Gateway's current rules.
+
 Editing a one-time task's title or prompt preserves its original execution time, including seconds and the selected occurrence during a daylight-saving clock rollback. Changing its date, time, or timezone recalculates the execution time. Switching tasks while editing loads the selected task's own title, prompt, and schedule.
 
 The timezone picker always includes UTC. It keeps a saved name such as
@@ -49,6 +61,7 @@ Current MVP capabilities:
 - Run background scheduled executions as non-interactive DeerFlow runs (`ask_clarification` is not exposed there)
 - Persist a due execution as `queued` when its reused thread or the global execution budget is busy, then launch it when capacity is available; queued occurrences survive Gateway restarts and fail after `scheduler.queue_timeout_seconds`
 - Retrying a busy scheduled task keeps its execution slot while an earlier recovery pass is still in progress.
+- If a recovered cron run has a recorded start time earlier than its scheduled time, the scheduler skips the slot it already used. For example, a task scheduled at 09:30 and 17:30 keeps 17:30 as its next scheduled time after recovery of the 09:30 run.
 - A scheduled run whose completion hook fails is finalized from its durable terminal run on the next scheduler poll instead of staying `running` until a restart.
 - A storage or bookkeeping error on one occurrence during queue cleanup or dispatch is logged without stopping the remaining occurrences and healthy due tasks in that poll. The affected occurrence remains subject to normal queue and lease recovery; persistent storage failures can delay its recovery. A run that has exceeded `scheduler.queue_timeout_seconds` never starts while cleanup is retried, and expired rows do not consume capacity or fair-queue slots from healthy waiting work; they stay queued until a later timeout sweep records the skip.
 - A recurring task whose saved schedule can no longer be computed (for example, its timezone is missing from the time zone database after an upgrade) is paused with the reason as its last error, and every other task keeps running. Resuming it reports the problem until you fix the schedule. If an unusable timezone prevents a manual trial from starting, the trial reports `Unknown timezone` and the task keeps its current schedule.
@@ -238,9 +251,11 @@ Authenticated clients with `threads:read` can call `POST /api/scheduled-tasks/pr
 
 The response contains normalized `cron`, `timezone`, the effective UTC `start_at`, and `occurrences` with UTC `run_at` and offset-bearing `local_time`. In this example the first occurrence is `2026-09-14T01:00:00Z` / `2026-09-14T09:00:00+08:00`.
 
-`count` is an integer from 1 to 10 (default 5). `start_at` must include a timezone; omit it to capture server time once. Cron expressions use the scheduler's five-field syntax (maximum 256 characters); timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution. This is an API capability; the workspace form does not yet display these occurrences.
+`count` is an integer from 1 to 10 (default 5). Omit `start_at` to use server time, or include a UTC offset. The `cron` field uses the same five-field syntax as task creation and updates, with no separate length limit for preview. Timezone names are at most 128 characters. Invalid inputs or schedules without the requested future occurrences return 422. The workspace form requests one occurrence. Preview shares the scheduler's DST behavior, creates no task, thread or run, and does not reserve execution.
 
 ## Upgrade Notes
+
+- When upgrading the Gateway and web app separately, upgrade the Gateway first. The form needs `preview-time` to verify new one-time inputs and cutoffs. Existing API clients can continue using their current request bodies.
 
 - Occurrence ordering applies to rows admitted by upgraded Gateway instances, which project only sequenced occurrences onto the parent task and defer recovery while any occurrence is still live, whichever instance admitted it; a task whose history is entirely unsequenced keeps the previous timestamp ordering until its first sequenced admission. During a rolling upgrade, rows admitted by pre-upgrade instances are projected by those instances themselves, as before the upgrade, and the ordering guarantees hold once every Gateway writer runs the upgraded version. Existing history is not backfilled; the upgrade does not reconstruct past order or repair historical counts.
 - Before upgrading a deployment with `GATEWAY_WORKERS > 1` and `scheduler.enabled: true`, either keep the scheduler on exactly one Gateway worker or configure `scheduler.multi_instance: true` with shared Postgres, `run_ownership.heartbeat_enabled: true`, and `run_events.backend: db`. The upgraded Gateway rejects the unsafe combination at startup instead of starting silently.

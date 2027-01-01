@@ -101,7 +101,7 @@ Application                    HTTP / SSE                    LangGraph Graph
 - **Platform SDK 层**（`langgraph-sdk` HTTP client）：跨进程 HTTP 契约，mode 叫 **`"messages-tuple"`**。
 - **Gateway worker** 显式做翻译：`runtime/stream_modes.py::to_langgraph_stream_modes` 把 `"messages-tuple"` 映射成 `"messages"`，worker 在 `runtime/runs/worker.py::run_agent` 里调用它。
 
-**后果**：`DeerFlowClient.stream()` 直接调 `agent.stream()`（Graph 层），所以必须传 `"messages"`。`app/channels/manager.py` 通过 `langgraph-sdk` 走 HTTP SDK，所以传 `"messages-tuple"`。**这两个字符串不能互相替代**，也不能抽成"一个共享常量"——它们是不同协议层的 type alias，共享只会让某一层说不是它母语的话。
+**后果**：`DeerFlowClient.stream()` 直接调 `agent.stream()`（Graph 层），所以必须传 `"messages"`。`app/channels/manager.py` 通过 `ChannelGatewayClient` 调用 Gateway 的 HTTP 接口，传 `"messages-tuple"`。**这两个字符串不能互相替代**，也不能抽成"一个共享常量"——它们是不同协议层的 type alias，共享只会让某一层说不是它母语的话。
 
 ---
 
@@ -149,6 +149,18 @@ sequenceDiagram
 - `app/gateway/services.py::sse_consumer` — 从 bridge 订阅，格式化为 SSE wire 帧。
 - `runtime/serialization.py::serialize` — mode-aware 序列化；`messages` mode 下 `serialize_messages_tuple` 把 `(chunk, metadata)` 转成 `[chunk.model_dump(), metadata]`。
 
+Redis 生产者把 token 级 `messages` 帧（含子图命名空间的 `messages|...`）按 run 排队，由该 run 唯一的 writer 用非事务 pipeline 批量写入（单次往返最多 256 帧），因此 Redis RTT 高于 token 间隔时图推进不再按 token 等待往返；待写队列同样以 `queue_maxsize` 为上界，队列满时 `publish` 等待反压。其余帧（`values`、`updates`、`metadata`、`error`、`custom` 等）仍同步写入，`publish` 返回即已落入 Redis 且先于它排空已排队的 token 帧，图因此不会带着写入缺口继续推进。`publish_end` 与租约释放前先排空队列；队列写失败或租约丢失会在下一次 `publish`/`publish_end` 暴露，abort 则丢弃尚未写入的队列。
+
+运行中断时，worker 每次最多等待 1 秒，让在途写入返回确认，再把 Redis 已确认的根级助手文本写入部分回复。消息入队不代表写入成功。如果同一批中某帧写入失败，即使后续帧写入成功，历史也只保留缺口之前的连续文本。超时后，worker 取消旧 writer，忽略迟到的回执。此时历史可能比 Redis 实际保留的文本短。正常生成不受该时限影响。
+
+编辑重放回滚成功后，发布恢复快照的 `values` 最多等待 1 秒。回执超时不会撤销回滚，也不会阻止 worker 保存已确认的部分回复。正常生成时的 `values` 仍同步等待 Redis 确认。
+
+worker 收到写入失败后仍可在租约有效时发送错误事件和 END，普通数据帧继续被拒绝。运行中断或 worker 已处理写入失败时，错误事件和 END 从等待队列空位到收到回执各自限时 1 秒，释放租约前等待剩余 writer 也最多 1 秒。持续断网时不能保证立即写入 END，删除租约键和过期恢复沿用原有机制。
+
+持久化终态后，即使延迟发送的错误事件失败，仍持有所有权的 worker 也会在释放租约前单独尝试发送 END，并保留原始异常。若桥接层因超过 1 秒时限而停止等待写入任务，租约持有者可以重试 END，普通数据仍被拒绝。
+
+同一生产者租约内，排在 END 后的消息先等待本地 END 写入结果。租约确认 END 后直接拒绝迟到消息。若 Redis 客户端先超时或调用方取消等待，且 END 尚未确认，租约会在空闲写入队列释放后保留未确认状态。此时允许入队的消息会等待自身的 Lua 写入结果，无需额外查询 Redis。重试 END 时仍由 Lua 校验租约并去重。无租约的发布者沿用 Redis 端检查，批量消息的错误可能在下一次同步发布时才返回。
+
 Redis 生产者开始停止时，当前进程立即拒绝后续事件写入和租约复用。若释放请求被取消，后续清理仍可使用原令牌重试。只要 Redis 中的 active key 仍然有效，订阅端就继续等待生产者。
 
 **`StreamBridge` 的存在价值**：当生产者（`run_agent` 任务）和消费者（HTTP 连接）在不同的 asyncio task 里运行时，需要一个可以跨 task 传递事件的中介。Queue 同时还承担断连重连的 buffer 和多订阅者的 fan-out。
@@ -169,7 +181,16 @@ data: {"code":"stream_replay_gap","run_id":"...","requested_event_id":"...","ear
 
 内存桥收到格式有效的重连游标时，如果对应的流已经清理，也会返回两端 ID 均为 `null` 的 `gap`，不为这次重连创建空流。对于流已清理或过期的已结束运行，Gateway 的 `GET /stream` 和 `GET /join` 在使用内存桥或 Redis 桥时都会对有效游标返回这样的 `gap`。不带游标或游标格式无效的普通观察请求仍收到 `end`。若清理恰好发生在 Gateway 检查流存在之后、订阅首次读到数据之前，Gateway 会在订阅的空闲心跳时复查，按同一规则返回 `gap` 或 `end`；生产者租约仍有效时继续等待。
 
-Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。这个检查有明确的性能代价：每轮订阅需要一个包含 `XRANGE`、`XREVRANGE`、非阻塞 `XREAD` 的事务快照；空闲时还需要单独的阻塞 `XREAD` 来唤醒。
+Redis 对无游标、空 stream 上已经建立的阻塞等待也遵循相同契约：第一次 `XREAD` 唤醒的数据在交付前仍是 provisional baseline，bridge 会用下一次事务快照确认其尾 ID 仍在保留窗口。若生产者已经裁剪了该基线，订阅直接返回 `requested_event_id: null` 的 `gap`，不会先交付 retained tail。
+
+每轮订阅在同一事务中用 Lua 校验游标，用非阻塞 `XREAD` 取回事件。脚本只返回校验所需的元数据，避免每批都把首尾事件的正文传给 Gateway。空闲时仍需要单独的阻塞 `XREAD` 来唤醒。
+
+- 若整个保留窗口能装进一批，脚本检查尾 ID 不早于游标，并返回 `XLEN` 和结束标志。由于 `XREAD` 不包含游标本身，读到全部保留事件说明游标早于首条。此时可从这批事件中直接取得首尾 ID。
+- 对更长的流，或账号不允许 `XLEN` 时，脚本用 `XRANGE` 精确查找游标。命中即确认游标仍在保留范围内。若无法确认，脚本读取实际首尾 ID，区分裁剪、未来游标和处于两个 ID 之间的合法游标。
+
+每个 bridge 首次读取时用 `EVAL` 发送脚本，之后用 `EVALSHA` 只发送脚本 ID。Redis 返回 `NOSCRIPT` 时，bridge 丢弃这次读取的结果，重新发送脚本并在同一事务内重读事件，确保边界和事件来自同一份快照。
+
+若订阅账号没有脚本权限（`NOPERM`），或服务器将 `EVAL` 或 `EVALSHA` 报为未知命令，bridge 会重试原有的 `XRANGE`、`XREVRANGE` 和 `XREAD` 事务。重试成功后，该 bridge 继续使用此方式，每批会传输完整首尾事件。订阅账号仍需具备这些读取权限，其他命令错误会正常抛出。
 
 “有效但已淘汰”和 malformed cursor 是不同策略：本契约只要求前者产生 `gap`。Redis 的 malformed ID 仍从 live tail 等待；Memory 对 malformed ID 及序号不低于水位线的未知 ID 仍采用既有的最早保留事件策略。对于序号已经低于水位线的数字格式 foreign ID，Memory 无法再校验已淘汰的 timestamp，因此保守返回 `gap`，优先保证客户端不会把不完整重放误认为完整。
 

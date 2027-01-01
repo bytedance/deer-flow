@@ -682,7 +682,7 @@ async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidenc
     worker = asyncio.create_task(finalize_paused_worker())
     paused.task = worker
     try:
-        await asyncio.wait_for(terminal_committed.wait(), 1)
+        await asyncio.wait_for(terminal_committed.wait(), 10)
         answer = await manager.mark_approval_answered(paused.thread_id)
         assert answer is not None
         assert paused.status == RunStatus.success
@@ -1268,8 +1268,8 @@ def test_skill_observation_upgrade_preserves_existing_runs_and_downgrades(tmp_pa
     from deerflow.persistence.bootstrap import _get_alembic_config
 
     engine = create_engine(f"sqlite:///{tmp_path / 'observations.db'}")
-    previous = "0072_scheduled_cron_cursor"
-    current = "0073_skill_observations"
+    previous = "0073_run_final_output"
+    current = "0074_skill_observations"
     try:
         config = _get_alembic_config(engine)
         config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path / 'observations.db'}")

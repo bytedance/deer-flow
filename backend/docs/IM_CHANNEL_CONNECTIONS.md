@@ -119,7 +119,7 @@ sequenceDiagram
     participant Worker as Provider worker
     participant Bus as MessageBus<br/>bounded admission + queue
     participant Mgr as ChannelManager<br/>fixed worker pool
-    participant Client as langgraph_sdk<br/>async client
+    participant Client as ChannelGatewayClient
     participant Gateway as Gateway<br/>/api/* routers
 
     Platform->>Worker: inbound chat message<br/>(resolved to connection_id + owner_user_id)
@@ -929,6 +929,10 @@ lookup is unavailable, delivery waits without consuming a send attempt.
 Once DingTalk responds, a client cleanup error cannot change the result.
 If the robot accepts a message but its acknowledgement is lost, the outbox
 may send the message again when it retries.
+
+Gateway workers recheck the delivery time before claiming a notice.
+During a rolling upgrade, older workers can still retry a notice early.
+Parking a notice preserves its retry budget.
 
 When shutdown cancels a notification batch, the worker tries to return
 unstarted notices to the queue for the next poll without using a retry.

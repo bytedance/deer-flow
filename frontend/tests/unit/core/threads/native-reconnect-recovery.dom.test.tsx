@@ -1,9 +1,22 @@
 import type { Run } from "@langchain/langgraph-sdk";
-import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  rs,
+  test,
+} from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
-import { createElement, type ReactNode } from "react";
+import { act, render, renderHook } from "@testing-library/react";
+import {
+  createElement,
+  StrictMode,
+  useLayoutEffect,
+  type ReactNode,
+} from "react";
 
+import { getAPIClient } from "@/core/api/api-client";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
@@ -14,36 +27,70 @@ import { useThreadStream } from "@/core/threads/hooks";
 // pointer, a pointer that survives a failed join, and an onFinish callback
 // that runs inside the stream's try.
 
+const NOT_ON_THIS_WORKER = {
+  detail: "Run run-1 is not active on this worker and cannot be streamed",
+};
+
 const clientMockState = rs.hoisted(() => ({
-  getHistory: rs.fn(async () => [] as unknown[]),
+  cancel: rs.fn(async () => undefined),
+  getHistory: rs.fn(
+    async (
+      _threadId: string,
+      _options?: { limit?: number; signal?: AbortSignal },
+    ) => [] as unknown[],
+  ),
   joinStream: rs.fn(),
-  listRuns: rs.fn(async () => [] as Run[]),
+  listRuns: rs.fn(
+    async (_threadId: string, _options?: { signal?: AbortSignal }) =>
+      [] as Run[],
+  ),
+  stream: rs.fn(),
 }));
 
 const toastMockState = rs.hoisted(() => ({ error: rs.fn() }));
 
 rs.mock("sonner", () => ({
-  toast: Object.assign(rs.fn(), { error: toastMockState.error }),
+  toast: Object.assign(rs.fn(), {
+    error: toastMockState.error,
+    warning: rs.fn(),
+  }),
 }));
 
-rs.mock("@/core/api", () => ({
-  getAPIClient: () => ({
+rs.mock("@/core/api", () => {
+  // The real function returns one client per page, too.
+  const client = {
     runs: {
-      cancel: async () => undefined,
+      cancel: clientMockState.cancel,
       joinStream: clientMockState.joinStream,
       list: clientMockState.listRuns,
+      stream: clientMockState.stream,
     },
     threads: {
       getHistory: clientMockState.getHistory,
       getState: async () => ({ values: {} }),
     },
-  }),
-}));
+  };
+  return { getAPIClient: () => client };
+});
 
 const ACTIVE_RUN = {
   run_id: "run-active",
   status: "running",
 } as Run;
+
+const THREAD_HEAD = {
+  values: { messages: [], title: "Done" },
+  next: [],
+  tasks: [],
+  metadata: {},
+  created_at: "2026-11-27T00:00:00Z",
+  checkpoint: {
+    thread_id: "thread-1",
+    checkpoint_ns: "",
+    checkpoint_id: "checkpoint-1",
+  },
+  parent_checkpoint: null,
+};
 
 function createWrapper(queryClient: QueryClient) {
   return function NativeReconnectTestWrapper({
@@ -84,23 +131,30 @@ function renderThread(
     defaultOptions: { queries: { retry: false } },
   });
   const rendered = renderHook(
-    () =>
+    ({ threadId }) =>
       useThreadStream({
         context: DEFAULT_LOCAL_SETTINGS.context,
-        threadId: "thread-1",
+        threadId,
         onFinish,
       }),
-    { wrapper: createWrapper(queryClient) },
+    {
+      wrapper: createWrapper(queryClient),
+      initialProps: { threadId: "thread-1" },
+    },
   );
   return { queryClient, ...rendered };
 }
 
 beforeEach(() => {
-  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  rs.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
   window.sessionStorage.clear();
   clientMockState.listRuns.mockReset();
   clientMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
+  clientMockState.cancel.mockClear();
   clientMockState.joinStream.mockReset();
+  clientMockState.stream.mockReset();
   clientMockState.getHistory.mockReset();
   clientMockState.getHistory.mockResolvedValue([]);
   toastMockState.error.mockReset();
@@ -187,21 +241,7 @@ test("rejoins when the SDK's reconnect drops after the runs read", async () => {
 // stream error and skip the hook's finish bookkeeping.
 test("keeps a run finished when the page's onFinish listener throws", async () => {
   // The SDK calls onFinish only with the thread's head after the stream.
-  clientMockState.getHistory.mockResolvedValue([
-    {
-      values: { messages: [], title: "Done" },
-      next: [],
-      tasks: [],
-      metadata: {},
-      created_at: "2026-11-27T00:00:00Z",
-      checkpoint: {
-        thread_id: "thread-1",
-        checkpoint_ns: "",
-        checkpoint_id: "checkpoint-1",
-      },
-      parent_checkpoint: null,
-    },
-  ]);
+  clientMockState.getHistory.mockResolvedValue([THREAD_HEAD]);
   clientMockState.joinStream.mockImplementation(async function* () {
     yield { event: "values", data: { messages: [] } };
   });
@@ -229,3 +269,945 @@ test("keeps a run finished when the page's onFinish listener throws", async () =
   );
   unmount();
 });
+
+function historySignals() {
+  return clientMockState.getHistory.mock.calls.map(
+    ([, options]) => options?.signal,
+  );
+}
+
+test("leaving a chat aborts its reads in the commit that removes it", async () => {
+  clientMockState.getHistory.mockImplementation(
+    (_threadId, options) =>
+      new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("AbortError", "AbortError")),
+        );
+      }),
+  );
+  let answerRuns!: (runs: Run[]) => void;
+  clientMockState.listRuns.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        answerRuns = resolve;
+      }),
+  );
+  const abortedInCommit: Array<Array<boolean | undefined>> = [];
+
+  function Chat() {
+    useThreadStream({
+      context: DEFAULT_LOCAL_SETTINGS.context,
+      threadId: "thread-1",
+    });
+    return null;
+  }
+  function NextView() {
+    useLayoutEffect(() => {
+      abortedInCommit.push(historySignals().map((signal) => signal?.aborted));
+    }, []);
+    return null;
+  }
+  const queryClient = new QueryClient();
+  const Wrapper = createWrapper(queryClient);
+  const view = (child: ReactNode) =>
+    createElement(StrictMode, null, createElement(Wrapper, null, child));
+
+  const { rerender, unmount } = render(view(createElement(Chat)));
+  await flushFrames();
+  // Strict Mode mounts twice. Neither read may belong to the discarded mount.
+  expect(historySignals()).toHaveLength(2);
+  expect(historySignals().some((signal) => signal?.aborted)).toBe(false);
+
+  rerender(view(createElement(NextView)));
+  answerRuns([ACTIVE_RUN]);
+  await flushFrames();
+
+  expect(abortedInCommit[0]).toEqual([true, true]);
+  expect(clientMockState.listRuns.mock.calls[0]?.[1]?.signal?.aborted).toBe(
+    true,
+  );
+  expect(queryClient.getQueryData(["thread", "thread-1"])).toBeUndefined();
+  expect(toastMockState.error).not.toHaveBeenCalled();
+  unmount();
+});
+
+test.each(["joined", "submitted"])(
+  "a %s stream that ends quietly after its chat was left is not a finished run",
+  async (kind) => {
+    let endStream!: () => void;
+    async function* untilEnded() {
+      yield { event: "values", data: { messages: [] } };
+      await new Promise<void>((resolve) => {
+        endStream = resolve;
+      });
+    }
+    clientMockState.joinStream.mockImplementation(untilEnded);
+    clientMockState.stream.mockImplementation(
+      (_threadId, _assistantId, payload) => {
+        payload.onRunCreated({ run_id: "run-active", thread_id: "thread-1" });
+        return untilEnded();
+      },
+    );
+    clientMockState.getHistory.mockResolvedValue([THREAD_HEAD]);
+    if (kind === "joined") {
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+    } else {
+      clientMockState.listRuns.mockResolvedValue([]);
+    }
+    const onFinish = rs.fn();
+
+    const { result, unmount } = renderThread(onFinish);
+    await flushFrames();
+    if (kind === "submitted") {
+      void result.current.thread.submit({ messages: [] });
+      await flushFrames();
+    }
+    expect(endStream).toBeDefined();
+    const reads = historySignals().length;
+
+    unmount();
+    endStream();
+    await flushFrames();
+
+    expect(historySignals()).toHaveLength(reads);
+    expect(onFinish).not.toHaveBeenCalled();
+    // The pointer lets the chat rejoin the run when it is opened again.
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(
+      "run-active",
+    );
+    expect(toastMockState.error).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
+  ["whose history read is still running when its chat is left", "read"],
+  ["submitted after its chat was left", "submission"],
+])("a run %s is finished", async (_name, late) => {
+  clientMockState.listRuns.mockResolvedValue([]);
+  const onFinish = rs.fn();
+  const { result, unmount } = renderThread(onFinish);
+  await flushFrames();
+  let answerHistory!: () => void;
+  clientMockState.getHistory.mockImplementation(
+    (_threadId, options) =>
+      new Promise((resolve, reject) => {
+        const abort = () =>
+          reject(new DOMException("AbortError", "AbortError"));
+        if (options?.signal?.aborted) abort();
+        options?.signal?.addEventListener("abort", abort);
+        answerHistory = () => resolve([THREAD_HEAD]);
+      }),
+  );
+  clientMockState.stream.mockImplementation(async function* () {
+    yield { event: "values", data: { messages: [] } };
+  });
+  const { submit } = result.current.thread;
+
+  if (late === "submission") unmount();
+  void submit({ messages: [] });
+  await flushFrames();
+  if (late === "read") unmount();
+  answerHistory();
+  await flushFrames();
+
+  expect(clientMockState.stream).toHaveBeenCalledTimes(1);
+  expect(clientMockState.stream.mock.calls[0]?.[2]?.signal?.aborted).toBe(
+    late === "read",
+  );
+  expect(onFinish).toHaveBeenCalledTimes(1);
+  expect(toastMockState.error).not.toHaveBeenCalled();
+});
+
+test("only the read that finishes a run survives leaving the chat", async () => {
+  clientMockState.listRuns.mockResolvedValue([]);
+  clientMockState.stream.mockImplementation(async function* () {
+    yield { event: "values", data: { messages: [] } };
+  });
+  const { result, rerender, unmount } = renderThread();
+  await flushFrames();
+  void result.current.thread.submit({ messages: [] });
+  await flushFrames();
+  rerender({ threadId: "thread-2" });
+  await flushFrames();
+  unmount();
+
+  expect(
+    clientMockState.getHistory.mock.calls.map(([threadId, options]) => [
+      threadId,
+      options?.signal?.aborted,
+    ]),
+  ).toEqual([
+    ["thread-1", true],
+    ["thread-1", undefined],
+    ["thread-2", true],
+  ]);
+});
+
+test.each(["offline", "local", "refused", "six drops", "restart"])(
+  "handles a disconnect during a submitted reply (%s)",
+  async (mode) => {
+    clientMockState.listRuns.mockResolvedValue([]);
+    const runs = getAPIClient(true).runs;
+    clientMockState.stream.mockImplementation(runs.stream.bind(runs));
+    clientMockState.joinStream.mockImplementation(runs.joinStream.bind(runs));
+
+    const requests: (string | null)[] = [];
+    const otherFetch = globalThis.fetch;
+    let offline = false;
+    rs.spyOn(window.navigator, "onLine", "get").mockImplementation(
+      () => !offline && mode !== "local",
+    );
+    const drops = mode === "six drops" ? 6 : 1;
+    let part = 0;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    rs.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      const { pathname } = new URL(url, window.location.origin);
+      if (mode === "restart" && pathname.endsWith("/runs/run-active")) {
+        return Response.json({ ...ACTIVE_RUN, status: "error" });
+      }
+      if (pathname.endsWith("/state")) {
+        return Response.json({ values: { messages: [] } });
+      }
+      if (!pathname.endsWith("/stream")) {
+        return otherFetch(url, init);
+      }
+      const cursor = new Headers(init.headers).get("Last-Event-ID");
+      requests.push(init.method === "POST" ? "send" : cursor);
+      if (offline || (mode === "refused" && requests.length === 2)) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (mode === "restart" && init.method !== "POST") {
+        return Response.json(
+          {
+            detail:
+              "Run run-active is not active on this worker and cannot be streamed",
+          },
+          { status: 409 },
+        );
+      }
+      part += 1;
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          controller = stream;
+          const data = [
+            { id: "answer", type: "ai", content: String(part) },
+            {},
+          ];
+          const frame = `id: ${part}-0\nevent: messages\ndata: ${JSON.stringify(data)}\n\n`;
+          const end = part > drops ? "event: end\ndata: null\n\n" : "";
+          stream.enqueue(new TextEncoder().encode(frame + end));
+          if (end) stream.close();
+        },
+      });
+      return new Response(body, {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": "/threads/thread-1/runs/run-active",
+        },
+      });
+    });
+
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await act(async () => {
+      await result.current.sendMessage("thread-1", {
+        text: "Count",
+        files: [],
+      });
+      await rs.advanceTimersByTimeAsync(100);
+    });
+    for (let i = 1; i <= drops; i++) {
+      expect(result.current.thread.messages.at(-1)?.content).toBe(
+        "1234567".slice(0, i),
+      );
+      offline = mode === "offline";
+      act(() => controller.error(new TypeError("connection interrupted")));
+      await flushFrames();
+      if (mode === "refused") expect(requests).toHaveLength(2);
+      if (offline) {
+        offline = false;
+        window.dispatchEvent(new Event("online"));
+      }
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(1000);
+      });
+    }
+
+    if (mode === "restart") {
+      expect(requests).toEqual(["send", "1-0"]);
+      expect(toastMockState.error).toHaveBeenCalledWith(
+        "connection interrupted",
+      );
+      expect(result.current.thread.isLoading).toBe(false);
+      unmount();
+      return;
+    }
+
+    expect(requests).toEqual([
+      "send",
+      ...(mode === "offline" || mode === "refused" ? ["1-0"] : []),
+      ...Array.from({ length: drops }, (_, i) => `${i + 1}-0`),
+    ]);
+    expect(result.current.thread.messages.at(-1)?.content).toBe(
+      drops === 6 ? "1234567" : "12",
+    );
+    expect(result.current.thread.isLoading).toBe(false);
+    unmount();
+  },
+);
+
+function gapResponse(available: string | null = null) {
+  const gap = {
+    code: "stream_replay_gap",
+    run_id: "run-1",
+    requested_event_id: "1-0",
+    earliest_available_event_id: available,
+    latest_available_event_id: available,
+    recovery: "reload_durable_state",
+  };
+  return new Response(`event: gap\ndata: ${JSON.stringify(gap)}\n\n`, {
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
+// A Gateway that sends "1" for each message, then "2" once it can be reached.
+function mockGateway() {
+  const gateway = {
+    status: "running",
+    requests: [] as string[],
+    failures: 0,
+    down: false,
+    stateFailures: 0,
+    failState: (_signal: AbortSignal): Response | Promise<Response> =>
+      new Response("", { status: 503 }),
+    emptyPages: 0,
+    listFailures: 0,
+    readRun: (_signal: AbortSignal) => Promise.resolve(Response.json(run())),
+    fail: (_signal?: AbortSignal): Response | Promise<Response> => {
+      throw new TypeError("Failed to fetch");
+    },
+    connection: undefined as unknown as ReadableStreamDefaultController,
+    // What the first stream of a run sends before it closes.
+    firstAnswer: undefined as string | undefined,
+    saved: [] as { type: string; content: unknown }[],
+    saveReply() {
+      gateway.status = "success";
+      gateway.saved.push({ ...reply(), content: "12" });
+    },
+    cut(text: string) {
+      gateway.connection.enqueue(encode(frame(2).split(text)[0] + text));
+      gateway.connection.close();
+    },
+    start() {
+      turn += 1;
+      input = { messages: [{ id: "q", type: "human", content: "Count" }] };
+      gateway.saved.push(...input.messages);
+    },
+    end() {
+      gateway.saveReply();
+      gateway.connection.enqueue(encode("event: end\ndata: null\n\n"));
+    },
+  };
+  let turn = 0;
+  let input: { messages: ({ id?: string } & (typeof gateway.saved)[0])[] };
+  const reply = () => ({ id: `answer-${turn}`, type: "ai", content: "" });
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const frame = (part: number) =>
+    `event: messages\ndata: ${JSON.stringify([
+      { ...reply(), content: String(part) },
+      {},
+    ])}\nid: ${part}-0\n\n`;
+  const sse = (text: string) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(connection) {
+          gateway.connection = connection;
+          connection.enqueue(encode(text));
+        },
+      }),
+      {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": `/threads/thread-1/runs/run-${turn}`,
+        },
+      },
+    );
+  const run = () => ({
+    run_id: `run-${turn}`,
+    status: gateway.status,
+    error: gateway.status === "error" ? "The model failed" : undefined,
+    kwargs: { input },
+  });
+  const runs = getAPIClient(true).runs;
+  clientMockState.stream.mockImplementation(runs.stream.bind(runs));
+  clientMockState.joinStream.mockImplementation(runs.joinStream.bind(runs));
+  clientMockState.listRuns.mockImplementation(async () => {
+    if (gateway.down) void gateway.fail();
+    if (gateway.listFailures > 0) {
+      gateway.listFailures -= 1;
+      throw new Error("HTTP 503");
+    }
+    return turn > 0 ? [run() as unknown as Run] : [];
+  });
+  clientMockState.getHistory.mockImplementation(async () => {
+    if (gateway.down) void gateway.fail();
+    const values = { messages: [...gateway.saved] };
+    return [{ values, next: [], tasks: [], checkpoint: {} }];
+  });
+  const otherFetch = globalThis.fetch;
+  const respond = async (url: string, init: RequestInit) => {
+    const { pathname } = new URL(url, window.location.origin);
+    if (gateway.down) return gateway.fail();
+    if (pathname.endsWith(`/runs/run-${turn}`))
+      return gateway.readRun(init.signal!);
+    if (pathname.endsWith("/runs") && init.method !== "POST") {
+      return Response.json(await clientMockState.listRuns("thread-1"));
+    }
+    if (pathname.endsWith("/history")) {
+      return Response.json(await clientMockState.getHistory("thread-1"));
+    }
+    if (pathname.endsWith("/state")) {
+      if (gateway.stateFailures > 0) {
+        gateway.stateFailures -= 1;
+        return gateway.failState(init.signal!);
+      }
+      return Response.json({ values: { messages: gateway.saved } });
+    }
+    if (pathname.includes("/messages/page")) {
+      const saved = gateway.emptyPages > 0 ? [] : gateway.saved;
+      gateway.emptyPages -= 1;
+      const data = saved.map((content, index) => ({
+        seq: index + 1,
+        run_id: `run-${turn}`,
+        content,
+        metadata: {},
+        created_at: "2026-11-27T00:00:00Z",
+      }));
+      return Response.json({ data, has_more: false, next_before_seq: null });
+    }
+    if (!pathname.endsWith("/stream")) return otherFetch(url, init);
+    if (init.method === "POST") {
+      turn += 1;
+      gateway.status = "running";
+      ({ input } = JSON.parse(init.body as string));
+      gateway.saved.push(...input.messages);
+      gateway.requests.push("send");
+      return sse(gateway.firstAnswer ?? frame(1));
+    }
+    const cursor = new Headers(init.headers).get("Last-Event-ID");
+    gateway.requests.push(cursor ?? "");
+    if (gateway.failures > 0) {
+      gateway.failures -= 1;
+      return gateway.fail(init.signal!);
+    }
+    const end =
+      gateway.status === "success" ? "event: end\ndata: null\n\n" : "";
+    return sse(cursor === "1-0" ? frame(2) + end : frame(1));
+  };
+  rs.stubGlobal("fetch", (url: string, init: RequestInit) => {
+    const aborted = new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () =>
+        reject(new DOMException("AbortError", "AbortError")),
+      );
+    });
+    return Promise.race([respond(url, init), aborted]);
+  });
+  return gateway;
+}
+
+async function send(
+  result: { current: ReturnType<typeof useThreadStream> },
+  text: string,
+) {
+  await act(async () => {
+    await result.current.sendMessage("thread-1", { text, files: [] });
+    await rs.advanceTimersByTimeAsync(100);
+  });
+}
+
+async function waitSeconds(seconds: number) {
+  for (let i = 0; i < seconds; i++) {
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(1000);
+    });
+  }
+}
+
+function shownText(result: { current: ReturnType<typeof useThreadStream> }) {
+  return result.current.thread.messages.map(({ content }) =>
+    typeof content === "string"
+      ? content
+      : content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+  );
+}
+
+test.each(["refused", "502", "closed early", "empty response"])(
+  "continues each reply where it stopped (%s)",
+  async (mode) => {
+    const gateway = mockGateway();
+    if (mode === "502") gateway.fail = () => new Response("", { status: 502 });
+    if (mode === "empty response") {
+      gateway.fail = () =>
+        new Response("", { headers: { "Content-Type": "text/event-stream" } });
+    }
+    const onFinish = rs.fn();
+    const { result, unmount } = renderThread(onFinish);
+    await flushFrames();
+
+    const shown: string[] = [];
+    for (const [index, question] of ["First", "Second"].entries()) {
+      gateway.requests = [];
+      gateway.failures = mode === "closed early" ? 0 : 5;
+      await send(result, question);
+      expect(shownText(result)).toEqual([...shown, question, "1"]);
+      act(() =>
+        mode === "closed early"
+          ? gateway.connection.close()
+          : gateway.connection.error(new TypeError("network error")),
+      );
+      await waitSeconds(60);
+
+      shown.push(question, "12");
+      expect(shownText(result)).toEqual(shown);
+      expect(new Set(gateway.requests)).toEqual(new Set(["send", "1-0"]));
+      expect(onFinish).toHaveBeenCalledTimes(index);
+
+      await act(async () => {
+        gateway.end();
+        await rs.advanceTimersByTimeAsync(100);
+      });
+      expect(shownText(result)).toEqual(shown);
+      expect(onFinish).toHaveBeenCalledTimes(index + 1);
+    }
+    expect(toastMockState.error).not.toHaveBeenCalled();
+    unmount();
+  },
+);
+
+test.each(["finished", "running", "502", "broken event", "missing run"])(
+  "shows the saved reply when the stream stays unreachable (%s)",
+  async (status) => {
+    const gateway = mockGateway();
+    gateway.failures = Infinity;
+    if (status === "502") {
+      gateway.fail = () => new Response("", { status: 502 });
+    }
+    if (status === "missing run") {
+      gateway.readRun = async () => new Response("", { status: 404 });
+    }
+    if (status === "broken event") {
+      gateway.fail = () =>
+        new Response("id: 2-0\nevent: messages\ndata: {\n\n", {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    act(() => gateway.connection.error(new TypeError("network error")));
+    const saved = status === "finished" || status === "missing run";
+    if (saved) gateway.saveReply();
+    await waitSeconds(60);
+    // Without its record, nothing says that the reply is whole.
+    expect(toastMockState.error).toHaveBeenCalledTimes(
+      status === "missing run" ? 1 : 0,
+    );
+    if (!saved) {
+      expect(shownText(result)).toEqual(["Count", "1"]);
+      expect(result.current.thread.isLoading).toBe(true);
+    }
+    if (status === "broken event") {
+      expect(gateway.requests).toEqual(["send", "1-0"]);
+    }
+
+    if (!saved) gateway.saveReply();
+    await waitSeconds(60);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    // Starting over would add the first part twice.
+    expect(new Set(gateway.requests)).toEqual(new Set(["send", "1-0"]));
+    unmount();
+  },
+);
+
+test("loads the reply once an unreachable Gateway is back", async () => {
+  const gateway = mockGateway();
+  const { result, unmount } = renderThread();
+  await flushFrames();
+  await send(result, "Count");
+  gateway.down = true;
+  act(() => gateway.connection.error(new TypeError("network error")));
+  await waitSeconds(300);
+  expect(shownText(result)).toEqual(["Count", "1"]);
+
+  gateway.saveReply();
+  gateway.down = false;
+  await waitSeconds(20);
+  expect(shownText(result)).toEqual(["Count", "12"]);
+  expect(result.current.thread.isLoading).toBe(false);
+  expect(new Set(gateway.requests)).toEqual(new Set(["send", "1-0"]));
+  expect(toastMockState.error).not.toHaveBeenCalled();
+  unmount();
+});
+
+test("Stop still cancels the run during the last check", async () => {
+  const gateway = mockGateway();
+  gateway.failures = Infinity;
+  gateway.readRun = rs.fn(() => new Promise<Response>(() => undefined));
+  const { result, unmount } = renderThread();
+  await flushFrames();
+  await send(result, "Count");
+  act(() => gateway.connection.error(new TypeError("network error")));
+  await waitSeconds(60);
+  expect(gateway.readRun).toHaveBeenCalled();
+
+  await act(async () => {
+    void result.current.thread.stop();
+    await rs.advanceTimersByTimeAsync(100);
+  });
+  expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+  expect(toastMockState.error).not.toHaveBeenCalled();
+  unmount();
+});
+
+// The Gateway writes an event's ID after its data.
+test.each(["data: ", "{}]", "\nid: ", "\nid: 2", "\nid: 2-0\n"])(
+  "shows an event once when the response ends after %j",
+  async (text) => {
+    const gateway = mockGateway();
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    await act(async () => {
+      gateway.cut(text);
+      await rs.advanceTimersByTimeAsync(100);
+    });
+    await waitSeconds(5);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(gateway.requests).toEqual(["send", "1-0"]);
+    unmount();
+  },
+);
+
+test.each(["missing", "error"])(
+  "keeps the partial reply when only the question was saved (run %s)",
+  async (status) => {
+    const gateway = mockGateway();
+    gateway.failures = Infinity;
+    gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    if (status === "missing") {
+      gateway.readRun = async () => new Response("", { status: 404 });
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    gateway.status = status;
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(60);
+    expect(shownText(result)).toEqual(["Count", "1"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    expect(toastMockState.error).toHaveBeenCalledTimes(1);
+    unmount();
+  },
+);
+
+describe.each(["sent", "reopened"])("a %s question", (opened) => {
+  const answers = {
+    nothing: "",
+    "a heartbeat": ": heartbeat\n\n",
+    "metadata without an id": 'event: metadata\ndata: {"run_id":"run-1"}\n\n',
+    "a custom event": "event: custom\ndata: {}\n\n",
+    ...(opened === "sent" && {
+      "a cut event": "event: messages\ndata: [{",
+    }),
+  };
+  test.each(
+    Object.entries(answers).flatMap(([first, answer]) => [
+      { first, then: "rejoins", answer },
+      { first, then: "409", answer },
+    ]),
+  )("goes on when the stream closes after $first ($then)", async (given) => {
+    const { then, answer } = given;
+    const gateway = mockGateway();
+    gateway.firstAnswer = answer;
+    const notHere = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    if (then === "409") {
+      gateway.failures = Infinity;
+      gateway.fail = notHere;
+    }
+    if (opened === "reopened") {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+      gateway.failures += 1;
+      gateway.fail = () => {
+        gateway.fail = notHere;
+        return new Response(gateway.firstAnswer, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      };
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") {
+      await send(result, "Count");
+      act(() => gateway.connection.close());
+    }
+    await waitSeconds(7);
+    expect(result.current.thread.isLoading).toBe(true);
+    gateway.saveReply();
+    if (then === "rejoins") {
+      expect(shownText(result)).toEqual(["Count", "1"]);
+      expect(gateway.requests).toEqual([opened === "sent" ? "send" : "-1", ""]);
+      // The rest of the reply still arrives when the connection breaks again.
+      act(() => gateway.connection.close());
+    }
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    expect(toastMockState.error).not.toHaveBeenCalled();
+    expect(gateway.requests.slice(1)).not.toContain("send");
+    unmount();
+  });
+
+  test.each([
+    "",
+    ": heartbeat\n\n",
+    "event: custom\ndata: {}\n\n",
+    "event: messages\ndata: [{",
+    "409",
+  ])("goes on when the first stream after a gap sends %j", async (answer) => {
+    const gateway = mockGateway();
+    const gap = gapResponse("1-0");
+    const lost = answer === "409";
+    const answers = [
+      lost
+        ? Response.json(NOT_ON_THIS_WORKER, { status: 409 })
+        : new Response(answer, { headers: gap.headers }),
+    ];
+    if (opened === "sent") gateway.firstAnswer = await gap.text();
+    else {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+      answers.unshift(gap);
+    }
+    gateway.failures = answers.length;
+    gateway.fail = () => answers.shift()!;
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") await send(result, "Count");
+    await waitSeconds(5);
+    expect(gateway.requests.slice(1)).toEqual(lost ? ["1-0"] : ["1-0", "1-0"]);
+    expect(shownText(result)).toEqual(lost ? ["Count"] : ["Count", "2"]);
+    expect(result.current.thread.isLoading).toBe(true);
+    act(() => (lost ? gateway.saveReply() : gateway.end()));
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    expect(toastMockState.error).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  test.each([401, 404])("stops once when it gets a %d", async (status) => {
+    const gateway = mockGateway();
+    if (opened === "reopened") {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+    }
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") await send(result, "Count");
+    const refuse = () => new Response("", { status });
+    const { readRun } = gateway;
+    gateway.fail = refuse;
+    gateway.failures = 1;
+    gateway.readRun = async () => {
+      gateway.readRun = readRun;
+      return refuse();
+    };
+    gateway.failState = refuse;
+    gateway.stateFailures = 1;
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "1"]);
+    expect(gateway.requests.slice(1)).toEqual(["1-0"]);
+    expect(toastMockState.error).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+    unmount();
+  });
+
+  test.each([
+    ["409", "success", 0],
+    ["409", "running", 0],
+    ["409", "error", 0],
+    ["409", "waiting_for_input", 0],
+    ["409", "success", 20],
+    ["refused", "success", 0],
+    ["refused", "running", 0],
+    ["refused", "running", 20],
+  ])(
+    "shows the saved reply (stream %s, run %s, %d failed reads)",
+    async (stream, status, stateFailures) => {
+      const gateway = mockGateway();
+      if (opened === "reopened") {
+        gateway.start();
+        window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+      }
+      const { result, unmount } = renderThread();
+      await flushFrames();
+      if (opened === "sent") await send(result, "Count");
+      const first = gateway.requests.length;
+      expect(first).toBe(1);
+      gateway.failures = Infinity;
+      if (stream === "409") {
+        gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+      }
+      gateway.stateFailures = stateFailures;
+      if (status !== "running") gateway.saveReply();
+      gateway.status = status;
+      act(() => gateway.connection.error(new TypeError("network error")));
+      await waitSeconds(240);
+      expect(toastMockState.error.mock.calls).toEqual(
+        status === "error" ? [["The model failed"]] : [],
+      );
+      expect(shownText(result)).toEqual([
+        "Count",
+        status === "running" ? "1" : "12",
+      ]);
+
+      if (status === "running") gateway.saveReply();
+      await waitSeconds(stateFailures > 0 ? 240 : 20);
+      expect(shownText(result)).toEqual(["Count", "12"]);
+      expect(result.current.thread.isLoading).toBe(false);
+      expect(new Set(gateway.requests.slice(first))).toEqual(new Set(["1-0"]));
+      unmount();
+    },
+  );
+
+  // One kind of request goes wrong while the rest of the Gateway works.
+  test.each([
+    "the runs list fails for a minute",
+    "the run lookup fails",
+    "the run lookup asks to try again",
+    "the run lookup and the runs list fail",
+    "the state always fails",
+    "the state fails after a gap",
+    "another worker has the run",
+    "another worker has the run after a gap",
+    "the stream is empty after a gap",
+    "the stream goes on without the part in a gap",
+    "the last messages page is empty",
+    "the stream does not answer",
+    "the stream opens but stays silent",
+    "the run lookup does not answer",
+    "the state does not answer",
+    "the state does not answer after a gap",
+    "the run lookup stops halfway",
+    "the state stops halfway",
+  ])("shows the saved reply when %s", async (problem) => {
+    const gateway = mockGateway();
+    if (opened === "reopened") {
+      gateway.start();
+      window.sessionStorage.setItem("lg:stream:thread-1", "run-1");
+    }
+    const { failState } = gateway;
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    if (opened === "sent") await send(result, "Count");
+
+    const noAnswer = () => new Promise<Response>(() => undefined);
+    const halfAnswer = async (signal: AbortSignal) =>
+      new Response(
+        new ReadableStream({
+          start(body) {
+            signal.addEventListener("abort", () => body.error(signal.reason));
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    const noStream = (signal?: AbortSignal) => {
+      if (problem.endsWith("silent")) return halfAnswer(signal!);
+      if (problem.startsWith("the stream goes on")) {
+        gateway.saveReply();
+        const data = [{ id: "answer-1", type: "ai", content: "!" }, {}];
+        return new Response(
+          `event: messages\ndata: ${JSON.stringify(data)}\nid: 3-0\n\nevent: end\ndata: null\n\n`,
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      if (problem.startsWith("the stream does not")) return noAnswer();
+      return problem.startsWith("the stream is empty")
+        ? new Response("", { headers: { "Content-Type": "text/event-stream" } })
+        : Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    };
+    gateway.failures = Infinity;
+    gateway.fail = noStream;
+    if (problem.endsWith("a gap")) {
+      gateway.fail = () => {
+        gateway.fail = noStream;
+        return gapResponse(problem.includes("goes on") ? "2-0" : null);
+      };
+    }
+    if (problem.includes("runs list")) {
+      gateway.listFailures = problem.endsWith("minute") ? 30 : 10;
+    }
+    if (problem.startsWith("the run lookup")) {
+      const { readRun } = gateway;
+      gateway.readRun = async () => new Response("", { status: 503 });
+      if (problem.endsWith("answer")) gateway.readRun = noAnswer;
+      if (problem.endsWith("halfway")) gateway.readRun = halfAnswer;
+      if (problem.endsWith("try again")) {
+        gateway.readRun = async () => {
+          gateway.readRun = readRun;
+          return new Response("", { status: 408 });
+        };
+      }
+    }
+    if (problem.startsWith("the state")) {
+      gateway.stateFailures = problem.includes("always") ? Infinity : 20;
+      if (problem.includes("answer")) gateway.failState = noAnswer;
+      if (problem.endsWith("halfway")) gateway.failState = halfAnswer;
+      if (gateway.failState !== failState) gateway.stateFailures = 1;
+    }
+    gateway.emptyPages = problem.startsWith("the last") ? Infinity : 0;
+
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(7);
+    if (gateway.status === "running") gateway.saveReply();
+    await waitSeconds(600);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.thread.isLoading).toBe(false);
+    expect(toastMockState.error).not.toHaveBeenCalled();
+
+    // Nothing keeps asking once the reply is complete.
+    const reads = clientMockState.listRuns.mock.calls.length;
+    const streams = gateway.requests.length;
+    await waitSeconds(30);
+    expect(clientMockState.listRuns).toHaveBeenCalledTimes(reads);
+    expect(gateway.requests).toHaveLength(streams);
+    unmount();
+  });
+});
+
+test.each(["missing", "failed"])(
+  "is done with a %s run while the runs list hangs",
+  async (ending) => {
+    const gateway = mockGateway();
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await send(result, "Count");
+    gateway.failures = Infinity;
+    gateway.fail = () => Response.json(NOT_ON_THIS_WORKER, { status: 409 });
+    gateway.saveReply();
+    if (ending === "missing") {
+      gateway.readRun = async () => new Response("", { status: 404 });
+    } else {
+      gateway.status = "error";
+    }
+    clientMockState.listRuns.mockReturnValue(new Promise(() => undefined));
+    act(() => gateway.connection.error(new TypeError("network error")));
+    await waitSeconds(10);
+    expect(shownText(result)).toEqual(["Count", "12"]);
+    expect(result.current.activeRunId).toBeUndefined();
+    unmount();
+  },
+);

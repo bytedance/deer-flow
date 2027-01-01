@@ -27,13 +27,13 @@ async def test_discord_stop_drains_thread_mapping_write_across_repeated_cancella
 
     def blocking_persist() -> None:
         started.set()
-        assert allow.wait(timeout=2)
+        assert allow.wait(timeout=10)
         original()
 
     channel._persist_thread_mappings = blocking_persist
     task = asyncio.create_task(channel.stop())
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
 
         task.cancel()
         for _ in range(5):

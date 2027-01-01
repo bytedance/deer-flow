@@ -65,11 +65,13 @@ lookup cost one generation instead of the run. REST
 reads (`GET /threads/{id}/state`, `POST /threads/{id}/history`) stamp through
 `events/message_seq.py::stamp_messages_with_seq`, the request-scoped
 counterpart: everything a checkpoint still holds is already persisted, so one
-batched lookup resolves the whole list. The db store prefilters candidate rows
-in SQL (a LIKE clause per wanted raw id, wildcards escaped; an id `json.dumps`
-would escape falls the set back to the full scan) so a wanted identity absent
-from the feed — a message still streaming — does not force a full
-fetch-and-decode of every message row's tool outputs on long threads.
+batched lookup resolves the whole list. The database store filters candidates
+in SQL so a missing id does not force the client to fetch every tool output.
+Small lookups and PostgreSQL use one escaped `LIKE` per id. For large lookups
+SQLite reads a single bound array with `json_each` to stay within its expression
+depth limit. The array includes both `X` and `X__user` so the same human turn
+matches either spelling. Ids that require JSON escaping still trigger a full
+scan. Python checks the exact message identity and keeps the earliest seq.
 `deerflow_seq` is server-owned display metadata: the gateway strips it from
 client input, because a welded-in seq goes stale when a fork re-seeds the feed
 (#4380).
@@ -377,7 +379,7 @@ Checkpointer storage runs in one of two channel modes, selected by `checkpoint_c
 **Where things live**:
 - `runtime/checkpoint_mode.py` — mode + snapshot-frequency freeze, marker injection, delta detection, compatibility gate, both error types
 - `runtime/checkpoint_state.py` — `CheckpointStateAccessor`, `CheckpointStateRead` (materialized state and pending task writes from one checkpoint tuple via the graph-resolved saver; used by `GET /api/threads/{thread_id}` so retention cannot mix two heads; interrupt recovery follows only the selected parent ancestry), `build_state_mutation_graph`, `RollbackPoint`
-- `checkpoint_patches.py` (package root) — the one remaining patch: `BinaryOperatorAggregate` unwrapping an `Overwrite` first write into an empty channel (#4380; probe-guarded). The `InMemorySaver` delta-history patch is gone: `langgraph-checkpoint` 4.2.0 fixed that write loss upstream (#8526) while keeping its override. The 4.3.0 floor also keeps same-superstep replay in live task-path order; SQLite 3.1.2 and Postgres 3.1.3 carry the matching saver behavior, including paged Postgres ancestor walks. Dependency floors plus the migration, ordering and pagination contract tests are the gates — never re-add version-guarded saver patches or defect-triggered skips.
+- `checkpoint_patches.py` (package root) — the one remaining patch: `BinaryOperatorAggregate` unwrapping an `Overwrite` first write into an empty channel (#4380; probe-guarded). The `InMemorySaver` delta-history patch is gone: `langgraph-checkpoint` 4.2.0 fixed that write loss upstream (#8526) while keeping its override. The 4.3.0 floor also keeps same-superstep replay in live task-path order; SQLite 3.1.2 and Postgres 3.1.3 carry the matching saver behavior, including paged Postgres ancestor walks. The Postgres floor is now 3.2.1 so an open checkpoint iterator can share an async saver with a concurrent read on another pool connection. Single connections still serialize access. Dependency floors plus the migration, ordering and pagination contract tests are the gates — never re-add version-guarded saver patches or defect-triggered skips.
 - `agents/thread_state.py` — `ThreadState`/`DeltaThreadState`, `delta_messages_field` / `DELTA_MESSAGES_FIELD` (`DeltaChannel` at the configured `snapshot_frequency`, default 10), schema adaptation helpers
 - `runtime/context_compaction.py` — compaction via accessor + mutation graph (reference consumer). Runs stamp their effective agent into server-owned checkpoint metadata; manual compaction uses that binding—not request `agent_name`—for memory policy and bucket. Missing/invalid legacy bindings and unreadable agent configs fail closed by skipping the optional flush while compaction may continue with the default model; a missing pre-binding checkpoint emits a warning so the skipped write is observable.
 - `runtime/checkpoint_cache/` + `runtime/checkpointer/cached_saver.py` — delta-mode checkpoint history cache; checkpoint state reads MUST go through `CheckpointStateAccessor`, and the checkpointer may be a `CachedHistorySaver` wrapper — never rely on concrete saver types

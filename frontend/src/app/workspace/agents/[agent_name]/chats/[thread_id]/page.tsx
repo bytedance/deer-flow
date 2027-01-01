@@ -301,7 +301,11 @@ export default function AgentChatPage() {
       const choice = await prepareModelControl(message.text);
       if (submissionEpochRef.current !== submissionEpoch)
         throw new Error("thread-submission-stale");
-      const modelInput = modelTaskInput(message.text, choice);
+      const modelInput = modelTaskInput(
+        message.text,
+        choice,
+        options?.additionalKwargs,
+      );
       const runContext: Record<string, unknown> = { agent_name };
       if (
         choice?.scope === "conversation" &&

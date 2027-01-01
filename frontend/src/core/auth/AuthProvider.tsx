@@ -49,6 +49,14 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
  */
 export const AuthDisabledContext = createContext(false);
 
+export function AuthDisabledProvider({ children }: { children: ReactNode }) {
+  return (
+    <AuthDisabledContext.Provider value={true}>
+      {children}
+    </AuthDisabledContext.Provider>
+  );
+}
+
 interface AuthProviderProps {
   children: ReactNode;
   initialUser: User | null;

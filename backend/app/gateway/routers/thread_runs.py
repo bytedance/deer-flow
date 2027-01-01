@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from app.gateway.artifact_archive import ArtifactArchiveError, ArtifactArchiveResult, build_artifact_archive
-from app.gateway.authz import require_cancel_permission_if, require_permission
+from app.gateway.authz import get_auth_context, require_cancel_permission_if, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
     CheckpointLineageTimeoutError,
@@ -75,6 +75,7 @@ from app.gateway.services import (
     _refresh_store_backed_run,
     build_thread_checkpoint_state_accessor,
     format_step_limit_fallback_message,
+    public_run_outcome,
     read_wait_run_result,
     serialize_wait_run_status,
     sse_consumer,
@@ -90,7 +91,7 @@ from deerflow.agents.human_input import extract_unanswered_human_input_request, 
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
-from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
+from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES, MAX_EVENT_SEQ
 from deerflow.coordination_references import MAX_WORKER_REFERENCES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
@@ -361,6 +362,11 @@ class RunResponse(BaseModel):
     error: str | None = Field(default=None, exclude_if=lambda value: value is None, description="Public failure summary for runs in error status.")
 
 
+class RunDetailResponse(RunResponse):
+    output_status: Literal["ready", "needs_input", "invalid"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    structured_response: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class ThreadRunsPageResponse(BaseModel):
     data: list[RunResponse]
     has_more: bool
@@ -531,7 +537,7 @@ def _public_run_error(record: RunRecord) -> str | None:
     return format_step_limit_fallback_message(int(match[1])) if match else STEP_LIMIT_FALLBACK_MESSAGE
 
 
-def _record_to_response(record: RunRecord) -> RunResponse:
+def _record_to_response(record: RunRecord, *, detail: bool = False) -> RunResponse:
     kwargs = dict(record.kwargs or {})
     legacy_idempotency_request = kwargs.pop(_LEGACY_IDEMPOTENCY_REQUEST_KEY, None)
     if isinstance(legacy_idempotency_request, dict) and legacy_idempotency_request.get("kind") == "resume":
@@ -542,11 +548,13 @@ def _record_to_response(record: RunRecord) -> RunResponse:
     if "config" in kwargs:
         kwargs["config"] = redact_config_secrets(kwargs["config"])
 
-    return RunResponse(
+    status, output = public_run_outcome(record)
+    response_model = RunDetailResponse if detail else RunResponse
+    return response_model(
         run_id=record.run_id,
         thread_id=record.thread_id,
         assistant_id=record.assistant_id,
-        status=record.status.value,
+        status=status,
         metadata=redact_metadata_secrets(record.metadata),
         kwargs=kwargs,
         multitask_strategy=record.multitask_strategy,
@@ -562,6 +570,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         message_count=record.message_count,
         stop_reason=record.stop_reason,
         error=_public_run_error(record),
+        **(output if detail else {}),
     )
 
 
@@ -1563,6 +1572,10 @@ async def wait_run(
     status without blocking. A reused completed run also returns durable
     status: the latest thread checkpoint may belong to a later run.
     """
+    if "final_response_schema" in (body.context or {}):
+        auth = get_auth_context(request)
+        if auth is not None and not auth.has_permission("runs", "read"):
+            raise HTTPException(403, "Permission denied: runs:read")
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
     # created and reused describe this request, not the shared cached record,
@@ -1746,7 +1759,7 @@ async def list_runs_page(
     )
 
 
-@router.get("/{thread_id}/runs/{run_id}", response_model=RunResponse)
+@router.get("/{thread_id}/runs/{run_id}", response_model=RunDetailResponse)
 @require_permission("runs", "read", owner_check=True)
 async def get_run(thread_id: ThreadId, run_id: str, request: Request) -> RunResponse:
     """Get details of a specific run."""
@@ -1755,7 +1768,9 @@ async def get_run(thread_id: ThreadId, run_id: str, request: Request) -> RunResp
     record = await run_mgr.get(run_id, user_id=user_id)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
-    return _record_to_response(record)
+    if isinstance(getattr(record, "final_output", None), dict) and user_id is not None and getattr(record, "user_id", None) != user_id:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return _record_to_response(record, detail=True)
 
 
 @router.post("/{thread_id}/runs/{run_id}/cancel")
@@ -1795,9 +1810,13 @@ async def cancel_run(
     ):
         if wait and record.task is not None:
             try:
-                await record.task
+                # The manager has already requested cancellation. A cancelled
+                # HTTP waiter must not cancel the worker again during finalization.
+                await asyncio.shield(record.task)
             except asyncio.CancelledError:
-                pass
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
             return Response(status_code=204)
         if wait and outcome == CancelOutcome.requested:
             bridge = get_stream_bridge(request)
@@ -1903,8 +1922,12 @@ async def _stream_existing_run(
             return Response(status_code=202)
         if wait and record.task is not None:
             try:
-                await record.task
-            except (asyncio.CancelledError, Exception):
+                await asyncio.shield(record.task)
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+            except Exception:
                 pass
             return Response(status_code=204)
         if wait and outcome == CancelOutcome.requested:
@@ -1962,6 +1985,9 @@ async def join_existing_run_stream(thread_id: ThreadId, run_id: str, request: Re
 # Messages / Events / Token usage endpoints
 # ---------------------------------------------------------------------------
 
+# `run_events.seq` maps to a 32-bit INTEGER on PostgreSQL, so cursor values
+# above MAX_EVENT_SEQ fail at the driver instead of returning an empty page.
+
 
 @router.get("/{thread_id}/messages")
 @require_permission("runs", "read", owner_check=True)
@@ -1969,8 +1995,8 @@ async def list_thread_messages(
     thread_id: ThreadId,
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> list[dict]:
     """Return displayable messages for a thread (across all runs), with feedback attached."""
     # Resolve the data-filter id once (None for internal callers on threads
@@ -2109,7 +2135,7 @@ async def list_thread_messages_page(
     thread_id: ThreadId,
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
-    before_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> ThreadMessagesPageResponse:
     """Return a backward page ordered by the thread-global event sequence."""
     if "after_seq" in request.query_params:
@@ -2138,8 +2164,8 @@ async def list_run_messages(
     run_id: str,
     request: Request,
     limit: int = Query(default=50, le=200, ge=1),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> dict:
     """Return paginated messages for a specific run.
 
@@ -2339,7 +2365,7 @@ async def list_run_events(
     event_types: str | None = Query(default=None),
     task_id: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
-    after_seq: int | None = Query(default=None, ge=1),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
     dispatch_message_id: Annotated[str | None, Query(min_length=1, description="Assistant message that issued the subagent call.")] = None,
 ) -> list[dict]:
     """Return the full event stream for a run (debug/audit).

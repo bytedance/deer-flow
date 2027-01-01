@@ -625,7 +625,7 @@ class CoordinationWorkers:
                 if not restart and status == "error" and run.error in (GRANT_REVOKED_ERROR, COORDINATOR_GRANT_STALE_ERROR):
                     await self.authority(owner, task_id)
                     restart = True
-            elif restart or (answering and status == "error"):
+            elif restart or (execution["resume_key"] is not None and status == "error"):
                 state = await runs.coordination_recovery_checkpoint(thread_id=thread, run_id=run.run_id)
                 if state and state.get("checkpoint_id"):
                     checkpoint_run = state.get("metadata", {}).get(WORKER_CHECKPOINT_RUN)
@@ -636,6 +636,10 @@ class CoordinationWorkers:
                             await self.repo.recover_checkpoint(owner, task_id, execution["id"], run.run_id, state["checkpoint_id"])
                             continue
                     # A reply that fails before graph entry leaves the asking run's checkpoint at the head.
+                    elif checkpoint_run and checkpoint_run != run.run_id and is_interrupt_resume(execution):
+                        pending = await runs.coordination_approval_pending(thread_id=thread, checkpoint_id=state["checkpoint_id"], frozen_input=execution["frozen_input"])
+                        if pending and await self.repo.resumes_checkpoint_run(owner, task_id, execution, checkpoint_run):
+                            status = "waiting_for_input"
                     elif not state.get("next") and checkpoint_run and (checkpoint_run == run.run_id or answering):
                         if extract_unanswered_human_input_request(state["values"].get("messages")):
                             status = WAITING_FOR_CLARIFICATION

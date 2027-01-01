@@ -227,6 +227,7 @@ class RunRepository(RunStore):
         error=None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         created_at=None,
         follow_up_to_run_id=None,
         owner_worker_id: str | None = None,
@@ -265,6 +266,7 @@ class RunRepository(RunStore):
             "error": error,
             "stop_reason": stop_reason,
             "goal_verdict": self._safe_json(goal_verdict),
+            "final_output": self._safe_json(final_output),
             "follow_up_to_run_id": follow_up_to_run_id,
             "owner_worker_id": owner_worker_id,
             "lease_expires_at": lease_dt,
@@ -435,11 +437,14 @@ class RunRepository(RunStore):
         *,
         user_id: str | None | _AutoSentinel = AUTO,
         limit=100,
+        status: str | None = None,
         before_created_at: str | None = None,
         before_run_id: str | None = None,
     ):
         resolved_user_id = resolve_user_id(user_id, method_name="RunRepository.list_by_thread")
         stmt = select(RunRow).where(RunRow.thread_id == thread_id, RunRow.operation_kind == "run")
+        if status is not None:
+            stmt = stmt.where(RunRow.status == status)
         if resolved_user_id is not None:
             stmt = stmt.where(RunRow.user_id == resolved_user_id)
         if before_created_at and before_run_id:
@@ -529,7 +534,7 @@ class RunRepository(RunStore):
             result = await session.execute(stmt)
             return {row.run_id: self._row_to_dict(row) for row in result.scalars()}
 
-    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, pause_metadata=None, owner_worker_id=None) -> bool:
+    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, final_output=None, pause_metadata=None, owner_worker_id=None) -> bool:
         values: dict[str, Any] = {"status": status, "updated_at": datetime.now(UTC)}
         if error is not None:
             values["error"] = error
@@ -547,6 +552,9 @@ class RunRepository(RunStore):
         async with self._sf() as session:
             values["change_seq"] = await self._next_change_seq(session)
             conditions = [RunRow.run_id == run_id, RunRow.status.in_(("pending", "running", "interrupted"))]
+            if final_output is not None:
+                conditions.extend([RunRow.status != "interrupted", RunRow.cancel_action.is_(None)])
+                values["final_output"] = self._safe_json(final_output)
             if owner_worker_id is not None:
                 await self._lock_owned_row(session, run_id)
                 conditions.extend([RunRow.owner_worker_id == owner_worker_id, self._live_lease_predicate(session)])
@@ -761,6 +769,7 @@ class RunRepository(RunStore):
         first_human_message: str | None = None,
         error: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         pause_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update status + token usage + convenience fields on run completion.
@@ -809,6 +818,9 @@ class RunRepository(RunStore):
                 conditions.extend([RunRow.status == status, RunRow.owner_worker_id == owner_worker_id])
             else:
                 conditions.append(RunRow.status.in_(tuple(allowed_sources)))
+                if final_output is not None:
+                    conditions.extend([RunRow.status.in_(("pending", "running")), RunRow.cancel_action.is_(None)])
+                    values["final_output"] = self._safe_json(final_output)
             if recovery is not None:
                 conditions.extend(
                     [
@@ -1063,6 +1075,7 @@ class RunRepository(RunStore):
         error: str | None = None,
         stop_reason: str | None = None,
         goal_verdict: dict[str, Any] | None = None,
+        final_output: dict[str, Any] | None = None,
         pause_metadata: dict[str, Any] | None = None,
         owner_worker_id: str | None = None,
     ) -> StatusFinalization:
@@ -1077,6 +1090,8 @@ class RunRepository(RunStore):
             values["stop_reason"] = stop_reason
         if goal_verdict is not None:
             values["goal_verdict"] = self._safe_json(goal_verdict)
+        if final_output is not None:
+            values["final_output"] = self._safe_json(final_output)
         if status == "waiting_for_input" and pause_metadata is not None:
             values["metadata_json"] = self._safe_json(pause_metadata)
 

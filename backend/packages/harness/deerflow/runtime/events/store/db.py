@@ -16,7 +16,7 @@ import weakref
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SqlTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -27,8 +27,9 @@ from deerflow.persistence.run.sql import RunRepository
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.events.message_identity import message_identity
 from deerflow.runtime.events.producer import HistorySeedAuthority, RunEventProducerRejected, current_producer
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, SessionAwareRunEventLifecycleGuard, allocate_event_seq
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user, resolve_user_id
+from deerflow.utils.messages import INJECTED_USER_MESSAGE_ID_SUFFIX
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,9 @@ class DbRunEventStore(RunEventStore):
     #: Characters json.dumps escapes in the stored content (``ensure_ascii``
     #: is False, so non-ASCII survives verbatim and stays matchable).
     _LIKE_UNSAFE_ID = re.compile(r'["\\\x00-\x1f]')
+
+    # A few LIKE probes are cheaper than parsing each row as JSON.
+    _SQLITE_ID_SET_THRESHOLD = 32
 
     @classmethod
     def _prefilter_substrings(cls, wanted: set[str]) -> list[str] | None:
@@ -331,7 +335,7 @@ class DbRunEventStore(RunEventStore):
                 async with session.begin():
                     await self._admit_events(session, [{"thread_id": thread_id, "run_id": run_id, "user_id": user_id, "event_type": event_type}])
                     max_seq = await self._max_seq_for_thread(session, thread_id)
-                    seq = (max_seq or 0) + 1
+                    seq = allocate_event_seq(max_seq)
                     row = RunEventRow(
                         thread_id=thread_id,
                         run_id=run_id,
@@ -365,10 +369,9 @@ class DbRunEventStore(RunEventStore):
                     async with session.begin():
                         await self._admit_events(session, events)
                         max_seq = await self._max_seq_for_thread(session, thread_id)
-                        seq = max_seq or 0
+                        seq = allocate_event_seq(max_seq, count=len(events))
                         rows = []
                         for e in events:
-                            seq += 1
                             content = e.get("content", "")
                             category = e.get("category", "trace")
                             metadata = e.get("metadata")
@@ -388,7 +391,8 @@ class DbRunEventStore(RunEventStore):
                             )
                             session.add(row)
                             rows.append(row)
-                        await self._raise_seq_watermark(session, thread_id, seq)
+                            seq += 1
+                        await self._raise_seq_watermark(session, thread_id, seq - 1)
                         await session.flush()
                         commit_started = True
                     return [self._row_to_dict(r) for r in rows]
@@ -444,6 +448,7 @@ class DbRunEventStore(RunEventStore):
                     existing = await session.scalar(stmt)
                     if existing is not None:
                         return self._row_to_dict(existing), False
+                    seq = allocate_event_seq(max_seq)
                     row = RunEventRow(
                         thread_id=thread_id,
                         run_id=run_id,
@@ -453,7 +458,7 @@ class DbRunEventStore(RunEventStore):
                         content=db_content,
                         content_sha256=hashlib.sha256(db_content.encode("utf-8")).hexdigest(),
                         event_metadata=metadata,
-                        seq=(max_seq or 0) + 1,
+                        seq=seq,
                         created_at=_parse_created_at(created_at),
                     )
                     session.add(row)
@@ -658,26 +663,32 @@ class DbRunEventStore(RunEventStore):
         if not wanted:
             return {}
         resolved_user_id = resolve_user_id(user_id, method_name="DbRunEventStore.get_message_seqs")
-        # ``content`` is a TEXT column holding a JSON *string* (see
-        # ``_content_to_db``), not a JSON column, so the identity fields cannot
-        # be projected in SQL — matching rows are decoded here instead. The
-        # ``content`` column carries full tool outputs, and a wanted identity
-        # absent from the feed (a message still streaming) defeats the early
-        # exit below — so without a prefilter a `/state`/`/history` read of a
-        # long thread pays a full fetch-and-decode of every message row. The
-        # LIKE prefilter keeps that cost in SQL: only rows containing a wanted
-        # id as a raw substring are fetched (false positives are re-checked by
-        # ``message_identity``; ids the prefilter cannot express fall back to
-        # the full scan).
+        # An in-flight message can defeat the early exit below. Filter in SQL
+        # to avoid fetching unrelated tool outputs, then check message_identity
+        # in Python for the exact match.
         stmt = select(RunEventRow.seq, RunEventRow.content).where(RunEventRow.thread_id == thread_id, RunEventRow.category == "message").order_by(RunEventRow.seq)
         if resolved_user_id is not None:
             stmt = stmt.where(RunEventRow.user_id == resolved_user_id)
         prefilter_ids = self._prefilter_substrings(wanted)
-        if prefilter_ids is not None:
-            stmt = stmt.where(or_(*[RunEventRow.content.like(f"%{i.replace('%', '\\%').replace('_', '\\_')}%", escape="\\") for i in prefilter_ids]))
-
         found: dict[str, int] = {}
         async with self._sf() as session:
+            if prefilter_ids is not None:
+                if len(prefilter_ids) >= self._SQLITE_ID_SET_THRESHOLD and session.get_bind().dialect.name == "sqlite":
+                    # One LIKE per id repeatedly scans each row and can exceed
+                    # SQLite's expression depth. Bind a single set including
+                    # the re-keyed spelling of each possible human message.
+                    candidates = prefilter_ids + [raw + INJECTED_USER_MESSAGE_ID_SUFFIX for raw in prefilter_ids]
+                    ids = func.json_each(json.dumps(candidates, ensure_ascii=False)).table_valued("value")
+                    # Raw JSON may repeat "id". json_extract sees only the first
+                    # value, while Python uses the last. Admit any top-level match.
+                    fields = func.json_each(RunEventRow.content).table_valued("key", "value")
+                    matches = select(1).select_from(fields).where(fields.c.key == "id", fields.c.value.in_(select(ids.c.value))).exists()
+                    # Guard json_each on the mixed TEXT column. Let Python
+                    # handle objects SQLite rejects (e.g. legacy NaN values).
+                    stmt = stmt.where(case((func.json_valid(RunEventRow.content), matches), else_=RunEventRow.content.startswith("{")))
+                else:
+                    stmt = stmt.where(or_(*[RunEventRow.content.like(f"%{i.replace('%', '\\%').replace('_', '\\_')}%", escape="\\") for i in prefilter_ids]))
+
             result = await session.execute(stmt)
             for seq, raw in result:
                 # Plain-text content (never a message dict) is skipped without
@@ -686,7 +697,7 @@ class DbRunEventStore(RunEventStore):
                     continue
                 try:
                     content = json.loads(raw)
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError, RecursionError):
                     continue
                 if not isinstance(content, dict):
                     continue
