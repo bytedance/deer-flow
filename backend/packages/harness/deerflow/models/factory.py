@@ -716,6 +716,11 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # value exactly as it would a profile-native one.
     if model_overrides:
         model_settings_from_config.update({key: value for key, value in model_overrides.items() if value is not None})
+        # Some adapters count total attempts in a separate loop above SDK retries.
+        if model_overrides.get("max_retries") == 0 and "retry_max_attempts" in model_class.model_fields:
+            model_settings_from_config["retry_max_attempts"] = 1
+            if "max_retries" not in model_class.model_fields:
+                model_settings_from_config.pop("max_retries")
     # The per-request reasoning effort layers the same way. The regular lead-agent
     # build forwards the key even when None (neither the request nor the custom
     # agent chose one), so it must leave kwargs: a profile that also yields

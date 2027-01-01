@@ -4,6 +4,21 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
+
+
+def test_standalone_studio_is_optional() -> None:
+    backend = Path(__file__).resolve().parents[1]
+    workspace = tomllib.loads((backend / "pyproject.toml").read_text(encoding="utf-8"))
+    harness = tomllib.loads((backend / "packages" / "harness" / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    studio = {"langgraph-api>=0.8.1", "langgraph-cli>=0.4.24", "langgraph-runtime-inmem>=0.30.0"}
+    names = {Requirement(dep).name for dep in studio}
+
+    for project in (harness, workspace["project"]):
+        assert names.isdisjoint(Requirement(dep).name for dep in project["dependencies"])
+    assert set(harness["optional-dependencies"]["studio"]) == studio
+    assert workspace["project"]["optional-dependencies"]["studio"] == ["deerflow-harness[studio]"]
+    assert studio <= set(workspace["dependency-groups"]["dev"])
 
 
 def test_boxlite_is_optional_harness_dependency() -> None:

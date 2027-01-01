@@ -17,6 +17,16 @@ def _gateway_import_env() -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": os.pathsep.join(python_path_entries)}
 
 
+def test_personal_mcp_config_imports_before_tools() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", "from deerflow.mcp.user_config import McpDiscoveryStatus"],
+        capture_output=True,
+        text=True,
+        env=_gateway_import_env(),
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_gateway_app_imports_first_without_subagent_import_cycle() -> None:
     """The replay gateway imports app.gateway.app in a clean process."""
     result = subprocess.run(

@@ -9,7 +9,6 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, TypedDict
 
-from deerflow.capabilities.runtime import installation_id
 from deerflow.config.extensions_config import ExtensionsConfig, read_raw_extensions_config
 from deerflow.config.paths import get_paths
 
@@ -66,6 +65,9 @@ def personal_server_name_variants(user_id: str, name: str, configuration: dict[s
 
 def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     """Read literal user values; personal files cannot resolve host $ENV secrets."""
+    # Importing capabilities initializes tools, which imports McpDiscoveryStatus.
+    from deerflow.capabilities.runtime import installation_id
+
     raw = read_user_mcp_config(user_id)
     servers = {}
     for name, definition in raw.get("mcpServers", {}).items():

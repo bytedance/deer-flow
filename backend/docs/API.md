@@ -315,6 +315,15 @@ and one `files` part per file. Set `mode` to `queue`. The text may be empty
 when the message includes files. Upload limits and thread write permission
 apply.
 
+After a Gateway crash, listing inputs or retrying a Steer update checks the
+original graph execution's checkpoint. A saved update becomes `applied` and
+retry returns HTTP 409. A confirmed undelivered update becomes `not_applied`
+and can be retried. If the checkpoint is unavailable or an older Run lacks
+enough evidence, the update stays `applying` and retry returns HTTP 409
+until the Gateway can verify delivery. For unresolved legacy inputs, each Gateway
+may defer the next checkpoint lookup on list requests for 30 seconds. Explicit
+retries always recheck immediately.
+
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry
 or remove those inputs. Their text and staged attachments are retained.
@@ -638,6 +647,91 @@ data: {"content": "Hello! I'd be happy to help.", "role": "assistant"}
 event: end
 data: {}
 ```
+
+#### Request a structured final answer
+
+For a thread-scoped `POST /api/langgraph/threads/{thread_id}/runs`,
+`/runs/wait` or `/runs/stream`, supply an inline JSON Schema in the top-level
+`context.final_response_schema`. Omitting it leaves the normal run unchanged.
+For example, a resource-creation caller could require an ID on success.
+
+```json
+{
+  "assistant_id": "lead_agent",
+  "input": {"messages": [{"role": "user", "content": "Create the requested resource."}]},
+  "context": {
+    "final_response_schema": {
+      "type": "object",
+      "properties": {
+        "outcome": {"enum": ["succeeded", "failed"]},
+        "resource_id": {"type": "string", "minLength": 1}
+      },
+      "required": ["outcome"],
+      "if": {"properties": {"outcome": {"const": "succeeded"}}},
+      "then": {"required": ["resource_id"]},
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+Use a Draft 2020-12 schema with an explicit root `"type": "object"` and no
+references. The shared validator reserves `$ref`, `$dynamicRef` and
+`$recursiveRef` throughout the schema, including property names.
+The validator treats `format` as an annotation only. For example, a string
+can pass `"format": "email"` even if it lacks an `@`. Use `pattern` to
+enforce a specific rule or validate the address in your application.
+
+The canonical schema and answer each have a 64 KiB UTF-8 limit
+and a nesting limit of 32. Invalid schemas, including explicit null, return
+422 before execution. Temporary validator unavailability returns 503.
+Admitted runs wait for a validation slot within the validation timeout.
+If a decimal loses precision during validation or serialization, the Gateway rejects the
+schema with 422 or the worker marks the answer `invalid`. Use JSON integers
+or strings for large identifiers.
+Stateless requests, managed worker runs and schemas passed via `config`
+are unsupported.
+
+Read the completed run with `GET /api/langgraph/threads/{thread_id}/runs/{run_id}`.
+Background creation still returns immediately. Streaming clients can follow
+the `Content-Location` header after completion or a replay gap. The original
+chat messages and SSE events are unchanged. An example run detail excerpt follows.
+
+```json
+{
+  "status": "success",
+  "output_status": "ready",
+  "structured_response": {"outcome": "succeeded", "resource_id": "r-42"}
+}
+```
+
+| `output_status` | Meaning and caller action |
+| --- | --- |
+| `ready` | Consume `structured_response`. Validate business facts against authoritative tool receipts. A valid object can describe a business failure. |
+| `needs_input` | This run paused for input. Check the current thread for an outstanding question or approval. Send the schema again on the new answering run. |
+| `invalid` | The final answer could not be validated or formatted. Inspect the original messages and receipts before deciding what to do. |
+| Absent | No schema was supplied, the run is active, or no complete answer was confirmed, for example after cancellation, an error or a hard stop. |
+
+Only `ready` includes an object. `status` continues to describe execution.
+An approval that has since been answered can leave the original run at
+`success` with its historical `needs_input` result. The answering run owns
+its own result. Subagent approvals handled inside an active run do not end it.
+
+The worker validates the complete visible root answer after tool calls
+and goal continuations. A match costs no additional model call. For a
+mismatch, the worker may send the schema and answer to the run's model in
+one tool-free formatting call, then validate again. This can add latency
+and model charges. Keep secrets out of schemas. A missing or invalid result
+never triggers another business action.
+
+A completed `/wait` adds these fields to the original checkpoint response
+or to the durable status response on replay. Reading this result requires
+`runs:read` in addition to `runs:create` for `/wait`. The result lives on
+the run and never becomes thread state. With the same `Idempotency-Key`,
+adding, dropping or changing the schema on either an input or a resume
+returns 409. Reordering object keys is safe. Use a new key for each new
+turn. During upgrades, send schema-bearing requests and all their retries
+only to upgraded Gateways, or wait until every worker has been upgraded.
 
 #### Referencing a previous conversation
 
@@ -1635,7 +1729,7 @@ Content-Type: multipart/form-data
 
 ```
 
-**Error behavior:** an unexpected storage failure answers `500` with `{"detail": "Failed to upload <filename>."}`; the underlying error, which can name host paths, stays in server logs.
+**Error behavior:** an unexpected storage failure answers `500` with `{"detail": "Failed to upload <filename>."}`; the underlying error, which can name host paths, stays in server logs. If the upload copy lock cannot be opened before publication, the request answers `500` with `{"detail": "Failed to prepare upload storage."}` and writes no files. A batch that exceeds the size limits answers `413`. A rejected or cancelled batch removes only files that still belong to that request; a later upload that reused a deleted name, and its Markdown companion record, stay in place.
 
 **Name collisions:** filenames are claimed unique against the thread's existing uploads and reserved atomically — a same-name upload never replaces the existing file; it lands as `document_1.pdf` (the response's `filename`/`original_filename` reflect the claimed name). Use the artifacts `PUT` endpoint for sanctioned in-place updates.
 

@@ -553,6 +553,7 @@ test.describe("Thread history", () => {
   }) => {
     const firstPrompt = "Summarize the latest quarterly report";
     const secondPrompt = "Turn the summary into an action plan";
+    const nativePrompt = "List the next steps by priority";
 
     mockLangGraphAPI(page, {
       threads: [
@@ -581,6 +582,16 @@ test.describe("Thread history", () => {
               id: "msg-ai-prompt-history-2",
               content: "Second answer",
             },
+            {
+              type: "human",
+              id: "msg-human-prompt-history-3",
+              content: [{ type: "input_text", text: nativePrompt }],
+            },
+            {
+              type: "ai",
+              id: "msg-ai-prompt-history-3",
+              content: "Third answer",
+            },
           ],
         },
       ],
@@ -590,11 +601,15 @@ test.describe("Thread history", () => {
     await expect(page.getByText("Second answer")).toBeVisible({
       timeout: 15_000,
     });
+    await expect(page.getByText("Third answer")).toBeVisible();
 
     const textarea = page.locator("textarea[name='message']");
     await expect(textarea).toBeVisible();
 
     await textarea.focus();
+    await textarea.press("ArrowUp");
+    await expect(textarea).toHaveValue(nativePrompt);
+
     await textarea.press("ArrowUp");
     await expect(textarea).toHaveValue(secondPrompt);
 
@@ -603,6 +618,9 @@ test.describe("Thread history", () => {
 
     await textarea.press("ArrowDown");
     await expect(textarea).toHaveValue(secondPrompt);
+
+    await textarea.press("ArrowDown");
+    await expect(textarea).toHaveValue(nativePrompt);
 
     await textarea.press("ArrowDown");
     await expect(textarea).toHaveValue("");

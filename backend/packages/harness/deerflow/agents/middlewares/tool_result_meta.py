@@ -20,6 +20,8 @@ from deerflow.utils.bash_exit import BASH_TOOL_NAMES, bash_exit_status
 APPROVED_ARGS_KEY = "deerflow_approval_edit"
 EDIT_DETAIL_BYTES = 1024
 TOOL_META_KEY = "deerflow_tool_meta"
+# Set next to an error stamp that only the wording of the result suggests.
+_INFERRED_FROM_TEXT_KEY = "deerflow_tool_error_inferred"
 PROGRESS_GUARD_ERROR_TYPE = "blocked_by_progress_guard"
 
 ToolResultStatus = Literal["success", "error", "partial_success"]
@@ -209,6 +211,7 @@ def normalize_tool_message(msg: ToolMessage) -> ToolMessage:
     artifact = msg.artifact if isinstance(msg.artifact, dict) else {}
     response = artifact.get("deerflow_http_response")
     category = _http_error_category(response.get("status_code")) if isinstance(response, dict) else None
+    inferred_from_text = False
     # Producer status and native exit markers describe execution. Documents do not.
     if isinstance(subagent_status, str) and subagent_status in _SUBAGENT_FAILURE_STATUSES:
         attrs = {**_UNKNOWN_ERROR}
@@ -222,8 +225,10 @@ def normalize_tool_message(msg: ToolMessage) -> ToolMessage:
     elif content.startswith(_ERROR_PREFIX):
         # Legacy tool envelopes, including unstamped read_file checkpoints, use
         # this prefix. Producer-stamped successful file contents return above.
+        inferred_from_text = True
         meta = _make_meta(status="error", source="tool_return", **_UNKNOWN_ERROR)
     elif msg.name != "read_file" and _extract_json_error_text(content) is not None:
+        inferred_from_text = True
         meta = _make_meta(status="error", source="tool_return", **_UNKNOWN_ERROR)
     elif failed_bash:
         meta = _make_meta(status="error", source="content_analysis", **_UNKNOWN_ERROR)
@@ -232,8 +237,27 @@ def normalize_tool_message(msg: ToolMessage) -> ToolMessage:
 
     updated_kwargs = dict(msg.additional_kwargs or {})
     updated_kwargs[TOOL_META_KEY] = meta
+    # A failed bash exit is evidence of its own, whatever the output begins with.
+    if inferred_from_text and not failed_bash:
+        updated_kwargs[_INFERRED_FROM_TEXT_KEY] = True
     msg.additional_kwargs = updated_kwargs
     return msg
+
+
+def reports_failure(msg: ToolMessage) -> bool:
+    """Whether the tool call failed, judged by its status and not by its wording.
+
+    Counts a raised exception, an error status or stamp set by the producer, a
+    structured HTTP failure and a failed bash exit. A successful report may begin
+    with ``Error:``, so an error that was only inferred from text does not count.
+    """
+    if msg.status == "error":
+        return True
+    kwargs = msg.additional_kwargs or {}
+    if TOOL_META_KEY not in kwargs:
+        kwargs = normalize_tool_message(msg.model_copy()).additional_kwargs
+    meta = kwargs[TOOL_META_KEY]
+    return isinstance(meta, dict) and meta.get("status") == "error" and not kwargs.get(_INFERRED_FROM_TEXT_KEY)
 
 
 def _command_messages(result: Command) -> list | tuple | None:

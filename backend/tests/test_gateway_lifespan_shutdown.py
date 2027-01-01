@@ -1184,7 +1184,7 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain(tmp_path, monkeyp
                 for patcher in _gateway_lifespan_patches(startup_config, pool=pool):
                     stack.enter_context(patcher)
                 stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
-                stack.enter_context(patch("langchain_mcp_adapters.sessions.create_session", side_effect=lambda _connection: SessionContext()))
+                stack.enter_context(patch("deerflow.mcp.session.create_session", side_effect=lambda _connection: SessionContext()))
                 async with lifespan(app):
                     await asyncio.wait_for(started.wait(), timeout=10)
 

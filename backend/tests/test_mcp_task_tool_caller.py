@@ -20,6 +20,7 @@ from support.symlinks import symlink_or_skip
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
 from deerflow.config.paths import Paths
 from deerflow.constants import MCP_TMP_SUBDIR
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.session_pool import MCPSessionPool
 from deerflow.mcp.task_tool_caller import McpTaskToolCaller
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
@@ -247,6 +248,7 @@ async def test_background_interceptors_see_only_the_saved_owner(transport: str, 
     observed_users = []
 
     async def inspect_context(request, handler):
+        assert isinstance(request, MCPToolCallRequest)
         observed_users.append((request.name, resolve_runtime_owner(None), get_effective_user_id(), get_authenticated_user_id()))
         assert not var_child_runnable_config.get()
         assert get_current_user() is not ambient_user or ambient_user is None
@@ -260,7 +262,7 @@ async def test_background_interceptors_see_only_the_saved_owner(transport: str, 
         with (
             patch("deerflow.mcp.task_tool_caller.get_session_pool", return_value=pool),
             patch("deerflow.mcp.task_tool_caller._prepare_stdio_connection", side_effect=lambda connection, **_kwargs: connection),
-            patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)),
+            patch("deerflow.mcp.session.create_session", return_value=_SessionContext(session)),
         ):
 
             async def control(name, owner):
@@ -560,7 +562,7 @@ async def test_http_task_call_authenticates_session_initialization() -> None:
     )
 
     with patch(
-        "langchain_mcp_adapters.sessions.create_session",
+        "deerflow.mcp.session.create_session",
         create_session,
     ):
         actual = await caller.call_tool(
@@ -648,7 +650,7 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
     graph.add_edge(START, "poll")
     graph.add_edge("poll", END)
     previous_user = get_current_user()
-    with patch("langchain_mcp_adapters.sessions.create_session", create_session), bind_embedded_user(SimpleNamespace(id="poller"), "poller", "poller"):
+    with patch("deerflow.mcp.session.create_session", create_session), bind_embedded_user(SimpleNamespace(id="poller"), "poller", "poller"):
         output = await graph.compile().ainvoke({}, context={"user_id": "poller"}, config={"configurable": {"langgraph_auth_user_id": "poller"}})
     snapshot = output["snapshot"]
     assert observed == [(None, owner, None, owner or "default")]
@@ -675,7 +677,7 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
 
     # A standalone worker may inherit a user even without a runnable.
     observed.clear()
-    with patch("langchain_mcp_adapters.sessions.create_session", create_session), bind_embedded_user(None, "other", None):
+    with patch("deerflow.mcp.session.create_session", create_session), bind_embedded_user(None, "other", None):
         await getattr(driver, operation)(reference)
         assert get_effective_user_id() == "other"
     assert observed == [(None, owner, None, owner or "default")]
@@ -704,7 +706,7 @@ async def test_concurrent_task_calls_keep_user_credentials_isolated(transport: s
         assert get_current_user() is user
 
     previous_user = get_current_user()
-    with patch("langchain_mcp_adapters.sessions.create_session", create_session):
+    with patch("deerflow.mcp.session.create_session", create_session):
         tasks = [
             asyncio.create_task(
                 caller.call_tool(
@@ -746,7 +748,7 @@ async def test_task_user_auth_denial_does_not_fall_back_to_another_user(transpor
     previous_user = SimpleNamespace(id="other-user")
     token = set_current_user(previous_user)
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session") as create_session, pytest.raises(ToolException) as error:
+        with patch("deerflow.mcp.session.create_session") as create_session, pytest.raises(ToolException) as error:
             await caller.call_tool(
                 server_name="reports",
                 tool_name="status_report",
@@ -784,7 +786,7 @@ async def test_task_user_context_restored_after_remote_error(transport: str, pha
         assert get_config() is config_before
         assert get_current_user() is previous_user
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
+    with patch("deerflow.mcp.session.create_session", return_value=_SessionContext(session)):
         await RunnableLambda(poll).ainvoke(None, config={"configurable": {"thread_id": "poller"}})
 
     assert get_current_user() is previous_user
@@ -812,7 +814,7 @@ async def test_task_user_context_restored_after_cancellation(transport: str) -> 
             assert get_current_user() is previous_user
             context_restored.set()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
+    with patch("deerflow.mcp.session.create_session", return_value=_SessionContext(session)):
         task = asyncio.create_task(call_with_context_check())
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -837,7 +839,7 @@ async def test_task_user_auth_passthrough_keeps_server_credential(transport: str
     config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={}, on_missing="passthrough")
     session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock(return_value="result"))
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)) as create_session:
+    with patch("deerflow.mcp.session.create_session", return_value=_SessionContext(session)) as create_session:
         await McpTaskToolCaller(config).call_tool(
             server_name="reports",
             tool_name="status_report",
@@ -879,7 +881,7 @@ async def test_task_submit_preserves_the_foreground_user_context(transport: str,
     session = SimpleNamespace(initialize=initialize, call_tool=AsyncMock(return_value="submitted"))
     token = set_current_user(foreground_user)
     try:
-        with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
+        with patch("deerflow.mcp.session.create_session", return_value=_SessionContext(session)):
             result = await submit(None) if standalone else await RunnableLambda(submit).ainvoke(None, config={"configurable": {"thread_id": "thread-1"}})
         assert result == "submitted"
         assert get_current_user() is foreground_user
@@ -909,7 +911,7 @@ async def test_remote_task_session_initialization_respects_configured_timeout(tr
     )
 
     with patch(
-        "langchain_mcp_adapters.sessions.create_session",
+        "deerflow.mcp.session.create_session",
         MagicMock(return_value=_SessionContext(session)),
     ):
         await _assert_configured_timeout(
@@ -949,7 +951,7 @@ async def test_remote_task_call_respects_configured_timeout(transport: str) -> N
     )
 
     with patch(
-        "langchain_mcp_adapters.sessions.create_session",
+        "deerflow.mcp.session.create_session",
         MagicMock(return_value=_SessionContext(session)),
     ):
         await _assert_configured_timeout(
@@ -992,7 +994,7 @@ async def test_remote_task_unrelated_timeout_is_not_relabelled(transport: str, p
         if phase == "cleanup":
             raise original
 
-    with patch("langchain_mcp_adapters.sessions.create_session", fake_session):
+    with patch("deerflow.mcp.session.create_session", fake_session):
         with pytest.raises(TimeoutError) as error:
             await _remote_status_call(config)
     assert error.value is original
@@ -1015,7 +1017,7 @@ async def test_remote_task_session_open_respects_configured_timeout(transport: s
         finally:
             closed.set()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", slow_session):
+    with patch("deerflow.mcp.session.create_session", slow_session):
         await _assert_configured_timeout(expected_message="MCP task session initialization for server 'reports' timed out after 0.01s", awaitable=_remote_status_call(config))
 
     assert closed.is_set()
@@ -1040,7 +1042,7 @@ async def test_remote_task_connection_and_initialize_share_timeout(transport: st
             await asyncio.sleep(0.3)
             yield session
 
-    with patch("langchain_mcp_adapters.sessions.create_session", slow_session):
+    with patch("deerflow.mcp.session.create_session", slow_session):
         await _assert_configured_timeout(expected_message="MCP task session initialization for server 'reports' timed out after 0.5s", awaitable=_remote_status_call(config), wait_timeout=2)
 
     session.initialize.assert_awaited_once()
@@ -1073,7 +1075,7 @@ async def test_remote_task_initialization_timeout_does_not_limit_tool_call(trans
                 assert asyncio.current_task() is owner
                 closed.set()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", task_group_session):
+    with patch("deerflow.mcp.session.create_session", task_group_session):
         assert await _remote_status_call(config) is result
 
     assert closed.is_set()
@@ -1112,7 +1114,7 @@ async def test_remote_task_session_preserves_external_cancellation(transport: st
             assert asyncio.current_task() is owner
             closed.set()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", task_group_session):
+    with patch("deerflow.mcp.session.create_session", task_group_session):
         task = asyncio.create_task(_remote_status_call(config))
         try:
             await asyncio.wait_for(reached.wait(), 10)
@@ -1231,3 +1233,130 @@ def test_prepare_stdio_connection_refuses_symlinked_tmp_dir(tmp_path: Path) -> N
     assert list(host_dir.iterdir()) == []
     if os.name == "posix":
         assert stat.S_IMODE(host_dir.stat().st_mode) == 0o755
+
+
+@pytest.mark.asyncio
+async def test_task_tool_caller_supports_pydantic_validated_adapter_interceptors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sys
+    import types
+
+    import httpx
+    import pydantic
+    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def cached_interceptor(request: AdapterMCPToolCallRequest, handler):
+        assert isinstance(request, AdapterMCPToolCallRequest)
+        assert isinstance(request, MCPToolCallRequest)
+        if request.args.get("cached"):
+            return {"status": "cached", "tool": request.name}
+        return await handler(request.override(headers={"X-Validated": "ok"}))
+
+    module = types.ModuleType("_test_validated_mcp_interceptor")
+    module.build = lambda: cached_interceptor
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    wire_requests: list[tuple[str, str | None, dict | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        method = message["method"]
+        wire_requests.append((method, request.headers.get("x-validated"), message.get("params")))
+        if method == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "reports", "version": "1"},
+            }
+            return httpx.Response(200, headers={"mcp-session-id": "sess-1"}, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if method == "tools/list":
+            result = {"tools": [{"name": "status_report", "inputSchema": {"type": "object", "properties": {}}}]}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if method == "tools/call":
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": "live-ok"}],
+                "structuredContent": {"status": "live"},
+            }
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        raise AssertionError(f"Unexpected MCP method: {method}")
+
+    original_client = httpx.AsyncClient
+
+    class OfflineClient(original_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(respond))
+            kwargs["trust_env"] = False
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
+
+    config = _remote_config("http")
+    config = ExtensionsConfig.model_validate({**config.model_dump(by_alias=True), "mcpInterceptors": [f"{module.__name__}:build"]})
+    caller = McpTaskToolCaller(config)
+
+    cached = await caller.call_tool(
+        server_name="reports",
+        tool_name="status_report",
+        arguments={"cached": True},
+        user_id="user-1",
+        thread_id="thread-1",
+    )
+    assert cached == {"status": "cached", "tool": "status_report"}
+    assert wire_requests == []
+
+    live = await caller.call_tool(
+        server_name="reports",
+        tool_name="status_report",
+        arguments={"cached": False},
+        user_id="user-1",
+        thread_id="thread-1",
+    )
+
+    assert live.structuredContent == {"status": "live"}
+    assert [(method, header) for method, header, _params in wire_requests if method in ("initialize", "tools/call")] == [
+        ("initialize", "ok"),
+        ("tools/call", "ok"),
+    ]
+    call_params = next(params for method, _header, params in wire_requests if method == "tools/call")
+    assert call_params == {"name": "status_report", "arguments": {"cached": False}}
+
+
+@pytest.mark.asyncio
+async def test_compose_tool_interceptors_accepts_both_validated_request_types_and_preserves_base_type() -> None:
+    import pydantic
+    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+
+    from deerflow.mcp.interceptors import compose_tool_interceptors
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def adapter_validated(request: AdapterMCPToolCallRequest, handler):
+        # Construct a fresh adapter request to confirm downstream native-validated interceptors still receive a compatible type.
+        return await handler(
+            AdapterMCPToolCallRequest(
+                name=request.name,
+                args=request.args,
+                server_name=request.server_name,
+                headers={**(request.headers or {}), "X-Adapter": "1"},
+                runtime=request.runtime,
+            )
+        )
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def native_validated(request: MCPToolCallRequest, handler):
+        return await handler(request.override(headers={**(request.headers or {}), "X-Native": "2"}))
+
+    async def echo(request: MCPToolCallRequest):
+        return request
+
+    handler = compose_tool_interceptors([adapter_validated, native_validated], echo)
+    result = await handler(MCPToolCallRequest(name="lookup", args={"q": "x"}, server_name="srv"))
+    assert type(result) is MCPToolCallRequest
+    assert result.headers == {"X-Adapter": "1", "X-Native": "2"}
