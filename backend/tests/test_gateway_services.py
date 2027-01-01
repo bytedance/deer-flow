@@ -179,6 +179,39 @@ def _file_reference(response):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "expected"), [(3, "file"), (4, "text")])
+async def test_file_clarification_uses_worker_upload_limit(_stub_app_config, monkeypatch, count, expected):
+    """Exercise Gateway admission, run_agent and the actual ToolRuntime without injecting app_config into the request."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from app.gateway import services
+    from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
+    from deerflow.runtime import MemoryStreamBridge, RunManager, RunStatus
+    from deerflow.tools.builtins.clarification_tool import ask_clarification_tool
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    set_app_config(AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "uploads": {"max_files": 3}}))
+    fields = [{"name": f"order{i}", "type": "file", "required": True} for i in range(count)]
+    call = {"name": "ask_clarification", "id": "ask-orders", "args": {"question": "Upload orders", "fields": fields}}
+    model = Model(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="unexpected second turn")])
+    agent = create_agent(model=model, tools=[ask_clarification_tool], middleware=[ClarificationMiddleware()])
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda *_: lambda *, config: agent)
+    request = _make_start_run_request(RunManager(), stream_bridge=MemoryStreamBridge())
+    body = _run_create_request(context={"client": {"capabilities": {"clarification_uploads": True}}})
+    record = await services.start_run(body, "order-limit", request)
+    await record.task
+    assert record.status == RunStatus.success, record.error
+    checkpoint = await request.app.state.checkpointer.aget({"configurable": {"thread_id": "order-limit", "checkpoint_ns": ""}})
+    (card,) = [m for m in checkpoint["channel_values"]["messages"] if isinstance(m, ToolMessage)]
+    assert [field["type"] for field in card.artifact["human_input"]["fields"]] == [expected] * count
+
+
+@pytest.mark.asyncio
 async def test_file_clarification_orders_round_trip(orders_chat):
     chat = orders_chat
     original = await chat.client.post("orders/uploads", files={"files": ("orders.json", b"[]")})
