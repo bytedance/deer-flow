@@ -120,6 +120,7 @@ from deerflow.utils.messages import message_to_text
 from deerflow.workspace_changes import capture_workspace_snapshot, get_changed_output_paths, record_workspace_changes
 from deerflow.workspace_changes.types import WorkspaceSnapshot
 
+from .inputs import GRAPH_INVOCATION_KEY as _GRAPH_INVOCATION_KEY
 from .manager import ConflictError, RunManager, RunRecord, RunStartOutcome
 from .naming import resolve_root_run_name
 from .schemas import GOAL_RUN_HARD_STOP_REASONS as _GOAL_RUN_HARD_STOP_REASONS
@@ -377,9 +378,6 @@ _RECURSION_CAPPED_STOP_REASON = "recursion_capped"
 # ends in error without an exception; the Gateway spells it the same way.
 _RUN_ERROR_NAME = "RunError"
 _RECURSION_CAPPED_LISTED_OUTPUTS = 5
-
-
-_GRAPH_INVOCATION_KEY = "deerflow_graph_invocation_id"
 
 
 async def _graph_stream_events(stream: AsyncIterator[Any], accessor: CheckpointStateAccessor, thread_id: str, invocation_id: str, journal: RunJournal | None = None) -> AsyncIterator[Any]:
@@ -2159,6 +2157,8 @@ async def run_agent(
             # A Goal continuation is a distinct graph invocation on the same run and thread.
             invocation = uuid4()
             invocation_id = invocation.hex
+            if input_control is not None:
+                input_control.invocation_id = invocation_id
             stream_config["metadata"] = {**(stream_config.get("metadata") or {}), _GRAPH_INVOCATION_KEY: invocation_id}
             if journal is not None:
                 root_id = stream_config.get("run_id") or invocation
