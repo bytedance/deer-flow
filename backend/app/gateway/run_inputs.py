@@ -4,8 +4,10 @@ import asyncio
 import copy
 import json
 import logging
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -208,18 +210,33 @@ def _worker_input_receipt(item, run_id, request_id, consuming_run=None, unconsum
     }
 
 
-async def _reconcile_steers(inputs: RunInputs, row: dict, request: Request) -> dict:
+async def _reconcile_steers(inputs: RunInputs, row: dict, request: Request, *, polling: bool = False) -> dict:
     state = row.get("run_inputs") or {}
     if orphaned_run(row) and any(item["status"] == "applying" for item in state.get("items", [])):
         from app.gateway.services import build_thread_checkpoint_state_accessor
         from deerflow.runtime.runs.input_control import recover_steer_receipts
 
+        # A later head may never prove legacy delivery. Only defer polling the
+        # checkpoint, always serving fresh RunStore receipts and checking explicit retries.
+        legacy_poll = polling and not state.get("steer_invocations")
+        if legacy_poll:
+            key = (inputs.user_id, row["thread_id"], inputs.run_id, row.get("run_incarnation") or row.get("created_at"))
+            deadlines = getattr(request.app.state, "legacy_steer_deadlines", None)
+            if deadlines is None:
+                deadlines = request.app.state.legacy_steer_deadlines = OrderedDict()
+            if deadlines.get(key, 0) > monotonic():
+                return state
         try:
             accessor, config = await build_thread_checkpoint_state_accessor(request, thread_id=row["thread_id"], fail_closed=True)
         except Exception:
             logger.warning("Could not open checkpoints for Run %s", inputs.run_id, exc_info=True)
-            return state
-        return await recover_steer_receipts(inputs, row, accessor, config)
+        else:
+            state = await recover_steer_receipts(inputs, row, accessor, config)
+        if legacy_poll and any(item["status"] == "applying" for item in state["items"]):
+            deadlines[key] = monotonic() + 30
+            deadlines.move_to_end(key)
+            if len(deadlines) > 1024:
+                deadlines.popitem(last=False)
     return state
 
 
@@ -253,7 +270,7 @@ async def list_thread_inputs(thread_id: str, request: Request):
     for row in reversed(rows):
         inputs = RunInputs(store, row["run_id"], user_id)
         try:
-            state = await _reconcile_steers(inputs, row, request)
+            state = await _reconcile_steers(inputs, row, request, polling=True)
         except InputConflict:
             # The Run was deleted or replaced while reading its checkpoint.
             continue

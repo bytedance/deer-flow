@@ -320,7 +320,9 @@ original graph execution's checkpoint. A saved update becomes `applied` and
 retry returns HTTP 409. A confirmed undelivered update becomes `not_applied`
 and can be retried. If the checkpoint is unavailable or an older Run lacks
 enough evidence, the update stays `applying` and retry returns HTTP 409
-until the Gateway can verify delivery.
+until the Gateway can verify delivery. For unresolved legacy inputs, each Gateway
+may defer the next checkpoint lookup on list requests for 30 seconds. Explicit
+retries always recheck immediately.
 
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry

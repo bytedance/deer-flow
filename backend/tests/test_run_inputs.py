@@ -215,7 +215,7 @@ async def test_worker_records_the_steer_claim_under_its_graph_invocation(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "late_pause", "deleted"])
+@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "legacy_poll", "late_pause", "deleted"])
 async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(input_backend, monkeypatch, scenario):
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import StateGraph
@@ -241,7 +241,7 @@ async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(inpu
         await inputs.submit(input_id, "Add a summary", "steer")
         control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=saver)
         invocation = f"graph-{run_id}"
-        if scenario != "legacy":
+        if not scenario.startswith("legacy"):
             control.invocation_id = invocation
         graph = StateGraph(ThreadState).add_node("deliver", control.deliver).set_entry_point("deliver").compile(checkpointer=saver)
         config = {"configurable": {"thread_id": "thread"}, "metadata": {"deerflow_graph_invocation_id": invocation}}
@@ -269,6 +269,22 @@ async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(inpu
         assert error.value.status_code == 409
         create.assert_not_awaited()
 
+    if scenario == "legacy_poll":
+        # A later Run owns the head, so neither legacy claim can be settled.
+        clock = Mock(return_value=100.0)
+        monkeypatch.setattr(run_inputs, "monotonic", clock)
+        reads = Mock(wraps=saver.alist)
+        monkeypatch.setattr(saver, "alist", reads)
+        for _ in range(5):
+            assert await statuses() == {"written": "applying", "lost": "applying"}
+            clock.return_value += 5
+        assert reads.call_count == 1
+        await retry("written")
+        assert reads.call_count == 2
+        clock.return_value = 130.0
+        await statuses()
+        assert reads.call_count == 3
+        return
     if scenario == "late_pause":
         await control.inputs.pause()
     if scenario == "deleted":
