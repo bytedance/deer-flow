@@ -251,7 +251,7 @@ async def test_recovered_task_authenticates_as_persisted_owner(tmp_path, monkeyp
         opened_headers.append(dict(connection["headers"]))
         yield SimpleNamespace(initialize=AsyncMock(), call_tool=call_tool)
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
     first_process = _service(repo, McpTaskToolCaller(config))
     foreground_user = SimpleNamespace(id="user-1")
     user_token = set_current_user(foreground_user)
@@ -331,7 +331,7 @@ async def test_recovered_task_with_request_and_user_credentials(tmp_path, monkey
 
         yield SimpleNamespace(initialize=AsyncMock(), call_tool=call_tool)
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
     first_process = _service(repo, McpTaskToolCaller(config))
 
     @tool

@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from app.gateway.artifact_archive import ArtifactArchiveError, ArtifactArchiveResult, build_artifact_archive
-from app.gateway.authz import require_cancel_permission_if, require_permission
+from app.gateway.authz import get_auth_context, require_cancel_permission_if, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
     CheckpointLineageTimeoutError,
@@ -75,6 +75,7 @@ from app.gateway.services import (
     _refresh_store_backed_run,
     build_thread_checkpoint_state_accessor,
     format_step_limit_fallback_message,
+    public_run_outcome,
     read_wait_run_result,
     serialize_wait_run_status,
     sse_consumer,
@@ -361,6 +362,11 @@ class RunResponse(BaseModel):
     error: str | None = Field(default=None, exclude_if=lambda value: value is None, description="Public failure summary for runs in error status.")
 
 
+class RunDetailResponse(RunResponse):
+    output_status: Literal["ready", "needs_input", "invalid"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    structured_response: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class ThreadRunsPageResponse(BaseModel):
     data: list[RunResponse]
     has_more: bool
@@ -531,7 +537,7 @@ def _public_run_error(record: RunRecord) -> str | None:
     return format_step_limit_fallback_message(int(match[1])) if match else STEP_LIMIT_FALLBACK_MESSAGE
 
 
-def _record_to_response(record: RunRecord) -> RunResponse:
+def _record_to_response(record: RunRecord, *, detail: bool = False) -> RunResponse:
     kwargs = dict(record.kwargs or {})
     legacy_idempotency_request = kwargs.pop(_LEGACY_IDEMPOTENCY_REQUEST_KEY, None)
     if isinstance(legacy_idempotency_request, dict) and legacy_idempotency_request.get("kind") == "resume":
@@ -542,11 +548,13 @@ def _record_to_response(record: RunRecord) -> RunResponse:
     if "config" in kwargs:
         kwargs["config"] = redact_config_secrets(kwargs["config"])
 
-    return RunResponse(
+    status, output = public_run_outcome(record)
+    response_model = RunDetailResponse if detail else RunResponse
+    return response_model(
         run_id=record.run_id,
         thread_id=record.thread_id,
         assistant_id=record.assistant_id,
-        status=record.status.value,
+        status=status,
         metadata=redact_metadata_secrets(record.metadata),
         kwargs=kwargs,
         multitask_strategy=record.multitask_strategy,
@@ -562,6 +570,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         message_count=record.message_count,
         stop_reason=record.stop_reason,
         error=_public_run_error(record),
+        **(output if detail else {}),
     )
 
 
@@ -1563,6 +1572,10 @@ async def wait_run(
     status without blocking. A reused completed run also returns durable
     status: the latest thread checkpoint may belong to a later run.
     """
+    if "final_response_schema" in (body.context or {}):
+        auth = get_auth_context(request)
+        if auth is not None and not auth.has_permission("runs", "read"):
+            raise HTTPException(403, "Permission denied: runs:read")
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
     # created and reused describe this request, not the shared cached record,
@@ -1746,7 +1759,7 @@ async def list_runs_page(
     )
 
 
-@router.get("/{thread_id}/runs/{run_id}", response_model=RunResponse)
+@router.get("/{thread_id}/runs/{run_id}", response_model=RunDetailResponse)
 @require_permission("runs", "read", owner_check=True)
 async def get_run(thread_id: ThreadId, run_id: str, request: Request) -> RunResponse:
     """Get details of a specific run."""
@@ -1755,7 +1768,9 @@ async def get_run(thread_id: ThreadId, run_id: str, request: Request) -> RunResp
     record = await run_mgr.get(run_id, user_id=user_id)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
-    return _record_to_response(record)
+    if isinstance(getattr(record, "final_output", None), dict) and user_id is not None and getattr(record, "user_id", None) != user_id:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return _record_to_response(record, detail=True)
 
 
 @router.post("/{thread_id}/runs/{run_id}/cancel")
