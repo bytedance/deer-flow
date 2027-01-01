@@ -13,6 +13,7 @@ from __future__ import annotations
 import builtins
 import errno
 import os
+import runpy
 import shutil
 import threading
 from pathlib import Path
@@ -112,6 +113,23 @@ def test_executable_content_still_translates_paths(tmp_path, name, content):
     assert Path(os.path.realpath(tmp_path)).as_posix() in stored
     # The reverse translation keeps the agent's view consistent with what it wrote.
     assert sandbox.read_file(virtual) == content
+
+
+@pytest.mark.parametrize("directory", ["outputs", "outputs/sub"])
+def test_script_preserves_trailing_slash_when_concatenating_filename(tmp_path, directory):
+    sandbox = _sandbox(tmp_path)
+    output_dir = tmp_path / directory
+    output_dir.mkdir(exist_ok=True)
+    virtual = "/mnt/user-data/workspace/main.py"
+    content = f'from pathlib import Path\nout = "/mnt/user-data/{directory}/"\nPath(out + "report.txt").write_bytes(b"ok")\n'
+
+    sandbox.write_file(virtual, content)
+    runpy.run_path(str(tmp_path / "workspace" / "main.py"))
+
+    assert (output_dir / "report.txt").read_bytes() == b"ok"
+    assert not (tmp_path / f"{directory}report.txt").exists()
+    assert sandbox.read_file(virtual) == content
+    assert sandbox.download_file(virtual) == content.encode("utf-8")
 
 
 @pytest.mark.parametrize("name", ["report.awk", "cleanup.sed", "plugin.lua", "plot.r", "run.tcl", "REPORT.AWK"])
