@@ -33,6 +33,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
+from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
@@ -2289,14 +2290,18 @@ def sandbox_authorization_scope(runtime: Runtime) -> Iterator[None]:
 
 
 @asynccontextmanager
-async def sandbox_authorization_scope_async(runtime: Runtime) -> AsyncIterator[None]:
-    """Authorize once for one complete asynchronous sandbox tool invocation."""
-    if _has_sandbox_grant(runtime):
+async def sandbox_authorization_scope_async(runtime: Runtime, *, app_config: AppConfig | None = None, require_config: bool = False) -> AsyncIterator[None]:
+    """Authorize one invocation with an explicit host policy or the live process policy."""
+    if app_config is None and _has_sandbox_grant(runtime):
         yield
         return
 
     context = runtime_authorization_context(runtime)
-    await authorize_sandbox_execution_async(context=context, app_config=await safe_app_config_async())
+    if app_config is None:
+        app_config = await safe_app_config_async()
+        if app_config is None and require_config:
+            raise SandboxAuthorizationError("Sandbox execution is temporarily unavailable")
+    await authorize_sandbox_execution_async(context=context, app_config=app_config)
     with _share_sandbox_grant(runtime, context["user_id"]):
         yield
 

@@ -19,6 +19,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -1633,6 +1634,12 @@ def inject_authenticated_user_context(
         runtime_context["oauth_id"] = getattr(user, "oauth_id", None)
 
 
+@lru_cache(maxsize=1)
+def _gateway_lead_agent_factory(assemble: Callable[..., Any]) -> Callable[..., Any]:
+    # The checkpoint accessor cache keys on factory identity.
+    return partial(assemble, use_live_batch_sandbox_policy=True)
+
+
 def resolve_agent_factory(assistant_id: str | None):
     """Resolve the agent factory callable from config.
 
@@ -1642,14 +1649,14 @@ def resolve_agent_factory(assistant_id: str | None):
     same factory; the routing happens inside the assembly when it reads
     ``cfg["agent_name"]``.
 
-    The result is ``assemble_lead_agent``, which returns a
+    The result binds ``assemble_lead_agent`` to the Gateway's live policy and returns a
     ``LeadAgentAssembly(graph, descriptor)`` rather than a bare graph, so every
     consumer must unwrap ``.graph``. A third-party factory that still returns a
     bare graph keeps working: the unwrap sites are type-checked, not assumed.
     """
     from deerflow.agents.lead_agent.agent import assemble_lead_agent
 
-    return assemble_lead_agent
+    return _gateway_lead_agent_factory(assemble_lead_agent)
 
 
 # Lead-agent recursion budget bounds. The Gateway must NOT trust a

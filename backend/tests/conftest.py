@@ -379,22 +379,36 @@ def _auto_user_context(request):
 
 
 @pytest.fixture
-def local_batch_sandbox(monkeypatch, tmp_path):
+def batch_sandbox_skills_mount(request):
+    return getattr(request, "param", None)
+
+
+@pytest.fixture
+def local_batch_sandbox(monkeypatch, tmp_path, batch_sandbox_skills_mount):
+    from deerflow.config.app_config import AppConfig
     from deerflow.config.paths import Paths
     from deerflow.sandbox import sandbox_provider
-    from deerflow.sandbox.lease import discard_sandbox_lease_manager
     from deerflow.sandbox.local import LocalSandboxProvider
 
     paths = Paths(tmp_path / "sandbox-home")
     paths.ensure_thread_dirs("thread-1", user_id="user-1")
     monkeypatch.setattr("deerflow.config.paths._paths", paths)
-    provider = LocalSandboxProvider()
-    monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
+    skills_path = tmp_path / "skills"
+    skills = {"path": str(skills_path)}
+    if batch_sandbox_skills_mount is not None:
+        skills["container_path"] = batch_sandbox_skills_mount
+        skill = skills_path / "public" / "example"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_bytes(b"---\nname: example\ndescription: Example skill\n---\n")
+        (skill / "papers.jsonl").write_bytes(b'{"paper_id":"projected"}')
+    config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, skills=skills)
+    # The local provider and the sandbox authorization gate both read this loader.
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    sandbox_provider.set_sandbox_provider(LocalSandboxProvider())
     try:
         yield paths
     finally:
-        discard_sandbox_lease_manager(provider)
-        provider.shutdown()
+        sandbox_provider.shutdown_sandbox_provider()
 
 
 @pytest.fixture

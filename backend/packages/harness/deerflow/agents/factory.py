@@ -406,22 +406,21 @@ def _assemble_from_features(
                 )
             )
 
-        if subagent_runtime is not None and subagent_runtime.batch_submitter is not None:
-            from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
+        from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
+        if subagent_runtime is not None and subagent_runtime.batch_submitter is not None:
             extra_tools.extend(
                 bind_batch_tools(
                     submitter_provider=lambda: subagent_runtime.batch_submitter,
                     app_config=subagent_runtime.app_config,
+                    sandbox_enabled=feat.sandbox is not False,
                 )
             )
         elif subagent_runtime is None:
-            from deerflow.subagents.batch_runtime import is_subagent_batch_runtime_available
+            from deerflow.subagents.batch_runtime import get_subagent_batch_submitter, is_subagent_batch_runtime_available
 
             if is_subagent_batch_runtime_available():
-                from deerflow.tools.builtins import batch_status, batch_task, cancel_batch, read_batch_result
-
-                extra_tools.extend((batch_task, batch_status, cancel_batch, read_batch_result))
+                extra_tools.extend(bind_batch_tools(submitter_provider=get_subagent_batch_submitter, sandbox_enabled=feat.sandbox is not False))
 
     # --- [12] LoopDetection ---
     if feat.loop_detection is not False:

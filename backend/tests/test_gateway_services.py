@@ -1995,10 +1995,12 @@ def test_resolve_agent_factory_returns_the_explicit_lead_assembly_factory():
     from app.gateway.services import resolve_agent_factory
     from deerflow.agents.lead_agent.agent import assemble_lead_agent
 
-    assert resolve_agent_factory(None) is assemble_lead_agent
-    assert resolve_agent_factory("lead_agent") is assemble_lead_agent
-    assert resolve_agent_factory("finalis") is assemble_lead_agent
-    assert resolve_agent_factory("custom-agent-123") is assemble_lead_agent
+    factory = resolve_agent_factory(None)
+    assert factory.func is assemble_lead_agent
+    assert factory.keywords == {"use_live_batch_sandbox_policy": True}
+    assert resolve_agent_factory("lead_agent") is factory
+    assert resolve_agent_factory("finalis") is factory
+    assert resolve_agent_factory("custom-agent-123") is factory
 
 
 @pytest.mark.parametrize(

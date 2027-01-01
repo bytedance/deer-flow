@@ -3,7 +3,7 @@ import importlib
 import json
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -22,8 +22,11 @@ from support.symlinks import symlink_or_skip
 from deerflow.agents.factory import create_deerflow_agent
 from deerflow.agents.features import RuntimeFeatures
 from deerflow.authz.provider import AuthzDecision
+from deerflow.client import DeerFlowClient
 from deerflow.config.app_config import AppConfig
+from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.config.database_config import DatabaseConfig
+from deerflow.config.model_config import ModelConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp_scope import (
@@ -33,12 +36,15 @@ from deerflow.mcp_scope import (
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
+from deerflow.sandbox import sandbox_provider
+from deerflow.subagents import batch_runtime
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.runtime import SubagentRuntime
 from deerflow.tools.builtins.batch_task_tool import BatchTaskItem
+from deerflow.tools.tools import get_available_tools
 
 tool_module = importlib.import_module("deerflow.tools.builtins.batch_task_tool")
 _MISSING = object()
@@ -383,7 +389,7 @@ def _template_dispatch(args: dict, *, message_id: str = "ai-template") -> AIMess
 
 
 async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1", *, owner: str | None = "user-1") -> ToolMessage:
-    graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tool_module.bind_batch_tools(service))
+    graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tool_module.bind_batch_tools(service, sandbox_enabled=True))
     state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": owner, "run_id": run_id})
     return next(message for message in state["messages"] if isinstance(message, ToolMessage))
 
@@ -473,7 +479,7 @@ async def test_manifest_checkpoint_replay_ignores_source_changes_and_lowered_lim
     model = _ScriptedModel(messages=iter([_template_dispatch({"manifest": _MANIFEST}), AIMessage(content="Done")]))
 
     def graph(submitter):
-        return create_agent(model=model, tools=tool_module.bind_batch_tools(submitter), checkpointer=checkpointer, middleware=[lose_first_receipt])
+        return create_agent(model=model, tools=tool_module.bind_batch_tools(submitter, sandbox_enabled=True), checkpointer=checkpointer, middleware=[lose_first_receipt])
 
     with pytest.raises(RuntimeError, match="Lost receipt before checkpoint"):
         await graph(service).ainvoke({"messages": [HumanMessage("Process the records")]}, config, context={"user_id": "user-1", "run_id": "run-1"})
@@ -589,17 +595,194 @@ async def test_manifest_only_reads_regular_files_in_thread_mounts(batch_service,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.usefixtures("local_batch_sandbox")
+@pytest.mark.parametrize("batch_sandbox_skills_mount", ["/mnt/user-data/uploads/skills", "/mnt/user-data/workspace/skills"], ids=["uploads", "workspace"], indirect=True)
+async def test_manifest_rejects_shadowing_skill_mount(batch_service, batch_sandbox_skills_mount):
+    service, repository = batch_service
+    source = f"{batch_sandbox_skills_mount}/public/example/papers.jsonl"
+    provider = sandbox_provider.get_sandbox_provider()
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    sandbox = provider.get(sandbox_id)
+    # The real provider selects the projection at this virtual path.
+    assert sandbox.download_file(source) == b'{"paper_id":"projected"}'
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"manifest": {**_MANIFEST, "source": source}}))
+
+    assert receipt.status == "error" and "manifest source" in receipt.content.lower(), receipt.content
+    await _assert_no_manifest_rows(repository)
+
+
+def _sandbox_policy(config: AppConfig, allow: bool) -> AppConfig:
+    config = config.model_copy(deep=True)
+    config.authorization = AuthorizationConfig(
+        enabled=True,
+        provider={"use": "deerflow.authz.rbac:RbacAuthorizationProvider", "config": {"roles": {"user": {"sandbox": {"allow": allow}}}}},
+    )
+    return config
+
+
+def _lead_manifest_config(sandbox_config: AppConfig) -> AppConfig:
+    return AppConfig(
+        sandbox=sandbox_config.sandbox,
+        skills=sandbox_config.skills,
+        models=[ModelConfig(name="test-model", model="test-model", use="langchain_openai:ChatOpenAI")],
+        title={"enabled": False},
+        memory={"enabled": False},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("policy_change", ["revoked", "unreadable"])
+async def test_gateway_manifest_uses_current_sandbox_policy(batch_service, local_batch_sandbox, monkeypatch, policy_change):
+    from app.gateway.services import resolve_agent_factory
+    from deerflow.agents.lead_agent import agent as lead_agent
+    from deerflow.config import get_app_config
+
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"frozen"}')
+    allowed = _sandbox_policy(_lead_manifest_config(get_app_config()), True)
+    denied = _sandbox_policy(allowed, False)
+    current = allowed
+
+    def load_config():
+        if current is None:
+            raise OSError("Configuration unavailable")
+        return current
+
+    monkeypatch.setattr("deerflow.config.get_app_config", load_config)
+    lookup = Mock(wraps=sandbox_provider._get_sandbox_provider_internal)
+    monkeypatch.setattr(sandbox_provider, "_get_sandbox_provider_internal", lookup)
+    original = _template_dispatch({"manifest": _MANIFEST})
+    new = _template_dispatch({"manifest": _MANIFEST}, message_id="ai-new")
+    model = _ScriptedModel(messages=iter([original, AIMessage(content="Done"), new, AIMessage(content="Done"), original, AIMessage(content="Done")]))
+    monkeypatch.setattr(batch_runtime, "_submitter", service)
+    monkeypatch.setattr(lead_agent, "create_chat_model", lambda **_: model)
+    run_config = {"configurable": {"thread_id": "thread-1", "subagent_enabled": True}}
+    graph = resolve_agent_factory(None)(run_config, app_config=allowed).graph
+
+    async def invoke(run_id):
+        state = await graph.ainvoke({"messages": [HumanMessage("Process the records")]}, run_config, context={"user_id": "user-1", "run_id": run_id})
+        return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+    first = await invoke("first")
+    assert first.status == "success", first.content
+    lookup.assert_called_once()
+    lookup.reset_mock()
+    current = denied if policy_change == "revoked" else None
+
+    rejected = await invoke("new")
+    assert rejected.status == "error" and "access is not permitted" in rejected.content.lower(), rejected.content
+    source.unlink()
+    replay = await invoke("replay")
+    batch_id = first.additional_kwargs["subagent_batch_id"]
+    assert replay.status == "success" and replay.additional_kwargs["subagent_batch_id"] == batch_id, replay.content
+    lookup.assert_not_called()
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    async with get_session_factory()() as session:
+        assert await session.scalar(select(func.count()).select_from(SubagentBatchItemRow)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("entry_point", ["sdk-factory", "embedded-client", "tool-catalog", "embedded-lead", "embedded-bootstrap"])
+@pytest.mark.parametrize("host_allows", [False, True], ids=["host-denies-process-allows", "host-allows-without-process-config"])
+async def test_sdk_manifest_uses_host_sandbox_policy(batch_service, local_batch_sandbox, monkeypatch, tmp_path, entry_point, host_allows):
+    from deerflow.config import get_app_config
+
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"sdk-record"}')
+    process_config = get_app_config()
+    assert process_config.authorization.enabled is False
+    embedded_lead = entry_point in {"embedded-lead", "embedded-bootstrap"}
+    host_config = _sandbox_policy(_lead_manifest_config(process_config) if embedded_lead else process_config, host_allows)
+    if host_allows:
+        missing_config = str(tmp_path / "missing-config.yaml")
+        monkeypatch.setattr("deerflow.config.get_app_config", lambda: AppConfig.from_file(missing_config))
+    lookup = Mock(wraps=sandbox_provider._get_sandbox_provider_internal)
+    monkeypatch.setattr(sandbox_provider, "_get_sandbox_provider_internal", lookup)
+    model = _ScriptedModel(messages=iter([_template_dispatch({"manifest": _MANIFEST}), AIMessage(content="Done")]))
+    run_config = {"configurable": {"thread_id": "thread-1"}}
+    if entry_point == "sdk-factory":
+        runtime = SubagentRuntime(SubagentRuntimeConfig(), batch_submitter=service, app_config=host_config)
+        graph = create_deerflow_agent(model, features=RuntimeFeatures(subagent=True, loop_detection=False), subagent_runtime=runtime)
+    else:
+        monkeypatch.setattr(batch_runtime, "_submitter", service)
+        if embedded_lead:
+            from deerflow.agents.lead_agent import agent as lead_agent
+
+            monkeypatch.setattr(lead_agent, "create_chat_model", lambda **_: model)
+            run_config["configurable"].update(subagent_enabled=True, is_bootstrap=entry_point == "embedded-bootstrap")
+            graph = lead_agent.assemble_lead_agent(run_config, app_config=host_config).graph
+        elif entry_point == "embedded-client":
+            client = DeerFlowClient.__new__(DeerFlowClient)
+            client._app_config = host_config
+            tools = client._get_tools(model_name=None, subagent_enabled=True, chat_model=model, mcp_user_id="user-1")
+            graph = create_agent(model=model, tools=tools)
+        else:
+            tools = get_available_tools(app_config=host_config, subagent_enabled=True, include_mcp=False)
+            graph = create_agent(model=model, tools=tools)
+
+    state = await graph.ainvoke({"messages": [HumanMessage("Submit the manifest")]}, run_config, context={"user_id": "user-1", "run_id": "run-1"})
+    receipt = next(message for message in state["messages"] if isinstance(message, ToolMessage))
+    if host_allows:
+        assert receipt.status == "success", receipt.content
+        items = await repository.list_items(receipt.additional_kwargs["subagent_batch_id"], user_id="user-1")
+        assert [item["item_key"] for item in items] == ["sdk-record"]
+    else:
+        assert receipt.status == "error" and "access is not permitted" in receipt.content.lower(), receipt.content
+        lookup.assert_not_called()
+        await _assert_no_manifest_rows(repository)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("owned_runtime", [True, False], ids=["owned-runtime", "process-runtime"])
+async def test_sdk_without_sandbox_preserves_inline_batch_submissions(batch_service, local_batch_sandbox, monkeypatch, owned_runtime):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"local"}')
+    lookup = Mock(wraps=sandbox_provider._get_sandbox_provider_internal)
+    monkeypatch.setattr(sandbox_provider, "_get_sandbox_provider_internal", lookup)
+    if owned_runtime:
+        runtime = SubagentRuntime(SubagentRuntimeConfig(), batch_submitter=service)
+    else:
+        monkeypatch.setattr(batch_runtime, "_submitter", service)
+        runtime = None
+    model = _ScriptedModel(
+        messages=iter([_template_dispatch({"manifest": _MANIFEST}), _dispatch(1), _template_dispatch({"item_template": _CHUNK_TEMPLATE}, message_id="ai-chunks"), AIMessage(content="Done")]),
+    )
+    graph = create_deerflow_agent(model, features=RuntimeFeatures(subagent=True, sandbox=False, loop_detection=False), subagent_runtime=runtime)
+
+    state = await graph.ainvoke({"messages": [HumanMessage("Submit batches")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": "user-1", "run_id": "run-1"})
+    receipts = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+    assert [receipt.status for receipt in receipts] == ["error", "success", "success"], [receipt.content for receipt in receipts]
+    assert "sandbox" in receipts[0].content.lower()
+    lookup.assert_not_called()
+    batches = await repository.list_by_thread("thread-1", user_id="user-1")
+    assert {batch["id"] for batch in batches} == {receipt.additional_kwargs["subagent_batch_id"] for receipt in receipts[1:]}
+    for receipt, expected in zip(receipts[1:], [["job-1"], ["chunk-2", "chunk-3", "chunk-4"]], strict=True):
+        items = await repository.list_items(receipt.additional_kwargs["subagent_batch_id"], user_id="user-1")
+        assert [item["item_key"] for item in items] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
 async def test_manifest_authorizes_runtime_owner_before_sandbox_lookup(batch_service, monkeypatch):
     service, repository = batch_service
     decision = AsyncMock(return_value=AuthzDecision(allow=False))
     app_config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, authorization={"enabled": True})
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
     monkeypatch.setattr("deerflow.authz.sandbox_authz.resolve_authorization_provider", lambda _: SimpleNamespace(aauthorize=decision))
-    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: pytest.fail("sandbox accessed before authorization"))
+    lookup = Mock(side_effect=AssertionError("sandbox accessed before authorization"))
+    monkeypatch.setattr(sandbox_provider, "_get_sandbox_provider_internal", lookup)
 
     receipt = await _submit_through_graph(service, _template_dispatch({"manifest": _MANIFEST}))
 
     assert receipt.status == "error" and "access is not permitted" in receipt.content.lower()
+    lookup.assert_not_called()
     decision.assert_awaited_once()
     request = decision.await_args.args[0]
     assert (request.principal.user_id, request.resource, request.action) == ("user-1", "sandbox", "execute")
@@ -611,6 +794,7 @@ async def test_manifest_authorizes_runtime_owner_before_sandbox_lookup(batch_ser
 @pytest.mark.parametrize(
     ("limit", "count", "instruction", "error"),
     [(2, 3, "Extract.", "line 3: at most 2"), (5_001, 5_001, "Extract.", "line 5001: at most 5,000"), (5_000, 120, "x" * 90_000, "expand to more than 10,000,000")],
+    ids=["deployment-cap", "manifest-cap", "expansion-cap"],
 )
 async def test_manifest_record_and_expansion_limits_are_checked_before_insert(batch_service, local_batch_sandbox, limit, count, instruction, error):
     _, repository = batch_service

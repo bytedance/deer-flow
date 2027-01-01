@@ -33,10 +33,10 @@ from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     runtime_thread_incarnation,
 )
-from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner, resolve_runtime_user_id, runtime_authorization_context
+from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
 from deerflow.skills.projection import ThreadSkillViewRevision
-from deerflow.subagents.batch_manifest import MAX_MANIFEST_BYTES, BatchManifestError, BatchTaskManifest, validate_manifest_source
+from deerflow.subagents.batch_manifest import MAX_MANIFEST_BYTES, BatchManifestError, BatchTaskManifest, manifest_source_mount
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
     MAX_BATCH_EXPANSION_CHARS,
@@ -180,6 +180,8 @@ _explicit_batch_app_config: ContextVar[Any | None] = ContextVar(
     "deerflow_explicit_subagent_batch_app_config",
     default=None,
 )
+_batch_sandbox_enabled: ContextVar[bool] = ContextVar("deerflow_batch_sandbox_enabled", default=False)
+_bound_sandbox_app_config: ContextVar[AppConfig | None] = ContextVar("deerflow_batch_sandbox_app_config", default=None)
 
 
 def _batch_submitter() -> SubagentBatchSubmitter | None:
@@ -201,6 +203,8 @@ def _bind_batch_tool(
     tool,
     submitter_provider: Callable[[], SubagentBatchSubmitter | None],
     app_config: Any | None,
+    sandbox_enabled: bool,
+    sandbox_app_config: AppConfig | None,
 ):
     original_coroutine = tool.coroutine
     if original_coroutine is None:  # pragma: no cover - all batch tools are async
@@ -209,9 +213,13 @@ def _bind_batch_tool(
     async def bound_coroutine(**kwargs):
         submitter_token = _explicit_batch_submitter.set(submitter_provider())
         config_token = _explicit_batch_app_config.set(app_config)
+        sandbox_token = _batch_sandbox_enabled.set(sandbox_enabled)
+        sandbox_config_token = _bound_sandbox_app_config.set(sandbox_app_config)
         try:
             return await original_coroutine(**kwargs)
         finally:
+            _bound_sandbox_app_config.reset(sandbox_config_token)
+            _batch_sandbox_enabled.reset(sandbox_token)
             _explicit_batch_app_config.reset(config_token)
             _explicit_batch_submitter.reset(submitter_token)
 
@@ -231,19 +239,25 @@ def bind_batch_tools(
     *,
     submitter_provider: Callable[[], SubagentBatchSubmitter | None] | None = None,
     app_config: Any | None = None,
+    sandbox_enabled: bool = False,
+    use_live_sandbox_policy: bool = False,
 ):
     """Return batch tools bound to an explicit SDK runtime submitter.
 
     A provider preserves runtime lifecycle semantics for already-compiled
     graphs: after their owned worker stops, the tools report unavailable and
     never fall through to another application's process-global submitter.
+    Hosts with sandbox support can enable manifest file admission explicitly.
+    Embedded hosts supply their policy through `app_config`. The Gateway
+    selects the process policy at invocation time with `use_live_sandbox_policy`.
     """
 
     if (submitter is None) == (submitter_provider is None):
         raise ValueError("Provide exactly one of submitter or submitter_provider")
     provider = submitter_provider if submitter_provider is not None else lambda: submitter
+    sandbox_app_config = app_config if isinstance(app_config, AppConfig) and not use_live_sandbox_policy else None
 
-    return tuple(_bind_batch_tool(tool, provider, app_config) for tool in (batch_task, batch_status, cancel_batch, read_batch_result))
+    return tuple(_bind_batch_tool(tool, provider, app_config, sandbox_enabled, sandbox_app_config) for tool in (batch_task, batch_status, cancel_batch, read_batch_result))
 
 
 def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> list[BaseTool]:
@@ -293,29 +307,35 @@ async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str,
     return bool(await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
 
 
-async def _read_manifest(source: str, *, runtime: Runtime, app_config: AppConfig | None, thread_id: str, user_id: str) -> bytes:
-    from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
+async def _read_manifest(source: str, *, runtime: Runtime, sandbox_app_config: AppConfig | None, require_config: bool, thread_id: str, user_id: str) -> bytes:
+    if not _batch_sandbox_enabled.get():
+        raise BatchManifestError("The host must enable sandbox access to submit a batch manifest.")
+
+    from deerflow.config.paths import get_paths
     from deerflow.sandbox.exceptions import SandboxAuthorizationError
     from deerflow.sandbox.lease import acquire_sandbox_client_lease, run_sync_lifecycle_operation
     from deerflow.sandbox.local import LocalSandboxProvider
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+    from deerflow.sandbox.tools import sandbox_authorization_scope_async
 
     try:
-        config = app_config if isinstance(app_config, AppConfig) else await safe_app_config_async()
-        await authorize_sandbox_execution_async(context=runtime_authorization_context(runtime), app_config=config)
-        validate_manifest_source(source)
-        provider = await run_sync_lifecycle_operation(get_sandbox_provider)
-        if not isinstance(provider, LocalSandboxProvider):
-            raise BatchManifestError("Batch manifests require LocalSandboxProvider.")
-        # Use a fresh holder scoped to the submitting owner and data thread.
-        # Checkpoint sandbox IDs cannot authorize or select the source.
-        lease = await acquire_sandbox_client_lease(provider, thread_id, user_id=user_id, owner_prefix="batch-manifest")
-        try:
-            if lease.sandbox is None:
-                raise BatchManifestError("Manifest source is unavailable in this thread's local sandbox.")
-            return await lease.run_sync(lease.sandbox.download_file, source, max_bytes=MAX_MANIFEST_BYTES)
-        finally:
-            await lease.release()
+        async with sandbox_authorization_scope_async(runtime, app_config=sandbox_app_config, require_config=require_config):
+            mount = manifest_source_mount(source)
+            provider = await run_sync_lifecycle_operation(get_sandbox_provider)
+            if not isinstance(provider, LocalSandboxProvider):
+                raise BatchManifestError("Batch manifests require LocalSandboxProvider.")
+            # Use a fresh holder scoped to the submitting owner and data thread.
+            # Checkpoint sandbox IDs cannot authorize or select the source.
+            lease = await acquire_sandbox_client_lease(provider, thread_id, user_id=user_id, owner_prefix="batch-manifest")
+            try:
+                sandbox = lease.sandbox
+                if not isinstance(sandbox, LocalSandbox):
+                    raise BatchManifestError("Manifest source is unavailable in this thread's local sandbox.")
+                root = get_paths().sandbox_user_data_dir(thread_id, user_id=user_id) / mount.rsplit("/", 1)[-1]
+                return await lease.run_sync(sandbox.download_file, source, max_bytes=MAX_MANIFEST_BYTES, required_mount=PathMapping(mount, str(root)))
+            finally:
+                await lease.release()
     except BatchManifestError:
         raise
     except SandboxAuthorizationError:
@@ -448,7 +468,9 @@ async def batch_task(
     submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
     manifest_submission = None
     if manifest is not None:
-        read = partial(_read_manifest, manifest.source, runtime=runtime, app_config=app_config, thread_id=str(thread_id), user_id=user_id)
+        # In live-policy mode the assembly snapshot can only require a live config.
+        require_config = getattr(getattr(app_config, "authorization", None), "enabled", None) is True
+        read = partial(_read_manifest, manifest.source, runtime=runtime, sandbox_app_config=_bound_sandbox_app_config.get(), require_config=require_config, thread_id=str(thread_id), user_id=user_id)
         manifest_submission = BatchManifestSubmission(manifest, read)
         payloads = []
     elif item_template is not None:

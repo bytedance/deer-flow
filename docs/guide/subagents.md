@@ -618,10 +618,15 @@ batch_task(
 )
 ```
 
-On `LocalSandboxProvider`, use a regular file under the current thread's
-`/mnt/user-data/uploads/` or `/mnt/user-data/workspace/`. The caller needs
-`sandbox:execute` permission for new submissions. The limits are 8 MiB per file,
-16 KiB per line excluding the line ending, and the smaller of 5,000 records and
+New manifest submissions require an enabled `LocalSandboxProvider` and
+`sandbox:execute` permission at the time of the call. The Gateway checks its
+current policy. Embedded SDK hosts, including callers of
+`assemble_lead_agent(app_config=...)` and `get_available_tools(app_config=...)`,
+use the policy in their supplied configuration. Use a regular file on
+the current thread's `/mnt/user-data/uploads/` or `/mnt/user-data/workspace/`
+mount. A nested mount, such as a skill projection, is outside these sources.
+SDK graphs with sandbox support disabled can submit `items` and `item_template`.
+The limits are 8 MiB per file, 16 KiB per line excluding the line ending, and the smaller of 5,000 records and
 `max_items_per_batch`. Each expanded prompt is limited to 100,000 characters,
 and item keys and prompts together share the 10,000,000-character expansion budget.
 
@@ -633,8 +638,8 @@ or duplicate IDs, and any limit violation reject the entire file before any
 items are queued. Each subagent receives the shared instruction and its own
 record as task input. Workers and manual retries use the frozen task content.
 Replaying the same dispatch returns its stored receipt even if the file changes
-or disappears, or the deployment lowers its item limit. A changed manifest
-descriptor or other submission parameters for the same dispatch cause a conflict.
+or disappears, sandbox access is revoked, or the deployment lowers its item limit.
+A changed manifest descriptor or other submission parameters for the same dispatch cause a conflict.
 A new dispatch reads the file again.
 
 After the batch reaches a terminal state, download its existing

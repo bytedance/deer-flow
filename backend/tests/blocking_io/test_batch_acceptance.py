@@ -107,11 +107,11 @@ async def test_manifest_admission_reads_off_loop_and_drains_before_release(monke
     download = LocalSandbox.download_file
     release = SandboxClientLease.release
 
-    def read(sandbox, path, *, max_bytes=None):
+    def read(sandbox, path, **kwargs):
         assert threading.get_ident() != loop_thread
         loop.call_soon_threadsafe(started.set)
         assert unblock.wait(timeout=10)
-        return download(sandbox, path, max_bytes=max_bytes)
+        return download(sandbox, path, **kwargs)
 
     async def release_holder(lease):
         await release(lease)
@@ -129,7 +129,7 @@ async def test_manifest_admission_reads_off_loop_and_drains_before_release(monke
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         repository = SubagentBatchRepository(sessions)
         service = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
-        tool = next(tool for tool in batch_task_tool.bind_batch_tools(service) if tool.name == "batch_task")
+        tool = next(tool for tool in batch_task_tool.bind_batch_tools(service, sandbox_enabled=True) if tool.name == "batch_task")
         dispatch = AIMessage(content="", id="ai-1", tool_calls=[{"name": "batch_task", "id": "call-1", "args": {}}])
         runtime = SimpleNamespace(state={"messages": [dispatch]}, context={"user_id": "user-1", "thread_id": "thread-1"}, config={})
         task = asyncio.create_task(

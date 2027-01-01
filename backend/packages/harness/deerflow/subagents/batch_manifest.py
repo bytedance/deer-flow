@@ -28,9 +28,12 @@ class BatchTaskManifest(BaseModel):
     instruction: str = Field(min_length=1, max_length=MAX_BATCH_ITEM_PROMPT_CHARS, description="Shared instruction sent to each subagent with its own JSON record.")
 
 
-def validate_manifest_source(source: str) -> None:
-    if not source.startswith(_SOURCE_ROOTS) or "\\" in source or "\x00" in source or any(part in ("", ".", "..") for part in source[1:].split("/")):
-        raise BatchManifestError("Manifest source must be a file under /mnt/user-data/uploads/ or /mnt/user-data/workspace/ in this thread.")
+def manifest_source_mount(source: str) -> str:
+    """Validate the virtual source and return the thread mount it must use."""
+    for root in _SOURCE_ROOTS:
+        if source.startswith(root) and "\\" not in source and "\x00" not in source and all(part not in ("", ".", "..") for part in source[1:].split("/")):
+            return root.rstrip("/")
+    raise BatchManifestError("Manifest source must be a file under /mnt/user-data/uploads/ or /mnt/user-data/workspace/ in this thread.")
 
 
 class _InvalidRecord(ValueError):

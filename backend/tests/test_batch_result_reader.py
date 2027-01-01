@@ -113,7 +113,7 @@ async def submit(env, *, manifest=None):
     # Use the real batch submission tool; the fake executor replaces only paid work.
     from deerflow.subagents.config import SubagentConfig
 
-    tool = {t.name: t for t in tools_module.bind_batch_tools(env.service)}["batch_task"]
+    tool = {t.name: t for t in tools_module.bind_batch_tools(env.service, sandbox_enabled=manifest is not None)}["batch_task"]
     call_id = "submit-1"
     tool_runtime = runtime()
     tool_runtime.state = {"messages": [AIMessage(content="", id="ai-submit-1", tool_calls=[{"name": "batch_task", "id": call_id, "args": {}}])]}
@@ -199,14 +199,15 @@ async def test_real_submission_worker_reopen_and_toolnode_continuation(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("env", ["sqlite", "postgres"], indirect=True)
-async def test_manifest_worker_and_manual_retry_use_frozen_records_after_reopen(env, local_batch_sandbox, monkeypatch):
+@pytest.mark.parametrize("directory", ["uploads", "workspace"])
+async def test_manifest_worker_and_manual_retry_use_frozen_records_after_reopen(env, local_batch_sandbox, monkeypatch, directory):
     from app.gateway.routers import subagent_batches as router
 
-    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source = local_batch_sandbox.sandbox_user_data_dir("thread-1", user_id="user-1") / directory / "papers.jsonl"
     records = [{"paper_id": "B-二", "method": "interview"}, {"paper_id": "a", "method": "survey"}]
     source.write_bytes("\n".join(json.dumps(record, ensure_ascii=False) for record in records).encode())
     instruction = "Extract the research method."
-    batch_id = await submit(env, manifest=tools_module.BatchTaskManifest(source="/mnt/user-data/uploads/papers.jsonl", key_field="paper_id", instruction=instruction))
+    batch_id = await submit(env, manifest=tools_module.BatchTaskManifest(source=f"/mnt/user-data/{directory}/papers.jsonl", key_field="paper_id", instruction=instruction))
     source.unlink()
     await env.service.stop()
     await close_engine()

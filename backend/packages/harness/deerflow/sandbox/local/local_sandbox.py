@@ -1534,7 +1534,8 @@ class LocalSandbox(Sandbox):
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None
 
-    def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+    def download_file(self, path: str, *, max_bytes: int | None = None, required_mount: PathMapping | None = None) -> bytes:
+        """Read a bounded file, optionally requiring the selected virtual-to-local mount."""
         max_download_size = download_limit(max_bytes, DEFAULT_DOWNLOAD_LIMIT)
         normalised = path.replace("\\", "/")
         stripped_path = normalised.lstrip("/")
@@ -1543,7 +1544,12 @@ class LocalSandbox(Sandbox):
             logger.error("Refused download outside allowed directory: path=%s, allowed_prefix=%s", path, VIRTUAL_PATH_PREFIX)
             raise PermissionError(errno.EACCES, f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}'", path)
 
-        resolved_path = self._resolve_path(path)
+        if required_mount is None:
+            resolved_path = self._resolve_path(path)
+        else:
+            resolved_path, mount = self._resolve_path_with_mapping(path)
+            if mount != required_mount:
+                raise PermissionError(errno.EACCES, "Access denied: path does not use the required mount", path)
         try:
             file_size = os.path.getsize(resolved_path)
             if file_size > max_download_size:
