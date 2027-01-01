@@ -25,6 +25,16 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 # imports the run worker, which in turn needs ``deerflow.tracing``.
 _DEFAULT_TRACE_NAME = "lead-agent"
 
+# Generic per-run metadata read by the OpenTelemetry GenAI callback handler.
+# The agent key is deliberately distinct from the checkpoint metadata's
+# ``deerflow_agent_name`` key: the worker stamps that key with its own binding
+# (``__default__`` for the lead agent) before tracing metadata is injected, so
+# sharing it would either lose the effective assistant id or corrupt checkpoint
+# policy metadata.
+OTEL_CONVERSATION_ID_METADATA_KEY = "deerflow_conversation_id"
+OTEL_AGENT_NAME_METADATA_KEY = "deerflow_trace_agent_name"
+OTEL_MODEL_NAME_METADATA_KEY = "deerflow_model_name"
+
 
 def build_langfuse_trace_metadata(
     *,
@@ -77,6 +87,33 @@ def build_langfuse_trace_metadata(
     return metadata
 
 
+def build_otel_trace_metadata(
+    *,
+    thread_id: str | None,
+    assistant_id: str | None = None,
+    model_name: str | None = None,
+    deerflow_trace_id: str | None = None,
+) -> dict[str, Any]:
+    """Return OpenTelemetry GenAI trace metadata for ``RunnableConfig.metadata``.
+
+    Returns ``{}`` when OpenTelemetry tracing is not in the enabled providers so
+    callers can unconditionally merge the result. The callback handler reads
+    these keys at the graph root to name the ``invoke_agent`` span and to set
+    ``gen_ai.conversation.id`` on every span of the run.
+    """
+    if "otel" not in get_enabled_tracing_providers():
+        return {}
+
+    metadata: dict[str, Any] = {DEERFLOW_TRACE_METADATA_KEY: resolve_trace_id(deerflow_trace_id)}
+    if thread_id:
+        metadata[OTEL_CONVERSATION_ID_METADATA_KEY] = thread_id
+    if assistant_id:
+        metadata[OTEL_AGENT_NAME_METADATA_KEY] = assistant_id
+    if model_name:
+        metadata[OTEL_MODEL_NAME_METADATA_KEY] = model_name
+    return metadata
+
+
 def inject_langfuse_metadata(
     config: dict,
     *,
@@ -87,17 +124,22 @@ def inject_langfuse_metadata(
     environment: str | None = None,
     deerflow_trace_id: str | None = None,
 ) -> None:
-    """Merge Langfuse trace-attribute metadata into ``config["metadata"]``.
+    """Merge per-run tracing metadata into ``config["metadata"]``.
+
+    Historically named for Langfuse, where the first call sites appeared. It
+    also injects the OpenTelemetry GenAI trace metadata when ``OTEL_TRACING`` is
+    enabled, so every graph entry point that already calls this helper feeds
+    both callback providers without a second call.
 
     Shared by the gateway worker (``runtime/runs/worker.py``) and the
     embedded client (``client.py``) so the two paths cannot drift apart.
 
     Caller-supplied metadata wins via ``setdefault`` — an upstream value
     for e.g. ``langfuse_session_id`` set by the frontend stays untouched.
-    The ``config`` dict is mutated in place; the call is a no-op when
-    Langfuse is not in the enabled tracing providers.
+    The ``config`` dict is mutated in place; the call is a no-op when neither
+    provider is enabled.
     """
-    langfuse_metadata = build_langfuse_trace_metadata(
+    trace_metadata = build_langfuse_trace_metadata(
         thread_id=thread_id,
         user_id=user_id,
         assistant_id=assistant_id,
@@ -105,10 +147,18 @@ def inject_langfuse_metadata(
         environment=environment,
         deerflow_trace_id=deerflow_trace_id,
     )
-    if not langfuse_metadata:
+    trace_metadata.update(
+        build_otel_trace_metadata(
+            thread_id=thread_id,
+            assistant_id=assistant_id,
+            model_name=model_name,
+            deerflow_trace_id=deerflow_trace_id,
+        )
+    )
+    if not trace_metadata:
         return
 
     merged_metadata = dict(config.get("metadata") or {})
-    for key, value in langfuse_metadata.items():
+    for key, value in trace_metadata.items():
         merged_metadata.setdefault(key, value)
     config["metadata"] = merged_metadata
