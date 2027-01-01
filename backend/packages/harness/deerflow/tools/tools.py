@@ -162,6 +162,34 @@ def _extract_web_tool_cache_args(
     return primary_val, params
 
 
+def _resolve_web_cache_call_scope(
+    cache: Any,
+    *,
+    is_context_session: bool,
+    call_kwargs: dict[str, Any],
+) -> str | None:
+    """Resolve an explicit non-secret isolation scope for a web tool invocation.
+
+    - An explicit ``web_replay_session`` / ``web_cache_context`` owns its scope
+      directly so external harnesses (e.g. Candle) stay isolated from ambient
+      global state.
+    - Otherwise, combine any configured ``web_cache.scope`` with the verified
+      runtime owner (if one is bound) so distinct tenants/users in the same
+      Gateway process never share replay entries or singleflight futures.
+    - Returns ``None`` when neither an explicit scope nor a verified runtime
+      owner exists, causing ``WebToolReplayCache`` to fail closed.
+    """
+    base_scope = getattr(cache, "default_scope", None)
+    if is_context_session:
+        return base_scope
+    owner = resolve_runtime_owner(call_kwargs.get("runtime"))
+    if base_scope and owner:
+        return f"{base_scope}:user:{owner}"
+    if owner:
+        return f"user:{owner}"
+    return base_scope
+
+
 def _wrap_web_tool_with_cache(tool: BaseTool, cfg: ToolConfig, app_config: AppConfig) -> BaseTool:
     """Return a cloned web tool wrapped with singleflight/replay caching when opted in."""
     if cfg.group != "web":
@@ -179,9 +207,12 @@ def _wrap_web_tool_with_cache(tool: BaseTool, cfg: ToolConfig, app_config: AppCo
             db_path=effective_cfg.resolved_db_path(),
             mode=effective_cfg.mode,
             singleflight=effective_cfg.singleflight,
+            scope=effective_cfg.scope,
+            payload_class=effective_cfg.payload_class,
             ttl_seconds=effective_cfg.ttl_seconds,
         )
     )
+    bound_from_ctx = active_ctx_cache is not None
     provider_id = cfg.use
     tool_name = tool.name
     cfg_extra = dict(cfg.model_extra or {})
@@ -194,16 +225,23 @@ def _wrap_web_tool_with_cache(tool: BaseTool, cfg: ToolConfig, app_config: AppCo
 
         @functools.wraps(orig_coro)
         async def _cached_coro(*args: Any, **kwargs: Any) -> Any:
-            cache = get_active_web_cache() or bound_cache
+            ctx_cache = get_active_web_cache()
+            cache = ctx_cache or bound_cache
             primary, params = _extract_web_tool_cache_args(orig_coro, tool_name, cfg_extra, args, kwargs)
             if primary is None:
                 return await orig_coro(*args, **kwargs)
+            call_scope = _resolve_web_cache_call_scope(
+                cache,
+                is_context_session=(ctx_cache is not None or bound_from_ctx),
+                call_kwargs=kwargs,
+            )
             result, _hit, _coalesced = await cache.get_or_fetch_async(
                 tool_name,
                 provider_id,
                 primary,
                 lambda: orig_coro(*args, **kwargs),
                 params=params,
+                scope=call_scope,
             )
             return result
 
@@ -213,16 +251,23 @@ def _wrap_web_tool_with_cache(tool: BaseTool, cfg: ToolConfig, app_config: AppCo
 
         @functools.wraps(orig_func)
         def _cached_func(*args: Any, **kwargs: Any) -> Any:
-            cache = get_active_web_cache() or bound_cache
+            ctx_cache = get_active_web_cache()
+            cache = ctx_cache or bound_cache
             primary, params = _extract_web_tool_cache_args(orig_func, tool_name, cfg_extra, args, kwargs)
             if primary is None:
                 return orig_func(*args, **kwargs)
+            call_scope = _resolve_web_cache_call_scope(
+                cache,
+                is_context_session=(ctx_cache is not None or bound_from_ctx),
+                call_kwargs=kwargs,
+            )
             result, _hit, _coalesced = cache.get_or_fetch_sync(
                 tool_name,
                 provider_id,
                 primary,
                 lambda: orig_func(*args, **kwargs),
                 params=params,
+                scope=call_scope,
             )
             return result
 

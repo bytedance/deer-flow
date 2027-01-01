@@ -3253,13 +3253,16 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 ## Web tool replay cache and singleflight
 
 Optional in-flight request coalescing and deterministic SQLite snapshot replay
-for `group: web` tools (`web_search`, `web_fetch`). Disabled by default and
-hot-reloadable on subsequent tool assemblies.
+for `group: web` tools (`web_search`, `web_fetch`), primarily intended for
+deterministic A/B harness evaluations (such as Candle) and offline debugging.
+Disabled by default and hot-reloadable on subsequent tool assemblies.
 
 ```yaml
 web_cache:
   mode: live                    # live | record | record_or_replay | replay_only
-  singleflight: false           # coalesce identical concurrent in-flight calls
+  singleflight: false           # opt-in coalescing within the same isolation scope
+  scope: null                   # explicit non-secret isolation namespace
+  payload_class: recorded       # recorded | sanitized | synthetic
   db_path: web_replay_cache.db  # relative to DEER_FLOW_HOME unless absolute or ':memory:'
   ttl_seconds: null             # positive finite seconds or null for frozen snapshots
 ```
@@ -3267,18 +3270,42 @@ web_cache:
 | Field | Default | Constraints |
 | --- | --- | --- |
 | `web_cache.mode` | `"live"` | `"live"`, `"record"`, `"record_or_replay"`, or `"replay_only"` |
-| `web_cache.singleflight` | `false` | Boolean; coalesces identical concurrent calls across parallel subagents |
+| `web_cache.singleflight` | `false` | Boolean; disabled by default; coalesces only within the same isolation scope and credential/header boundary |
+| `web_cache.scope` | `null` | Non-empty printable non-secret namespace (`<= 128` chars) or `null` |
+| `web_cache.payload_class` | `"recorded"` | `"recorded"` (not CI-shareable), `"sanitized"`, or `"synthetic"` |
 | `web_cache.db_path` | `"web_replay_cache.db"` | Non-empty path (resolved under `DEER_FLOW_HOME` when relative) or `":memory:"` |
 | `web_cache.ttl_seconds` | `null` | Finite float `> 0` or `null` (booleans rejected) |
 
-Environment overrides (`DEER_FLOW_WEB_CACHE_MODE`,
-`DEER_FLOW_WEB_CACHE_SINGLEFLIGHT`, `DEER_FLOW_WEB_CACHE_DB`,
-`DEER_FLOW_WEB_CACHE_TTL_SECONDS`) take precedence over `config.yaml`, enabling
-reproducible A/B harness evaluations (#9534) without editing operator config.
-Sensitive parameters (`api_key`, `token`, `authorization`, `headers`, `proxy`)
-and transport-only timeouts are stripped before hashing and persistence, and
-upstream exceptions or error responses (HTTP >= 400 / `"Error: ..."` /
-`{"error": ...}`) are never persisted.
+### Isolation, fail-closed replay, and payload security
+
+- **Explicit isolation namespace:** Caching and singleflight require an
+  established non-secret `scope` (configured `web_cache.scope`, programmatic
+  `web_replay_session(scope=...)`, or a verified host runtime user identity).
+  When no scope can be established, or when callers pass per-request
+  `Authorization` / `Cookie` headers or differing credentials inside the same
+  scope, live/record modes bypass caching and coalescing and `replay_only`
+  fails closed with `WebReplayCacheMissError`. Non-secret response-affecting
+  headers (such as `Accept-Language`) stay in the canonical cache key so
+  divergent requests never collide.
+- **Fail-closed frozen snapshots:** Every snapshot carries a versioned
+  `web_replay_manifest` (`schema_version`, `format_id`, `payload_class`,
+  `experiment_id`, `created_at`). `replay_only` opens SQLite in read-only URI
+  mode without creating missing files and fails closed on missing entries,
+  missing scopes, or schema version mismatches (`WebReplaySchemaMismatchError`).
+- **Payload security & retention:** Queries, URLs, fetched HTML/text, and
+  provider artifacts can contain sensitive or identifying data even though
+  credentials (`api_key`, `token`, `authorization`, `cookie`, `proxy`) are
+  stripped from keys and metadata. Do not automatically upload `recorded`
+  snapshots as public CI artifacts — default CI suites to `synthetic` or
+  explicitly `sanitized` fixtures (`manifest()["is_ci_shareable"]`), enforce
+  owner-only permissions (`0o600` on POSIX), and apply bounded retention
+  (`ttl_seconds` + `purge_expired_sync()` / deleting throwaway DBs).
+- **Programmatic & env overrides:** Evaluation harnesses (e.g. Candle) can
+  either set `DEER_FLOW_WEB_CACHE_MODE`, `DEER_FLOW_WEB_CACHE_SINGLEFLIGHT`,
+  `DEER_FLOW_WEB_CACHE_SCOPE`, `DEER_FLOW_WEB_CACHE_PAYLOAD_CLASS`,
+  `DEER_FLOW_WEB_CACHE_DB`, and `DEER_FLOW_WEB_CACHE_TTL_SECONDS`, or enter
+  `web_replay_session(...)` / `aweb_replay_session(...)` per experiment without
+  mutating global `AppConfig`.
 
 
 ## Best Practices

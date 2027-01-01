@@ -12,11 +12,14 @@ from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.paths import resolve_path
 
 WebCacheModeLiteral = Literal["live", "record", "record_or_replay", "replay_only"]
+WebCachePayloadClassLiteral = Literal["recorded", "sanitized", "synthetic"]
 
 ENV_WEB_CACHE_MODE = "DEER_FLOW_WEB_CACHE_MODE"
 ENV_WEB_CACHE_SINGLEFLIGHT = "DEER_FLOW_WEB_CACHE_SINGLEFLIGHT"
 ENV_WEB_CACHE_DB = "DEER_FLOW_WEB_CACHE_DB"
 ENV_WEB_CACHE_TTL_SECONDS = "DEER_FLOW_WEB_CACHE_TTL_SECONDS"
+ENV_WEB_CACHE_SCOPE = "DEER_FLOW_WEB_CACHE_SCOPE"
+ENV_WEB_CACHE_PAYLOAD_CLASS = "DEER_FLOW_WEB_CACHE_PAYLOAD_CLASS"
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
@@ -36,7 +39,20 @@ class WebCacheConfig(BaseModel):
 
     Defaults to ``mode="live"`` and ``singleflight=False`` so existing
     deployments experience zero behavior or filesystem changes unless opted in
-    via ``config.yaml`` or ``DEER_FLOW_WEB_CACHE_*`` environment overrides.
+    via ``config.yaml``, ``DEER_FLOW_WEB_CACHE_*`` environment overrides, or an
+    explicit programmatic ``web_replay_session(...)`` context.
+
+    Isolation & payload security:
+    - Caching and singleflight require an explicit non-secret isolation
+      ``scope`` (or a verified host user identity). Calls without an
+      established scope bypass caching/coalescing in live/record modes and
+      fail closed in ``replay_only`` mode.
+    - Real ``recorded`` payloads (queries, URLs, fetched HTML/text, provider
+      artifacts) may contain sensitive or identifying data even with API keys
+      stripped from keys/metadata. Never auto-publish ``recorded`` snapshots as
+      public CI artifacts; use ``synthetic`` or explicitly ``sanitized``
+      fixtures in CI, and apply local access controls and bounded retention
+      (``ttl_seconds``) for real recordings.
     """
 
     mode: WebCacheModeLiteral = Field(
@@ -44,12 +60,24 @@ class WebCacheConfig(BaseModel):
         description=(
             "Web tool replay cache mode: 'live' disables disk caching, 'record' always fetches and updates "
             "snapshots, 'record_or_replay' serves cached hits and records misses, and 'replay_only' enforces "
-            "strict offline replay for deterministic A/B harness evaluation."
+            "strict read-only offline replay that fails closed on missing entries, scopes, or schema mismatches."
         ),
     )
     singleflight: bool = Field(
         default=False,
-        description=("Coalesce identical concurrent in-flight web_search / web_fetch calls across parallel subagents so only one upstream provider request executes per key."),
+        description=("Opt-in in-flight coalescing for identical concurrent web_search / web_fetch calls within the same isolation scope and credential/header boundary. Disabled by default."),
+    )
+    scope: str | None = Field(
+        default=None,
+        description=(
+            "Explicit non-secret isolation namespace (for example an experiment ID or workspace/tenant label). "
+            "When neither an explicit scope nor a verified runtime owner is available, caching and singleflight "
+            "are bypassed (or fail closed in replay_only mode)."
+        ),
+    )
+    payload_class: WebCachePayloadClassLiteral = Field(
+        default="recorded",
+        description=("Classification written to the snapshot manifest: 'recorded' (default for real web payloads; not CI-shareable), 'sanitized', or 'synthetic'."),
     )
     db_path: str = Field(
         default="web_replay_cache.db",
@@ -58,15 +86,29 @@ class WebCacheConfig(BaseModel):
     ttl_seconds: float | None = Field(
         default=None,
         gt=0,
-        description=("Optional expiration window (in seconds) for persisted snapshots. Leave null for frozen deterministic replay suites."),
+        description=("Optional expiration window (in seconds) for persisted snapshots. Leave null for frozen deterministic replay suites; set a finite positive TTL for bounded local retention."),
     )
 
-    @field_validator("mode", mode="before")
+    @field_validator("mode", "payload_class", mode="before")
     @classmethod
-    def _normalize_mode(cls, value: object) -> object:
+    def _normalize_enum_strings(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("scope", mode="before")
+    @classmethod
+    def _normalize_scope(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("scope must be a non-empty string or null")
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if len(stripped) > 128 or any(ord(ch) < 32 for ch in stripped):
+            raise ValueError("scope must be a printable non-secret identifier of at most 128 characters")
+        return stripped
 
     @field_validator("db_path")
     @classmethod
@@ -107,9 +149,9 @@ class WebCacheConfig(BaseModel):
 def resolve_effective_web_cache_config(config: WebCacheConfig | None = None) -> WebCacheConfig:
     """Merge optional ``DEER_FLOW_WEB_CACHE_*`` environment overrides onto *config*.
 
-    Environment overrides allow A/B evaluation harnesses (RFC #9534) to lock a
-    shared replay snapshot database across control and treatment runs without
-    mutating ``config.yaml``.
+    Environment overrides allow A/B evaluation harnesses (e.g. Candle) to lock a
+    shared replay snapshot database and isolation scope across control and
+    treatment runs without mutating ``config.yaml``.
     """
     base = config if config is not None else WebCacheConfig()
     overrides: dict[str, object] = {}
@@ -120,6 +162,11 @@ def resolve_effective_web_cache_config(config: WebCacheConfig | None = None) -> 
         overrides["singleflight"] = _parse_env_bool(raw_sf, ENV_WEB_CACHE_SINGLEFLIGHT)
     if (raw_db := os.getenv(ENV_WEB_CACHE_DB)) is not None and raw_db.strip():
         overrides["db_path"] = raw_db.strip()
+    if (raw_scope := os.getenv(ENV_WEB_CACHE_SCOPE)) is not None:
+        stripped_scope = raw_scope.strip()
+        overrides["scope"] = stripped_scope or None
+    if (raw_payload_class := os.getenv(ENV_WEB_CACHE_PAYLOAD_CLASS)) is not None and raw_payload_class.strip():
+        overrides["payload_class"] = raw_payload_class.strip().lower()
     if (raw_ttl := os.getenv(ENV_WEB_CACHE_TTL_SECONDS)) is not None:
         stripped_ttl = raw_ttl.strip()
         if stripped_ttl.lower() in {"none", "null"}:

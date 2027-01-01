@@ -1622,16 +1622,31 @@ tool_artifacts:
 # Optional in-flight request coalescing and SQLite snapshot replay for
 # `group: web` tools (`web_search`, `web_fetch`). Disabled by default so
 # existing deployments see no behavior or disk changes.
+#
+# Isolation & security policy:
+# - Caching/singleflight require an explicit non-secret `scope` (or a verified
+#   runtime user identity); unscoped calls bypass sharing in live/record modes
+#   and fail closed in `replay_only` mode.
+# - Real `recorded` payloads (queries, URLs, fetched HTML/text, provider
+#   artifacts) can contain sensitive or identifying data even with API keys
+#   redacted. Never auto-share real recordings as public CI artifacts; use
+#   `synthetic` or explicitly `sanitized` fixtures in CI and set `ttl_seconds`
+#   plus local access controls for real recordings.
+#
 # Environment overrides (useful for deterministic A/B harness runs):
 #   DEER_FLOW_WEB_CACHE_MODE=live|record|record_or_replay|replay_only
 #   DEER_FLOW_WEB_CACHE_SINGLEFLIGHT=true|false
+#   DEER_FLOW_WEB_CACHE_SCOPE=candle-exp-01
+#   DEER_FLOW_WEB_CACHE_PAYLOAD_CLASS=recorded|sanitized|synthetic
 #   DEER_FLOW_WEB_CACHE_DB=/path/to/web_replay_cache.db
 #   DEER_FLOW_WEB_CACHE_TTL_SECONDS=3600
 web_cache:
   mode: live                    # live | record | record_or_replay | replay_only
-  singleflight: false           # coalesce identical concurrent web_search/web_fetch calls
+  singleflight: false           # opt-in coalescing within same isolation scope
+  scope: null                   # explicit non-secret isolation namespace (required if no verified user)
+  payload_class: recorded       # recorded | sanitized | synthetic (only sanitized/synthetic are CI-shareable)
   db_path: web_replay_cache.db  # resolved under DEER_FLOW_HOME unless absolute or ':memory:'
-  ttl_seconds: null             # optional TTL in seconds; null keeps frozen snapshots indefinitely
+  ttl_seconds: null             # optional finite positive TTL in seconds; null keeps frozen snapshots
 
 # ============================================================================
 # Suggestions Configuration
