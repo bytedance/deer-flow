@@ -130,6 +130,12 @@ cleanup fails, the worker logs the failure and retains the provider error and
 hard-stop reason. Use the batch's cancellation control to stop an ordinary
 batch or cancel any eligible batch directly.
 
+After a Gateway crash, workers check the saved Run outcome when claiming
+work, renewing leases and leaving the execution queue. Completed results
+and independent batches are preserved. Cancellation cannot undo writes
+already in progress. Older rollbacks saved without a rollback action are
+indistinguishable from ordinary errors.
+
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
 and hard stops remain effective. Goal replacement, clearing and thread deletion

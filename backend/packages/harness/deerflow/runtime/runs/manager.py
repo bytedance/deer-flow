@@ -887,6 +887,10 @@ class RunManager:
                 self._acknowledge_terminal(record, outcome, staged_revision)
             return True
         fields = self._status_fields(record, outcome)
+        # Local rollback can settle as error without going through request_cancel.
+        # Persist its cause with the terminal write so recovery can distinguish an ordinary failure.
+        if status == RunStatus.error and record.abort_action == "rollback" and record.abort_event.is_set() and _store_supports_keyword(self._store, "update_status", "rolled_back"):
+            fields["rolled_back"] = True
         if self.heartbeat_enabled and not record.store_only:
             if terminal and self._has_terminal_ack(record, outcome):
                 return True
@@ -920,6 +924,8 @@ class RunManager:
             return False
         row_recovery_payload = self._store_put_payload(record, error=error, stop_reason=stop_reason)
         row_recovery_payload["status"] = status.value
+        if fields.get("rolled_back") and _store_supports_keyword(self._store, "put", "rolled_back"):
+            row_recovery_payload["rolled_back"] = True
         if outcome.final_output is not None:
             row_recovery_payload["final_output"] = outcome.final_output
         recovered_updated_at = self._confirmed_terminal_time(record) if record.status == status else None
@@ -1087,6 +1093,14 @@ class RunManager:
                 if recovered_updated_at is None:
                     record.updated_at = _now_iso()
                 row_recovery_payload = self._store_put_payload(record, error=kwargs.get("error"))
+                if self._store is not None and not self.heartbeat_enabled and not record.terminal_status_persisted and kwargs.get("status") == record.status.value:
+                    if record.stop_reason and _store_supports_keyword(self._store, "update_run_completion", "stop_reason"):
+                        kwargs["stop_reason"] = record.stop_reason
+                    if record.status == RunStatus.error and record.abort_action == "rollback" and record.abort_event.is_set():
+                        if _store_supports_keyword(self._store, "update_run_completion", "rolled_back"):
+                            kwargs["rolled_back"] = True
+                        if _store_supports_keyword(self._store, "put", "rolled_back"):
+                            row_recovery_payload["rolled_back"] = True
                 if not self.heartbeat_enabled and record._pending_final_output is not None and kwargs.get("status") == record.status.value:
                     kwargs["final_output"] = row_recovery_payload["final_output"] = copy.deepcopy(record._pending_final_output)
         if self._store is None:

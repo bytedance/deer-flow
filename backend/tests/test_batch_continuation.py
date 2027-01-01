@@ -1,12 +1,14 @@
 """One durable follow-up belongs to one explicitly opted-in native batch."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
-from test_batch_dependencies import create, finish
+from test_batch_dependencies import claim, create, finish
 from test_batch_dependencies import repo as _repo_fixture
 
 from deerflow.persistence.engine import get_session_factory
+from deerflow.persistence.run import RunRepository
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 
 repo = _repo_fixture
@@ -182,3 +184,96 @@ async def test_schema_upgrade_and_rollback_preserve_existing_batch_work(repo):
     batch = await repo.get_batch("batch", user_id="owner")
     assert batch["counts"]["succeeded"] == 1
     assert "continuation_status" not in batch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["retry", "conservative"])
+@pytest.mark.parametrize("recovery", ["poll", "thread_cleanup", "retry"])
+async def test_recover_interrupted_source_keeps_results_and_independent_work(repo, policy, recovery):
+    runs = RunRepository(get_session_factory())
+    await runs.put("run", thread_id="thread", user_id="owner", status="running")
+    await create(repo, [{"key": "read", "prompt": "Read"}, {"key": "write", "prompt": "Write", "depends_on": ["read"]}], continuation={"prompt": "Report"}, recovery_policy=policy)
+    [first] = await claim(repo)
+    assert await finish(repo, first)
+    await create(repo, [{"key": "free", "prompt": "Independent"}], batch_id="free", submission_key="run:free")
+    assert await runs.update_status("run", "interrupted")  # No Gateway completion hook.
+    if recovery == "thread_cleanup":
+        await repo.suppress_thread_continuations("thread")
+        await runs.delete_by_thread("thread", user_id="owner")
+    peer = SubagentBatchRepository(get_session_factory())
+    if recovery == "retry":
+        with patch.object(peer, "_apply_control", side_effect=RuntimeError("Cancellation unavailable")) as cancel:
+            [free] = await claim(peer, limit=1)
+            cancel.assert_awaited_once()
+        assert (await repo.get_batch("batch", user_id="owner"))["continuation_status"] == "pending"
+        assert not await claim(peer)
+    else:
+        [free] = await claim(peer)
+    assert free["item_key"] == "free"
+    read, write = await repo.list_items("batch", user_id="owner", include_result=True)
+    assert (read["status"], read["result"]) == ("succeeded", "A useful result")
+    assert (write["status"], write["attempt"]) == ("cancelled", 0)
+    batch = await repo.get_batch("batch", user_id="owner")
+    assert (batch["status"], batch["continuation_status"]) == ("cancelled", "cancelled")
+    assert not await claim(peer)
+    assert await repo.get_batch("batch", user_id="owner") == batch
+
+
+@pytest.mark.asyncio
+async def test_interrupted_source_revokes_live_followup_without_starving_ready_work(repo):
+    now = await completed_batch(repo, succeeded=False)
+    [live] = await repo.claim_continuations(now=now, lease_owner="first", lease_seconds=30)
+    await RunRepository(get_session_factory()).put("run", thread_id="thread", user_id="owner", status="interrupted")
+    await create(repo, [{"key": "free", "prompt": "Read"}], batch_id="free", submission_key="free", run_id="other", continuation={"prompt": "Report"})
+    [item] = await claim(repo)
+    assert await finish(repo, item, completed_at=now + timedelta(seconds=1))
+    with patch.object(repo, "_apply_control", side_effect=RuntimeError("Cancellation unavailable")) as cancel:
+        [free] = await repo.claim_continuations(now=now, lease_owner="next", lease_seconds=30, limit=1)
+        cancel.assert_awaited_once()
+    assert free["id"] == "free"
+    assert not await repo.finish_continuation(live["id"], lease_owner="first", status="dispatched", run_id="late")
+    assert not await repo.claim_continuations(now=now, lease_owner="next", lease_seconds=30)
+    stored = await repo.get_batch("batch", user_id="owner")
+    assert (stored["status"], stored["continuation_status"]) == ("failed", "cancelled")
+    # A late source callback cannot cancel a manual retry.
+    [failed] = await repo.list_items("batch", user_id="owner")
+    assert await repo.retry_item("batch", failed["id"], user_id="owner")
+    assert not await repo.cancel_batch("batch", user_id="owner", linked_only=True)
+    assert (await repo.cancel_batch("batch", user_id="owner"))["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "reason", "cancel"),
+    [
+        ("interrupted", None, True),
+        ("timeout", None, True),
+        ("success", "token_capped", True),
+        ("error", "loop_capped", True),
+        ("error", "rollback", True),
+        ("error", None, False),
+        ("error", "recursion_capped", False),
+        ("interrupted", "goal_wakeup_superseded", False),
+    ],
+)
+async def test_lease_renewal_observes_source_even_on_completion_fallback(repo, status, reason, cancel):
+    from deerflow.runtime import RunManager, RunStatus
+
+    manager = RunManager(store=RunRepository(get_session_factory()))
+    try:
+        record = await manager.create_or_reject("thread", user_id="owner")
+        await create(repo, [{"key": "write", "prompt": "Write"}], run_id=record.run_id, continuation={"prompt": "Report"})
+        [item] = await claim(repo)
+        if reason == "rollback":
+            await manager.cancel(record.run_id, action="rollback")
+            reason = None
+        await manager.set_status(record.run_id, RunStatus(status), stop_reason=reason, persist=False)
+        await manager.update_run_completion(record.run_id, status=status)
+        if cancel:
+            assert not await finish(repo, item)  # Completion can race the next heartbeat.
+        renewed = await repo.renew_item_lease(item["id"], lease_owner="worker", lease_seconds=60, now=datetime.now(UTC))
+        assert renewed == {"valid": not cancel, "cancel_requested": cancel}
+        if cancel:
+            assert (await repo.get_batch("batch", user_id="owner"))["status"] == "cancelled"
+    finally:
+        await manager.shutdown()
