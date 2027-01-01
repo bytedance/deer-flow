@@ -19,6 +19,8 @@ from uuid import UUID, uuid5
 
 from fastapi import FastAPI
 
+from app.gateway.langgraph_imports import studio_imports
+
 logger = logging.getLogger(__name__)
 
 _OPS_PATH = Path(".langgraph_api/.langgraph_ops.pckl")
@@ -61,7 +63,8 @@ def configured_system_assistant_ids(
         return set()
 
     if namespace is None:
-        from langgraph_api.graph import NAMESPACE_GRAPH
+        with studio_imports():
+            from langgraph_api.graph import NAMESPACE_GRAPH
 
         namespace = NAMESPACE_GRAPH
 
