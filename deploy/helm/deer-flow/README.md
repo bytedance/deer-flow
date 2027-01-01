@@ -198,7 +198,7 @@ config: |
   tools:
     - name: web_search
       group: web
-      use: deerflow.community.ddg_search.tools:web_search_tool
+      use: deerflow.community.parallel_search.tools:web_search_tool
       max_results: 5
     - name: web_fetch
       group: web
