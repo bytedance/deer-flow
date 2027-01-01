@@ -37,6 +37,12 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
     def _warm_entries_retiring_locked(self, sandbox_ids: list[str]) -> None:
         """Hook while ``_lock`` is held: these entries left the pool and will be destroyed next."""
 
+    def _pop_warm_for_retirement_locked(self, sandbox_id: str) -> tuple[str, WarmEntryT]:
+        """Remove a warm entry and return the key and entry to destroy outside the lock."""
+        entry, _ = self._warm_pool.pop(sandbox_id)
+        self._warm_entries_retiring_locked([sandbox_id])
+        return sandbox_id, entry
+
     def _replica_count(self) -> tuple[int, int]:
         """Return configured replicas and current active + warm entry count."""
         replicas = int(self._config.get("replicas", DEFAULT_REPLICAS))
@@ -61,10 +67,10 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
         with self._lock:
             if not self._warm_pool:
                 return None
-            sandbox_id, (entry, _) = min(self._warm_pool.items(), key=lambda item: item[1][1])
-            self._warm_pool.pop(sandbox_id)
+            sandbox_id = min(self._warm_pool, key=lambda key: self._warm_pool[key][1])
+            retiring_key, entry = self._pop_warm_for_retirement_locked(sandbox_id)
 
-        self._destroy_warm_entry(sandbox_id, entry, reason="replica_enforcement")
+        self._destroy_warm_entry(retiring_key, entry, reason="replica_enforcement")
         return sandbox_id
 
     def _reap_expired_warm(self, idle_timeout: float | None = None) -> None:
@@ -76,17 +82,12 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
         # Idle age is a duration. Wall-clock steps (NTP, VM resume, manual
         # correction) must neither expire fresh entries nor preserve old ones.
         now = time.monotonic()
-        expired: list[tuple[str, WarmEntryT]] = []
         with self._lock:
-            for sandbox_id, (entry, timestamp) in self._warm_pool.items():
-                if now - timestamp > timeout:
-                    expired.append((sandbox_id, entry))
-            for sandbox_id, _ in expired:
-                self._warm_pool.pop(sandbox_id, None)
-            self._warm_entries_retiring_locked([sandbox_id for sandbox_id, _ in expired])
+            expired_ids = [sandbox_id for sandbox_id, (_, timestamp) in self._warm_pool.items() if now - timestamp > timeout]
+            expired = [self._pop_warm_for_retirement_locked(sandbox_id) for sandbox_id in expired_ids]
 
-        for sandbox_id, entry in expired:
-            self._destroy_warm_entry(sandbox_id, entry, reason="idle_timeout")
+        for retiring_key, entry in expired:
+            self._destroy_warm_entry(retiring_key, entry, reason="idle_timeout")
 
     def _start_idle_checker(self) -> None:
         """Start the daemon thread that periodically cleans idle warm entries."""
