@@ -217,7 +217,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
             self._cumulative_usage.setdefault(run_id, TokenUsage())
 
             for msg in messages:
-                if isinstance(msg, AIMessage) and msg.id and hasattr(msg, "usage_metadata"):
+                if isinstance(msg, AIMessage) and isinstance(msg.id, str) and hasattr(msg, "usage_metadata"):
                     usage = msg.usage_metadata or {}
                     input_tokens = usage.get("input_tokens", 0)
                     output_tokens = usage.get("output_tokens", 0)
@@ -318,12 +318,12 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
                 usage_accum.input += pending.input_tokens
                 usage_accum.output += pending.output_tokens
                 usage_accum.total += pending.input_tokens + pending.output_tokens
-                seen_key = current.id or pending.message_id
-                if seen_key:
+                seen_key = current.id if isinstance(current.id, str) else pending.message_id
+                if isinstance(seen_key, str):
                     seen[seen_key] = (pending.input_tokens, pending.output_tokens)
 
             for msg in messages:
-                if isinstance(msg, AIMessage) and msg.id and hasattr(msg, "usage_metadata"):
+                if isinstance(msg, AIMessage) and isinstance(msg.id, str) and hasattr(msg, "usage_metadata"):
                     usage = msg.usage_metadata or {}
 
                     input_tokens = usage.get("input_tokens", 0)
@@ -489,7 +489,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
         """
         if message is pending.message:
             return True
-        pending_id = pending.message_id or (pending.message.id if pending.message is not None else None)
+        pending_id = pending.message_id if isinstance(pending.message_id, str) else (pending.message.id if pending.message is not None and isinstance(pending.message.id, str) else None)
         if pending_id is not None and message.id == pending_id:
             return True
         return False

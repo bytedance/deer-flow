@@ -94,17 +94,25 @@ async def _assert_paused(tasks, task_id):
     assert task["last_error"] == UNSCHEDULABLE_ERROR
 
 
-async def test_late_gateway_response_preserves_the_recovered_cron_slot(repos, set_launch_db_time, monkeypatch):
+@pytest.mark.parametrize(
+    ("cron", "poll_seconds", "start_seconds", "next_seconds"),
+    [
+        pytest.param("* * * * *", 59, 61, 120, id="crosses-minute"),
+        pytest.param("* * * * *", 0, -1, 60, id="clock-behind-every-minute"),
+        pytest.param("30 9,17 * * *", 0, -1, 8 * 3600, id="clock-behind-twice-daily"),
+    ],
+)
+async def test_late_gateway_response_preserves_the_recovered_cron_slot(repos, set_launch_db_time, monkeypatch, cron, poll_seconds, start_seconds, next_seconds):
     tasks, runs, run_store, _ = repos
     due = datetime(2027, 7, 15, 9, 30, tzinfo=UTC)
-    await _create_task(tasks, "report", next_run_at=due, schedule_type="cron", schedule_spec={"cron": "* * * * *"})
-    poll = due + timedelta(seconds=59)
+    await _create_task(tasks, "report", next_run_at=due, schedule_type="cron", schedule_spec={"cron": cron})
+    poll = due + timedelta(seconds=poll_seconds)
     set_launch_db_time(poll)
     recovered = []
 
     async def slow_launch(**kwargs):
-        # Admission crosses the minute boundary. Only the response outlives the lease.
-        started = poll + timedelta(seconds=2)
+        # The stored start can cross the next minute or lag the slot already admitted.
+        started = due + timedelta(seconds=start_seconds)
         monkeypatch.setattr(run_store, "_live_lease_predicate", lambda session, lease: lease > literal(started))
         await run_store.create_thread_operation_atomic(
             "late",
@@ -123,9 +131,9 @@ async def test_late_gateway_response_preserves_the_recovered_cron_slot(repos, se
         recovered.append(datetime.fromisoformat(task["next_run_at"]))
         return {"run_id": "late", "thread_id": kwargs["thread_id"]}
 
-    service = ScheduledTaskService(task_repo=tasks, task_run_repo=runs, launch_run=slow_launch, poll_interval_seconds=5, lease_seconds=5, max_concurrent_runs=1)
+    service = ScheduledTaskService(task_repo=tasks, task_run_repo=runs, launch_run=slow_launch, poll_interval_seconds=5, lease_seconds=5, max_concurrent_runs=1, own_stop_available=False)
     await service.run_once(now=poll)
-    assert recovered == [due + timedelta(minutes=2)]
+    assert recovered == [due + timedelta(seconds=next_seconds)]
     task = await tasks.get("report", user_id="user-1")
     assert task["run_count"] == 1
     assert datetime.fromisoformat(task["next_run_at"]) == recovered[0]
