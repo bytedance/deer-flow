@@ -2404,16 +2404,25 @@ Use the standard Gateway thread/run endpoints (`POST /api/threads`, `POST /api/t
 
 ## Rate Limiting
 
-No rate limiting is implemented by default. For production deployments, configure rate limiting in Nginx:
+No rate limiting is implemented by default. For production deployments, configure rate limiting in Nginx. `limit_req_zone` is valid only in the `http {}` block, and `limit_req` goes in the `server {}` or `location {}` block that proxies `/api/`:
 
 ```nginx
-limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+# http {}
+limit_req_zone $binary_remote_addr zone=api:10m rate=30r/s;
 
+# server {} / location {}
 location /api/ {
-    limit_req zone=api burst=20 nodelay;
-    proxy_pass http://backend;
+    limit_req zone=api burst=60 nodelay;
+    limit_req_status 429;
+    proxy_pass http://gateway;
 }
 ```
+
+The example uses the upstream name of the bundled local config (`docker/nginx/nginx.local.conf`); the Docker config proxies to `$gateway_upstream` and the Helm ConfigMap to `gateway_upstream`, so adjust `proxy_pass` when editing those files.
+
+These values are sized for the web UI: opening a workspace sends a burst of parallel `/api/*` requests, and a tighter limit such as `rate=10r/s` with `burst=20` rejects part of that first load (nginx's default status `503`, or `429` with `limit_req_status 429`), so the UI renders only partially until a reload. An API-only deployment can use lower values; tune both to the expected burst.
+
+The bundled configs also define separate locations with longer prefixes or regexes, such as `/api/langgraph/` and `~ ^/api/threads`, that match before `location /api/`. Add the same `limit_req` line to every API location that should share the limit.
 
 ---
 
