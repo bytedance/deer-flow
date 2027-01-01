@@ -128,9 +128,7 @@ describe("sidebar schedule markers", () => {
       markerFor([before])?.revision,
     );
     const renamed = { ...expired, title: "New title" };
-    expect(markerFor([renamed])?.revision).toBe(
-      markerFor([expired])?.revision,
-    );
+    expect(markerFor([renamed])?.revision).toBe(markerFor([expired])?.revision);
   });
   it("binds the setup marker to creator and reuse threads, never to past fresh run chats", () => {
     const { byThread } = indexSidebarSchedules([
