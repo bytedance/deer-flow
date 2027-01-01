@@ -1,0 +1,39 @@
+diff --git a/dist/react/stream.lgp.js b/dist/react/stream.lgp.js
+--- a/dist/react/stream.lgp.js
++++ b/dist/react/stream.lgp.js
+@@ -200,11 +200,13 @@
+ 		} catch {}
+ 		return error;
+ 	})();
+-	const messageMetadata = (() => {
++	const messageMetadata = useMemo(() => {
+ 		const alreadyShown = /* @__PURE__ */ new Set();
+-		return getMessages(historyValues).map((message, idx) => {
++		const firstSeenStates = /* @__PURE__ */ new Map();
++		for (const state of history.data ?? []) getMessages(state.values).forEach((m, idx) => firstSeenStates.set(m.id ?? idx, state));
++		const metadata = getMessages(historyValues).map((message, idx) => {
+ 			const messageId = message.id ?? idx;
+-			const firstSeenState = findLast(history.data ?? [], (state) => getMessages(state.values).map((m, idx) => m.id ?? idx).includes(messageId));
++			const firstSeenState = firstSeenStates.get(messageId);
+ 			const checkpointId = firstSeenState?.checkpoint?.checkpoint_id;
+ 			let branch = checkpointId != null ? branchContext.branchByCheckpoint[checkpointId] : void 0;
+ 			if (!branch?.branch?.length) branch = void 0;
+@@ -220,7 +222,8 @@
+ 				branchOptions: branch?.branchOptions
+ 			};
+ 		});
+-	})();
++		return new Map(metadata.reverse().map((entry) => [entry.messageId, entry]));
++	}, [history.data, branch, options.initialValues, options.messagesKey]);
+ 	const stop = () => stream.stop(historyValues, { onStop: (args) => {
+ 		if (runMetadataStorage && threadId) {
+ 			const runId = runMetadataStorage.getItem(`lg:stream:${threadId}`);
+@@ -443,7 +446,7 @@
+ 		getMessagesMetadata(message, index) {
+ 			trackStreamMode("values");
+ 			const streamMetadata = messageManager.get(message.id)?.metadata;
+-			const historyMetadata = messageMetadata?.find((m) => m.messageId === (message.id ?? index));
++			const historyMetadata = messageMetadata.get(message.id ?? index);
+ 			if (streamMetadata != null || historyMetadata != null) return {
+ 				...historyMetadata,
+ 				streamMetadata

@@ -28,6 +28,7 @@ import { getAPIClient } from "../api";
 import { StreamDisconnectedError } from "../api/api-client";
 import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
+import { areStringArraysEqual } from "../artifacts/utils";
 import { AuthQueryScopeContext } from "../auth/query-scope";
 import { getBackendBaseURL } from "../config";
 import {
@@ -4269,12 +4270,15 @@ export function useThreadStream({
       visibleMergedMessages,
       pendingSupersededMessageIds,
     );
+    const previousOrder = renderedMessageSnapshotRef.current.order;
+    const order = renderedMessageLedger
+      .map(messageIdentity)
+      .filter(isNonEmptyString);
     renderedMessageSnapshotRef.current = {
       threadId: threadId ?? null,
       messages: renderedMessageLedger,
-      order: renderedMessageLedger
-        .map(messageIdentity)
-        .filter(isNonEmptyString),
+      // A fresh array would run the merge above again on every chunk.
+      order: areStringArraysEqual(previousOrder, order) ? previousOrder : order,
     };
   }, [
     mergedMessages,

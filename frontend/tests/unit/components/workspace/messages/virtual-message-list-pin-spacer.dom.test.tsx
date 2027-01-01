@@ -1,3 +1,6 @@
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+
 import type { Message } from "@langchain/langgraph-sdk";
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
 import { act, cleanup, render } from "@testing-library/react";
@@ -377,5 +380,39 @@ describe("VirtualMessageList pin spacer", () => {
     // Exact headroom is 880 - 60 - 16 - 80 = 724 (not 364 from counting the
     // 360px of empty viewport space via scrollHeight).
     expect(onSpacerChange).toHaveBeenCalledWith(724);
+  });
+
+  it("lets go of the lists of earlier replies", async () => {
+    setFlagsFromString("--expose_gc");
+    const collectGarbage = runInNewContext("gc") as () => void;
+    const lists: WeakRef<MessageGroup[]>[] = [];
+    const list = (groups: MessageGroup[], pinGroupKey: string | null) => (
+      <VirtualMessageList
+        groups={groups}
+        isLoading={pinGroupKey !== null}
+        pinGroupKey={pinGroupKey}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />
+    );
+    const { rerender } = render(list(GROUPS, null));
+    const reply = () => {
+      const sent = [...GROUPS];
+      const answered: MessageGroup[] = [
+        ...GROUPS,
+        { id: "reply", type: "assistant", messages: [] },
+      ];
+      lists.push(new WeakRef(sent), new WeakRef(answered));
+      rerender(list(sent, null));
+      // The pin follows a send, and ends with the reply, without a new list.
+      rerender(list(sent, "local-human-2"));
+      rerender(list(answered, "local-human-2"));
+      rerender(list(answered, null));
+    };
+    for (let index = 0; index < 12; index += 1) reply();
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    collectGarbage();
+    // React itself keeps the last few renders.
+    expect(lists.filter((groups) => groups.deref()).length).toBeLessThan(6);
   });
 });

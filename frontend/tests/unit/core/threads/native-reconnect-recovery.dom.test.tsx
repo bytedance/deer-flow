@@ -1,4 +1,4 @@
-import type { Run } from "@langchain/langgraph-sdk";
+import type { Message, Run } from "@langchain/langgraph-sdk";
 import {
   afterEach,
   beforeEach,
@@ -267,6 +267,78 @@ test("keeps a run finished when the page's onFinish listener throws", async () =
     "Thread onFinish listener failed:",
     listenerError,
   );
+  unmount();
+});
+
+// Counts work instead of time: each read of an old message's ID. Reading all of
+// them once per message, or merging them again for every word, made long chats
+// slow.
+test("a streamed word leaves the old messages of a long chat alone", async () => {
+  const size = 300;
+  let reads = 0;
+  const readsPerMessage = async (work: () => unknown) => {
+    reads = 0;
+    await act(async () => void (await work()));
+    await flushFrames();
+    return reads / size;
+  };
+  const messages = Array.from(
+    { length: size },
+    (_, index): Message => ({
+      type: "human",
+      content: `Old ${index}`,
+      get id() {
+        reads += 1;
+        return `old-${index}`;
+      },
+    }),
+  );
+  clientMockState.getHistory.mockResolvedValue([
+    { ...THREAD_HEAD, values: { messages, title: "Long" } },
+  ]);
+  let say!: (content: string) => void;
+  clientMockState.joinStream.mockImplementation(async function* () {
+    yield { event: "values", data: { messages } };
+    for (;;) {
+      const content = await new Promise<string>((resolve) => (say = resolve));
+      yield {
+        event: "messages",
+        data: [{ type: "ai", id: "new", content }, {}],
+      };
+    }
+  });
+  window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  let now = 0;
+  rs.spyOn(performance, "now").mockImplementation(() => now);
+  const { rerender, result, unmount } = renderThread();
+  await flushFrames();
+  // Opening the chat reads them a fixed number of times, whatever its length.
+  expect(reads / size).toBeLessThan(size);
+  const shown = () => result.current.thread.messages.map((m) => m.content);
+  const old = messages.map((message) => message.content);
+  expect(shown()).toEqual(old);
+
+  // The new message joins the list once. The words after it must not.
+  for (const word of ["One ", "two ", "three "]) {
+    now += 1000;
+    await readsPerMessage(() => say(word));
+  }
+  expect(shown()).toEqual([...old, "One two three "]);
+
+  // Typing renders the page again. Nothing changed in the chat.
+  expect(
+    await readsPerMessage(() => rerender({ threadId: "thread-1" })),
+  ).toBeLessThan(5);
+  // The next word is painted with the next 80 ms step, not on its own.
+  expect(await readsPerMessage(() => say("four"))).toBeLessThan(10);
+  expect(shown()).toEqual([...old, "One two three "]);
+  const { getMessagesMetadata } = result.current.thread;
+  expect(
+    await readsPerMessage(() => messages.forEach(getMessagesMetadata)),
+  ).toBeLessThan(5);
+
+  await act(async () => void (await rs.advanceTimersByTimeAsync(80)));
+  expect(shown()).toEqual([...old, "One two three four"]);
   unmount();
 });
 

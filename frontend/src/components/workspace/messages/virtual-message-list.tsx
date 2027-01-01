@@ -82,6 +82,10 @@ function groupKey(group: MessageGroup | undefined, index: number): Key {
   );
 }
 
+function groupKeyAt(groups: readonly MessageGroup[], index: number): Key {
+  return groupKey(groups[index], index);
+}
+
 export const VirtualMessageList = forwardRef<
   VirtualMessageListHandle,
   VirtualMessageListProps
@@ -118,10 +122,9 @@ export const VirtualMessageList = forwardRef<
     }
   }, []);
   const activeIndex = isLoading ? groups.length - 1 : -1;
-  const getItemKey = useCallback(
-    (index: number) => groupKey(groups[index], index),
-    [groups],
-  );
+  // Bound, not a closure: a closure and the callbacks below would keep each
+  // other's renders, and with them every old list, in memory.
+  const getItemKey = useMemo(() => groupKeyAt.bind(null, groups), [groups]);
   const rangeExtractor = useCallback(
     (range: Range) => {
       const indices = defaultRangeExtractor(range);

@@ -18,6 +18,9 @@ and [frontend verification commands](../AGENTS.md#verify).
   Poll for completion when no stream follows a run and no `onFinish` will fire.
 - Reject unsupported stream modes before sending. Never send a partial list
   or fall back to `values`.
+- `patches/` makes the SDK's `messageMetadata` run once per loaded history. It
+  otherwise compares all messages with each other on every render. Carry the
+  patch over when you upgrade the SDK.
 - Keep SDK `throttle: true`. Test trailing debounce on continuous streams before
   switching to a numeric delay.
 - Schedule timers in effects with cleanup. Tool updates re-render often.

@@ -12,3 +12,5 @@ ignoredBuiltDependencies:
   - esbuild
   - sharp
   - unrs-resolver
+patchedDependencies:
+  "@langchain/langgraph-sdk@1.6.0": patches/@langchain__langgraph-sdk@1.6.0.patch

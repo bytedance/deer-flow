@@ -10,6 +10,11 @@ overrides:
   nextra@4.6.1>zod: 4.3.6
   nextra-theme-docs@4.6.1>zod: 4.3.6
 
+patchedDependencies:
+  '@langchain/langgraph-sdk@1.6.0':
+    hash: d8a003e31ba7e23684cd31447bbb4716040518fcdfb03291ce882e9b32fc68fd
+    path: patches/@langchain__langgraph-sdk@1.6.0.patch
+
 importers:
 
   .:
@@ -52,7 +57,7 @@ importers:
         version: 1.1.20(@opentelemetry/api@1.9.0)
       '@langchain/langgraph-sdk':
         specifier: ^1.5.3
-        version: 1.6.0(@langchain/core@1.1.20(@opentelemetry/api@1.9.0))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+        version: 1.6.0(patch_hash=d8a003e31ba7e23684cd31447bbb4716040518fcdfb03291ce882e9b32fc68fd)(@langchain/core@1.1.20(@opentelemetry/api@1.9.0))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
       '@radix-ui/react-avatar':
         specifier: ^1.1.11
         version: 1.1.11(@types/react-dom@19.2.3(@types/react@19.2.13))(@types/react@19.2.13)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
@@ -6797,7 +6802,7 @@ snapshots:
       - '@opentelemetry/sdk-trace-base'
       - openai
 
-  '@langchain/langgraph-sdk@1.6.0(@langchain/core@1.1.20(@opentelemetry/api@1.9.0))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)':
+  '@langchain/langgraph-sdk@1.6.0(patch_hash=d8a003e31ba7e23684cd31447bbb4716040518fcdfb03291ce882e9b32fc68fd)(@langchain/core@1.1.20(@opentelemetry/api@1.9.0))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)':
     dependencies:
       '@types/json-schema': 7.0.15
       p-queue: 9.1.0
