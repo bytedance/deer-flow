@@ -57,14 +57,19 @@ rewriting the *request view* at the model boundary:
   native Gemini (``ChatGoogleGenerativeAI``), remote http(s) ``input_image``
   URLs also downgrade to the resource placeholder so the adapter never runs a
   synchronous ``requests.get`` on the event loop.
-- OpenAI Responses ``input_file`` blocks keep valid http(s) ``file_url`` and
-  ``file_id``/``file_data`` payloads on Responses API requests; non-http or
-  malformed ``file_url`` values downgrade to a text placeholder on every model.
-  On Chat Completions user messages, ``file_id`` and base64 ``data:``
-  ``file_data`` with a ``filename`` convert to Chat Completions
-  ``{"type": "file", "file": ...}`` blocks, while ``file_url``, incomplete
-  ``file_data``, non-user roles, and non-OpenAI providers downgrade to the
-  standard resource placeholder.
+- OpenAI Responses ``input_file`` blocks keep valid http(s) ``file_url``,
+  non-empty ``file_id``, and valid base64 ``file_data`` payloads on Responses
+  API requests (dropping explicit ``None`` source keys and downgrading
+  sourceless or malformed ``file_data`` blocks to placeholders). On OpenAI Chat
+  Completions user messages, only PDFs convert to
+  ``{"type": "file", "file": ...}`` blocks: ``file_id`` is reused only on a
+  compatible official OpenAI endpoint (``ChatOpenAI`` / ``GuardedChatOpenAI``
+  targeting ``https://api.openai.com/v1``) when not a known non-PDF, and inline
+  ``file_data`` requires ``data:application/pdf;base64,...`` with a non-empty
+  PDF filename. ``file_url``, known non-PDFs, incompatible file stores (such as
+  ``PatchedChatDeepSeek`` or custom endpoints), incomplete payloads, non-user
+  roles, and non-OpenAI providers downgrade to the standard resource
+  placeholder.
 
 Configured text-only models also receive text placeholders for standard, legacy,
 and native OpenAI Responses image blocks. Original messages retain their image
@@ -144,10 +149,12 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import BaseChatOpenAI
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
+from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 
 logger = logging.getLogger(__name__)
@@ -168,6 +175,7 @@ _CHAT_COMPLETIONS_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
 # ``data:`` URIs.
 _IMAGE_DATA_URI_RE = re.compile(r"^data:image/[^;,\s]+;base64,(?P<data>\S+)\Z")
 _BASE64_DATA_URI_RE = re.compile(r"^data:[^/;\s]+/[^;,\s]+(?:;[^;,\s]+)*;base64,(?P<data>\S+)\Z")
+_PDF_BASE64_DATA_URI_RE = re.compile(r"^data:(?i:application/pdf)(?:;[^;,\s]+)*;base64,(?P<data>\S+)\Z")
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -197,15 +205,20 @@ def _is_http_url(url: str) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
 
 
-def _has_valid_base64_data_uri(value: str, pattern: re.Pattern[str]) -> bool:
+def _extract_valid_base64_data(value: str, pattern: re.Pattern[str]) -> str | None:
     match = pattern.match(value)
     if match is None:
-        return False
+        return None
+    data = match.group("data")
     try:
-        decoded = base64.b64decode(match.group("data"), validate=True)
+        decoded = base64.b64decode(data, validate=True)
     except (binascii.Error, ValueError):
-        return False
-    return bool(decoded)
+        return None
+    return data if decoded else None
+
+
+def _has_valid_base64_data_uri(value: str, pattern: re.Pattern[str]) -> bool:
+    return _extract_valid_base64_data(value, pattern) is not None
 
 
 def _accepts_http_file_urls(model: Any) -> bool:
@@ -258,6 +271,59 @@ def _uses_openai_responses_api(model: Any, *, text_only_tools: bool) -> bool:
     return bool(getattr(model, "use_responses_api", False))
 
 
+def _uses_official_openai_endpoint(model: Any) -> bool:
+    """Whether *model* targets the official OpenAI API endpoint.
+
+    ``ChatOpenAI`` (and DeerFlow's ``GuardedChatOpenAI`` wrapper) targeting
+    ``https://api.openai.com/v1`` can consume OpenAI Chat Completions ``file``
+    parts and resolve OpenAI ``file_id`` values from parent uploads. Other
+    ``BaseChatOpenAI`` clients — such as ``PatchedChatDeepSeek``,
+    ``AzureChatOpenAI``, third-party ``GuardedChatOpenAI`` subclasses (MiMo,
+    MiniMax, StepFun, vLLM, MindIE), or ``ChatOpenAI`` pointed at a custom
+    ``base_url`` — use different APIs/file stores and must fall back to text
+    placeholders.
+    """
+    if type(model) not in (ChatOpenAI, GuardedChatOpenAI):
+        return False
+    endpoint = getattr(model, "openai_api_base", None)
+    if not endpoint:
+        root_client = getattr(model, "root_client", None) or getattr(model, "root_async_client", None)
+        endpoint = str(root_client.base_url) if getattr(root_client, "base_url", None) is not None else None
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return False
+    try:
+        parsed = urlparse(endpoint.strip())
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and parsed.username is None
+        and parsed.password is None
+        and (parsed.hostname or "").lower() == "api.openai.com"
+        and (port is None or port == 443)
+        and parsed.path.rstrip("/") == "/v1"
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _is_known_non_pdf_file(filename: str | None, mime_type: str | None) -> bool:
+    """Whether file metadata identifies a non-PDF attachment.
+
+    OpenAI Chat Completions ``file`` parts accept only PDFs (and LangChain
+    relabels non-PDF ``file_data`` URIs as ``application/pdf`` on the wire).
+    """
+    if mime_type and mime_type.split(";", 1)[0].strip().lower() != "application/pdf":
+        return True
+    if filename:
+        basename = filename.strip().replace("\\", "/").rsplit("/", 1)[-1]
+        _, dot, ext = basename.rpartition(".")
+        if dot and ext.lower() != "pdf":
+            return True
+    return False
+
+
 def _sanitize_block(
     block: Any,
     model: Any,
@@ -277,16 +343,16 @@ def _sanitize_block(
         return block
     block_type = block.get("type")
     if block_type in _IMAGE_BLOCK_TYPES:
-        if supports_vision is False:
-            return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
         if "text" in block:
             # Image types have no ``text`` data field. LangChain's
             # ``is_data_content_block`` checks key presence (not value type),
             # so any ``text`` key on an image block selects the data-block
             # converter, which rejects Anthropic-style nested ``source`` shapes
             # before either OpenAI adapter sends the request. Strip the key,
-            # run the normal image URL checks on the stripped block, and keep a
-            # non-empty string caption as its own text block on the request copy.
+            # run the normal image checks (including vision omission) on the
+            # stripped block, and keep a non-empty string caption as its own
+            # text block on the request copy so text-only models keep readable
+            # descriptions without receiving image bytes.
             caption = block["text"]
             image = {key: value for key, value in block.items() if key != "text"}
             sanitized_image = _sanitize_block(
@@ -300,6 +366,8 @@ def _sanitize_block(
             if isinstance(caption, str) and caption:
                 return [sanitized_image, {"type": "text", "text": _neutralize(caption)}]
             return sanitized_image
+        if supports_vision is False:
+            return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
         if block_type == "input_image":
             image_url = block.get("image_url")
             if isinstance(image_url, str) and image_url and not _is_fetchable_image_url(image_url):
@@ -324,29 +392,41 @@ def _sanitize_block(
                     return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
                 return image
     if block_type == "input_file":
-        filename = _str_or_none(block.get("filename"))
+        raw_filename = _str_or_none(block.get("filename"))
+        trimmed_filename = raw_filename.strip() if raw_filename else ""
+        filename = trimmed_filename or None
         mime_type = _str_or_none(block.get("mime_type"))
-        has_file_url = "file_url" in block and block["file_url"] is not None
-        if has_file_url:
-            url = _str_or_none(block.get("file_url"))
-            if responses_api and url and _is_http_url(url):
-                return block
-            return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(url)))}
-        file_id = _str_or_none(block.get("file_id"))
+        raw_file_url = _str_or_none(block.get("file_url"))
+        non_blank_file_url = raw_file_url if raw_file_url and raw_file_url.strip() else None
+        raw_file_id = _str_or_none(block.get("file_id"))
+        file_id = raw_file_id.strip() if raw_file_id and raw_file_id.strip() else None
         file_data = _str_or_none(block.get("file_data"))
+        valid_file_url = bool(non_blank_file_url and _is_http_url(non_blank_file_url))
+        valid_file_data = bool(file_data and _has_valid_base64_data_uri(file_data, _BASE64_DATA_URI_RE))
         if responses_api:
-            if "file_url" in block:
-                if file_id or file_data:
-                    return {key: value for key, value in block.items() if key != "file_url"}
-                return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type))}
-            return block
-        if chat_completions and message_role == "human":
+            if valid_file_url or file_id or valid_file_data:
+                drop_keys: set[str] = set()
+                if "file_url" in block and not valid_file_url:
+                    drop_keys.add("file_url")
+                if "file_id" in block and not file_id:
+                    drop_keys.add("file_id")
+                if "file_data" in block and not valid_file_data:
+                    drop_keys.add("file_data")
+                updates = {"file_id": file_id} if file_id and raw_file_id != file_id else {}
+                if drop_keys or updates:
+                    return {**{key: value for key, value in block.items() if key not in drop_keys}, **updates}
+                return block
+            return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_file_url)))}
+        if chat_completions and message_role == "human" and _uses_official_openai_endpoint(model) and not _is_known_non_pdf_file(filename, mime_type):
+            if non_blank_file_url is not None:
+                return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_file_url)))}
             if file_id:
                 return {"type": "file", "file": {"file_id": file_id}}
             safe_filename = _neutralize(filename)
-            if safe_filename and file_data and _has_valid_base64_data_uri(file_data, _BASE64_DATA_URI_RE):
-                return {"type": "file", "file": {"file_data": file_data, "filename": safe_filename}}
-        return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type))}
+            pdf_b64 = _extract_valid_base64_data(file_data, _PDF_BASE64_DATA_URI_RE) if file_data else None
+            if safe_filename and pdf_b64:
+                return {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{pdf_b64}", "filename": safe_filename}}
+        return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_file_url)))}
     if block_type == "text-plain":
         if isinstance(block.get("text"), str):
             if _accepts_plaintext_document(model):
