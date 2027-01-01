@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal
 
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -10,6 +12,7 @@ from deerflow.mcp.agent_auth import build_agent_auth_interceptor
 from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.oauth import build_oauth_tool_interceptor
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.user_scoped_auth import build_user_scoped_auth_interceptor
 from deerflow.reflection import resolve_variable
 
@@ -80,21 +83,83 @@ def build_mcp_tool_interceptors(
     return interceptors
 
 
+@lru_cache(maxsize=1)
+def _compatible_request_types() -> tuple[type[Any], type[Any]] | None:
+    """Return ``(AdapterReq, DualCompatibleReq)`` while ``langchain-mcp-adapters`` is installed.
+
+    Custom ``mcpInterceptors`` follow ``MultiServerMCPClient``'s interface; a
+    runtime-validated interceptor (e.g. ``@pydantic.validate_call``) rejects a
+    sibling dataclass. Subclassing both keeps ``deerflow.mcp.session`` decoupled
+    from the adapter package while satisfying runtime checks for either type.
+    """
+    try:
+        from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+    except ImportError:
+        return None
+
+    @dataclass
+    class _CompatibleMCPToolCallRequest(MCPToolCallRequest, AdapterMCPToolCallRequest):
+        pass
+
+    return AdapterMCPToolCallRequest, _CompatibleMCPToolCallRequest
+
+
+def _copy_request(request: Any, target_cls: type[Any]) -> Any:
+    return target_cls(
+        name=request.name,
+        args=request.args,
+        server_name=request.server_name,
+        headers=request.headers,
+        runtime=request.runtime,
+    )
+
+
 def compose_tool_interceptors(interceptors: list[Any], base_handler: Any) -> Any:
     """Compose interceptors onion-style around ``base_handler``: first = outermost.
 
     The later-registered interceptor runs closer to the transport, so its
     header writes win over earlier ones — the property user-scoped auth relies
     on to override an OAuth-injected credential. This is the single wrap
-    convention; the session-pool tool path composes through here so tests that
-    pin the override property exercise the production composition.
+    convention; the session-pool tool path and durable MCP task caller both
+    compose through here so runtime-validated external interceptors see a
+    compatible request type on every native execution path.
     """
-    handler = base_handler
-    for interceptor in reversed(interceptors):
-        outer = handler
+    if not interceptors:
+        return base_handler
 
-        async def wrapped(req: Any, _i: Any = interceptor, _h: Any = outer) -> Any:
-            return await _i(req, _h)
+    compat = _compatible_request_types()
+    if compat is None:
+        handler = base_handler
+        for interceptor in reversed(interceptors):
+            outer = handler
 
-        handler = wrapped
-    return handler
+            async def wrapped(req: Any, _i: Any = interceptor, _h: Any = outer) -> Any:
+                return await _i(req, _h)
+
+            handler = wrapped
+        return handler
+
+    adapter_cls, compat_cls = compat
+    request_types = (MCPToolCallRequest, adapter_cls)
+
+    async def run_chain(initial_req: Any) -> Any:
+        original_type = type(initial_req) if isinstance(initial_req, request_types) else None
+
+        async def adapted_base(req: Any) -> Any:
+            if original_type is not None and type(req) is not original_type and isinstance(req, request_types):
+                req = _copy_request(req, original_type)
+            return await base_handler(req)
+
+        handler = adapted_base
+        for interceptor in reversed(interceptors):
+            outer = handler
+
+            async def wrapped(req: Any, _i: Any = interceptor, _h: Any = outer) -> Any:
+                if isinstance(req, request_types) and not isinstance(req, compat_cls):
+                    req = _copy_request(req, compat_cls)
+                return await _i(req, _h)
+
+            handler = wrapped
+        return await handler(initial_req)
+
+    return run_chain

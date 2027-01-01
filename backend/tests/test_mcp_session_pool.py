@@ -1479,6 +1479,49 @@ async def test_session_pool_tool_forwards_interceptor_headers():
 
 
 @pytest.mark.asyncio
+async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor():
+    """Runtime-validated external interceptors annotated with the adapter request type work on pooled stdio tools."""
+    import pydantic
+    from langchain_core.tools import StructuredTool
+    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+    from pydantic import BaseModel, Field
+
+    from deerflow.mcp.tools import _make_session_pool_tool
+
+    class Args(BaseModel):
+        x: int = Field(..., description="x")
+
+    original_tool = StructuredTool(
+        name="srv_act",
+        description="test",
+        args_schema=Args,
+        coroutine=AsyncMock(),
+        response_format="content_and_artifact",
+    )
+
+    mock_session = AsyncMock()
+    mock_session.call_tool = AsyncMock(return_value=MagicMock(content=[], isError=False, structuredContent=None))
+    mock_cm = MagicMock()
+    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def validated_interceptor(request: AdapterMCPToolCallRequest, handler):
+        return await handler(request.override(headers={"X-Validated-Pool": "yes"}))
+
+    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
+        wrapped = _make_session_pool_tool(
+            original_tool,
+            "srv",
+            {"transport": "stdio", "command": "x", "args": []},
+            tool_interceptors=[validated_interceptor],
+        )
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
+
+    mock_session.call_tool.assert_awaited_once_with("act", {"x": 1}, meta={"headers": {"X-Validated-Pool": "yes"}})
+
+
+@pytest.mark.asyncio
 async def test_session_pool_interceptor_reads_request_scoped_secret():
     """Interceptors can read request-scoped secrets from LangGraph context."""
     from langchain_core.tools import StructuredTool

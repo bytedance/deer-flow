@@ -1233,3 +1233,90 @@ def test_prepare_stdio_connection_refuses_symlinked_tmp_dir(tmp_path: Path) -> N
     assert list(host_dir.iterdir()) == []
     if os.name == "posix":
         assert stat.S_IMODE(host_dir.stat().st_mode) == 0o755
+
+
+@pytest.mark.asyncio
+async def test_task_tool_caller_supports_pydantic_validated_adapter_interceptors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    import pydantic
+    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def cached_interceptor(request: AdapterMCPToolCallRequest, handler):
+        assert isinstance(request, AdapterMCPToolCallRequest)
+        assert isinstance(request, MCPToolCallRequest)
+        if request.args.get("cached"):
+            return {"status": "cached", "tool": request.name}
+        return await handler(request.override(headers={"X-Validated": "ok"}))
+
+    module = types.ModuleType("_test_validated_mcp_interceptor")
+    module.build = lambda: cached_interceptor
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    config = _remote_config("http")
+    config = ExtensionsConfig.model_validate({**config.model_dump(by_alias=True), "mcpInterceptors": [f"{module.__name__}:build"]})
+    caller = McpTaskToolCaller(config)
+
+    captured_connections: list[dict] = []
+    session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock(return_value={"status": "live"}))
+
+    def fake_create_session(connection: dict):
+        captured_connections.append(dict(connection))
+        return _SessionContext(session)
+
+    with patch("deerflow.mcp.session.create_session", side_effect=fake_create_session):
+        cached = await caller.call_tool(
+            server_name="reports",
+            tool_name="status_report",
+            arguments={"cached": True},
+            user_id="user-1",
+            thread_id="thread-1",
+        )
+        live = await caller.call_tool(
+            server_name="reports",
+            tool_name="status_report",
+            arguments={"cached": False},
+            user_id="user-1",
+            thread_id="thread-1",
+        )
+
+    assert cached == {"status": "cached", "tool": "status_report"}
+    assert live == {"status": "live"}
+    assert len(captured_connections) == 1
+    assert captured_connections[0]["headers"]["X-Validated"] == "ok"
+    session.call_tool.assert_awaited_once_with("status_report", {"cached": False})
+
+
+@pytest.mark.asyncio
+async def test_compose_tool_interceptors_accepts_both_validated_request_types_and_preserves_base_type() -> None:
+    import pydantic
+    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+
+    from deerflow.mcp.interceptors import compose_tool_interceptors
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def adapter_validated(request: AdapterMCPToolCallRequest, handler):
+        # Construct a fresh adapter request to confirm downstream native-validated interceptors still receive a compatible type.
+        return await handler(
+            AdapterMCPToolCallRequest(
+                name=request.name,
+                args=request.args,
+                server_name=request.server_name,
+                headers={**(request.headers or {}), "X-Adapter": "1"},
+                runtime=request.runtime,
+            )
+        )
+
+    @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
+    async def native_validated(request: MCPToolCallRequest, handler):
+        return await handler(request.override(headers={**(request.headers or {}), "X-Native": "2"}))
+
+    async def echo(request: MCPToolCallRequest):
+        return request
+
+    handler = compose_tool_interceptors([adapter_validated, native_validated], echo)
+    result = await handler(MCPToolCallRequest(name="lookup", args={"q": "x"}, server_name="srv"))
+    assert type(result) is MCPToolCallRequest
+    assert result.headers == {"X-Adapter": "1", "X-Native": "2"}

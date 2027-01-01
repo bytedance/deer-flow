@@ -18,7 +18,7 @@ from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_
 from deerflow.mcp.client import build_server_params
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.headers import apply_header_overrides
-from deerflow.mcp.interceptors import build_mcp_tool_interceptors
+from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor
 from deerflow.mcp.personal_access import require_personal_mcp_access
 from deerflow.mcp.session_pool import (
@@ -402,14 +402,7 @@ class McpTaskToolCaller:
                 raise RuntimeError(f"MCP task tool {request.name!r} returned no result")
             return call_result
 
-        handler = execute
-        for interceptor in reversed(interceptors):
-            inner = handler
-
-            async def wrapped(request: Any, _interceptor: Any = interceptor, _inner: Any = inner) -> Any:
-                return await _interceptor(request, _inner)
-
-            handler = wrapped
+        handler = compose_tool_interceptors(interceptors, execute)
 
         return await handler(
             MCPToolCallRequest(
