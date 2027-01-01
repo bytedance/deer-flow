@@ -17,7 +17,10 @@ from langgraph.types import Command
 
 from deerflow.agents.human_input import CLARIFICATION_EXTENSIONS, FILE_CLARIFICATION_PREFIX
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
+from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.coordination_runtime import is_coordination_worker_context
+from deerflow.uploads.limits import max_upload_files
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +202,26 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
             return raw.strip().lower() == "true"
         return False
 
+    @staticmethod
+    def _file_extensions(accept: Any) -> list[str]:
+        """An invalid filter must never broaden the set of accepted uploads."""
+        if not isinstance(accept, list) or len(accept) > MAX_FIELD_OPTIONS:
+            return []
+        if not accept:
+            return sorted(CLARIFICATION_EXTENSIONS)
+        extensions = []
+        for item in accept:
+            if not isinstance(item, str):
+                return []
+            ext = item.strip().lower()
+            if not ext.startswith("."):
+                ext = "." + ext
+            if ext not in CLARIFICATION_EXTENSIONS:
+                return []
+            if ext not in extensions:
+                extensions.append(ext)
+        return extensions
+
     def _normalize_fields(self, raw_fields: Any) -> list[dict[str, Any]]:
         """Normalize tool-provided form fields into the validated v2 field schema.
 
@@ -206,7 +229,8 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
         reserved or duplicate name, over-cap counts/lengths) invalidates the
         whole form so the card can never render "complete" while silently
         missing a required business field. Benign issues keep their local
-        degradation: unknown types and option-less selects become ``text``.
+        degradation: unknown types, invalid file filters and option-less
+        selects become ``text``.
         """
         fields = raw_fields
         if isinstance(fields, str):
@@ -257,12 +281,10 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
                 "required": self._normalize_bool(entry.get("required")),
             }
             if field_type == "file":
-                accept = entry.get("accept", [])
-                if not isinstance(accept, list) or len(accept) > MAX_FIELD_OPTIONS:
-                    return []
-                if any(not isinstance(ext, str) or ext.strip().lower() not in CLARIFICATION_EXTENSIONS for ext in accept):
-                    return []
-                field["accept"] = list(dict.fromkeys(ext.strip().lower() for ext in accept)) or sorted(CLARIFICATION_EXTENSIONS)
+                if extensions := self._file_extensions(entry.get("accept", [])):
+                    field["accept"] = extensions
+                else:
+                    field["type"] = "text"
             if field_type in _OPTION_FIELD_TYPES:
                 field["options"] = [
                     {
@@ -512,6 +534,36 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
             name=ASK_CLARIFICATION_TOOL_NAME,
         )
 
+    def _adapt_file_fields(self, fields: list[dict[str, Any]], runtime: Any, question: str) -> str | None:
+        """Convert unsupported file requests to text and explain how to answer."""
+        files = [field for field in fields if field["type"] == "file"]
+        if not files:
+            return None
+        context = getattr(runtime, "context", None)
+        if not isinstance(context, Mapping):
+            context = {}
+        client = context.get("client")
+        capabilities = client.get("capabilities") if isinstance(client, Mapping) else None
+        can_upload = isinstance(capabilities, Mapping) and capabilities.get("clarification_uploads") is True and not context.get("is_internal") and not context.get("channel_name") and not is_coordination_worker_context(context)
+        limit = max_upload_files(context.get("app_config")) if can_upload else None
+        if limit is not None and sum(field["required"] for field in files) <= limit:
+            return None
+
+        # Keep the names, labels and required flags. A text answer carries no
+        # upload authority and must not use the file-only request ID.
+        for field in files:
+            field["type"] = "text"
+            field.pop("accept")
+
+        locale = ui_locale(context)
+        if locale == "zh-CN" or (locale is None and self._is_chinese(question)):
+            if limit is None:
+                return "当前对话不支持上传，请用文字描述文件。"
+            return f"所需文件超过每次提交 {limit} 个的上限。请描述文件，或要求分批提交。"
+        if limit is None:
+            return "Uploads are unavailable in this chat. Describe the files in your reply."
+        return f"The required files exceed the upload limit of {limit} per reply. Describe the files or ask to send them in smaller groups."
+
     def _handle_clarification(self, request: ToolCallRequest) -> Command:
         """Handle clarification request and return command to interrupt execution.
 
@@ -531,6 +583,9 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
         # Normalize form fields once; both the text fallback and the payload
         # consume the same result.
         fields = self._normalize_fields(args.get("fields"))
+        hint = self._adapt_file_fields(fields, getattr(request, "runtime", None), str(question))
+        if hint:
+            args = {**args, "question": f"{question}\n\n{hint}"}
 
         # Format the clarification message
         formatted_message = self._format_clarification_message(args, fields=fields)

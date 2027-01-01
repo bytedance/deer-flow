@@ -430,6 +430,7 @@ test("a Web file clarification uploads missing orders and submits only the store
   await submit.click();
   await expect.poll(() => submissions.length).toBe(1);
   expect(submissions[0]).toMatchObject({
+    context: { client: { capabilities: { clarification_uploads: true } } },
     input: {
       messages: [
         {

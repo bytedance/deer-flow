@@ -18,6 +18,14 @@ python -m pytest tests -q -k "middleware"
 make test-blocking-io
 ```
 
+## File clarifications
+
+Only offer file fields when the client advertises
+`context.client.capabilities.clarification_uploads` in a regular chat and
+the required file count fits `deerflow.uploads.limits.max_upload_files`.
+Convert unsupported fields to text before assigning the request ID. The
+capability guides rendering only. The Gateway still verifies access and files.
+
 ## Order is behaviour
 
 - **The first middleware is the outermost model wrapper.** Input sanitization is

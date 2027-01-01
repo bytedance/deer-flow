@@ -98,7 +98,8 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
     fields = [{"name": name, "type": "file", "required": name == "orders", "accept": [".json"]} for name in ("orders", "extra")]
     tool = {"id": "call-orders", "name": "ask_clarification", "args": {"question": "Upload orders", "fields": fields}}
     messages = [HumanMessage(content="Process the order"), AIMessage(content="", id="ask-orders", tool_calls=[tool])]
-    call = SimpleNamespace(tool_call=tool, state={"messages": messages})
+    runtime = SimpleNamespace(context={"client": {"capabilities": {"clarification_uploads": True}}})
+    call = SimpleNamespace(tool_call=tool, state={"messages": messages}, runtime=runtime)
     card = ClarificationMiddleware().wrap_tool_call(call, lambda _: pytest.fail()).update["messages"][0]
     messages.append(card)
     data = b'[{"order":42}]'
@@ -156,6 +157,8 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
 
         yield SimpleNamespace(
             client=client,
+            bridge=state.stream_bridge,
+            manager=state.run_manager,
             upload=upload,
             submit=submit,
             reads=reads,
@@ -192,6 +195,81 @@ async def test_file_clarification_orders_round_trip(orders_chat):
     assert meta["human_input_response"]["uploads"] == {"orders": "orders_1.json"}
     assert ref["receipt"] not in first.text
     assert chat.reads == [[{"order": 42}]]
+
+
+@pytest.mark.asyncio
+async def test_file_clarification_rejects_replacement_after_execution(orders_chat):
+    chat = orders_chat
+    ref = _file_reference(await chat.upload())
+    original = (await chat.submit({"orders": ref}, message_id="same")).raise_for_status().json()
+    await chat.finish(original)
+
+    # Keep the card in the checkpoint, as on a retry before the answer was saved.
+    # The stored name, size, message ID and answer text all stay the same.
+    (chat.directory / ref["filename"]).unlink()
+    replacement = _file_reference(await chat.upload(content=chat.data.replace(b"42", b"43")))
+    assert replacement["filename"] == ref["filename"]
+    assert replacement["receipt"] != ref["receipt"]
+    response = await chat.submit({"orders": replacement}, message_id="same")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "file_reply_conflict"
+    assert chat.reads == [[{"order": 42}]]
+
+
+async def _fail_worker_attachment(chat, refs, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    transfer = Mock(side_effect=RuntimeError("worker attachment failed"))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(chat.bridge, "start_producer_lease", AsyncMock(return_value=True), raising=False)
+        scoped.setattr(chat.bridge, "transfer_producer_lease", transfer, raising=False)
+        scoped.setattr(chat.bridge, "abort_producer_lease", AsyncMock(), raising=False)
+        with pytest.raises(RuntimeError, match="worker attachment failed"):
+            await chat.submit(refs, message_id="original")
+    failed_id, task = transfer.call_args.args
+    assert task.cancelled()
+    assert chat.reads == []
+    return failed_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_id", ["original", "new-ui-id"])
+@pytest.mark.parametrize("replace", [False, True])
+async def test_file_clarification_retries_failed_worker_attachment(orders_chat, monkeypatch, retry_id, replace):
+    chat = orders_chat
+    refs = {"orders": _file_reference(await chat.upload())}
+    failed_id = await _fail_worker_attachment(chat, refs, monkeypatch)
+
+    if replace:
+        refs = {"orders": _file_reference(await chat.upload(content=chat.data.replace(b"42", b"43")))}
+    retry = await chat.submit(refs, message_id=retry_id)
+    assert retry.is_success, retry.text
+    assert retry.json()["run_id"] != failed_id
+    await chat.finish(retry.json())
+    duplicate = await chat.submit(refs, message_id=retry_id)
+    assert duplicate.json()["run_id"] == retry.json()["run_id"]
+    assert chat.reads == [[{"order": 43 if replace else 42}]]
+
+
+@pytest.mark.asyncio
+async def test_file_clarification_keeps_key_if_attachment_cleanup_loses_race(orders_chat, monkeypatch):
+    from deerflow.runtime import RunStatus
+
+    chat = orders_chat
+    refs = {"orders": _file_reference(await chat.upload())}
+    fail_if_pending = chat.manager.fail_start_if_pending
+
+    async def interrupt_before_cleanup(run_id, *, error):
+        await chat.manager.set_status(run_id, RunStatus.interrupted)
+        return await fail_if_pending(run_id, error=error)
+
+    monkeypatch.setattr(chat.manager, "fail_start_if_pending", interrupt_before_cleanup)
+    original = await _fail_worker_attachment(chat, refs, monkeypatch)
+    retry = await chat.submit(refs, message_id="original")
+    assert retry.json()["run_id"] == original
+    assert retry.json()["status"] == "interrupted"
+    assert (await chat.submit(refs, message_id="new-ui-id")).status_code == 409
+    assert chat.reads == []
 
 
 @pytest.mark.asyncio

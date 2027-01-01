@@ -3547,6 +3547,13 @@ async def start_run_reporting_reuse(
                     if request_identity["kind"] == "resume":
                         matches_idempotency_request = stored_idempotency_request == idempotency_request
                         matches_input = True
+                    elif file_reply_key:
+                        # One execution per card. Only the canonical input includes
+                        # the verified fingerprints, even for same-name replacements.
+                        if stored_input != run_record_input:
+                            raise HTTPException(409, {"code": "file_reply_conflict", "message": "This file request already has a different answer. Ask for a new card to replace files."})
+                        matches_idempotency_request = stored_idempotency_request is None
+                        matches_input = True
                     else:
                         matches_idempotency_request = stored_idempotency_request is None
                         # New runs persist the admitted, canonical message snapshot
@@ -3663,10 +3670,12 @@ async def start_run_reporting_reuse(
                             await asyncio.gather(task, return_exceptions=True)
                             if record.task is task:
                                 record.task = None
-                        await run_mgr.fail_start_if_pending(
+                        failed_before_start = await run_mgr.fail_start_if_pending(
                             record.run_id,
                             error=attachment_error,
                         )
+                        if file_reply_key and failed_before_start:
+                            await _discard_failed_admission(request, run_mgr, record)
                         if answered_approval is not None:
                             restored = await run_mgr.restore_approval_answer(answered_approval)
                             if not restored:
