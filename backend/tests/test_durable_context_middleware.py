@@ -936,6 +936,27 @@ class RecordingFakeModel(FakeToolCallingModel):
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
+def _order_tokens(text: str) -> int:
+    """Offline stand-in for cl100k_base: split long numbers and charge extra for CJK."""
+    return len(re.findall(r"[A-Za-z]{1,4}|\d{1,3}|[^\s]", text)) + sum(not char.isascii() for char in text) // 2
+
+
+class TokenCountingModel(RecordingFakeModel):
+    def get_num_tokens(self, text: str) -> int:
+        return _order_tokens(text)
+
+
+def _assert_summary_fits(messages, input_budget):
+    blocks = [message.content for message in messages if durable_context_module.is_durable_context_data(message)]
+    assert len(blocks) == 1
+    section = blocks[0].split("\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+    assert section.startswith(durable_context_module._SUMMARY_HEADING)
+    assert "chars omitted from the middle" in section
+    assert _order_tokens(section) <= input_budget // 4
+    assert sum(_order_tokens(message.content) + 4 for message in messages) + 3 <= input_budget
+    return section
+
+
 @tool("task", parse_docstring=True)
 def fake_task(
     description: str,
@@ -1538,32 +1559,81 @@ class TestDurableContextInjection:
         assert "Order 64:" in updates[0]
         assert "\n...\n" not in updates[0]
 
+    @pytest.mark.parametrize("model_type", [TokenCountingModel, RecordingFakeModel])
+    def test_multilingual_summary_fits_input_budget(self, model_type):
+        summary = "".join(f"訂單編號{index}：顧客要求變更配送地址，請確認發票、取貨碼與簽收憑證，並於週五前回覆訊息。(已付)\n" for index in range(1, 251))
+        assert len(summary) == 12_142 and _order_tokens(summary) > 16_384
+        model = model_type(responses=[AIMessage(content="ok")])
+        budget = ContextBudgetMiddleware(16_384)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(context_window=16_384), budget], state_schema=ThreadState)
+        agent.invoke({"messages": [HumanMessage(content="Summarize")], "summary_text": summary})
+        section = _assert_summary_fits(model.received[-1], budget.input_budget(model))
+        assert "訂單編號1：" in section and "訂單編號250：" in section
+        if model_type is TokenCountingModel:
+            assert _order_tokens(section) > 3_500
+
+    @pytest.mark.parametrize("invalid", [NotImplementedError(), 0, -1, True, "1"])
+    def test_invalid_tokenizer_uses_conservative_estimate(self, invalid):
+        def count(text):
+            if isinstance(invalid, Exception):
+                raise invalid
+            return invalid
+
+        budget = DurableContextMiddleware(context_window=4_000)._summary_budget(SimpleNamespace(get_num_tokens=count))
+        section = budget.render("訂單編號" * 500, task_continuity_enabled=False)
+        assert "chars omitted" in section
+        assert _order_tokens(section) <= 744
+
+    @pytest.mark.parametrize("cap", [16_224, 16_384, 20_000])
+    def test_tiny_summary_budget_never_splits_an_entity_or_exceeds_limit(self, cap):
+        model = SimpleNamespace(get_num_tokens=len)
+        budget = DurableContextMiddleware(context_window=16_384, output_reserve_tokens=cap)._summary_budget(model)
+        section = budget.render("&<>" * 100, task_continuity_enabled=False)
+        assert budget.limit == (40 if cap == 16_224 else 1)
+        assert bool(section) == (cap == 16_224)
+        assert len(section) <= budget.limit
+        assert escape(unescape(section), quote=False) == section
+
+    def test_multilingual_history_collapses_only_when_combined_tokens_exceed_allowance(self):
+        model = TokenCountingModel(responses=[AIMessage(content="ok") for _ in range(3)])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(context_window=16_384)], state_schema=ThreadState, checkpointer=InMemorySaver())
+        for turn in range(3):
+            summary = f"version {turn}: " + "訂單編號" * 250
+            agent.invoke({"messages": [HumanMessage(content="continue")], "summary_text": summary}, {"configurable": {"thread_id": "multilingual-history"}})
+            blocks = [message.content for message in model.received[-1] if durable_context_module.is_durable_context_data(message)]
+            assert sum(block.count(durable_context_module._SUMMARY_HEADING) for block in blocks) == (1, 2, 1)[turn]
+            assert summary in blocks[-1]
+
     @pytest.mark.parametrize("subagent", [False, True], ids=["lead", "subagent"])
-    def test_fallback_model_uses_its_own_window_on_retry(self, subagent):
+    @pytest.mark.parametrize("large_reserve", [None, "primary", "fallback"])
+    def test_fallback_model_uses_its_own_window_on_retry(self, subagent, large_reserve):
         from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
         from deerflow.config.app_config import LlmCallConfig
         from deerflow.models.fallbacks import ModelFallback
 
-        summary = ("Entry detail with invoice confirmation and tracking note. " * 350)[:20_000]
+        summary = "Order 123 confirmed\n" * 1000
         assert len(summary) == 20_000
 
-        class _FailingPrimaryModel(RecordingFakeModel):
+        class _FailingPrimaryModel(TokenCountingModel):
             def _generate(self, messages, stop=None, run_manager=None, **kwargs):
                 self.received.append(list(messages))
                 raise ConnectionError("primary temporarily unreachable")
 
-        primary_model = _FailingPrimaryModel(responses=[], profile={"max_input_tokens": 32_000})
-        fallback_model = RecordingFakeModel(responses=[AIMessage(content="ok from fallback")])
-        small_fallback = ModelFallback("small-4k", fallback_model, context_window=4_000)
+        primary_window, fallback_window = (16_384, 16_384) if large_reserve else (32_000, 4_000)
+        primary_cap = 14_336 if large_reserve == "primary" else None
+        fallback_cap = 14_336 if large_reserve == "fallback" else None
+        primary_model = _FailingPrimaryModel(responses=[], profile={"max_input_tokens": primary_window})
+        fallback_model = TokenCountingModel(responses=[AIMessage(content="ok from fallback")])
+        fallback = ModelFallback("backup", fallback_model, context_window=fallback_window, output_cap=fallback_cap)
         app_config = AppConfig(
             models=[
-                ModelConfig(name="primary-32k", use="langchain_openai:ChatOpenAI", model="primary-32k", context_window=32_000, fallbacks=["small-4k"]),
-                ModelConfig(name="small-4k", use="langchain_openai:ChatOpenAI", model="small-4k", context_window=4_000),
+                ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=primary_window, max_tokens=primary_cap, fallbacks=["backup"]),
+                ModelConfig(name="backup", use="langchain_openai:ChatOpenAI", model="backup", context_window=fallback_window, max_tokens=fallback_cap),
             ],
             llm_call=LlmCallConfig(retry_max_attempts=1),
             sandbox=SandboxConfig(use="test"),
         )
-        kwargs = dict(app_config=app_config, model_name="primary-32k", model_fallbacks=(small_fallback,))
+        kwargs = dict(app_config=app_config, model_name="primary", model_fallbacks=(fallback,))
         stack = build_subagent_runtime_middlewares(**kwargs) if subagent else lead_agent_module.build_middlewares(config={"configurable": {}}, **kwargs)
         wrappers = [mw for mw in stack if isinstance(mw, (LLMErrorHandlingMiddleware, DurableContextMiddleware, ContextBudgetMiddleware))]
         assert [type(mw) for mw in wrappers] == [LLMErrorHandlingMiddleware, DurableContextMiddleware, ContextBudgetMiddleware]
@@ -1579,6 +1649,13 @@ class TestDurableContextInjection:
 
         assert len(primary_model.received) == 1
         assert len(fallback_model.received) == 1
+        if large_reserve:
+            constrained = primary_model if primary_cap else fallback_model
+            other = fallback_model if primary_cap else primary_model
+            assert budget_mw.input_budget(constrained) == 2_048
+            _assert_summary_fits(constrained.received[-1], 2_048)
+            assert _order_tokens(_assert_summary_fits(other.received[-1], 14_746)) > 512
+            return
         fallback_messages = fallback_model.received[-1]
         data = [m for m in fallback_messages if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
         assert len(data) == 1
@@ -1597,17 +1674,13 @@ class TestDurableContextInjection:
         unbounded_fb = ModelFallback("unbounded", unbounded_fallback_model, context_window=None)
         mw = DurableContextMiddleware(context_window=128_000, fallback_models=(unbounded_fb,))
 
-        summary = "x" * 30_000
-        budget_for_fallback = mw._resolve_summary_render_char_budget(unbounded_fallback_model)
-        budget_for_primary = mw._resolve_summary_render_char_budget(primary_model)
-        assert budget_for_primary == 96_000
-        assert budget_for_fallback == durable_context_module._DEFAULT_SUMMARY_RENDER_CHAR_BUDGET
-        assert budget_for_fallback < len(summary)
+        assert mw._summary_budget(primary_model).limit == 28_800
+        assert mw._summary_budget(unbounded_fallback_model).limit == durable_context_module._DEFAULT_SUMMARY_TOKEN_BUDGET
 
     def test_model_profile_overrides_instance_context_window(self):
         mw = DurableContextMiddleware(context_window=32_000)
         smaller_model = RecordingFakeModel(responses=[AIMessage(content="ok")], profile={"max_input_tokens": 4_000})
-        assert mw._resolve_summary_render_char_budget(smaller_model) == 3_000
+        assert mw._summary_budget(smaller_model).limit == 744
 
     def test_build_middlewares_passes_fallback_models_to_durable_context(self):
         from deerflow.models.fallbacks import ModelFallback
@@ -1630,8 +1703,8 @@ class TestDurableContextInjection:
         )
         durable_middlewares = [mw for mw in stack if isinstance(mw, DurableContextMiddleware)]
         assert len(durable_middlewares) == 1
-        assert durable_middlewares[0]._resolve_summary_render_char_budget(small_model) == 3_000
-        assert durable_middlewares[0].release_policy_parameters()["fallback_context_windows"] == [{"name": "small", "context_window": 4_000}]
+        assert durable_middlewares[0]._summary_budget(small_model).limit == 744
+        assert durable_middlewares[0].release_policy_parameters()["fallback_context_windows"] == [{"name": "small", "context_window": 4_000, "output_cap": None}]
 
     @staticmethod
     def _summary_turn(saver, window, turn, **state):
@@ -1653,7 +1726,8 @@ class TestDurableContextInjection:
             assert blocks[0].count("chars omitted") == 1
             head, omitted, tail = re.search(r"\n(a+)\n\n\[\.\.\. (\d+) chars omitted.*?\]\n\n(a+)\n", blocks[0]).groups()
             assert len(head) + int(omitted) + len(tail) == len(summary)
-            assert len(head) + len(tail) > (23_000 if window == 32_000 else 2_000)
+            section = blocks[0].split("\n", 1)[1].rsplit("\n", 1)[0]
+            assert durable_context_module._estimate_summary_tokens(section) == (7_200 if window == 32_000 else 744)
             assert saved["summary_text"] == summary
             assert not any(durable_context_module.is_durable_context_data(message) for message in saved["messages"])
 

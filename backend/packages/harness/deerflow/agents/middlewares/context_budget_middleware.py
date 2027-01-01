@@ -47,6 +47,12 @@ _DEFAULT_OUTPUT_RESERVE_RATIO = 0.1
 _MIN_OUTPUT_RESERVE_TOKENS = 1024
 
 
+def effective_input_budget(window: int, output_reserve: int | None) -> int:
+    """Leave the same completion headroom for pinned context and request trimming."""
+    reserve = output_reserve or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
+    return max(1, window - reserve)
+
+
 @dataclass(slots=True)
 class InnerBudgetProbe:
     """Per-attempt coordination between outer error handling and inner budgeting.
@@ -206,8 +212,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         window, output_reserve = self._resolve_window_and_reserve(model)
         if window is None:
             return None, output_reserve
-        reserve = output_reserve or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
-        return max(1, window - reserve), output_reserve
+        return effective_input_budget(window, output_reserve), output_reserve
 
     def input_budget(self, model: Any) -> int | None:
         """Return how many input tokens a request to *model* may have before it is trimmed.
