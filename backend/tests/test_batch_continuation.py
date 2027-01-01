@@ -4,12 +4,12 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import event, update
 from test_batch_dependencies import claim, create, finish
 from test_batch_dependencies import repo as _repo_fixture
 
 from deerflow.config.run_ownership_config import RunOwnershipConfig
-from deerflow.persistence.engine import get_session_factory
+from deerflow.persistence.engine import get_engine, get_session_factory
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
@@ -113,6 +113,29 @@ async def test_manual_item_retry_defers_an_unadmitted_followup(repo):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("keys", [("failed",), ("failed", "waiting")])
+async def test_retry_before_recovery_respects_stopped_source(repo, keys):
+    await create(repo, [{"key": key, "prompt": "Read"} for key in keys], continuation={"prompt": "Report"})
+    [item] = await claim(repo, limit=1)
+    assert await finish(repo, item, succeeded=False)
+    await RunRepository(get_session_factory()).put("run", thread_id="thread", user_id="owner", status="interrupted")
+
+    retry = await repo.retry_item("batch", item["id"], user_id="owner")
+    if "waiting" in keys:
+        assert retry is None
+        assert not await claim(repo)
+        assert [item["status"] for item in await repo.list_items("batch", user_id="owner")] == ["failed", "cancelled"]
+    else:
+        assert retry["status"] == "pending"
+        assert not await repo.cancel_batch("batch", user_id="owner", linked_only=True)
+        [retried] = await claim(repo)
+        assert retried["id"] == item["id"]
+        assert await finish(repo, retried)
+        assert not await repo.claim_continuations(now=datetime.now(UTC), lease_owner="peer", lease_seconds=30)
+    assert (await repo.get_batch("batch", user_id="owner"))["continuation_status"] == "cancelled"
+
+
+@pytest.mark.asyncio
 async def test_goal_suppression_and_claim_do_not_deadlock(repo, monkeypatch):
     import asyncio
 
@@ -191,29 +214,28 @@ async def test_schema_upgrade_and_rollback_preserve_existing_batch_work(repo):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["retry", "conservative"])
-@pytest.mark.parametrize("recovery", ["poll", "thread_cleanup", "retry"])
-async def test_recover_interrupted_source_keeps_results_and_independent_work(repo, policy, recovery):
+@pytest.mark.parametrize("recovery", ["poll", "thread_cleanup", "error_poll", "error_hook"])
+async def test_recover_interrupted_source_keeps_results_and_independent_work(repo, recovery):
     runs = RunRepository(get_session_factory())
     await runs.put("run", thread_id="thread", user_id="owner", status="running")
-    await create(repo, [{"key": "read", "prompt": "Read"}, {"key": "write", "prompt": "Write", "depends_on": ["read"]}], continuation={"prompt": "Report"}, recovery_policy=policy)
+    items = [{"key": "read", "prompt": "Read"}, {"key": "write", "prompt": "Write", "depends_on": ["read"]}]
+    await create(repo, items, continuation={"prompt": "Report"}, recovery_policy="conservative")
     [first] = await claim(repo)
     assert await finish(repo, first)
     await create(repo, [{"key": "free", "prompt": "Independent"}], batch_id="free", submission_key="run:free")
-    assert await runs.update_status("run", "interrupted")  # No Gateway completion hook.
+    # A staged error can commit after a peer requests cancellation.
+    delivery_error = recovery in ("error_poll", "error_hook")
+    if delivery_error:
+        assert await runs.request_cancel("run", action="interrupt") == "interrupt"
+    assert await runs.update_status("run", "error" if delivery_error else "interrupted")
+    if recovery == "error_hook":
+        assert await repo.suppress_run_continuations("run") == [("batch", "owner")]
+        assert (await repo.get_batch("batch", user_id="owner"))["status"] == "cancelled"
     if recovery == "thread_cleanup":
         await repo.suppress_thread_continuations("thread")
         await runs.delete_by_thread("thread", user_id="owner")
     peer = SubagentBatchRepository(get_session_factory())
-    if recovery == "retry":
-        with patch.object(peer, "_apply_control", side_effect=RuntimeError("Cancellation unavailable")) as cancel:
-            [free] = await claim(peer, limit=1)
-            cancel.assert_awaited_once()
-        assert (await repo.get_batch("batch", user_id="owner"))["continuation_status"] == "pending"
-        assert not await claim(peer)
-    else:
-        [free] = await claim(peer)
-    assert free["item_key"] == "free"
+    assert [item["item_key"] for item in await claim(peer)] == ["free"]
     read, write = await repo.list_items("batch", user_id="owner", include_result=True)
     assert (read["status"], read["result"]) == ("succeeded", "A useful result")
     assert (write["status"], write["attempt"]) == ("cancelled", 0)
@@ -224,9 +246,11 @@ async def test_recover_interrupted_source_keeps_results_and_independent_work(rep
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["interrupt", "rollback", None])
-@pytest.mark.parametrize("reason", ["orphan_recovered", "scheduled_task_orphan_recovered"])
-async def test_orphan_recovery_honors_cancellation_before_owner_heartbeat(repo, action, reason):
+@pytest.mark.parametrize(
+    ("phase", "action"),
+    [("pending", "interrupt"), ("running", "rollback"), ("running", None), ("takeover", "interrupt"), ("takeover", "rollback"), ("orphan", "interrupt"), ("orphan", None), ("scheduled", "rollback"), ("scheduled", None)],
+)
+async def test_orphan_recovery_honors_cancellation_before_owner_heartbeat(repo, phase, action):
     sessions = get_session_factory()
     runs = RunRepository(sessions)
     ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=300, grace_seconds=0)
@@ -234,36 +258,77 @@ async def test_orphan_recovery_honors_cancellation_before_owner_heartbeat(repo, 
     peer = RunManager(store=runs, worker_id="peer-worker", run_ownership_config=ownership)
     try:
         run = await owner.create_or_reject("thread")
-        await owner.set_status(run.run_id, RunStatus.running)
-        await create(repo, [{"key": "read", "prompt": "Read"}, {"key": "write", "prompt": "Write", "depends_on": ["read"]}], run_id=run.run_id, user_id=run.user_id, continuation={"prompt": "Report"})
-        [read] = await claim(repo)
-        assert await finish(repo, read)
-
-        if action is not None:
+        if phase != "pending":
+            await owner.set_status(run.run_id, RunStatus.running)
+        await create(repo, [{"key": "write", "prompt": "Write"}], run_id=run.run_id, user_id=run.user_id, continuation={"prompt": "Report"})
+        if action and phase != "takeover":
             assert await peer.cancel(run.run_id, action=action) == CancelOutcome.requested
-        # The owner dies before observing the request. Age only the lease and let
-        # the peer take over through the normal conditional terminal write.
+        # Only expire the lease. The peer must observe the durable cancellation.
         async with sessions.begin() as session:
             await session.execute(update(RunRow).where(RunRow.run_id == run.run_id).values(lease_expires_at=datetime.now(UTC) - timedelta(minutes=1)))
-        [recovered] = await peer.reconcile_orphaned_inflight_runs(error="Owner lease expired", stop_reason=reason)
-        assert recovered.run_id == run.run_id
+        reason = None
+        if phase == "takeover":
+            assert await peer.cancel(run.run_id, action=action) == CancelOutcome.taken_over
+            reason = "orphan_recovered"
+        elif phase in ("orphan", "scheduled"):
+            reason = "scheduled_task_orphan_recovered" if phase == "scheduled" else "orphan_recovered"
+            [recovered] = await peer.reconcile_orphaned_inflight_runs(error="Owner lease expired", stop_reason=reason)
+            assert recovered.run_id == run.run_id
         stored = await runs.get(run.run_id, user_id=run.user_id)
-        assert (stored["status"], stored["stop_reason"], stored["cancel_action"]) == ("error", reason, action)
+        assert (stored["status"], stored["stop_reason"], stored["cancel_action"]) == ("error" if reason else phase, reason, action)
 
-        claimed = await claim(repo)
-        read, write = await repo.list_items("batch", user_id=run.user_id, include_result=True)
-        assert (read["status"], read["result"]) == ("succeeded", "A useful result")
-        if action is None:
-            assert [item["item_key"] for item in claimed] == ["write"]
-            assert write["attempt"] == 1
-        else:
-            assert not claimed
-            assert (write["status"], write["attempt"]) == ("cancelled", 0)
+        assert [item["item_key"] for item in await claim(repo)] == (["write"] if action is None else [])
+        [write] = await repo.list_items("batch", user_id=run.user_id)
+        assert (write["status"], write["attempt"]) == (("cancelled", 0) if action else ("leased", 1))
+        if action:
             batch = await repo.get_batch("batch", user_id=run.user_id)
             assert (batch["status"], batch["continuation_status"]) == ("cancelled", "cancelled")
     finally:
         await peer.shutdown()
         await owner.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["queued", "paused", "completed"])
+async def test_stopped_batch_cleanup_rotates_past_persistent_failures(repo, state):
+    for key in ("bad-a", "bad-b", "good-c"):
+        await create(repo, [{"key": key, "prompt": "Read"}], batch_id=key, submission_key=key, continuation={"prompt": "Report"})
+        if state == "paused":
+            assert await repo.pause_batch(key, user_id="owner")
+    if state == "completed":
+        for item in await claim(repo):
+            assert await finish(repo, item)
+    else:
+        await create(repo, [{"key": "free", "prompt": "Independent"}], batch_id="free", submission_key="free")
+    await RunRepository(get_session_factory()).put("run", thread_id="thread", user_id="owner", status="interrupted")
+
+    poll = repo.claim_continuations if state == "completed" else repo.claim_items
+    failures = set()
+    engine = get_engine().sync_engine
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def fail_update(conn, cursor, statement, parameters, context, executemany):
+        # Fail after the write so the savepoint must undo it.
+        if context.isupdate and "cancelled" in parameters and (bad := {"bad-a", "bad-b"}.intersection(parameters)):
+            failures.update(bad)
+            raise RuntimeError("Cancellation unavailable")
+
+    try:
+        if state != "completed":
+            assert [item["item_key"] for item in await claim(repo, limit=1)] == ["free"]
+            assert failures == {"bad-a"}
+        for _ in range(5):
+            assert not await poll(now=datetime.now(UTC), lease_owner="peer", lease_seconds=30, limit=1)
+        assert failures == {"bad-a", "bad-b"}
+        batches = await repo.list_by_thread("thread", user_id="owner")
+        assert {b["id"]: b["continuation_status"] for b in batches if "continuation_status" in b} == {"bad-a": "pending", "bad-b": "pending", "good-c": "cancelled"}
+    finally:
+        event.remove(engine, "after_cursor_execute", fail_update)
+    for _ in range(2):
+        assert not await poll(now=datetime.now(UTC), lease_owner="peer", lease_seconds=30, limit=1)
+    for key in ("bad-a", "bad-b", "good-c"):
+        batch = await repo.get_batch(key, user_id="owner")
+        assert (batch["status"], batch["continuation_status"]) == ("completed" if state == "completed" else "cancelled", "cancelled")
 
 
 @pytest.mark.asyncio
@@ -298,22 +363,30 @@ async def test_interrupted_source_revokes_live_followup_without_starving_ready_w
         ("success", "token_capped", True),
         ("error", "loop_capped", True),
         ("error", "rollback", True),
+        ("error", "recreated_rollback", True),
         ("error", None, False),
         ("error", "recursion_capped", False),
         ("interrupted", "goal_wakeup_superseded", False),
     ],
 )
 async def test_lease_renewal_observes_source_even_on_completion_fallback(repo, status, reason, cancel):
-    manager = RunManager(store=RunRepository(get_session_factory()))
+    runs = RunRepository(get_session_factory())
+    manager = RunManager(store=runs)
     try:
         record = await manager.create_or_reject("thread", user_id="owner")
         await create(repo, [{"key": "write", "prompt": "Write"}], run_id=record.run_id, continuation={"prompt": "Report"})
         [item] = await claim(repo)
-        if reason == "rollback":
+        recreate = reason == "recreated_rollback"
+        if reason in ("rollback", "recreated_rollback"):
             await manager.cancel(record.run_id, action="rollback")
             reason = None
-        await manager.set_status(record.run_id, RunStatus(status), stop_reason=reason, persist=False)
+        await manager.set_status(record.run_id, RunStatus(status), stop_reason=reason, persist=recreate)
+        if recreate:
+            assert (await runs.get(record.run_id, user_id="owner"))["cancel_action"] == "rollback"
+            await runs.delete(record.run_id, user_id="owner")
         await manager.update_run_completion(record.run_id, status=status)
+        if recreate:
+            assert (await runs.get(record.run_id, user_id="owner"))["cancel_action"] == "rollback"
         if cancel:
             assert not await finish(repo, item)  # Completion can race the next heartbeat.
         renewed = await repo.renew_item_lease(item["id"], lease_owner="worker", lease_seconds=60, now=datetime.now(UTC))

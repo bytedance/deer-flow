@@ -130,11 +130,17 @@ cleanup fails, the worker logs the failure and retains the provider error and
 hard-stop reason. Use the batch's cancellation control to stop an ordinary
 batch or cancel any eligible batch directly.
 
-After a Gateway crash, workers check the saved Run outcome when claiming
-work, renewing leases and leaving the execution queue. If a peer saved an
-interrupt or rollback before the owner died, workers honor it even when
-lease recovery records the Run as an error. Lease expiry alone leaves
+Workers check the saved Run state when claiming work, renewing leases and
+leaving the execution queue. A durable interrupt or rollback stops linked
+work while the Run is pending or running and remains effective if an error
+commits after the request. A peer saves the first
+cancellation action before taking over an expired lease, so recovery can
+distinguish a user stop from an owner crash. Lease expiry alone leaves
 accepted items runnable, including for scheduled Runs.
+
+You can retry a failed item in a finished batch after its source stops.
+The retry leaves the old follow-up cancelled. While the batch is still
+active, a stopped source blocks retries so sibling items cannot restart.
 
 Completed results and independent batches are preserved. Cancellation cannot undo writes
 already in progress. Older rollbacks saved without a rollback action are

@@ -16,7 +16,6 @@ from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, cron_resume_day, has_later_cron_cursor, run_metadata_links_occurrence, run_metadata_matches_occurrence, set_next_run
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
-from deerflow.runtime.runs.schemas import SCHEDULED_TASK_ORPHAN_RECOVERY_STOP_REASON
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
 from deerflow.scheduler.schedules import canonical_once_run_at, comparable_cron_spec
 from deerflow.utils.goal_objective import normalize_goal_objective
@@ -1214,7 +1213,7 @@ class ScheduledTaskRepository:
                             candidate.run_id,
                             grace_seconds=lease_grace_seconds,
                             error=error,
-                            stop_reason=SCHEDULED_TASK_ORPHAN_RECOVERY_STOP_REASON,
+                            stop_reason="scheduled_task_orphan_recovered",
                         )
                         if claimed and self._recovery_terminal_publisher is not None:
                             target = self._recovery_terminal_publisher.authorize_takeover(

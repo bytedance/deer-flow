@@ -950,7 +950,10 @@ class SubagentBatchService:
                     authority=continuation_authority,
                     authorize_only=True,
                 )
-        batch = await self._repository.cancel_batch(batch_id, user_id=user_id, linked_only=linked_only)
+        if linked_only:
+            batch = await self._repository.cancel_batch(batch_id, user_id=user_id, linked_only=True)
+        else:
+            batch = await self._repository.cancel_batch(batch_id, user_id=user_id)
         if batch is None:
             return None
         for item_id, execution_id in list(self._execution_ids.items()):

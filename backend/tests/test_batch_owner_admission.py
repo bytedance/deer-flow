@@ -73,6 +73,7 @@ async def test_identity_is_rechecked_after_capacity_wait(executor_module, tmp_pa
         return Principal(user_id="different" if state == "different_owner" else "owner", role="user" if state == "fresh_profile" else "admin", oauth_provider="oidc", oauth_id="current")
 
     async def admitted():
+        assert calls == [state]
         return state != "lease_lost"
 
     executor = _executor(executor_module, resolve, capacity, admission_check=admitted)

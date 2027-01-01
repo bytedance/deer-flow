@@ -8,12 +8,6 @@ from typing import Literal
 EVIDENCE_ORIGINS = frozenset({"interactive", "scheduled", "extension_evaluation", "unknown"})
 GOAL_RUN_HARD_STOP_REASONS = frozenset({"token_capped", "loop_capped"})
 
-# Both takeover paths end the Run as an error and preserve the owner's pending
-# cancellation request. Consumers need the reason to distinguish ordinary errors.
-ORPHAN_RECOVERY_STOP_REASON = "orphan_recovered"
-SCHEDULED_TASK_ORPHAN_RECOVERY_STOP_REASON = "scheduled_task_orphan_recovered"
-ORPHAN_RECOVERY_STOP_REASONS = frozenset({ORPHAN_RECOVERY_STOP_REASON, SCHEDULED_TASK_ORPHAN_RECOVERY_STOP_REASON})
-
 
 class ThreadOperationKind(StrEnum):
     """Kind of operation holding exclusive admission for a thread."""

@@ -77,6 +77,7 @@ from deerflow.projects.context import PROJECT_CONTEXT_MESSAGE_MARKER, resolve_pr
 from deerflow.runtime import (
     END_SENTINEL,
     HEARTBEAT_SENTINEL,
+    ORPHAN_RECOVERY_STOP_REASON,
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
@@ -110,7 +111,7 @@ from deerflow.runtime.journal import build_checkpoint_history_seed_events
 from deerflow.runtime.keyed_lock import KeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
 from deerflow.runtime.runs.naming import resolve_root_run_name
-from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS, ORPHAN_RECOVERY_STOP_REASONS
+from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS
 from deerflow.runtime.runs.structured_output import parse_output_float, validate_final_response_schema
 from deerflow.runtime.secret_context import (
     LegacyRunMetadataSecretError,
@@ -482,7 +483,10 @@ async def _orphan_recovery_observed_after_heartbeat(
             return _TERMINAL_STREAM_MISSING
     if refreshed is None or not _run_is_terminal(refreshed):
         return None
-    if refreshed.stop_reason in ORPHAN_RECOVERY_STOP_REASONS:
+    if refreshed.stop_reason in (
+        ORPHAN_RECOVERY_STOP_REASON,
+        "scheduled_task_orphan_recovered",
+    ):
         if getattr(bridge, "producer_lease_recovery_enabled", False) is True:
             state = await _stream_producer_lease_state(
                 bridge,

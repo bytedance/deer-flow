@@ -5,6 +5,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from itertools import batched
 from typing import Any
 
@@ -19,7 +20,7 @@ from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
-from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS, ORPHAN_RECOVERY_STOP_REASONS
+from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
 from deerflow.subagents.batch_runtime import BATCH_CANCEL_RUN_STATUSES, BATCH_CONTINUATION_NAMESPACE, BATCH_IGNORED_STOP_REASON, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
@@ -87,8 +88,9 @@ _PROVIDER_BACKOFF_MAX_SECONDS = 1800
 MAX_ITEM_PROVIDER_RETRIES = 12
 
 
+@cache
 def _source_cancelled() -> ColumnElement[bool]:
-    """Only a matching durable Run can revoke a still-linked batch."""
+    """Reuse the SQL expression across polls. Each statement reads the current Run."""
     source = select(RunRow.run_id).where(
         RunRow.run_id == SubagentBatchRow.run_id,
         RunRow.thread_id == SubagentBatchRow.thread_id,
@@ -97,9 +99,8 @@ def _source_cancelled() -> ColumnElement[bool]:
         RunRow.stop_reason.is_distinct_from(BATCH_IGNORED_STOP_REASON),
         or_(
             RunRow.status.in_(BATCH_CANCEL_RUN_STATUSES),
-            (RunRow.status == "error") & (RunRow.cancel_action == "rollback"),
-            # A peer persisted the interrupt, but the owner died before its next heartbeat.
-            (RunRow.status == "error") & RunRow.stop_reason.in_(ORPHAN_RECOVERY_STOP_REASONS) & (RunRow.cancel_action == "interrupt"),
+            # A staged error or lease takeover can commit after the cancellation.
+            RunRow.status.in_(("pending", "running", "error")) & RunRow.cancel_action.in_(("interrupt", "rollback")),
             RunRow.status.in_(("success", "error")) & RunRow.stop_reason.in_(GOAL_RUN_HARD_STOP_REASONS),
         ),
     )
@@ -260,6 +261,10 @@ class SubagentBatchRepository:
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sf = session_factory
+        # Local scheduling hints only. The durable source check fences work
+        # even if a worker restarts or concurrent polls revisit the same page.
+        self._item_recovery_cursor: str | None = None
+        self._continuation_recovery_cursor: str | None = None
 
     @staticmethod
     def _batch_dict(row: SubagentBatchRow, counts: Counter[str]) -> dict[str, Any]:
@@ -618,10 +623,22 @@ class SubagentBatchRepository:
         ready = ready & ~_source_cancelled()
         claimed = []
         async with self._sf() as session:
-            # Stopped batches have a separate budget, even if a cancellation keeps failing.
-            stopped = select(SubagentBatchRow).where(SubagentBatchRow.status.in_(("completed", "failed")), _source_cancelled()).order_by(SubagentBatchRow.id).limit(limit).with_for_update(skip_locked=True)
-            for batch in await session.scalars(stopped):
-                await self._recover_stopped_batch(session, batch, now)
+            # Probe only linked terminal batches. Skip the locking cleanup scan
+            # when this page covers every candidate and none need recovery.
+            pending = (
+                select(_source_cancelled())
+                .select_from(SubagentBatchRow)
+                .where(
+                    SubagentBatchRow.continuation_status.in_(("pending", "dispatching")),
+                    SubagentBatchRow.status.in_(("completed", "failed")),
+                )
+                .limit(limit + 1)
+            )
+            flags = (await session.scalars(pending)).all()
+            if not flags:
+                return []
+            if len(flags) > limit or any(flags):
+                self._continuation_recovery_cursor = await self._recover_stopped_page(session, ("completed", "failed"), self._continuation_recovery_cursor, now, limit)
             rows = (
                 (
                     await session.execute(
@@ -718,16 +735,18 @@ class SubagentBatchRepository:
                 .returning(SubagentBatchRow.id, SubagentBatchRow.user_id)
             )
             affected = [(batch_id, user_id) for batch_id, user_id in suppressed.tuples()]
-            # Reconcile stopped work before thread deletion removes the source Run.
-            if len(affected) < len(ids):
-                stopped = select(SubagentBatchRow).where(SubagentBatchRow.id.in_(ids), _source_cancelled())
-                for batch in await session.scalars(stopped):
-                    await self._apply_control(session, batch.id, batch.user_id, "recover", datetime.now(UTC))
             await session.execute(
                 update(ExtensionExecutionLeaseRow)
                 .where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_([batch_id for batch_id, _ in affected]))
                 .values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
             )
+            # Cancel before thread deletion removes the source. Include these
+            # batches so the host also stops any already admitted follow-up.
+            if len(affected) < len(ids):
+                stopped = select(SubagentBatchRow).where(SubagentBatchRow.id.in_(ids), _source_cancelled())
+                for batch in await session.scalars(stopped):
+                    if await self._apply_control(session, batch.id, batch.user_id, "recover", datetime.now(UTC)):
+                        affected.append((batch.id, batch.user_id))
             await session.commit()
             return affected
 
@@ -791,7 +810,13 @@ class SubagentBatchRepository:
             # Reconcile stopped sources in the existing poll, including paused
             # parents and live leases that otherwise have no runnable work.
             stopped = _source_cancelled()
-            candidates = select(SubagentBatchRow, stopped).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), or_(eligible, stopped)).order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
+            if self._item_recovery_cursor is None:
+                ready = or_(eligible, stopped)
+            else:
+                # Only split recovery out of the FIFO scan after a failed write.
+                self._item_recovery_cursor = await self._recover_stopped_page(session, BATCH_ACTIVE_STATUSES, self._item_recovery_cursor, now, limit)
+                ready = eligible & ~stopped
+            candidates = select(SubagentBatchRow, stopped).where(SubagentBatchRow.status.in_(BATCH_ACTIVE_STATUSES), ready).order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
             batches = None
             if session.get_bind().dialect.name == "postgresql":
                 candidates = candidates.limit(1).with_for_update(skip_locked=True)
@@ -817,7 +842,8 @@ class SubagentBatchRepository:
                 cursor = (batch.created_at, batch.id)
                 if cancelled:
                     if cancellations < limit:
-                        await self._recover_stopped_batch(session, batch, now)
+                        if not await self._recover_stopped_batch(session, batch, now):
+                            self._item_recovery_cursor = cursor[1]
                         cancellations += 1
                     if cancellations == limit and batches is None:
                         candidates = candidates.where(~stopped)
@@ -1364,12 +1390,29 @@ class SubagentBatchRepository:
     async def cancel_batch(self, batch_id: str, *, user_id: str, linked_only: bool = False) -> dict[str, Any] | None:
         return await self._set_control(batch_id, user_id=user_id, action="cancel_linked" if linked_only else "cancel")
 
-    async def _recover_stopped_batch(self, session: AsyncSession, batch: SubagentBatchRow, now: datetime) -> None:
+    async def _recover_stopped_page(self, session: AsyncSession, statuses: tuple[str, ...], after: str | None, now: datetime, limit: int) -> str | None:
+        """Rotate a bounded cleanup budget past failures without delaying runnable work."""
+        stmt = select(SubagentBatchRow).where(SubagentBatchRow.status.in_(statuses), _source_cancelled())
+        if after is not None:
+            # Visit larger IDs first, wrapping to the beginning in the same poll.
+            stmt = stmt.order_by(SubagentBatchRow.id <= after)
+        rows = (await session.scalars(stmt.order_by(SubagentBatchRow.id).limit(limit).with_for_update(skip_locked=True))).all()
+        # A failed savepoint may expire the ORM row.
+        last_id = rows[-1].id if rows else None
+        failed = False
+        for batch in rows:
+            if not await self._recover_stopped_batch(session, batch, now):
+                failed = True
+        return last_id if failed or (after is not None and len(rows) == limit) else None
+
+    async def _recover_stopped_batch(self, session: AsyncSession, batch: SubagentBatchRow, now: datetime) -> bool:
         batch_id = batch.id
         try:
             await self._apply_control(session, batch_id, batch.user_id, "recover", now)
+            return True
         except Exception:
             logger.exception("Failed to recover stopped source for batch %s", batch_id)
+            return False
 
     async def _set_control(self, batch_id: str, *, user_id: str, action: str) -> dict[str, Any] | None:
         async with self._sf() as session:
@@ -1493,7 +1536,12 @@ class SubagentBatchRepository:
             if batch.status == "cancelled":
                 return None
             if batch.continuation_status in ("pending", "dispatching"):
-                batch.continuation_status = "pending"
+                # Match recovery-before-retry. A terminal batch can reopen
+                # without its old follow-up. Never release stopped siblings.
+                stopped = await session.scalar(select(_source_cancelled()).select_from(SubagentBatchRow).where(SubagentBatchRow.id == batch_id))
+                if stopped and batch.status in BATCH_ACTIVE_STATUSES:
+                    return None
+                batch.continuation_status = "cancelled" if stopped else "pending"
                 await session.flush()
                 await session.execute(
                     update(ExtensionExecutionLeaseRow)
