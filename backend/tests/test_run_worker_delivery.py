@@ -336,6 +336,143 @@ async def test_delivery_event_records_present_files_paths_on_success():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("promote", [False, True])
+async def test_intermediate_outputs_are_retained_but_not_recorded_as_final_delivery(tmp_path, promote):
+    from types import SimpleNamespace
+
+    from deerflow.tools.builtins.present_file_tool import present_file_tool
+
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    store = MemoryRunEventStore()
+    outputs = tmp_path / "threads" / "thread-1" / "user-data" / "outputs"
+    outputs.mkdir(parents=True)
+    draft = str(outputs / "draft.xml")
+    final = str(outputs / "result.xml")
+    (outputs / "draft.xml").write_text("<order/>", encoding="utf-8")
+    (outputs / "result.xml").write_text("<order/>", encoding="utf-8")
+    runtime = SimpleNamespace(
+        state={"thread_data": {"outputs_path": str(outputs)}},
+        context={"thread_id": "thread-1"},
+        config={},
+    )
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            journal = config["context"]["__run_journal"]
+            args = {
+                "filepaths": [draft, final],
+                "intermediate_sha256": {draft: "a" * 64},
+            }
+            ai = AIMessage(
+                content="",
+                tool_calls=[{"id": "call_1", "name": "present_files", "args": args}],
+            )
+            journal._remember_current_run_tool_calls(ai, caller="lead_agent")
+            command = present_file_tool.func(runtime=runtime, tool_call_id="call_1", **args)
+            assert command.update["artifacts"] == [
+                "/mnt/user-data/outputs/draft.xml",
+                "/mnt/user-data/outputs/result.xml",
+            ]
+            journal.on_tool_end(command, run_id=uuid4())
+            if promote:
+                ai = AIMessage(content="", tool_calls=[{"id": "call_2", "name": "present_files", "args": {"filepaths": [draft]}}])
+                journal._remember_current_run_tool_calls(ai, caller="lead_agent")
+                promotion = present_file_tool.func(runtime=runtime, tool_call_id="call_2", filepaths=[draft])
+                journal.on_tool_end(promotion, run_id=uuid4())
+            yield {"messages": []}
+
+    await run_agent(
+        _make_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=store),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={},
+        config={},
+    )
+    delivery = await _delivery_events(store, "thread-1", record.run_id)
+    paths = ["/mnt/user-data/outputs/result.xml"]
+    if promote:
+        paths.append("/mnt/user-data/outputs/draft.xml")
+    assert delivery[0]["content"]["by_tool"] == {"present_files": paths}
+    assert delivery[0]["content"]["presented"] == len(paths)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_preview_or_delegated_handoff_preserves_both_run_receipts(tmp_path, monkeypatch, delegated):
+    import hashlib
+
+    from deerflow.constants import INTERMEDIATE_ARTIFACTS_KEY
+    from deerflow.tools.builtins.present_file_tool import present_file_tool
+
+    paths = Paths(base_dir=tmp_path)
+    monkeypatch.setattr("deerflow.workspace_changes.recorder.get_paths", lambda: paths)
+    owner = get_effective_user_id()
+    thread_ids = ["child", "parent"] if delegated else ["thread-1", "thread-1"]
+    marked = [delegated, not delegated]
+    names = ["preview.xml", "delivery.xml"]
+    data = b"<order/>"
+    digest = hashlib.sha256(data).hexdigest()
+    store = MemoryRunEventStore()
+    manager = RunManager()
+    receipts = []
+    # Two actual run finalizers, two tool callbacks, and the real workspace diff.
+    # The model/extension dispatch is scripted; no real external route is called.
+    for thread_id, name, intermediate in zip(thread_ids, names, marked, strict=True):
+        output_dir = paths.sandbox_outputs_dir(thread_id, user_id=owner)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        file = output_dir / name
+        runtime = SimpleNamespace(state={"thread_data": {"outputs_path": str(output_dir)}}, context={"thread_id": thread_id}, config={})
+        record = await manager.create(thread_id)
+
+        class Producer:
+            async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+                file.write_bytes(data)
+                journal = config["context"]["__run_journal"]
+                args = {"filepaths": [str(file)]}
+                if intermediate:
+                    args["intermediate_sha256"] = {str(file): digest}
+                ai = AIMessage(content="", tool_calls=[{"id": "reused-call", "name": "present_files", "args": args}])
+                journal._remember_current_run_tool_calls(ai, caller="lead_agent")
+                result = present_file_tool.func(runtime=runtime, tool_call_id="reused-call", **args)
+                assert result.update["artifacts"] == [f"/mnt/user-data/outputs/{name}"]
+                journal.on_tool_end(result, run_id=uuid4())
+                yield {"messages": [AIMessage(content="Done")]}
+
+        await run_agent(
+            _make_bridge(),
+            manager,
+            record,
+            ctx=RunContext(checkpointer=None, event_store=store),
+            agent_factory=lambda *, config: Producer(),
+            graph_input={},
+            config={},
+        )
+        assert record.status == RunStatus.success
+        delivery = await _delivery_events(store, thread_id, record.run_id)
+        assert len(delivery) == 1
+        assert delivery[0]["content"]["paths"] == ([] if intermediate else [f"/mnt/user-data/outputs/{name}"])
+        receipts.append((thread_id, record.run_id, delivery[0]["content"]["paths"]))
+        changes = await get_workspace_changes_response(store, thread_id, record.run_id)
+        assert [(change["path"], change["sha256_after"]) for change in changes["files"]] == [(f"/mnt/user-data/outputs/{name}", digest)]
+        tool_results = [event for event in await store.list_events(thread_id, record.run_id) if event["event_type"] == "llm.tool.result"]
+        assert len(tool_results) == 1
+        metadata = tool_results[0]["content"]["additional_kwargs"]
+        if intermediate:
+            assert metadata[INTERMEDIATE_ARTIFACTS_KEY] == [{"path": f"/mnt/user-data/outputs/{name}", "sha256": digest}]
+        else:
+            assert INTERMEDIATE_ARTIFACTS_KEY not in metadata
+
+    assert receipts[0][1] != receipts[1][1]
+    assert sum(len(paths) for _, _, paths in receipts) == 1
+    # Reading the earlier receipt after the second completed shows no mutation.
+    for thread_id, run_id, paths in receipts:
+        assert (await _delivery_events(store, thread_id, run_id))[0]["content"]["paths"] == paths
+
+
+@pytest.mark.anyio
 async def test_delivery_event_presented_zero_without_artifact_production():
     run_manager = RunManager()
     record = await run_manager.create("thread-1")

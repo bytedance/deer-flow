@@ -127,3 +127,52 @@ def test_present_files_rejects_paths_outside_outputs(tmp_path):
 
     assert "artifacts" not in result.update
     assert result.update["messages"][0].content == f"Error: Only files in /mnt/user-data/outputs can be presented: {leaked_path}"
+
+
+def test_intermediate_outputs_keep_artifact_state_and_normalize_receipts(tmp_path):
+    outputs = tmp_path / "threads" / "thread-1" / "user-data" / "outputs"
+    outputs.mkdir(parents=True)
+    draft = outputs / "preview.xml"
+    final = outputs / "result.xml"
+    draft.write_text("<order/>", encoding="utf-8")
+    final.write_text("<order/>", encoding="utf-8")
+    mark = {str(draft): "a" * 64}
+    result = present_file_tool_module.present_file_tool.func(
+        runtime=_make_runtime(str(outputs)),
+        filepaths=[str(draft), str(final)],
+        tool_call_id="draft",
+        intermediate_sha256=mark,
+    )
+    assert result.update["artifacts"] == [
+        "/mnt/user-data/outputs/preview.xml",
+        "/mnt/user-data/outputs/result.xml",
+    ]
+    assert result.update["messages"][0].additional_kwargs[present_file_tool_module.INTERMEDIATE_ARTIFACTS_KEY] == [{"path": "/mnt/user-data/outputs/preview.xml", "sha256": "a" * 64}]
+    promoted = present_file_tool_module.present_file_tool.func(
+        runtime=_make_runtime(str(outputs)),
+        filepaths=[str(draft)],
+        tool_call_id="final",
+    )
+    assert promoted.update["artifacts"] == ["/mnt/user-data/outputs/preview.xml"]
+    assert present_file_tool_module.INTERMEDIATE_ARTIFACTS_KEY not in promoted.update["messages"][0].additional_kwargs
+
+
+@pytest.mark.parametrize("case", ["bad_digest", "unknown_path", "other_thread"])
+def test_intermediate_marking_does_not_expand_path_authority(tmp_path, case):
+    outputs = tmp_path / "threads" / "thread-1" / "user-data" / "outputs"
+    outputs.mkdir(parents=True)
+    other = tmp_path / "threads" / "thread-2" / "user-data" / "outputs"
+    other.mkdir(parents=True)
+    own = str(outputs / "report.xml")
+    foreign = str(other / "report.xml")
+    path = foreign if case == "other_thread" else own
+    marker = {foreign if case == "unknown_path" else path: "not-a-digest" if case == "bad_digest" else "a" * 64}
+    result = present_file_tool_module.present_file_tool.func(
+        runtime=_make_runtime(str(outputs)),
+        filepaths=[path],
+        tool_call_id="invalid",
+        intermediate_sha256=marker,
+    )
+    assert "artifacts" not in result.update
+    assert result.update["messages"][0].content.startswith("Error:")
+    assert present_file_tool_module.INTERMEDIATE_ARTIFACTS_KEY not in result.update["messages"][0].additional_kwargs

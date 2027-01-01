@@ -7525,6 +7525,55 @@ class TestChannelManagerConnectionRouting:
 
 
 class TestExtractArtifacts:
+    def test_explicit_intermediate_attachment_is_not_sent_and_can_be_promoted(self):
+        from app.channels.manager import _extract_artifacts
+
+        preview = "/mnt/user-data/outputs/preview.xml"
+        result = "/mnt/user-data/outputs/result.xml"
+        messages = [
+            {
+                "type": "ai",
+                "tool_calls": [
+                    {
+                        "id": "first",
+                        "name": "present_files",
+                        "args": {
+                            "filepaths": [preview, result],
+                            "intermediate_sha256": {preview: "a" * 64},
+                        },
+                    }
+                ],
+            },
+            {
+                "type": "tool",
+                "tool_call_id": "first",
+                "name": "present_files",
+                "status": "success",
+            },
+        ]
+        assert _extract_artifacts(messages) == [result]
+        messages.extend(
+            [
+                {
+                    "type": "ai",
+                    "tool_calls": [
+                        {
+                            "id": "second",
+                            "name": "present_files",
+                            "args": {"filepaths": [preview]},
+                        }
+                    ],
+                },
+                {
+                    "type": "tool",
+                    "tool_call_id": "second",
+                    "name": "present_files",
+                    "status": "success",
+                },
+            ]
+        )
+        assert _extract_artifacts(messages) == [result, preview]
+
     @pytest.mark.parametrize(
         "results, expected",
         [

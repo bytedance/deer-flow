@@ -728,6 +728,30 @@ files from confirmed handoffs.
 
 Files presented through `present_files` remain part of the thread's artifact state, and the Web UI restores the artifact panel and selected document after a page refresh. The file card lists only the string paths in the call's `filepaths`, so a malformed entry does not hide the valid files. When the backend rejects a call, for example because a path is outside `/mnt/user-data/outputs`, neither the file card nor the artifact panel lists its paths. Long artifact lists scroll within the panel on desktop and in the mobile drawer, keeping every file reachable. When a completed response successfully presents between 2 and 50 files, its final file card also offers one ZIP download. Archive membership comes from the terminal delivery receipt rather than browser-supplied paths, and the ZIP contains the current file versions, which may have changed since the response. The currently selected formal artifact is refreshed once when the run finishes so edits become visible without a manual reload. Existing UTF-8 text artifacts under `/mnt/user-data/outputs` can also be edited and explicitly saved from the panel on Unix and Windows while the thread is idle; saves use content revisions to prevent overwriting agent changes. A delayed background read cannot replace a successfully saved revision in the editor; cancelled preview and full-file reads also abort their HTTP requests. Source previews also recognize extensionless `Dockerfile` and `Makefile` artifacts by their file names. Unknown file types, including names such as `constructor` and `__proto__`, retain the download fallback.
 
+For a retained intermediate output, a producing Agent or extension can
+explicitly opt in by passing `intermediate_sha256` to `present_files`.
+For example, use `filepaths: ["/mnt/user-data/outputs/preview.xml"]` and
+`intermediate_sha256: {"/mnt/user-data/outputs/preview.xml": "<64 lowercase hex digits>"}`
+with the digest of the produced bytes. Default calls retain their existing
+behavior. A marked output remains in that thread's artifact panel, tool
+history, and full workspace-change audit; it is not offered as a final file
+card, IM attachment, or terminal delivery/archive member. The inline
+changed-files list folds that entry only when a successful receipt identifies
+the same run, normalized path and exact recorded after-content digest.
+Unknown, changed or unverified versions stay visible. The badge still counts
+all changes, and its detail panel still shows every recorded file.
+
+To deliver a marked output, the parent uses the existing authorized artifact
+copy flow and then calls `present_files` without that marker in its own
+thread. For a same-thread preview followed by an extension-confirmed
+identical delivery, retain the original download and mark only the
+intermediate output if a new working copy is written. The extension decides
+whether reuse is appropriate; the host never merges unrelated files or
+receipts by hash, and the marker does not grant cross-thread access.
+No separate file read or digest scan is introduced by this presentation
+contract. Older or incomplete history without the matching receipt keeps
+the ordinary changed-files list.
+
 In a narrow artifact panel, the preview controls wrap below the file name.
 Draft previews display the full name across as many lines as needed. For saved
 files, the open selector wraps long names to fit the screen. Hovering over the

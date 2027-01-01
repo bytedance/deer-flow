@@ -167,6 +167,86 @@ it("omits the files of a present_files call the backend rejected", () => {
   expect(screen.queryByRole("button", { name: /secret\.md/ })).toBeNull();
 });
 
+it("the producing child retains its artifact but only explicit parent promotion renders a download card", () => {
+  const path = files[0]!;
+  const child = {
+    type: "ai",
+    content: "",
+    tool_calls: [
+      {
+        id: "child",
+        name: "present_files",
+        args: {
+          filepaths: [path],
+          intermediate_sha256: { [path]: "a".repeat(64) },
+        },
+      },
+    ],
+  } as Message;
+  const childReceipt = {
+    type: "tool",
+    name: "present_files",
+    tool_call_id: "child",
+    content: "Registered intermediate outputs; final files presented if any",
+    additional_kwargs: {
+      deerflow_intermediate_artifacts: [{ path, sha256: "a".repeat(64) }],
+    },
+  } as Message;
+  expect(extractPresentFilesFromMessage(child, [childReceipt])).toEqual([]);
+  expect(extractPresentFilesFromMessage(child, [childReceipt], true)).toEqual([
+    path,
+  ]);
+
+  // A separate thread's existing authorized copy is presented by the parent.
+  const parent = {
+    type: "ai",
+    content: "",
+    tool_calls: [
+      { id: "parent", name: "present_files", args: { filepaths: [path] } },
+    ],
+  } as Message;
+  renderList({ files: extractPresentFilesFromMessage(parent, []) });
+  expect(
+    screen.getAllByRole("button", { name: "report.md Markdown" }),
+  ).toHaveLength(1);
+});
+
+it("keeps the original download on same-thread preview and marked delivery, without erasing either call", () => {
+  const path = files[0]!;
+  const preview = {
+    type: "ai",
+    content: "",
+    tool_calls: [
+      { id: "preview", name: "present_files", args: { filepaths: [path] } },
+    ],
+  } as Message;
+  const delivery = {
+    type: "ai",
+    content: "",
+    tool_calls: [
+      {
+        id: "delivery",
+        name: "present_files",
+        args: {
+          filepaths: [path],
+          intermediate_sha256: { [path]: "a".repeat(64) },
+        },
+      },
+    ],
+  } as Message;
+  const messages = [preview, delivery];
+  renderList({
+    files: messages.flatMap((message) =>
+      extractPresentFilesFromMessage(message, []),
+    ),
+  });
+  expect(
+    screen.getAllByRole("button", { name: "report.md Markdown" }),
+  ).toHaveLength(1);
+  expect(messages).toHaveLength(2);
+  expect(extractPresentFilesFromMessage(delivery, [], true)).toEqual([path]);
+});
+
 describe("ArtifactFileList archive download", () => {
   it("keeps preview and download actions separate", () => {
     renderList();

@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Annotated
 
@@ -7,6 +8,7 @@ from langgraph.config import get_config
 from langgraph.types import Command
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, get_paths
+from deerflow.constants import INTERMEDIATE_ARTIFACTS_KEY
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 
@@ -91,6 +93,7 @@ def present_file_tool(
     runtime: Runtime,
     filepaths: list[str],
     tool_call_id: Annotated[str, InjectedToolCallId],
+    intermediate_sha256: dict[str, str] | None = None,
 ) -> Command:
     """Make files visible to the user for viewing and rendering in the client interface.
 
@@ -102,7 +105,7 @@ def present_file_tool(
 
     When NOT to use the present_files tool:
     - When you only need to read file contents for your own processing
-    - For temporary or intermediate files not meant for user viewing
+    - For temporary files that do not need artifact history (for retained handoff outputs, use intermediate_sha256)
 
     Notes:
     - You should call this tool after creating files and moving them to the `/mnt/user-data/outputs` directory.
@@ -110,9 +113,23 @@ def present_file_tool(
 
     Args:
         filepaths: List of absolute file paths to present to the user. **Only** files in `/mnt/user-data/outputs` can be presented.
+        intermediate_sha256: Optional map from exact entries in filepaths to their SHA-256 digest. Mark only intermediate outputs intentionally retained for handoff or audit, not final downloads.
+            The producing agent or extension supplies the digest of the actual bytes. To present an output later, call present_files without its intermediate marker.
     """
     try:
         normalized_paths = [_normalize_presented_filepath(runtime, filepath) for filepath in filepaths]
+        marked = intermediate_sha256 or {}
+        if marked and (marked.keys() - set(filepaths) or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in marked.values())):
+            raise ValueError("Intermediate markers require a listed file path and a lowercase SHA-256 digest")
+        # A normalized output path has one presentation decision in this
+        # call, even if the caller supplied multiple host/virtual aliases.
+        decisions: dict[str, str | None] = {}
+        for path, normalized in zip(filepaths, normalized_paths, strict=True):
+            digest = marked.get(path)
+            if normalized in decisions and decisions[normalized] != digest:
+                raise ValueError("Conflicting presentation markers for the same output")
+            decisions[normalized] = digest
+        intermediate = [{"path": path, "sha256": digest} for path, digest in decisions.items() if digest is not None]
     except ValueError as exc:
         return Command(
             update={"messages": [ToolMessage(f"Error: {exc}", tool_call_id=tool_call_id)]},
@@ -122,6 +139,12 @@ def present_file_tool(
     return Command(
         update={
             "artifacts": normalized_paths,
-            "messages": [ToolMessage("Successfully presented files", tool_call_id=tool_call_id)],
+            "messages": [
+                ToolMessage(
+                    "Registered intermediate outputs; final files presented if any" if intermediate else "Successfully presented files",
+                    tool_call_id=tool_call_id,
+                    additional_kwargs={INTERMEDIATE_ARTIFACTS_KEY: intermediate} if intermediate else {},
+                )
+            ],
         },
     )
