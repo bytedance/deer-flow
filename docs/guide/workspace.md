@@ -76,6 +76,10 @@ failed replies do not trigger suggestions. Switching chats or models, attaching
 a file, or adding a quote dismisses the suggestion, even if it is still loading.
 Searching the model picker keeps the suggestion available.
 
+With the composer empty, press **Up** to recall earlier prompts from the
+loaded chat history and **Down** to move forward. Recall includes text from
+OpenAI `input_text` blocks but leaves out attachments.
+
 Fill in selected template fields before sending or using **Send update**.
 You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
