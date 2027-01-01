@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useContext } from "react";
 
+import { throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { getBackendBaseURL } from "@/core/config";
@@ -73,14 +74,8 @@ export const approvalsKey = (threadId: string, account: unknown) =>
 
 async function checked(response: Response) {
   if (!response.ok) {
-    const body: unknown = await response.json().catch(() => null);
-    const detail =
-      body && typeof body === "object" && "detail" in body ? body.detail : null;
-    throw new Error(
-      typeof detail === "string"
-        ? detail
-        : `Approval request failed (${response.status})`,
-    );
+    // Carry the HTTP status so reportPermissionDenied can react to a 403.
+    await throwGatewayApiError(response, "Approval request failed");
   }
   return response;
 }

@@ -18,7 +18,7 @@ from app.gateway.authz import (
     require_permission,
     resolve_route_permissions,
 )
-from app.gateway.routers import runs, scheduled_tasks
+from app.gateway.routers import auth, runs, scheduled_tasks
 from deerflow.authz.provider import AuthzDecision, AuthzReason
 from deerflow.authz.rbac import RbacAuthorizationProvider
 from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
@@ -403,6 +403,52 @@ def test_stateless_run_creation_allows_runs_create(monkeypatch, path):
     assert response.status_code == 418
     assert response.json() == {"detail": "run creation reached"}
     start_run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("path", _STATELESS_RUN_PATHS)
+def test_revoked_runs_create_is_denied_on_the_next_request_of_the_same_session(monkeypatch, path):
+    """``/me`` permissions are a UI hint only: a page can outlive the grant.
+
+    A role losing ``runs:create`` between page load and the send click must
+    stop the submission itself, not just the next ``/me``. Route permissions
+    are resolved per request from a provider cached per config signature, so
+    re-installing the provider stands in for the config reload.
+    """
+    _enable_auth_disabled_for_route_test(monkeypatch)
+    # The auth-disabled principal acts as "admin".
+    allowed_routes = {Permissions.THREADS_READ, Permissions.RUNS_READ, Permissions.RUNS_CREATE}
+
+    def install_provider():
+        _enable_authorization(
+            monkeypatch,
+            RbacAuthorizationProvider(roles={"admin": {"routes": {"allow": sorted(allowed_routes)}}}),
+        )
+
+    install_provider()
+    start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
+    app = _make_stateless_runs_app()
+    app.include_router(auth.router)
+
+    with TestClient(app) as client:
+        # Page load: the composer may be enabled and the first send is admitted.
+        me = client.get("/api/v1/auth/me")
+        assert me.status_code == 200
+        assert Permissions.RUNS_CREATE in me.json()["permissions"]
+        assert client.post(path, json={}).status_code == 418
+
+        allowed_routes.discard(Permissions.RUNS_CREATE)
+        install_provider()
+
+        denied = client.post(path, json={})
+        assert denied.status_code == 403
+        assert denied.json() == {"detail": "Permission denied: runs:create"}
+        start_run.assert_awaited_once()
+
+        # A refreshed client sees the revoked permission as well.
+        me = client.get("/api/v1/auth/me")
+        assert me.status_code == 200
+        assert Permissions.RUNS_CREATE not in me.json()["permissions"]
 
 
 _SCHEDULED_RUN_CREATION_REQUESTS = (

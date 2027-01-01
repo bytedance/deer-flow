@@ -25,7 +25,7 @@ import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
-import { GatewayApiError } from "../api/errors";
+import { GatewayApiError, parseGatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
 import { getBackendBaseURL } from "../config";
@@ -154,6 +154,12 @@ export type ThreadStreamOptions = {
   onSend?: (threadId: string) => void;
   onStart?: (threadId: string, runId: string) => void;
   onFinish?: (state: AgentThreadState) => void;
+  /**
+   * Invoked when the Gateway refuses a run with 403. `/me` permissions only
+   * gate the UI and a page can outlive a grant, so callers re-fetch the
+   * effective permissions to bring the composer back in step with the server.
+   */
+  onPermissionDenied?: () => void;
   /** REST detail fallback for reloads and other tabs; live uses thread.interrupt. */
   restInterrupts?: unknown;
   restInterruptsLoading?: boolean;
@@ -2392,6 +2398,7 @@ export function useThreadStream({
   onSend,
   onStart,
   onFinish,
+  onPermissionDenied,
   restInterrupts,
   restInterruptsLoading = false,
   restInterruptsError = false,
@@ -2429,7 +2436,14 @@ export function useThreadStream({
     onSend,
     onStart,
     onFinish,
+    onPermissionDenied,
   });
+  // `/me` permissions are a UI hint; the Gateway re-checks every request.
+  const reportPermissionDenied = useCallback((error: unknown) => {
+    if (getHttpStatus(error) === 403) {
+      listeners.current.onPermissionDenied?.();
+    }
+  }, []);
   const [answeredApprovalState, setAnsweredApprovalState] = useState<{
     threadId: string | null;
     requestIds: Set<string>;
@@ -2499,8 +2513,13 @@ export function useThreadStream({
 
   // Keep listeners ref updated with latest callbacks
   useEffect(() => {
-    listeners.current = { onSend, onStart, onFinish };
-  }, [onSend, onStart, onFinish]);
+    listeners.current = {
+      onSend,
+      onStart,
+      onFinish,
+      onPermissionDenied,
+    };
+  }, [onSend, onStart, onFinish, onPermissionDenied]);
 
   useEffect(() => {
     const normalizedThreadId = threadId ?? null;
@@ -2881,6 +2900,7 @@ export function useThreadStream({
       pendingPreparedReplayRef.current = null;
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
+      reportPermissionDenied(error);
       toast.error(getStreamErrorToastMessage(error, t, true));
       if (isApprovalModeRejected(error)) {
         // The policy changed after it was cached. Reload it so that the
@@ -3068,6 +3088,10 @@ export function useThreadStream({
           ) {
             runInputAttemptRef.current = null;
           }
+          // The input endpoint also requires runs:create; a refusal that the
+          // receipt check did not reconcile must refresh the permissions like
+          // any other refused submission.
+          reportPermissionDenied(error);
           toast.error(t.inputBox.runInputUnavailable);
         }
         throw error;
@@ -3079,6 +3103,7 @@ export function useThreadStream({
       locale,
       onStreamThreadId,
       queryClient,
+      reportPermissionDenied,
       t.inputBox.runInputUnavailable,
     ],
   );
@@ -3660,6 +3685,7 @@ export function useThreadStream({
         setLiveMessagesThreadId(null);
         setIsUploading(false);
         localTurnAnchorRef.current = null;
+        reportPermissionDenied(error);
         throw error;
       } finally {
         sendInFlightRef.current = false;
@@ -3675,6 +3701,7 @@ export function useThreadStream({
       humanMessageCount,
       persistedMessages,
       visibleHistory,
+      reportPermissionDenied,
     ],
   );
 
@@ -3704,6 +3731,7 @@ export function useThreadStream({
           await queryClient.invalidateQueries({
             queryKey: approvalsKey(threadId, runInputAccount),
           });
+          reportPermissionDenied(error);
           toast.error(getStreamErrorMessage(error));
           return false;
         }
@@ -3822,6 +3850,7 @@ export function useThreadStream({
         if (pendingApprovalSubmissionRef.current === submission) {
           settlePendingApproval(false);
         }
+        reportPermissionDenied(error);
         toast.error(getStreamErrorToastMessage(error, t, true));
         return false;
       } finally {
@@ -3831,6 +3860,7 @@ export function useThreadStream({
     [
       runSettings,
       queryClient,
+      reportPermissionDenied,
       settlePendingApproval,
       stopThread,
       t,
@@ -3980,6 +4010,7 @@ export function useThreadStream({
             removeSetItems(current, preparedSupersededMessageIds),
           );
         }
+        reportPermissionDenied(error);
         toast.error(getStreamErrorToastMessage(error, t));
         return false;
       } finally {
@@ -3992,6 +4023,7 @@ export function useThreadStream({
       humanMessageCount,
       persistedMessages,
       queryClient,
+      reportPermissionDenied,
       t,
       thread,
       visibleHistory,
@@ -4024,7 +4056,12 @@ export function useThreadStream({
             },
           );
           if (!response.ok) {
-            throw new Error(await readResponseErrorMessage(response));
+            // Keep the status so reportPermissionDenied can react to a 403.
+            throw parseGatewayApiError(
+              await response.json().catch(() => null),
+              response.status,
+              response.statusText || "Request failed.",
+            );
           }
           return (await response.json()) as RegeneratePrepareResponse;
         },
@@ -4066,7 +4103,12 @@ export function useThreadStream({
             },
           );
           if (!response.ok) {
-            throw new Error(await readResponseErrorMessage(response));
+            // Keep the status so reportPermissionDenied can react to a 403.
+            throw parseGatewayApiError(
+              await response.json().catch(() => null),
+              response.status,
+              response.statusText || "Request failed.",
+            );
           }
           const prepared =
             (await response.json()) as EditRegeneratePrepareResponse;

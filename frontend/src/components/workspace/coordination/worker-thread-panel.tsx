@@ -138,7 +138,7 @@ function WorkerConversation({
   const { t } = useI18n();
   const { tasks, openTask, close, canReference, referenceTask } =
     useWorkerPanel();
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
@@ -158,6 +158,9 @@ function WorkerConversation({
     assistantId: assignment?.assistant_id,
     context: settings.context,
     hiddenFromThreadLists: true,
+    onPermissionDenied: () => {
+      void refreshUser();
+    },
     restInterrupts: metadata.data?.interrupts,
     restInterruptsLoading: metadata.isLoading,
     restInterruptsError: metadata.isError,

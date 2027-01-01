@@ -142,8 +142,9 @@ function promptMessageFiles(message: PromptInputMessage) {
 
 export function SidecarPanel({ className }: { className?: string }) {
   const { t } = useI18n();
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const canDeleteThreads = hasPermission(user, PERMISSIONS.THREADS_DELETE);
+  const canCreateRuns = hasPermission(user, PERMISSIONS.RUNS_CREATE);
   const sidecar = useSidecar();
   const { thread: parentThread } = useParentThread();
   const [localSettings] = useLocalSettings();
@@ -198,6 +199,9 @@ export function SidecarPanel({ className }: { className?: string }) {
     context: sidecar.context,
     isMock: sidecar.isMock,
     hiddenFromThreadLists: true,
+    onPermissionDenied: () => {
+      void refreshUser();
+    },
     onStart: (createdThreadId) => {
       sidecar.setSidecarThreadId(createdThreadId);
     },
@@ -234,6 +238,8 @@ export function SidecarPanel({ className }: { className?: string }) {
     (hasSidecarThread && isHistoryLoading) ||
     (sidecar.isMock ?? false) ||
     hasPendingApproval ||
+    // `/me` permissions gate the composer; a refused send refreshes them.
+    !canCreateRuns ||
     env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true";
 
   useEffect(() => {
@@ -663,7 +669,7 @@ export function SidecarPanel({ className }: { className?: string }) {
             }
             onReloadApprovalMetadata={() => threadMetadata.refetch()}
             waitingForInputRunIds={waitingForInputRunIds}
-            onSubmitApproval={handleSubmitApproval}
+            onSubmitApproval={canCreateRuns ? handleSubmitApproval : undefined}
             onSubmitHumanInput={
               sidecar.isMock || env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true"
                 ? undefined
