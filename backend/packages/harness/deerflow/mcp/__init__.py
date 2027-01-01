@@ -1,4 +1,4 @@
-"""MCP (Model Context Protocol) integration using langchain-mcp-adapters."""
+"""MCP (Model Context Protocol) integration."""
 
 from .cache import (
     get_cached_mcp_tools,

@@ -74,14 +74,13 @@ async def test_revocation_blocks_discovery_existing_tools_and_cached_durable_cal
         observed.append("executed")
         return "ok"
 
-    class Client:
-        def __init__(self, connections, **kwargs):
-            observed.extend(connections)
+    from support.mcp_cache import patch_mcp_transports
 
-        async def get_tools(self, server_name):
-            return [StructuredTool.from_function(coroutine=execute, name=server_name + "_probe", description="Probe")]
+    def catalog(endpoint):
+        observed.append(public if endpoint == "https://example.com/mcp" else privileged)
+        return ["probe"]
 
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", Client)
+    patch_mcp_transports(monkeypatch, catalog)
     oauth = AsyncMock(return_value={})
     monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", oauth)
     invoke = AsyncMock(return_value="ok")

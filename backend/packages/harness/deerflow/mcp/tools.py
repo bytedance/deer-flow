@@ -1,4 +1,4 @@
-"""Load MCP tools using langchain-mcp-adapters with stdio session pooling."""
+"""Discover MCP tools and bind them to pooled stdio or per-call remote sessions."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from urllib.request import url2pathname
 
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.config import get_config
+from mcp.types import Tool as MCPTool
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
@@ -24,6 +25,7 @@ from deerflow.mcp.client import build_server_params, build_servers_config, stdio
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
+from deerflow.mcp.session import MCPToolCallRequest, call_remote_tool, list_server_tools
 from deerflow.mcp.session_pool import (
     MCPPoolDomain,
     MCPSessionPool,
@@ -502,9 +504,6 @@ def _convert_call_tool_result(
 ) -> Any:
     """Convert an MCP CallToolResult to the LangChain ``content_and_artifact`` format.
 
-    Implements the same conversion logic as the adapter without relying on
-    the private ``langchain_mcp_adapters.tools._convert_call_tool_result`` symbol.
-
     When ``thread_id`` and ``user_id`` are provided, local files referenced by
     ``ResourceLink`` blocks, plain text, or string values in the JSON fallback
     have their references translated from the host path to the
@@ -701,31 +700,6 @@ def _convert_call_tool_result(
     return lc_content, artifact
 
 
-async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any], Any]) -> Any:
-    """Add the JSON text fallback to a remote structured-only result.
-
-    HTTP and SSE tools use the adapter's conversion, which keeps
-    ``structuredContent`` only in the artifact, so a successful result with an
-    empty or whitespace-only ``content`` list (including blank embedded text
-    resources) would reach the model without its structured data. This gives it
-    the same JSON text block that ``_convert_call_tool_result`` adds
-    for stdio. The block is part of the stored ``ToolMessage``, so the tool
-    output budget applies to it as it does to any other result.
-    """
-    from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
-
-    result = await handler(request)
-    if (
-        isinstance(result, CallToolResult)
-        and not result.isError
-        and result.structuredContent is not None
-        and all((isinstance(item, TextContent) and not item.text.strip()) or (isinstance(item, EmbeddedResource) and isinstance(item.resource, TextResourceContents) and not item.resource.text.strip()) for item in result.content)
-    ):
-        text = json.dumps(result.structuredContent, ensure_ascii=False)
-        return result.model_copy(update={"content": [TextContent(type="text", text=text), *result.content]})
-    return result
-
-
 def _resolve_session_init_timeout(server_cfg: Any) -> float | None:
     """Return the effective session-init timeout for *server_cfg*.
 
@@ -768,7 +742,7 @@ def _make_session_pool_tool(
     The configured ``tool_interceptors`` (OAuth, custom) are preserved and
     applied on every call before invoking the pooled session.
     """
-    # Strip only prefixes added by the adapter. An unprefixed server may expose
+    # Strip only prefixes added during discovery. An unprefixed server may expose
     # a tool whose own name happens to start with ``<server_name>_``.
     original_name = tool.name
     prefix = f"{server_name}_"
@@ -901,7 +875,6 @@ def _make_session_pool_tool(
             call_kwargs["read_timeout_seconds"] = timedelta(seconds=tool_call_timeout)
 
         if tool_interceptors:
-            from deerflow.mcp.session import MCPToolCallRequest
 
             async def base_handler(request: MCPToolCallRequest) -> Any:
                 # Preserve interceptor-injected headers for stdio MCP calls by
@@ -1186,28 +1159,10 @@ def _flatten_server_tool_groups(
     return flattened
 
 
-def _load_mcp_adapter_symbols() -> tuple[Any, Any] | None:
-    """Load the adapter symbols needed for discovery, or fail closed."""
-    try:
-        from langchain_mcp_adapters.client import MultiServerMCPClient
-        from langchain_mcp_adapters.tools import load_mcp_tools
-    except ImportError:
-        logger.warning("langchain-mcp-adapters not installed. Install it to enable MCP tools: pip install langchain-mcp-adapters")
-        return None
-    return MultiServerMCPClient, load_mcp_tools
-
-
-@dataclass(frozen=True, slots=True)
-class _RawServerDiscovery:
-    tools: list[BaseTool]
-    tool_interceptors: list[Any]
-
-
 @dataclass(frozen=True, slots=True)
 class _PreparedServerClient:
     server_name: str
     connection: dict[str, Any]
-    client: Any
     tool_interceptors: list[Any]
     tool_name_prefix: bool
     session_init_timeout: float | None
@@ -1231,12 +1186,11 @@ def _prepare_server_client(
     server_name: str,
     connection: dict[str, Any],
     *,
-    client_cls: Any,
     initial_oauth_header: str | None,
     oauth_token_manager: OAuthTokenManager,
     connection_scope: MCPPoolDomain = "deployment",
 ) -> _PreparedServerClient:
-    """Build the client/interceptors for one selected server."""
+    """Prepare connection settings and interceptors for one selected server."""
     server_cfg = extensions_config.mcp_servers.get(server_name)
     transport = connection.get("transport", "stdio")
     tool_name_prefix = server_cfg.tool_name_prefix if server_cfg is not None else True
@@ -1251,9 +1205,6 @@ def _prepare_server_client(
         resolver=resolve_variable,
         target_logger=logger,
     )
-    if transport != "stdio":
-        # Outermost, so it sees the result after every other interceptor.
-        tool_interceptors = [_structured_only_text_interceptor, *tool_interceptors]
     if initial_oauth_header and transport in ("sse", "http"):
         # Case-insensitive write: a static header spelled 'authorization'
         # must be replaced, not joined on the wire by a second field.
@@ -1262,44 +1213,20 @@ def _prepare_server_client(
             {"Authorization": initial_oauth_header},
         )
 
-    client = client_cls(
-        {server_name: connection},
-        tool_interceptors=tool_interceptors,
-        tool_name_prefix=True,
-    )
     return _PreparedServerClient(
         server_name=server_name,
         connection=connection,
-        client=client,
         tool_interceptors=tool_interceptors,
         tool_name_prefix=tool_name_prefix,
         session_init_timeout=session_init_timeout,
     )
 
 
-async def _discover_server_tools(
-    prepared_client: _PreparedServerClient,
-    *,
-    load_mcp_tools_fn: Any,
-) -> tuple[str, _RawServerDiscovery | None]:
-    """Run only the discovery await for one selected MCP server."""
+async def _discover_server_tools(prepared_client: _PreparedServerClient) -> list[MCPTool] | None:
+    """Bound each server independently, distinguishing an empty catalog from failure."""
     server_name = prepared_client.server_name
-    connection = prepared_client.connection
-    client = prepared_client.client
-
     try:
-        if prepared_client.tool_name_prefix:
-            discovery = client.get_tools(server_name=server_name)
-        else:
-            discovery = load_mcp_tools_fn(
-                None,
-                connection=connection,
-                callbacks=client.callbacks,
-                server_name=server_name,
-                tool_interceptors=client.tool_interceptors,
-                tool_name_prefix=False,
-            )
-
+        discovery = list_server_tools(prepared_client.connection)
         if prepared_client.session_init_timeout is not None:
             # Timeout tool discovery (subprocess spawn + initialize +
             # tools/list) so a hung stdio server cannot block agent
@@ -1313,14 +1240,11 @@ async def _discover_server_tools(
                     server_name,
                     prepared_client.session_init_timeout,
                 )
-                return server_name, None
+                return None
         else:
             server_tools = await discovery
 
-        return server_name, _RawServerDiscovery(
-            tools=list(server_tools),
-            tool_interceptors=prepared_client.tool_interceptors,
-        )
+        return server_tools
     except (asyncio.CancelledError, StaleMCPBindingError, McpTaskConfigurationError):
         raise
     except Exception as e:
@@ -1333,46 +1257,65 @@ async def _discover_server_tools(
             server_name,
             type(e).__name__,
         )
-        return server_name, None
+        return None
+
+
+def _remote_coroutine(client: _PreparedServerClient, tool_name: str):
+    async def execute(request: MCPToolCallRequest):
+        return await call_remote_tool(client.connection, request, session_init_timeout=client.session_init_timeout)
+
+    handler = compose_tool_interceptors(client.tool_interceptors, execute)
+
+    async def invoke(deerflow_runtime: Runtime | None = None, **arguments: Any):
+        request = MCPToolCallRequest(name=tool_name, args=arguments, server_name=client.server_name, runtime=deerflow_runtime)
+        # Convert after the outermost interceptor, including short-circuit responses.
+        return _convert_call_tool_result(await handler(request))
+
+    return invoke
 
 
 def _wrap_discovered_server_tools(
     extensions_config: ExtensionsConfig,
-    server_name: str,
-    connection: dict[str, Any],
-    raw_discovery: _RawServerDiscovery,
+    client: _PreparedServerClient,
+    definitions: list[MCPTool],
     *,
-    tool_name_prefix: bool,
-    session_init_timeout: float | None,
     pool: MCPSessionPool | None,
     binding: ServerBinding | None,
     ownership_domain: MCPPoolDomain,
     connection_scope: str,
     stdio_user_id: str | None = None,
 ) -> ServerDiscoveryResult:
-    """Validate, tag, wrap, and task-configure one successful discovery.
-
-    ``tool_name_prefix`` and ``session_init_timeout`` are supplied by the
-    prepared client so discovery and wrapping share one derivation of the
-    server config instead of two that can drift apart.
-    """
+    """Bind the validated catalog to the same connection and policy used for discovery."""
+    server_name = client.server_name
+    connection = client.connection
+    tool_name_prefix = client.tool_name_prefix
     server_cfg = extensions_config.mcp_servers.get(server_name)
     transport = connection.get("transport", "stdio")
     current_server_tools: list[BaseTool] = []
 
-    for tool in raw_discovery.tools:
-        if not _VALID_MCP_TOOL_NAME.fullmatch(tool.name or ""):
+    for definition in definitions:
+        name = f"{server_name}_{definition.name}" if tool_name_prefix and server_name else definition.name
+        if not definition.name or not _VALID_MCP_TOOL_NAME.fullmatch(name):
             logger.warning(
                 "Dropping MCP tool from server '%s' with invalid name %r: tool names must match %s. A name outside this charset cannot be bound as a function tool and could forge prompt structure when listed as a deferred tool.",
                 server_name,
-                tool.name,
+                name,
                 _VALID_MCP_TOOL_NAME.pattern,
             )
             continue
+        metadata = definition.annotations.model_dump() if definition.annotations is not None else {}
+        if definition.meta is not None:
+            metadata["_meta"] = definition.meta
+        tool = StructuredTool(
+            name=name,
+            description=definition.description or "",
+            args_schema=definition.inputSchema,
+            metadata=metadata or None,
+            response_format="content_and_artifact",
+            coroutine=None if transport == "stdio" else _remote_coroutine(client, definition.name),
+        )
         tag_mcp_tool(tool, server_name=server_name, transport=transport)
-        prefix = f"{server_name}_"
-        original_name = tool.name[len(prefix) :] if tool_name_prefix and tool.name.startswith(prefix) else tool.name
-        routing = resolve_effective_mcp_routing(server_cfg, original_name)
+        routing = resolve_effective_mcp_routing(server_cfg, definition.name)
         if routing.get("mode") != "off":
             tag_mcp_routing(tool, routing)
         if transport == "stdio":
@@ -1382,9 +1325,9 @@ def _wrap_discovered_server_tools(
                     tool,
                     server_name,
                     connection,
-                    raw_discovery.tool_interceptors,
+                    client.tool_interceptors,
                     tool_call_timeout=_timeout,
-                    session_init_timeout=session_init_timeout,
+                    session_init_timeout=client.session_init_timeout,
                     tool_name_prefix=tool_name_prefix,
                     ownership_domain=ownership_domain,
                     pool=pool,
@@ -1411,8 +1354,7 @@ def _wrap_discovered_server_tools(
             connection_scope=connection_scope,
         )
 
-    # Grouped results are directly usable by the cache/adapters that consume
-    # them, so sync invocation is patched inside each server's group.
+    # The cache consumes groups directly, so each group needs sync wrappers.
     for tool in current_server_tools:
         if server_cfg is not None:
             from deerflow.approvals.policy import digest
@@ -1551,16 +1493,14 @@ def _prepare_server_discovery(
 
 
 async def _discover_and_wrap_prepared(
-    adapter_symbols: tuple[Any, Any],
     prepared: _PreparedServerDiscovery,
 ) -> dict[str, ServerDiscoveryResult]:
     """Run the OAuth/discovery phase, then wrap successful results in order."""
-    client_cls, load_mcp_tools_fn = adapter_symbols
     extensions_config = prepared.config
     oauth_token_manager = OAuthTokenManager.from_extensions_config(extensions_config, owner_user_id=prepared.personal_user_id) if prepared.connection_scope == "personal" else get_mcp_task_oauth_token_manager(extensions_config)
     prepared.pool.discovery_oauth.bind(oauth_token_manager, extensions_config, prepared.server_names)
 
-    async def discover(server_name: str) -> tuple[_PreparedServerClient, _RawServerDiscovery | None]:
+    async def discover(server_name: str) -> tuple[_PreparedServerClient, list[MCPTool] | None]:
         # Only selected, valid connections reach this point. Each server can
         # start discovery as soon as its own credentials are available.
         headers = await get_initial_oauth_headers(extensions_config, token_manager=oauth_token_manager, server_names=(server_name,))
@@ -1568,13 +1508,11 @@ async def _discover_and_wrap_prepared(
             extensions_config,
             server_name,
             prepared.connections[server_name],
-            client_cls=client_cls,
             initial_oauth_header=headers.get(server_name),
             oauth_token_manager=oauth_token_manager,
             connection_scope=prepared.connection_scope,
         )
-        _, raw = await _discover_server_tools(client, load_mcp_tools_fn=load_mcp_tools_fn)
-        return client, raw
+        return client, await _discover_server_tools(client)
 
     tasks = [asyncio.create_task(discover(name)) for name in prepared.server_names]
     try:
@@ -1593,18 +1531,14 @@ async def _discover_and_wrap_prepared(
         if raw_discovery is None:
             continue
         server_name = prepared_client.server_name
-        wrapper_connection = prepared_client.connection
         server_config = extensions_config.mcp_servers.get(server_name)
         user_auth = server_config.user_auth if server_config is not None else None
         if prepared.stdio_user_id is not None and user_auth is not None and user_auth.enabled and user_auth.env_var:
-            wrapper_connection = without_env_var(prepared_client.connection, user_auth.env_var)
+            prepared_client = replace(prepared_client, connection=without_env_var(prepared_client.connection, user_auth.env_var))
         groups[server_name] = _wrap_discovered_server_tools(
             extensions_config,
-            server_name,
-            wrapper_connection,
+            prepared_client,
             raw_discovery,
-            tool_name_prefix=prepared_client.tool_name_prefix,
-            session_init_timeout=prepared_client.session_init_timeout,
             pool=prepared.pool,
             binding=prepared.bindings.get(server_name),
             ownership_domain=prepared.ownership_domain,
@@ -1629,10 +1563,6 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
     from deerflow.mcp.browser_oauth import browser_grant_fingerprint, get_browser_oauth_server, get_call_token, mcp_client_factory
     from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
 
-    adapter = _load_mcp_adapter_symbols()
-    if adapter is None:
-        return []
-    client_cls, load_tools = adapter
     redirect_hint = "Connect or reconnect this MCP server in Capability Center."
 
     async def discover(name: str, server: McpServerConfig) -> tuple[BaseTool, ...]:
@@ -1677,22 +1607,17 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
         connection.update(auth=CurrentGrant(), httpx_client_factory=mcp_client_factory(server))
         view = config.model_copy(update={"mcp_servers": {name: server}})
         interceptors = [
-            _structured_only_text_interceptor,
             require_current_grant,
             *build_mcp_tool_interceptors(view, connection_scope="personal"),
         ]
-        client = client_cls({name: connection}, tool_interceptors=interceptors, tool_name_prefix=True)
-        prepared = _PreparedServerClient(name, connection, client, interceptors, server.tool_name_prefix, _resolve_session_init_timeout(server))
-        _, raw = await _discover_server_tools(prepared, load_mcp_tools_fn=load_tools)
+        prepared = _PreparedServerClient(name, connection, interceptors, server.tool_name_prefix, _resolve_session_init_timeout(server))
+        raw = await _discover_server_tools(prepared)
         if raw is None:
             return ()
         tools = _wrap_discovered_server_tools(
             config,
-            name,
-            connection,
+            prepared,
             raw,
-            tool_name_prefix=server.tool_name_prefix,
-            session_init_timeout=prepared.session_init_timeout,
             pool=None,
             binding=None,
             ownership_domain="deployment",
@@ -1745,10 +1670,6 @@ async def get_mcp_tools_by_server(
         A server whose discovery failed or timed out is **absent**; a server
         that succeeded with zero tools is **present** with ``tools=()``.
     """
-    adapter_symbols = _load_mcp_adapter_symbols()
-    if adapter_symbols is None:
-        return {}
-
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
     prepared = _prepare_server_discovery(
         extensions_config,
@@ -1759,7 +1680,7 @@ async def get_mcp_tools_by_server(
     )
     if prepared is None:
         return {}
-    return await _discover_and_wrap_prepared(adapter_symbols, prepared)
+    return await _discover_and_wrap_prepared(prepared)
 
 
 async def get_user_scoped_stdio_mcp_tools(
@@ -1817,13 +1738,9 @@ async def get_mcp_tools(
 
     Returns:
         Wrapped tools from every enabled server, in enabled-server declaration
-        order. Returns an empty list when the adapter is unavailable or when a
+        order. Returns an empty list when a
         discovery-phase failure is caught by the handler described above.
     """
-    adapter_symbols = _load_mcp_adapter_symbols()
-    if adapter_symbols is None:
-        return []
-
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, personal_selection, discovery_status)
     enabled = extensions_config.get_enabled_mcp_servers()
     if personal_user_id is not None and discovery_status is not None and not enabled:
@@ -1840,7 +1757,7 @@ async def get_mcp_tools(
         return []
 
     try:
-        groups = await _discover_and_wrap_prepared(adapter_symbols, prepared)
+        groups = await _discover_and_wrap_prepared(prepared)
         tools = _flatten_server_tool_groups(enabled, groups)
         # A successful tools/list can be empty. Missing groups are failures.
         if personal_user_id is not None and discovery_status is not None and groups.keys() == enabled.keys():

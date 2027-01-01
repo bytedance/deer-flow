@@ -1,4 +1,4 @@
-"""MCP client using langchain-mcp-adapters."""
+"""Build MCP SDK connection settings from the enabled server configuration."""
 
 import hashlib
 import json
@@ -30,14 +30,14 @@ def stdio_binding_fingerprint(connection: dict[str, Any], env_var: str | None = 
 
 
 def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:
-    """Build server parameters for MultiServerMCPClient.
+    """Build session parameters for one server.
 
     Args:
         server_name: Name of the MCP server.
         config: Configuration for the MCP server.
 
     Returns:
-        Dictionary of server parameters for langchain-mcp-adapters.
+        Connection parameters accepted by create_session.
     """
     transport_type = config.type or "stdio"
     params: dict[str, Any] = {"transport": transport_type}
@@ -81,7 +81,7 @@ def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, 
 
 
 def build_servers_config(extensions_config: ExtensionsConfig) -> dict[str, dict[str, Any]]:
-    """Build servers configuration for MultiServerMCPClient.
+    """Build connections for discoverable MCP servers.
 
     Args:
         extensions_config: Extensions configuration containing all MCP servers.

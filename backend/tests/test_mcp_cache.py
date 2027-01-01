@@ -631,15 +631,9 @@ def test_superseded_initializer_cannot_seed_replacement_pool(cache_globals, monk
 
     real_get_mcp_tools_by_server = tools_module.get_mcp_tools_by_server
 
-    class FakeClient:
-        def __init__(self, connections, **kwargs) -> None:
-            self.connections = connections
-            self.callbacks = kwargs.get("callbacks") or []
-            self.tool_interceptors = kwargs.get("tool_interceptors") or []
-            self.tool_name_prefix = kwargs.get("tool_name_prefix", True)
+    from support.mcp_cache import patch_mcp_transports
 
-        async def get_tools(self, *, server_name=None):
-            return []
+    patch_mcp_transports(monkeypatch, [])
 
     async def _scenario() -> None:
         session_pool_module.reset_session_pool()
@@ -658,7 +652,6 @@ def test_superseded_initializer_cannot_seed_replacement_pool(cache_globals, monk
         monkeypatch.setattr(tools_module, "get_mcp_tools_by_server", _gated_get_mcp_tools)
         monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", AsyncMock(return_value={}))
         monkeypatch.setattr("deerflow.mcp.tools.build_mcp_tool_interceptors", lambda *a, **k: [])
-        monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
 
         stale = asyncio.create_task(cache_module.initialize_mcp_tools())
         await asyncio.wait_for(entered.wait(), 10)
@@ -1576,7 +1569,7 @@ class TestLazyInitializationFailure:
 
 def test_failed_task_server_discovery_publishes_healthy_tools_once(cache_globals, monkeypatch, tmp_path):
     """An unreachable task-enabled server must not leave the cache uninitialized."""
-    from langchain_core.tools import StructuredTool
+    from support.mcp_cache import patch_mcp_transports
 
     cfg = tmp_path / "extensions_config.json"
     toolset = {"name": "reports", "submit_tool": "submit_report", "status_tool": "get_report_status", "cancel_tool": "cancel_report"}
@@ -1590,18 +1583,14 @@ def test_failed_task_server_discovery_publishes_healthy_tools_once(cache_globals
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
     discovered: list[str] = []
 
-    class FakeClient:
-        def __init__(self, connections, *, callbacks=None, tool_interceptors=None, tool_name_prefix=False):
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
+    def catalog(url):
+        name = {"http://healthy.invalid/mcp": "healthy", "http://reports.invalid/mcp": "reports"}[url]
+        discovered.append(name)
+        if name == "reports":
+            raise ConnectionError("reports is down")
+        return ["search"]
 
-        async def get_tools(self, *, server_name=None):
-            discovered.append(server_name)
-            if server_name == "reports":
-                raise ConnectionError("reports is down")
-            return [StructuredTool.from_function(lambda: "ok", name="healthy_search", description="search")]
-
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient)
+    patch_mcp_transports(monkeypatch, catalog)
 
     first = cache_module.get_cached_mcp_tools()
     second = cache_module.get_cached_mcp_tools()

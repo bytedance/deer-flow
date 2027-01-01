@@ -697,26 +697,18 @@ def test_wrap_tool_call_uses_fallback_tool_call_id_when_missing():
     assert result.status == "error"
 
 
-def _adapter_image_error(payload: str) -> ToolException:
-    """The ToolException langchain-mcp-adapters raises for an image-only error.
+def _inline_image_error(payload: str) -> ToolException:
+    """An interceptor can raise a tool error containing a serialized image block."""
+    from langchain_core.messages.content import create_image_block
 
-    The ``sse``/``http`` path keeps the adapter's conversion, which falls back
-    to ``str(content)`` when an error result has no text block; that string
-    embeds the inline base64 payload.
-    """
-    from langchain_mcp_adapters.tools import _convert_call_tool_result
-    from mcp.types import CallToolResult, ImageContent
-
-    with pytest.raises(ToolException) as excinfo:
-        _convert_call_tool_result(CallToolResult(content=[ImageContent(type="image", data=payload, mimeType="image/png")], isError=True))
-    return excinfo.value
+    return ToolException(str([create_image_block(base64=payload, mime_type="image/png")]))
 
 
 def test_error_message_redacts_inline_base64_before_truncation():
     """A ~100 KB image-only MCP error becomes a short message without the payload."""
     payload = base64.b64encode(b"deerflow-inline-payload-" + bytes(range(256)) * 400).decode("ascii")
     assert len(payload) > 100_000
-    exc = _adapter_image_error(payload)
+    exc = _inline_image_error(payload)
     middleware = ToolErrorHandlingMiddleware()
     req = _request(name="mcp_tool", tool_call_id="tc-img")
 

@@ -5,7 +5,6 @@ import json
 
 import pytest
 from langchain_core.tools import ToolException
-from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from langgraph.runtime import Runtime
 from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
@@ -14,6 +13,7 @@ from deerflow.config.app_config import get_app_config, reset_app_config
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, McpUserScopedAuthConfig, reset_extensions_config
 from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, build_agent_auth_interceptor, capture_agent_authority, validate_task_agent_reference
 from deerflow.mcp.client import build_server_params, without_env_var
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
 from deerflow.utils.assembly_io import run_assembly
 

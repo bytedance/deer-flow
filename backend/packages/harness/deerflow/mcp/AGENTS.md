@@ -1,8 +1,8 @@
 # MCP (`deerflow/mcp/`)
 
-DeerFlow exposes MCP tools through `langchain-mcp-adapters`. This package owns
-stdio sessions, personal server configs, OAuth, per-user credentials and durable
-tasks in `mcp/tasks/`.
+DeerFlow discovers tools through the MCP SDK and exposes them as StructuredTool
+instances. This package owns stdio sessions, personal server configs, OAuth,
+per-user credentials and durable tasks in `mcp/tasks/`.
 See the [MCP guide](../../../../docs/MCP_SERVER.md) and
 [task control leases](../../../../docs/mcp-control-leases.md).
 
@@ -42,7 +42,7 @@ make test-blocking-io
   through `apply_header_overrides`. A second key that differs only in case would
   send two `Authorization` headers.
 - **Read the run context from `request.runtime`** in an interceptor. Context
-  variables are not reliable there, because the adapter may call from another
+  variables are not reliable there, because a tool may run in another
   task.
 - **Credential sources** include deployment OAuth, agent grants, per-user
   `user_auth`, and per-request `headers_from_context`. A missing
@@ -68,12 +68,9 @@ make test-blocking-io
 ## Results
 
 - **Never put base64 payloads in text.** Unsupported content (inline audio) raises
-  a recoverable tool error, and the stdio conversion reports an error result with
-  no text block by content shape, never the payload. sse/http tools keep
-  `langchain-mcp-adapters`' conversion, which still stringifies that fallback;
-  `ToolErrorHandlingMiddleware` redacts inline `base64` fields and `data:`
-  payloads from tool error messages before truncation, so neither the
-  model-visible message nor the checkpoint carries the bytes.
+  a recoverable tool error. All transports describe non-text errors by block
+  type and MIME type. ToolErrorHandlingMiddleware also redacts inline payloads
+  in exceptions from custom interceptors before truncating the message.
 - **`ResourceLink` items do not become URL-sourced `file` blocks.** Chat
   Completions serialization rejects them, and a checkpointed block would break
   every later turn of the thread.

@@ -869,11 +869,11 @@ async def test_cancelled_discovery_retries_with_one_refresh(discovery_cache, mon
                 return httpx.Response(401)
         return response
 
-    async def after_discovery(*args, **kwargs):
-        name, raw = await _discover_server_tools(*args, **kwargs)
-        if name == "reports" and raw is not None and not cancelled.is_set():
+    async def after_discovery(client):
+        raw = await _discover_server_tools(client)
+        if client.server_name == "reports" and raw is not None and not cancelled.is_set():
             discovery.cancel()
-        return name, raw
+        return raw
 
     if phase == "listed":
         monkeypatch.setattr("deerflow.mcp.tools._discover_server_tools", after_discovery)
@@ -964,8 +964,7 @@ def _http(name: str, url: str | None = None) -> dict:
 )
 async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery_cache, monkeypatch, before, after, fail_once):
     """A global change between reconciliation and the claim must reach every tool."""
-    from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
-    from mcp.types import CallToolResult, TextContent, Tool
+    from support.mcp_cache import patch_mcp_transports
 
     cfg = discovery_cache
     servers = {"A": _http("A"), "B": _http("B")}
@@ -974,27 +973,14 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
     invoked: list[tuple[str, str]] = []
     fail_discovery = False
 
-    class OfflineSession:
-        async def call_tool(self, name, arguments, **kwargs):
-            return CallToolResult(content=[TextContent(type="text", text="ok")])
-
-    class OfflineClient:
-        def __init__(self, connections, *, tool_interceptors, **kwargs):
-            self.tool_interceptors = tool_interceptors
-
-        async def get_tools(self, *, server_name):
-            discovered.append(server_name)
+    def catalog(url):
+        if not invoking:
+            discovered.append("A" if url.startswith("https://a.test/") else "B")
             if fail_discovery:
                 raise RuntimeError("offline discovery failure")
-            return [
-                convert_mcp_tool_to_langchain_tool(
-                    OfflineSession(),
-                    Tool(name="probe", inputSchema={"type": "object", "properties": {}}),
-                    server_name=server_name,
-                    tool_interceptors=self.tool_interceptors,
-                    tool_name_prefix=True,
-                )
-            ]
+        return ["probe"]
+
+    invoking = False
 
     def resolve_builder(path):
         async def interceptor(request, handler):
@@ -1003,7 +989,7 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
 
         return lambda: interceptor
 
-    monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", OfflineClient)
+    patch_mcp_transports(monkeypatch, catalog)
     monkeypatch.setattr("deerflow.mcp.tools.resolve_variable", resolve_builder)
     initial_tools = await cache_module.initialize_mcp_tools()
     initial_b = next(tool for tool in initial_tools if tool.name == "B_probe")
@@ -1032,6 +1018,7 @@ async def test_claim_time_interceptor_change_rewraps_unchanged_servers(discovery
         fail_discovery = False
 
     updated_tools = await cache_module.initialize_mcp_tools()
+    invoking = True
     for tool in updated_tools:
         await tool.ainvoke({})
     assert invoked == [(name, path) for name in ("A", "B") for path in after]
@@ -1106,7 +1093,7 @@ async def test_import_failure_after_claim_releases_generation(discovery_cache, m
 
     def failing_import(name, *args, **kwargs):
         if name == "deerflow.mcp.tools":
-            raise ImportError("simulated missing adapter module")
+            raise ImportError("simulated missing tools module")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", failing_import)

@@ -311,8 +311,8 @@ extensions_config.json:
                                    │
                                    ▼
                       ┌─────────────────────────┐
-                      │  MultiServerMCPClient   │
-                      │  (langchain-mcp-adapters)│
+                      │  deerflow.mcp.tools     │
+                      │  deerflow.mcp.session   │
                       └────────────┬────────────┘
                                    │
               ┌────────────────────┼────────────────────┐
@@ -323,6 +323,13 @@ extensions_config.json:
        │ transport │        │ transport │        │ transport │
        └───────────┘        └───────────┘        └───────────┘
 ```
+
+Discovery initializes an MCP SDK session per server and follows every
+`tools/list` cursor before publishing the catalog. A `StructuredTool` keeps
+the advertised input schema, annotations and `_meta`. Its bound name may carry
+a server prefix. Calls use the original name, with a pooled session for stdio
+and a fresh session for HTTP or SSE. All transports share interceptor order
+and result conversion.
 
 ### Skills System
 

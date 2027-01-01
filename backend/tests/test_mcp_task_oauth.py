@@ -51,7 +51,7 @@ class _Clock:
 
 
 class _RotatingServer:
-    """Replace only HTTP transport; run real MCP client/adapters and OAuth code."""
+    """Replace only HTTP transport; run real MCP sessions and OAuth code."""
 
     def __init__(self):
         self.refresh_token = "refresh-0"

@@ -186,7 +186,7 @@ class McpTaskToolsetConfig(BaseModel):
     """One ordinary submit/status/cancel contract exposed by an MCP server.
 
     Tool names are the exact raw names advertised by that server. The
-    presentation prefix added by ``langchain-mcp-adapters`` is deliberately not
+    presentation prefix added during discovery is deliberately not
     part of this durable binding.
     """
 
@@ -405,7 +405,7 @@ class McpServerConfig(BaseModel):
         allow_inf_nan=False,
         description=(
             "Timeout in seconds for MCP server bring-up: tool discovery (subprocess spawn + initialize + tools/list) "
-            "and persistent stdio session initialization, plus ephemeral HTTP/SSE durable-task session "
+            "and persistent stdio session initialization, plus per-call HTTP/SSE session "
             "initialization. Defaults to DEFAULT_MCP_SESSION_INIT_TIMEOUT so a hung server cannot block agent "
             "construction or the task poller indefinitely. None means no timeout."
         ),

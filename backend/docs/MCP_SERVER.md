@@ -445,13 +445,12 @@ cannot finish transport cleanup on a loop that has already closed.
 
 ## Server Timeouts
 
-Two independent settings bound stdio MCP servers and durable HTTP/SSE task
-calls. `session_init_timeout` covers server bring-up — tool discovery
-(subprocess spawn + `initialize` + `tools/list`) and persistent-session
-initialization — plus ephemeral HTTP/SSE task-session connection setup and
-initialization under a single deadline. This includes waiting for an SSE
-`endpoint` event. Once initialization succeeds, this deadline is disabled;
-the tool call uses its independent `tool_call_timeout`.
+`session_init_timeout` bounds discovery on each server, including connection
+setup, `initialize` and every page of `tools/list`. It also bounds connection
+setup and initialization when opening a pooled stdio or per-call HTTP/SSE
+session, including the wait for an SSE `endpoint` event. Once initialization
+succeeds, stdio and durable task calls use their independent `tool_call_timeout`.
+Ordinary HTTP/SSE calls use transport-level timeouts.
 The initialization timeout defaults to 60s so a hung server (e.g. `npx` blocked
 on a package download, or a server that never answers `initialize`) cannot block agent construction or
 the task poller indefinitely. Set it to `null` to disable:
@@ -1084,7 +1083,7 @@ Declare interceptors in `extensions_config.json` using the `mcpInterceptors` fie
 }
 ```
 
-Each entry is a Python import path in `module:variable` format (resolved via `resolve_variable`). The variable must be a **no-arg builder function** that returns an async interceptor compatible with `MultiServerMCPClient`’s `tool_interceptors` interface, or `None` to skip.
+Each entry is a Python import path in `module:variable` format (resolved via `resolve_variable`). The variable must be a **no-arg builder function** that returns an async `interceptor(request, handler)`, or `None` to skip. Import `MCPToolCallRequest` from `deerflow.mcp.session` for type annotations and runtime validation. Use `request.override(name=..., args=..., headers=...)` to pass a modified request to the next handler.
 
 **Lifecycle.** Builders run once per enabled MCP server, not once per discovery.
 Tool discovery is server-scoped, so every server gets its own interceptor instance built
@@ -1101,11 +1100,12 @@ needs logic (signing, exchanging the secret for another token, routing on the
 tool name):
 
 ```python
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.runtime.secret_context import extract_request_secrets
 
 
 def build_auth_interceptor():
-    async def interceptor(request, handler):
+    async def interceptor(request: MCPToolCallRequest, handler):
         runtime = getattr(request, "runtime", None)
         secrets = extract_request_secrets(getattr(runtime, "context", None))
         token = secrets.get("MCP_AUTH_TOKEN")
@@ -1121,10 +1121,9 @@ def build_auth_interceptor():
 Read the run context from `request.runtime`, not from
 `langgraph.config.get_config()`. The context is carried on the LangGraph
 runtime, not on the `RunnableConfig` propagated to child runnables, so
-`get_config().get("context")` is `None` inside a tool call. LangGraph's tool
-node injects the runtime into any tool parameter named `runtime`, which is how
-both the pooled stdio wrapper and `langchain-mcp-adapters`' HTTP/SSE tool
-receive it. When the call originates outside a tool node, fall back to
+`get_config().get("context")` is `None` inside a tool call. LangGraph injects the typed
+`deerflow_runtime` parameter for stdio, HTTP and SSE. A server-defined
+`runtime` argument stays in `request.args`. When the call originates outside a tool node, fall back to
 `langgraph.runtime.get_runtime()` (see
 `deerflow/mcp/context_headers.py::_current_runtime`). Durable status and cancel
 calls run outside the polling graph. Both runtime sources are absent there,

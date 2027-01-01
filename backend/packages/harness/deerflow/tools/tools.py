@@ -411,7 +411,7 @@ def get_available_tools(
         except ImportError:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False
-            logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
+            logger.warning("Could not import MCP support. Check the harness installation and MCP SDK dependencies.")
         except Exception:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False

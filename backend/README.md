@@ -595,7 +595,7 @@ reachability.
 - **LangGraph** (1.0.6+) - Agent framework and multi-agent orchestration
 - **LangChain** (1.2.3+) - LLM abstractions and tool system
 - **FastAPI** (0.115.0+) - Gateway REST API
-- **langchain-mcp-adapters** - Model Context Protocol support
+- **mcp** - Python SDK for the Model Context Protocol
 - **agent-sandbox** - Sandboxed code execution
 - **markitdown** - Multi-format document conversion
 - **tavily-python** / **firecrawl-py** - Web search and scraping

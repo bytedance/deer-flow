@@ -466,7 +466,7 @@ make test-live
 - **LangGraph**（1.0.6+）——智能体框架和多智能体编排
 - **LangChain**（1.2.3+）——LLM 抽象和工具系统
 - **FastAPI**（0.115.0+）——Gateway REST API
-- **langchain-mcp-adapters**——Model Context Protocol 支持
+- **mcp**——模型上下文协议（MCP）Python SDK
 - **agent-sandbox**——沙箱化代码执行
 - **markitdown**——多格式文档转换
 - **tavily-python** / **firecrawl-py**——网页搜索和抓取

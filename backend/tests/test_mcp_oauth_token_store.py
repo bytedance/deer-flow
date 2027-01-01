@@ -26,7 +26,6 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
-from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -44,6 +43,7 @@ from deerflow.mcp.oauth_store import (
     oauth_token_request_fingerprint,
     set_mcp_oauth_token_store,
 )
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.tools import get_mcp_tools_by_server
 from deerflow.persistence.base import Base
 from deerflow.persistence.mcp_oauth_tokens import McpOAuthAttemptRow, McpOAuthTokenRow, SqlMcpOAuthTokenRepository

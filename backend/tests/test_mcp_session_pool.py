@@ -14,6 +14,7 @@ import anyio
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
+from support.mcp_cache import patch_mcp_transports
 
 from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.session_pool import (
@@ -1101,7 +1102,7 @@ async def test_late_disconnect_from_old_session_does_not_evict_replacement(tmp_p
 @pytest.mark.asyncio
 async def test_session_pool_tool_wrapping():
     """The wrapper tool delegates to a pool-managed session."""
-    # Build a dummy StructuredTool (as returned by langchain-mcp-adapters).
+    # Build a dummy StructuredTool.
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel, Field
 
@@ -1479,11 +1480,10 @@ async def test_session_pool_tool_forwards_interceptor_headers():
 
 
 @pytest.mark.asyncio
-async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor(monkeypatch):
-    """Runtime-validated external interceptors annotated with the adapter request type work on pooled stdio tools."""
+async def test_session_pool_tool_supports_pydantic_validated_interceptor(monkeypatch):
+    """Runtime-validated external interceptors annotated with the native request type work on pooled stdio tools."""
     import pydantic
     from langchain_core.tools import StructuredTool
-    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
     from mcp.server import Server
     from pydantic import BaseModel, Field
     from support.mcp_cache import memory_transport, patch_stdio_transport
@@ -1520,7 +1520,7 @@ async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor
     patch_stdio_transport(monkeypatch, lambda _params, **_kwargs: memory_transport(server))
 
     @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
-    async def validated_interceptor(request: AdapterMCPToolCallRequest, handler):
+    async def validated_interceptor(request: MCPToolCallRequest, handler):
         return await handler(request.override(headers={"X-Validated-Pool": "yes"}))
 
     pool = MCPSessionPool()
@@ -1845,201 +1845,76 @@ def test_session_pool_tool_sync_wrapper_path_is_safe():
 
 
 @pytest.mark.asyncio
-async def test_http_transport_tools_not_pooled():
-    """HTTP/SSE transport tools should NOT be wrapped with the session pool."""
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
+async def test_http_transport_tools_not_pooled(monkeypatch, tmp_path):
     from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+    from deerflow.config.paths import Paths
     from deerflow.mcp.tools import get_mcp_tools
 
-    class Args(BaseModel):
-        query: str = Field(..., description="query")
-
-    http_tool = StructuredTool(
-        name="myserver_search",
-        description="Search tool",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    stdio_tool = StructuredTool(
-        name="playwright_navigate",
-        description="Navigate browser",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    mock_session = AsyncMock()
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
-
-    extensions_config = ExtensionsConfig(
+    config = ExtensionsConfig(
         mcpServers={
             "myserver": McpServerConfig(type="http", url="http://localhost:8000/mcp"),
-            "playwright": McpServerConfig(type="stdio", command="npx", args=["-y", "@anthropic/mcp-server-playwright"]),
+            "playwright": McpServerConfig(type="stdio", command="npx", args=["browser"]),
         }
     )
-
-    servers_config = {
-        "myserver": {"transport": "http", "url": "http://localhost:8000/mcp"},
-        "playwright": {"transport": "stdio", "command": "npx", "args": ["-y", "@anthropic/mcp-server-playwright"]},
-    }
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
-    ):
-        mock_client_instance = MockClient.return_value
-
-        async def get_tools_for_server(*, server_name: str | None = None):
-            if server_name == "myserver":
-                return [http_tool]
-            if server_name == "playwright":
-                return [stdio_tool]
-            raise AssertionError(f"unexpected server_name: {server_name}")
-
-        mock_client_instance.get_tools = AsyncMock(side_effect=get_tools_for_server)
-
-        tools = await get_mcp_tools()
-
+    monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path))
+    opened = patch_mcp_transports(monkeypatch, lambda endpoint: ["search"] if isinstance(endpoint, str) else ["navigate"])
+    http_tool, stdio_tool = await get_mcp_tools(config)
+    assert http_tool.name == "myserver_search"
+    assert stdio_tool.name == "playwright_navigate"
     pool = get_session_pool()
-    # Tool discovery is lazy: no pooled sessions are created until a wrapped tool is invoked.
-    assert list(pool._entries.keys()) == []
-
-    # Verify the HTTP tool was NOT wrapped with the pool (it's the original tool).
-    http_tools = [t for t in tools if t.name == "myserver_search"]
-    assert len(http_tools) == 1
-    assert http_tools[0].coroutine is http_tool.coroutine
-
-    # Verify the stdio tool WAS wrapped with the pool.
-    stdio_tools = [t for t in tools if t.name == "playwright_navigate"]
-    assert len(stdio_tools) == 1
-    assert stdio_tools[0].coroutine is not stdio_tool.coroutine
+    assert not pool._entries
+    opened.clear()
+    try:
+        for _ in range(2):
+            await http_tool.coroutine(query="example")
+        assert opened == ["http://localhost:8000/mcp"] * 2
+        assert not pool._entries
+        opened.clear()
+        for _ in range(2):
+            await stdio_tool.coroutine(deerflow_runtime=_legacy_tool_runtime(), query="example")
+        assert [params.command for params in opened] == ["npx"]
+        assert len(pool._entries) == 1
+    finally:
+        await pool.close_all()
 
 
 @pytest.mark.asyncio
-async def test_non_stdio_tool_call_timeout_warns_that_it_is_ignored(caplog):
+async def test_non_stdio_tool_call_timeout_warns_that_it_is_ignored(caplog, monkeypatch):
     """HTTP/SSE servers should not silently ignore stdio-only tool_call_timeout."""
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
     from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
     from deerflow.mcp.tools import get_mcp_tools
 
-    class Args(BaseModel):
-        query: str = Field(..., description="query")
-
-    http_tool = StructuredTool(
-        name="remote_search",
-        description="Search tool",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    server_cfg = McpServerConfig(
-        type="http",
-        url="https://example.com/mcp",
-        tool_call_timeout=30.0,
-    )
-    extensions_config = ExtensionsConfig(mcpServers={"remote": server_cfg})
-
-    servers_config = {
-        "remote": {"transport": "http", "url": "https://example.com/mcp"},
-    }
-
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-        caplog.at_level(logging.WARNING, logger="deerflow.mcp.tools"),
-    ):
-        mock_client_instance = MockClient.return_value
-        mock_client_instance.get_tools = AsyncMock(return_value=[http_tool])
-
-        tools = await get_mcp_tools()
-
-    assert tools == [http_tool]
+    server = McpServerConfig(type="http", url="https://example.com/mcp", tool_call_timeout=30.0)
+    patch_mcp_transports(monkeypatch, ["search"])
+    with caplog.at_level(logging.WARNING, logger="deerflow.mcp.tools"):
+        (tool,) = await get_mcp_tools(ExtensionsConfig(mcpServers={"remote": server}))
+    assert tool.name == "remote_search"
+    assert (await tool.ainvoke({}))[0]["text"] == "ok"
     assert any(record.levelno == logging.WARNING and "remote" in record.getMessage() and "tool_call_timeout" in record.getMessage() and "stdio" in record.getMessage() for record in caplog.records)
 
 
-# ---------------------------------------------------------------------------
-# Regression for PR #3843: tool_call_timeout must not leak into connection dict
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
-async def test_stdio_tool_call_timeout_does_not_raise_typeerror():
-    """A stdio server with tool_call_timeout must load tools without TypeError.
-
-    Tool call timeouts belong to the wrapper and are invalid transport options.
-    """
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
+async def test_stdio_tool_call_timeout_does_not_raise_typeerror(monkeypatch, tmp_path):
+    """A wrapper timeout must never leak into SDK transport options."""
     from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+    from deerflow.config.paths import Paths
+    from deerflow.mcp.client import build_server_params
     from deerflow.mcp.tools import get_mcp_tools
 
-    class Args(BaseModel):
-        query: str = Field(..., description="query")
-
-    stdio_tool = StructuredTool(
-        name="biomcp_search",
-        description="Search biomedical data",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
-    mock_session = AsyncMock()
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
-
-    # Use real McpServerConfig so tool_call_timeout is a real field value,
-    # not a MagicMock that might accidentally work.
-    server_cfg = McpServerConfig(
-        type="stdio",
-        command="biomcp",
-        args=["serve"],
-        tool_call_timeout=60.0,
-    )
-
-    extensions_config = ExtensionsConfig(mcpServers={"biomcp": server_cfg})
-
-    # Connection dict must NOT contain tool_call_timeout — this is the key assertion.
-    servers_config = {
-        "biomcp": {"transport": "stdio", "command": "biomcp", "args": ["serve"]},
-    }
-
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-        patch("deerflow.mcp.session.create_session", return_value=mock_cm),
-    ):
-        mock_client_instance = MockClient.return_value
-        mock_client_instance.get_tools = AsyncMock(return_value=[stdio_tool])
-
-        tools = await get_mcp_tools()
-
-    assert len(tools) == 1
-    # The tool should be wrapped with session pool (it's stdio)
-    assert tools[0].coroutine is not stdio_tool.coroutine
-
-    # Verify the connection dict passed to the pool does NOT contain tool_call_timeout
-    assert "tool_call_timeout" not in servers_config["biomcp"]
+    server = McpServerConfig(type="stdio", command="biomcp", args=["serve"], tool_call_timeout=60.0)
+    assert "tool_call_timeout" not in build_server_params("biomcp", server)
+    monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path))
+    opened = patch_mcp_transports(monkeypatch, ["search"])
+    (tool,) = await get_mcp_tools(ExtensionsConfig(mcpServers={"biomcp": server}))
+    assert tool.name == "biomcp_search"
+    pool = get_session_pool()
+    try:
+        await tool.coroutine(deerflow_runtime=_legacy_tool_runtime(), query="example")
+        assert len(pool._entries) == 1
+        assert [params.command for params in opened] == ["biomcp", "biomcp"]
+        assert all("tool_call_timeout" not in params.model_dump() for params in opened)
+    finally:
+        await pool.close_all()
 
 
 # ---------------------------------------------------------------------------
@@ -3210,7 +3085,7 @@ def test_reset_mcp_tools_cache_from_running_loop_is_bounded():
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_routed_to_source_server_with_prefix_overlap():
+async def test_mcp_tools_routed_to_source_server_with_prefix_overlap(monkeypatch):
     """Regression: tools must be routed to the server that produced them, not the first
     server whose name is a string prefix of the (prefixed) tool name.
 
@@ -3219,30 +3094,8 @@ async def test_mcp_tools_routed_to_source_server_with_prefix_overlap():
     name picks `web` first (`"web_scraper_search".startswith("web_")`), mis-routing the
     tool and stripping it to the wrong original name. Routing by the source grouping fixes it.
     """
-    from langchain_core.tools import StructuredTool
-    from pydantic import BaseModel, Field
-
-    from deerflow.mcp.tools import get_mcp_tools
-
-    class Args(BaseModel):
-        query: str = Field(..., description="query")
-
-    web_tool = StructuredTool(
-        name="web_open",
-        description="d",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-    scraper_tool = StructuredTool(
-        name="web_scraper_search",
-        description="d",
-        args_schema=Args,
-        coroutine=AsyncMock(),
-        response_format="content_and_artifact",
-    )
-
     from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.mcp.tools import get_mcp_tools
 
     extensions_config = ExtensionsConfig.model_validate(
         {
@@ -3261,38 +3114,11 @@ async def test_mcp_tools_routed_to_source_server_with_prefix_overlap():
         }
     )
 
-    # `web` is inserted before `web_scraper`, so a first-prefix-match mis-routes
-    # `web_scraper_search` to `web`.
-    servers_config = {
-        "web": {"transport": "stdio", "command": "npx", "args": ["web"]},
-        "web_scraper": {"transport": "stdio", "command": "npx", "args": ["scraper"]},
-    }
+    from deerflow.tools.mcp_metadata import get_mcp_source
 
-    routed: list[tuple[str, str]] = []
-
-    def fake_wrap(tool, server_name, connection, interceptors, tool_call_timeout=None, session_init_timeout=None, tool_name_prefix=True, **_kwargs):
-        routed.append((tool.name, server_name))
-        return tool
-
-    async def get_tools_for_server(*, server_name: str | None = None):
-        if server_name == "web":
-            return [web_tool]
-        if server_name == "web_scraper":
-            return [scraper_tool]
-        raise AssertionError(f"unexpected server_name: {server_name}")
-
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-        patch("deerflow.mcp.tools._make_session_pool_tool", side_effect=fake_wrap),
-    ):
-        MockClient.return_value.get_tools = AsyncMock(side_effect=get_tools_for_server)
-        await get_mcp_tools()
-
-    routing = dict(routed)
+    patch_mcp_transports(monkeypatch, lambda params: ["open"] if params.args == ["web"] else ["search"])
+    tools = await get_mcp_tools(extensions_config)
+    routing = {tool.name: get_mcp_source(tool)["server_name"] for tool in tools}
     assert routing["web_scraper_search"] == "web_scraper", f"tool mis-routed to {routing.get('web_scraper_search')!r}, expected 'web_scraper'"
     assert routing["web_open"] == "web"
 

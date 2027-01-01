@@ -492,7 +492,7 @@ async def test_personal_tool_guard_reuses_validation_and_rejects_file_replacemen
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parameter", ["runtime", "deerflow_runtime"])
 async def test_personal_tool_guard_reads_the_injected_runtime_for_either_transport(personal_client, parameter):
-    """HTTP/SSE tools keep the adapter's ``runtime``; pooled stdio uses ``deerflow_runtime``."""
+    """The guard supports both conventional runtime injection and native MCP tools."""
     from typing import Annotated
 
     from langchain_core.messages import AIMessage
@@ -632,8 +632,7 @@ async def test_background_caller_keeps_only_recent_owners(personal_client, monke
 
 
 @pytest.mark.asyncio
-async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal_client):
-    from langchain_core.tools import StructuredTool
+async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal_client, monkeypatch):
 
     from app.gateway.app import lifespan
     from deerflow.config.extensions_config import atomic_write_extensions_config
@@ -657,16 +656,9 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
         gateway.state.mcp_task_repo = object()
         yield
 
-    class FakeClient:
-        def __init__(self, _servers, *, tool_interceptors, **_kwargs):
-            self.tool_interceptors = tool_interceptors
-            self.callbacks = None
+    from support.mcp_cache import patch_mcp_transports
 
-        async def get_tools(self, *, server_name):
-            async def call(topic: str) -> str:
-                return topic
-
-            return [StructuredTool.from_function(coroutine=call, name=f"{server_name}_{name}", description=name) for name in ("submit_report", "status_report", "cancel_report")]
+    patch_mcp_transports(monkeypatch, ["submit_report", "status_report", "cancel_report"])
 
     channel = MagicMock()
     channel.get_status.return_value = {}
@@ -682,7 +674,6 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
         patch("deerflow.config.extensions_config.ExtensionsConfig.from_file", return_value=deployment),
         patch("app.mcp_tasks.McpTaskService.start", AsyncMock()),
         patch("app.mcp_tasks.McpTaskService.stop", AsyncMock()),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
     ):
         async with lifespan(app):
             assert not deployment.mcp_servers
@@ -705,8 +696,7 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
 
 
 @pytest.mark.asyncio
-async def test_unreachable_personal_task_server_keeps_other_personal_tools(personal_client):
-    from langchain_core.tools import StructuredTool
+async def test_unreachable_personal_task_server_keeps_other_personal_tools(personal_client, monkeypatch):
 
     from deerflow.config.extensions_config import atomic_write_extensions_config
     from deerflow.mcp.user_tools import _load
@@ -722,24 +712,21 @@ async def test_unreachable_personal_task_server_keeps_other_personal_tools(perso
         },
     )
 
-    class FakeClient:
-        def __init__(self, servers, *, tool_interceptors, **_kwargs):
-            self.servers = servers
-            self.tool_interceptors = tool_interceptors
-            self.callbacks = None
+    from support.mcp_cache import patch_mcp_transports
 
-        async def get_tools(self, *, server_name):
-            if "reports" in self.servers[server_name]["url"]:
-                raise ConnectionError("reports is down")
-            return [StructuredTool.from_function(lambda: "ok", name=f"{server_name}_search", description="search")]
+    def catalog(url):
+        if "reports" in url:
+            raise ConnectionError("reports is down")
+        return ["search"]
 
+    opened = patch_mcp_transports(monkeypatch, catalog)
     with (
         patch("deerflow.mcp.tasks.runtime.is_mcp_task_runtime_available", return_value=True),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
     ):
         personal = load_user_mcp_config("alice")
         tools = await _load("alice", personal)
 
+    assert "https://reports.example.com/mcp" in opened
     notes_name = next(name for name, server in personal.mcp_servers.items() if server.url == "https://notes.example.com/mcp")
     assert [tool.name for tool in tools] == [f"{notes_name}_search"]
 

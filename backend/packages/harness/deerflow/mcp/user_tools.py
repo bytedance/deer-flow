@@ -20,9 +20,8 @@ from deerflow.tools.sync import make_sync_tool_wrapper
 def _runtime_parameter(coroutine) -> str:
     """Name of the parameter LangGraph injects the ``ToolRuntime`` into.
 
-    Pooled stdio wrappers expose ``deerflow_runtime`` so a business argument
-    named ``runtime`` survives; HTTP/SSE tools keep ``langchain-mcp-adapters``'
-    own ``runtime`` parameter.
+    Native tools reserve ``deerflow_runtime`` so an MCP argument named
+    ``runtime`` remains part of the business payload.
     """
     try:
         parameters = inspect.signature(coroutine).parameters

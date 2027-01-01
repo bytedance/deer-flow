@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
-from support.mcp_cache import memory_transport, patch_stdio_transport, tool_graph
+from support.mcp_cache import memory_transport, patch_mcp_transports, patch_stdio_transport, tool_graph
 from support.mcp_cache import reconciler as reconciler
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
@@ -753,26 +753,12 @@ def _discovery_config(*, reports_init_timeout: float | None = None) -> Extension
     )
 
 
-def _discovery_client(reports_discovery):
-    class FakeClient:
-        def __init__(self, connections, *, callbacks=None, tool_interceptors=None, tool_name_prefix=False) -> None:
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
-
-        async def get_tools(self, *, server_name=None):
-            if server_name == "reports":
-                return await reports_discovery()
-            return [_tool("healthy_search")]
-
-    return FakeClient
-
-
 async def _reports_unreachable():
     raise ConnectionError("reports is down")
 
 
 async def _reports_hangs():
-    await asyncio.sleep(60)
+    await asyncio.Future()
 
 
 @pytest.mark.asyncio
@@ -781,24 +767,24 @@ async def _reports_hangs():
     [(_reports_unreachable, None), (_reports_hangs, 0.05)],
     ids=["discovery-error", "discovery-timeout"],
 )
-async def test_failed_task_server_discovery_keeps_healthy_server_tools(reports_discovery, reports_init_timeout) -> None:
+async def test_failed_task_server_discovery_keeps_healthy_server_tools(monkeypatch, reports_discovery, reports_init_timeout) -> None:
     # A task server that never answered has not shown its task_toolsets to be
     # wrong; it is skipped like any other failed server instead of raising.
-    with patch("langchain_mcp_adapters.client.MultiServerMCPClient", _discovery_client(reports_discovery)):
-        tools = await asyncio.wait_for(get_mcp_tools(_discovery_config(reports_init_timeout=reports_init_timeout)), timeout=5)
+    async def catalog(url):
+        if url == "http://reports.invalid/mcp":
+            return await reports_discovery()
+        return ["search"]
 
+    opened = patch_mcp_transports(monkeypatch, catalog)
+    tools = await asyncio.wait_for(get_mcp_tools(_discovery_config(reports_init_timeout=reports_init_timeout)), timeout=5)
+    assert "http://reports.invalid/mcp" in opened
     assert [tool.name for tool in tools] == ["healthy_search"]
 
 
 @pytest.mark.asyncio
-async def test_task_server_answering_with_no_tools_still_fails() -> None:
+async def test_task_server_answering_with_no_tools_still_fails(monkeypatch) -> None:
     # An empty answer is a successful discovery, so the missing raw tools are a
     # configuration error rather than an outage.
-    async def reports_without_tools():
-        return []
-
-    with (
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", _discovery_client(reports_without_tools)),
-        pytest.raises(McpTaskConfigurationError, match="cancel_report, get_report_status, submit_report"),
-    ):
+    patch_mcp_transports(monkeypatch, lambda url: [] if url == "http://reports.invalid/mcp" else ["search"])
+    with pytest.raises(McpTaskConfigurationError, match="cancel_report, get_report_status, submit_report"):
         await get_mcp_tools(_discovery_config())

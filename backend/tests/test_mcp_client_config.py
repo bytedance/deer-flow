@@ -475,8 +475,7 @@ def test_build_servers_config_skips_invalid_server_and_keeps_valid_ones():
 def test_build_server_params_excludes_tool_call_timeout():
     """tool_call_timeout must NOT appear in the connection dict.
 
-    langchain-mcp-adapters passes the connection dict to create_session(),
-    which forwards unknown keys to _create_stdio_session(), causing TypeError.
+    create_session() forwards stdio parameters to the SDK transport.
     The timeout is read from McpServerConfig at the tool wrapper call-site
     instead.  Regression for PR #3843 P1 bug.
     """

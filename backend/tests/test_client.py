@@ -1536,8 +1536,7 @@ class TestClientMcpSelection:
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("selection", [[], ["main"], ["extra"]], ids=["empty", "subset", "active"])
     def test_personal_discovery_follows_installation_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, selection):
-        from langchain_mcp_adapters import sessions
-
+        from deerflow.mcp import session as sessions
         from deerflow.mcp.user_config import personal_server_name
 
         client, _ = offline_client
@@ -1641,8 +1640,7 @@ class TestClientMcpSelection:
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("scenario", ["failed", "empty", "moved", "mixed", "moved-mixed", "partial", "excluded", "bad-personal"])
     def test_deployment_discovery_retries_only_missing_selected_servers(self, offline_client, catalog_turn, discovery_session, monkeypatch, scenario):
-        from langchain_mcp_adapters import sessions
-
+        from deerflow.mcp import session as sessions
         from deerflow.mcp.user_config import personal_server_name
 
         client, deployment = offline_client
@@ -1842,13 +1840,13 @@ class TestClientMcpSelection:
 
         first = save("https://one.example")
         if change == "recover":
-            with patch("langchain_mcp_adapters.sessions.sse_client", side_effect=OSError("offline")) as unavailable:
+            with patch("deerflow.mcp.session.sse_client", side_effect=OSError("offline")) as unavailable:
                 turn()
                 unavailable.assert_called_once()
             turn(first)
             return
         if change == "partial":
-            from langchain_mcp_adapters import sessions
+            from deerflow.mcp import session as sessions
 
             connect = sessions.sse_client
             failures = []
