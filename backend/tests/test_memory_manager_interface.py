@@ -27,7 +27,7 @@ from deerflow.agents.memory import (
     memory_read_failures_are_fatal,
     reset_memory_manager,
 )
-from deerflow.agents.memory.manager import MemoryCallbacks
+from deerflow.agents.memory.manager import MemoryCallbacks, confirm_expectation_kwargs
 from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
 
 
@@ -108,6 +108,33 @@ def test_minimal_backend_onboards_via_factory_with_only_add_get_context():
         manager.delete_fact("x", user_id="u")
     with pytest.raises(NotImplementedError):
         manager.update_fact("x", user_id="u")
+    with pytest.raises(NotImplementedError):
+        manager.confirm_fact("x", user_id="u")
+
+
+def test_confirm_expectation_kwargs_never_drops_a_supplied_precondition() -> None:
+    def legacy_confirm(fact_id: str, *, user_id: str) -> dict:
+        return {}
+
+    def partial_confirm(fact_id: str, *, user_id: str, expected_revision: int | None = None) -> dict:
+        return {}
+
+    class _Uninspectable:
+        __signature__ = "unknown"
+
+        def __call__(self, fact_id: str) -> dict:
+            return {}
+
+    for confirm in (legacy_confirm, partial_confirm, _Uninspectable()):
+        assert confirm_expectation_kwargs(confirm) == {}
+        with pytest.raises(NotImplementedError):
+            confirm_expectation_kwargs(confirm, expected_revision=1, expected_content="Use tabs")
+    assert confirm_expectation_kwargs(partial_confirm, expected_revision=1) == {"expected_revision": 1}
+    assert confirm_expectation_kwargs(MemoryManager.confirm_fact, expected_revision=1, expected_content="Use tabs") == {
+        "expected_revision": 1,
+        "expected_content": "Use tabs",
+    }
+    assert confirm_expectation_kwargs(MemoryManager.confirm_fact) == {}
 
 
 def test_tier1_abstract_enforcement():
@@ -384,5 +411,5 @@ def test_only_add_and_get_context_are_abstract():
     assert "get_context" in MemoryManager.__abstractmethods__
     assert "from_config" in MemoryManager.__abstractmethods__
     # tier-2/3 are NOT abstract (they have defaults)
-    for non_abstract in ("search", "get_memory", "shutdown_flush", "warm", "create_fact", "on_pre_compress"):
+    for non_abstract in ("search", "get_memory", "shutdown_flush", "warm", "create_fact", "confirm_fact", "on_pre_compress"):
         assert non_abstract not in MemoryManager.__abstractmethods__, non_abstract

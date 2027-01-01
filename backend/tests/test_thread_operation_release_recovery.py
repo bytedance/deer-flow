@@ -239,8 +239,8 @@ async def test_new_lease_starts_after_slow_release_retry(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_pending_release_conflict_remains_an_im_busy_response(tmp_path):
     import httpx
-    from langgraph_sdk.errors import ConflictError as SDKConflictError
 
+    from app.channels.gateway_client import GatewayConflictError
     from app.channels.manager import _is_thread_busy_error
 
     async with database(tmp_path) as (manager, _repository, blocker):
@@ -248,8 +248,7 @@ async def test_pending_release_conflict_remains_an_im_busy_response(tmp_path):
         with pytest.raises(ConflictError) as failure:
             await manager.create_or_reject("thread", user_id="alice")
         detail = str(failure.value)
-        response = httpx.Response(409, request=httpx.Request("POST", "http://gateway/threads/thread/runs"))
-        assert _is_thread_busy_error(SDKConflictError(detail, response=response, body={"detail": detail}))
+        assert _is_thread_busy_error(GatewayConflictError(httpx.Response(409, json={"detail": detail})))
         blocker.rollback()
 
 
