@@ -275,33 +275,50 @@ def _synopsis_for(tool_message: ToolMessage) -> ToolMessage:
     return tool_message.model_copy(update={"content": f"{content[:TOOL_OUTPUT_SYNOPSIS_CHARS]}\n[... elided {elided} characters]"})
 
 
-def _digest_oldest_tool_outputs(
-    messages: list[Any],
-    *,
-    protected_start: int,
-    target_tokens: int,
-    token_counter: Callable[..., int] = count_tokens_approximately,
-) -> list[Any] | None:
-    """Replace oversized tool outputs outside the active request, oldest first."""
-    changed = False
-    patched = list(messages)
-    total = token_counter(patched)
-    for index in range(protected_start):
-        if total <= target_tokens:
-            break
-        message = patched[index]
-        if not isinstance(message, ToolMessage):
+def _trim_steps(units: list[list[Any]], pinned: set[int], digest_tool_outputs: bool) -> Iterator[tuple[list[Any], list[Any]]]:
+    """Edit request-local units in order, yielding the messages removed and added."""
+    if digest_tool_outputs:
+        for unit in units:
+            for index, message in enumerate(unit):
+                if not isinstance(message, ToolMessage):
+                    continue
+                digest = _synopsis_for(message)
+                if digest is not message:
+                    unit[index] = digest
+                    yield [message], [digest]
+
+    for index, unit in enumerate(units):
+        if len(unit) == 1 and id(unit[0]) in pinned:
             continue
-        digest = _synopsis_for(message)
-        if digest is message:
+        units[index] = []
+        yield unit, []
+
+
+def _usage_bounds(messages: list[Any], protected_count: int, target: int, counter: Callable[..., int]) -> tuple[AIMessage | None, range]:
+    """Find raw counts that cannot fit once LangChain starts scaling up."""
+    for offset, message in enumerate(reversed(messages), 1):
+        if not isinstance(message, AIMessage) or not message.usage_metadata:
             continue
-        patched[index] = digest
-        changed = True
-        # Recount the whole surviving list: a usage_metadata-scaled counter is
-        # not additive over slices, so a per-message delta would drift from the
-        # whole-list total the guard compared against.
-        total = token_counter(patched)
-    return patched if changed else None
+        usage = message.usage_metadata.get("total_tokens")
+        if not isinstance(usage, int):
+            continue
+        suffix = messages[-offset:]
+        if any(isinstance(m, ToolMessage) for m in suffix[:-protected_count]):
+            return message, range(0)
+
+        # With a fixed tail B, a raw count R can fit either via the scale cap
+        # or via usage * R / (R - B) <= target. The former allows short inputs,
+        # the latter long ones. Skip only the gap, even if a synopsis grows.
+        scaled = counter(suffix)
+        if scaled <= 1:
+            return message, range(0)
+        # The observed scale on the suffix is a lower bound on the cap.
+        short_max = target * count_tokens_approximately(suffix) // (scaled - 1)
+        tail = count_tokens_approximately(suffix[1:])
+        long_min = (target * tail - 1) // (target - usage) + 1 if usage < target else target + 1
+        return message, range(short_max + 1, long_min)
+
+    return None, range(0)
 
 
 _SYNTHETIC_HINT_MESSAGE_NAMES = frozenset({"progress_hint", "loop_warning", "budget_warning"})
@@ -412,69 +429,57 @@ def _trim_partition_to_budget(
     if undroppable_tokens > target_tokens:
         return None
     head, history, protected, pinned = partition
-
-    if digest_tool_outputs:
-        digested = _digest_oldest_tool_outputs(
-            head + history + protected,
-            protected_start=len(head) + len(history),
-            target_tokens=target_tokens,
-            token_counter=token_counter,
-        )
-        if digested is not None:
-            head = digested[: len(head)]
-            history = digested[len(head) : len(head) + len(history)]
-            protected = digested[len(head) + len(history) :]
+    total = token_counter(messages)
+    if total <= target_tokens:
+        return None
 
     units = message_units(history)
 
-    def _surviving(dropped: set[int]) -> list:
-        return head + [message for index, unit in enumerate(units) if index not in dropped for message in unit] + protected
+    def _surviving() -> list:
+        return head + [message for unit in units for message in unit] + protected
 
-    total = token_counter(head + history + protected)
-    raw = None
+    additive = token_counter is count_tokens_approximately
+    raw = total if additive else None
     last_report = None
     raw_budget = target_tokens
-    dropped: set[int] = set()
-    for index, unit in enumerate(units):
-        if total <= target_tokens:
-            break
-        if len(unit) == 1 and id(unit[0]) in pinned:
-            continue
-        dropped.add(index)
-        # LangChain rounds each message separately before applying any scaling.
-        if token_counter is count_tokens_approximately:
-            total -= count_tokens_approximately(unit)
-            continue
+    impossible = range(0)
+    for removed, added in _trim_steps(units, pinned, digest_tool_outputs):
         if raw is not None:
-            raw -= count_tokens_approximately(unit)
-            if unit[0] is last_report:
+            # LangChain rounds each message separately before applying any scaling.
+            saved = count_tokens_approximately(removed) - (count_tokens_approximately(added) if added else 0)
+            raw -= saved
+            # A synopsis just over the cutoff can grow when the elision marker
+            # is added. Growing the prefix can lower the scale, as can losing the report.
+            if saved < 0 or removed[0] is last_report:
                 raw_budget = target_tokens
-            if raw > raw_budget:
+            if removed[0] is last_report:
+                impossible = range(0)
+            if raw > raw_budget or raw in impossible:
                 continue
-        # Always check the first drop directly. A one-unit trim needs no extra
-        # pass, and custom counters always get the complete surviving history.
-        remaining = _surviving(dropped)
+            if additive:
+                break
+        # Check the first edit directly. Custom counters always see the whole list.
+        remaining = _surviving()
         total = token_counter(remaining)
         if total <= target_tokens:
             break
-        if len(dropped) == 1 and _is_builtin_scaled_counter(token_counter):
-            # LangChain's usage scaling only increases the raw estimate.
-            raw = count_tokens_approximately(remaining)
-            for message in reversed(remaining):
-                if isinstance(message, AIMessage) and message.usage_metadata and isinstance(message.usage_metadata.get("total_tokens"), int):
-                    last_report = message
-                    break
+        if raw is None and _is_builtin_scaled_counter(token_counter):
+            # Trimming cannot introduce usage data.
+            additive = not any(isinstance(m, AIMessage) and m.usage_metadata for m in reversed(remaining))
+            raw = total if additive else count_tokens_approximately(remaining)
         if raw is not None and total > raw:
+            # Calibration may only kick in after several digests.
+            if last_report is None:
+                last_report, impossible = _usage_bounds(remaining, len(protected), target_tokens, token_counter)
             # For T = ceil(raw * scale), (T - 1) / raw is a lower bound on
-            # scale. While the same usage report survives, dropping earlier
-            # units only shrinks its prefix, so the scale cannot decrease.
-            # Skip only definite misses and recheck every possible fit above.
+            # scale. While the same usage report survives, shrinking its prefix
+            # cannot decrease the scale. Recheck every possible fit above.
             raw_budget = target_tokens * raw // (total - 1)
-    trimmed = _surviving(dropped)
-    if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
+    else:
         return None
+
     # A Responses API continuation would restore the untrimmed history on the server.
-    return [without_response_chain_id(message) for message in trimmed]
+    return [without_response_chain_id(message) for message in _surviving()]
 
 
 def trim_messages_to_budget(
@@ -515,13 +520,16 @@ def _trim_history_to_budget(
     if partition is None:
         return None
     head, history, protected, pinned = partition
-    # Count the whole undroppable sequence as one list so a usage_metadata-scaled
-    # counter applies the same factor here as in the guard's whole-list check.
     undroppable = head + [message for message in history if id(message) in pinned] + protected
+    floor = token_counter(undroppable)
+    if floor > target_tokens and _is_builtin_scaled_counter(token_counter):
+        # Removing history can raise the multiplier on a new tool result.
+        # Only the raw count can rule out every longer candidate.
+        floor = count_tokens_approximately(undroppable)
     return _trim_partition_to_budget(
         messages,
         partition,
-        token_counter(undroppable),
+        floor,
         target_tokens=target_tokens,
         digest_tool_outputs=digest_tool_outputs,
         token_counter=token_counter,

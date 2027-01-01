@@ -467,9 +467,54 @@ def test_usage_metadata_scaling_trims_singleton_history_without_tool_calls() -> 
     assert "x" * 2000 in str(delivered_plain[0].content)
 
 
-def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suffix(monkeypatch) -> None:
-    from deerflow.agents.middlewares import context_window
+def test_trimming_can_fit_with_history_when_the_active_turn_alone_looks_too_large() -> None:
+    call, result = _tool_pair()
+    call.response_metadata["model_provider"] = "openai"
+    call.usage_metadata = {"input_tokens": 290, "output_tokens": 10, "total_tokens": 300}
+    active = [HumanMessage("q" * 800), call, result]
+    recent = [HumanMessage("h" * 320), AIMessage("ok", response_metadata={"model_provider": "openai"})]
+    messages = [HumanMessage("old" * 1000), AIMessage("a" * 400), *recent, *active]
+    scaled = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
+    budget = scaled(recent + active)
+    # A shorter prefix raises the multiplier applied to the new tool output.
+    assert scaled(active) > budget
+    assert scaled(messages[1:]) > budget
 
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1), messages)
+    assert seen == [recent + active]
+    # No suffix fits one token below the minimum. Leave that to overflow recovery.
+    seen, _ = _run(ContextBudgetMiddleware(budget, output_reserve_tokens=1), messages)
+    assert seen == [messages]
+
+
+def test_elision_marker_can_grow_a_usage_prefix_and_lower_the_total() -> None:
+    report = AIMessage("done", response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 280, "output_tokens": 20, "total_tokens": 300})
+    messages = [HumanMessage("find it"), *_tool_pair(size=4400), *_tool_pair(size=401), report, HumanMessage("question" * 475)]
+    scaled = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
+
+    seen, _ = _run(ContextBudgetMiddleware(1_400, output_reserve_tokens=100), messages)
+    delivered = seen[0]
+    assert len(delivered) == len(messages)
+    # The second synopsis adds a marker for just one elided character.
+    # Its longer prefix brings the scaled count down enough to keep both calls.
+    assert len(delivered[4].content) > len(messages[4].content)
+    assert scaled(delivered) <= 1_300 < scaled([*delivered[:4], *messages[4:]])
+
+
+def test_shortening_a_result_after_the_usage_report_can_make_both_calls_fit() -> None:
+    call, result = _tool_pair(size=2000)
+    call.response_metadata["model_provider"] = "openai"
+    call.usage_metadata = {"input_tokens": 160, "output_tokens": 20, "total_tokens": 180}
+    messages = [HumanMessage("h"), *_tool_pair(size=4400), call, result, HumanMessage("latest")]
+
+    seen, _ = _run(ContextBudgetMiddleware(400, output_reserve_tokens=80), messages)
+    # The second result is outside the reported prefix. Shortening it lowers
+    # the total without raising the multiplier or dropping an older message.
+    assert len(seen[0]) == len(messages)
+    assert count_tokens_approximately(seen[0], use_usage_metadata_scaling=True) <= 320
+
+
+def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suffix(monkeypatch) -> None:
     history = []
     for i in range(128):
         history.append(HumanMessage(f"Check batch {i}"))
@@ -483,6 +528,40 @@ def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suff
     expected = messages[64 * 4 :]
     budget = count_tokens_approximately(expected, use_usage_metadata_scaling=True)
     assert budget > count_tokens_approximately(expected)
+    _assert_bounded_recounts(monkeypatch, messages, budget, expected)
+
+
+@pytest.mark.parametrize("sizes, ratio", [((2000,), 0.98), ((452, 402), 1.08)], ids=["late-scaling", "near-cutoff"])
+def test_digesting_many_tool_results_skips_recounts_without_skipping_a_fit(monkeypatch, sizes: tuple[int, ...], ratio: float) -> None:
+    from deerflow.agents.middlewares import context_window
+
+    messages = [HumanMessage("Find the affected options")]
+    for i in range(128):
+        call, result = _tool_pair(size=sizes[i % len(sizes)])
+        call.response_metadata["model_provider"] = "openai"
+        messages.extend([call, result])
+    call, result = _tool_pair(size=400)
+    call.response_metadata["model_provider"] = "openai"
+    messages.extend([HumanMessage("Continue"), call])
+    usage = round(count_tokens_approximately(messages) * ratio)
+    call.usage_metadata = {"input_tokens": usage - 10, "output_tokens": 10, "total_tokens": usage}
+    messages.append(result)
+
+    # The large results need several edits before calibration kicks in. Near
+    # the cutoff the elision marker alternately shrinks and grows the prefix.
+    def scaled(items):
+        return count_tokens_approximately(items, use_usage_metadata_scaling=True)
+
+    # Just below the reported prefix plus the new result. Force a full scan for the reference.
+    budget = usage + count_tokens_approximately([result]) - 1
+    expected = context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=scaled)
+    assert expected is not None
+    _assert_bounded_recounts(monkeypatch, messages, budget, expected)
+
+
+def _assert_bounded_recounts(monkeypatch, messages: list, budget: int, expected: list) -> None:
+    from deerflow.agents.middlewares import context_window
+
     visits = 0
 
     def tracked(items, **kwargs):
