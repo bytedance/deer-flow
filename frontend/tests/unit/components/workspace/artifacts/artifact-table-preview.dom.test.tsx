@@ -68,6 +68,21 @@ describe("ArtifactTablePreview", () => {
     expect(screen.getByRole("cell", { name: "51" })).toBeTruthy();
     expect(screen.queryByRole("cell", { name: "1" })).toBeNull();
   });
+  it("expands a short multiline cell but not empty or missing cells", () => {
+    state.result.rows = [
+      ["ID", "Note"],
+      ["00123", "first line\nsecond line"],
+      ["00456", ""],
+      ["00789"],
+    ];
+    mount();
+    expect(screen.getByRole("cell", { name: "" })).toBeTruthy();
+    expect(screen.getByRole("cell", { name: "Missing" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "View cell: row 1, column 2" })
+        .textContent,
+    ).toBe("first line\nsecond line");
+  });
   it("keeps long fields available without enlarging every row", () => {
     const longText = "first line\n" + "x".repeat(200);
     state.result.rows = [

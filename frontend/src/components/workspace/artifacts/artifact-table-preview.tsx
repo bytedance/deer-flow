@@ -19,10 +19,23 @@ import {
 import { useDelimitedPreview } from "@/core/artifacts/use-delimited-preview";
 import { writeTextToClipboard } from "@/core/clipboard";
 import { useI18n } from "@/core/i18n/hooks";
-import { truncateToCodePoints } from "@/core/utils/text";
 
 const PAGE_SIZE = 50;
 const MAX_DATA_ROWS = 200;
+const CELL_PREVIEW_LIMIT = 120;
+
+function cellPreviewText(value: string | undefined) {
+  if (value === undefined || value.length <= CELL_PREVIEW_LIMIT) return value;
+
+  // Count code points only up to the preview limit. slice() needs a UTF-16 offset.
+  let end = 0;
+  let count = 0;
+  for (const point of value) {
+    end += point.length;
+    if (++count === CELL_PREVIEW_LIMIT) break;
+  }
+  return value.slice(0, end);
+}
 
 interface TablePreviewProps {
   content: string;
@@ -185,14 +198,10 @@ function TablePreview({
                     </th>
                     {columns.map((column) => {
                       const value = row[column];
-                      // Count code points so a 120-code-point cell that ends in
-                      // an astral character stays inline instead of getting a
-                      // pointless expand control.
-                      const characters =
-                        value === undefined ? [] : Array.from(value);
+                      const preview = cellPreviewText(value);
                       const expandable =
-                        value !== undefined &&
-                        (characters.length > 120 || /[\r\n]/.test(value));
+                        preview !== undefined &&
+                        (preview !== value || /[\r\n]/.test(preview));
                       return (
                         <td
                           key={column}
@@ -223,7 +232,7 @@ function TablePreview({
                                   setCopyStatus("");
                                 }}
                               >
-                                {truncateToCodePoints(value, 120)}
+                                {preview}
                               </button>
                             ) : (
                               <span className="whitespace-pre" title={value}>

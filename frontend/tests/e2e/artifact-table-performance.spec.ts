@@ -135,6 +135,24 @@ test("measures a cold real Worker with a normal approximately 1 MiB CSV", async 
   await expect(page.getByText(/^51–100/)).toBeVisible();
 });
 
+test("previews a single large field and opens the complete value", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const prefix = "x".repeat(119) + "😀";
+  const value = prefix + "y".repeat(1_000_000);
+  const csv = `ID,Note\n1,${value}\n`;
+  await setup(page, csv);
+  await page.goto(viewerURL());
+  const cell = page.getByRole("button", { name: "View cell: row 1, column 2" });
+  await expect(cell).toHaveText(prefix, { timeout: 30_000 });
+  await report(page, "long-cell-1mib", Buffer.byteLength(csv));
+  await cell.click();
+  await expect(page.getByRole("textbox", { name: "Cell value" })).toHaveValue(
+    value,
+  );
+});
+
 test("keeps the main thread responsive during an extremely wide quoted record", async ({
   page,
 }) => {
