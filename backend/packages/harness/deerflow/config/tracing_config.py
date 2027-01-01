@@ -1,5 +1,6 @@
 import os
 import threading
+from urllib.parse import unquote
 
 from pydantic import BaseModel, Field
 
@@ -82,12 +83,76 @@ class MonocleTracingConfig(BaseModel):
             raise ValueError("Monocle 'okahu' exporter is selected but OKAHU_API_KEY is not set.")
 
 
+def _parse_otel_headers(raw: str | None) -> dict[str, str]:
+    """Parse the OTLP ``key=value,key=value`` header list from the environment.
+
+    Percent-encoded keys and values are decoded and header names lowercased,
+    matching ``opentelemetry.util.re.parse_env_headers``. Splitting happens
+    before decoding so an encoded comma (``%2C``) stays inside its value.
+    """
+    headers: dict[str, str] = {}
+    if not raw:
+        return headers
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        key, separator, value = entry.partition("=")
+        key = unquote(key.strip()).strip().lower()
+        if not separator or not key:
+            raise ValueError(f"OTEL_EXPORTER_OTLP_HEADERS contains a malformed entry {entry!r}; expected comma-separated key=value pairs.")
+        headers[key] = unquote(value.strip()).strip()
+    return headers
+
+
+def _resolve_otel_trace_endpoint(traces_endpoint: str | None, base_endpoint: str | None) -> str | None:
+    """Return the OTLP/HTTP traces URL from the signal-specific or base env var.
+
+    ``OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`` is a complete URL and is used as-is.
+    ``OTEL_EXPORTER_OTLP_ENDPOINT`` is the base URL for every signal, so the
+    traces path is appended to it, matching the OpenTelemetry specification.
+    """
+    if traces_endpoint:
+        return traces_endpoint
+    if not base_endpoint:
+        return None
+    return f"{base_endpoint.rstrip('/')}/v1/traces"
+
+
+class OtelTracingConfig(BaseModel):
+    """Configuration for OpenTelemetry GenAI tracing over OTLP/HTTP."""
+
+    enabled: bool = Field(...)
+    endpoint: str | None = Field(...)
+    service_name: str = Field(...)
+    headers_raw: str | None = Field(...)
+    protocol: str = Field(...)
+
+    @property
+    def is_configured(self) -> bool:
+        return self.enabled and bool(self.endpoint)
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return _parse_otel_headers(self.headers_raw)
+
+    def validate(self) -> None:
+        if not self.enabled:
+            return
+        if not self.endpoint:
+            raise ValueError("OpenTelemetry tracing is enabled but OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT) is not set.")
+        if self.protocol != "http/protobuf":
+            raise ValueError(f"OpenTelemetry tracing supports only the 'http/protobuf' OTLP protocol; OTEL_EXPORTER_OTLP_PROTOCOL is set to {self.protocol!r}.")
+        _parse_otel_headers(self.headers_raw)
+
+
 class TracingConfig(BaseModel):
     """Tracing configuration for supported providers."""
 
     langsmith: LangSmithTracingConfig = Field(...)
     langfuse: LangfuseTracingConfig = Field(...)
     monocle: MonocleTracingConfig = Field(...)
+    otel: OtelTracingConfig = Field(...)
 
     @property
     def is_configured(self) -> bool:
@@ -100,6 +165,8 @@ class TracingConfig(BaseModel):
             enabled.append("langsmith")
         if self.langfuse.enabled:
             enabled.append("langfuse")
+        if self.otel.enabled:
+            enabled.append("otel")
         return enabled
 
     @property
@@ -109,11 +176,14 @@ class TracingConfig(BaseModel):
             enabled.append("langsmith")
         if self.langfuse.is_configured:
             enabled.append("langfuse")
+        if self.otel.is_configured:
+            enabled.append("otel")
         return enabled
 
     def validate_enabled(self) -> None:
         self.langsmith.validate()
         self.langfuse.validate()
+        self.otel.validate()
 
 
 _tracing_config: TracingConfig | None = None
@@ -165,6 +235,16 @@ def get_tracing_config() -> TracingConfig:
                 enabled=_env_flag_preferred("MONOCLE_TRACING"),
                 exporters=_first_env_value("MONOCLE_EXPORTERS") or "file",
                 okahu_api_key=_first_env_value("OKAHU_API_KEY"),
+            ),
+            otel=OtelTracingConfig(
+                enabled=_env_flag_preferred("OTEL_TRACING"),
+                endpoint=_resolve_otel_trace_endpoint(
+                    _first_env_value("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+                    _first_env_value("OTEL_EXPORTER_OTLP_ENDPOINT"),
+                ),
+                service_name=_first_env_value("OTEL_SERVICE_NAME") or "deer-flow",
+                headers_raw=_first_env_value("OTEL_EXPORTER_OTLP_TRACES_HEADERS") or _first_env_value("OTEL_EXPORTER_OTLP_HEADERS"),
+                protocol=(_first_env_value("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") or _first_env_value("OTEL_EXPORTER_OTLP_PROTOCOL") or "http/protobuf").lower(),
             ),
         )
         return _tracing_config

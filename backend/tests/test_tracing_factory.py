@@ -37,6 +37,14 @@ def clear_tracing_env(monkeypatch):
         "MONOCLE_TRACING",
         "MONOCLE_EXPORTERS",
         "OKAHU_API_KEY",
+        "OTEL_TRACING",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+        "OTEL_SERVICE_NAME",
     ):
         monkeypatch.delenv(name, raising=False)
     reset_tracing_config()
@@ -132,6 +140,46 @@ def test_build_tracing_callbacks_raises_for_explicitly_enabled_misconfigured_pro
 
     with pytest.raises(ValueError, match="LANGFUSE_PUBLIC_KEY"):
         tracing_factory.build_tracing_callbacks()
+
+
+def test_build_tracing_callbacks_creates_otel_handler(monkeypatch):
+    class FakeOtelHandler:
+        def __init__(self, *, endpoint: str):
+            self.endpoint = endpoint
+
+    otel_config = types.SimpleNamespace(endpoint="http://collector:4318/v1/traces", service_name="deer-flow")
+    monkeypatch.setattr(tracing_factory, "get_enabled_tracing_providers", lambda: ["otel"])
+    monkeypatch.setattr(tracing_factory, "validate_enabled_tracing_providers", lambda: None)
+    monkeypatch.setattr(tracing_factory, "get_tracing_config", lambda: types.SimpleNamespace(otel=otel_config))
+    monkeypatch.setattr(tracing_factory, "_create_otel_handler", lambda cfg: FakeOtelHandler(endpoint=cfg.endpoint))
+
+    callbacks = tracing_factory.build_tracing_callbacks()
+
+    assert len(callbacks) == 1
+    assert callbacks[0].endpoint == "http://collector:4318/v1/traces"
+
+
+def test_build_tracing_callbacks_raises_for_otel_without_endpoint(monkeypatch):
+    from deerflow.config.tracing_config import reset_tracing_config
+
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    reset_tracing_config()
+
+    with pytest.raises(ValueError, match="OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+        tracing_factory.build_tracing_callbacks()
+
+
+def test_create_otel_handler_returns_genai_callback_handler(monkeypatch):
+    from deerflow.tracing import otel as otel_module
+
+    fake_tracer = object()
+    monkeypatch.setattr(otel_module, "get_otel_tracer", lambda cfg: fake_tracer)
+
+    handler = tracing_factory._create_otel_handler(types.SimpleNamespace(endpoint="http://collector:4318/v1/traces", service_name="deer-flow"))
+
+    assert isinstance(handler, otel_module.OtelGenAiCallbackHandler)
 
 
 def test_create_langfuse_handler_initializes_client_before_handler(monkeypatch):

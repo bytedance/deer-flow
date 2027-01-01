@@ -37,6 +37,14 @@ def _create_langfuse_handler(config) -> Any:
     return sanitized_cls(public_key=config.public_key)
 
 
+def _create_otel_handler(config) -> Any:
+    # Imported lazily: the OpenTelemetry SDK is an optional extra, and most
+    # installs never enable OTEL_TRACING.
+    from deerflow.tracing.otel import create_otel_callback_handler
+
+    return create_otel_callback_handler(config)
+
+
 def build_tracing_callbacks() -> list[Any]:
     """Build callbacks for all explicitly enabled tracing providers."""
     validate_enabled_tracing_providers()
@@ -64,5 +72,10 @@ def build_tracing_callbacks() -> list[Any]:
                 callbacks.append(_create_langfuse_handler(tracing_config.langfuse))
             except Exception as exc:  # pragma: no cover - exercised via tests with monkeypatch
                 raise RuntimeError(f"Langfuse tracing initialization failed: {exc}") from exc
+        elif provider == "otel":
+            try:
+                callbacks.append(_create_otel_handler(tracing_config.otel))
+            except Exception as exc:  # pragma: no cover - exercised via tests with monkeypatch
+                raise RuntimeError(f"OpenTelemetry tracing initialization failed: {exc}") from exc
 
     return callbacks
