@@ -1237,9 +1237,11 @@ def test_prepare_stdio_connection_refuses_symlinked_tmp_dir(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_task_tool_caller_supports_pydantic_validated_adapter_interceptors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
     import sys
     import types
 
+    import httpx
     import pydantic
     from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
 
@@ -1255,38 +1257,76 @@ async def test_task_tool_caller_supports_pydantic_validated_adapter_interceptors
     module.build = lambda: cached_interceptor
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
+    wire_requests: list[tuple[str, str | None, dict | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        method = message["method"]
+        wire_requests.append((method, request.headers.get("x-validated"), message.get("params")))
+        if method == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "reports", "version": "1"},
+            }
+            return httpx.Response(200, headers={"mcp-session-id": "sess-1"}, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if method == "tools/list":
+            result = {"tools": [{"name": "status_report", "inputSchema": {"type": "object", "properties": {}}}]}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if method == "tools/call":
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": "live-ok"}],
+                "structuredContent": {"status": "live"},
+            }
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        raise AssertionError(f"Unexpected MCP method: {method}")
+
+    original_client = httpx.AsyncClient
+
+    class OfflineClient(original_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(respond))
+            kwargs["trust_env"] = False
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
+
     config = _remote_config("http")
     config = ExtensionsConfig.model_validate({**config.model_dump(by_alias=True), "mcpInterceptors": [f"{module.__name__}:build"]})
     caller = McpTaskToolCaller(config)
 
-    captured_connections: list[dict] = []
-    session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock(return_value={"status": "live"}))
-
-    def fake_create_session(connection: dict):
-        captured_connections.append(dict(connection))
-        return _SessionContext(session)
-
-    with patch("deerflow.mcp.session.create_session", side_effect=fake_create_session):
-        cached = await caller.call_tool(
-            server_name="reports",
-            tool_name="status_report",
-            arguments={"cached": True},
-            user_id="user-1",
-            thread_id="thread-1",
-        )
-        live = await caller.call_tool(
-            server_name="reports",
-            tool_name="status_report",
-            arguments={"cached": False},
-            user_id="user-1",
-            thread_id="thread-1",
-        )
-
+    cached = await caller.call_tool(
+        server_name="reports",
+        tool_name="status_report",
+        arguments={"cached": True},
+        user_id="user-1",
+        thread_id="thread-1",
+    )
     assert cached == {"status": "cached", "tool": "status_report"}
-    assert live == {"status": "live"}
-    assert len(captured_connections) == 1
-    assert captured_connections[0]["headers"]["X-Validated"] == "ok"
-    session.call_tool.assert_awaited_once_with("status_report", {"cached": False})
+    assert wire_requests == []
+
+    live = await caller.call_tool(
+        server_name="reports",
+        tool_name="status_report",
+        arguments={"cached": False},
+        user_id="user-1",
+        thread_id="thread-1",
+    )
+
+    assert live.structuredContent == {"status": "live"}
+    assert [(method, header) for method, header, _params in wire_requests if method in ("initialize", "tools/call")] == [
+        ("initialize", "ok"),
+        ("tools/call", "ok"),
+    ]
+    call_params = next(params for method, _header, params in wire_requests if method == "tools/call")
+    assert call_params == {"name": "status_report", "arguments": {"cached": False}}
 
 
 @pytest.mark.asyncio

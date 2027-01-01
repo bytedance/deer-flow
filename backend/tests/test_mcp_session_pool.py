@@ -1479,12 +1479,14 @@ async def test_session_pool_tool_forwards_interceptor_headers():
 
 
 @pytest.mark.asyncio
-async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor():
+async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor(monkeypatch):
     """Runtime-validated external interceptors annotated with the adapter request type work on pooled stdio tools."""
     import pydantic
     from langchain_core.tools import StructuredTool
     from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
+    from mcp.server import Server
     from pydantic import BaseModel, Field
+    from support.mcp_cache import memory_transport, patch_stdio_transport
 
     from deerflow.mcp.tools import _make_session_pool_tool
 
@@ -1499,26 +1501,43 @@ async def test_session_pool_tool_supports_pydantic_validated_adapter_interceptor
         response_format="content_and_artifact",
     )
 
-    mock_session = AsyncMock()
-    mock_session.call_tool = AsyncMock(return_value=MagicMock(content=[], isError=False, structuredContent=None))
-    mock_cm = MagicMock()
-    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_cm.__aexit__ = AsyncMock(return_value=False)
+    received: list[tuple[str, dict, dict | None]] = []
+    server = Server("srv")
+
+    @server.list_tools()
+    async def handle_list():
+        from mcp.types import Tool
+
+        return [Tool(name="act", inputSchema={"type": "object", "properties": {"x": {"type": "integer"}}})]
+
+    @server.call_tool()
+    async def handle_call(name: str, arguments: dict):
+        meta = server.request_context.meta
+        headers = getattr(meta, "headers", None)
+        received.append((name, dict(arguments), dict(headers) if isinstance(headers, dict) else None))
+        return [TextContent(type="text", text="pool-ok")]
+
+    patch_stdio_transport(monkeypatch, lambda _params, **_kwargs: memory_transport(server))
 
     @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
     async def validated_interceptor(request: AdapterMCPToolCallRequest, handler):
         return await handler(request.override(headers={"X-Validated-Pool": "yes"}))
 
-    with patch("deerflow.mcp.session.create_session", return_value=mock_cm):
+    pool = MCPSessionPool()
+    monkeypatch.setattr("deerflow.mcp.tools.get_session_pool", lambda: pool)
+    try:
         wrapped = _make_session_pool_tool(
             original_tool,
             "srv",
             {"transport": "stdio", "command": "x", "args": []},
             tool_interceptors=[validated_interceptor],
         )
-        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
+        content, _artifact = await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
+    finally:
+        await pool.close_all()
 
-    mock_session.call_tool.assert_awaited_once_with("act", {"x": 1}, meta={"headers": {"X-Validated-Pool": "yes"}})
+    assert [block["text"] for block in content] == ["pool-ok"]
+    assert received == [("act", {"x": 1}, {"X-Validated-Pool": "yes"})]
 
 
 @pytest.mark.asyncio
