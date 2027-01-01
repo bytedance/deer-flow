@@ -1915,3 +1915,193 @@ def test_partial_json_repaired_stream_calls_keep_their_own_signatures():
             ('{"q": 1}', {"google": {"thought_signature": "sig1"}}),
             ('{"q": 2}', {"google": {"thought_signature": "sig2"}}),
         ]
+
+
+def test_indexed_metadata_delta_after_function_delta_keeps_id_and_signature():
+    """A metadata-only delta after the slot's function delta still supplies the call ID and signature."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "function": {"name": "search", "arguments": '{"q": 3}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "thought_signature": "s3"}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+        ("search", {"q": 3}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Search"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [(tc["id"], tc["function"]["arguments"], tc.get("thought_signature")) for tc in out_tcs] == [
+        ("a", '{"q": 1}', None),
+        ("a", '{"q": 2}', None),
+        ("a", '{"q": 3}', "s3"),
+    ]
+
+
+def test_later_slot_completion_preserves_slot_order_for_subagent_limit():
+    """A call whose slot completes first still reaches LangChain after an earlier pending slot."""
+    import json
+
+    import httpx
+
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "thought_signature": "s2"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 3, "id": "b", "type": "function", "function": {"name": "task", "arguments": '{"prompt": "second"}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "type": "function", "function": {"name": "task", "arguments": '{"prompt": "first"}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+
+    for drop_finish_reason in (False, True):
+        stream_events = events[:-1] if drop_finish_reason else events
+        sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in stream_events) + "data: [DONE]\n\n"
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            model = _make_model(http_client=client)
+            merged: AIMessageChunk | None = None
+            for chunk in model.stream([HumanMessage(content="Go")]):
+                merged = chunk if merged is None else merged + chunk
+        finally:
+            client.close()
+
+        assert merged is not None
+        assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+            ("search", {"q": 1}, "a"),
+            ("search", {"q": 2}, "a"),
+            ("task", {"prompt": "first"}, "a"),
+            ("task", {"prompt": "second"}, "b"),
+        ]
+        persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+        payload = model._get_request_payload([HumanMessage(content="Go"), persisted, HumanMessage(content="Continue")])
+        out_tcs = payload["messages"][1]["tool_calls"]
+        assert [(tc["id"], tc["function"]["name"], tc["function"]["arguments"]) for tc in out_tcs] == [
+            ("a", "search", '{"q": 1}'),
+            ("a", "search", '{"q": 2}'),
+            ("a", "task", '{"prompt": "first"}'),
+            ("b", "task", '{"prompt": "second"}'),
+        ]
+        assert out_tcs[2]["thought_signature"] == "s2"
+
+        limited = SubagentLimitMiddleware(max_concurrent=1)._truncate_task_calls({"messages": [persisted]})
+        assert limited is not None
+        kept_tasks = [tc for tc in limited["messages"][0].tool_calls if tc["name"] == "task"]
+        assert [tc["args"]["prompt"] for tc in kept_tasks] == ["first"]
+
+
+def test_orphan_metadata_does_not_take_zero_argument_call_signature():
+    """Unbound metadata never wins over a record with an explicit matching name and arguments."""
+    import json
+
+    import httpx
+
+    events = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}, "thought_signature": "s1"},
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}, "thought_signature": "s2"},
+                        ],
+                    },
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a", "thought_signature": "late"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "type": "function", "function": {"name": "search", "arguments": "{}"}, "thought_signature": "s3"}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+        ("search", {}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Search"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [(tc["function"]["arguments"], tc.get("thought_signature")) for tc in out_tcs] == [
+        ('{"q": 1}', "s1"),
+        ('{"q": 2}', "s2"),
+        ("{}", "s3"),
+    ]
+
+
+def test_non_streaming_literal_control_characters_in_arguments_keep_signatures():
+    """Non-streaming arguments with a literal newline or tab match LangChain's lenient JSON parsing."""
+    model = _make_model()
+    for control_char in ("\n", "\t"):
+        raw_args = '{"q":"line1' + control_char + 'line2"}'
+        raw_response = {
+            "id": "chatcmpl-ctrl",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": raw_args}, "extra_content": {"google": {"thought_signature": "s1"}}},
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q":2}'}, "extra_content": {"google": {"thought_signature": "s2"}}},
+                        ],
+                    },
+                }
+            ],
+        }
+        msg = _roundtrip_checkpoint(model._create_chat_result(raw_response).generations[0].message)
+        assert [tc["args"] for tc in msg.tool_calls] == [{"q": f"line1{control_char}line2"}, {"q": 2}]
+        assert msg.invalid_tool_calls == []
+
+        payload = model._get_request_payload([HumanMessage(content="Search"), msg, HumanMessage(content="Continue")])
+        out_tcs = payload["messages"][1]["tool_calls"]
+        assert [tc["extra_content"] for tc in out_tcs] == [
+            {"google": {"thought_signature": "s1"}},
+            {"google": {"thought_signature": "s2"}},
+        ]

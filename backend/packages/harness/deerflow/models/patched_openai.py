@@ -31,6 +31,7 @@ from typing import Any
 
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ChatMessage
+from langchain_core.messages.tool import tool_call_chunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.utils.json import parse_partial_json
 
@@ -44,13 +45,34 @@ _UNKNOWN_TOOL_NAME = "unknown_tool"
 
 @dataclass
 class _StreamSignatureState:
-    unindexed_call_counts: dict[str, int] = field(default_factory=dict)
-    indexed_slots_by_id: dict[str, set[int]] = field(default_factory=dict)
-    # Indexed metadata-only deltas for a call whose function arrives in a later
-    # delta. Held back from ``super()`` until a function payload shows up for
-    # that slot, so the slot does not become a phantom call while the ID and
-    # signature are still kept for the real one.
-    deferred_indexed_tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Indexed slots that already supplied function data, even when the delta
+    # carried no ID. Late metadata for these slots is forwarded immediately so
+    # the call keeps its ID and signature.
+    function_slots: set[int] = field(default_factory=set)
+    # Indexed metadata-only deltas for a slot whose function has not arrived yet.
+    # Released into the first function-bearing delta for that slot and dropped
+    # at stream end when the slot never becomes a call.
+    pending_metadata: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Function-bearing deltas held back while an earlier slot is still pending
+    # metadata, so LangChain sees the calls in slot order.
+    held_tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+    def drain_releasable_tool_calls(self, *, flush: bool = False) -> list[dict[str, Any]]:
+        """Return held calls that are no longer blocked, in slot order.
+
+        A held slot stays blocked while an earlier slot still waits for its
+        function payload. With ``flush`` the pending metadata slots are dropped
+        (they never became calls), so every remaining held call is released.
+        """
+        if flush:
+            self.pending_metadata.clear()
+        released: list[dict[str, Any]] = []
+        while self.held_tool_calls:
+            slot = min(self.held_tool_calls)
+            if not flush and any(pending < slot for pending in self.pending_metadata):
+                break
+            released.append(self.held_tool_calls.pop(slot))
+        return released
 
 
 _CURRENT_STREAM_STATE: ContextVar[_StreamSignatureState | None] = ContextVar(
@@ -84,7 +106,9 @@ def _canonical_args(value: Any) -> Any:
         if not stripped:
             return {}
         try:
-            return json.loads(stripped)
+            # LangChain's non-streaming tool parser accepts control characters
+            # inside JSON strings (``strict=False``), so match that leniency.
+            return json.loads(stripped, strict=False)
         except (ValueError, RecursionError):
             return value
     return value
@@ -97,7 +121,7 @@ def _is_valid_json_object_args(raw_args: str | None) -> bool:
     if not stripped:
         return True
     try:
-        return isinstance(json.loads(stripped), dict)
+        return isinstance(json.loads(stripped, strict=False), dict)
     except (ValueError, RecursionError):
         return False
 
@@ -116,7 +140,7 @@ def _partial_parsed_object_args(raw_args: str | None) -> Any:
     if not stripped:
         return {}
     try:
-        parsed = parse_partial_json(stripped)
+        parsed = parse_partial_json(stripped, strict=False)
     except (ValueError, RecursionError):
         return _UNPARSED_ARGS
     return parsed if isinstance(parsed, dict) else _UNPARSED_ARGS
@@ -400,6 +424,36 @@ def _merge_deferred_tool_call(
     return merged
 
 
+def _merge_streamed_tool_call(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge two streamed deltas for the same slot, concatenating function fragments."""
+    merged = dict(existing)
+    for key, value in incoming.items():
+        if key == "function" and isinstance(value, Mapping):
+            function = dict(merged["function"]) if isinstance(merged.get("function"), Mapping) else {}
+            for f_key, f_value in value.items():
+                if f_key in ("name", "arguments"):
+                    if isinstance(f_value, str):
+                        left = function.get(f_key)
+                        function[f_key] = (left if isinstance(left, str) else "") + f_value
+                elif f_value is not None:
+                    function[f_key] = f_value
+            merged["function"] = function
+        elif key == "extra_content" and isinstance(value, Mapping) and isinstance(merged.get("extra_content"), Mapping):
+            extra = dict(merged["extra_content"])
+            for e_key, e_value in value.items():
+                if e_key == "google" and isinstance(e_value, Mapping) and isinstance(extra.get("google"), Mapping):
+                    extra["google"] = {**dict(extra["google"]), **dict(e_value)}
+                else:
+                    extra[e_key] = e_value
+            merged["extra_content"] = extra
+        elif key in ("id", "index"):
+            if value not in (None, ""):
+                merged[key] = value
+        elif value is not None:
+            merged[key] = value
+    return merged
+
+
 def _sanitize_chunk_for_super(
     chunk: dict[str, Any],
     *,
@@ -432,11 +486,11 @@ def _sanitize_chunk_for_super(
             new_choices.append(choice)
             continue
         delta = choice.get("delta")
-        if not isinstance(delta, Mapping) or not isinstance(delta.get("tool_calls"), list):
+        if not isinstance(delta, Mapping):
             new_choices.append(choice)
             continue
 
-        raw_tcs = delta["tool_calls"]
+        raw_tcs = delta["tool_calls"] if isinstance(delta.get("tool_calls"), list) else []
         sanitized_tcs: list[Any] = []
         tc_changed = False
         for raw_tc in raw_tcs:
@@ -455,21 +509,56 @@ def _sanitize_chunk_for_super(
             has_indexed_func_payload = has_func_dict and (raw_func.get("name") is not None or raw_func.get("arguments") is not None)
             has_unindexed_func_payload = has_func_dict and (_as_non_empty_str(raw_func.get("name")) is not None or _as_non_empty_str(raw_func.get("arguments")) is not None)
 
-            is_metadata_for_unindexed = has_index and has_id and not has_unindexed_func_payload and stream_state is not None and call_id not in stream_state.indexed_slots_by_id and stream_state.unindexed_call_counts.get(call_id, 0) > 0
-            # An indexed metadata-only delta may announce a real call whose
-            # function arrives later (even for an ID already used by unindexed
-            # calls). Buffer it for the slot instead of forwarding it (which
-            # would fabricate a phantom call when no function follows) or
-            # dropping it (which would lose the ID and signature when one does).
-            if is_metadata_for_unindexed:
-                assert slot_index is not None
-                pending = {k: v for k, v in dict(tc_map).items() if k != "index"}
-                previous = stream_state.deferred_indexed_tool_calls.get(slot_index)
-                metadata_only = _merge_deferred_tool_call(previous, pending) if previous is not None else pending
-                metadata_only["index"] = slot_index
-                stream_state.deferred_indexed_tool_calls[slot_index] = metadata_only
-                tc_changed = True
-                continue
+            if stream_state is not None and slot_index is not None:
+                if has_id and not has_indexed_func_payload:
+                    # Indexed metadata-only delta (no function payload).
+                    if slot_index in stream_state.held_tool_calls:
+                        held = _merge_deferred_tool_call(stream_state.held_tool_calls[slot_index], dict(tc_map))
+                        held["index"] = slot_index
+                        stream_state.held_tool_calls[slot_index] = held
+                        tc_changed = True
+                        continue
+                    if slot_index not in stream_state.function_slots:
+                        # The function for this slot may still arrive in a later
+                        # delta: hold the metadata so the slot does not become a
+                        # phantom call while the ID and signature are kept for
+                        # the real call.
+                        pending = {k: v for k, v in dict(tc_map).items() if k != "index"}
+                        previous = stream_state.pending_metadata.get(slot_index)
+                        metadata_only = _merge_deferred_tool_call(previous, pending) if previous is not None else pending
+                        metadata_only["index"] = slot_index
+                        stream_state.pending_metadata[slot_index] = metadata_only
+                        tc_changed = True
+                        continue
+                    # Late metadata for a slot that already supplied function
+                    # data: forward it so the call picks up the ID and signature.
+                elif has_indexed_func_payload:
+                    stream_state.function_slots.add(slot_index)
+                    buffered = stream_state.pending_metadata.pop(slot_index, None)
+                    if buffered is not None:
+                        merged_tc = _merge_deferred_tool_call(buffered, dict(tc_map))
+                        merged_tc["index"] = slot_index
+                        if not isinstance(merged_tc.get("function"), Mapping):
+                            merged_tc["function"] = {"name": None, "arguments": None}
+                        raw_tc = merged_tc
+                        tc_map = merged_tc
+                        raw_func = merged_tc["function"]
+                        has_func_dict = True
+                        has_indexed_func_payload = True
+                        has_valid_or_null_index = True
+                        call_id = _as_call_id(tc_map.get("id"))
+                        has_id = call_id is not None
+                        tc_changed = True
+                    if any(pending < slot_index for pending in stream_state.pending_metadata):
+                        # An earlier slot still waits for its function: hold this
+                        # call back so LangChain sees the calls in slot order.
+                        previous_held = stream_state.held_tool_calls.get(slot_index)
+                        held = _merge_streamed_tool_call(previous_held, tc_map) if previous_held is not None else dict(tc_map)
+                        held["index"] = slot_index
+                        stream_state.held_tool_calls[slot_index] = held
+                        tc_changed = True
+                        continue
+
             should_forward = (has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload
             if not should_forward:
                 # Pure signature/metadata-only delta (including unindexed or
@@ -478,37 +567,29 @@ def _sanitize_chunk_for_super(
                 tc_changed = True
                 continue
 
-            if stream_state is not None and slot_index is not None and slot_index in stream_state.deferred_indexed_tool_calls:
-                buffered = stream_state.deferred_indexed_tool_calls.pop(slot_index)
-                merged_tc = _merge_deferred_tool_call(buffered, dict(tc_map))
-                merged_tc["index"] = slot_index
-                if not isinstance(merged_tc.get("function"), Mapping):
-                    merged_tc["function"] = {"name": None, "arguments": None}
-                raw_tc = merged_tc
-                tc_map = merged_tc
-                call_id = _as_call_id(tc_map.get("id"))
-                has_id = call_id is not None
-                raw_func = tc_map.get("function")
-                has_func_dict = isinstance(raw_func, Mapping)
-                has_valid_or_null_index = True
-                tc_changed = True
-
-            if stream_state is not None and call_id is not None:
-                if has_index:
-                    assert slot_index is not None
-                    stream_state.indexed_slots_by_id.setdefault(call_id, set()).add(slot_index)
-                else:
-                    stream_state.unindexed_call_counts[call_id] = stream_state.unindexed_call_counts.get(call_id, 0) + 1
-
             if has_valid_or_null_index and has_func_dict:
                 sanitized_tcs.append(raw_tc)
-                continue
+            else:
+                tc_changed = True
+                fixed_tc = dict(tc_map)
+                fixed_tc["index"] = slot_index
+                fixed_tc["function"] = dict(raw_func) if has_func_dict else {"name": None, "arguments": None}
+                sanitized_tcs.append(fixed_tc)
 
-            tc_changed = True
-            fixed_tc = dict(tc_map)
-            fixed_tc["index"] = slot_index
-            fixed_tc["function"] = dict(raw_func) if has_func_dict else {"name": None, "arguments": None}
-            sanitized_tcs.append(fixed_tc)
+        if stream_state is not None:
+            # Release held calls only after this delta's own calls so their
+            # relative slot order is preserved.
+            released = stream_state.drain_releasable_tool_calls()
+            if released:
+                sanitized_tcs.extend(released)
+                tc_changed = True
+            if choice.get("finish_reason") is not None:
+                # The stream is ending: metadata-only slots never became calls,
+                # so drop them and release every held call.
+                released = stream_state.drain_releasable_tool_calls(flush=True)
+                if released:
+                    sanitized_tcs.extend(released)
+                    tc_changed = True
 
         if tc_changed:
             changed = True
@@ -602,6 +683,24 @@ def _restore_assistant_messages(
 class PatchedChatOpenAI(GuardedChatOpenAI):
     """ChatOpenAI with ``thought_signature`` preservation for Gemini thinking via OpenAI gateway."""
 
+    def _flush_stream_tool_calls(self, state: _StreamSignatureState) -> ChatGenerationChunk | None:
+        """Emit held tool calls when a stream ends without a finish-reason delta."""
+        released = state.drain_releasable_tool_calls(flush=True)
+        if not released:
+            return None
+        tool_call_chunks: list[dict[str, Any]] = []
+        for tc in released:
+            raw_func = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+            tool_call_chunks.append(
+                tool_call_chunk(
+                    name=raw_func.get("name"),
+                    args=raw_func.get("arguments"),
+                    id=_as_call_id(tc.get("id")),
+                    index=_as_slot_index(tc.get("index")),
+                )
+            )
+        return ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=tool_call_chunks))
+
     def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
         state = _StreamSignatureState()
         inner = super()._stream(*args, **kwargs)
@@ -616,6 +715,9 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
                 finally:
                     _CURRENT_STREAM_STATE.reset(token)
                 yield chunk
+            flushed = self._flush_stream_tool_calls(state)
+            if flushed is not None:
+                yield flushed
         finally:
             close = getattr(inner, "close", None)
             if callable(close):
@@ -635,6 +737,9 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
                 finally:
                     _CURRENT_STREAM_STATE.reset(token)
                 yield chunk
+            flushed = self._flush_stream_tool_calls(state)
+            if flushed is not None:
+                yield flushed
         finally:
             aclose = getattr(inner, "aclose", None)
             if callable(aclose):
@@ -945,6 +1050,11 @@ def sync_openai_tool_signature_metadata(
         additional_kwargs.pop(_TOOL_SIGNATURES_KEY, None)
 
 
+def _record_binding_rank(record: _CoalescedToolSignature) -> tuple[bool, bool]:
+    """Prefer a record with an explicit name and captured args over unbound metadata."""
+    return (record.name is not None, record.args_text is not None)
+
+
 def _record_args_match(record: _CoalescedToolSignature, p_args: Any) -> bool:
     """Whether a captured record's args match a payload call's canonical args.
 
@@ -1006,16 +1116,16 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
             if p_args is not _UNPARSED_ARGS:
                 args_filtered = [idx for idx in name_filtered if _record_args_match(records[idx], p_args)]
                 if args_filtered:
-                    matched_idx = args_filtered[0]
+                    matched_idx = max(args_filtered, key=lambda idx: _record_binding_rank(records[idx]))
                 else:
                     # Keep valid JSON-object calls apart from malformed raw
                     # arguments when both share the same id and name.
                     is_object_args = isinstance(p_args, dict)
                     kind_filtered = [idx for idx in name_filtered if _is_valid_json_object_args(records[idx].args_text) == is_object_args]
                     if kind_filtered:
-                        matched_idx = kind_filtered[0]
+                        matched_idx = max(kind_filtered, key=lambda idx: _record_binding_rank(records[idx]))
             if matched_idx is None:
-                matched_idx = name_filtered[0]
+                matched_idx = max(name_filtered, key=lambda idx: _record_binding_rank(records[idx]))
 
         if matched_idx is not None:
             assigned[payload_idx] = matched_idx
@@ -1056,9 +1166,11 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
         if p_args is not _UNPARSED_ARGS:
             args_matches = [idx for idx in eligible if _record_args_match(records[idx], p_args)]
             if args_matches:
-                matched_idx = args_matches[0]
+                matched_idx = max(args_matches, key=lambda idx: _record_binding_rank(records[idx]))
         if matched_idx is None:
-            matched_idx = payload_idx if payload_idx in eligible else eligible[0]
+            bound = [idx for idx in eligible if _record_binding_rank(records[idx]) != (False, False)]
+            candidates = bound or eligible
+            matched_idx = payload_idx if payload_idx in candidates else candidates[0]
 
         assigned[payload_idx] = matched_idx
         used_indices.add(matched_idx)
