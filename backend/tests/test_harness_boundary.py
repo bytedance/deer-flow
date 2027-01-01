@@ -3,7 +3,6 @@
 import ast
 import importlib.machinery
 import importlib.util
-from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -302,16 +301,6 @@ def _bound_target_names(target: ast.AST) -> list[str]:
     return []
 
 
-def _pattern_bound_names(pattern: ast.pattern) -> list[str]:
-    names: list[str] = []
-    for node in ast.walk(pattern):
-        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            names.append(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            names.append(node.rest)
-    return names
-
-
 def _param_names(args: ast.arguments) -> list[str]:
     names = [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
     if args.vararg:
@@ -336,58 +325,25 @@ class _ScopeFrame:
     modules: dict[str, set[str]]
     globals_: set[str]
     nonlocals_: set[str]
-    locals_: set[str]
-    deferred: list[tuple[str, list[ast.AST], list[str]]]
-
-    def snapshot(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-        return (
-            {k: set(v) for k, v in self.names.items()},
-            {k: set(v) for k, v in self.modules.items()},
-        )
-
-    def restore(self, state: tuple[dict[str, set[str]], dict[str, set[str]]]) -> None:
-        self.names = {k: set(v) for k, v in state[0].items()}
-        self.modules = {k: set(v) for k, v in state[1].items()}
-
-
-def _always_terminates(stmts: list[ast.stmt]) -> bool:
-    if not stmts:
-        return False
-    last = stmts[-1]
-    if isinstance(last, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
-        return True
-    if isinstance(last, ast.If):
-        return bool(last.orelse) and _always_terminates(last.body) and _always_terminates(last.orelse)
-    return False
-
-
-def _merge_states(
-    states: list[tuple[dict[str, set[str]], dict[str, set[str]]]],
-    *,
-    default_name: Callable[[str], set[str]] | None = None,
-    default_module: Callable[[str], set[str]] | None = None,
-) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    merged_names: dict[str, set[str]] = {}
-    merged_modules: dict[str, set[str]] = {}
-    all_name_keys = {key for names, _ in states for key in names}
-    all_mod_keys = {key for _, modules in states for key in modules}
-    for key in all_name_keys:
-        fallback = default_name(key) if default_name is not None else set()
-        merged_names[key] = set().union(*(names[key] if key in names else fallback for names, _ in states))
-    for key in all_mod_keys:
-        fallback = default_module(key) if default_module is not None else set()
-        merged_modules[key] = set().union(*(modules[key] if key in modules else fallback for _, modules in states))
-    return merged_names, merged_modules
 
 
 class _PrivateFrameworkScanner(ast.NodeVisitor):
-    """Intraprocedural AST guard for private LangChain/LangGraph imports.
+    """Flow-insensitive lexical-scope AST guard for private LangChain/LangGraph imports.
 
-    Covers static/dynamic imports with literal module strings, lexical scopes
-    (module/function/class/lambda/comprehension, ``global``/``nonlocal``),
-    disk-verified module paths (with lowercase fallback for uninstalled extras),
-    and intraprocedural control flow. Intentionally out of scope: interprocedural
-    dataflow, container/object attribute mutation, and non-literal dynamic names.
+    Design contract (conservative over-approximation):
+    - Scopes are isolated lexically (module, function, class, lambda, comprehension),
+      honoring ``global`` (direct module lookup), ``nonlocal`` (enclosing functions),
+      class LEGB rules, and comprehension walrus bindings in the enclosing scope.
+    - Within a single scope, bindings for a name are unioned flow-insensitively:
+      control flow (``if``, loops/``break``/``continue``, ``try``/``except*``/``finally``,
+      ``match``, short-circuiting) cannot hide a module alias in that scope.
+      Reusing a framework module alias for a non-module instance in the same scope
+      is intentionally flagged conservatively (use distinct names such as ``sdk`` / ``client``).
+    - Installed framework packages are verified on disk without importing submodules
+      (exempting non-modules like ``logger`` and ``BaseTool``); uninstalled optional
+      extras fall back to lowercase submodule segments.
+    - Non-goals: interprocedural dataflow, container/attribute mutation, and
+      non-literal dynamic import paths.
     """
 
     _DYNAMIC_IMPORT_FUNCS = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
@@ -395,52 +351,19 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def __init__(self) -> None:
         self.targets: dict[str, int] = {}
         self._scopes: list[_ScopeFrame] = []
-        self._break_exits: list[tuple[int, list[tuple[dict[str, set[str]], dict[str, set[str]]]]]] = []
-        self._except_entries: list[tuple[int, list[tuple[dict[str, set[str]], dict[str, set[str]]]]]] = []
-
-    def _record_except_state(self) -> None:
-        depth = len(self._scopes)
-        for scope_depth, states in self._except_entries:
-            if scope_depth == depth:
-                states.append(self._scopes[-1].snapshot())
-
-    def _defer_callable(self, body: list[ast.AST], params: list[str]) -> None:
-        owner = next(frame for frame in reversed(self._scopes) if frame.kind != "class")
-        owner.deferred.append(("function", body, params))
 
     def _record(self, target: str, lineno: int) -> None:
         parts = target.split(".")
         if _is_framework_package(parts[0]) and any(_is_private_segment(part) for part in parts[1:]):
             self.targets.setdefault(target, lineno)
 
-    def _merge_frame_states(self, states: list[tuple[dict[str, set[str]], dict[str, set[str]]]]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-        frame = self._scopes[-1]
-
-        def fallback(key: str, *, modules_only: bool) -> set[str]:
-            if key in frame.globals_:
-                mod_table = self._scopes[0].modules if modules_only else self._scopes[0].names
-                return mod_table.get(key, set() if modules_only else {key})
-            if key in frame.nonlocals_:
-                return self._lookup_outer_nonlocal(len(self._scopes) - 1, key, modules_only=modules_only)
-            return set()
-
-        return _merge_states(
-            states,
-            default_name=lambda key: fallback(key, modules_only=False),
-            default_module=lambda key: fallback(key, modules_only=True),
-        )
-
-    def _lookup_outer_nonlocal(self, start_idx: int, name: str, *, modules_only: bool) -> set[str]:
-        outer_idx = start_idx - 1
-        while outer_idx > 0:
-            outer = self._scopes[outer_idx]
-            if outer.kind == "function":
-                outer_table = outer.modules if modules_only else outer.names
-                if name in outer_table:
-                    return outer_table[name]
-                if name in outer.locals_:
-                    return set()
-            outer_idx -= 1
+    def _lookup_nonlocal(self, start_idx: int, name: str, *, modules_only: bool) -> set[str]:
+        for outer in reversed(self._scopes[1:start_idx]):
+            if outer.kind != "function":
+                continue
+            table = outer.modules if modules_only else outer.names
+            if name in table:
+                return table[name]
         return set()
 
     def _lookup(self, name: str, *, modules_only: bool) -> set[str]:
@@ -448,16 +371,16 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         while idx >= 0:
             frame = self._scopes[idx]
             table = frame.modules if modules_only else frame.names
-            if name in table:
+            if frame.kind == "class":
+                if table.get(name):
+                    return table[name]
+            elif name in table:
                 return table[name]
             if name in frame.globals_:
-                module_frame = self._scopes[0]
-                module_table = module_frame.modules if modules_only else module_frame.names
-                return module_table.get(name, set() if modules_only else {name})
+                mod_table = self._scopes[0].modules if modules_only else self._scopes[0].names
+                return mod_table.get(name, set() if modules_only else {name})
             if name in frame.nonlocals_:
-                return self._lookup_outer_nonlocal(idx, name, modules_only=modules_only)
-            if frame.kind == "function" and name in frame.locals_:
-                return set()
+                return self._lookup_nonlocal(idx, name, modules_only=modules_only)
             idx -= 1
             while idx > 0 and self._scopes[idx].kind == "class":
                 idx -= 1
@@ -528,20 +451,46 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 resolved.add(candidate)
         return resolved
 
-    def _scan_scope_declarations(self, nodes: list[ast.AST], *, initial_locals: list[str] | None = None) -> tuple[set[str], set[str], set[str]]:
+    def _collect_scope(
+        self,
+        kind: str,
+        nodes: list[ast.AST],
+        *,
+        initial_locals: list[str] | None = None,
+        is_comprehension: bool = False,
+    ) -> tuple[_ScopeFrame, list[tuple[str, ast.expr]]]:
+        names: dict[str, set[str]] = {}
+        modules: dict[str, set[str]] = {}
         globals_: set[str] = set()
         nonlocals_: set[str] = set()
-        locals_: set[str] = set(initial_locals or ())
+        assignments: list[tuple[str, ast.expr]] = []
+
+        def mark_local(name: str) -> None:
+            names.setdefault(name, set())
+            modules.setdefault(name, set())
+
+        for local in initial_locals or ():
+            mark_local(local)
+
+        def collect_comp_walrus(node: ast.AST) -> None:
+            if isinstance(node, ast.Lambda):
+                return
+            if isinstance(node, ast.NamedExpr):
+                mark_local(node.target.id)
+                assignments.append((node.target.id, node.value))
+            for child in ast.iter_child_nodes(node):
+                collect_comp_walrus(child)
 
         def walk_shallow(node: ast.AST) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                locals_.add(node.name)
+                mark_local(node.name)
                 return
             if isinstance(node, ast.Lambda):
                 return
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                if node.generators:
-                    walk_shallow(node.generators[0].iter)
+                if not is_comprehension:
+                    # Walrus targets inside comprehensions bind in the enclosing scope.
+                    collect_comp_walrus(node)
                 return
             if isinstance(node, ast.Global):
                 globals_.update(node.names)
@@ -551,344 +500,112 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 return
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    locals_.add(alias.asname or alias.name.partition(".")[0])
+                    self._record(alias.name, alias.lineno)
+                    root = alias.name.partition(".")[0]
+                    bound = alias.asname or root
+                    target = alias.name if alias.asname else root
+                    names.setdefault(bound, set()).add(target)
+                    modules.setdefault(bound, set()).add(target)
                 return
             if isinstance(node, ast.ImportFrom):
+                if node.level:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            mark_local(alias.asname or alias.name)
+                    return
                 for alias in node.names:
-                    if alias.name != "*":
-                        locals_.add(alias.asname or alias.name)
+                    target = f"{node.module}.{alias.name}"
+                    self._record(target, alias.lineno)
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    names.setdefault(bound, set()).add(target)
+                    status = _module_path_status(target)
+                    if status is True or (status is None and alias.name == alias.name.lower()):
+                        modules.setdefault(bound, set()).add(target)
+                    else:
+                        modules.setdefault(bound, set())
                 return
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    locals_.update(_bound_target_names(target))
+                    for name in _bound_target_names(target):
+                        mark_local(name)
+                    assignments.extend(_assignment_pairs(target, node.value))
             elif isinstance(node, ast.AnnAssign):
-                locals_.update(_bound_target_names(node.target))
-            elif isinstance(node, ast.NamedExpr):
-                locals_.add(node.target.id)
+                for name in _bound_target_names(node.target):
+                    mark_local(name)
+                if node.value is not None:
+                    assignments.extend(_assignment_pairs(node.target, node.value))
+            elif isinstance(node, ast.NamedExpr) and not is_comprehension:
+                mark_local(node.target.id)
+                assignments.append((node.target.id, node.value))
             elif isinstance(node, (ast.For, ast.AsyncFor)):
-                locals_.update(_bound_target_names(node.target))
+                for name in _bound_target_names(node.target):
+                    mark_local(name)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     if item.optional_vars is not None:
-                        locals_.update(_bound_target_names(item.optional_vars))
+                        for name in _bound_target_names(item.optional_vars):
+                            mark_local(name)
             elif isinstance(node, ast.ExceptHandler) and node.name:
-                locals_.add(node.name)
-            elif isinstance(node, ast.MatchAs) and node.name:
-                locals_.add(node.name)
-            elif isinstance(node, ast.MatchStar) and node.name:
-                locals_.add(node.name)
+                mark_local(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                mark_local(node.name)
             elif isinstance(node, ast.MatchMapping) and node.rest:
-                locals_.add(node.rest)
+                mark_local(node.rest)
 
             for child in ast.iter_child_nodes(node):
                 walk_shallow(child)
 
         for stmt in nodes:
             walk_shallow(stmt)
-        locals_ -= globals_ | nonlocals_
-        return globals_, nonlocals_, locals_
 
-    def _bind_non_module(self, name: str) -> None:
-        frame = self._scopes[-1]
-        frame.names[name] = set()
-        frame.modules[name] = set()
-        self._record_except_state()
+        for name in globals_ | nonlocals_:
+            if not names.get(name):
+                names.pop(name, None)
+            if not modules.get(name):
+                modules.pop(name, None)
+        return _ScopeFrame(kind=kind, names=names, modules=modules, globals_=globals_, nonlocals_=nonlocals_), assignments
 
-    def _bind_expression(self, name: str, value: ast.expr) -> None:
-        frame = self._scopes[-1]
-        resolved_mods = self._resolve_module_expr(value)
-        func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
-        frame.modules[name] = set(resolved_mods)
-        frame.names[name] = resolved_mods | func_paths
-        self._record_except_state()
-
-    def _visit_scope(self, kind: str, nodes: list[ast.AST], *, initial_locals: list[str] | None = None) -> None:
-        globals_, nonlocals_, locals_ = self._scan_scope_declarations(nodes, initial_locals=initial_locals)
-        names = {local: set() for local in initial_locals or ()}
-        modules = {local: set() for local in initial_locals or ()}
-        frame = _ScopeFrame(kind=kind, names=names, modules=modules, globals_=globals_, nonlocals_=nonlocals_, locals_=locals_, deferred=[])
+    def _visit_scope(
+        self,
+        kind: str,
+        nodes: list[ast.AST],
+        *,
+        initial_locals: list[str] | None = None,
+        is_comprehension: bool = False,
+    ) -> None:
+        frame, assignments = self._collect_scope(kind, nodes, initial_locals=initial_locals, is_comprehension=is_comprehension)
         self._scopes.append(frame)
         try:
+            changed = True
+            while changed and assignments:
+                changed = False
+                for target_name, value in assignments:
+                    resolved_mods = self._resolve_module_expr(value)
+                    if resolved_mods:
+                        mod_set = frame.modules.setdefault(target_name, set())
+                        if target_name in frame.globals_:
+                            mod_set.update(self._scopes[0].modules.get(target_name, set()))
+                        elif target_name in frame.nonlocals_:
+                            mod_set.update(self._lookup_nonlocal(len(self._scopes) - 1, target_name, modules_only=True))
+                        if not resolved_mods.issubset(mod_set):
+                            mod_set.update(resolved_mods)
+                            frame.names.setdefault(target_name, set()).update(resolved_mods)
+                            changed = True
+                    func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
+                    if func_paths:
+                        name_set = frame.names.setdefault(target_name, set())
+                        if not func_paths.issubset(name_set):
+                            name_set.update(func_paths)
+                            changed = True
             for node in nodes:
                 self.visit(node)
-            for child_kind, child_body, child_locals in frame.deferred:
-                self._visit_scope(child_kind, child_body, initial_locals=child_locals)
         finally:
             self._scopes.pop()
 
     def visit_Module(self, node: ast.Module) -> None:
         self._visit_scope("module", list(node.body))
-
-    def visit_Import(self, node: ast.Import) -> None:
-        frame = self._scopes[-1]
-        for alias in node.names:
-            self._record(alias.name, alias.lineno)
-            root = alias.name.partition(".")[0]
-            bound = alias.asname or root
-            target = alias.name if alias.asname else root
-            frame.names[bound] = {target}
-            frame.modules[bound] = {target}
-        self._record_except_state()
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        frame = self._scopes[-1]
-        if node.level:
-            for alias in node.names:
-                if alias.name != "*":
-                    self._bind_non_module(alias.asname or alias.name)
-            return
-        for alias in node.names:
-            target = f"{node.module}.{alias.name}"
-            self._record(target, alias.lineno)
-            if alias.name == "*":
-                continue
-            bound = alias.asname or alias.name
-            frame.names[bound] = {target}
-            status = _module_path_status(target)
-            if status is True or (status is None and alias.name == alias.name.lower()):
-                frame.modules[bound] = {target}
-            else:
-                frame.modules[bound] = set()
-        self._record_except_state()
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        self.visit(node.value)
-        resolved_pairs: list[tuple[str, set[str], set[str]]] = []
-        paired_names: set[str] = set()
-        for target in node.targets:
-            for name, expr in _assignment_pairs(target, node.value):
-                mods = self._resolve_module_expr(expr)
-                funcs = {p for p in self._resolve_name_paths(expr) if p in self._DYNAMIC_IMPORT_FUNCS}
-                resolved_pairs.append((name, mods, mods | funcs))
-                paired_names.add(name)
-        for target in node.targets:
-            for name in _bound_target_names(target):
-                if name not in paired_names:
-                    self._bind_non_module(name)
-            if not isinstance(target, ast.Name):
-                self.visit(target)
-        frame = self._scopes[-1]
-        for name, mods, all_names in resolved_pairs:
-            frame.modules[name] = mods
-            frame.names[name] = all_names
-        if resolved_pairs:
-            self._record_except_state()
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        self.visit(node.annotation)
-        if node.value is None:
-            if not isinstance(node.target, ast.Name):
-                self.visit(node.target)
-            return
-        self.visit(node.value)
-        if isinstance(node.target, ast.Name):
-            self._bind_expression(node.target.id, node.value)
-        else:
-            for name in _bound_target_names(node.target):
-                self._bind_non_module(name)
-            self.visit(node.target)
-
-    def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        self.visit(node.target)
-        self.visit(node.value)
-        if isinstance(node.target, ast.Name):
-            self._bind_non_module(node.target.id)
-
-    def visit_Delete(self, node: ast.Delete) -> None:
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                self._bind_non_module(target.id)
-            else:
-                self.visit(target)
-
-    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        self.visit(node.value)
-        self._bind_expression(node.target.id, node.value)
-
-    def visit_If(self, node: ast.If) -> None:
-        self.visit(node.test)
-        frame = self._scopes[-1]
-        before = frame.snapshot()
-        for stmt in node.body:
-            self.visit(stmt)
-        after_body = frame.snapshot()
-        frame.restore(before)
-        for stmt in node.orelse:
-            self.visit(stmt)
-        after_else = frame.snapshot()
-        live: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
-        if not _always_terminates(node.body):
-            live.append(after_body)
-        if not _always_terminates(node.orelse):
-            live.append(after_else)
-        frame.restore(self._merge_frame_states(live) if live else before)
-
-    def visit_Break(self, node: ast.Break) -> None:
-        if self._break_exits and self._break_exits[-1][0] == len(self._scopes):
-            self._break_exits[-1][1].append(self._scopes[-1].snapshot())
-
-    def _visit_loop(self, header_expr: ast.expr, target: ast.AST | None, body: list[ast.stmt], orelse: list[ast.stmt]) -> None:
-        self.visit(header_expr)
-        frame = self._scopes[-1]
-        before = frame.snapshot()
-        breaks: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
-        self._break_exits.append((len(self._scopes), breaks))
-        try:
-            for _ in range(2):
-                if target is None:
-                    self.visit(header_expr)
-                else:
-                    for name in _bound_target_names(target):
-                        self._bind_non_module(name)
-                    if not isinstance(target, ast.Name):
-                        self.visit(target)
-                for stmt in body:
-                    self.visit(stmt)
-                frame.restore(self._merge_frame_states([before, frame.snapshot()]))
-        finally:
-            self._break_exits.pop()
-        for stmt in orelse:
-            self.visit(stmt)
-        if breaks:
-            exits = list(breaks)
-            if not _always_terminates(orelse):
-                exits.append(frame.snapshot())
-            frame.restore(self._merge_frame_states(exits))
-
-    def visit_For(self, node: ast.For) -> None:
-        self._visit_loop(node.iter, node.target, node.body, node.orelse)
-
-    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self._visit_loop(node.iter, node.target, node.body, node.orelse)
-
-    def visit_While(self, node: ast.While) -> None:
-        self._visit_loop(node.test, None, node.body, node.orelse)
-
-    def _visit_with(self, items: list[ast.withitem], body: list[ast.stmt]) -> None:
-        for item in items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                for name in _bound_target_names(item.optional_vars):
-                    self._bind_non_module(name)
-                if not isinstance(item.optional_vars, ast.Name):
-                    self.visit(item.optional_vars)
-        for stmt in body:
-            self.visit(stmt)
-
-    def visit_With(self, node: ast.With) -> None:
-        self._visit_with(node.items, node.body)
-
-    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-        self._visit_with(node.items, node.body)
-
-    def _replay_finally(
-        self,
-        finalbody: list[ast.stmt],
-        start_state: tuple[dict[str, set[str]], dict[str, set[str]]],
-    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-        frame = self._scopes[-1]
-        owner = next(scope for scope in reversed(self._scopes) if scope.kind != "class")
-        deferred_len = len(owner.deferred)
-        saved_breaks = self._break_exits
-        saved_excepts = self._except_entries
-        self._break_exits = []
-        self._except_entries = []
-        try:
-            frame.restore(start_state)
-            for stmt in finalbody:
-                self.visit(stmt)
-            return frame.snapshot()
-        finally:
-            del owner.deferred[deferred_len:]
-            self._break_exits = saved_breaks
-            self._except_entries = saved_excepts
-
-    def _visit_try(self, node: ast.Try | ast.TryStar) -> None:
-        frame = self._scopes[-1]
-        before = frame.snapshot()
-        active_breaks = self._break_exits[-1][1] if self._break_exits and self._break_exits[-1][0] == len(self._scopes) else None
-        breaks_start = len(active_breaks) if active_breaks is not None else 0
-        try_states: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = [before]
-        self._except_entries.append((len(self._scopes), try_states))
-        try:
-            for stmt in node.body:
-                self.visit(stmt)
-                try_states.append(frame.snapshot())
-        finally:
-            self._except_entries.pop()
-        after_try = frame.snapshot()
-        handler_entry = self._merge_frame_states([*try_states, after_try])
-        all_exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = [after_try]
-        live_exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
-        for handler in node.handlers:
-            frame.restore(handler_entry)
-            if handler.type is not None:
-                self.visit(handler.type)
-            if handler.name:
-                self._bind_non_module(handler.name)
-            for stmt in handler.body:
-                self.visit(stmt)
-            snap = frame.snapshot()
-            all_exits.append(snap)
-            if not _always_terminates(handler.body):
-                live_exits.append(snap)
-        frame.restore(after_try)
-        for stmt in node.orelse:
-            self.visit(stmt)
-        else_snap = frame.snapshot()
-        all_exits.append(else_snap)
-        if not (_always_terminates(node.body) or _always_terminates(node.orelse)):
-            live_exits.append(else_snap)
-        normal_state = self._merge_frame_states(live_exits) if live_exits else before
-        if node.finalbody:
-            # Scan cleanup against exceptional/terminating exits too, then
-            # propagate pending break exits and normally continuing bindings through finally.
-            breaks_before_finally = len(active_breaks) if active_breaks is not None else 0
-            frame.restore(self._merge_frame_states([handler_entry, *all_exits]))
-            for stmt in node.finalbody:
-                self.visit(stmt)
-            if active_breaks is not None and breaks_before_finally > breaks_start:
-                pending_breaks = active_breaks[breaks_start:breaks_before_finally]
-                if _always_terminates(node.finalbody):
-                    del active_breaks[breaks_start:breaks_before_finally]
-                else:
-                    post_break = self._replay_finally(node.finalbody, self._merge_frame_states(pending_breaks))
-                    active_breaks[breaks_start:breaks_before_finally] = [post_break]
-            if live_exits:
-                frame.restore(self._replay_finally(node.finalbody, normal_state))
-            else:
-                frame.restore(before)
-        else:
-            frame.restore(normal_state)
-
-    def visit_Try(self, node: ast.Try) -> None:
-        self._visit_try(node)
-
-    def visit_TryStar(self, node: ast.TryStar) -> None:
-        self._visit_try(node)
-
-    def visit_Match(self, node: ast.Match) -> None:
-        self.visit(node.subject)
-        frame = self._scopes[-1]
-        before = frame.snapshot()
-        exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
-        exhaustive = False
-        for case in node.cases:
-            frame.restore(before)
-            self.visit(case.pattern)
-            for name in _pattern_bound_names(case.pattern):
-                self._bind_non_module(name)
-            if case.guard is not None:
-                self.visit(case.guard)
-            elif isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
-                exhaustive = True
-            for stmt in case.body:
-                self.visit(stmt)
-            if not _always_terminates(case.body):
-                exits.append(frame.snapshot())
-        if not exhaustive:
-            exits.append(before)
-        frame.restore(self._merge_frame_states(exits) if exits else before)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
@@ -902,8 +619,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 self.visit(arg.annotation)
         if node.returns is not None:
             self.visit(node.returns)
-        self._bind_non_module(node.name)
-        self._defer_callable(list(node.body), _param_names(node.args))
+        self._visit_scope("function", list(node.body), initial_locals=_param_names(node.args))
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
@@ -920,13 +636,12 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             self.visit(base)
         for keyword in node.keywords:
             self.visit(keyword)
-        self._bind_non_module(node.name)
         self._visit_scope("class", list(node.body))
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
             self.visit(default)
-        self._defer_callable([node.body], _param_names(node.args))
+        self._visit_scope("function", [node.body], initial_locals=_param_names(node.args))
 
     def _visit_comprehension(self, generators: list[ast.comprehension], elements: list[ast.AST]) -> None:
         if generators:
@@ -938,7 +653,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 body.append(gen.iter)
             body.extend(gen.ifs)
         body.extend(elements)
-        self._visit_scope("function", body, initial_locals=comp_locals)
+        self._visit_scope("function", body, initial_locals=comp_locals, is_comprehension=True)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
         self._visit_comprehension(node.generators, [node.elt])
@@ -1045,13 +760,6 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
     )
     assert _private_framework_imports(leak) == {"langgraph._internal": 3}
 
-    rebound = tmp_path / "rebound.py"
-    rebound.write_text(
-        "import langgraph_sdk as client\nclient = client.get_client()\nclient._transport\nimport langgraph_sdk as deleted\ndel deleted\ndeleted._transport\n",
-        encoding="utf-8",
-    )
-    assert _private_framework_imports(rebound) == {}
-
     global_hit = tmp_path / "global_hit.py"
     global_hit.write_text(
         "import langchain_openai.chat_models.base as pkg\ndef outer():\n    import os as pkg\n    def inner():\n        global pkg\n        return pkg._create_usage_metadata\n",
@@ -1076,20 +784,6 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         "langchain_optional.chat_models._sub_helper": 5,
     }
 
-    try_finally_rebind = tmp_path / "try_finally_rebind.py"
-    try_finally_rebind.write_text(
-        "import langgraph_sdk as client\ntry:\n    client = client.get_client()\nfinally:\n    pass\nclient._transport\n",
-        encoding="utf-8",
-    )
-    assert _private_framework_imports(try_finally_rebind) == {}
-
-    try_finally_cleanup = tmp_path / "try_finally_cleanup.py"
-    try_finally_cleanup.write_text(
-        "import langgraph_sdk as client\ndef run():\n    try:\n        return 1\n    finally:\n        client._async\n",
-        encoding="utf-8",
-    )
-    assert _private_framework_imports(try_finally_cleanup) == {"langgraph_sdk._async": 6}
-
     match_pattern = tmp_path / "match_pattern.py"
     match_pattern.write_text(
         "import langchain_openai.chat_models.base as base\n"
@@ -1111,58 +805,52 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         "langgraph_sdk._async": 7,
     }
 
-    class_body_read = tmp_path / "class_body_read.py"
-    class_body_read.write_text(
-        "import langchain_openai.chat_models.base as base\nclass Holder:\n    helper = base._create_usage_metadata\n    base = None\n    ignored = base._not_module\n",
+    class_and_late = tmp_path / "class_and_late.py"
+    class_and_late.write_text(
+        "class Late:\n    helper = base._create_usage_metadata\n    base = None\n    def run(self):\n        return base._convert_delta_to_message_chunk\nimport langchain_openai.chat_models.base as base\n",
         encoding="utf-8",
     )
-    assert _private_framework_imports(class_body_read) == {
-        "langchain_openai.chat_models.base._create_usage_metadata": 3,
+    assert _private_framework_imports(class_and_late) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 2,
+        "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 5,
     }
 
-    conditional_expr = tmp_path / "conditional_expr.py"
-    conditional_expr.write_text(
-        "import langchain_openai.chat_models.base as base\nimport langgraph_sdk as sdk\nselected = base if enabled else fallback\nselected._create_usage_metadata\nchosen = fallback or sdk\nchosen._async\n",
+    control_flow_union = tmp_path / "control_flow_union.py"
+    control_flow_union.write_text(
+        "from importlib import import_module\n"
+        "def check(cond, enabled, fallback):\n"
+        "    for _ in [1]:\n"
+        "        if cond:\n"
+        "            import langchain_openai.chat_models.base as loop_mod\n"
+        "            continue\n"
+        "        loop_mod = None\n"
+        "    loop_mod._create_usage_metadata\n"
+        "    try:\n"
+        "        raise ExceptionGroup('g', [ValueError(), TypeError()])\n"
+        "    except* ValueError:\n"
+        "        import langgraph_sdk as grp\n"
+        "    except* TypeError:\n"
+        "        grp._async\n"
+        "    selected = loop_mod if enabled else fallback\n"
+        "    enabled and (selected := object())\n"
+        "    selected._format_message_content\n"
+        "    [walrus_mod := import_module('langchain_openai.chat_models.base') for _ in [1]]\n"
+        "    walrus_mod._convert_delta_to_message_chunk\n",
         encoding="utf-8",
     )
-    assert _private_framework_imports(conditional_expr) == {
-        "langchain_openai.chat_models.base._create_usage_metadata": 4,
-        "langgraph_sdk._async": 6,
+    assert _private_framework_imports(control_flow_union) == {
+        "langchain_openai.chat_models.base._create_usage_metadata": 8,
+        "langgraph_sdk._async": 14,
+        "langchain_openai.chat_models.base._format_message_content": 17,
+        "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 19,
     }
 
-    loop_break_else = tmp_path / "loop_break_else.py"
-    loop_break_else.write_text(
-        "for _ in [1]:\n    import langchain_openai.chat_models.base as base\n    break\nelse:\n    base = object()\nbase._create_usage_metadata\n",
+    comp_shadow = tmp_path / "comp_shadow.py"
+    comp_shadow.write_text(
+        "import langgraph_sdk as outer\ndef isolated():\n    [outer := object() for _ in [1]]\n    return outer._transport\n",
         encoding="utf-8",
     )
-    assert _private_framework_imports(loop_break_else) == {
-        "langchain_openai.chat_models.base._create_usage_metadata": 6,
-    }
-
-    method_before_import = tmp_path / "method_before_import.py"
-    method_before_import.write_text(
-        "class Late:\n    def run(self):\n        return base._create_usage_metadata\nimport langchain_openai.chat_models.base as base\n",
-        encoding="utf-8",
-    )
-    assert _private_framework_imports(method_before_import) == {
-        "langchain_openai.chat_models.base._create_usage_metadata": 3,
-    }
-
-    break_through_finally = tmp_path / "break_through_finally.py"
-    break_through_finally.write_text(
-        "for _ in [1]:\n    try:\n        import langgraph_sdk as client\n        break\n    finally:\n        client = client.get_client()\nclient._transport\n",
-        encoding="utf-8",
-    )
-    assert _private_framework_imports(break_through_finally) == {}
-
-    try_intermediate_except = tmp_path / "try_intermediate_except.py"
-    try_intermediate_except.write_text(
-        "base = None\ntry:\n    import langchain_openai.chat_models.base as base\n    fail()\n    base = None\nexcept RuntimeError:\n    base._create_usage_metadata\n",
-        encoding="utf-8",
-    )
-    assert _private_framework_imports(try_intermediate_except) == {
-        "langchain_openai.chat_models.base._create_usage_metadata": 7,
-    }
+    assert _private_framework_imports(comp_shadow) == {}
 
 
 def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
