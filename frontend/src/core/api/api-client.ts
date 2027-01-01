@@ -782,7 +782,12 @@ async function fetchStream(
   ...[input, init]: Parameters<typeof fetch>
 ): Promise<Response> {
   const { limit, stop } = limitWait(init?.signal);
-  const response = await fetchFn(input, { ...init, signal: limit.signal });
+  const response = await fetchFn(input, {
+    ...init,
+    // Firefox held this back while another page still read the same reply.
+    cache: "no-store",
+    signal: limit.signal,
+  });
   return failCutEvent(response, stop);
 }
 

@@ -331,9 +331,14 @@ test("leaving a chat aborts its reads in the commit that removes it", async () =
   unmount();
 });
 
-test.each(["joined", "submitted"])(
-  "a %s stream that ends quietly after its chat was left is not a finished run",
-  async (kind) => {
+test.each([
+  ["joined", "chat"],
+  ["submitted", "chat"],
+  ["joined", "page"],
+  ["submitted", "page"],
+])(
+  "a %s stream that ends quietly after its %s was left is not a finished run",
+  async (kind, left) => {
     let endStream!: () => void;
     async function* untilEnded() {
       yield { event: "values", data: { messages: [] } };
@@ -364,8 +369,16 @@ test.each(["joined", "submitted"])(
     }
     expect(endStream).toBeDefined();
     const reads = historySignals().length;
+    const { stream, joinStream } = clientMockState;
+    const [call] = (kind === "joined" ? joinStream : stream).mock.calls;
+    const hidePage = (persisted: boolean) =>
+      window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted }));
 
-    unmount();
+    hidePage(true);
+    expect(call?.[2]?.signal?.aborted).toBe(false);
+    if (left === "chat") unmount();
+    else hidePage(false);
+    expect(call?.[2]?.signal?.aborted).toBe(true);
     endStream();
     await flushFrames();
 
@@ -376,6 +389,7 @@ test.each(["joined", "submitted"])(
       "run-active",
     );
     expect(toastMockState.error).not.toHaveBeenCalled();
+    unmount();
   },
 );
 

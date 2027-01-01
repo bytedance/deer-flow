@@ -2653,6 +2653,14 @@ export function useThreadStream({
   useLayoutEffect(() => {
     const controller = new AbortController();
     unmountAbortRef.current = controller;
+    // A page that goes leaves its chat too, unless the browser keeps it.
+    window.addEventListener(
+      "pagehide",
+      (event) => {
+        if (!event.persisted) controller.abort();
+      },
+      { signal: controller.signal },
+    );
     return () => controller.abort();
   }, []);
   const liveInterruptSnapshotSeqRef = useRef<{
