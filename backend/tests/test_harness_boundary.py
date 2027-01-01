@@ -3,6 +3,8 @@
 import ast
 import importlib.machinery
 import importlib.util
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -248,17 +250,23 @@ def _is_relative_builtin_import(call: ast.Call) -> bool:
 
 
 @lru_cache(maxsize=4096)
-def _is_module_path(dotted: str) -> bool:
-    """Return True when *dotted* resolves to a real module/package on disk without importing submodules."""
+def _module_path_status(dotted: str) -> bool | None:
+    """Classify *dotted* without importing submodules.
+
+    Returns ``True`` when the top-level package is installed and *dotted* resolves
+    to a module/package on disk, ``False`` when the package is installed and
+    *dotted* is not a module/package (e.g. a class or instance like ``logger``),
+    and ``None`` when the top-level package is not installed in this environment.
+    """
     parts = dotted.split(".")
     if not parts or any(not part or part == "__pycache__" for part in parts):
         return False
     try:
         spec = importlib.util.find_spec(parts[0])
     except (ImportError, ValueError):
-        return False
+        return None
     if spec is None:
-        return False
+        return None
     if len(parts) == 1:
         return True
     search_dirs = [Path(location) for location in (spec.submodule_search_locations or ())]
@@ -294,6 +302,16 @@ def _bound_target_names(target: ast.AST) -> list[str]:
     return []
 
 
+def _pattern_bound_names(pattern: ast.pattern) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(pattern):
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            names.append(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.append(node.rest)
+    return names
+
+
 def _param_names(args: ast.arguments) -> list[str]:
     names = [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
     if args.vararg:
@@ -311,31 +329,117 @@ def _assignment_pairs(target: ast.AST, value: ast.expr) -> list[tuple[str, ast.e
     return []
 
 
+@dataclass
+class _ScopeFrame:
+    kind: str  # "module", "function", "class"
+    names: dict[str, set[str]]
+    modules: dict[str, set[str]]
+    globals_: set[str]
+    nonlocals_: set[str]
+    locals_: set[str]
+    deferred: list[tuple[str, list[ast.AST], list[str]]]
+
+    def snapshot(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        return (
+            {k: set(v) for k, v in self.names.items()},
+            {k: set(v) for k, v in self.modules.items()},
+        )
+
+    def restore(self, state: tuple[dict[str, set[str]], dict[str, set[str]]]) -> None:
+        self.names = {k: set(v) for k, v in state[0].items()}
+        self.modules = {k: set(v) for k, v in state[1].items()}
+
+
+def _always_terminates(stmts: list[ast.stmt]) -> bool:
+    if not stmts:
+        return False
+    last = stmts[-1]
+    if isinstance(last, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    if isinstance(last, ast.If):
+        return bool(last.orelse) and _always_terminates(last.body) and _always_terminates(last.orelse)
+    return False
+
+
+def _merge_states(
+    states: list[tuple[dict[str, set[str]], dict[str, set[str]]]],
+    *,
+    default_name: Callable[[str], set[str]] | None = None,
+    default_module: Callable[[str], set[str]] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    merged_names: dict[str, set[str]] = {}
+    merged_modules: dict[str, set[str]] = {}
+    all_name_keys = {key for names, _ in states for key in names}
+    all_mod_keys = {key for _, modules in states for key in modules}
+    for key in all_name_keys:
+        fallback = default_name(key) if default_name is not None else set()
+        merged_names[key] = set().union(*(names[key] if key in names else fallback for names, _ in states))
+    for key in all_mod_keys:
+        fallback = default_module(key) if default_module is not None else set()
+        merged_modules[key] = set().union(*(modules[key] if key in modules else fallback for _, modules in states))
+    return merged_names, merged_modules
+
+
 class _PrivateFrameworkScanner(ast.NodeVisitor):
     _DYNAMIC_IMPORT_FUNCS = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
 
     def __init__(self) -> None:
         self.targets: dict[str, int] = {}
-        # Each scope is (kind, all_import_aliases, module_aliases) where an
-        # empty set means the name is locally bound and shadows outer scopes.
-        self._scopes: list[tuple[str, dict[str, set[str]], dict[str, set[str]]]] = []
+        self._scopes: list[_ScopeFrame] = []
 
     def _record(self, target: str, lineno: int) -> None:
         parts = target.split(".")
         if _is_framework_package(parts[0]) and any(_is_private_segment(part) for part in parts[1:]):
             self.targets.setdefault(target, lineno)
 
+    def _merge_frame_states(self, states: list[tuple[dict[str, set[str]], dict[str, set[str]]]]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        frame = self._scopes[-1]
+
+        def fallback(key: str, *, modules_only: bool) -> set[str]:
+            if key in frame.globals_:
+                mod_table = self._scopes[0].modules if modules_only else self._scopes[0].names
+                return mod_table.get(key, set() if modules_only else {key})
+            if key in frame.nonlocals_:
+                return self._lookup_outer_nonlocal(len(self._scopes) - 1, key, modules_only=modules_only)
+            return set()
+
+        return _merge_states(
+            states,
+            default_name=lambda key: fallback(key, modules_only=False),
+            default_module=lambda key: fallback(key, modules_only=True),
+        )
+
+    def _lookup_outer_nonlocal(self, start_idx: int, name: str, *, modules_only: bool) -> set[str]:
+        outer_idx = start_idx - 1
+        while outer_idx > 0:
+            outer = self._scopes[outer_idx]
+            if outer.kind == "function":
+                outer_table = outer.modules if modules_only else outer.names
+                if name in outer_table:
+                    return outer_table[name]
+                if name in outer.locals_:
+                    return set()
+            outer_idx -= 1
+        return set()
+
     def _lookup(self, name: str, *, modules_only: bool) -> set[str]:
-        index = 2 if modules_only else 1
-        current = self._scopes[-1][index]
-        if name in current:
-            return current[name]
-        for kind, names, modules in reversed(self._scopes[:-1]):
-            if kind == "class":
-                continue
-            table = modules if modules_only else names
+        idx = len(self._scopes) - 1
+        while idx >= 0:
+            frame = self._scopes[idx]
+            table = frame.modules if modules_only else frame.names
             if name in table:
                 return table[name]
+            if name in frame.globals_:
+                module_frame = self._scopes[0]
+                module_table = module_frame.modules if modules_only else module_frame.names
+                return module_table.get(name, set() if modules_only else {name})
+            if name in frame.nonlocals_:
+                return self._lookup_outer_nonlocal(idx, name, modules_only=modules_only)
+            if idx > 0 and name in frame.locals_:
+                return set()
+            idx -= 1
+            while idx > 0 and self._scopes[idx].kind == "class":
+                idx -= 1
         return set() if modules_only else {name}
 
     def _resolve_name_paths(self, node: ast.expr) -> list[str]:
@@ -380,29 +484,22 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         if not attrs:
             return set(roots)
         suffix = list(reversed(attrs))
-        return {candidate for root in roots if _is_module_path(candidate := ".".join([root, *suffix]))}
+        resolved: set[str] = set()
+        for root in roots:
+            candidate = ".".join([root, *suffix])
+            status = _module_path_status(candidate)
+            if status is True or (status is None and all(part == part.lower() for part in suffix)):
+                resolved.add(candidate)
+        return resolved
 
-    def _collect_scope_bindings(
-        self,
-        nodes: list[ast.AST],
-        *,
-        initial_locals: list[str] | None = None,
-    ) -> tuple[dict[str, set[str]], dict[str, set[str]], list[tuple[str, ast.expr]]]:
-        names: dict[str, set[str]] = {}
-        modules: dict[str, set[str]] = {}
-        nonlocal_names: set[str] = set()
-        assignments: list[tuple[str, ast.expr]] = []
-
-        def mark_local(name: str) -> None:
-            names.setdefault(name, set())
-            modules.setdefault(name, set())
-
-        for local in initial_locals or ():
-            mark_local(local)
+    def _scan_scope_declarations(self, nodes: list[ast.AST], *, initial_locals: list[str] | None = None) -> tuple[set[str], set[str], set[str]]:
+        globals_: set[str] = set()
+        nonlocals_: set[str] = set()
+        locals_: set[str] = set(initial_locals or ())
 
         def walk_shallow(node: ast.AST) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                mark_local(node.name)
+                locals_.add(node.name)
                 return
             if isinstance(node, ast.Lambda):
                 return
@@ -410,107 +507,282 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 if node.generators:
                     walk_shallow(node.generators[0].iter)
                 return
-            if isinstance(node, (ast.Global, ast.Nonlocal)):
-                nonlocal_names.update(node.names)
+            if isinstance(node, ast.Global):
+                globals_.update(node.names)
+                return
+            if isinstance(node, ast.Nonlocal):
+                nonlocals_.update(node.names)
                 return
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    self._record(alias.name, alias.lineno)
-                    root = alias.name.partition(".")[0]
-                    bound = alias.asname or root
-                    target = alias.name if alias.asname else root
-                    names.setdefault(bound, set()).add(target)
-                    modules.setdefault(bound, set()).add(target)
+                    locals_.add(alias.asname or alias.name.partition(".")[0])
                 return
             if isinstance(node, ast.ImportFrom):
-                if node.level:
-                    for alias in node.names:
-                        if alias.name != "*":
-                            mark_local(alias.asname or alias.name)
-                    return
                 for alias in node.names:
-                    target = f"{node.module}.{alias.name}"
-                    self._record(target, alias.lineno)
-                    if alias.name == "*":
-                        continue
-                    bound = alias.asname or alias.name
-                    names.setdefault(bound, set()).add(target)
-                    if _is_module_path(target):
-                        modules.setdefault(bound, set()).add(target)
-                    else:
-                        modules.setdefault(bound, set())
+                    if alias.name != "*":
+                        locals_.add(alias.asname or alias.name)
                 return
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    for name in _bound_target_names(target):
-                        mark_local(name)
-                    assignments.extend(_assignment_pairs(target, node.value))
+                    locals_.update(_bound_target_names(target))
             elif isinstance(node, ast.AnnAssign):
-                for name in _bound_target_names(node.target):
-                    mark_local(name)
-                if node.value is not None:
-                    assignments.extend(_assignment_pairs(node.target, node.value))
+                locals_.update(_bound_target_names(node.target))
             elif isinstance(node, ast.NamedExpr):
-                mark_local(node.target.id)
-                assignments.append((node.target.id, node.value))
+                locals_.add(node.target.id)
             elif isinstance(node, (ast.For, ast.AsyncFor)):
-                for name in _bound_target_names(node.target):
-                    mark_local(name)
+                locals_.update(_bound_target_names(node.target))
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     if item.optional_vars is not None:
-                        for name in _bound_target_names(item.optional_vars):
-                            mark_local(name)
+                        locals_.update(_bound_target_names(item.optional_vars))
             elif isinstance(node, ast.ExceptHandler) and node.name:
-                mark_local(node.name)
+                locals_.add(node.name)
             elif isinstance(node, ast.MatchAs) and node.name:
-                mark_local(node.name)
+                locals_.add(node.name)
             elif isinstance(node, ast.MatchStar) and node.name:
-                mark_local(node.name)
+                locals_.add(node.name)
             elif isinstance(node, ast.MatchMapping) and node.rest:
-                mark_local(node.rest)
+                locals_.add(node.rest)
 
             for child in ast.iter_child_nodes(node):
                 walk_shallow(child)
 
         for stmt in nodes:
             walk_shallow(stmt)
+        locals_ -= globals_ | nonlocals_
+        return globals_, nonlocals_, locals_
 
-        for name in nonlocal_names:
-            if not names.get(name):
-                names.pop(name, None)
-            if not modules.get(name):
-                modules.pop(name, None)
-        return names, modules, assignments
+    def _bind_non_module(self, name: str) -> None:
+        frame = self._scopes[-1]
+        frame.names[name] = set()
+        frame.modules[name] = set()
+
+    def _bind_expression(self, name: str, value: ast.expr) -> None:
+        frame = self._scopes[-1]
+        resolved_mods = self._resolve_module_expr(value)
+        func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
+        frame.modules[name] = set(resolved_mods)
+        frame.names[name] = resolved_mods | func_paths
 
     def _visit_scope(self, kind: str, nodes: list[ast.AST], *, initial_locals: list[str] | None = None) -> None:
-        names, modules, assignments = self._collect_scope_bindings(nodes, initial_locals=initial_locals)
-        self._scopes.append((kind, names, modules))
+        globals_, nonlocals_, locals_ = self._scan_scope_declarations(nodes, initial_locals=initial_locals)
+        names = {local: set() for local in initial_locals or ()}
+        modules = {local: set() for local in initial_locals or ()}
+        frame = _ScopeFrame(kind=kind, names=names, modules=modules, globals_=globals_, nonlocals_=nonlocals_, locals_=locals_, deferred=[])
+        self._scopes.append(frame)
         try:
-            changed = True
-            while changed and assignments:
-                changed = False
-                for target_name, value in assignments:
-                    resolved_mods = self._resolve_module_expr(value)
-                    if resolved_mods:
-                        mod_set = modules.setdefault(target_name, set())
-                        if not resolved_mods.issubset(mod_set):
-                            mod_set.update(resolved_mods)
-                            names.setdefault(target_name, set()).update(resolved_mods)
-                            changed = True
-                    func_paths = {p for p in self._resolve_name_paths(value) if p in self._DYNAMIC_IMPORT_FUNCS}
-                    if func_paths:
-                        name_set = names.setdefault(target_name, set())
-                        if not func_paths.issubset(name_set):
-                            name_set.update(func_paths)
-                            changed = True
             for node in nodes:
                 self.visit(node)
+            for child_kind, child_body, child_locals in frame.deferred:
+                self._visit_scope(child_kind, child_body, initial_locals=child_locals)
         finally:
             self._scopes.pop()
 
     def visit_Module(self, node: ast.Module) -> None:
         self._visit_scope("module", list(node.body))
+
+    def visit_Import(self, node: ast.Import) -> None:
+        frame = self._scopes[-1]
+        for alias in node.names:
+            self._record(alias.name, alias.lineno)
+            root = alias.name.partition(".")[0]
+            bound = alias.asname or root
+            target = alias.name if alias.asname else root
+            frame.names[bound] = {target}
+            frame.modules[bound] = {target}
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        frame = self._scopes[-1]
+        if node.level:
+            for alias in node.names:
+                if alias.name != "*":
+                    self._bind_non_module(alias.asname or alias.name)
+            return
+        for alias in node.names:
+            target = f"{node.module}.{alias.name}"
+            self._record(target, alias.lineno)
+            if alias.name == "*":
+                continue
+            bound = alias.asname or alias.name
+            frame.names[bound] = {target}
+            status = _module_path_status(target)
+            if status is True or (status is None and alias.name == alias.name.lower()):
+                frame.modules[bound] = {target}
+            else:
+                frame.modules[bound] = set()
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.visit(node.value)
+        resolved_pairs: list[tuple[str, set[str], set[str]]] = []
+        paired_names: set[str] = set()
+        for target in node.targets:
+            for name, expr in _assignment_pairs(target, node.value):
+                mods = self._resolve_module_expr(expr)
+                funcs = {p for p in self._resolve_name_paths(expr) if p in self._DYNAMIC_IMPORT_FUNCS}
+                resolved_pairs.append((name, mods, mods | funcs))
+                paired_names.add(name)
+        for target in node.targets:
+            for name in _bound_target_names(target):
+                if name not in paired_names:
+                    self._bind_non_module(name)
+            if not isinstance(target, ast.Name):
+                self.visit(target)
+        frame = self._scopes[-1]
+        for name, mods, all_names in resolved_pairs:
+            frame.modules[name] = mods
+            frame.names[name] = all_names
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.annotation)
+        if node.value is None:
+            return
+        self.visit(node.value)
+        if isinstance(node.target, ast.Name):
+            self._bind_expression(node.target.id, node.value)
+        else:
+            for name in _bound_target_names(node.target):
+                self._bind_non_module(name)
+            self.visit(node.target)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self.visit(node.target)
+        self.visit(node.value)
+        if isinstance(node.target, ast.Name):
+            self._bind_non_module(node.target.id)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self._bind_non_module(target.id)
+            else:
+                self.visit(target)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        self._bind_expression(node.target.id, node.value)
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        frame = self._scopes[-1]
+        before = frame.snapshot()
+        for stmt in node.body:
+            self.visit(stmt)
+        after_body = frame.snapshot()
+        frame.restore(before)
+        for stmt in node.orelse:
+            self.visit(stmt)
+        after_else = frame.snapshot()
+        live: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
+        if not _always_terminates(node.body):
+            live.append(after_body)
+        if not _always_terminates(node.orelse):
+            live.append(after_else)
+        frame.restore(self._merge_frame_states(live) if live else before)
+
+    def _visit_loop(self, header_expr: ast.expr, target: ast.AST | None, body: list[ast.stmt], orelse: list[ast.stmt]) -> None:
+        self.visit(header_expr)
+        frame = self._scopes[-1]
+        before = frame.snapshot()
+        for _ in range(2):
+            if target is not None:
+                for name in _bound_target_names(target):
+                    self._bind_non_module(name)
+                if not isinstance(target, ast.Name):
+                    self.visit(target)
+            for stmt in body:
+                self.visit(stmt)
+            frame.restore(self._merge_frame_states([before, frame.snapshot()]))
+        for stmt in orelse:
+            self.visit(stmt)
+
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_loop(node.iter, node.target, node.body, node.orelse)
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self._visit_loop(node.iter, node.target, node.body, node.orelse)
+
+    def visit_While(self, node: ast.While) -> None:
+        self._visit_loop(node.test, None, node.body, node.orelse)
+
+    def _visit_with(self, items: list[ast.withitem], body: list[ast.stmt]) -> None:
+        for item in items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                for name in _bound_target_names(item.optional_vars):
+                    self._bind_non_module(name)
+                if not isinstance(item.optional_vars, ast.Name):
+                    self.visit(item.optional_vars)
+        for stmt in body:
+            self.visit(stmt)
+
+    def visit_With(self, node: ast.With) -> None:
+        self._visit_with(node.items, node.body)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        self._visit_with(node.items, node.body)
+
+    def _visit_try(self, node: ast.Try | ast.TryStar) -> None:
+        frame = self._scopes[-1]
+        before = frame.snapshot()
+        for stmt in node.body:
+            self.visit(stmt)
+        after_try = frame.snapshot()
+        handler_entry = self._merge_frame_states([before, after_try])
+        all_exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = [after_try]
+        live_exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
+        for handler in node.handlers:
+            frame.restore(handler_entry)
+            if handler.type is not None:
+                self.visit(handler.type)
+            if handler.name:
+                self._bind_non_module(handler.name)
+            for stmt in handler.body:
+                self.visit(stmt)
+            snap = frame.snapshot()
+            all_exits.append(snap)
+            if not _always_terminates(handler.body):
+                live_exits.append(snap)
+        frame.restore(after_try)
+        for stmt in node.orelse:
+            self.visit(stmt)
+        else_snap = frame.snapshot()
+        all_exits.append(else_snap)
+        if not (_always_terminates(node.body) or _always_terminates(node.orelse)):
+            live_exits.append(else_snap)
+        if node.finalbody:
+            frame.restore(self._merge_frame_states([handler_entry, *all_exits]))
+            for stmt in node.finalbody:
+                self.visit(stmt)
+        else:
+            frame.restore(self._merge_frame_states(live_exits) if live_exits else before)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._visit_try(node)
+
+    def visit_TryStar(self, node: ast.TryStar) -> None:
+        self._visit_try(node)
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        frame = self._scopes[-1]
+        before = frame.snapshot()
+        exits: list[tuple[dict[str, set[str]], dict[str, set[str]]]] = []
+        exhaustive = False
+        for case in node.cases:
+            frame.restore(before)
+            for name in _pattern_bound_names(case.pattern):
+                self._bind_non_module(name)
+            if case.guard is not None:
+                self.visit(case.guard)
+            elif isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
+                exhaustive = True
+            for stmt in case.body:
+                self.visit(stmt)
+            if not _always_terminates(case.body):
+                exits.append(frame.snapshot())
+        if not exhaustive:
+            exits.append(before)
+        frame.restore(self._merge_frame_states(exits) if exits else before)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
@@ -522,7 +794,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                 self.visit(arg.annotation)
         if node.returns is not None:
             self.visit(node.returns)
-        self._visit_scope("function", list(node.body), initial_locals=_param_names(node.args))
+        self._bind_non_module(node.name)
+        self._scopes[-1].deferred.append(("function", list(node.body), _param_names(node.args)))
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
@@ -537,12 +810,13 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
             self.visit(base)
         for keyword in node.keywords:
             self.visit(keyword)
+        self._bind_non_module(node.name)
         self._visit_scope("class", list(node.body))
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
             self.visit(default)
-        self._visit_scope("function", [node.body], initial_locals=_param_names(node.args))
+        self._scopes[-1].deferred.append(("function", [node.body], _param_names(node.args)))
 
     def _visit_comprehension(self, generators: list[ast.comprehension], elements: list[ast.AST]) -> None:
         if generators:
@@ -660,6 +934,37 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         encoding="utf-8",
     )
     assert _private_framework_imports(leak) == {"langgraph._internal": 3}
+
+    rebound = tmp_path / "rebound.py"
+    rebound.write_text(
+        "import langgraph_sdk as client\nclient = client.get_client()\nclient._transport\nimport langgraph_sdk as deleted\ndel deleted\ndeleted._transport\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(rebound) == {}
+
+    global_hit = tmp_path / "global_hit.py"
+    global_hit.write_text(
+        "import langchain_openai.chat_models.base as pkg\ndef outer():\n    import os as pkg\n    def inner():\n        global pkg\n        return pkg._create_usage_metadata\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(global_hit) == {"langchain_openai.chat_models.base._create_usage_metadata": 6}
+
+    global_safe = tmp_path / "global_safe.py"
+    global_safe.write_text(
+        "import os as pkg\ndef outer():\n    import langchain_openai.chat_models.base as pkg\n    def inner():\n        global pkg\n        return pkg._exit\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(global_safe) == {}
+
+    optional_pkg = tmp_path / "optional_pkg.py"
+    optional_pkg.write_text(
+        "from langchain_optional import chat_models as models\nfrom langchain_optional import ChatModel\nimport langchain_optional as opt\nmodels._helper\nopt.chat_models._sub_helper\nChatModel._ok\nopt.ChatModel._ok\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(optional_pkg) == {
+        "langchain_optional.chat_models._helper": 4,
+        "langchain_optional.chat_models._sub_helper": 5,
+    }
 
 
 def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
