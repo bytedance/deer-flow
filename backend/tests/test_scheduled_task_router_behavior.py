@@ -186,7 +186,7 @@ class _Config:
 
 
 @pytest.mark.asyncio
-async def test_create_scheduled_task_uses_repo():
+async def test_create_scheduled_task_uses_repo(fixed_schedule_clock):
     repo = _Repo()
     request = SimpleNamespace()
     body = scheduled_tasks.ScheduledTaskCreateRequest(
