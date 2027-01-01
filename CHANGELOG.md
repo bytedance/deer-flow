@@ -173,18 +173,23 @@ This section accumulates work toward the **2.3.0** milestone
   Center gains a Computer Use panel with the runtime, readiness, every blocker under a stable
   code and an Install button only where the backend allows a host install; the capability
   listing carries an optional `computer_use` object whose install gate both the listing and
-  `install()` share. `computer_type_secret` types an operator-configured secret by reference:
-  `computer_use.secrets` maps a reference name to an environment variable name, the Gateway
-  reads the value when the tool runs, and the value never appears in tool arguments, the
-  approval card, `ToolMessage` content, checkpoints, guardrail input, traces or logs — exact
-  occurrences are redacted from later observations, and registration requires
-  `computer_type_secret` in `hitl_approval.always_ask_tools`. `config_version` bumps to 70.
-  For Kubernetes, `docker/provisioner/desktop.py` and its Helm twin under
-  `computerUse.desktop` render one unprivileged desktop Deployment, a Service and egress and
-  ingress NetworkPolicies that cannot be disabled: egress admits DNS and the public internet
-  but blocks cluster-internal, link-local, metadata, loopback and NAT64-mapped ranges, and
-  the desktop image is operator-supplied with no default. `docker/desktop-bridge/` adds a
-  pure-MIT `remote_cua` runtime — Firefox ESR on Xvfb driving the MIT `cua-driver` behind a
+  `install()` share. Operators map secret references to environment variable names in
+  `computer_use.secrets`. When `computer_type_secret` runs, the Gateway reads the referenced
+  value and sends it to the desktop runtime. The typing tool keeps the value out of its
+  arguments, approval card, `ToolMessage`, checkpoints, guardrail input, traces and logs.
+  In later observations, DeerFlow redacts only exact matches of current secret values in
+  accessibility-tree text. Screenshots can still show secrets, and changing or unsetting the
+  variable stops redaction of its old value. Registration requires `computer_type_secret` in
+  `hitl_approval.always_ask_tools`.
+  For Kubernetes, `docker/provisioner/desktop.py` and the Helm chart under `computerUse.desktop`
+  render an unprivileged desktop Deployment and a Service. Both always include ingress and
+  egress NetworkPolicies. Isolation depends on the cluster's CNI enforcing them. Egress
+  allows DNS and public internet access with built-in exclusions for private, link-local,
+  metadata, loopback and NAT64-mapped ranges. Add any Pod or Service CIDRs outside those
+  ranges to `computerUse.desktop.networkPolicy.extraBlockedCIDRs` in Helm or
+  `DESKTOP_EGRESS_BLOCKED_CIDRS` in the provisioner. Operators supply the desktop image.
+  `docker/desktop-bridge/` adds a pure-MIT `remote_cua` runtime
+  — Firefox ESR on Xvfb driving the MIT `cua-driver` behind a
   bridge that serves the surface `CuaRemoteBackend` already speaks, keeps one driver
   connection per session label, forwards only the eight tools with their arguments, delivers
   input in the foreground, turns typing by element token into click-then-type, and resets the
@@ -1669,8 +1674,8 @@ This section accumulates work toward the **2.3.0** milestone
   after the no-op equality check, before any schedule-type branch, so `interval`,
   non-fixed-time `cron` and fixed-time `cron` tasks all keep `next_run_at = None`. ([#10044])
 
-- **persistence:** The migration filter that hides LangGraph-owned tables from `alembic
-  revision --autogenerate` listed only the Postgres checkpointer's names, so against a real
+- **persistence:** The migration filter that hides LangGraph-owned tables from
+  `alembic revision --autogenerate` listed only the Postgres checkpointer's names, so against a real
   SQLite database autogenerate proposed to drop `writes` (the SQLite checkpointer's table),
   `store` and `store_migrations` (the Store on both backends) — and whoever applied such a
   revision lost checkpoint writes and the Store. `LANGGRAPH_OWNED_TABLES` in
@@ -1806,8 +1811,9 @@ This section accumulates work toward the **2.3.0** milestone
 - **subagents:** A subagent checkpoint runtime whose owner loop cannot drain no longer stays
   registered forever. `subagent_checkpoint_runtime()` removed the process-wide `_runtimes`
   entry only when `runtime.closed` was true, so when the isolated subagent loop had already
-  stopped and `_on_isolated_loop(runtime.stop, ...)` raised `RuntimeError("Subagent checkpoint
-  owner loop stopped before its resources were drained")`, the stale entry survived under
+  stopped and `_on_isolated_loop(runtime.stop, ...)` raised
+  `RuntimeError("Subagent checkpoint owner loop stopped before its resources were drained")`,
+  the stale entry survived under
   `id(parent_saver)`: `has_checkpoint_runtimes()` and `capture_checkpoint_runtime()` kept
   resolving the dead runtime, and a later registration for a reused saver id failed with
   `already installed for this parent saver`. Teardown now always unregisters the runtime and
@@ -1832,8 +1838,8 @@ This section accumulates work toward the **2.3.0** milestone
   alone, so when one worker failed a send and scheduled a retry, the row flipped back to
   `pending` with a future `available_at` before the second worker finished claiming its batch
   — the second worker sent it immediately, and a recipient that was still down burned the
-  whole retry budget in one poll instead of waiting out the backoff. The claim's `UPDATE ...
-  RETURNING` now also requires `available_at <= now`, so a worker skips rows a peer has
+  whole retry budget in one poll instead of waiting out the backoff. The claim's
+  `UPDATE ... RETURNING` now also requires `available_at <= now`, so a worker skips rows a peer has
   rescheduled or parked and still claims the other due rows in the batch, with no new queries,
   locks or schema changes; during a rolling upgrade, older workers can still retry early. ([#9932])
 
@@ -1854,8 +1860,8 @@ This section accumulates work toward the **2.3.0** milestone
   management, matching `memory_get`. `memory_add`, `memory_update` and `memory_delete`
   forwarded named-agent requests straight to the backend, so a call under a named agent on a
   manager such as `HonchoMemoryManager` performed a `get_memory` read before failing on the
-  write; the three tools now run the same strict `supports_agent_scoped_management is not
-  True` check through `_agent_scope_error()` before any backend call and return a JSON error
+  write; the three tools now run the same strict `supports_agent_scoped_management is not True`
+  check through `_agent_scope_error()` before any backend call and return a JSON error
   with zero client calls, and non-boolean truthy capability flags fail closed too.
   `memory_add`'s fast-path duplicate pre-check also catches `NotImplementedError` from
   `get_memory`, so a backend that implements `create_fact` without `get_memory` still works
@@ -1878,8 +1884,8 @@ This section accumulates work toward the **2.3.0** milestone
 - **infoquest:** InfoQuest tools explain an access denial and name the provider to switch to.
   An HTTP 403 from the InfoQuest API surfaced as a generic HTTP exception on search and
   included the provider's response body in the conversation on web fetch. `web_search` and
-  `image_search` now return `InfoQuest denied access (HTTP 403). Check account permissions and
-  regional availability. The operator can switch web_search to DuckDuckGo in config.yaml.`,
+  `image_search` now return
+  `InfoQuest denied access (HTTP 403). Check account permissions and regional availability. The operator can switch web_search to DuckDuckGo in config.yaml.`,
   and `web_fetch` points at Jina AI Reader; the status artifact and its `auth` classification
   are unchanged, the 403 body stays out of the tool result and the diagnostic log, and the
   warning carries the request trace ID so an operator can match the denial with DEBUG off.
@@ -2054,8 +2060,8 @@ This section accumulates work toward the **2.3.0** milestone
   covered — before terminal cleanup hooks run; a model that still only asks for `task` ends
   the run as before. ([#9726])
 
-- **approvals:** Rejecting an approval whose tool may already have run no longer claims `The
-  tool was not executed.` A checkpoint can replay an approval after authorization but before
+- **approvals:** Rejecting an approval whose tool may already have run no longer claims
+  `The tool was not executed.` A checkpoint can replay an approval after authorization but before
   the tool result was saved, so a rejection during recovery cannot tell whether the side
   effect happened. The denial now says the tool did not run on this attempt and adds that the
   earlier outcome is unknown — check for side effects — when the request was previously
@@ -2068,8 +2074,8 @@ This section accumulates work toward the **2.3.0** milestone
 
 - **data-analysis:** An Excel import that partially fails is no longer cached as a complete
   generation. The data-analysis reader skipped an unreadable workbook or a failed sheet but
-  still published the cache, so a later `query` answered `Cache hit! Using complete cached
-  generation` from the readable tables alone and a temporary read failure persisted across
+  still published the cache, so a later `query` answered `Cache hit! Using complete cached generation`
+  from the readable tables alone and a temporary read failure persisted across
   runs. `load_files` now reports completeness: a partial import stays private and uncached so
   the next command retries it, `inspect` stops before listing tables because a recovered sheet
   can take a SQL name that temporarily pointed to a CSV, and a failed query or a missing
@@ -2081,8 +2087,9 @@ This section accumulates work toward the **2.3.0** milestone
 - **models:** OpenAI-type models keep one pool of async connections per event loop. The lead
   agent and its subagents run on different loops, and the pinned langchain-openai 1.2.1 shares
   one async HTTP client between all models with equal settings, so a call that picked up a
-  connection opened on the other loop failed with `Connection error.` (`RuntimeError: ...
-  bound to a different event loop`) or hung. The new `models/openai_connections.py` builds
+  connection opened on the other loop failed with `Connection error.`
+  (`RuntimeError: ... bound to a different event loop`) or hung. The
+  new `models/openai_connections.py` builds
   each loop's pool once, models with equal settings still share connections within a loop, and
   a closed loop's pool is dropped without closing connections under a live request elsewhere.
   `GuardedChatOpenAI` installs the pool unless the caller passed their own HTTP client, SDK
@@ -2334,8 +2341,8 @@ This section accumulates work toward the **2.3.0** milestone
   when the pair leaves the report. ([#9848])
 
 - **persistence:** The file agent store's cache signature now covers definition content, not
-  file timestamps. `FileAgentStore.signature()` returned `(user_id, name, config.yaml
-  st_mtime)`, so a committed config update that preserved the timestamp — coarse mtimes,
+  file timestamps. `FileAgentStore.signature()` returned `(user_id, name, config.yaml st_mtime)`,
+  so a committed config update that preserved the timestamp — coarse mtimes,
   same-tick writes, timestamp-preserving restores — kept the old token, and a `SOUL.md`-only
   edit never changed it at all; `build_github_agent_registry()` keyed its cache off that
   token, so webhook routing kept using the stale binding while `store.get()` already read the
@@ -2373,8 +2380,8 @@ This section accumulates work toward the **2.3.0** milestone
   conflicting create. Provisioner responses attest Pod readiness and the Service creation
   proof, and acquisition requires it before registration: a 404 status falls back to a
   presence check and creates only when the Pod is absent, while a healthy candidate passes
-  UID, creation-time Service binding, Ready and policy validation plus a redirect-free `GET
-  /v1/sandbox` probe, then a final status recheck under ownership before the client is
+  UID, creation-time Service binding, Ready and policy validation plus a redirect-free
+  `GET /v1/sandbox` probe, then a final status recheck under ownership before the client is
   published. Confirmed failures use the existing UID-conditional recovery and quarantine;
   uncertainty defers acquisition, and after ownership loss acquisitions defer until in-flight
   work drains. No new Service permissions or configuration. ([#9263])
@@ -2416,8 +2423,8 @@ This section accumulates work toward the **2.3.0** milestone
   Documented in `backend/docs/MCP_SERVER.md`. ([#9804])
 
 - **skills:** The `claude-to-deerflow` skill scripts authenticate against a Gateway with login
-  required. They sent no credential, so `POST /api/threads` failed with 403 `CSRF token
-  missing` and `GET /api/models` with 401, and `chat.sh` exited silently because the thread-id
+  required. They sent no credential, so `POST /api/threads` failed with 403 `CSRF token missing`
+  and `GET /api/models` with 401, and `chat.sh` exited silently because the thread-id
   parse failed under `set -e` before its error message printed. `chat.sh` and `status.sh` now
   send `Authorization: Bearer $DEERFLOW_TOKEN` — piped to `curl` on stdin with `-H @-` so the
   token stays out of the process list — and only on routes that accept a PAT (threads, runs,
@@ -2440,8 +2447,8 @@ This section accumulates work toward the **2.3.0** milestone
 
 - **backend:** Stateless `POST /api/runs/wait` now follows the same reused-run and
   store-backed rules as the thread-scoped route. It ignored `started.reused`, so a reused
-  completed run returned checkpoint `messages` instead of the durable `{"status": "success",
-  "error": None}` envelope — a later run's thread state posing as the reused run's result —
+  completed run returned checkpoint `messages` instead of the durable `{"status": "success", "error": None}`
+  envelope — a later run's thread state posing as the reused run's result —
   and a `store_only` record, which has no local task, answered immediately with its stale
   in-memory `running` snapshot instead of waiting for the peer-owned run. The stateless route
   now refreshes durable state for non-cross-process store-backed handles, subscribes until a
@@ -2532,9 +2539,9 @@ This section accumulates work toward the **2.3.0** milestone
   explicit package names plus command-boundary `scripts.build` checks, so client-only packages
   and explicit `vite build` projects still send `framework=vite`. Follow-up hardening of the
   same detection: `has_build_cmd` tokenizes `scripts.build` with quote awareness and matches
-  executables at command position, so path-prefixed builds such as `./node_modules/.bin/vite
-  build` match while words inside arguments to other commands (`echo Skipping sanity build &&
-  vite build`) no longer do; explicit `sanity build` and `storybook build` commands now win
+  executables at command position, so path-prefixed builds such as `./node_modules/.bin/vite build`
+  match while words inside arguments to other commands (`echo Skipping sanity build && vite build`)
+  no longer do; explicit `sanity build` and `storybook build` commands now win
   over `@sanity/core` / `@sanity/cli` and Storybook package hints, and a malformed
   `package.json` (trailing commas, non-object roots, `NaN`/`Infinity`, partial parser output)
   fails the deploy with a `cannot parse` diagnostic before upload across `python3`, `python`
@@ -2598,8 +2605,9 @@ This section accumulates work toward the **2.3.0** milestone
   replay and edit retries keep their existing paths. ([#9740])
 
 - **models:** Two malformed local CLI credentials no longer produce wrong model requests.
-  `load_codex_cli_credential` resolved the account with `data.get("account_id") or
-  tokens.get("account_id", "")`, so a truthy but unusable top-level value — whitespace or a
+  `load_codex_cli_credential` resolved the account with
+  `data.get("account_id") or tokens.get("account_id", "")`,
+  so a truthy but unusable top-level value — whitespace or a
   non-string — short-circuited and hid a valid nested `tokens.account_id`, and surrounding
   whitespace reached the `ChatGPT-Account-ID` header; the fallback loop now returns the first
   non-empty stripped string. Claude Code `expiresAt` validation accepted `bool` and non-finite
@@ -2648,8 +2656,8 @@ This section accumulates work toward the **2.3.0** milestone
   committed the poll wrote its lease onto the stale row, dispatching the task and flipping its
   status back to `running`. The claim now executes `BEGIN IMMEDIATE` — the pattern
   `_serialize_owner_quota` already uses — before reading candidates, so the candidate read
-  observes every edit that committed before the claim; PostgreSQL is unchanged because `FOR
-  UPDATE SKIP LOCKED` already serializes there, and there is no API or schema change. ([#9693])
+  observes every edit that committed before the claim; PostgreSQL is unchanged because
+  `FOR UPDATE SKIP LOCKED` already serializes there, and there is no API or schema change. ([#9693])
 
 - **blog:** The blog sidebar's Recent Posts titles now follow the article language. Switching
   between English and Chinese through a post's language link updated the article but left the
@@ -2790,8 +2798,8 @@ This section accumulates work toward the **2.3.0** milestone
   printing a cell value like `茶` in `inspect`, `query` or `summary` — or the Unicode name of
   an exported file such as `报告.json` — raised `UnicodeEncodeError` and exited `1` after the
   export had already written the destination. `analyze.py` now reconfigures stdout with
-  `errors="backslashreplace"` when the stream supports it, so CP1252 shows `café 茶` as `café
-  \u8336` while UTF-8 streams and exported files keep the original text; streams without
+  `errors="backslashreplace"` when the stream supports it, so CP1252 shows `café 茶` as
+  `café \u8336` while UTF-8 streams and exported files keep the original text; streams without
   `reconfigure` are untouched. A failed SQL query now reports the error on stderr and exits
   `1` without printing to stdout, leaving any existing file at `--output-file` untouched
   instead of implying it was rewritten. Documented in `docs/guide/skills-and-tools.md`. ([#9615])
@@ -2842,8 +2850,8 @@ This section accumulates work toward the **2.3.0** milestone
   driver raised `OverflowError: Python int too large to convert to SQLite INTEGER`, logging a
   stack trace and surfacing a `500`. The `offset` query parameter — and the request-body field
   on thread search — now carries `le=2**63 - 1`, the bound the coordination routes already
-  applied, so out-of-range offsets are ordinary validation errors and every value up to `2**63
-  - 1` behaves as before. `rules_offset` and the `before_seq`/`after_seq` cursors, which never
+  applied, so out-of-range offsets are ordinary validation errors and every value up to `2**63 - 1`
+  behaves as before. `rules_offset` and the `before_seq`/`after_seq` cursors, which never
   reach SQL, are deliberately unchanged. The seq cursors left out of that cap do reach SQL
   after all: `run_events.seq` is a 32-bit `INTEGER` on PostgreSQL (64-bit on SQLite), so
   `before_seq` and `after_seq` on the thread, run and project message and event endpoints —
@@ -8509,8 +8517,8 @@ This section accumulates work toward the **2.3.0** milestone
 
 - **prompt-injection:** Blocked tags hidden by invisible or lookalike characters no longer
   pass through the untrusted-tag filter. `neutralize_untrusted_tags()` — the shared filter for
-  user input, tool results and subagent snapshots — matched blocked tags and the `---
-  BEGIN/END USER INPUT ---` markers exactly, so a zero-width space inside the name
+  user input, tool results and subagent snapshots — matched blocked tags and the
+  `--- BEGIN/END USER INPUT ---` markers exactly, so a zero-width space inside the name
   (`<sys\u200btem>`), fullwidth angle brackets (`＜system＞`), or a lowercase or
   zero-width-padded boundary marker reached the model unescaped and could pose as framework
   instructions. The pattern now admits invisible characters (zero-width and directional marks,
@@ -8982,8 +8990,8 @@ This section accumulates work toward the **2.3.0** milestone
 
 - **ci:** CI gains a report-only merge-queue regression pilot.
   `.github/merge-queue-regressions.json` lists focused pytest selectors (85 backend cases) and
-  Playwright model-selection cases, each with a manual review date, and a separate `Merge
-  Queue Regression Pilot` workflow — manual dispatch plus `merge_group: checks_requested` —
+  Playwright model-selection cases, each with a manual review date, and a separate
+  `Merge Queue Regression Pilot` workflow — manual dispatch plus `merge_group: checks_requested` —
   runs them against the exact merge-group candidate SHA after diffing the full combination
   against its base, uploading candidate-bound JSON and JUnit artifacts that keep failures
   distinguishable from incomplete or missing evidence. The workflow holds read-only
@@ -9003,9 +9011,9 @@ This section accumulates work toward the **2.3.0** milestone
   shards skip only on `docs_only == 'true'`. The policy is documented in `CONTRIBUTING.md`.
   ([#9886])
 
-- **ci:** The scheduled Extension Compat Watch workflow no longer fails with `ValueError:
-  unknown url type: ''` when its `REPORT_URL` input is unset. The workflow passes `REPORT_URL:
-  ${{ inputs.report_url || '' }}`, so the environment holds an empty string, and
+- **ci:** The scheduled Extension Compat Watch workflow no longer fails with
+  `ValueError: unknown url type: ''` when its `REPORT_URL` input is unset. The workflow passes
+  `REPORT_URL: ${{ inputs.report_url || '' }}`, so the environment holds an empty string, and
   `os.environ.get("REPORT_URL", DEFAULT_REPORT_URL)` in `scripts/validate_extension_compat.py`
   returned that empty string instead of the registry default, which `urllib.request.urlopen`
   then rejected. The lookup now uses `or DEFAULT_REPORT_URL`, treating an empty value as
