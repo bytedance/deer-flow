@@ -292,3 +292,13 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
             )
             return self._build_denied_message(request, decision)
         return await handler(request)
+
+
+class AuthorizationGuardrailMiddleware(GuardrailMiddleware):
+    """Distinctly named guardrail wrapper for runtime authorization checks.
+
+    LangChain rejects duplicate middleware names during graph construction.
+    Subclassing gives the authorization layer its own name when an explicit
+    guardrail provider is also enabled while keeping ``GuardrailMiddleware``
+    ``isinstance`` checks and ordering invariants intact.
+    """
