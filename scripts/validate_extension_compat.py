@@ -21,10 +21,12 @@ Signal and channel are deliberately separate:
   one per package and host line, deduplicated by issue title.
 
 An entry is a confirmed regression when the package declared support for the
-host line (``required == true``) and its status is ``failed``. ``setup_failed``
-and ``missing`` are registry infrastructure signals: they are written to the
-workflow summary as warnings and leave tracking issues untouched. Close an
-issue only when the pair passes or leaves the full report.
+host line (``required == true``) and its status is ``failed`` or
+``not_applicable`` (a proven Extension API mismatch before integration).
+An optional ``not_applicable`` result is informational, not a regression or a
+pass. ``setup_failed`` and ``missing`` are registry infrastructure signals:
+they are written to the workflow summary as warnings and leave tracking issues
+untouched. Close an issue only when the pair passes or leaves the full report.
 
 Standard library only — this runs in CI before any environment is synced.
 
@@ -54,7 +56,7 @@ DEFAULT_REPORT_URL = "https://deer-flow.github.io/deer-flow-registry/compat-stat
 DEFAULT_LABEL = "extension-compat-regression"
 DEFAULT_MAX_AGE_HOURS = 48.0
 SUPPORTED_SCHEMA_VERSION = 1
-KNOWN_STATUSES = frozenset({"passed", "failed", "setup_failed", "missing"})
+KNOWN_STATUSES = frozenset({"passed", "failed", "setup_failed", "missing", "not_applicable"})
 API_VERSION = "2022-11-28"
 REGISTRY_RUN_URL = "https://github.com/deer-flow/deer-flow-registry/actions/runs/{run_id}"
 
@@ -141,6 +143,12 @@ def _parse_entry(raw: object, index: int) -> Entry:
             raise ReportError(f"Result {index} has no {field}")
     if not isinstance(required, bool):
         raise ReportError(f"Result {index} ({package}) has no boolean required")
+    # Older reports omit applicability. If supplied, it must agree with
+    # whether integration was skipped due to API mismatch or passed.
+    if status == "not_applicable" and "applicable" in raw and raw["applicable"] is not False:
+        raise ReportError(f"Result {index} ({package}) has not_applicable status without applicable=false")
+    if status == "passed" and "applicable" in raw and raw["applicable"] is not True:
+        raise ReportError(f"Result {index} ({package}) has passed status without applicable=true")
     # The registry emits an explicit null when no CI job exists for the pair.
     ci_url = raw.get("ci_url", "")
     missing_job = status == "missing" and ci_url is None
@@ -159,7 +167,7 @@ def _parse_entry(raw: object, index: int) -> Entry:
 
 def classify(entries: list[Entry]) -> tuple[list[Entry], list[Entry]]:
     """Split entries into confirmed regressions and infrastructure-only warnings."""
-    regressions = [entry for entry in entries if entry.required and entry.status == "failed"]
+    regressions = [entry for entry in entries if entry.required and entry.status in ("failed", "not_applicable")]
     warnings = [entry for entry in entries if entry.status in ("setup_failed", "missing")]
     return regressions, warnings
 
@@ -168,19 +176,25 @@ def run_url(report: dict) -> str:
     return REGISTRY_RUN_URL.format(run_id=report["run_id"])
 
 
-def issue_body(entry: Entry, report: dict, label: str) -> str:
+def _regression_details(entries: list[Entry]) -> list[str]:
+    """Render every matching result in a stable order, including its evidence."""
+    lines = [
+        "| Package | Version | Host line | Host ref | Status | Explanation | Registry CI job |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for entry in sorted(entries, key=lambda e: (e.host_ref, e.version, e.status, e.ci_url or "")):
+        explanation = "Extension API requirement mismatch. Integration was not run." if entry.status == "not_applicable" else "Compatibility check failed against a declared host line."
+        lines.append(f"| `{entry.package}` | `{entry.version}` | `{entry.host_version}` | `{entry.host_ref}` | `{entry.status}` | {explanation} | {entry.ci_url} |")
+    return lines
+
+
+def issue_body(entries: list[Entry], report: dict, label: str) -> str:
     return "\n".join(
         [
-            "The registry compatibility report flags this released package as failing against a host line its registration declares support for.",
+            "The registry compatibility report found confirmed regressions against a host line this released package declares support for.",
             "",
-            "| Field | Value |",
-            "| --- | --- |",
-            f"| Package | `{entry.package}` |",
-            f"| Package version | `{entry.version}` |",
-            f"| Host line | `{entry.host_version}` (`{entry.host_ref}`) |",
-            f"| Status | `{entry.status}` |",
+            *_regression_details(entries),
             "",
-            f"Registry CI job: {entry.ci_url}",
             f"Report run: {run_url(report)} (generated {report['generated_at']})",
             "",
             f"This issue is managed by the extension compat watch workflow; it closes automatically when the package recovers. Do not remove the `{label}` label or change the issue title — the workflow matches issues by both.",
@@ -188,12 +202,13 @@ def issue_body(entry: Entry, report: dict, label: str) -> str:
     )
 
 
-def update_comment(entry: Entry, report: dict) -> str:
+def update_comment(entries: list[Entry], report: dict) -> str:
     return "\n".join(
         [
-            f"Still `{entry.status}` in the report generated {report['generated_at']}.",
-            f"Package `{entry.version}` against host `{entry.host_version}` (`{entry.host_ref}`).",
-            f"Registry CI job: {entry.ci_url}",
+            f"Current result(s) in the report generated {report['generated_at']}:",
+            "",
+            *_regression_details(entries),
+            "",
             f"Report run: {run_url(report)}",
         ]
     )
@@ -298,21 +313,21 @@ def reconcile(
 ) -> dict[str, list[str]]:
     """Open/update/close tracking issues to match the confirmed regressions."""
     # Match tracked issues by recomputed titles, never by parsing titles back.
-    by_title: dict[str, Entry] = {}
+    by_title: dict[str, list[Entry]] = {}
     for entry in regressions:
-        by_title.setdefault(entry.title, entry)
+        by_title.setdefault(entry.title, []).append(entry)
     tracked = github.list_open_issues(label) if not dry_run else []
     tracked_by_title = {issue.get("title"): issue for issue in tracked if isinstance(issue.get("title"), str)}
 
     actions = {"opened": [], "updated": [], "closed": [], "unchanged": []}
-    for title, entry in by_title.items():
+    for title, grouped in by_title.items():
         existing = tracked_by_title.get(title)
-        comment = update_comment(entry, report)
+        comment = update_comment(grouped, report)
         if existing is None:
             if dry_run:
                 actions["opened"].append(title)
             else:
-                github.create_issue(title, issue_body(entry, report, label), label)
+                github.create_issue(title, issue_body(grouped, report, label), label)
                 actions["opened"].append(title)
         elif github.last_comment(existing["number"]) == comment:
             actions["unchanged"].append(title)
@@ -340,7 +355,14 @@ def reconcile(
     return actions
 
 
-def write_summary(report: dict, regressions: list[Entry], warnings: list[Entry], actions: dict[str, list[str]]) -> str:
+def write_summary(
+    report: dict,
+    regressions: list[Entry],
+    warnings: list[Entry],
+    actions: dict[str, list[str]],
+    *,
+    not_applicable: list[Entry] | None = None,
+) -> str:
     lines = [
         f"## Extension compatibility report — {report['generated_at']}",
         "",
@@ -361,6 +383,17 @@ def write_summary(report: dict, regressions: list[Entry], warnings: list[Entry],
             "| --- | --- | --- |",
         ]
         lines += [f"| `{entry.package}` | `{entry.host_version}` | `{entry.status}` |" for entry in warnings]
+        lines.append("")
+    if not_applicable:
+        lines += [
+            "### Optional host API mismatches (no issues opened)",
+            "",
+            "The published extension's API requirement excludes these optional hosts; integration was not run.",
+            "",
+            "| Package | Host line | Status |",
+            "| --- | --- | --- |",
+        ]
+        lines += [f"| `{entry.package}` | `{entry.host_version}` | `{entry.status}` |" for entry in not_applicable]
         lines.append("")
     lines += [
         "### Issues",
@@ -389,7 +422,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--report-url",
-        default=os.environ.get("REPORT_URL", DEFAULT_REPORT_URL),
+        default=os.environ.get("REPORT_URL") or DEFAULT_REPORT_URL,
         help="Compatibility report URL (default: the registry publication)",
     )
     parser.add_argument(
@@ -431,7 +464,8 @@ def main() -> int:
         # regressions would silently stop reaching maintainers.
         print(f"Managing regression issues failed: {exc}", file=sys.stderr)
         return 1
-    write_summary(report, regressions, warnings, actions)
+    optional_mismatches = [entry for entry in entries if entry.status == "not_applicable" and not entry.required]
+    write_summary(report, regressions, warnings, actions, not_applicable=optional_mismatches)
 
     for entry in warnings:
         print(

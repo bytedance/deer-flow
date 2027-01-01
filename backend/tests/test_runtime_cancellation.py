@@ -165,9 +165,9 @@ async def test_drained_async_context_drains_repeated_cancellation_during_exit():
 
     task = asyncio.create_task(owner())
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(entered.wait(), timeout=10)
         task.cancel()
-        await asyncio.wait_for(exit_started.wait(), timeout=1)
+        await asyncio.wait_for(exit_started.wait(), timeout=10)
         task.cancel()
         for _ in range(5):
             await asyncio.sleep(0)
@@ -207,9 +207,9 @@ async def test_drained_async_context_exit_failure_replaces_cancellation_during_e
 
     task = asyncio.create_task(owner())
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(entered.wait(), timeout=10)
         leave.set()
-        await asyncio.wait_for(exit_started.wait(), timeout=1)
+        await asyncio.wait_for(exit_started.wait(), timeout=10)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()

@@ -127,7 +127,8 @@ def test_query_preserves_conversion_error_in_aborted_transaction(
     analysis, cached_source
 ):
     source, _ = cached_source
-    with analysis["open_analysis_cache"]([str(source)]) as (con, table_map):
+    with analysis["open_analysis_cache"]([str(source)]) as (con, table_map, complete):
+        assert complete
         with pytest.raises(ValueError, match="Conversion Error") as error:
             analysis["action_query"](con, TRANSACTION_QUERY, table_map)
         assert isinstance(error.value.__cause__, duckdb.ConversionException)

@@ -82,6 +82,12 @@ convert it, for example by saving it as "CSV UTF-8" in Excel.
 The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
+If the reader skips an unreadable workbook or a failed sheet, `query` and
+`summary` can still use the readable tables. The next run retries the import.
+Because a recovered sheet can change which table a SQL name refers to,
+`inspect` stops before listing tables. If a query fails or a summary cannot
+find its table during a partial import, the error directs you to run
+`inspect` again after fixing the input or with only the readable files.
 
 The data-analysis console displays carriage returns and line feeds as `\r`
 and `\n` in table and column names, sample rows (`inspect`), query results
@@ -211,6 +217,28 @@ separately when needed.
 Skills are what make DeerFlow do *almost anything*.
 
 A standard Agent Skill is a structured capability module — a Markdown file that defines a workflow, best practices, and references to supporting resources. DeerFlow ships with built-in skills for research, report generation, slide creation, web pages, image and video generation, and more. But the real power is extensibility: add your own skills, replace the built-in ones, or combine them into compound workflows.
+
+**Deep-research evidence mapping.** For substantial research reports with
+important numerical, disputed or multi-source claims, or when you need traceable
+evidence, ask the built-in deep-research Skill to
+map each key claim to the evidence. For example, attach your weekly reports and
+ask for exact supporting passages and their locations, contradictory evidence,
+and remaining gaps. The optional [claim-to-evidence workflow](../../skills/public/deep-research/references/claim-evidence.md)
+separates observations, calculations and inferences. If the supplied documents
+suffice, no web search is needed. Ordinary short answers do not need an evidence
+table, extra tool calls or an extra review round.
+
+The Skill's optional offline percentage-change helper checks signed changes from
+a positive baseline against the supplied values. For example, a decrease from
+10 to 8 minutes is -20%, so a claim of -40% returns `mismatch` and -20% returns
+`match`. Both input units must match (normalize compatible units first). Missing
+inputs, a zero or negative baseline, or incompatible units return `not_checkable`.
+A `match` means only that the arithmetic agrees at the reported precision; it is
+not proof that the inputs were copied accurately, the source is authentic or the
+claim is supported. Malformed command-line arguments also return `not_checkable`
+JSON with a diagnostic on stderr and exit code 2. For repository-only prompts
+and grading instructions, see the [evaluation walkthrough](../../skills/public/deep-research/evals/acceptance.md).
+The runnable CLI examples are in the claim-to-evidence workflow above.
 
 For BytePlus Agent Plan, the [video-generation skill](../../skills/public/video-generation/SKILL.md)
 accepts `BYTEPLUS_AGENTPLAN_API_KEY` (auto-selected when neither Gemini nor
@@ -359,9 +387,16 @@ object keys are text. JSON export stops before opening the output file if a MAP
 at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
 The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
 `1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
-Use `map_entries(<column>)` to export the key-value pairs as a list, or CAST the
-keys to one plain type, such as `VARCHAR`. Two keys that would be written as the
-same JSON text also stop the export.
+Ordinary finite DATE and TIMESTAMP MAP keys export normally; when one is
+`infinity` or `-infinity`, the export stops before opening the output file
+because DuckDB maps it to the same Python boundary value as a finite date or
+timestamp. Use `map_entries(<column>)` to export key-value pairs as a list, or
+CAST the keys to one plain type, such as `VARCHAR`, to keep both entries. Two
+keys that would be written as the same JSON text also stop the export. Every
+result-producing statement is checked, including RETURNING and the final
+statement of multi-statement SQL, and ROW columns without a checked MAP keep
+exporting; on DuckDB 1.x non-SELECT results with DATE/TIMESTAMP MAP columns are
+rejected before fetching.
 
 The **data-analysis** skill preserves each CSV file or Excel sheet when names collide across inputs. [Prepare its Python environment](../../skills/public/data-analysis/SKILL.md#environment-setup) explicitly with DuckDB and openpyxl; missing packages report setup instructions instead of installing themselves during analysis. Use the SQL names printed by `inspect` (such as `report`, `report_1`) for queries and summaries. Its cache follows ordered input basenames and contents, so renaming or reordering inputs rebuilds their table map instead of silently selecting a different source. Cache publication uses complete immutable generations: import writers close before their database and table map become visible together, so overlapping processes can read the same snapshot. Interrupted private builds are removed and damaged entries rebuild; legacy flat caches rebuild once. Complete generations remain available to active readers, so stop analyses before manually clearing `.data-analysis-cache/`. Automatic cache garbage collection is not provided. Quoted original names also resolve without rewriting query text; apostrophes in upload paths and double quotes in column names are preserved through loading, inspection, queries, and summaries. CSV, JSON, and Markdown exports accept bare filenames such as `report.csv` in the current working directory as well as nested relative and absolute paths.
 
@@ -756,7 +791,12 @@ Then make sure DeerFlow is running (default at `http://localhost:2026`) and use 
 DEERFLOW_URL=http://localhost:2026            # Unified proxy base URL
 DEERFLOW_GATEWAY_URL=http://localhost:2026    # Gateway API
 DEERFLOW_LANGGRAPH_URL=http://localhost:2026/api/langgraph  # LangGraph API
+DEERFLOW_TOKEN=dfp_...                        # Personal access token, needed when authentication is on
+export DEERFLOW_TOKEN
 ```
+
+Export these variables before starting Claude Code or running the skill's scripts; a plain
+shell assignment is not passed on to them.
 
 See [`skills/public/claude-to-deerflow/SKILL.md`](../../skills/public/claude-to-deerflow/SKILL.md) for the full API reference.
 

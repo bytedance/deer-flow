@@ -226,8 +226,8 @@ not gate SSE recovery.
 | `run.start` | `trace` | Root `on_chain_start()` |
 | `run.error` | `error` | `on_chain_error()` |
 | `llm.human.input` | `message` | First eligible human prompt admitted to this run, plus each Steer update once in the run that received it. A run paused before its first model call records the prompt when it pauses. Hidden wakeups and continuations skip earlier prompts. |
-| `llm.ai.response` | `message` | `on_llm_end()` |
-| `llm.tool.result` | `message` | `on_tool_end()` |
+| `llm.ai.response` | `message` | `on_llm_end()` or an explicit reply from an extension that ends the turn before a model call. |
+| `llm.tool.result` | `message` | `on_tool_end()` or a result supplied by middleware. The journal records the result before the next model call or an extension’s early reply. |
 | `llm.error` | `trace` | `on_llm_error()` |
 | `context:memory` | `context` | `record_memory_context()` |
 | `middleware:{tag}` | `middleware` | `record_middleware()` |
@@ -262,6 +262,11 @@ from `ToolProgressMiddleware`: `warn` for ACTIVE → WARNED, `block` for a
 transition to BLOCKED, `recover` for WARNED → ACTIVE after a useful result,
 and `reset` when a later agent invocation (for example, goal continuation)
 deliberately clears a prior WARNED/BLOCKED phase.
+Repeated identical hints from the same tool share one queue slot, including
+when a model call is retried. Different tools keep independent hints even
+when the model sees their shared text only once.
+On recovery, the middleware discards that tool's outstanding hints for the
+current run, including hints a failed or empty model call would otherwise retry.
 The bounded `changes` object contains the tool name, source and destination
 phases, consecutive-problem count, normalized result status, error
 classification and recovery advice, effective count threshold (null when no

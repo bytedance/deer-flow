@@ -12,6 +12,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException
 from langgraph.errors import GraphInterrupt
 
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import (
     ToolErrorHandlingMiddleware,
     build_lead_runtime_middlewares,
@@ -69,9 +70,6 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, *args, **kwargs):
             self.args = args
             self.kwargs = kwargs
-
-    class FakeInputSanitizationMiddleware(FakeMiddleware):
-        pass
 
     class FakeThreadDataMiddleware(FakeMiddleware):
         pass
@@ -132,105 +130,14 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware(monkeypatch: pytest.MonkeyPatch):
-    captured: dict[str, object] = {}
+    _stub_runtime_middleware_imports(monkeypatch)
 
-    class FakeMiddleware:
-        def __init__(self, *args, **kwargs):
-            self.args = args
-            self.kwargs = kwargs
-
-    class FakeInputSanitizationMiddleware(FakeMiddleware):
-        pass
-
-    class FakeThreadDataMiddleware(FakeMiddleware):
-        pass
-
-    class FakeSandboxMiddleware(FakeMiddleware):
-        pass
-
-    class FakeDanglingToolCallMiddleware(FakeMiddleware):
-        pass
-
-    class FakeSandboxAuditMiddleware(FakeMiddleware):
-        pass
-
-    class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config, **_kwargs):
-            captured["app_config"] = app_config
-
-    app_config = _make_app_config()
-
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.llm_error_handling_middleware",
-        _module(
-            "deerflow.agents.middlewares.llm_error_handling_middleware",
-            LLMErrorHandlingMiddleware=FakeLLMErrorHandlingMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.thread_data_middleware",
-        _module(
-            "deerflow.agents.middlewares.thread_data_middleware",
-            ThreadDataMiddleware=FakeThreadDataMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.sandbox.middleware",
-        _module("deerflow.sandbox.middleware", SandboxMiddleware=FakeSandboxMiddleware),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.dangling_tool_call_middleware",
-        _module(
-            "deerflow.agents.middlewares.dangling_tool_call_middleware",
-            DanglingToolCallMiddleware=FakeDanglingToolCallMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.sandbox_audit_middleware",
-        _module(
-            "deerflow.agents.middlewares.sandbox_audit_middleware",
-            SandboxAuditMiddleware=FakeSandboxAuditMiddleware,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "deerflow.agents.middlewares.input_sanitization_middleware",
-        _module(
-            "deerflow.agents.middlewares.input_sanitization_middleware",
-            InputSanitizationMiddleware=FakeInputSanitizationMiddleware,
-            neutralize_untrusted_tags=lambda value: value,
-            frame_untrusted_text=lambda value: value,
-        ),
-    )
-
-    middlewares = build_subagent_runtime_middlewares(app_config=app_config, lazy_init=False)
-
-    assert captured["app_config"] is app_config
-    # 10 baseline (InputSanitization, KnowledgeScope, ToolOutputBudget, ToolResultSanitization,
-    # ThreadData, Sandbox, DanglingToolCall, LLMErrorHandling, SandboxAudit,
-    # ToolErrorHandling)
-    # + 1 ReadBeforeWriteMiddleware + 1 LoopDetectionMiddleware
-    # + 1 TokenBudgetMiddleware (subagents.token_budget enabled by default, #3875 Phase 2)
-    # + 1 SkillActivationMiddleware (allowed-tools is metadata, no policy wrapper)
-    # + 1 ModelLengthFinishReasonMiddleware
-    # + 1 SafetyFinishReasonMiddleware + 1 DurableContextMiddleware
-    # + 1 SubagentDateContextMiddleware
-    # + 1 SystemMessageCoalescingMiddleware + 1 ToolReceiptMiddleware
-    # (all enabled by default).
-    # + 1 ArtifactResolutionMiddleware + 1 ArtifactCaptureMiddleware
-    # (tool_artifacts enabled by default, #4676).
-    # + 1 ModelContentCompatibilityMiddleware (unconditional read-time
-    # sanitizer between DurableContext and the date/coalescer tail).
-    # + 1 HarnessGuardMiddleware (enabled by default).
     from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.dynamic_context_middleware import SubagentDateContextMiddleware
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
     from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
@@ -238,8 +145,13 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
     from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
 
-    assert len(middlewares) == 25
-    assert isinstance(middlewares[0], FakeMiddleware)  # InputSanitizationMiddleware stub
+    app_config = _make_app_config()
+    middlewares = build_subagent_runtime_middlewares(app_config=app_config, lazy_init=False)
+
+    llm_handlers = [m for m in middlewares if isinstance(m, LLMErrorHandlingMiddleware)]
+    assert len(llm_handlers) == 1
+    assert llm_handlers[0].app_config is app_config
+    assert isinstance(middlewares[0], InputSanitizationMiddleware)
     assert isinstance(middlewares[1], KnowledgeScopeMiddleware)
     assert isinstance(middlewares[2], ToolOutputBudgetMiddleware)
     assert any(isinstance(m, ToolErrorHandlingMiddleware) for m in middlewares)
@@ -1038,6 +950,7 @@ def test_subagent_runtime_middlewares_attach_model_length_guard_before_safety_fi
     chain: after configured extensions, before SafetyFinishReasonMiddleware."""
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 
     app_config = _make_app_config()
     app_config.extensions = ExtensionsConfig(middlewares=[f"{__name__}:ConfiguredSubagentMiddleware"])
@@ -1045,11 +958,13 @@ def test_subagent_runtime_middlewares_attach_model_length_guard_before_safety_fi
 
     middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="test-model")
 
+    terminal_idx = [i for i, m in enumerate(middlewares) if isinstance(m, TerminalResponseMiddleware)]
     length_idx = [i for i, m in enumerate(middlewares) if isinstance(m, ModelLengthFinishReasonMiddleware)]
+    assert len(terminal_idx) == 1
     assert len(length_idx) == 1
     extension_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, ConfiguredSubagentMiddleware))
     safety_idx = next(i for i, m in enumerate(middlewares) if isinstance(m, SafetyFinishReasonMiddleware))
-    assert extension_idx < length_idx[0] < safety_idx
+    assert extension_idx < terminal_idx[0] < length_idx[0] < safety_idx
     assert middlewares[length_idx[0]] in [m for m in middlewares if hasattr(m, "consume_stop_reason")]
 
 
@@ -1159,8 +1074,10 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
         skip_memory_flush=False,
         archive_task_history=True,
         run_model_name=None,
+        output_cap=None,
         extensions=None,
     ):
+        captured["output_cap"] = output_cap
         captured["app_config"] = app_config
         captured["keep"] = keep
         captured["skip_memory_flush"] = skip_memory_flush
@@ -1177,7 +1094,7 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     monkeypatch.setattr(sm, "create_summarization_middleware", fake_create_summarization_middleware)
     _stub_runtime_middleware_imports(monkeypatch)
 
-    middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="test-model")
+    middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="test-model", output_cap=65_536)
 
     # The shared factory received the same app_config the builder did (no lead
     # wrapper, no config drift between the two chains).
@@ -1190,6 +1107,9 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     # so a distinct-model subagent summarizes with its model, not the parent's — the
     # subagent context/configurable never carries the child model.
     assert captured["run_model_name"] == "test-model"
+    # The trigger and the request guard leave room for the same output cap.
+    guard = next(middleware for middleware in middlewares if isinstance(middleware, ContextBudgetMiddleware))
+    assert captured["output_cap"] == guard.release_policy_parameters()["output_reserve_tokens"] == 65_536
     assert captured["extensions"] is not None
     durable = [middleware for middleware in middlewares if isinstance(middleware, DurableContextMiddleware)]
     assert len(durable) == 1

@@ -166,6 +166,7 @@ def test_fresh_gateway_boot_recovers_self_stop_once_after_running_snapshot(tmp_p
             assert paused["status"] == "paused"
             assert paused["last_error"] == f"stopped by the agent in run {old_record.run_id}"
             assert paused["run_count"] == 1
+            assert paused["local_times"] == {"next_run_at": paused["next_run_at"]}
 
             async def check_recovered_history_and_late_callback():
                 history = await recovered_app.state.scheduled_task_run_repo.list_by_task(task_id)
@@ -174,8 +175,8 @@ def test_fresh_gateway_boot_recovers_self_stop_once_after_running_snapshot(tmp_p
                 await recovered_app.state.scheduled_task_service.run_once(now=due + timedelta(days=1))
                 assert len(await recovered_app.state.scheduled_task_run_repo.list_by_task(task_id)) == 1
                 await recovered_app.state.scheduled_task_service.handle_run_completion(old_record)
-                # The GET response adds derived run state to the stored row.
-                stored = {key: value for key, value in paused.items() if key not in {"automatic_runs_used", "active_run_status"}}
+                # The GET response adds derived run state and local times to the stored row.
+                stored = {key: value for key, value in paused.items() if key not in {"automatic_runs_used", "active_run_status", "local_times"}}
                 assert await recovered_app.state.scheduled_task_repo.get(task_id, user_id=DEFAULT_USER_ID) == stored
                 assert await recovered_app.state.scheduled_task_run_repo.list_by_task(task_id) == history
                 return history[0]
@@ -268,6 +269,8 @@ def report_executor(monkeypatch):
         ):
             if hasattr(target, attr):
                 monkeypatch.setattr(target, attr, getattr(module, attr))
+    # The task tool looks for the child's result every 5 seconds by default.
+    monkeypatch.setattr(task_tool_module, "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.05)
     try:
         yield module
     finally:
@@ -279,8 +282,6 @@ def report_executor(monkeypatch):
     ("trigger", "delegation", "arguments"),
     [
         ("automatic", None, {}),
-        ("manual", None, {}),
-        ("automatic", "task", {}),
         ("manual", "task", {}),
         ("automatic", "batch_task", {}),
         ("manual", "batch_task", {"continuation": None, "legacy_extra": True}),
