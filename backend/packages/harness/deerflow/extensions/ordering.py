@@ -77,23 +77,73 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
     Deferring the call instead of faking the value keeps one answer.
     """
     from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
+    from deerflow.agents.middlewares.context_usage_middleware import ContextUsageMiddleware
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.agents.middlewares.knowledge_scope_middleware import KnowledgeScopeMiddleware
     from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+    from deerflow.agents.middlewares.pii_redaction_middleware import PiiRedactionMiddleware
     from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
     from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware
     from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
     from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
     from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
     from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware, TokenUsageMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
     from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+    from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
+    from deerflow.agents.middlewares.tool_result_sanitization_middleware import ToolResultSanitizationMiddleware
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
     from deerflow.guardrails.middleware import GuardrailMiddleware
 
     return (
+        *(
+            OrderingConstraint(
+                outer=InputSanitizationMiddleware,
+                inner=inner_layer1,
+                reason=("InputSanitizationMiddleware must be the outermost Layer-1 model wrapper so every inner middleware sees sanitized messages"),
+            )
+            for inner_layer1 in (
+                KnowledgeScopeMiddleware,
+                ToolOutputBudgetMiddleware,
+                ToolResultSanitizationMiddleware,
+                PiiRedactionMiddleware,
+            )
+        ),
+        OrderingConstraint(
+            outer=ToolOutputBudgetMiddleware,
+            inner=ToolResultSanitizationMiddleware,
+            reason=("ToolResultSanitizationMiddleware must sit inner of ToolOutputBudgetMiddleware so raw tool output has injection tags neutralized before truncation or externalization"),
+        ),
+        *(
+            OrderingConstraint(
+                outer=outer_layer1,
+                inner=PiiRedactionMiddleware,
+                reason=("PiiRedactionMiddleware must sit inner of ToolResultSanitizationMiddleware and ToolOutputBudgetMiddleware so tool results are redacted before tag neutralization and disk externalization"),
+            )
+            for outer_layer1 in (
+                ToolOutputBudgetMiddleware,
+                ToolResultSanitizationMiddleware,
+            )
+        ),
+        *(
+            OrderingConstraint(
+                outer=ReadBeforeWriteMiddleware,
+                inner=inner_tool_layer,
+                reason=("ReadBeforeWriteMiddleware must sit outside ToolProgressMiddleware and ToolErrorHandlingMiddleware so a blocked write returns immediately without consuming a progress slot"),
+            )
+            for inner_tool_layer in (
+                ToolProgressMiddleware,
+                ToolErrorHandlingMiddleware,
+            )
+        ),
         OrderingConstraint(
             outer=ToolProgressMiddleware,
             inner=ToolErrorHandlingMiddleware,
@@ -112,6 +162,7 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
             )
             for short_circuiter in (
                 ArtifactResolutionMiddleware,
+                ToolApprovalMiddleware,
                 GuardrailMiddleware,
                 SandboxAuditMiddleware,
                 ReadBeforeWriteMiddleware,
@@ -122,9 +173,49 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
             OrderingConstraint(
                 outer=ArtifactResolutionMiddleware,
                 inner=policy,
-                reason="Artifact handles must resolve before argument-sensitive authorization, audit, write and progress policies inspect the call",
+                reason="Artifact handles must resolve before argument-sensitive approval, authorization, audit, write and progress policies inspect the call",
             )
-            for policy in (GuardrailMiddleware, SandboxAuditMiddleware, ReadBeforeWriteMiddleware, ToolProgressMiddleware)
+            for policy in (ToolApprovalMiddleware, GuardrailMiddleware, SandboxAuditMiddleware, ReadBeforeWriteMiddleware, ToolProgressMiddleware)
+        ),
+        *(
+            OrderingConstraint(
+                outer=ToolApprovalMiddleware,
+                inner=policy,
+                reason=(f"ToolApprovalMiddleware must wrap {policy.__name__} so resumed calls with human-edited arguments are still re-checked by mandatory guardrails, audit, write, progress, and error-handling layers"),
+            )
+            for policy in (
+                GuardrailMiddleware,
+                SandboxAuditMiddleware,
+                ReadBeforeWriteMiddleware,
+                ToolProgressMiddleware,
+                ToolErrorHandlingMiddleware,
+            )
+        ),
+        OrderingConstraint(
+            outer=DeferredToolPromotionAuditMiddleware,
+            inner=DeferredToolFilterMiddleware,
+            reason=("DeferredToolPromotionAuditMiddleware must wrap DeferredToolFilterMiddleware so it observes the final tool_search Command after inner result transformers run"),
+        ),
+        OrderingConstraint(
+            outer=ContextUsageMiddleware,
+            inner=SystemMessageCoalescingMiddleware,
+            reason=("ContextUsageMiddleware must inspect the model request before SystemMessageCoalescingMiddleware merges SystemMessages and overwrites per-section provenance"),
+        ),
+        OrderingConstraint(
+            outer=LoopDetectionMiddleware,
+            inner=SubagentLimitMiddleware,
+            reason=("after_model runs in reverse order; SubagentLimitMiddleware must cap parallel task calls before LoopDetectionMiddleware records the batch that reaches the tools node"),
+        ),
+        *(
+            OrderingConstraint(
+                outer=LoopDetectionMiddleware,
+                inner=finish_guard,
+                reason=(f"after_model runs in reverse order; {finish_guard.__name__} must strip truncated tool_calls before LoopDetectionMiddleware accounts on the response"),
+            )
+            for finish_guard in (
+                ModelLengthFinishReasonMiddleware,
+                SafetyFinishReasonMiddleware,
+            )
         ),
         *(
             OrderingConstraint(
@@ -151,6 +242,11 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
             outer=RunInputReplanMiddleware,
             inner=CompletedSubagentUsageMiddleware,
             reason=("after_model runs in reverse order; CompletedSubagentUsageMiddleware must backfill completed child usage before RunInputReplanMiddleware jumps back to the model"),
+        ),
+        OrderingConstraint(
+            outer=TokenBudgetMiddleware,
+            inner=CompletedSubagentUsageMiddleware,
+            reason=("after_model runs in reverse order; CompletedSubagentUsageMiddleware must backfill completed child usage before TokenBudgetMiddleware enforces the per-run token budget"),
         ),
         OrderingConstraint(
             outer=RunInputReplanMiddleware,
