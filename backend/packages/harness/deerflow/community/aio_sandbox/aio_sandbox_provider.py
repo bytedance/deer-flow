@@ -67,7 +67,7 @@ from deerflow.sandbox.ownership import (
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, SandboxRecoveryDrainRequired
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
-from deerflow.sandbox.search import is_user_data_path, normalize_sandbox_path
+from deerflow.sandbox.search import normalize_sandbox_path
 from deerflow.sandbox.warm_pool import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_REPLICAS,
@@ -2168,6 +2168,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if isinstance(self._backend, RemoteSandboxBackend):
             return ()
         mounts = self._config.get("mounts") or ()
+        built_in_thread_roots = {
+            VIRTUAL_PATH_PREFIX,
+            f"{VIRTUAL_PATH_PREFIX}/workspace",
+            f"{VIRTUAL_PATH_PREFIX}/uploads",
+            f"{VIRTUAL_PATH_PREFIX}/outputs",
+        }
         shared: list[tuple[str, str]] = []
         for mount in mounts:
             if isinstance(mount, dict):
@@ -2181,7 +2187,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             if read_only or not host_path or not container_path:
                 continue
             normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
-            if is_user_data_path(normalized_container):
+            if normalized_container in built_in_thread_roots:
                 continue
             raw_host = str(host_path)
             if re.match(r"^[A-Za-z]:[\\/]", raw_host) or raw_host.startswith("\\\\") or "\\" in raw_host:

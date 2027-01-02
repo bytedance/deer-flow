@@ -243,8 +243,6 @@ class AioSandbox(Sandbox):
         """
         norm_path = normalize_sandbox_path(path) if path else path
         if norm_path:
-            if self._shared_data_scope and is_user_data_path(norm_path):
-                return (self._shared_data_scope, norm_path)
             for container_root, host_root in self._shared_mounts:
                 if container_root == "/":
                     relative = norm_path.lstrip("/")
@@ -258,6 +256,8 @@ class AioSandbox(Sandbox):
                 if "\\" in host_root:
                     backing_path = backing_path.lower()
                 return ("aio-mount", backing_path)
+            if self._shared_data_scope and is_user_data_path(norm_path):
+                return (self._shared_data_scope, norm_path)
         sandbox_id = self.id or f"instance:{id(self)}"
         return (sandbox_id, norm_path)
 
