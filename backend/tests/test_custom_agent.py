@@ -1419,6 +1419,12 @@ class TestAgentsAPIErrorDetail:
     def _user_dir(self, tmp_path: Path) -> Path:
         return tmp_path / "users" / "test-user-autouse"
 
+    @staticmethod
+    def _assert_path_logged(caplog, path: Path) -> None:
+        # OSError.__str__ renders filenames via repr(), doubling backslashes on Windows.
+        rendered = str(path)
+        assert rendered in caplog.text or repr(rendered) in caplog.text
+
     def _break_agent_config(self, agent_client, tmp_path: Path) -> Path:
         assert agent_client.post("/api/agents", json={"name": "broken", "soul": "x"}).status_code == 201
         config_file = self._user_dir(tmp_path) / "agents" / "broken" / "config.yaml"
@@ -1432,7 +1438,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to get agent"}
-        assert str(config_file) in caplog.text
+        self._assert_path_logged(caplog, config_file)
 
     def test_update_agent_with_unparsable_config_returns_fixed_500(self, agent_client, tmp_path, caplog):
         config_file = self._break_agent_config(agent_client, tmp_path)
@@ -1441,7 +1447,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to update agent"}
-        assert str(config_file) in caplog.text
+        self._assert_path_logged(caplog, config_file)
 
     def test_list_agents_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
         agents_root = self._user_dir(tmp_path) / "agents"
@@ -1452,7 +1458,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to list agents"}
-        assert str(agents_root) in caplog.text
+        self._assert_path_logged(caplog, agents_root)
 
     def test_create_agent_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
         agents_root = self._user_dir(tmp_path) / "agents"
@@ -1463,7 +1469,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to create agent"}
-        assert str(agents_root) in caplog.text
+        self._assert_path_logged(caplog, agents_root)
 
     def test_delete_agent_os_error_returns_fixed_500(self, agent_client, tmp_path, caplog):
         from deerflow.persistence.agents.file import FileAgentStore
@@ -1477,7 +1483,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": "Failed to delete agent"}
-        assert str(agent_dir) in caplog.text
+        self._assert_path_logged(caplog, agent_dir)
 
     @pytest.mark.parametrize(
         ("method", "kwargs", "detail"),
@@ -1494,7 +1500,7 @@ class TestAgentsAPIErrorDetail:
 
         assert response.status_code == 500
         assert response.json() == {"detail": detail}
-        assert str(user_md) in caplog.text
+        self._assert_path_logged(caplog, user_md)
 
 
 class TestAgentsApiDisabled:

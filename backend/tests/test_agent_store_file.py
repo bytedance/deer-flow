@@ -95,3 +95,23 @@ def test_signature_keeps_config_digest_when_soul_unreadable(store: FileAgentStor
     store.update("x", {"name": "x", "description": "after!"}, None, user_id="u1")
     assert store.get("x", user_id="u1").description == "after!"
     assert store.signature() != before
+
+
+def test_create_non_directory_parent_raises_os_error(store: FileAgentStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A regular file at the agents root must raise OSError, not AgentExistsError (409)."""
+    agents_root = tmp_path / "users" / "u1" / "agents"
+    agents_root.parent.mkdir(parents=True)
+    agents_root.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(OSError):
+        store.create("fresh", {"name": "fresh"}, "soul", user_id="u1")
+
+    # On POSIX, mkdir(parents=True) raises NotADirectoryError rather than Windows'
+    # FileExistsError; also exercise the FileExistsError branch directly so Linux CI
+    # covers the non-directory ancestor guard.
+    def _windows_style_mkdir(self: Path, *args, **kwargs) -> None:
+        raise FileExistsError(17, "File exists", str(agents_root))
+
+    monkeypatch.setattr(Path, "mkdir", _windows_style_mkdir)
+    with pytest.raises(FileExistsError):
+        store.create("fresh", {"name": "fresh"}, "soul", user_id="u1")

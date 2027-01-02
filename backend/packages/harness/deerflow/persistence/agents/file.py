@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import tempfile
 from collections.abc import Hashable, Iterator
@@ -133,6 +134,12 @@ class FileAgentStore(AgentStore):
         try:
             agent_dir.mkdir(parents=True, exist_ok=False)
         except FileExistsError as e:
+            # On Windows, mkdir(parents=True, exist_ok=False) raises FileExistsError
+            # when an ancestor path (e.g. the agents root) is a regular file or broken
+            # symlink rather than a directory. Only translate to AgentExistsError when
+            # no ancestor is blocking directory creation.
+            if any(os.path.lexists(parent) and not parent.is_dir() for parent in agent_dir.parents):
+                raise
             # A concurrent create passed the existence check above and reached
             # mkdir first. Surface the router's 409 (via AgentExistsError) rather
             # than a generic 500 — mirrors SqlAgentStore's IntegrityError path.
