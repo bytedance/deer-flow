@@ -485,7 +485,10 @@ first version that fits as it shortens results and drops older messages.
 
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
-same request-only trim. It reserves space for output and uses the provider's
+same request-only trim. Providers that report an overflow as an ordinary 400 are
+recognized by their wording: Volcengine Ark, Kimi, MiniMax, DashScope (Qwen),
+Gemini, llama.cpp, and OpenAI-compatible servers such as vLLM. Any other 400 is
+reported unchanged. The retry reserves space for output and uses the provider's
 reported prompt count, when available, to convert the remaining budget into
 local token estimates. If the provider omits the limit or the calculated budget
 would still fit the rejected request, the retry targets 60% of the original

@@ -35,9 +35,13 @@ TOOL_OUTPUT_SYNOPSIS_CHARS = 400
 
 _MAX_CONTEXT_LENGTH_RE = re.compile(r"maximum context length(?: is| of)?[: ]+(\d+)", re.IGNORECASE)
 _CONTEXT_WINDOW_OF_RE = re.compile(r"context window of[: ]+(\d+)", re.IGNORECASE)
+_MODEL_TOKEN_LIMIT_RE = re.compile(r"model token limit: (\d+)", re.IGNORECASE)
+_AVAILABLE_CONTEXT_SIZE_RE = re.compile(r"available context size \((\d+) tokens\)", re.IGNORECASE)
 _REQUESTED_SPLIT_RE = re.compile(r"\((\d+) in the messages, (\d+) in the completion\)", re.IGNORECASE)
 _REQUESTED_OUTPUT_RE = re.compile(r"requested (\d+) output tokens and your prompt contains at least (\d+) input tokens", re.IGNORECASE)
 _MESSAGES_RESULTED_RE = re.compile(r"your messages resulted in (\d+) tokens", re.IGNORECASE)
+_REQUESTED_TOTAL_RE = re.compile(r"model token limit: \d+ \(requested: (\d+)\)", re.IGNORECASE)
+_REQUEST_EXCEEDS_RE = re.compile(r"request \((\d+) tokens\) exceeds the available context size", re.IGNORECASE)
 _OVERFLOW_KEEP_RATIO = 0.6
 _TOOL_RESULT_IMAGES_ID_PREFIX = "tool-result-images:"
 
@@ -45,7 +49,7 @@ _TOOL_RESULT_IMAGES_ID_PREFIX = "tool-result-images:"
 def parse_provider_limit(exc: BaseException, detail: str) -> int | None:
     """Extract the provider's stated context limit from a rejection, if present."""
     text = f"{detail} {exc}"
-    for pattern in (_MAX_CONTEXT_LENGTH_RE, _CONTEXT_WINDOW_OF_RE):
+    for pattern in (_MAX_CONTEXT_LENGTH_RE, _CONTEXT_WINDOW_OF_RE, _MODEL_TOKEN_LIMIT_RE, _AVAILABLE_CONTEXT_SIZE_RE):
         match = pattern.search(text)
         if match is not None:
             return int(match.group(1))
@@ -60,9 +64,10 @@ def _parse_provider_usage_with_bound(exc: BaseException, detail: str) -> tuple[i
     match = _REQUESTED_OUTPUT_RE.search(text)
     if match is not None:
         return int(match.group(2)), int(match.group(1)), True
-    match = _MESSAGES_RESULTED_RE.search(text)
-    if match is not None:
-        return int(match.group(1)), None, False
+    for pattern in (_MESSAGES_RESULTED_RE, _REQUESTED_TOTAL_RE, _REQUEST_EXCEEDS_RE):
+        match = pattern.search(text)
+        if match is not None:
+            return int(match.group(1)), None, False
     return None, None, False
 
 
@@ -72,8 +77,10 @@ def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, i
     vLLM, DeepSeek and OpenAI-compatible servers say "you requested N tokens
     (P in the messages, C in the completion)"; newer vLLM says "you requested C
     output tokens and your prompt contains at least P input tokens"; OpenAI's
-    older wording is "your messages resulted in P tokens". These are the
-    provider's own token counts.
+    older wording is "your messages resulted in P tokens". Kimi says "model
+    token limit: N (requested: P)" and llama.cpp "request (P tokens) exceeds the
+    available context size (N tokens)". These are the provider's own token
+    counts.
     """
     prompt, completion, _ = _parse_provider_usage_with_bound(exc, detail)
     return prompt, completion

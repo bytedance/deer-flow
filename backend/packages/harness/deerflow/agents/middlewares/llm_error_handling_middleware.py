@@ -114,6 +114,7 @@ _CONTEXT_OVERFLOW_CODES = frozenset(
         "input_too_long",
         "request_too_large",
         "string_above_max_length",
+        "1261",  # Z.AI GLM
     }
 )
 _CONTEXT_OVERFLOW_PHRASES = (
@@ -124,6 +125,14 @@ _CONTEXT_OVERFLOW_PHRASES = (
     "input length exceeds",
     "too many tokens",
     "reduce the length of the messages",
+    "exceed max message tokens",  # Volcengine Ark
+    "input exceeds the context limit",  # Volcengine Ark
+    "exceeded model token limit",  # Kimi
+    "input token length too long",  # Kimi
+    "context window exceeds limit",  # MiniMax
+    "range of input length should be",  # DashScope (Qwen)
+    "exceeds the available context size",  # llama.cpp
+    "input token count",  # Gemini
 )
 
 

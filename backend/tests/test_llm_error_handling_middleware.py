@@ -3644,9 +3644,17 @@ def test_classify_error_anthropic_request_too_large_is_context_overflow() -> Non
     assert _build_middleware()._classify_error(raised.value) == (False, "context_overflow")
 
 
-def test_classify_error_unrelated_400_stays_generic() -> None:
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "invalid value for temperature",
+        "Range of max_tokens should be [1, 65536]",
+        "max_completion_tokens (200000) exceeds the context limit (131072)",
+    ],
+)
+def test_classify_error_unrelated_400_stays_generic(detail: str) -> None:
     middleware = _build_middleware()
-    exc = FakeError("invalid value for temperature", status_code=400)
+    exc = FakeError(detail, status_code=400)
     assert middleware._classify_error(exc) == (False, "generic")
 
 
@@ -3894,6 +3902,48 @@ def test_overflow_retry_scales_to_the_provider_token_count(detail: str) -> None:
     assert len(seen) == 2
     assert count_tokens_approximately(seen[1]) <= estimated * 1800 / 2600
     assert seen[1][-1].content == "最新的问题"
+
+
+@pytest.mark.parametrize(
+    ("error", "kept_share"),
+    [
+        pytest.param({"code": "OutofContextError", "message": "Total tokens of image and text exceed max message tokens."}, 0.6, id="ark-message-tokens"),
+        pytest.param({"code": "InvalidParameter", "message": "Input exceeds the context limit (1048568 tokens). Please shorten the input."}, 0.6, id="ark-context-limit"),
+        pytest.param({"type": "invalid_request_error", "message": "Invalid request: Your request exceeded model token limit: 1000 (requested: 3000)"}, 0.3, id="kimi"),
+        pytest.param({"type": "invalid_request_error", "message": "Input token length too long"}, 0.6, id="kimi-no-counts"),
+        pytest.param({"type": "bad_request_error", "message": "invalid params, context window exceeds limit (2013)"}, 0.6, id="minimax"),
+        pytest.param({"code": "1261", "message": "Prompt too long"}, 0.6, id="glm"),
+        pytest.param({"code": "invalid_parameter_error", "message": "<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 983616]"}, 0.6, id="dashscope"),
+        pytest.param({"code": 400, "type": "exceed_context_size_error", "message": "request (3000 tokens) exceeds the available context size (1000 tokens), try increasing it"}, 0.3, id="llama-cpp"),
+        pytest.param({"code": 400, "status": "INVALID_ARGUMENT", "message": "The input token count (1196265) exceeds the maximum number of tokens allowed (1048576)."}, 0.6, id="gemini"),
+    ],
+)
+def test_overflow_retry_recognizes_provider_wording(error: dict[str, Any], kept_share: float) -> None:
+    # A provider that states both its limit and the request size sets the target;
+    # otherwise the retry keeps 60% of the estimate.
+    sent: list[list[dict[str, Any]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["messages"])
+        if len(sent) == 1:
+            return httpx.Response(400, json={"error": error})
+        return httpx.Response(200, json={"id": "ok", "object": "chat.completion", "created": 0, "model": "m", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "recovered"}}]})
+
+    messages = [HumanMessage(content="固态电池量产进展" * 40) for _ in range(20)]
+    messages.append(HumanMessage(content="最新的问题"))
+
+    async def run() -> AIMessage:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            model = ChatOpenAI(model="m", api_key="offline-test-key", base_url="https://llm.invalid/v1", max_retries=0, http_async_client=client)
+            return await _build_middleware().awrap_model_call(SimpleNamespace(messages=messages), lambda request: model.ainvoke(request.messages))
+
+    result = asyncio.run(run())
+
+    assert result.content == "recovered"
+    assert len(sent) == 2
+    assert sent[1][-1]["content"] == "最新的问题"
+    assert 1 < len(sent[1])
+    assert count_tokens_approximately(sent[1]) <= count_tokens_approximately(messages) * kept_share
 
 
 @pytest.mark.parametrize(
