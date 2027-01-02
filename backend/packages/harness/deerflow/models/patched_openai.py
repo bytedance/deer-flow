@@ -37,6 +37,7 @@ from langchain_core.utils.json import parse_partial_json
 
 from deerflow.models.assistant_payload_replay import restore_assistant_payloads
 from deerflow.models.openai_response import GuardedChatOpenAI
+from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
 
 _TOOL_SIGNATURES_KEY = "__deerflow_openai_tool_signatures__"
 _UNPARSED_ARGS = object()
@@ -56,6 +57,9 @@ class _StreamSignatureState:
     # Function-bearing deltas held back while an earlier slot is still pending
     # metadata, so LangChain sees the calls in slot order.
     held_tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Whether any chunk carried a finish reason. A stream that ends without one
+    # while calls are still held is truncated, like any other mid-call EOF.
+    saw_finish_reason: bool = False
 
     def drain_releasable_tool_calls(self, *, flush: bool = False) -> list[dict[str, Any]]:
         """Return held calls that are no longer blocked, in slot order.
@@ -400,7 +404,11 @@ def _merge_deferred_tool_call(
     existing: Mapping[str, Any],
     incoming: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Merge buffered indexed metadata with a later delta for the same slot."""
+    """Merge buffered indexed metadata with a later delta for the same slot.
+
+    Null fields in a metadata-only update never erase a captured value (in
+    particular a buffered function payload).
+    """
     merged = dict(existing)
     for key, value in incoming.items():
         if key == "extra_content" and isinstance(value, Mapping) and isinstance(merged.get("extra_content"), Mapping):
@@ -411,15 +419,21 @@ def _merge_deferred_tool_call(
                 else:
                     extra[e_key] = e_value
             merged["extra_content"] = extra
-        elif key == "function" and isinstance(value, Mapping) and isinstance(merged.get("function"), Mapping):
-            function = dict(merged["function"])
-            for f_key, f_value in value.items():
-                function[f_key] = f_value
-            merged["function"] = function
+        elif key == "function":
+            if not isinstance(value, Mapping):
+                continue
+            if isinstance(merged.get("function"), Mapping):
+                function = dict(merged["function"])
+                for f_key, f_value in value.items():
+                    if f_value is not None:
+                        function[f_key] = f_value
+                merged["function"] = function
+            elif any(f_value is not None for f_value in value.values()):
+                merged["function"] = {f_key: f_value for f_key, f_value in value.items() if f_value is not None}
         elif key in ("id", "index"):
             if value not in (None, ""):
                 merged[key] = value
-        else:
+        elif value is not None:
             merged[key] = value
     return merged
 
@@ -534,9 +548,13 @@ def _sanitize_chunk_for_super(
                     # data: forward it so the call picks up the ID and signature.
                 elif has_indexed_func_payload:
                     stream_state.function_slots.add(slot_index)
-                    buffered = stream_state.pending_metadata.pop(slot_index, None)
-                    if buffered is not None:
-                        merged_tc = _merge_deferred_tool_call(buffered, dict(tc_map))
+                    pending = stream_state.pending_metadata.pop(slot_index, None)
+                    previous_held = stream_state.held_tool_calls.pop(slot_index, None)
+                    if pending is not None or previous_held is not None:
+                        merged_tc: dict[str, Any] = {}
+                        for piece in (pending, previous_held, tc_map):
+                            if piece is not None:
+                                merged_tc = _merge_streamed_tool_call(merged_tc, piece)
                         merged_tc["index"] = slot_index
                         if not isinstance(merged_tc.get("function"), Mapping):
                             merged_tc["function"] = {"name": None, "arguments": None}
@@ -549,11 +567,10 @@ def _sanitize_chunk_for_super(
                         call_id = _as_call_id(tc_map.get("id"))
                         has_id = call_id is not None
                         tc_changed = True
-                    if any(pending < slot_index for pending in stream_state.pending_metadata):
+                    if any(pending_slot < slot_index for pending_slot in stream_state.pending_metadata):
                         # An earlier slot still waits for its function: hold this
                         # call back so LangChain sees the calls in slot order.
-                        previous_held = stream_state.held_tool_calls.get(slot_index)
-                        held = _merge_streamed_tool_call(previous_held, tc_map) if previous_held is not None else dict(tc_map)
+                        held = dict(tc_map)
                         held["index"] = slot_index
                         stream_state.held_tool_calls[slot_index] = held
                         tc_changed = True
@@ -586,6 +603,7 @@ def _sanitize_chunk_for_super(
             if choice.get("finish_reason") is not None:
                 # The stream is ending: metadata-only slots never became calls,
                 # so drop them and release every held call.
+                stream_state.saw_finish_reason = True
                 released = stream_state.drain_releasable_tool_calls(flush=True)
                 if released:
                     sanitized_tcs.extend(released)
@@ -680,14 +698,26 @@ def _restore_assistant_messages(
     restore_assistant_payloads(payload_messages, original_messages, _restore_tool_call_signatures)
 
 
+def _chunk_has_truncation_marker(chunk: ChatGenerationChunk) -> bool:
+    message = getattr(chunk, "message", None)
+    metadata = getattr(message, "response_metadata", None)
+    return isinstance(metadata, dict) and metadata.get(STREAM_TRUNCATED_METADATA_KEY) is True
+
+
 class PatchedChatOpenAI(GuardedChatOpenAI):
     """ChatOpenAI with ``thought_signature`` preservation for Gemini thinking via OpenAI gateway."""
 
-    def _flush_stream_tool_calls(self, state: _StreamSignatureState) -> ChatGenerationChunk | None:
-        """Emit held tool calls when a stream ends without a finish-reason delta."""
+    def _flush_stream_tool_calls(self, state: _StreamSignatureState, *, saw_truncation_marker: bool) -> list[ChatGenerationChunk]:
+        """Emit held tool calls when a stream ends without a finish-reason delta.
+
+        ``OpenAIStreamTruncationMixin`` only sees the chunks forwarded while it
+        runs, so calls flushed here after EOF are invisible to its truncation
+        guard. When the stream never finished and the guard did not emit its
+        marker, emit it here so a truncated reply is still treated as one.
+        """
         released = state.drain_releasable_tool_calls(flush=True)
         if not released:
-            return None
+            return []
         tool_call_chunks: list[dict[str, Any]] = []
         for tc in released:
             raw_func = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
@@ -699,11 +729,15 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
                     index=_as_slot_index(tc.get("index")),
                 )
             )
-        return ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=tool_call_chunks))
+        flushed = [ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=tool_call_chunks))]
+        if not state.saw_finish_reason and not saw_truncation_marker:
+            flushed.append(ChatGenerationChunk(message=AIMessageChunk(content="", response_metadata={STREAM_TRUNCATED_METADATA_KEY: True})))
+        return flushed
 
     def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
         state = _StreamSignatureState()
         inner = super()._stream(*args, **kwargs)
+        saw_truncation_marker = False
         try:
             while True:
                 token = _CURRENT_STREAM_STATE.set(state)
@@ -714,10 +748,9 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
                         break
                 finally:
                     _CURRENT_STREAM_STATE.reset(token)
+                saw_truncation_marker = saw_truncation_marker or _chunk_has_truncation_marker(chunk)
                 yield chunk
-            flushed = self._flush_stream_tool_calls(state)
-            if flushed is not None:
-                yield flushed
+            yield from self._flush_stream_tool_calls(state, saw_truncation_marker=saw_truncation_marker)
         finally:
             close = getattr(inner, "close", None)
             if callable(close):
@@ -726,6 +759,7 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
     async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
         state = _StreamSignatureState()
         inner = super()._astream(*args, **kwargs)
+        saw_truncation_marker = False
         try:
             while True:
                 token = _CURRENT_STREAM_STATE.set(state)
@@ -736,9 +770,9 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
                         break
                 finally:
                     _CURRENT_STREAM_STATE.reset(token)
+                saw_truncation_marker = saw_truncation_marker or _chunk_has_truncation_marker(chunk)
                 yield chunk
-            flushed = self._flush_stream_tool_calls(state)
-            if flushed is not None:
+            for flushed in self._flush_stream_tool_calls(state, saw_truncation_marker=saw_truncation_marker):
                 yield flushed
         finally:
             aclose = getattr(inner, "aclose", None)
@@ -898,9 +932,22 @@ def sync_openai_tool_signature_metadata(
             return rec.args_text == inv_args
         return _args_match(rec, inv_tc)
 
+    def _positional_match(rec: _CoalescedToolSignature, tc: Mapping[str, Any], idx: int) -> bool:
+        """Whether a record at position ``idx`` can pair with the call at that position.
+
+        A reordered stream (held calls drained in slot order) presents calls in
+        slot order while records keep capture order, so a record whose slot is
+        not its list position must be matched by the argument-aware search.
+        """
+        if rec.slot is not None and rec.slot != idx:
+            return False
+        if not _compatible(rec, tc):
+            return False
+        return rec.args_text is None or "args" not in tc or _args_match(rec, tc)
+
     orig_to_rec: dict[int, int] = {}
     used_rec_for_orig: set[int] = set()
-    if not orig_invalid_tool_calls and len(records) == len(orig_tool_calls) and all(_compatible(records[idx], orig_tool_calls[idx]) for idx in range(len(orig_tool_calls))):
+    if not orig_invalid_tool_calls and len(records) == len(orig_tool_calls) and all(_positional_match(records[idx], orig_tool_calls[idx], idx) for idx in range(len(orig_tool_calls))):
         for idx in range(len(orig_tool_calls)):
             orig_to_rec[idx] = idx
             used_rec_for_orig.add(idx)
