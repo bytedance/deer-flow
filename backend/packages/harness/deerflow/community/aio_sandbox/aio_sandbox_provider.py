@@ -2239,14 +2239,51 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
         return tuple(shared_by_container.items())
 
+    def _local_canonicalization_mounts(
+        self,
+        *,
+        thread_id: str | None = None,
+        user_id: str | None = None,
+        shared_mounts: tuple[tuple[str, str], ...] = (),
+    ) -> tuple[tuple[str, str], ...]:
+        """Return Gateway-local container->host mount pairs for symlink canonicalization."""
+        if isinstance(self._backend, RemoteSandboxBackend):
+            return ()
+        local_by_container: dict[str, str] = {}
+        for container_root, host_root in shared_mounts:
+            if "\\" in host_root or re.match(r"^[A-Za-z]:[\\/]", host_root):
+                continue
+            local_by_container[container_root] = host_root
+        if thread_id and self.uses_thread_data_mounts:
+            try:
+                paths = get_paths()
+                effective_user_id = self._effective_acquire_user_id(user_id)
+                data_thread_id = sandbox_data_thread_id(thread_id)
+                thread_local_mounts = (
+                    (f"{VIRTUAL_PATH_PREFIX}/workspace", str(paths.sandbox_work_dir(data_thread_id, user_id=effective_user_id))),
+                    (f"{VIRTUAL_PATH_PREFIX}/uploads", str(paths.sandbox_uploads_dir(data_thread_id, user_id=effective_user_id))),
+                    (f"{VIRTUAL_PATH_PREFIX}/outputs", str(paths.sandbox_outputs_dir(data_thread_id, user_id=effective_user_id))),
+                )
+                for container_root, local_dir in thread_local_mounts:
+                    local_by_container[container_root] = self._normalize_host_lock_path(local_dir)
+            except Exception:
+                pass
+        return tuple(local_by_container.items())
+
     def _attach_shared_data_scope(self, sandbox: AioSandbox, thread_id: str | None, user_id: str) -> None:
         if not (isinstance(AioSandbox, type) and isinstance(sandbox, AioSandbox)):
             return
         effective_user_id = self._effective_acquire_user_id(user_id)
         scope = f"thread:{len(effective_user_id)}:{effective_user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self._shares_thread_data_volume() else None
+        shared_mounts = self._shared_writable_mounts(user_id=effective_user_id, lark_cli_broker=sandbox.lark_cli_broker)
         sandbox.set_shared_data_scope(
             scope,
-            shared_mounts=self._shared_writable_mounts(user_id=effective_user_id, lark_cli_broker=sandbox.lark_cli_broker),
+            shared_mounts=shared_mounts,
+            local_mounts=self._local_canonicalization_mounts(
+                thread_id=thread_id,
+                user_id=effective_user_id,
+                shared_mounts=shared_mounts,
+            ),
         )
 
     def _reclaim_warm_pool_sandbox(

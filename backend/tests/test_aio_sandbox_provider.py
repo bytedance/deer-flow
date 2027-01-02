@@ -6054,3 +6054,59 @@ def test_deterministic_sandbox_id_matches_shared_identity():
 
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     assert aio_mod.AioSandboxProvider._deterministic_sandbox_id("t-1", "u-1") == derive_sandbox_scope_token(user_id="u-1", thread_id="t-1")
+
+
+def test_aio_sandbox_file_operation_lock_key_canonicalizes_symlink_aliases(tmp_path):
+    """Symlink aliases inside local AIO mounts resolve to their target's lock key."""
+    from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+
+    work_dir = tmp_path / "user-data" / "workspace"
+    uploads_dir = tmp_path / "user-data" / "uploads"
+    custom_dir = tmp_path / "shared-custom"
+    work_dir.mkdir(parents=True)
+    uploads_dir.mkdir(parents=True)
+    custom_dir.mkdir(parents=True)
+
+    target_upload = uploads_dir / "doc.txt"
+    target_upload.write_text("hello")
+    target_custom = custom_dir / "team.txt"
+    target_custom.write_text("shared")
+
+    # Container-absolute symlink, relative symlink, custom-mount symlink, escape symlink, and cycle.
+    (work_dir / "abs-alias.txt").symlink_to("/mnt/user-data/uploads/doc.txt")
+    (work_dir / "rel-alias.txt").symlink_to("../uploads/doc.txt")
+    (work_dir / "uploads-dir").symlink_to("/mnt/user-data/uploads")
+    (work_dir / "custom-alias.txt").symlink_to("/shared/team.txt")
+    (work_dir / "escape-alias.txt").symlink_to("/tmp/private.txt")
+    (work_dir / "loop-a").symlink_to("loop-b")
+    (work_dir / "loop-b").symlink_to("loop-a")
+
+    shared_mounts = (("/shared", str(custom_dir.resolve())),)
+    local_mounts = (
+        ("/shared", str(custom_dir.resolve())),
+        ("/mnt/user-data/workspace", str(work_dir.resolve())),
+        ("/mnt/user-data/uploads", str(uploads_dir.resolve())),
+    )
+
+    lead = AioSandbox(id="sb-lead", base_url="http://localhost:8080")
+    sub = AioSandbox(id="sb-sub", base_url="http://localhost:8081")
+    for sb in (lead, sub):
+        sb.set_shared_data_scope("thread:2:u1:t1", shared_mounts=shared_mounts, local_mounts=local_mounts)
+
+    direct_key = lead.file_operation_lock_key("/mnt/user-data/uploads/doc.txt")
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/abs-alias.txt") == direct_key
+    assert sub.file_operation_lock_key("/mnt/user-data/workspace/rel-alias.txt") == direct_key
+    assert sub.file_operation_lock_key("/mnt/user-data/workspace/uploads-dir/doc.txt") == direct_key
+    assert get_file_operation_lock(lead, "/mnt/user-data/workspace/abs-alias.txt") is get_file_operation_lock(sub, "/mnt/user-data/uploads/doc.txt")
+
+    # Symlink into a custom writable mount selects the shared aio-mount lock key.
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/custom-alias.txt") == sub.file_operation_lock_key("/shared/team.txt")
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/custom-alias.txt")[0] == "aio-mount"
+
+    # Symlink to a container-private path isolates the lock to each sandbox.
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/escape-alias.txt") == ("sb-lead", "/tmp/private.txt")
+    assert sub.file_operation_lock_key("/mnt/user-data/workspace/escape-alias.txt") == ("sb-sub", "/tmp/private.txt")
+
+    # Symlink loops terminate gracefully and fall back to the normalized virtual path.
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/loop-a") == ("thread:2:u1:t1", "/mnt/user-data/workspace/loop-a")
