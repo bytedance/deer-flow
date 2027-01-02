@@ -825,7 +825,10 @@ class McpTaskRepository:
             sqlite = session.get_bind().dialect.name == "sqlite"
             claimed: list[McpTaskRow] = []
             for row in rows:
-                rebuild_snapshot = row.notification_status in ("pending", "claimed") or (row.notification_status == "retry" and row.dispatch_version != row.event_version)
+                # Resolving an input request or recovering from poll failures
+                # does not advance event_version. Recheck retries too, but keep
+                # the original snapshot for launches already in flight.
+                rebuild_snapshot = row.notification_status in ("pending", "claimed", "retry")
                 if not rebuild_snapshot and row.dispatch_event is None and row.dispatch_version != row.event_version:
                     # A legacy in-flight phase whose dispatch payload is gone, with
                     # a newer event already recorded: claim that newer event instead
@@ -848,11 +851,10 @@ class McpTaskRepository:
                     # was answered), or the row carries an empty generation left by
                     # a pre-fix claim. Consume only what was proven empty — the
                     # current event version for a rebuild, the empty dispatch
-                    # generation otherwise — through a conditional UPDATE fenced on
-                    # the event version, phase and dispatch version this read saw.
-                    # SQLite has no ``SELECT FOR UPDATE``, so a newer event recorded
-                    # after the read must win: the fence then matches no row, this
-                    # consume is a no-op, and the newer event stays claimable.
+                    # generation otherwise. SQLite ignores SELECT FOR UPDATE.
+                    # The same prompt or poll failure can return after the read
+                    # without changing event_version, so also check the task
+                    # state that made the snapshot empty.
                     # Clearing the content fingerprint keeps an identical later
                     # event from being suppressed by a snapshot that was never
                     # delivered.
@@ -864,6 +866,8 @@ class McpTaskRepository:
                         .where(
                             McpTaskRow.id == row.id,
                             McpTaskRow.event_version == consumed_version,
+                            McpTaskRow.status == row.status,
+                            McpTaskRow.consecutive_poll_error_count == row.consecutive_poll_error_count,
                             McpTaskRow.notification_status == status_at_read,
                             dispatch_version_fence,
                         )
@@ -938,6 +942,7 @@ class McpTaskRepository:
         dispatch_version: int,
         lease_seconds: int,
         now: datetime,
+        tracking_degraded_after_errors: int = 3,
     ) -> bool:
         """Reserve one idempotent Agent launch before starting the side effect."""
         launchable = or_(
@@ -945,6 +950,11 @@ class McpTaskRepository:
             and_(
                 McpTaskRow.notification_status.in_(("claimed", "retry")),
                 McpTaskRow.event_version == dispatch_version,
+                # The condition can also resolve between claim and reservation.
+                or_(
+                    McpTaskRow.status.in_(_ATTENTION_STATUS_VALUES),
+                    McpTaskRow.consecutive_poll_error_count >= tracking_degraded_after_errors,
+                ),
             ),
         )
         stmt = (
