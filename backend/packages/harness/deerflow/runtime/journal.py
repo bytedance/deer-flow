@@ -41,6 +41,7 @@ from langgraph.types import Command, StateSnapshot
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.skill_usage import MAX_SKILL_SNAPSHOT_CHARS, SKILL_USAGES_KEY
+from deerflow.constants import INTERMEDIATE_ARTIFACTS_KEY
 from deerflow.runtime.events.catalog import (
     LLM_AI_RESPONSE_EVENT,
     LLM_ERROR_EVENT,
@@ -1116,6 +1117,18 @@ class RunJournal(BaseCallbackHandler):
                     artifact_tool_name = active_tool_name
                     if artifact_tool_name is None and len(artifact_tool_names) == 1:
                         artifact_tool_name = next(iter(artifact_tool_names))
+                    if artifact_tool_name == "present_files":
+                        # Presentation metadata is emitted by present_files after
+                        # normalizing its own paths. Keep the receipt and artifact
+                        # state, but never count intermediate files as delivery.
+                        intermediate_paths = set()
+                        for message in messages:
+                            if not isinstance(message, ToolMessage):
+                                continue
+                            entries = message.additional_kwargs.get(INTERMEDIATE_ARTIFACTS_KEY)
+                            if isinstance(entries, list):
+                                intermediate_paths.update(entry["path"] for entry in entries if isinstance(entry, dict) and isinstance(entry.get("path"), str))
+                        artifacts = [path for path in artifacts if not isinstance(path, str) or path not in intermediate_paths]
                     self._record_produced_artifacts(artifacts, artifact_tool_name)
             else:
                 logger.warning(f"on_tool_end {run_id}: output is not ToolMessage: {type(output)}")

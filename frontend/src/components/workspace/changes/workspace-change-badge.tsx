@@ -5,9 +5,11 @@ import { useState } from "react";
 
 import { Sheet } from "@/components/ui/sheet";
 import { useI18n } from "@/core/i18n/hooks";
+import type { IntermediateOutputVersions } from "@/core/messages/artifact-presentation";
 import { useWorkspaceChanges } from "@/core/workspace-changes/hooks";
 import {
   getChangedFileCount,
+  inlineWorkspaceChanges,
   sortWorkspaceChanges,
 } from "@/core/workspace-changes/summary";
 import type { WorkspaceFileChange } from "@/core/workspace-changes/types";
@@ -19,10 +21,12 @@ export function WorkspaceChangeBadge({
   threadId,
   runId,
   disabled,
+  intermediateOutputVersions,
 }: {
   threadId: string;
   runId?: string;
   disabled?: boolean;
+  intermediateOutputVersions?: IntermediateOutputVersions;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -43,7 +47,9 @@ export function WorkspaceChangeBadge({
     return null;
   }
 
-  const files = sortWorkspaceChanges(data.files);
+  const files = sortWorkspaceChanges(
+    inlineWorkspaceChanges(data.files, intermediateOutputVersions),
+  );
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>

@@ -45,6 +45,7 @@ import {
 import { type WorkerReferencePayload } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
+import { getIntermediateOutputVersionsByRun } from "@/core/messages/artifact-presentation";
 import {
   buildConversationChapters,
   CONVERSATION_OUTLINE_MIN_TURNS,
@@ -801,6 +802,10 @@ function MessageListContent({
     () => getArtifactArchiveCandidatesByGroupIndex(groupedMessages),
     [groupedMessages],
   );
+  const intermediateOutputVersionsByRun = useMemo(
+    () => getIntermediateOutputVersionsByRun(messages),
+    [messages],
+  );
   const workspaceChangeAnchorGroupIndices = useMemo(
     () => getWorkspaceChangeAnchorGroupIndices(groupedMessages),
     [groupedMessages],
@@ -1547,6 +1552,9 @@ function MessageListContent({
                           showCopyButton={group.type !== "assistant"}
                           showWorkspaceChanges={workspaceChangeAnchorGroupIndices.has(
                             groupIndex,
+                          )}
+                          intermediateOutputVersions={intermediateOutputVersionsByRun.get(
+                            getMessageRunId(msg) ?? "",
                           )}
                           canEdit={isLatestEditableHumanMessage && canEdit}
                           editLockedByGoal={

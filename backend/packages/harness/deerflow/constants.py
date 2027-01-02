@@ -30,6 +30,7 @@ CONVERSATION_TOOL_NAME = "read_conversation"
 # Only these tools' successful presentation paths count as verified delivery in
 # worker receipts and Gateway archive downloads. Keep the tuple ordered for
 # stable receipt projections.
+INTERMEDIATE_ARTIFACTS_KEY = "deerflow_intermediate_artifacts"
 DELIVERY_PRESENTATION_TOOL_NAMES = ("present_files", "present_shared_artifact")
 
 # Internal top-level RunnableConfig marker set by Gateway ``build_run_config``:

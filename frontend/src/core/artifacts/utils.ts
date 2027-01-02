@@ -207,7 +207,7 @@ export function collectThreadArtifactPaths(
   const presented = messages
     .flatMap((message, index) => {
       const paths = hasPresentFiles(message)
-        ? extractPresentFilesFromMessage(message, resultsAt(index) ?? [])
+        ? extractPresentFilesFromMessage(message, resultsAt(index) ?? [], true)
         : [];
       if (
         message.type !== "ai" ||

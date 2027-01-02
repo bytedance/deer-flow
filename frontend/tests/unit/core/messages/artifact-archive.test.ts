@@ -46,6 +46,34 @@ describe("artifact archive display placement", () => {
     ]);
   });
 
+  test("a later intermediate registration does not steal the final archive action", () => {
+    const path = "/mnt/user-data/outputs/a.txt";
+    const intermediate = {
+      id: "hidden",
+      type: "ai",
+      run_id: "run-1",
+      content: "",
+      tool_calls: [
+        {
+          id: "call-hidden",
+          name: "present_files",
+          args: {
+            filepaths: [path],
+            intermediate_sha256: { [path]: "a".repeat(64) },
+          },
+        },
+      ],
+    } as Message;
+    const groups = getMessageGroups([
+      presentFiles("first", "run-1", [path]),
+      intermediate,
+    ]);
+    expect(getArtifactArchiveCandidatesByGroupIndex(groups)).toEqual([
+      { runId: "run-1" },
+      undefined,
+    ]);
+  });
+
   test("keeps archive actions independent across runs", () => {
     const groups = getMessageGroups([
       presentFiles("run-1-first", "run-1", ["/mnt/user-data/outputs/a.txt"]),

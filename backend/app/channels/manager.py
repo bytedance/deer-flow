@@ -1298,7 +1298,15 @@ def _presentation_paths(
             continue
         paths = args.get("filepaths") if isinstance(args, dict) else None
         if isinstance(paths, list):
-            yield from (path for path in paths if isinstance(path, str))
+            # An explicitly marked intermediate output is retained in its
+            # source thread, not sent as an IM attachment.
+            intermediate = args.get("intermediate_sha256")
+            for path in paths:
+                if not isinstance(path, str):
+                    continue
+                digest = intermediate.get(path) if isinstance(intermediate, dict) else None
+                if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                    yield path
 
 
 def _extract_artifacts(

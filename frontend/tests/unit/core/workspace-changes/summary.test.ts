@@ -1,9 +1,12 @@
+import type { Message } from "@langchain/langgraph-sdk";
 import { describe, expect, test } from "@rstest/core";
 
+import { getIntermediateOutputVersionsByRun } from "@/core/messages/artifact-presentation";
 import {
   getChangedFileCount,
   getWorkspaceChangeBadgeLabel,
   getWorkspaceChangeLineClass,
+  inlineWorkspaceChanges,
   sortWorkspaceChanges,
 } from "@/core/workspace-changes/summary";
 import type {
@@ -124,5 +127,112 @@ describe("workspace change summary helpers", () => {
     const sorted = sortWorkspaceChanges(files);
 
     expect(sorted.map((file) => file.path)).toEqual(["a.txt", "z.txt"]);
+  });
+});
+
+describe("intermediate artifact presentation", () => {
+  const path = "/mnt/user-data/outputs/result.xml";
+  const hash = "a".repeat(64);
+  const otherPath = "/mnt/user-data/outputs/another.xml";
+
+  function evidence(runId: string, hashValue: string, id = "same"): Message[] {
+    return [
+      {
+        type: "ai",
+        run_id: runId,
+        content: "",
+        tool_calls: [
+          {
+            name: "present_files",
+            id,
+            args: {
+              filepaths: [path],
+              intermediate_sha256: { [path]: hashValue },
+            },
+          },
+        ],
+      },
+      {
+        type: "tool",
+        run_id: runId,
+        tool_call_id: id,
+        name: "present_files",
+        content:
+          "Registered intermediate outputs; final files presented if any",
+        additional_kwargs: {
+          deerflow_intermediate_artifacts: [{ path, sha256: hashValue }],
+        },
+      },
+    ] as unknown as Message[];
+  }
+
+  test("only folds explicitly marked exact versions within their own run; audit data stays intact", () => {
+    const preview = makeFileChange({
+      path,
+      status: "created",
+      sha256_after: hash,
+    });
+    const independent = makeFileChange({
+      path: otherPath,
+      status: "created",
+      sha256_after: hash,
+    });
+    const fresh = makeFileChange({
+      path,
+      status: "modified",
+      sha256_after: "b".repeat(64),
+    });
+    const files = [preview, independent];
+    const versions = getIntermediateOutputVersionsByRun(
+      evidence("delivery", hash),
+    );
+    expect(inlineWorkspaceChanges(files, versions.get("delivery"))).toEqual([
+      independent,
+    ]);
+    expect(files).toEqual([preview, independent]);
+    expect(inlineWorkspaceChanges(files, versions.get("later"))).toBe(files);
+    expect(inlineWorkspaceChanges([fresh], versions.get("delivery"))).toEqual([
+      fresh,
+    ]);
+    expect(
+      inlineWorkspaceChanges(
+        [makeFileChange({ path, status: "deleted" })],
+        versions.get("delivery"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  test("missing, rejected, ambiguous and unrelated receipts cannot fold audit rows", () => {
+    const file = makeFileChange({
+      path,
+      status: "created",
+      sha256_after: hash,
+    });
+    const [call, result] = evidence("delivery", hash);
+    for (const messages of [
+      [call!],
+      [call!, { ...result!, status: "error" } as Message],
+      [call!, { ...result!, run_id: "unrelated" } as unknown as Message],
+      [call!, result!, result!],
+    ]) {
+      expect(
+        inlineWorkspaceChanges(
+          [file],
+          getIntermediateOutputVersionsByRun(messages).get("delivery"),
+        ),
+      ).toEqual([file]);
+    }
+  });
+
+  test("reused provider IDs cannot attach a different run's mark", () => {
+    const messages = [
+      ...evidence("child", hash),
+      ...evidence("parent", "b".repeat(64)),
+    ];
+    const versions = getIntermediateOutputVersionsByRun(messages);
+    expect(versions.get("child")?.get(path)).toEqual(new Set([hash]));
+    expect(versions.get("parent")?.get(path)).toEqual(
+      new Set(["b".repeat(64)]),
+    );
   });
 });

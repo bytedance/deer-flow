@@ -14,6 +14,7 @@ import {
   isClosingFence,
 } from "@/core/streamdown/fences";
 
+import { isMarkedIntermediate } from "./artifact-presentation";
 import { modelControlDisplayText } from "./model-control";
 import { isErrorToolMessage } from "./tool-error";
 import { indexToolResults } from "./tool-result";
@@ -1233,6 +1234,7 @@ export function isClarificationToolMessage(message: Message) {
 export function extractPresentFilesFromMessage(
   message: Message,
   results: readonly Message[],
+  includeIntermediate = false,
 ) {
   if (message.type !== "ai" || !hasPresentFiles(message)) {
     return [];
@@ -1247,15 +1249,19 @@ export function extractPresentFilesFromMessage(
     }
     // The args are the model's output, and the file list splits each path,
     // so keep only string entries; one bad entry must not hide the others.
-    const filepaths = (toolCall.args as Record<string, unknown> | null)
-      ?.filepaths;
+    const args = toolCall.args as Record<string, unknown> | null;
+    const filepaths = args?.filepaths;
+    const intermediate = args?.intermediate_sha256;
     if (!Array.isArray(filepaths)) {
       continue;
     }
     // Append one by one: spreading a saved list of any length into `push`
     // can exceed the engine's argument limit and fail the whole thread.
     for (const filepath of filepaths) {
-      if (typeof filepath === "string") {
+      if (
+        typeof filepath === "string" &&
+        (includeIntermediate || !isMarkedIntermediate(intermediate, filepath))
+      ) {
         files.push(filepath);
       }
     }

@@ -1,3 +1,5 @@
+import type { IntermediateOutputVersions } from "@/core/messages/artifact-presentation";
+
 import type { WorkspaceChangeSummary, WorkspaceFileChange } from "./types";
 
 export type WorkspaceChangeLineClass =
@@ -40,6 +42,25 @@ export function getWorkspaceChangeLineClass(
     return "deletion";
   }
   return "context";
+}
+
+/** Fold explicitly marked versions out of the inline list, not the audit
+ * panel, counters, or stored changes. Missing hashes and deletions stay visible.
+ */
+export function inlineWorkspaceChanges(
+  files: WorkspaceFileChange[],
+  intermediate?: IntermediateOutputVersions,
+) {
+  if (!intermediate?.size) return files;
+  return files.filter(
+    (file) =>
+      file.status === "deleted" ||
+      file.status === "symlink_created" ||
+      file.symlink ||
+      file.sensitive ||
+      file.sha256_after === null ||
+      !intermediate.get(file.path)?.has(file.sha256_after),
+  );
 }
 
 export function sortWorkspaceChanges(files: WorkspaceFileChange[]) {

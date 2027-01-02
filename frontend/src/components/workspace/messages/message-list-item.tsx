@@ -56,6 +56,7 @@ import {
   type WorkerReferencePayload,
 } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
+import type { IntermediateOutputVersions } from "@/core/messages/artifact-presentation";
 import {
   extractContentFromMessage,
   extractReasoningContentFromMessage,
@@ -272,6 +273,7 @@ export function MessageListItem({
   knowledgeSources = [],
   showCopyButton = true,
   showWorkspaceChanges = false,
+  intermediateOutputVersions,
   durationSeconds,
   canEdit = false,
   editLockedByGoal = false,
@@ -288,6 +290,7 @@ export function MessageListItem({
   runId?: string;
   showCopyButton?: boolean;
   showWorkspaceChanges?: boolean;
+  intermediateOutputVersions?: IntermediateOutputVersions;
   durationSeconds?: number;
   canEdit?: boolean;
   /** Edit would be allowed but for an active goal: show the pencil locked. */
@@ -373,6 +376,7 @@ export function MessageListItem({
         knowledgeSources={knowledgeSources}
         runId={runId}
         showWorkspaceChanges={showWorkspaceChanges}
+        intermediateOutputVersions={intermediateOutputVersions}
         durationSeconds={durationSeconds}
         editState={
           isHuman && edit
@@ -575,6 +579,7 @@ function MessageContent_({
   knowledgeSources = [],
   runId,
   showWorkspaceChanges = false,
+  intermediateOutputVersions,
   durationSeconds,
   editState,
 }: {
@@ -587,6 +592,7 @@ function MessageContent_({
   knowledgeSources?: readonly RetrievalSource[];
   runId?: string;
   showWorkspaceChanges?: boolean;
+  intermediateOutputVersions?: IntermediateOutputVersions;
   durationSeconds?: number;
   editState?: {
     draft: string;
@@ -840,6 +846,7 @@ function MessageContent_({
           threadId={threadId}
           runId={runId}
           disabled={isLoading}
+          intermediateOutputVersions={intermediateOutputVersions}
         />
       )}
     </AIElementMessageContent>
