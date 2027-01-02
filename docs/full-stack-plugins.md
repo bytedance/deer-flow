@@ -556,11 +556,11 @@ belong to the plugin's backend handlers or middleware.
 
 ### Verified file replies
 
-`ToolContext.file_input` (extension API 0.2.17) tells a model tool which files the
+`ToolContext.file_input` (extension API 0.2.18) tells a model tool which files the
 user submitted to start the current run. It is an `AdmittedFileInput` when a Web
 Human Input Card file reply started that exact run, and `None` otherwise: for an
 ordinary message or upload, a non-Web client, a delegated subagent, or a run that
-resumes after a tool approval. Hosts before 0.2.17 do not have the field, so read
+resumes after a tool approval. Hosts before 0.2.18 do not have the field, so read
 it with `getattr(context, "file_input", None)` to support them.
 
 Treat `None` as "no verified file". An ordinary upload does not set this field
