@@ -1167,3 +1167,60 @@ def test_replacement_import_rejects_unrecoverable_facts_without_writes(deermem_d
     reloaded = DeerMem(backend_config=None).get_memory(user_id="alice")
     assert reloaded["facts"] == before["facts"]
     assert reloaded["revision"] == before["revision"]
+
+
+@pytest.mark.parametrize("initial_mode", ["tool", "middleware"])
+def test_get_context_mode_override_is_request_scoped_without_mutating_instance(deermem_data_dir, initial_mode):
+    backend_config = {
+        "storage_path": str(deermem_data_dir),
+        "retrieval_adapter": "",
+        "token_counting": "char",
+    }
+    dm = DeerMem(backend_config=backend_config, mode=initial_mode)
+    payload = {
+        "user": {"workContext": {"summary": "Works on DeerFlow memory."}},
+        "history": {"recentMonths": {"summary": "Recently redesigned storage."}},
+        "facts": [
+            {
+                "id": "fact_default_scope",
+                "content": "Default scope fact for mode override.",
+                "category": "constraint",
+                "confidence": 0.9,
+                "source": "manual",
+            }
+        ],
+    }
+    dm.import_memory(payload, user_id="u")
+    dm.import_memory(
+        {
+            **payload,
+            "facts": [
+                {
+                    "id": "fact_named_scope",
+                    "content": "Analyst scope fact for mode override.",
+                    "category": "constraint",
+                    "confidence": 0.9,
+                    "source": "manual",
+                }
+            ],
+        },
+        user_id="u",
+        agent_name="analyst",
+    )
+
+    for agent_name, fact_text in [(None, "Default scope fact for mode override."), ("analyst", "Analyst scope fact for mode override.")]:
+        middleware_ctx = dm.get_context(user_id="u", agent_name=agent_name, mode="middleware")
+        tool_ctx = dm.get_context(user_id="u", agent_name=agent_name, mode="tool")
+        default_ctx = dm.get_context(user_id="u", agent_name=agent_name)
+        explicit_none_ctx = dm.get_context(user_id="u", agent_name=agent_name, mode=None)
+
+        for ctx in (middleware_ctx, tool_ctx, default_ctx, explicit_none_ctx):
+            assert "Works on DeerFlow memory." in ctx
+            assert "Recently redesigned storage." in ctx
+
+        assert fact_text in middleware_ctx
+        assert fact_text not in tool_ctx
+        assert "Facts:" not in tool_ctx
+        assert (fact_text in default_ctx) is (initial_mode == "middleware")
+        assert (fact_text in explicit_none_ctx) is (initial_mode == "middleware")
+        assert dm.mode == initial_mode

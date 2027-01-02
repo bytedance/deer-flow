@@ -855,3 +855,185 @@ def test_skills_prompt_states_readonly_runtime_rule(monkeypatch):
         assert "str_replace" in rendered
         assert "bash" in rendered
         assert "skill_manage" in rendered
+
+
+def _seed_deermem_with_summary_and_facts(manager, *, user_id: str = "u-hotreload") -> None:
+    base_payload = {
+        "user": {"workContext": {"summary": "Works on DeerFlow hot reload."}},
+        "history": {"recentMonths": {"summary": "Migrated memory storage."}},
+        "facts": [
+            {
+                "id": "fact_default_hotreload",
+                "content": "Default agent fact for hot reload test.",
+                "category": "constraint",
+                "confidence": 0.9,
+                "source": "manual",
+            }
+        ],
+    }
+    manager.import_memory(base_payload, user_id=user_id)
+    manager.import_memory(
+        {
+            **base_payload,
+            "facts": [
+                {
+                    "id": "fact_named_hotreload",
+                    "content": "Researcher agent fact for hot reload test.",
+                    "category": "constraint",
+                    "confidence": 0.9,
+                    "source": "manual",
+                }
+            ],
+        },
+        user_id=user_id,
+        agent_name="researcher",
+    )
+
+
+@pytest.mark.parametrize(("initial_mode", "reloaded_mode"), [("tool", "middleware"), ("middleware", "tool")])
+def test_memory_mode_real_yaml_hot_reload_bidirectional(tmp_path, monkeypatch, isolated_extensions_config, initial_mode, reloaded_mode):
+    import os
+
+    from deerflow.agents.memory import get_memory_manager, reset_memory_manager
+    from deerflow.config import memory_config as memory_config_module
+    from deerflow.config.app_config import get_app_config, reset_app_config
+    from deerflow.config.memory_config import should_use_memory_tools
+
+    storage_dir = tmp_path / "deermem_data"
+    config_file = tmp_path / "config.yaml"
+
+    def write_cfg(mode_value: str, *, bump_mtime: int = 0) -> None:
+        lines = [
+            "sandbox:",
+            "  use: deerflow.sandbox.local:LocalSandboxProvider",
+            "memory:",
+            "  enabled: true",
+            "  injection_enabled: true",
+            f"  mode: {mode_value}",
+            "  backend_config:",
+            f"    storage_path: {storage_dir.as_posix()}",
+            '    retrieval_adapter: ""',
+            "    token_counting: char",
+        ]
+        config_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if bump_mtime:
+            stat = config_file.stat()
+            os.utime(config_file, (stat.st_atime + bump_mtime, stat.st_mtime + bump_mtime))
+
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_file))
+    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: []))
+    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
+
+    previous_memory_config = memory_config_module._memory_config
+    reset_app_config()
+    reset_memory_manager()
+    try:
+        write_cfg(initial_mode)
+        initial_cfg = get_app_config()
+        assert initial_cfg.memory.mode == initial_mode
+        assert should_use_memory_tools(initial_cfg.memory) is (initial_mode == "tool")
+
+        initial_manager = get_memory_manager()
+        assert initial_manager.mode == initial_mode
+        _seed_deermem_with_summary_and_facts(initial_manager)
+
+        initial_prompt = prompt_module.apply_prompt_template(app_config=initial_cfg)
+        assert ("memory_search" in initial_prompt) is (initial_mode == "tool")
+
+        for agent_name, fact_text in [(None, "Default agent fact for hot reload test."), ("researcher", "Researcher agent fact for hot reload test.")]:
+            ctx = prompt_module._get_memory_context(agent_name, user_id="u-hotreload")
+            assert "Works on DeerFlow hot reload." in ctx
+            assert "Migrated memory storage." in ctx
+            assert (fact_text in ctx) is (initial_mode == "middleware")
+
+        # Hot-edit config.yaml to the opposite memory.mode.
+        write_cfg(reloaded_mode, bump_mtime=5)
+        reloaded_cfg = get_app_config()
+        assert reloaded_cfg.memory.mode == reloaded_mode
+        assert should_use_memory_tools(reloaded_cfg.memory) is (reloaded_mode == "tool")
+        assert get_memory_manager() is initial_manager
+        assert initial_manager.mode == initial_mode
+
+        reloaded_prompt = prompt_module.apply_prompt_template(app_config=reloaded_cfg)
+        assert ("memory_search" in reloaded_prompt) is (reloaded_mode == "tool")
+
+        for agent_name, fact_text in [(None, "Default agent fact for hot reload test."), ("researcher", "Researcher agent fact for hot reload test.")]:
+            ctx = prompt_module._get_memory_context(agent_name, user_id="u-hotreload")
+            assert "Works on DeerFlow hot reload." in ctx
+            assert "Migrated memory storage." in ctx
+            assert (fact_text in ctx) is (reloaded_mode == "middleware")
+    finally:
+        reset_memory_manager()
+        reset_app_config()
+        memory_config_module.set_memory_config(previous_memory_config)
+
+
+def test_alternating_explicit_app_config_snapshots_isolate_memory_mode(tmp_path, monkeypatch):
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+    manager = DeerMem(
+        backend_config={
+            "storage_path": str(tmp_path / "deermem_data"),
+            "retrieval_adapter": "",
+            "token_counting": "char",
+        },
+        mode="tool",
+    )
+    _seed_deermem_with_summary_and_facts(manager, user_id="u-snap")
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+
+    middleware_cfg = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode="middleware"))
+    tool_cfg = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode="tool"))
+    disabled_cfg = SimpleNamespace(memory=SimpleNamespace(enabled=False, injection_enabled=True, mode="middleware"))
+    no_inject_cfg = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=False, mode="middleware"))
+
+    for cfg, expect_facts in [(middleware_cfg, True), (tool_cfg, False), (middleware_cfg, True), (tool_cfg, False)]:
+        ctx = prompt_module._get_memory_context("researcher", app_config=cfg, user_id="u-snap")
+        assert "Works on DeerFlow hot reload." in ctx
+        assert "Migrated memory storage." in ctx
+        assert ("Researcher agent fact for hot reload test." in ctx) is expect_facts
+        assert manager.mode == "tool"
+
+    assert prompt_module._get_memory_context("researcher", app_config=disabled_cfg, user_id="u-snap") == ""
+    assert prompt_module._get_memory_context("researcher", app_config=no_inject_cfg, user_id="u-snap") == ""
+
+
+def test_dynamic_context_middleware_first_turn_uses_snapshot_mode_and_preserves_frozen_memory(tmp_path, monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+    from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+
+    manager = DeerMem(
+        backend_config={
+            "storage_path": str(tmp_path / "deermem_data"),
+            "retrieval_adapter": "",
+            "token_counting": "char",
+        },
+        mode="tool",
+    )
+    _seed_deermem_with_summary_and_facts(manager, user_id="u-dcm")
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.middlewares.dynamic_context_middleware._format_current_date", lambda: "2026-12-31")
+
+    middleware_cfg = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode="middleware"), pii_redaction=None)
+    tool_cfg = SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True, mode="tool"), pii_redaction=None)
+    runtime = SimpleNamespace(context={"user_id": "u-dcm"}, config={})
+
+    # First turn with middleware snapshot injects facts despite tool-constructed singleton.
+    first_turn_mw = DynamicContextMiddleware(agent_name="researcher", app_config=middleware_cfg, memory_enabled=True)
+    first_result = first_turn_mw.before_agent({"messages": [HumanMessage(content="hello", id="m1")]}, runtime)
+    assert first_result is not None
+    memory_msgs = [m for m in first_result["messages"] if str(getattr(m, "id", "")).endswith("__memory")]
+    assert len(memory_msgs) == 1
+    assert "Researcher agent fact for hot reload test." in str(memory_msgs[0].content)
+    assert "Works on DeerFlow hot reload." in str(memory_msgs[0].content)
+    assert manager.mode == "tool"
+
+    # Existing session with frozen memory keeps its frozen message even when a later turn has opposite mode.
+    second_turn_mw = DynamicContextMiddleware(agent_name="researcher", app_config=tool_cfg, memory_enabled=True)
+    second_result = second_turn_mw.before_agent(
+        {"messages": [*first_result["messages"], HumanMessage(content="follow-up", id="m2")]},
+        runtime,
+    )
+    assert second_result is None

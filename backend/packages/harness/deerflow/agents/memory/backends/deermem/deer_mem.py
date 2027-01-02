@@ -308,13 +308,16 @@ class DeerMem(MemoryManager):
         agent_name: str | None = None,
         thread_id: str | None = None,
         query: str | None = None,
+        mode: Literal["middleware", "tool"] | None = None,
     ) -> str:
         """Load memory and format it for injection (plain text, no wrap).
 
         Middleware mode injects the selected agent's facts together with the
         user-global summaries. Tool mode injects only those global summaries;
         facts stay behind ``memory_search`` so they are not duplicated in the
-        prompt and a later retrieval result.
+        prompt and a later retrieval result. When ``mode`` is provided, it
+        overrides ``self.mode`` for this call only without mutating the
+        instance; ``None`` falls back to ``self.mode``.
 
         When ``query`` is provided and ``retrieval_relevance_enabled`` is
         true, facts are ranked against the query (lexical relevance combined
@@ -326,7 +329,8 @@ class DeerMem(MemoryManager):
         ``injection_enabled`` gate and the ``<memory>`` wrapping stay at the
         call site (``_get_memory_context``); this returns only the body.
         """
-        injection_agent = None if self.mode == "tool" else _resolve_agent_name(agent_name)
+        effective_mode = self.mode if mode is None else mode
+        injection_agent = None if effective_mode == "tool" else _resolve_agent_name(agent_name)
         memory_data = _call_backend(lambda: self._updater.get_memory_data(agent_name=injection_agent, user_id=user_id))
         relevance_enabled = self._config.retrieval_relevance_enabled and bool(query and query.strip())
         corpus_idf = None
