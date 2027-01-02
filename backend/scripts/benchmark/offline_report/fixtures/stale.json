@@ -1,0 +1,9 @@
+{
+  "case_id": "synthetic-workshop-v1",
+  "source_revision": "2222222222222222222222222222222222222222",
+  "config_sha256": "5d41b29faa1fe82f21a9e420a58f8aedb8e02a14ed202415fe887cad8e57101b",
+  "tool_sequence": ["write_file", "read_file", "str_replace", "present_files"],
+  "artifact_sha256": "1ed1e84486e14923b7593cc53e88af7153080cf28d018527b5ec7930f9699b0e",
+  "checks": {"run": true, "trajectory": true, "delivery": true, "outcome": false, "cleanup": true},
+  "passed": false
+}

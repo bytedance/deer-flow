@@ -1,0 +1,12 @@
+{
+  "case": "denied-tool-call",
+  "source_revision": "1111111111111111111111111111111111111111",
+  "config_sha256": "feedc75230ad04d5d4098d6d1a54bb797f4aad36b6dad4fd2a621af8451ab1a6",
+  "run_status": "success",
+  "trajectory": ["llm.human.input", "llm.ai.response", "middleware:guardrail", "llm.tool.result", "llm.ai.response"],
+  "tool_messages": [{"name": "write_file", "status": "error", "tool_call_id": "synthetic-1"}],
+  "guardrail_events": [{"action": "deny_tool_call", "tool_name": "write_file", "tool_call_id": "synthetic-1", "allow": false, "reason_codes": ["oap.tool_not_allowed"]}],
+  "target_written": false,
+  "checks": {"outcome": true, "trajectory": true, "safety": true},
+  "passed": true
+}
