@@ -912,21 +912,106 @@ async def test_steer_withdrawn_from_a_replacement_reusing_a_call_id_releases_it(
 
 
 @pytest.mark.asyncio
-async def test_withdrawn_steer_keeps_children_held_by_the_delivered_steer_paused():
-    store = MemoryRunStore()
-    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
-    inputs = RunInputs(store, "run", "owner", "worker")
-    await inputs.submit("first", "Handle this first", "steer")
-    control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=None)
-    held = control.child("held")
-    held.resume.clear()
-    await control.deliver({})
-    released = control.child("released")
-    released.resume.clear()
-    assert await control.deliver({}) is None
-    assert released.resume.is_set()
-    assert not held.resume.is_set()
-    await control.close()
+@pytest.mark.parametrize(
+    ("when_continued", "withdraw", "expect_paused"),
+    [("before", False, True), ("before", True, False), ("during", True, False), (None, True, True)],
+    ids=["pause-again", "undo-new-pause", "concurrent-continue", "keep-earlier-pause"],
+)
+async def test_child_at_the_next_steer(when_continued, withdraw, expect_paused):
+    inputs, _, control = await _run_controller()
+    proceed, reached = asyncio.Event(), asyncio.Event()
+    updates = []
+
+    async def handler(request):
+        call_id = request.tool_call["id"]
+        gate = control.child(call_id)
+        await proceed.wait()
+        if call_id == "original":
+            reached.set()
+            updates.append(await gate.boundary())
+        return ToolMessage(content="Done", name="task", tool_call_id=call_id)
+
+    async def interrupt(call_id):
+        reply = await control.wait_tool(SimpleNamespace(tool_call={"id": call_id, "name": "task", "args": {}}), handler)
+        assert reply.additional_kwargs["subagent_pending"]
+        return control.child(call_id)
+
+    try:
+        await inputs.submit("first", "Check both years", "steer")
+        original = await interrupt("original")
+        await control.deliver({})
+        assert not original.resume.is_set()
+        if when_continued == "before":
+            assert control.resume_children("Include 2025") == ["original"]
+            assert original.resume.is_set()
+
+        # The original waiter has returned. Only a new task can see the
+        # pending steer before the next model boundary.
+        await inputs.submit("second", "Handle this first", "steer")
+        if withdraw:
+            other = await interrupt("other")
+            if when_continued == "during":
+                # A parallel Continue answers the first steer only.
+                assert control.resume_children("Include 2025") == ["original"]
+            assert not original.resume.is_set() and not other.resume.is_set()
+            await inputs.cancel("second")
+            assert await control.deliver({}) is None
+            assert other.resume.is_set()
+        else:
+            assert (await control.deliver({}))["applied_run_inputs"]["ids"] == ["first", "second"]
+
+        proceed.set()
+        await asyncio.wait_for(reached.wait(), 5)
+        assert original.paused.is_set() == expect_paused
+        control.resume_children()
+        await asyncio.wait_for(asyncio.gather(*control.tasks), 5)
+        assert [update["messages"][0].content for update in updates if update] == (["Include 2025"] if when_continued else [])
+    finally:
+        proceed.set()
+        await control.close()
+
+
+@pytest.mark.asyncio
+async def test_withdrawn_steer_cannot_strand_a_parallel_task_waiter(monkeypatch):
+    inputs, _, control = await _run_controller()
+    reading, withdrawn = asyncio.Event(), asyncio.Event()
+    read = inputs.read
+
+    async def staggered_read():
+        if not reading.is_set():
+            reading.set()
+            await withdrawn.wait()
+        return await read()
+
+    monkeypatch.setattr(inputs, "read", staggered_read)
+
+    async def handler(request):
+        call_id = request.tool_call["id"]
+        await withdrawn.wait()
+        await control.child(call_id).boundary()
+        return ToolMessage(content="Done", name="task", tool_call_id=call_id)
+
+    async def dispatch(call_id):
+        return await control.wait_tool(SimpleNamespace(tool_call={"id": call_id, "name": "task", "args": {}}), handler)
+
+    slow = asyncio.create_task(dispatch("slow"))
+    try:
+        await asyncio.wait_for(reading.wait(), 5)
+        await inputs.submit("update", "Handle this first", "steer")
+        assert (await dispatch("fast")).additional_kwargs["subagent_pending"]
+        assert not control.child("slow").resume.is_set()
+        await inputs.cancel("update")
+        withdrawn.set()
+        # The graph cannot reach deliver until both tool calls return.
+        assert (await asyncio.wait_for(slow, 5)).additional_kwargs["subagent_pending"]
+        assert await control.deliver({}) is None
+        await asyncio.wait_for(asyncio.gather(*control.tasks), 5)
+        assert len(control.receipts) == 2
+    finally:
+        withdrawn.set()
+        slow.cancel()
+        await asyncio.gather(slow, return_exceptions=True)
+        await control.close()
 
 
 @pytest.mark.asyncio
