@@ -1323,6 +1323,13 @@ export function InputBox({
       return;
     }
 
+    // The editor stays usable while skills load. An edit for this draft key
+    // takes precedence over the older stored draft, even if it cleared the text.
+    if (latestDraftRef.current?.key === draftKey) {
+      setHydratedDraftKey(draftKey);
+      return;
+    }
+
     const savedDraft = readComposerDraft(
       getSessionComposerDraftStorage(),
       draftKey,
