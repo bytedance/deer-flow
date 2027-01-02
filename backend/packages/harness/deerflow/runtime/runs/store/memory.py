@@ -635,8 +635,14 @@ class MemoryRunStore(RunStore):
         before: str | None = None,
         grace_seconds: int = 10,
     ) -> list[dict[str, Any]]:
-        now_dt = datetime.fromisoformat(before) if before else datetime.now(UTC)
-        cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
+        def parse_aware(value: str) -> datetime:
+            # Legacy timestamps without an offset represent UTC.
+            parsed = datetime.fromisoformat(value)
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+
+        now = datetime.now(UTC)
+        before_dt = parse_aware(before) if before else now
+        cutoff = now - timedelta(seconds=grace_seconds)
         results = []
         for r in self._runs.values():
             if r["status"] not in ("pending", "running"):
@@ -645,31 +651,21 @@ class MemoryRunStore(RunStore):
             if not created_at:
                 continue
             try:
-                created_dt = datetime.fromisoformat(created_at)
+                created_dt = parse_aware(created_at)
             except (ValueError, TypeError):
                 continue
-            if created_dt > now_dt:
+            if created_dt > before_dt:
                 continue
             lease = r.get("lease_expires_at")
-            if lease is None:
-                # Pre-ownership rows: no lease means orphaned
-                results.append(r)
-            else:
-                try:
-                    lease_dt = datetime.fromisoformat(lease)
-                    # Treat naive values as UTC — same convention as
-                    # ``coerce_iso`` in the SQL store, so the comparison
-                    # against the aware ``cutoff`` does not raise
-                    # ``TypeError`` when heartbeat is enabled on SQLite
-                    # (which drops tzinfo on read).
-                    if lease_dt.tzinfo is None:
-                        lease_dt = lease_dt.replace(tzinfo=UTC)
-                    if lease_dt < cutoff:
-                        results.append(r)
-                except (ValueError, TypeError):
-                    results.append(r)
-        results.sort(key=lambda r: r["created_at"])
-        return results
+            try:
+                lease_dt = parse_aware(lease) if lease is not None else None
+            except (ValueError, TypeError):
+                # Match claim_for_takeover: missing and malformed leases count as expired.
+                lease_dt = None
+            if lease_dt is None or lease_dt < cutoff:
+                results.append((created_dt, r))
+        results.sort(key=lambda item: item[0])
+        return [row for _, row in results]
 
     async def create_thread_operation_atomic(
         self,

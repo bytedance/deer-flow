@@ -1835,31 +1835,30 @@ async def test_list_inflight_with_expired_lease_handles_malformed_created_at():
 
 
 @pytest.mark.anyio
-async def test_list_inflight_with_expired_lease_datetime_aware_naive_handling():
-    """Lease comparison must handle aware and naive datetimes.
-
-    ``lease_expires_at`` stored with a trailing ``+00:00`` (aware) and without
-    (naive) should both be comparable against the aware ``cutoff``. The MemoryRunStore
-    uses ``datetime.fromisoformat`` which preserves the offset, so both paths
-    must work.
-    """
+async def test_list_inflight_with_expired_lease_datetime_aware_naive_handling(run_lease_clock):
+    """Reconcile mixed UTC and offset rows in creation order, even with a naive cutoff."""
     store = MemoryRunStore()
-    now = datetime.now(UTC)
-    grace = 10
+    run_lease_clock.current = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    cases = (
+        ("naive", "2026-01-01T11:59:00", "2026-01-01T11:59:30"),
+        ("offset", "2026-01-01T13:58:00+02:00", "2026-01-01T13:59:00+02:00"),
+        ("recent", "2026-01-01T11:59:30Z", "invalid-lease"),
+        ("live", "2026-01-01T11:58:00", "2026-01-01T07:01:00-05:00"),
+        ("future", "2026-01-01T07:01:00-05:00", None),
+        ("invalid", "not-a-datetime", None),
+    )
+    for run_id, created_at, lease in cases:
+        await store.put(run_id, thread_id=run_id, status="running", created_at=created_at, lease_expires_at=lease)
 
-    # Naive datetime (no timezone suffix) — common on SQLite read-back
-    naive_expired = (now - timedelta(seconds=60)).isoformat()  # "2025-01-01T00:00:00"
-    await store.put("naive-run", thread_id="t1", status="running", lease_expires_at=naive_expired, created_at=naive_expired)
+    rows = await store.list_inflight_with_expired_lease(before="2026-01-01T11:59:00")
+    assert [row["run_id"] for row in rows] == ["offset", "naive"]
 
-    # Aware datetime (with +00:00)
-    aware_expired = (now - timedelta(seconds=60)).replace(tzinfo=UTC).isoformat()  # "2025-01-01T00:00:00+00:00"
-    await store.put("aware-run", thread_id="t2", status="running", lease_expires_at=aware_expired, created_at=aware_expired)
-
-    results = await store.list_inflight_with_expired_lease(grace_seconds=grace)
-    result_ids = {r["run_id"] for r in results}
-    # Both expired, both should be returned
-    assert "naive-run" in result_ids
-    assert "aware-run" in result_ids
+    recovered = await _make_manager(store).reconcile_orphaned_inflight_runs(error="worker lost")
+    assert [record.run_id for record in recovered] == ["offset", "naive", "recent"]
+    for run_id, created_at, _ in cases:
+        row = await store.get(run_id)
+        assert row["created_at"] == created_at
+        assert row["status"] == ("error" if run_id in {"offset", "naive", "recent"} else "running")
 
 
 @pytest.mark.anyio
