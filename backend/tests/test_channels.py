@@ -15225,8 +15225,9 @@ async def test_run_client_matches_httpx_no_proxy_wildcard_and_domain_rules(monke
         ("https://gateway.example.com:8443/api", "gateway.example.com:443", True),
         ("https://[2606:2800:220:1:248:1893:25c8:1946]:443/api", "[2606:2800:220:1:248:1893:25c8:1946]:443", False),
         ("https://[2606:2800:220:1:248:1893:25c8:1946]:8443/api", "[2606:2800:220:1:248:1893:25c8:1946]:443", True),
-        ("http://evil.203.0.113.42:8080/api", "203.0.113.42:8080", True),
-        ("http://203.0.113.42:8080/api", "203.0.113.42:8080", False),
+        ("http://evil.93.184.216.34:8080/api", "93.184.216.34:8080", True),
+        ("http://93.184.216.34:8080/api", "93.184.216.34:8080", False),
+        ("http://93.184.216.34:9090/api", "93.184.216.34:8080", True),
     ],
 )
 async def test_run_client_no_proxy_wildcards_default_ports_and_host_port_boundaries(monkeypatch, url, no_proxy, expect_proxy):
@@ -15241,16 +15242,19 @@ async def test_run_client_no_proxy_wildcards_default_ports_and_host_port_boundar
     with patch("httpx.AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport) as transport:
         client = _make_channel_gateway_client(url, {})
     try:
+        assert client.http.trust_env is True
         transport.assert_called_once_with(retries=5, proxy=proxy if expect_proxy else None)
     finally:
         await client.aclose()
 
 
-def test_no_proxy_entry_matches_localhost_with_port_exactly() -> None:
+def test_no_proxy_entry_matches_localhost_and_ipv4_with_port_exactly() -> None:
     from app.channels.manager import _no_proxy_entry_matches
 
     assert _no_proxy_entry_matches(httpx.URL("http://localhost:8080/api"), "localhost:8080") is True
     assert _no_proxy_entry_matches(httpx.URL("http://evil.localhost:8080/api"), "localhost:8080") is False
+    assert _no_proxy_entry_matches(httpx.URL("http://93.184.216.34:8080/api"), "93.184.216.34:8080") is True
+    assert _no_proxy_entry_matches(httpx.URL("http://evil.93.184.216.34:8080/api"), "93.184.216.34:8080") is False
 
 
 def test_importing_channel_manager_loads_no_sandbox_provider_stack() -> None:
