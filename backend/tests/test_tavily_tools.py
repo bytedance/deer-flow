@@ -2,12 +2,16 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from tavily import AsyncTavilyClient
 
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.community.tavily.tools import web_fetch_tool, web_search_tool
 from deerflow.config.tool_config import ToolConfig
 
@@ -233,3 +237,39 @@ async def test_web_fetch_preserves_unsuccessful_extract_results(response, expect
         output = await web_fetch_tool.ainvoke({"url": "https://example.com/report"})
 
     assert output == expected
+
+
+@pytest.mark.parametrize(("tool", "args"), [(web_search_tool, {"query": "documentation"}), (web_fetch_tool, {"url": "https://example.com/report"})], ids=["search", "fetch"])
+@pytest.mark.parametrize(
+    ("failure", "expected_error_type"),
+    [
+        ((401, {"detail": {"error": "Invalid API key"}}), "auth"),
+        ((403, {"detail": {"error": "Forbidden"}}), "auth"),
+        ((432, {"detail": {"error": "Plan limit exceeded"}}), "unknown"),
+        ((429, {"detail": {"error": "Rate limit exceeded"}}), "rate_limited"),
+        ((503, {"detail": {"error": "Service unavailable"}}), "transient"),
+        ("timeout", "transient"),
+        ("connect_error_prose_429", "unknown"),
+    ],
+    ids=["401", "403", "432-non-auth", "429", "503", "timeout", "connect-error-prose"],
+)
+@pytest.mark.anyio
+async def test_sdk_failures_preserve_structured_error_classification(monkeypatch, tool, args, failure, expected_error_type) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if failure == "timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if failure == "connect_error_prose_429":
+            raise httpx.ConnectError("connection lost mentioning HTTP 429", request=request)
+        return httpx.Response(failure[0], json=failure[1])
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="https://api.tavily.test")
+    client = AsyncTavilyClient(api_key="synthetic-test-key", client=http_client)
+    call = {"type": "tool_call", "name": tool.name, "id": "call-1", "args": args}
+    monkeypatch.setattr("deerflow.community.tavily.tools._get_tavily_client", lambda *a, **kw: client)
+    monkeypatch.setattr("deerflow.community.tavily.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
+    try:
+        message = await ToolErrorHandlingMiddleware().awrap_tool_call(SimpleNamespace(tool_call=call), lambda req: tool.ainvoke(req.tool_call))
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["source"], meta["error_type"]) == ("error", "exception", expected_error_type)
+    finally:
+        await http_client.aclose()
