@@ -352,6 +352,8 @@ before retaining a bounded diagnostic tail, so later TODO stacks or warnings
 do not erase the test evidence. Complete, consistent Node counters take
 precedence over incidental log text such as `12 passed` or `2 errors`;
 independently shaped summaries from other runners still contribute evidence.
+For example, a failing Go, Cargo, or unittest summary overrides passing Node
+counts with either LF or CRLF line endings.
 Pytest sibling summaries retain warning counts and the optional human-readable
 duration suffix printed for runs lasting at least a minute, such as `(0:01:05)`.
 

@@ -2179,10 +2179,10 @@ def _output_attribution(executed_command: str, thread_data: Mapping[str, Any] | 
 _SIBLING_TEST_SUMMARY_RE = re.compile(
     r"^[ \t=]*(?:[0-9]+ (?:passed|failed|errors?|warnings?|skipped|deselected|xfailed|xpassed)(?:, )?)+ in [0-9]+(?:\.[0-9]+)?s"
     r"(?: \((?:[0-9]+ days?, )?[0-9]+:[0-5][0-9]:[0-5][0-9]\))?[ \t=]*\r?$"
-    r"|^test result: (?:ok|FAILED)\.[^\r\n]*$"
-    r"|^(?:ok|FAIL)[ \t]+[^\r\n]+$"
-    r"|^[ \t]*--- (?:PASS|FAIL|SKIP):[^\r\n]*$"
-    r"|^Ran [0-9]+ tests? in [0-9]+(?:\.[0-9]+)?s\r?\n\r?\n(?:OK|FAILED)[^\r\n]*$",
+    r"|^test result: (?:ok|FAILED)\.[^\r\n]*\r?$"
+    r"|^(?:ok|FAIL)[ \t]+[^\r\n]+\r?$"
+    r"|^[ \t]*--- (?:PASS|FAIL|SKIP):[^\r\n]*\r?$"
+    r"|^Ran [0-9]+ tests? in [0-9]+(?:\.[0-9]+)?s\r?\n\r?\n(?:OK|FAILED)[^\r\n]*\r?$",
     re.MULTILINE,
 )
 
