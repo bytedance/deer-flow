@@ -2572,3 +2572,140 @@ def test_storage_apply_changes_rejects_unchanged_duplicate_first(tmp_path: Path)
         )
     # The rejection must not partially apply the first entry.
     assert storage.load(agent_name="researcher") == expected
+
+
+class _ConcurrentExtractionLLM:
+    """Runs a concurrent writer's real storage commit while the model is 'in flight'."""
+
+    def __init__(self, on_invoke, response: dict[str, object]) -> None:
+        self._on_invoke = on_invoke
+        self._response = response
+        self.prompts: list[str] = []
+        self.usage_metadata = None
+
+    def invoke(self, prompt, config=None):
+        self.prompts.append("\n".join(str(getattr(msg, "content", msg)) for msg in prompt))
+        self._on_invoke()
+        return SimpleNamespace(content=json.dumps(self._response))
+
+
+class TestExtractionConflictRetryPreconditions:
+    """Extraction manifest-conflict retries must keep the model's read preconditions."""
+
+    def _config(self, tmp_path: Path) -> DeerMemConfig:
+        return DeerMemConfig(storage_path=str(tmp_path), retrieval_adapter="", consolidation_enabled=False, fact_dedup_enabled=False)
+
+    def _run(self, tmp_path: Path, seed, concurrent, response: dict[str, object]):
+        from langchain_core.messages import HumanMessage
+
+        config = self._config(tmp_path)
+        storage_a = FileMemoryStorage(config)
+        # Separate storage instances over one root simulate two writers (e.g. Gateway replicas).
+        storage_b = FileMemoryStorage(config)
+        updater_a = MemoryUpdater(config, storage_a, llm=None)
+        updater_b = MemoryUpdater(config, storage_b, llm=None)
+        seed(updater_a, storage_a)
+        concurrent_calls: list[int] = []
+
+        def on_invoke() -> None:
+            concurrent_calls.append(1)
+            concurrent(updater_b, storage_b)
+
+        model = _ConcurrentExtractionLLM(on_invoke, response)
+        updater_a._llm = model
+        messages = [HumanMessage(content="User shared a preference", id="msg-1")]
+        success = updater_a.update_memory(messages, thread_id="thread-conflict", agent_name="__default__", judge=False)
+        assert concurrent_calls == [1]
+        stored = FileMemoryStorage(config).load(agent_name="__default__")
+        return success, stored, updater_a, model
+
+    def test_conflict_retry_preserves_concurrent_summary_edit(self, tmp_path: Path) -> None:
+        def seed(ua, sa) -> None:
+            doc = sa.load()
+            user = doc["user"]
+            user["topOfMind"] = {"summary": "Initial topic", "updatedAt": "2026-01-01T00:00:00Z"}
+            sa.update_summaries({"user": user})
+
+        def concurrent(ub, sb) -> None:
+            doc = sb.load()
+            user = doc["user"]
+            user["topOfMind"] = {"summary": "B's concurrent summary", "updatedAt": "2027-01-02T00:00:00Z"}
+            sb.update_summaries({"user": user}, expected_revision=doc["revision"])
+
+        response = {
+            "user": {"topOfMind": {"shouldUpdate": True, "summary": "A's stale summary", "scope": "user", "authority": "descriptive"}},
+            "history": {},
+            "newFacts": [{**_DURABLE_USER_FACT, "content": "User lives in Berlin", "category": "context", "confidence": 0.9}],
+        }
+        success, stored, updater_a, model = self._run(tmp_path, seed, concurrent, response)
+
+        assert "Initial topic" in model.prompts[0]
+        assert "B's concurrent summary" not in model.prompts[0]
+        # The conflicting summary target must stay retryable rather than committing over B's edit.
+        assert success is False
+        assert ("thread-conflict", None, "__default__") not in updater_a._watermarks
+        assert stored["user"]["topOfMind"]["summary"] == "B's concurrent summary"
+
+    @pytest.mark.parametrize("operation", ["remove", "extend"])
+    def test_conflict_retry_preserves_concurrently_corrected_fact(self, tmp_path: Path, operation: str) -> None:
+        fact_id = "fact_stale_target"
+
+        def seed(ua, sa) -> None:
+            sa.apply_changes(
+                {
+                    "upserts": [
+                        {
+                            "id": fact_id,
+                            "content": "User prefers tea",
+                            "category": "context",
+                            "confidence": 0.9,
+                            "createdAt": "2020-01-01T00:00:00Z",
+                            **_DURABLE_USER_FACT,
+                        }
+                    ]
+                },
+                agent_name="__default__",
+            )
+
+        def concurrent(ub, sb) -> None:
+            updated = ub.update_memory_fact(fact_id, content="User now drinks coffee", agent_name="__default__")
+            assert updated is not None
+
+        response: dict[str, object] = {"user": {}, "history": {}, "newFacts": []}
+        if operation == "remove":
+            response["factsToRemove"] = [{"id": fact_id, "scope": "user", "reason": "User retracted tea"}]
+        else:
+            response["staleFactsToExtend"] = [{"id": fact_id, "extend_by_days": 30}]
+
+        success, stored, updater_a, _ = self._run(tmp_path, seed, concurrent, response)
+
+        assert success is False
+        assert ("thread-conflict", None, "__default__") not in updater_a._watermarks
+        assert [(fact["id"], fact["content"]) for fact in stored["facts"]] == [(fact_id, "User now drinks coffee")]
+
+    def test_conflict_retry_merges_disjoint_concurrent_edits(self, tmp_path: Path) -> None:
+        def seed(ua, sa) -> None:
+            doc = sa.load()
+            user = doc["user"]
+            user["topOfMind"] = {"summary": "Initial top of mind", "updatedAt": "2026-01-01T00:00:00Z"}
+            sa.update_summaries({"user": user})
+
+        def concurrent(ub, sb) -> None:
+            doc = sb.load()
+            user = doc["user"]
+            user["workContext"] = {"summary": "B's work context", "updatedAt": "2027-01-02T00:00:00Z"}
+            sb.update_summaries({"user": user}, expected_revision=doc["revision"])
+            ub.create_memory_fact(content="User works remotely", category="context", confidence=0.9, agent_name="__default__")
+
+        response = {
+            "user": {"topOfMind": {"shouldUpdate": True, "summary": "A's updated top of mind", "scope": "user", "authority": "descriptive"}},
+            "history": {},
+            "newFacts": [{**_DURABLE_USER_FACT, "content": "User lives in Berlin", "category": "context", "confidence": 0.9}],
+        }
+        success, stored, updater_a, _ = self._run(tmp_path, seed, concurrent, response)
+
+        assert success is True
+        assert ("thread-conflict", None, "__default__") in updater_a._watermarks
+        assert stored["user"]["topOfMind"]["summary"] == "A's updated top of mind"
+        assert stored["user"]["workContext"]["summary"] == "B's work context"
+        assert sorted(fact["content"] for fact in stored["facts"]) == ["User lives in Berlin", "User works remotely"]

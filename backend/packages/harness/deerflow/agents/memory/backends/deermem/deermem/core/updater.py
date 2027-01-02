@@ -1773,13 +1773,18 @@ class MemoryUpdater:
             # inside _apply_updates at the real confidence-filter site, so the
             # metric tracks the actual filter rather than a re-derived copy here.
         if getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes:
+            original_memory = current_memory
+            original_by_id = {str(fact.get("id")): fact for fact in original_memory.get("facts", [])}
+            desired_sections: dict[str, dict[str, Any]] | None = None
             for attempt in range(3):
                 capacity_decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] = []
                 # Deep-copy before in-place mutation so a failed commit cannot
                 # corrupt the cached snapshot. On a manifest conflict the
                 # complete extraction result is reapplied to a fresh document;
                 # its trim/consolidation/delete decisions are snapshot-wide and
-                # must never be replayed as disjoint point writes.
+                # must never be replayed as disjoint point writes. Fact and
+                # summary preconditions still come from the snapshot the model
+                # read, never from the reloaded one.
                 updated_memory = self._apply_updates(
                     copy.deepcopy(current_memory),
                     update_data,
@@ -1792,18 +1797,43 @@ class MemoryUpdater:
                 )
                 current_by_id = {str(fact.get("id")): fact for fact in current_memory.get("facts", [])}
                 updated_by_id = {str(fact.get("id")): fact for fact in updated_memory.get("facts", [])}
-                change_set = {
-                    "upserts": [copy.deepcopy(fact) for fact_id, fact in updated_by_id.items() if current_by_id.get(fact_id) != fact],
-                    "upsertRevisions": {fact_id: (int(current_by_id[fact_id].get("revision") or 1) if fact_id in current_by_id else None) for fact_id, fact in updated_by_id.items() if current_by_id.get(fact_id) != fact},
-                    "deletes": [fact_id for fact_id in current_by_id if fact_id not in updated_by_id],
-                    "deleteRevisions": {fact_id: int(current_by_id[fact_id].get("revision") or 1) for fact_id in current_by_id if fact_id not in updated_by_id},
-                }
-                summaries_changed = updated_memory.get("user", {}) != current_memory.get("user", {}) or updated_memory.get("history", {}) != current_memory.get("history", {})
-                if summaries_changed:
-                    change_set["summaries"] = {
-                        "user": copy.deepcopy(updated_memory.get("user", {})),
-                        "history": copy.deepcopy(updated_memory.get("history", {})),
+                if desired_sections is None:
+                    # Only sections this extraction changes are written, so a
+                    # concurrent edit to another section is never re-applied.
+                    desired_sections = {
+                        group: {key: values[key] for key in keys if values.get(key) != original_memory.get(group, {}).get(key)}
+                        for group, keys, values in (
+                            ("user", ("workContext", "personalContext", "topOfMind", "cognitiveStyle"), updated_memory.get("user", {})),
+                            ("history", ("recentMonths", "earlierContext", "longTermBackground"), updated_memory.get("history", {})),
+                        )
                     }
+                    desired_sections = {group: values for group, values in desired_sections.items() if values}
+
+                changed_upserts = {fact_id: fact for fact_id, fact in updated_by_id.items() if current_by_id.get(fact_id) != fact}
+                deletes = [fact_id for fact_id in current_by_id if fact_id not in updated_by_id]
+                for fact_id in (*changed_upserts, *deletes):
+                    original = original_by_id.get(fact_id)
+                    if original is None:
+                        continue
+                    current = current_by_id.get(fact_id)
+                    if current is None or int(current.get("revision") or 1) != int(original.get("revision") or 1):
+                        logger.info("Memory extraction target fact changed concurrently; leaving the batch retryable")
+                        return False
+                for group, values in desired_sections.items():
+                    for key, desired in values.items():
+                        current_summary = current_memory.get(group, {}).get(key, {}).get("summary")
+                        if current_summary not in (original_memory.get(group, {}).get(key, {}).get("summary"), desired.get("summary")):
+                            logger.info("Memory extraction target summary section changed concurrently; leaving the batch retryable")
+                            return False
+
+                change_set = {
+                    "upserts": [copy.deepcopy(fact) for fact in changed_upserts.values()],
+                    "upsertRevisions": {fact_id: (int(baseline.get("revision") or 1) if (baseline := original_by_id.get(fact_id) or current_by_id.get(fact_id)) is not None else None) for fact_id in changed_upserts},
+                    "deletes": deletes,
+                    "deleteRevisions": {fact_id: int((original_by_id.get(fact_id) or current_by_id[fact_id]).get("revision") or 1) for fact_id in deletes},
+                }
+                if desired_sections:
+                    change_set["summaries"] = copy.deepcopy(desired_sections)
                 try:
                     self._storage.apply_changes(
                         change_set,
@@ -1819,7 +1849,7 @@ class MemoryUpdater:
                             user_id=user_id,
                         )
                     return True
-                except MemoryManifestRevisionConflict:
+                except (MemoryManifestRevisionConflict, MemoryFactRevisionConflict):
                     if attempt == 2:
                         raise
                     current_memory = self.reload_memory_data(agent_name, user_id=user_id)
