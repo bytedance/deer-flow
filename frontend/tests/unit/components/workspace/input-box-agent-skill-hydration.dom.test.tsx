@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { InputBox } from "@/components/workspace/input-box";
@@ -54,17 +60,17 @@ const draftKey = buildComposerDraftKey({
   threadId: "thread-1",
 });
 
-function renderComposer({
-  agentSkillsLoading,
-  agentSkillNames,
-}: {
+type ComposerProps = {
   agentSkillsLoading: boolean;
   agentSkillNames?: string[] | null;
-}) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return render(
+  threadId?: string;
+};
+
+function composer(
+  { agentSkillsLoading, agentSkillNames, threadId = "thread-1" }: ComposerProps,
+  queryClient: QueryClient,
+) {
+  return (
     <I18nProvider initialLocale={DEFAULT_LOCALE}>
       <QueryClientProvider client={queryClient}>
         <AuthProvider
@@ -81,7 +87,7 @@ function renderComposer({
           >
             <PromptInputProvider>
               <InputBox
-                threadId="thread-1"
+                threadId={threadId}
                 draftAgentName="researcher"
                 agentSkillNames={agentSkillNames}
                 agentSkillsLoading={agentSkillsLoading}
@@ -91,8 +97,19 @@ function renderComposer({
           </ThreadContext.Provider>
         </AuthProvider>
       </QueryClientProvider>
-    </I18nProvider>,
+    </I18nProvider>
   );
+}
+
+function renderComposer(initial: ComposerProps) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const view = render(composer(initial, queryClient));
+  return {
+    update: (props: ComposerProps) =>
+      view.rerender(composer(props, queryClient)),
+  };
 }
 
 afterEach(() => {
@@ -118,49 +135,59 @@ describe("InputBox agent skill draft hydration", () => {
       '"skillName":"research"',
     );
 
-    view.rerender(
-      <I18nProvider initialLocale={DEFAULT_LOCALE}>
-        <QueryClientProvider
-          client={
-            new QueryClient({
-              defaultOptions: {
-                queries: { retry: false },
-                mutations: { retry: false },
-              },
-            })
-          }
-        >
-          <AuthProvider
-            initialUser={{
-              id: "user-1",
-              email: "user@example.test",
-              system_role: "user",
-              needs_setup: false,
-              oauth_provider: null,
-            }}
-          >
-            <ThreadContext.Provider
-              value={{ thread: { messages: [] } as never, isMock: true }}
-            >
-              <PromptInputProvider>
-                <InputBox
-                  threadId="thread-1"
-                  draftAgentName="researcher"
-                  agentSkillNames={["research"]}
-                  agentSkillsLoading={false}
-                  context={{ mode: "flash" } as never}
-                />
-              </PromptInputProvider>
-            </ThreadContext.Provider>
-          </AuthProvider>
-        </QueryClientProvider>
-      </I18nProvider>,
-    );
+    view.update({ agentSkillNames: ["research"], agentSkillsLoading: false });
 
     await waitFor(() => {
       expect(screen.getByTestId("inline-skill-reference")).toBeTruthy();
     });
     expect(screen.getByRole("textbox").textContent).toBe("✦research topic");
+  });
+
+  it.each(["newly typed text", ""])(
+    "keeps a newer edit (%j) when the agent scope finishes loading",
+    (text) => {
+      window.sessionStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          version: 1,
+          text: "old ordinary draft",
+          skillName: null,
+        }),
+      );
+      const view = renderComposer({ agentSkillsLoading: true });
+      const editor = screen.getByRole<HTMLTextAreaElement>("textbox");
+      expect(editor.disabled).toBe(false);
+      fireEvent.change(editor, { target: { value: "newly typed text" } });
+      if (text === "") fireEvent.change(editor, { target: { value: "" } });
+      expect(editor.value).toBe(text);
+
+      view.update({ agentSkillNames: ["research"], agentSkillsLoading: false });
+
+      expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(text);
+    },
+  );
+
+  it("restores the next thread's own draft after editing during loading", () => {
+    const nextKey = buildComposerDraftKey({
+      userId: "user-1",
+      agentName: "researcher",
+      threadId: "thread-2",
+    });
+    window.sessionStorage.setItem(
+      nextKey,
+      JSON.stringify({ version: 1, text: "next draft", skillName: null }),
+    );
+    const view = renderComposer({ agentSkillsLoading: true });
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "first draft" },
+    });
+
+    view.update({ threadId: "thread-2", agentSkillsLoading: false });
+
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(
+      "next draft",
+    );
+    expect(window.sessionStorage.getItem(draftKey)).toContain("first draft");
   });
 
   it("preserves inherit semantics when an agent fetch fails", async () => {
