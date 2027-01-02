@@ -246,7 +246,7 @@ def test_every_gateway_location_preserves_x_forwarded_proto(path: str):
 
     locations = _gateway_locations(content)
     assert len(locations) >= 10, f"{path}: found only {len(locations)} gateway locations; did the parser break?"
-    missing = [selector for selector, block in locations if not re.search(r"proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto\s*;", block)]
+    missing = [selector for selector, block in locations if not re.search(r"^\s*proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto\s*;", block, re.MULTILINE)]
     assert missing == [], f"{path}: gateway locations that fail to preserve the outer proxy scheme: {missing}"
 
 
