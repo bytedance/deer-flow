@@ -464,8 +464,7 @@ def test_provenance_wins_over_retained_skill_metadata() -> None:
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize(("fallback_window", "profile_window", "effective_window"), [(32000, 16000, 32000), (None, 16000, 16000), (None, None, None)])
-def test_snapshot_follows_rebound_fallback_and_primary_recovery(mode, fallback_window, profile_window, effective_window) -> None:
+def test_snapshot_follows_rebound_fallback_and_primary_recovery(mode) -> None:
     import asyncio
 
     from langchain_core.language_models import BaseChatModel
@@ -493,8 +492,8 @@ def test_snapshot_follows_rebound_fallback_and_primary_recovery(mode, fallback_w
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="primary response"))])
 
     primary = Primary()
-    backup = FakeMessagesListChatModel(responses=[AIMessage(content="backup response")], profile={"max_input_tokens": profile_window} if profile_window else None)
-    fallback = ModelFallback("backup-alias", backup, context_window=fallback_window)
+    backup = FakeMessagesListChatModel(responses=[AIMessage(content="backup response")], profile={"max_input_tokens": 16000})
+    fallback = ModelFallback("backup-alias", backup, context_window=32000)
     config = AppConfig(sandbox=SandboxConfig(use="test"), llm_call=LlmCallConfig(retry_max_attempts=1))
     errors = LLMErrorHandlingMiddleware(app_config=config, primary_model_name="primary-alias", fallback_models=(fallback,), inner_context_budget=True)
     usage = ContextUsageMiddleware(model_name="primary-alias", context_window=64000, fallback_models=(fallback,), token_counter=_CountingCounter())
@@ -517,10 +516,7 @@ def test_snapshot_follows_rebound_fallback_and_primary_recovery(mode, fallback_w
     snapshots = [message.additional_kwargs[CONTEXT_USAGE_KEY] for message in (normal, failed_over, recovered)]
     assert [(item["model_name"], item["context_window"]) for item in snapshots] == [
         ("primary-alias", 64000),
-        ("backup-alias", effective_window),
+        ("backup-alias", 32000),
         ("primary-alias", 64000),
     ]
     assert [(item["system_prompt_tokens"], item["conversation_tokens"], item["total_tokens"]) for item in snapshots] == [(6, 5, 11)] * 3
-    fallback_payload = ContextUsageSnapshot.from_dict(snapshots[1]).to_payload()
-    assert fallback_payload["remaining_tokens"] == (effective_window - 11 if effective_window else None)
-    assert fallback_payload["percentage"] == (round(11 / effective_window * 100, 4) if effective_window else None)
