@@ -31,6 +31,7 @@ from app.gateway.deps import (
     multi_process_deployment,
 )
 from app.gateway.health import READINESS_CHECKPOINTER_CONFIG_ATTR, READINESS_PROVISIONER_URL_ATTR, readiness_payload
+from app.gateway.lifecycle import GatewayLifecycle
 from app.gateway.routers import (
     agents,
     artifacts,
@@ -50,6 +51,7 @@ from app.gateway.routers import (
     input_polish,
     integrations,
     knowledge,
+    lifecycle,
     mcp,
     mcp_agent_auth,
     mcp_tasks,
@@ -327,7 +329,7 @@ async def _warm_memory_retrieval(manager) -> None:
         logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
 
 
-async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]] | None, retrieval_warm_finished: bool) -> None:
+async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]] | None, retrieval_warm_finished: bool, lifecycle: GatewayLifecycle | None = None) -> None:
     if drain_runs is not None:
         try:
             await drain_runs()
@@ -343,11 +345,37 @@ async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]]
     except Exception:
         logger.debug("Failed to suspend extension system observations (non-fatal)", exc_info=True)
 
-    await _shutdown_memory_backend(retrieval_warm_finished=retrieval_warm_finished)
+    await _shutdown_memory_backend(retrieval_warm_finished=retrieval_warm_finished, lifecycle=lifecycle)
 
 
-async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
+def _close_idle_memory_backend(manager) -> None:
+    """Close *manager* unless its own workers may still use the storage.
+
+    A flush timeout only ends the wait: the daemon thread keeps running. Queued
+    updates count as well, because a flush thread or timer can still pick them up.
+    An unreadable state is treated as busy.
+    """
+    snapshot = manager.drain_snapshot()
+    if snapshot.is_processing or snapshot.processing_updates or snapshot.pending_updates:
+        logger.warning(
+            "Memory updates still running after the shutdown budget (processing=%d, pending=%d); leaving backend open",
+            snapshot.processing_updates,
+            snapshot.pending_updates,
+        )
+        return
+    from deerflow.agents.memory import detach_memory_manager
+
+    # A later lifespan in this process must not reuse the closed instance.
+    detach_memory_manager(manager)
+    manager.close()
+
+
+async def _shutdown_memory_backend(*, retrieval_warm_finished: bool, lifecycle: GatewayLifecycle | None = None) -> None:
     """Resolve, drain, and close memory within the caller's cancellation shield.
+
+    The loaded backends decide, not ``memory.enabled``: a reload that disables
+    memory leaves queued updates behind. A process without a backend builds none.
+    ``get_memory_manager`` then applies reloaded judging settings before the flush.
 
     Drains and closes both the active process-wide singleton and any cached
     isolated-snapshot managers within the shared ``shutdown_flush`` budget.
@@ -360,76 +388,76 @@ async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
     isolated_managers: list[Any] = []
     try:
         app_cfg: AppConfig = await asyncio.to_thread(get_app_config)
-        if app_cfg.memory.enabled:
-            from deerflow.agents.memory import get_memory_manager
-            from deerflow.agents.memory.manager import detach_isolated_memory_managers
+        from deerflow.agents.memory import get_memory_manager, peek_memory_manager
+        from deerflow.agents.memory.manager import detach_isolated_memory_managers
 
-            flush_timeout = app_cfg.memory.shutdown_flush_timeout_seconds
-            budget = float(flush_timeout) if isinstance(flush_timeout, (int, float)) and not isinstance(flush_timeout, bool) and math.isfinite(flush_timeout) else None
-            deadline = (time.monotonic() + max(0.0, budget)) if budget is not None else None
+        flush_timeout = app_cfg.memory.shutdown_flush_timeout_seconds
+        drain_finished = True
+        if lifecycle is not None:
+            remaining_timeout = await lifecycle.join_memory_flush(flush_timeout)
+            drain_finished = remaining_timeout is not None
+            flush_timeout = remaining_timeout if drain_finished else 0.0
+        budget = float(flush_timeout) if isinstance(flush_timeout, (int, float)) and not isinstance(flush_timeout, bool) and math.isfinite(flush_timeout) else None
+        deadline = (time.monotonic() + max(0.0, budget)) if budget is not None else None
+
+        if not drain_finished:
+            logger.warning("Memory drain still running at shutdown deadline; leaving backend open")
+        elif peek_memory_manager() is not None:
             try:
                 manager = await asyncio.to_thread(get_memory_manager)
             except Exception:
                 logger.exception("Failed to flush memory queue on shutdown")
 
-            # Atomically claim exclusive ownership of any isolated-snapshot
-            # managers BEFORE the primary flush begins so snapshot GC during the
-            # flush window cannot close them out from under shutdown.
-            isolated_managers = await asyncio.to_thread(detach_isolated_memory_managers, exclude=manager)
+        # Atomically claim exclusive ownership of any isolated-snapshot
+        # managers BEFORE the primary flush begins so snapshot GC during the
+        # flush window cannot close them out from under shutdown.
+        isolated_managers = await asyncio.to_thread(detach_isolated_memory_managers, exclude=manager)
 
-            if manager is not None:
-                try:
-                    completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
-                    if completed:
-                        logger.info("Memory queue flush completed within %.1fs", flush_timeout)
-                    else:
-                        logger.warning(
-                            "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
-                            flush_timeout,
-                        )
-                except Exception:
-                    logger.exception("Failed to flush memory queue on shutdown")
-
-            for iso_manager in isolated_managers:
-                remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
-                if remaining <= 0.0:
+        if manager is not None:
+            try:
+                completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
+                if completed:
+                    logger.info("Memory queue flush completed within %.1fs", flush_timeout)
+                else:
                     logger.warning(
-                        "Memory queue flush budget exhausted before flushing isolated backend %s; remaining updates may be lost",
-                        type(iso_manager).__name__,
+                        "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                        flush_timeout,
                     )
-                    continue
-                try:
-                    completed = await asyncio.to_thread(iso_manager.shutdown_flush, remaining)
-                    if not completed:
-                        logger.warning(
-                            "Isolated memory backend %s queue flush did not finish (budget %.1fs); remaining updates may be lost",
-                            type(iso_manager).__name__,
-                            remaining,
-                        )
-                except Exception:
-                    logger.exception("Failed to flush isolated memory backend %s on shutdown", type(iso_manager).__name__)
+            except Exception:
+                logger.exception("Failed to flush memory queue on shutdown")
+
+        for iso_manager in isolated_managers:
+            remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
+            if remaining <= 0.0:
+                logger.warning(
+                    "Memory queue flush budget exhausted before flushing isolated backend %s; remaining updates may be lost",
+                    type(iso_manager).__name__,
+                )
+                continue
+            try:
+                completed = await asyncio.to_thread(iso_manager.shutdown_flush, remaining)
+                if not completed:
+                    logger.warning(
+                        "Isolated memory backend %s queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                        type(iso_manager).__name__,
+                        remaining,
+                    )
+            except Exception:
+                logger.exception("Failed to flush isolated memory backend %s on shutdown", type(iso_manager).__name__)
     except Exception:
         logger.exception("Failed to flush memory queue on shutdown")
     finally:
-        close = getattr(manager, "close", None)
-        if callable(close) and retrieval_warm_finished:
-            from deerflow.agents.memory import detach_memory_manager
-
-            def _detach_and_close() -> None:
-                detach_memory_manager(manager)
-                close()
-
+        if callable(getattr(manager, "close", None)) and retrieval_warm_finished:
             try:
-                await asyncio.to_thread(_detach_and_close)
+                await asyncio.to_thread(_close_idle_memory_backend, manager)
             except Exception:
                 logger.exception("Failed to close memory backend on shutdown")
 
         for iso_manager in isolated_managers:
-            iso_close = getattr(iso_manager, "close", None)
-            if not callable(iso_close):
+            if not callable(getattr(iso_manager, "close", None)):
                 continue
             try:
-                await asyncio.to_thread(iso_close)
+                await asyncio.to_thread(_close_idle_memory_backend, iso_manager)
             except Exception:
                 logger.exception("Failed to close isolated memory backend %s on shutdown", type(iso_manager).__name__)
 
@@ -1306,6 +1334,7 @@ async def _gateway_lifespan(
         from deerflow.coordination_runtime import set_coordination_task_runtime
 
         workers = getattr(app.state, "coordination_workers", None)
+        lifecycle = getattr(app.state, "lifecycle", None)
         try:
             if workers is not None:
                 workers.start_recovery()
@@ -1315,6 +1344,8 @@ async def _gateway_lifespan(
             _commit_gateway_startup(app, bind_state)
             yield
         finally:
+            if lifecycle is not None:
+                lifecycle.begin_drain()
             if workers is not None:
                 set_coordination_task_runtime(None)
                 await workers.close()
@@ -1444,6 +1475,7 @@ async def _gateway_lifespan(
         # entire sequence so teardown cannot race a run, flush, or close.
         await await_drained(
             _shutdown_runs_and_memory(
+                lifecycle=lifecycle,
                 drain_runs=drain_runs,
                 retrieval_warm_finished=retrieval_warm_finished,
             )
@@ -1709,6 +1741,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     from app.gateway.routers import managed_models
 
     app.include_router(managed_models.router)
+    app.include_router(lifecycle.router)
     app.include_router(models.router)
 
     # Features API is mounted at /api/features
@@ -1865,6 +1898,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
         state = request.app.state
         status_code, payload = await readiness_payload(
             getattr(state, READINESS_CHECKPOINTER_CONFIG_ATTR, None),
+            admission=state.lifecycle.admission if hasattr(state, "lifecycle") else "open",
             stream_bridge=getattr(state, "stream_bridge", None),
             provisioner_url=getattr(state, READINESS_PROVISIONER_URL_ATTR, None),
         )

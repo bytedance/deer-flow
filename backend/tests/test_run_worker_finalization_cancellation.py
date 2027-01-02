@@ -9,7 +9,7 @@ import pytest
 import deerflow.runtime.runs.worker as worker_module
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.journal import RunJournal
-from deerflow.runtime.runs.manager import ConflictError, RunManager
+from deerflow.runtime.runs.manager import ConflictError, RunAdmissionClosedError, RunManager
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.runs.worker import RunContext, run_agent
 from deerflow.runtime.stream_bridge import MemoryStreamBridge
@@ -47,7 +47,7 @@ async def start_run(monkeypatch, *, event_store, thread_store=None, run_store=No
             stream_modes=["custom"],
         )
     )
-    record.task = worker
+    manager.attach_task(record.run_id, worker)
     return SimpleNamespace(worker=worker, manager=manager, record=record, bridge=bridge, completed=completed, run_store=run_store, event_store=event_store, cleanup_tasks=cleanup_tasks)
 
 
@@ -58,7 +58,7 @@ async def snapshot(run):
     try:
         await run.manager.create_or_reject(record.thread_id)
         replacement_admitted = True
-    except ConflictError:
+    except (ConflictError, RunAdmissionClosedError):
         replacement_admitted = False
     return {
         "cancelled": run.worker.cancelled(),
@@ -326,6 +326,7 @@ async def test_shutdown_drains_terminal_worker_after_durable_commit(monkeypatch,
         assert run.worker.done()
         assert not run.worker.cancelled()
         state = await snapshot(run)
+        assert not state["replacement_admitted"], state
         assert state["end"] and state["completion_hooks"] == 1, state
         assert state["stored_status"] == "success", state
     finally:

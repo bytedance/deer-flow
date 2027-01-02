@@ -29,8 +29,10 @@ import threading
 import time
 import weakref
 from abc import abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -228,6 +230,95 @@ class MemoryConflictError(MemoryManagerError):
 
 class MemoryCorruptionError(MemoryManagerError):
     """Persisted memory cannot be read safely."""
+
+
+@dataclass(frozen=True)
+class MemoryDrainSnapshot:
+    pending_updates: int = 0
+    processing_updates: int = 0
+    is_processing: bool = False
+    failed_since_drain: int = 0
+    last_error: str | None = None
+
+
+@dataclass(frozen=True)
+class MemoryDrainReport:
+    completed: bool = True
+    pending: int = 0
+    processing: int = 0
+    failed: int = 0
+    error: str | None = None
+
+
+class MemoryWriteTracker:
+    """Count synchronous writes until they return.
+
+    Cancelling ``asyncio.to_thread`` ends the awaiting task, not the thread, so
+    a backend counts inside the write itself. A write that raises counts as failed;
+    a backend that swallows the error calls ``record_failure``.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._active = 0
+        self._failed = 0
+        self._drain_baseline: int | None = None
+
+    def begin_drain(self) -> None:
+        """Count failures from here. A backend created during drain counts all of them."""
+        with self._changed:
+            if self._drain_baseline is None:
+                self._drain_baseline = self._failed
+
+    def record_failure(self) -> None:
+        with self._changed:
+            self._failed += 1
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        with self._changed:
+            self._active += 1
+        try:
+            yield
+        except BaseException:
+            self.record_failure()
+            raise
+        finally:
+            with self._changed:
+                self._active -= 1
+                self._changed.notify_all()
+
+    def snapshot(self) -> MemoryDrainSnapshot:
+        with self._changed:
+            failed = self._failed - (self._drain_baseline or 0)
+            return MemoryDrainSnapshot(
+                processing_updates=self._active,
+                is_processing=bool(self._active),
+                failed_since_drain=failed,
+                last_error="Memory write failed" if failed else None,
+            )
+
+    def drain(self, timeout: float) -> MemoryDrainReport:
+        with self._changed:
+            self._changed.wait_for(lambda: not self._active, timeout=max(0.0, timeout))
+            snapshot = self.snapshot()
+            return MemoryDrainReport(
+                completed=not snapshot.is_processing and not snapshot.failed_since_drain,
+                processing=snapshot.processing_updates,
+                failed=snapshot.failed_since_drain,
+                error=snapshot.last_error,
+            )
+
+
+def tracked_write[**P, R](method: Callable[P, R]) -> Callable[P, R]:
+    """Count a backend's synchronous write method in its ``_writes`` tracker."""
+
+    @wraps(method)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        with args[0]._writes.track():
+            return method(*args, **kwargs)
+
+    return run
 
 
 class MemoryManager(BaseModel):
@@ -559,6 +650,35 @@ class MemoryManager(BaseModel):
         contract -- zero callers; /memory/export routes via get_memory)."""
         raise NotImplementedError(f"export_memory not supported by {type(self).__name__}")
 
+    @property
+    def supports_online_drain(self) -> bool:
+        """Whether ``drain_pending`` can speak for everything ``shutdown_flush`` flushes.
+
+        A class that brings its own ``shutdown_flush`` has work to flush, so it must
+        bring ``drain_pending`` too. An inherited one knows nothing about that work.
+        """
+        for cls in type(self).__mro__:
+            if "drain_pending" in vars(cls):
+                return True
+            if "shutdown_flush" in vars(cls):
+                return False
+        return True
+
+    def begin_drain(self) -> None:
+        """Mark the failure baseline once without blocking new memory work."""
+
+    def drain_snapshot(self) -> MemoryDrainSnapshot:
+        """Read local counters without initializing resources or performing I/O."""
+        return MemoryDrainSnapshot()
+
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        """Wait for buffered work without closing resources. Run off the event loop.
+
+        Override this together with ``shutdown_flush`` and ``drain_snapshot``. Otherwise
+        an online drain reports that the backend does not support a memory flush.
+        """
+        return MemoryDrainReport()
+
     def shutdown_flush(self, timeout: float) -> bool:
         """Best-effort bounded drain of pending updates on graceful shutdown.
 
@@ -581,7 +701,7 @@ class MemoryManager(BaseModel):
         timeout or failure (the caller logs a warning and proceeds to exit --
         any unfinished tail is dropped, strictly better than no flush). Default:
         ``True`` (a backend with no buffer has nothing to drain), so the host may
-        call this unconditionally when memory is enabled; backends with a debounce
+        call this whenever a backend is loaded; backends with a debounce
         queue override to flush within ``timeout``.
         """
         return True
@@ -1396,6 +1516,11 @@ def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
 
 
 # ── Singleton factory ─────────────────────────────────────────────────────
+def peek_memory_manager() -> MemoryManager | None:
+    """Read the published singleton without initialization or config refresh."""
+    return _memory_manager
+
+
 def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryManager:
     """Return the singleton :class:`MemoryManager` for the active config.
 

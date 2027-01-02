@@ -45,7 +45,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import PrivateAttr
 
 # ABC contract -- the ONE allowed `from deerflow` import in this backend folder.
-from deerflow.agents.memory.manager import MemoryManager, MemoryManagerError, MemoryReadError
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot, MemoryManager, MemoryManagerError, MemoryReadError, MemoryWriteTracker, tracked_write
 
 from .client import MESSAGE_BATCH_SIZE, SOURCE_ID_KEY, HonchoClient
 from .config import HonchoConfig, sanitize_id
@@ -120,6 +120,7 @@ class HonchoMemoryManager(MemoryManager):
     _config: HonchoConfig = PrivateAttr(default=None)
     _client: Any = PrivateAttr(default=None)
     _should_keep_hidden_message: Any = PrivateAttr(default=None)
+    _writes: MemoryWriteTracker = PrivateAttr(default_factory=MemoryWriteTracker)
 
     supports_search: ClassVar[bool] = True
     # Honcho's server-side deriver extracts facts/representation from add()
@@ -189,6 +190,7 @@ class HonchoMemoryManager(MemoryManager):
             return fallback
 
     # ── Tier 1: write ────────────────────────────────────────────────────
+    @tracked_write
     def add(
         self,
         thread_id: str,
@@ -262,6 +264,7 @@ class HonchoMemoryManager(MemoryManager):
             raise
         except Exception as exc:
             logger.warning("honcho memory: %s failed for thread %s: %s", operation, thread_id, exc)
+            self._writes.record_failure()
 
     # ── Tier 1: read ─────────────────────────────────────────────────────
     def get_context(
@@ -347,9 +350,18 @@ class HonchoMemoryManager(MemoryManager):
             "history": {},
         }
 
+    def begin_drain(self) -> None:
+        self._writes.begin_drain()
+
+    def drain_snapshot(self) -> MemoryDrainSnapshot:
+        return self._writes.snapshot()
+
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        return self._writes.drain(timeout)
+
     def shutdown_flush(self, timeout: float) -> bool:
-        """Writes are synchronous per-call; nothing is buffered locally."""
-        return True
+        """Wait for writes that outlived their cancelled runs; nothing is buffered locally."""
+        return not self._writes.drain(timeout).processing
 
     def close(self) -> None:
         """Release the HTTP client (gateway shutdown hook)."""

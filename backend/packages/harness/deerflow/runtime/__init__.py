@@ -10,10 +10,13 @@ from .checkpointer import checkpointer_context, get_checkpointer, make_checkpoin
 from .runs import (
     ORPHAN_RECOVERY_STOP_REASON,
     STARTUP_ORPHAN_RECOVERY_ERROR,
+    AdmissionState,
     CancelOutcome,
     ConflictError,
     DisconnectMode,
+    RunAdmissionClosedError,
     RunContext,
+    RunDrainSnapshot,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
     RunManager,
@@ -43,6 +46,9 @@ __all__ = [
     "make_checkpointer",
     "reset_checkpointer",
     # runs
+    "AdmissionState",
+    "RunAdmissionClosedError",
+    "RunDrainSnapshot",
     "CancelOutcome",
     "ConflictError",
     "DisconnectMode",

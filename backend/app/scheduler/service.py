@@ -7,6 +7,7 @@ import logging
 import socket
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -665,7 +666,13 @@ class ScheduledTaskService:
         *,
         now: datetime,
         trigger: str,
+        admission: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> dict[str, Any]:
+        """Admit one occurrence and try to launch it.
+
+        ``admission`` is entered after the active-run lookup and held until the
+        occurrence is launched or queued. It raises if the host stopped admitting.
+        """
         end_check = getattr(self._task_repo, "complete_if_ended", None)
         if trigger == "scheduled" and callable(end_check) and await end_check(task["id"], user_id=task.get("user_id"), now=now):
             return {"outcome": "completed", "task_run_id": None, "run_id": None, "thread_id": task.get("thread_id"), "error": None}
@@ -713,7 +720,10 @@ class ScheduledTaskService:
             if trigger == "scheduled":
                 await self._release_admission_lease(task, trigger=trigger)
             return self._existing_active_result(active, execution_thread_id, trigger=trigger)
+        with admission():
+            return await self._admit_occurrence(task, execution_thread_id, now=now, trigger=trigger)
 
+    async def _admit_occurrence(self, task: dict[str, Any], execution_thread_id: str, *, now: datetime, trigger: str) -> dict[str, Any]:
         task_run_id = f"task-run-{uuid.uuid4().hex}"
         try:
             await self._task_run_repo.create(

@@ -26,6 +26,7 @@ from app.gateway.deps import (
     is_scheduler_running,
     require_admin_user,
 )
+from app.gateway.lifecycle import ServiceDrainingError
 from app.gateway.routers.auth import require_session_source
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
 from app.gateway.scheduled_task_validation import (
@@ -40,6 +41,7 @@ from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRunStatus
+from deerflow.runtime import RunAdmissionClosedError
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_PAUSED_WHILE_QUEUED
 from deerflow.scheduler.schedules import (
     next_run_at as compute_next_run_at,
@@ -609,7 +611,16 @@ async def trigger_scheduled_task(task_id: str, request: Request):
     task = await repo.get(task_id, user_id=str(user.id))
     if task is None:
         raise _task_not_found()
-    result = await service.dispatch_task(task, now=datetime.now(UTC), trigger="manual")
+    state = getattr(getattr(request, "app", None), "state", None)
+    manager = getattr(state, "run_manager", None)
+    if manager is not None and manager.is_draining:
+        raise ServiceDrainingError()
+    hold_admission = getattr(manager, "hold_admission", None)
+    admission = {"admission": hold_admission} if callable(hold_admission) else {}
+    try:
+        result = await service.dispatch_task(task, now=datetime.now(UTC), trigger="manual", **admission)
+    except RunAdmissionClosedError as exc:
+        raise ServiceDrainingError() from exc
     outcome = result.get("outcome")
     if outcome == "not_found":
         raise scheduler_error(404, "task_not_found", result.get("error") or "Scheduled task not found")

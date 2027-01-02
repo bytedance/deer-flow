@@ -2,6 +2,7 @@ import threading
 import time
 from unittest.mock import MagicMock, call, patch
 
+from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.queue import ConversationContext, MemoryUpdateQueue
 
@@ -261,6 +262,58 @@ def test_process_queue_forwards_trace_id_to_updater() -> None:
 # ---------------------------------------------------------------------------
 
 _QUEUE_MODULE = "deerflow.agents.memory.backends.deermem.deermem.core.queue"
+
+
+def test_online_drain_counts_only_failures_since_begin_including_active_batch(tmp_path) -> None:
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    queue = manager._queue
+    started = threading.Event()
+    release = threading.Event()
+
+    def extract(*, thread_id, **kwargs):
+        if thread_id == "in-flight":
+            started.set()
+            assert release.wait(5)
+            raise RuntimeError("private extraction details")
+        return False
+
+    with patch.object(queue, "_schedule_timer"), patch.object(manager._updater, "update_memory", side_effect=extract) as update:
+        queue.add(thread_id="before", messages=["before"])
+        queue.flush()
+        queue.add(thread_id="in-flight", messages=["active"])
+        queue.add(thread_id="pending", messages=["pending"])
+        worker = threading.Thread(target=queue.flush, kwargs={"skip_inter_item_delay": True})
+        worker.start()
+        try:
+            assert started.wait(5)
+            manager.begin_drain()
+            snapshot = manager.drain_snapshot()
+            assert snapshot.failed_since_drain == snapshot.pending_updates == 0
+            assert snapshot.is_processing and snapshot.processing_updates == 2
+            assert snapshot.last_error is None
+        finally:
+            release.set()
+            worker.join(5)
+        assert not worker.is_alive()
+        assert update.call_count == 3
+        manager.begin_drain()
+        report = manager.drain_pending(timeout=1)
+        assert not report.completed and report.failed == 2
+        assert report.error and "private" not in report.error
+        assert report.pending == report.processing == 0
+        assert manager.drain_pending(timeout=0) == report
+
+
+def test_online_drain_marks_flush_exception_as_failure_not_timeout(tmp_path) -> None:
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    manager.begin_drain()
+    with patch.object(manager._queue, "_schedule_timer"), patch.object(manager._queue, "flush", side_effect=RuntimeError("private details")) as flush:
+        manager._queue.add(thread_id="pending", messages=["pending"])
+        assert manager.drain_snapshot().pending_updates == 1
+        report = manager.drain_pending(timeout=5)
+        flush.assert_called_once()
+        assert not report.completed and report.pending == 1
+        assert report.error and "private" not in report.error
 
 
 def test_flush_sync_noop_on_empty_queue() -> None:

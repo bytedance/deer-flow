@@ -958,6 +958,55 @@ via `config.configurable.thread_id` to keep conversation history.
 
 Base URL: `/api`
 
+### Gateway drain
+
+Drain is **one-way and local to a single Gateway process**. Address each worker
+directly, not through a load balancer. Only an administrator session (normal
+CSRF checks apply) or authenticated internal caller can use these routes;
+personal access tokens cannot. Internal calls to `POST /api/lifecycle/*` with
+`X-DeerFlow-Internal-Token` still pass through `CSRFMiddleware`: send a matching
+`csrf_token` cookie and `X-CSRF-Token` header, as `ChannelManager._csrf_headers()`
+does. Restart the worker to accept runs again.
+
+1. `POST /api/lifecycle/drain` stops new admissions without cancelling existing
+   work. Repeating it returns the current snapshot without resetting failures.
+2. `GET /api/lifecycle/drain` returns the same uncached snapshot: admission
+   state (`open`, `draining` or `closed`), start time, in-flight count (including
+   admissions still being persisted), active run IDs and memory counters. A run
+   cancelled before its worker attaches stays in the count until that worker
+   finishes or the failed start is cleaned up. The memory counters cover any
+   backend this process has loaded, including one enabled by a config reload.
+3. `POST /api/lifecycle/wait-drained` accepts e.g. `{"timeout": 20, "flush_memory": true}`.
+   The optional timeout in seconds covers both phases; omission permits an
+   unbounded run wait and uses the configured memory flush budget. Set
+   `flush_memory` to false to wait for runs only. Waiting before drain returns
+   409. Otherwise inspect `outcome`: `drained` (200), `runs_timed_out` or
+   `memory_flush_timed_out` (504, retryable), `memory_flush_failed` (503,
+   retained for this drain), or `memory_flush_unsupported` (501). A write that
+   fails while draining counts as a failure even if the backend's policy drops it.
+   The last outcome means that a custom backend can flush only at process
+   shutdown, so its counters say nothing about buffered updates; the snapshot
+   then has `memory_flush_supported: false`. Wait with `flush_memory` set to
+   false and let shutdown flush it. Timeouts never force cancellation. The online
+   memory flush leaves the backend open until process shutdown. Shutdown also
+   leaves it open, and logs a warning, if updates outlive the flush budget.
+
+While draining, `GET /health` stays live and `GET /health/ready` reports 503
+without probing dependencies. Run creation (including resume and idempotent
+replay), steer, queue, input retry and manual scheduled triggers
+(`POST /api/scheduled-tasks/{id}/trigger`) return 503 with `detail.code` set to
+`gateway_draining` and `Retry-After: 5`. Retry on an accepting instance. Reads,
+joining or streaming existing runs, cancellation, deleting queued inputs and
+answering pending tool approvals remain available.
+
+A manual trigger that was admitted before drain started stays in the in-flight
+count until its occurrence is launched or queued. A resume that shutdown stops
+before its agent starts does not consume the decision: the approval is restored and
+the same `Idempotency-Key` can be retried on another instance. The first request
+gets `gateway_draining`, or its run ends as `error` if it was already accepted.
+This also holds for a request that attaches its worker after the shutdown budget
+ran out, as long as the process and the store are still up.
+
 ### Custom Agent portability
 
 `GET /api/agents/{name}/export` downloads a version-1 JSON package for a

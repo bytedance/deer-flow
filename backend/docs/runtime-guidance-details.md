@@ -474,3 +474,15 @@ cancellation, and its child task is drained before the terminal tail continues.
 A drain timeout leaves staged statuses and commit barriers intact without persisting `interrupted`. A finalizer that raises is
 logged with its run ID, staged status and exception while the other runs continue
 draining. Coverage: `tests/test_gateway_run_drain_shutdown.py`.
+
+Run status cannot show whether a worker is still coming: a cancellation can end an
+admitted run while its starter awaits `mark_approval_answered()`. A caller that
+attaches a worker calls `RunManager.expect_worker()` before admission. The run then
+counts toward drain until `attach_task()` takes over, or until `abandon_worker()`
+confirms that failed-start cleanup finished and no worker will attach.
+
+A resume carries `RunRecord.unstarted_resume` until `try_start()` moves it to
+`running`. A shutdown before that withdraws it: the run ends with a retryable error
+and the approval is restored. The withdrawal starts with the shutdown signal, so
+unrelated workers cannot use up its budget. A cancellation that was accepted first
+still consumes the decision. Coordination workers use their own checkpoint recovery.

@@ -142,11 +142,74 @@ async def test_shutdown_is_bounded_when_run_ignores_cancellation():
 async def test_shutdown_is_noop_without_inflight_runs():
     """shutdown() on an idle manager completes cleanly and is idempotent."""
     rm = RunManager()
-    await rm.shutdown(timeout=1.0)
     # already-finished runs must not be re-cancelled or error out
     record = await rm.create("t-done")
     await rm.set_status(record.run_id, RunStatus.success)
     await rm.shutdown(timeout=1.0)
+    await rm.shutdown(timeout=1.0)
+    assert record.status == RunStatus.success
+
+
+@pytest.mark.asyncio
+async def test_shutdown_rejects_admission_during_drain(monkeypatch):
+    """Another thread cannot admit a Run while a cancelled worker is cleaning up."""
+    from uuid import uuid4
+
+    import httpx
+    from _router_auth_helpers import make_authed_test_app
+    from langgraph.store.memory import InMemoryStore
+
+    from app.gateway.auth.models import User
+    from app.gateway.routers.thread_runs import router
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
+    from deerflow.runtime import MemoryStreamBridge
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+
+    user = User(id=uuid4(), email="drain@example.com", password_hash="unused")
+    app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
+    app.include_router(router)
+    manager = app.state.run_manager = RunManager(store=MemoryRunStore())
+    app.state.checkpointer = InMemorySaver()
+    app.state.stream_bridge = MemoryStreamBridge()
+    app.state.run_event_store = MemoryRunEventStore()
+    app.state.store = InMemoryStore()
+    app.state.thread_store = MemoryThreadMetaStore(app.state.store)
+    await app.state.thread_store.create("new-thread", user_id=str(user.id))
+    monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *args, **kwargs: object())
+    monkeypatch.setattr("app.gateway.services.run_agent", AsyncMock())
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def worker():
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    record = await manager.create("old-thread")
+    await manager.set_status(record.run_id, RunStatus.running)
+    set_app_config(AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}))
+    record.task = asyncio.create_task(worker())
+    shutdown = asyncio.create_task(manager.shutdown(timeout=5.0))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.wait_for(cleaning.wait(), timeout=2.0)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/threads/new-thread/runs", json={"input": {"messages": [{"role": "user", "content": "hello"}]}})
+        assert not shutdown.done()
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "gateway_draining"
+        assert response.headers["Retry-After"] == "5"
+        assert not await manager.list_by_thread("new-thread", user_id=str(user.id))
+    finally:
+        release.set()
+        await asyncio.gather(record.task, shutdown, return_exceptions=True)
+        for late in await manager.list_by_thread("new-thread", user_id=str(user.id)):
+            if late.task is not None:
+                await asyncio.gather(late.task, return_exceptions=True)
+        reset_app_config()
 
 
 @pytest.fixture

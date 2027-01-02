@@ -42,6 +42,7 @@ from app.gateway.internal_auth import (
     get_trusted_internal_owner_user_id,
 )
 from app.gateway.knowledge_scope_admission import admit_message_knowledge_scope
+from app.gateway.lifecycle import ServiceDrainingError
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.run_origin import resolve_request_origin
 from app.gateway.utils import sanitize_log_param
@@ -82,6 +83,7 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
+    RunAdmissionClosedError,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -111,6 +113,7 @@ from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_checkpoint_history_seed_events
 from deerflow.runtime.keyed_lock import KeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
+from deerflow.runtime.runs.manager import START_FAILURE_PREFIX, UnstartedResume
 from deerflow.runtime.runs.naming import resolve_root_run_name
 from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS
 from deerflow.runtime.runs.structured_output import parse_output_float, validate_final_response_schema
@@ -1255,7 +1258,7 @@ async def _find_admitted_run_for_idempotency_key(
 
 def _is_retryable_resume_start_failure(record: RunRecord | None) -> bool:
     """Whether admission failed before a resume worker could attach."""
-    return record is not None and record.status == RunStatus.error and isinstance(record.error, str) and record.error.startswith("Failed to attach run worker:")
+    return record is not None and record.status == RunStatus.error and isinstance(record.error, str) and record.error.startswith(START_FAILURE_PREFIX)
 
 
 async def _discard_failed_admission(request: Request, run_mgr: RunManager, record: RunRecord) -> None:
@@ -2788,8 +2791,16 @@ async def start_run_reporting_reuse(
     request_identity = _run_idempotency_request(body)
 
     stream_modes = normalize_stream_modes(body.stream_mode)
-    bridge = get_stream_bridge(request)
+    is_internal_caller = getattr(getattr(request, "state", None), "auth_source", None) == AUTH_SOURCE_INTERNAL
+    # Validate even when resume takes precedence, so ignored input cannot
+    # appear to have been admitted or persist as unchecked run audit data.
+    normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
     run_mgr = get_run_manager(request)
+    try:
+        run_mgr.ensure_accepting()
+    except RunAdmissionClosedError as exc:
+        raise ServiceDrainingError() from exc
+    bridge = get_stream_bridge(request)
     # Building the context loads the live AppConfig, which stats and hashes
     # config.yaml and reparses it after an edit, so it runs in a worker. The
     # rest of the run start reuses that snapshot.
@@ -2798,6 +2809,7 @@ async def start_run_reporting_reuse(
     admission_run_id: str | None = None
     producer_lease_started = False
     producer_lease_handed_off = False
+    failed_start_cleanup: asyncio.Task[None] | None = None
     validated_approval_request_ids: ApprovalIdentity | None = None
 
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
@@ -2891,10 +2903,6 @@ async def start_run_reporting_reuse(
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
-        is_internal_caller = getattr(getattr(request, "state", None), "auth_source", None) == AUTH_SOURCE_INTERNAL
-        # Validate even when resume takes precedence, so ignored input cannot
-        # appear to have been admitted or persist as unchecked run audit data.
-        normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
         file_reply_key = await admit_file_reply(request, thread_id, body, normalized_input, app_config)
         if file_reply_key:
             idempotency_key = file_reply_key
@@ -3448,10 +3456,17 @@ async def start_run_reporting_reuse(
                 from app.gateway.run_inputs import dispatch_queued_inputs, thread_awaiting_reply
                 from deerflow.runtime.runs.inputs import RunInputs
 
-                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id, awaiting_reply=lambda: thread_awaiting_reply(request, thread_id))
+                await dispatch_queued_inputs(
+                    RunInputs(run_mgr.input_store, record.run_id, record.user_id),
+                    run_mgr=run_mgr,
+                    agent_runs=execution_context.agent_runs,
+                    thread_id=thread_id,
+                    awaiting_reply=lambda: thread_awaiting_reply(request, thread_id),
+                )
 
         try:
             async with goal_thread_lock(thread_id):
+                run_mgr.ensure_accepting()
                 # A first journal backfill gives a legacy turn a synthetic
                 # owner. Verify the prepared source before that migration.
                 replay_head = None
@@ -3599,6 +3614,7 @@ async def start_run_reporting_reuse(
                             detail="Idempotency-Key already used with a different request",
                         )
 
+                run_mgr.expect_worker(admission_run_id)
                 record = await admit_run()
                 # Reading the shared flag here is safe only because
                 # goal_thread_lock keeps a same-worker retry on this thread out
@@ -3677,8 +3693,12 @@ async def start_run_reporting_reuse(
                     # The stream lease was established before durable admission.
                     # Once resume persistence succeeds, keep task attachment
                     # await-free so cancellation cannot strand a pending row.
-                    record.task = asyncio.create_task(worker)
-                    if producer_lease_started:
+                    if command and command.get("resume") is not None and not getattr(request.state, "coordination_execution_id", None):
+                        # Coordination recovers its workers' pauses itself.
+                        record.unstarted_resume = UnstartedResume(answered_approval)
+                    run_mgr.attach_task(record.run_id, asyncio.create_task(worker))
+                    withdrawn = getattr(record, "resume_withdrawn", False) is True
+                    if producer_lease_started and not withdrawn:
                         transfer_producer_lease = _declared_bridge_method(
                             bridge,
                             "transfer_producer_lease",
@@ -3690,10 +3710,11 @@ async def start_run_reporting_reuse(
                             )
                         producer_lease_handed_off = True
                 except BaseException as exc:
-                    attachment_error = f"Failed to attach run worker: {exc}"
+                    attachment_error = f"{START_FAILURE_PREFIX} {exc}"
                     task = record.task
                     if task is None:
                         worker.close()
+                    run_mgr.expect_worker(record.run_id)
 
                     async def cleanup_failed_attachment() -> None:
                         if task is not None:
@@ -3712,8 +3733,14 @@ async def start_run_reporting_reuse(
                             if not restored:
                                 raise RuntimeError(f"Failed to restore approval run {answered_approval.run_id} after worker attachment failed")
 
-                    await asyncio.shield(cleanup_failed_attachment())
+                    failed_start_cleanup = asyncio.create_task(cleanup_failed_attachment())
+                    await asyncio.shield(failed_start_cleanup)
                     raise
+                if withdrawn:
+                    await run_mgr.wait_resume_withdrawn(record.run_id)
+                    raise RunAdmissionClosedError("Run admission is closed")
+        except RunAdmissionClosedError as exc:
+            raise ServiceDrainingError() from exc
         except ConflictError as exc:
             raise BusyThreadConflict(str(exc)) from exc
         except UnsupportedStrategyError as exc:
@@ -3736,6 +3763,11 @@ async def start_run_reporting_reuse(
                         exc_info=True,
                     )
         finally:
+            if admission_run_id is not None:
+                if failed_start_cleanup is not None and not failed_start_cleanup.done():
+                    failed_start_cleanup.add_done_callback(lambda _: run_mgr.abandon_worker(admission_run_id))
+                else:
+                    run_mgr.abandon_worker(admission_run_id)
             if owner_context_token is not None:
                 reset_current_user(owner_context_token)
 
@@ -3761,6 +3793,7 @@ async def launch_scheduled_thread_run(
     ``SCHEDULED_ORIGIN_KEY`` metadata the run thread renders. ``title``
     pre-sets a fresh run thread's title, so no title is generated.
     """
+    background = request is None
     if request is None:
         if app is None:
             raise ValueError("launch_scheduled_thread_run requires request or app")
@@ -3842,6 +3875,8 @@ async def launch_scheduled_thread_run(
                 **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
             )
         except HTTPException as exc:
+            if background and isinstance(exc, ServiceDrainingError):
+                raise ConflictError("Gateway is draining") from exc
             if isinstance(exc.detail, dict) and exc.detail.get("code") == "approval_pending":
                 # Skip-and-retry: an approval pause on the thread is temporary,
                 # not a permanent launch failure. The scheduler treats this as
