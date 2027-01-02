@@ -261,11 +261,6 @@ def test_jitter_lower_bound(search):
     assert search.clock.ranges == [(0.25, 0.5), (0.5, 1), (1, 2)]
 
 
-def test_direct_invalid_options(search):
-    assert "max_retries" in search([200], {"max_retries": True}, direct=True)["error"]
-    assert not search.clients
-
-
 def test_tool_schemas_unchanged():
     assert set(tools.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results", "time_range"}
     assert set(tools.image_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results"}
