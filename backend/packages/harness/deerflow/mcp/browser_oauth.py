@@ -30,6 +30,7 @@ from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp import oauth_store
 from deerflow.mcp.headers import illegal_header_value_reason
 from deerflow.mcp.personal_network import DestinationPinnedTransport
+from deerflow.utils.file_io import await_drained
 
 _CONNECT = "Connect or reconnect this MCP server in Capability Center."
 _UNAVAILABLE = "The MCP authorization service is unavailable. Please try again later."
@@ -236,6 +237,38 @@ async def get_call_token(name, server, owner, *, expected_epoch=None, rejected_t
         raise ToolException(_UNAVAILABLE) from None
 
 
+def _release_quietly(store: oauth_store.McpOAuthTokenStore, key: oauth_store.McpOAuthTokenKey, lease_owner: str) -> None:
+    try:
+        store.release(key, lease_owner)
+    except oauth_store.McpOAuthTokenStoreUnavailable:
+        pass  # Logged by the store; the lease expires on its own.
+
+
+async def _claim_refresh(
+    store: oauth_store.McpOAuthTokenStore,
+    key: oauth_store.McpOAuthTokenKey,
+    *,
+    fingerprint: str,
+    expected_version: int,
+    grant_epoch: int,
+) -> str | None:
+    # Cancellation cannot stop a running SQL worker. Retain its result
+    # so we can release a late claim without starting a token exchange.
+    owner: str | None = None
+
+    async def claim() -> None:
+        nonlocal owner
+        owner = await asyncio.to_thread(store.claim, key, fingerprint=fingerprint, expected_version=expected_version, grant_epoch=grant_epoch)
+
+    try:
+        await await_drained(claim())
+    except asyncio.CancelledError:
+        if owner is not None:
+            await await_drained(asyncio.to_thread(_release_quietly, store, key, owner))
+        raise
+    return owner
+
+
 async def _call_token(name, server, owner, expected_epoch, rejected_token):
     store = _store()
     key = oauth_store.McpOAuthTokenKey.for_delegated(name, owner)
@@ -253,32 +286,39 @@ async def _call_token(name, server, owner, expected_epoch, rejected_token):
             if await asyncio.to_thread(store.mark_delegated_reconnect, key, expected_epoch=grant.grant_epoch, expected_version=grant.version):
                 raise ToolException(_CONNECT)
             continue
-        lease = await asyncio.to_thread(store.claim, key, fingerprint=fp, expected_version=grant.version, grant_epoch=grant.grant_epoch)
+        lease = await _claim_refresh(store, key, fingerprint=fp, expected_version=grant.version, grant_epoch=grant.grant_epoch)
         if not lease:
             await asyncio.sleep(oauth_store.REFRESH_POLL_SECONDS)
             continue
-        try:
-            # Hard timeout < the existing refresh lease; no second worker can refresh a live request.
-            token, expires = await _exchange(server, grant.context, {"grant_type": "refresh_token", "refresh_token": current.refresh_token})
-            saved = await asyncio.to_thread(
-                store.save,
-                key,
-                lease_owner=lease,
-                fingerprint=fp,
-                request_fingerprint=fp,
-                grant_epoch=grant.grant_epoch,
-                access_token=token.access_token,
-                token_type=token.token_type,
-                expires_at=expires,
-                refresh_token=token.refresh_token or current.refresh_token,
-                rotated=bool(token.refresh_token and token.refresh_token != current.refresh_token),
-            )
-            if saved:
-                return token.access_token, grant.grant_epoch
-            raise ToolException(_CONNECT)
-        except _InvalidGrant:
-            await asyncio.to_thread(store.disconnect_delegated, key, expected_epoch=grant.grant_epoch, lease_owner=lease)
-            raise ToolException(_CONNECT) from None
-        finally:
-            await asyncio.to_thread(store.release, key, lease)
+
+        async def finish_claim() -> tuple[str, int]:
+            lease_cleared = False
+            try:
+                # Hard timeout < the existing refresh lease; no second worker can refresh a live request.
+                token, expires = await _exchange(server, grant.context, {"grant_type": "refresh_token", "refresh_token": current.refresh_token})
+                saved = await asyncio.to_thread(
+                    store.save,
+                    key,
+                    lease_owner=lease,
+                    fingerprint=fp,
+                    request_fingerprint=fp,
+                    grant_epoch=grant.grant_epoch,
+                    access_token=token.access_token,
+                    token_type=token.token_type,
+                    expires_at=expires,
+                    refresh_token=token.refresh_token or current.refresh_token,
+                    rotated=bool(token.refresh_token and token.refresh_token != current.refresh_token),
+                )
+                if saved:
+                    lease_cleared = True
+                    return token.access_token, grant.grant_epoch
+                raise ToolException(_CONNECT)
+            except _InvalidGrant:
+                lease_cleared = await asyncio.to_thread(store.disconnect_delegated, key, expected_epoch=grant.grant_epoch, lease_owner=lease)
+                raise ToolException(_CONNECT) from None
+            finally:
+                if not lease_cleared:
+                    await asyncio.to_thread(_release_quietly, store, key, lease)
+
+        return await await_drained(finish_claim())
     raise ToolException(_UNAVAILABLE)
