@@ -60,7 +60,7 @@ def get_auth_config() -> AuthConfig:
         from deerflow.env import load_selected_env_file
 
         if not load_selected_env_file():
-            load_dotenv()
+            load_dotenv(encoding="utf-8-sig")
         jwt_secret = os.environ.get("AUTH_JWT_SECRET")
         if not jwt_secret:
             jwt_secret = _load_or_create_secret()

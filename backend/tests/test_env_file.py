@@ -16,7 +16,7 @@ ENTRYPOINTS = {
 }
 
 
-def run_startup(tmp_path, entrypoint="config", selector=None, extra_env=None, prelude=""):
+def run_startup(tmp_path, entrypoint="config", selector=None, extra_env=None, prelude="", default_prefix=""):
     # Only propagate interpreter necessities, never ambient credentials/config.
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
     # The stripped env drops the suite's UTF-8 pins (PYTHONUTF8/PYTHONIOENCODING
@@ -32,7 +32,7 @@ def run_startup(tmp_path, entrypoint="config", selector=None, extra_env=None, pr
         env["DEER_FLOW_ENV_FILE"] = str(selector)
     env.update(extra_env or {})
     default = tmp_path / ".env"
-    default.write_text("ENV_FILE_TEST_VALUE=default\nENV_FILE_TEST_DEFAULT_ONLY=unselected\n", encoding="utf-8")
+    default.write_text(default_prefix + "ENV_FILE_TEST_VALUE=default\nENV_FILE_TEST_DEFAULT_ONLY=unselected\n", encoding="utf-8")
     cwd = tmp_path / "unrelated"
     cwd.mkdir(exist_ok=True)
     # Control discovery only; parsing, precedence and startup imports are real.
@@ -83,8 +83,10 @@ def test_a_bom_prefixed_selection_file_loads_its_first_variable(tmp_path, entryp
 
 
 @pytest.mark.parametrize("entrypoint", ENTRYPOINTS)
-def test_unset_preserves_default_loading(tmp_path, entrypoint):
-    result = run_startup(tmp_path, entrypoint)
+@pytest.mark.parametrize("default_prefix", ["", "\ufeff"], ids=["plain", "bom"])
+def test_unset_preserves_default_loading(tmp_path, entrypoint, default_prefix):
+    """Default discovery consumes a leading BOM like an explicit selection does."""
+    result = run_startup(tmp_path, entrypoint, default_prefix=default_prefix)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == ["default", "unselected"]
 
