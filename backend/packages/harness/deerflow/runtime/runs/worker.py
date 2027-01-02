@@ -4417,6 +4417,9 @@ async def _rollback_to_pre_run_checkpoint(
     if not pending_writes:
         return True
 
+    overwritten_channels = {channel for channel, value in replacement_values.items() if isinstance(value, Overwrite)}
+    overwritten_channels.add("messages")
+
     writes_by_task: dict[str, list[tuple[str, Any]]] = {}
     for item in pending_writes:
         if not isinstance(item, (tuple, list)) or len(item) != 3:
@@ -4424,6 +4427,12 @@ async def _rollback_to_pre_run_checkpoint(
         task_id, channel, value = item
         if not isinstance(channel, str):
             raise RuntimeError(f"Run {run_id} rollback failed: pending_write has non-string channel: task_id={task_id!r}, channel={channel!r}")
+        if channel in overwritten_channels:
+            # This channel's post-pending-writes materialized state was already
+            # written to restored_config via Overwrite(...); re-attaching its raw
+            # pre-run writes would replay deletions (RemoveMessage) or additive
+            # reducers against already-reduced state.
+            continue
         writes_by_task.setdefault(str(task_id), []).append((channel, value))
 
     for task_id, writes in writes_by_task.items():
