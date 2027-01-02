@@ -14,6 +14,7 @@ import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_time_range import SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url, validate_hosted_fetch_url
 from deerflow.config import get_app_config
@@ -165,6 +166,13 @@ def web_search_tool(query: str, max_results: int | None = None, time_range: Sear
     search_depth = _resolve_search_depth(config_extra.get("search_depth"))
     content_limit = _coerce_content_limit(config_extra.get("contents_max_characters"))
 
+    try:
+        include = domain_list(config_extra, "include_domains")
+        exclude = domain_list(config_extra, "exclude_domains")
+    except ValueError as exc:
+        logger.error("Invalid Sofya domain filters: %s", exc)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False), None
+
     api_key = _get_api_key("web_search")
     if not api_key:
         return json.dumps({"error": _missing_key_message("web_search"), "query": query}, ensure_ascii=False), None
@@ -184,7 +192,10 @@ def web_search_tool(query: str, max_results: int | None = None, time_range: Sear
     results = _response_results(data)
     if results is None:
         return json.dumps({"error": "Sofya returned an unexpected response format", "query": query}, ensure_ascii=False), None
-    if not results:
+    if include or exclude:
+        # Match original URLs before trimming the result list or screening URLs for display.
+        results = [r for r in results if matches_domain_scope(r.get("url"), include, exclude)]
+    elif not results:
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False), None
 
     normalized_results = [
