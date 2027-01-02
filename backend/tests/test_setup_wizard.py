@@ -102,6 +102,15 @@ class TestProviders:
         assert provider.base_url_prompt == "NVIDIA NIM base URL"
         assert provider.model_prompt == "Exact model ID served by your NIM endpoint"
 
+    def test_quicksilverpro_defaults(self):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "quicksilverpro")
+
+        assert provider.use == "langchain_openai:ChatOpenAI"
+        assert provider.env_var == "QUICKSILVERPRO_API_KEY"
+        assert provider.default_model == "deepseek-v4.1-flash-1214"
+        assert provider.extra_config["base_url"] == "https://api.quicksilverpro.io/v1"
+        assert provider.extra_config_for(provider.default_model)["supports_vision"] is True
+
     def test_zai_glm_flash_declares_the_reasoning_contract(self):
         """GLM-5.3-Flash cannot disable thinking and only accepts low/high/max (issue #5073).
 
