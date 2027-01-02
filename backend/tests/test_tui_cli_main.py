@@ -309,6 +309,11 @@ def _ai(msg_id, content, **additional_kwargs):
     return StreamEvent(type="messages-tuple", data=data)
 
 
+def _tool(name, content, msg_id="tool-1"):
+    data = {"type": "tool", "content": content, "name": name, "tool_call_id": "call-1", "id": msg_id}
+    return StreamEvent(type="messages-tuple", data=data)
+
+
 class _ScriptedClient:
     def __init__(self, events):
         self._events = events
@@ -404,6 +409,52 @@ def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless
 def test_print_outputs_only_last_ai_message(run_headless, capsys):
     assert run_headless(["--print", "hello"], [_ai("m1", "draft"), _ai("m2", "fi"), _ai("m2", "nal")]) == 0
     assert capsys.readouterr().out == "final\n"
+
+
+def test_print_outputs_clarification_question_instead_of_an_empty_line(run_headless, capsys):
+    events = [_ai("m1", ""), _ai("m2", ""), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n"
+
+
+def test_print_clarification_question_supersedes_earlier_ai_text(run_headless, capsys):
+    events = [_ai("m1", "Let me check."), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n"
+
+
+def test_print_joins_multiple_clarification_questions_in_order(run_headless, capsys):
+    events = [
+        _ai("m1", ""),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_deduplicates_repeated_clarification_message_ids(run_headless, capsys):
+    events = [
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_ignores_other_tool_results(run_headless, capsys):
+    assert run_headless(["--print", "hello"], [_tool("bash", "command output")]) == 0
+    assert capsys.readouterr().out == "\n"
+
+
+def test_json_still_emits_the_clarification_tool_event(run_headless, capsys):
+    events = [_ai("m1", ""), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--json", "Plan a trip."], events) == 0
+    payloads = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert payloads[-1]["data"]["name"] == "ask_clarification"
+    assert payloads[-1]["data"]["content"] == "❓ Which city?"
 
 
 @pytest.mark.parametrize("mode", ["--print", "--json"])

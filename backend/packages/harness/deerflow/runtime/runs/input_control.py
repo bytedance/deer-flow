@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.utils.messages import SUBAGENT_RESULT_MESSAGE_NAME, find_tool_dispatch_message_id
 
-from .inputs import RunInputs
+from .inputs import GRAPH_INVOCATION_KEY, RunInputs
 from .schemas import GOAL_RUN_HARD_STOP_REASONS
+
+logger = logging.getLogger(__name__)
 
 ChildKey = str | tuple[str, str]
 
@@ -80,9 +84,56 @@ class ChildInputGate:
                     return None
 
 
+async def recover_steer_receipts(inputs: RunInputs, row: dict, accessor: CheckpointStateAccessor, config: dict) -> dict:
+    """Use committed root channels only. A pending write is not a checkpoint receipt."""
+    state = row["run_inputs"]
+    groups = {}
+    for item in state["items"]:
+        if item["mode"] == "steer" and item["status"] == "applying":
+            invocation = state.get("steer_invocations", {}).get(item["id"])
+            groups.setdefault(invocation, []).append(item["id"])
+
+    outcomes = {}
+    for invocation, keys in groups.items():
+        try:
+            # Pin the selected root checkpoint before materializing. A live head
+            # read can include pending writes and a later Run may now own the head.
+            selector = {GRAPH_INVOCATION_KEY: invocation} if invocation else None
+            matches = [c async for c in accessor.checkpointer.alist(config, filter=selector, limit=1)]
+            if not matches:
+                continue
+            saved = matches[0]
+            checkpoint_id = saved.checkpoint["id"]
+            snapshot = await accessor.aget({**config, "configurable": {**config["configurable"], "checkpoint_id": checkpoint_id}})
+            if snapshot.config["configurable"].get("checkpoint_id") != checkpoint_id or (invocation and snapshot.metadata.get(GRAPH_INVOCATION_KEY) != invocation):
+                continue
+            values = snapshot.values
+            ids = []
+            if "applied_run_inputs" in values:
+                progress = values["applied_run_inputs"]
+                if not isinstance(progress.get("run_id"), str) or not isinstance(progress.get("ids"), list) or not all(isinstance(key, str) for key in progress["ids"]):
+                    continue
+                # Before the first delivery the channel can still belong to a previous Run.
+                if progress["run_id"] == inputs.run_id:
+                    ids = progress["ids"]
+            elif "applied_run_inputs" in saved.checkpoint["channel_versions"]:
+                # A version without its value can mean a missing checkpoint blob.
+                continue
+            for key in keys:
+                if key in ids:
+                    outcomes[key] = "applied"
+                elif invocation:
+                    # A legacy claim has no selector. The head cannot prove absence.
+                    outcomes[key] = "not_applied"
+        except Exception:
+            logger.warning("Could not verify Steer inputs for Run %s", inputs.run_id, exc_info=True)
+    return await inputs.recover_steers(row, outcomes) if outcomes else state
+
+
 class RunInputControl:
     def __init__(self, inputs: RunInputs, *, agent_runs, thread_id: str, checkpointer, on_result=None, on_replan=None):
         self.inputs, self.agent_runs, self.thread_id, self.checkpointer = inputs, agent_runs, thread_id, checkpointer
+        self.invocation_id: str | None = None
         self.delivered: set[str] = set()
         self.acknowledged: set[str] = set()
         self.delegations: list[dict] = []
@@ -93,7 +144,7 @@ class RunInputControl:
         self.children: dict[ChildKey, tuple[ChildInputGate, str | None]] = {}
         self.interrupted_children: set[ChildKey] = set()
         self.receipts: list[HumanMessage] = []
-        self.deferred_usage: list[tuple[str, dict[str, int], str | None]] = []
+        self.deferred_usage: list[tuple[str, dict[str, int], str | None, str | None]] = []
         self.pending_calls: set[ChildKey] = set()
         self.finished_calls: set[ChildKey] = set()
         self.on_result = on_result
@@ -145,7 +196,7 @@ class RunInputControl:
 
         entries = await self.pending()
         if entries:
-            entries = await self.inputs.claim_steer([x["id"] for x in entries])
+            entries = await self.inputs.claim_steer([x["id"] for x in entries], invocation_id=self.invocation_id)
         messages = [*attribute_deferred_subagent_usage(state.get("messages", []), self.deferred_usage), *self.receipts]
         self.receipts.clear()
         self.deferred_usage.clear()
@@ -217,7 +268,7 @@ class RunInputControl:
                         child_gate.resume.clear()
                     self.pending_calls.add(key)
                     self.observed_tasks.add(native)
-                    watcher = asyncio.create_task(self._observe(native, call_id, dispatch))
+                    watcher = asyncio.create_task(self._observe(native, call_id, dispatch, result_id=gate.result_id))
                     self.tasks.add(watcher)
                     return ToolMessage(
                         id=gate.result_id,
@@ -233,7 +284,7 @@ class RunInputControl:
             await asyncio.gather(native, return_exceptions=True)
             raise
 
-    async def _observe(self, native, call_id, dispatch):
+    async def _observe(self, native, call_id, dispatch, *, result_id: str | None = None):
         dispatch_id = dispatch.id if isinstance(dispatch.id, str) and dispatch.id else None
         key = _child_key(call_id, dispatch_id)
         try:
@@ -246,11 +297,17 @@ class RunInputControl:
         from deerflow.agents.middlewares.delegation_ledger import extract_delegations
         from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY, normalize_token_usage
 
+        if result_id is None:
+            child = self.children.get(key)
+            if child is not None:
+                result_id = child[0].result_id
+            elif isinstance(message.id, str) and message.id:
+                result_id = message.id
         self.finished_calls.add(key)
         self.delegations.extend({**entry, "run_id": self.inputs.run_id} for entry in extract_delegations([dispatch, message]))
         usage = normalize_token_usage(message.additional_kwargs.get(SUBAGENT_TOKEN_USAGE_KEY))
         if usage:
-            self.deferred_usage.append((call_id, usage, dispatch_id))
+            self.deferred_usage.append((call_id, usage, dispatch_id, result_id))
         self.receipts.append(
             HumanMessage(
                 content=json.dumps({"source": "subagent", "task_call_id": call_id, "result": message.content}, ensure_ascii=False),

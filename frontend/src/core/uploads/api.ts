@@ -17,6 +17,7 @@ export interface UploadedFileInfo {
   markdown_path?: string;
   markdown_virtual_path?: string;
   markdown_artifact_url?: string;
+  clarification_receipt?: string;
 }
 
 export interface UploadResponse {
@@ -127,6 +128,7 @@ export async function uploadFiles(
   threadId: string,
   files: File[],
   signal?: AbortSignal,
+  clarification?: { requestId: string; field: string },
 ): Promise<UploadResponse> {
   const formData = new FormData();
 
@@ -134,8 +136,15 @@ export async function uploadFiles(
     formData.append("files", file);
   });
 
+  const query = clarification
+    ? "?" +
+      new URLSearchParams({
+        clarification_id: clarification.requestId,
+        clarification_field: clarification.field,
+      }).toString()
+    : "";
   const response = await fetch(
-    `${getBackendBaseURL()}/api/threads/${threadId}/uploads`,
+    `${getBackendBaseURL()}/api/threads/${threadId}/uploads${query}`,
     {
       method: "POST",
       body: formData,

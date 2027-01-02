@@ -5,6 +5,7 @@ import atexit
 import importlib.util
 import json
 import sys
+import time
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+from deerflow.subagents import capacity as subagent_capacity
 
 
 @pytest.fixture
@@ -33,8 +35,18 @@ def real_subagents(monkeypatch):
         for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
             monkeypatch.setattr(target, attribute, getattr(module, attribute))
     yield module
+    # A child gives its capacity slot back after its parent has already returned.
+    # Stopping the loop before that leaves the process-wide capacity busy, and
+    # every later test that runs a real subagent fails.
+    loop, controller = module._isolated_subagent_loop, subagent_capacity._controller
+    owned = loop is not None and subagent_capacity._controller_loop is loop
+    deadline = time.monotonic() + 10
+    while owned and controller.snapshot().running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    leaked = controller.snapshot().running if owned else 0
     atexit.unregister(module._shutdown_isolated_subagent_loop)
     module._shutdown_isolated_subagent_loop()
+    assert not leaked, "A subagent still held a capacity slot when its event loop stopped"
 
 
 @pytest.fixture

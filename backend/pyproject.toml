@@ -46,6 +46,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+studio = ["deerflow-harness[studio]"]
 postgres = ["deerflow-harness[postgres]"]
 redis = ["deerflow-harness[redis]"]
 discord = ["discord.py>=2.7.0"]
@@ -91,6 +92,11 @@ dev = [
     # dev group so the stream-bridge tests can always import/exercise the redis
     # bridge without forcing it onto production installs.
     "redis>=5.0.0",
+    # The core test shards start `langgraph dev` for standalone Studio route
+    # tests, so keep the deerflow-harness[studio] dependencies in the dev group.
+    "langgraph-api>=0.8.1",
+    "langgraph-cli>=0.4.24",
+    "langgraph-runtime-inmem>=0.30.0",
     # TUI runtime dep (also declared as the deerflow-harness[tui] extra); kept in
     # the dev group so the terminal workbench can be run and tested locally / in CI.
     "textual>=0.80",

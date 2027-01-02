@@ -55,3 +55,25 @@ async def test_schema_subprocess_io_runs_off_loop(monkeypatch):
     )
     assert result.structured_output == {"label": "你好"}
     invoker.close()
+
+
+@pytest.mark.asyncio
+async def test_run_schema_checks_are_isolated_and_skip_model_for_direct_match(monkeypatch):
+    from deerflow.runtime.runs import structured_output
+    from deerflow.utils import model_schema
+
+    threads = []
+    popen = model_schema.subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return popen(*args, **kwargs)
+
+    model = AsyncMock()
+    monkeypatch.setattr(model_schema.subprocess, "Popen", spawn)
+    monkeypatch.setattr(structured_output, "run_oneshot_llm_detailed", model)
+    schema = await structured_output.validate_final_response_schema({"type": "object", "required": ["label"]})
+    output = await structured_output.format_final_response(schema, '{"label":"你好"}', app_config=object(), model_name="selected", thread_id="thread", journal=None)
+    assert output == {"output_status": "ready", "structured_response": {"label": "你好"}}
+    assert len(threads) == 2 and threading.get_ident() not in threads
+    model.assert_not_awaited()

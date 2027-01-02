@@ -18,7 +18,7 @@ from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_
 from deerflow.mcp.client import build_server_params
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.headers import apply_header_overrides
-from deerflow.mcp.interceptors import build_mcp_tool_interceptors
+from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor
 from deerflow.mcp.personal_access import require_personal_mcp_access
 from deerflow.mcp.session_pool import (
@@ -331,8 +331,7 @@ class McpTaskToolCaller:
         interceptors: list[Any],
         connection_scope: MCPPoolDomain,
     ) -> Any:
-        from langchain_mcp_adapters.interceptors import MCPToolCallRequest
-        from langchain_mcp_adapters.sessions import create_session
+        from deerflow.mcp.session import MCPToolCallRequest, create_session
 
         async def execute(request: MCPToolCallRequest) -> Any:
             call_kwargs: dict[str, Any] = {}
@@ -369,8 +368,7 @@ class McpTaskToolCaller:
                 )
             captured: BaseException | None = None
             call_result: Any | None = None
-            # Bound transport entry and initialization together, keeping the
-            # adapter's AnyIO context managers in the same task for cleanup.
+            # Enter and exit the SDK's AnyIO cancel scopes in the same task.
             try:
                 async with (
                     asyncio.timeout(session_init_timeout_seconds) as init_timeout,
@@ -392,7 +390,7 @@ class McpTaskToolCaller:
                             )
                         else:
                             call_result = await call
-                    except BaseException as exc:  # preserve adapter disconnect semantics
+                    except BaseException as exc:  # Propagate the call error after transport cleanup.
                         captured = exc
             except TimeoutError:
                 if not init_timeout.expired():
@@ -404,14 +402,7 @@ class McpTaskToolCaller:
                 raise RuntimeError(f"MCP task tool {request.name!r} returned no result")
             return call_result
 
-        handler = execute
-        for interceptor in reversed(interceptors):
-            inner = handler
-
-            async def wrapped(request: Any, _interceptor: Any = interceptor, _inner: Any = inner) -> Any:
-                return await _interceptor(request, _inner)
-
-            handler = wrapped
+        handler = compose_tool_interceptors(interceptors, execute)
 
         return await handler(
             MCPToolCallRequest(

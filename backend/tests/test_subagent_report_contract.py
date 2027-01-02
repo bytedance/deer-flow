@@ -210,7 +210,7 @@ class TestTaskToolContract:
 
 class TestLeadDelegationWorkflow:
     def _build_section(self, monkeypatch: pytest.MonkeyPatch, max_concurrent: int) -> str:
-        monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda: ["general-purpose"])
+        monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, app_config=None, allowed_subagents=None: ["general-purpose"])
         return prompt_module._build_subagent_section(max_concurrent)
 
     def test_single_subagent_workflow_verifies_citations_and_handles(self, monkeypatch: pytest.MonkeyPatch) -> None:

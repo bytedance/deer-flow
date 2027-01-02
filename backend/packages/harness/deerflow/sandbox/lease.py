@@ -25,7 +25,7 @@ from weakref import WeakKeyDictionary
 
 from langgraph._internal._constants import CONFIG_KEY_CALL
 
-from deerflow.sandbox.acquire_serialization import AcquireSerializer
+from deerflow.sandbox.acquire_serialization import AcquireSerializer, AcquireSerializerClosed
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxNotFoundError, SandboxRuntimeError
 from deerflow.sandbox.recovery import SandboxInstanceRef, SandboxRecoveryDrainRequired, supports_instance_recovery
 
@@ -302,6 +302,10 @@ class SandboxLeaseManager:
         # Both other pools can be full of work that needs this scope lock.
         # Submit only cleanup work here, after any wait for the lock.
         self._cleanup_executor = ThreadPoolExecutor(thread_name_prefix="sandbox-lease-cleanup")
+        self._closed = False
+        # A capacity failure can detach a group before all its callers exit.
+        # Count callers independently so close() cannot strand a late rollback.
+        self._pending_async_acquires = 0
         self._async_acquires: dict[tuple[str, str], _AsyncAcquireGroup] = {}
         self._bindings_by_owner: dict[str, _LeaseBinding] = {}
         self._owners_by_sandbox: dict[_LeaseResource, set[str]] = {}
@@ -322,8 +326,11 @@ class SandboxLeaseManager:
         # Enroll before waiting for the serializer, so queued callers can see
         # a capacity failure even if the provider never installs a binding.
         with self._metadata_lock:
+            if self._closed:
+                raise AcquireSerializerClosed("Sandbox lease manager is closed")
             group = self._async_acquires.setdefault(key, _AsyncAcquireGroup())
             group.callers += 1
+            self._pending_async_acquires += 1
         try:
             async with self._serializer.hold_async(key):
                 yield group
@@ -332,6 +339,10 @@ class SandboxLeaseManager:
                 group.callers -= 1
                 if group.callers == 0 and self._async_acquires.get(key) is group:
                     del self._async_acquires[key]
+                self._pending_async_acquires -= 1
+                shutdown = self._closed and self._pending_async_acquires == 0
+            if shutdown:
+                self._cleanup_executor.shutdown(wait=False)
 
     def _request_return_locked(self, resource: _LeaseResource, owner_id: str, key: tuple[str, str]) -> None:
         self._release_pending_by_sandbox.add(resource)
@@ -418,6 +429,11 @@ class SandboxLeaseManager:
             # disabled; preserve the request until that borrower also drains.
             self._request_return_locked(resource, owner_id, key)
         self._release_if_idle(resource, owner_id)
+
+    async def _release_unbound_acquire_async(self, resource: _LeaseResource, owner_id: str, key: tuple[str, str]) -> None:
+        # We still hold the scope lock. Every default worker may be waiting
+        # for that lock in a synchronous read-before-write check.
+        await run_sync_lifecycle_operation(self._release_unbound_acquire, resource, owner_id, key, _executor=self._cleanup_executor)
 
     def _reservation_conflicts(self, resource: _LeaseResource, *, worker: int | None = None) -> bool:
         """A legacy id-only teardown excludes every generation with that id."""
@@ -729,14 +745,7 @@ class SandboxLeaseManager:
                     exc_info=True,
                 )
                 raise cancellation
-            rollback_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self._release_unbound_acquire,
-                    resource,
-                    owner_id,
-                    key,
-                )
-            )
+            rollback_task = asyncio.create_task(self._release_unbound_acquire_async(resource, owner_id, key))
             try:
                 await _drain_task_after_cancellation(rollback_task)
             except Exception:
@@ -751,7 +760,7 @@ class SandboxLeaseManager:
                 raise SandboxClientUnavailableError(_resource_id(resource))
             ref, previous, release_previous = binding
         except BaseException:
-            await run_sync_lifecycle_operation(self._release_unbound_acquire, resource, owner_id, key)
+            await self._release_unbound_acquire_async(resource, owner_id, key)
             raise
         if release_previous and previous is not None:
             await run_sync_lifecycle_operation(
@@ -1121,9 +1130,15 @@ class SandboxLeaseManager:
             return _resource_id(binding.resource) if binding is not None else None
 
     def close(self) -> None:
-        """Stop accepting new transitions and let submitted cleanup finish."""
+        """Stop admission now, keeping cleanup available through the last acquire."""
         self._serializer.close()
-        self._cleanup_executor.shutdown(wait=False)
+        with self._metadata_lock:
+            if self._closed:
+                return
+            self._closed = True
+            shutdown = self._pending_async_acquires == 0
+        if shutdown:
+            self._cleanup_executor.shutdown(wait=False)
 
 
 _manager_lock = threading.Lock()

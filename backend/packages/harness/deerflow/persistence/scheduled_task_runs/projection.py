@@ -76,7 +76,7 @@ def has_later_cron_cursor(task: ScheduledTaskRow, occurrence: ScheduledTaskRunRo
     even if it has since become overdue.
     """
     due = task.next_run_at
-    if due is None or not is_fixed_cron_occurrence(task, occurrence):
+    if due is None or occurrence.trigger != "scheduled" or task.schedule_type != "cron":
         return False
     admitted = occurrence.scheduled_for
     if due.tzinfo is None:

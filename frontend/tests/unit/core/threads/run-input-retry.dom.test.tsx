@@ -127,6 +127,7 @@ async function renderThread() {
         context: {
           ...DEFAULT_LOCAL_SETTINGS.context,
           model_name: modelName,
+          tool_approval_mode: "full",
         },
         threadId: "thread-1",
       }),
@@ -172,7 +173,14 @@ beforeEach(() => {
         "http://localhost",
       );
       if (url.pathname === "/api/features") {
-        return jsonResponse({ run_inputs: true });
+        return jsonResponse({
+          run_inputs: true,
+          tool_approval: {
+            enabled: true,
+            default_mode: "ask",
+            allowed_modes: ["ask", "auto"],
+          },
+        });
       }
       if (url.pathname === "/api/threads/thread-1/messages/page") {
         return jsonResponse({
@@ -180,6 +188,9 @@ beforeEach(() => {
           has_more: false,
           next_before_seq: null,
         });
+      }
+      if (url.pathname === "/api/threads/thread-1/tool-approvals") {
+        return jsonResponse({ requests: [], grants: [] });
       }
       if (url.pathname === "/api/threads/thread-1/inputs") {
         return jsonResponse({ items: receipts, active_run_id: activeRunId });
@@ -283,6 +294,8 @@ test.each(["network", "server", "malformed"] as const)(
     expect(receipts).toEqual([]);
     const first = submittedInputs[0]!;
     expect(first.body.context.model_name).toBe("model-original");
+    // The stored "full" mode is outside the policy.
+    expect(first.body.context.tool_approval_mode).toBe("ask");
 
     await advanceToNextRun(queryClient);
     rerender({ modelName: "model-new" });

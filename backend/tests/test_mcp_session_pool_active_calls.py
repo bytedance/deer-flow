@@ -48,7 +48,7 @@ def controlled_pool(monkeypatch):
             assert asyncio.current_task() is owner
             session.closed.set()
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
     return pool
 
 

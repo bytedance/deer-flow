@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.gateway.routers import memory
 from deerflow.agents.memory import MemoryConflictError, MemoryCorruptionError
 from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+from deerflow.agents.memory.backends.noop.noop_manager import NoopMemoryManager
 from deerflow.config.app_config import AppConfig
 from deerflow.config.memory_config import MemoryConfig
 
@@ -384,6 +385,7 @@ def test_scoped_memory_read_and_fact_crud_preserve_requested_agent_name() -> Non
     manager.get_memory.return_value = selected_memory
     manager.create_fact.return_value = (selected_memory, "fact_shared-id")
     manager.update_fact.return_value = selected_memory
+    manager.confirm_fact.return_value = selected_memory
     manager.delete_fact.return_value = _sample_memory()
 
     with (
@@ -400,15 +402,18 @@ def test_scoped_memory_read_and_fact_crud_preserve_requested_agent_name() -> Non
             "/api/memory/facts/fact_shared-id?agent_name=Research-Agent",
             json={"confidence": 0.95},
         )
+        confirmed = client.post("/api/memory/facts/fact_shared-id/confirm?agent_name=Research-Agent")
         deleted = client.delete("/api/memory/facts/fact_shared-id?agent_name=Research-Agent")
 
     assert fetched.status_code == 200
     assert created.status_code == 200
     assert updated.status_code == 200
+    assert confirmed.status_code == 200
     assert deleted.status_code == 200
     manager.get_memory.assert_called_once_with(user_id="alice", agent_name="Research-Agent")
     assert manager.create_fact.call_args.kwargs["agent_name"] == "Research-Agent"
     assert manager.update_fact.call_args.kwargs["agent_name"] == "Research-Agent"
+    assert manager.confirm_fact.call_args.kwargs["agent_name"] == "Research-Agent"
     assert manager.delete_fact.call_args.kwargs["agent_name"] == "Research-Agent"
 
 
@@ -537,14 +542,17 @@ def test_scoped_management_rejects_backend_without_scope_capability() -> None:
             read_response = client.get("/api/memory?agent_name=research-agent")
             import_response = client.post("/api/memory/import?agent_name=research-agent", json=_sample_memory())
             clear_response = client.delete("/api/memory?agent_name=research-agent")
+            confirm_response = client.post("/api/memory/facts/fact_edit/confirm?agent_name=research-agent")
 
     assert read_response.status_code == 501
     assert import_response.status_code == 501
     assert clear_response.status_code == 501
+    assert confirm_response.status_code == 501
     assert "agent-scoped management" in read_response.json()["detail"]
     manager.get_memory.assert_not_called()
     manager.import_memory.assert_not_called()
     manager.clear_memory.assert_not_called()
+    manager.confirm_fact.assert_not_called()
 
 
 def test_scoped_memory_read_rejects_malformed_agent_name() -> None:
@@ -690,6 +698,11 @@ def test_settings_fact_crud_without_agent_name_uses_default_agent(tmp_path) -> N
         patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
         TestClient(app) as client,
     ):
+        # A metadata-only edit looks up one fact before any full memory read.
+        edited = client.patch("/api/memory/facts/fact_legacy", json={"confidence": 0.7})
+        assert edited.status_code == 200
+        assert edited.json()["facts"][0]["confidence"] == 0.7
+
         fetched = client.get("/api/memory")
         assert fetched.status_code == 200
         assert [fact["content"] for fact in fetched.json()["facts"]] == ["Legacy global fact"]
@@ -706,6 +719,12 @@ def test_settings_fact_crud_without_agent_name_uses_default_agent(tmp_path) -> N
         updated = client.patch(f"/api/memory/facts/{fact_id}", json={"content": "Project uses Python 3.12"})
         assert updated.status_code == 200
         assert updated.json()["facts"][0]["content"] == "Project uses Python 3.12"
+
+        confirmed = client.post(f"/api/memory/facts/{fact_id}/confirm")
+        assert confirmed.status_code == 200
+        assert confirmed.json()["facts"][0]["content"] == "Project uses Python 3.12"
+        assert confirmed.json()["facts"][0]["confirmationCount"] == 1
+        assert confirmed.json()["facts"][0]["lastConfirmedAt"]
 
         deleted = client.delete(f"/api/memory/facts/{fact_id}")
         assert deleted.status_code == 200
@@ -816,6 +835,255 @@ def test_update_memory_fact_route_returns_specific_error_for_invalid_confidence(
             response = client.patch("/api/memory/facts/fact_edit", json={"content": "User prefers spaces", "confidence": 0.91})
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid confidence value; must be between 0 and 1."
+
+
+def test_confirm_memory_fact_route_returns_updated_memory() -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    confirmed_memory = _sample_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "User prefers spaces",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-20T00:00:00Z",
+                "source": "manual",
+                "lastConfirmedAt": "2026-08-13T12:00:00Z",
+                "confirmationCount": 1,
+            }
+        ]
+    )
+
+    mock_mgr = MagicMock()
+    mock_mgr.confirm_fact.return_value = confirmed_memory
+    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
+        with TestClient(app) as client:
+            response = client.post("/api/memory/facts/fact_edit/confirm")
+    assert response.status_code == 200
+    fact = response.json()["facts"][0]
+    assert fact["id"] == "fact_edit"
+    assert fact["lastConfirmedAt"] == "2026-08-13T12:00:00Z"
+    assert fact["confirmationCount"] == 1
+    assert fact["content"] == "User prefers spaces"
+    assert fact["category"] == "preference"
+    assert fact["confidence"] == 0.8
+    mock_mgr.confirm_fact.assert_called_once()
+    assert mock_mgr.confirm_fact.call_args.args == ("fact_edit",)
+    assert "user_id" in mock_mgr.confirm_fact.call_args.kwargs
+
+
+def test_confirm_memory_fact_route_returns_404_for_missing_fact() -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    mock_mgr = MagicMock()
+    mock_mgr.confirm_fact.side_effect = KeyError("fact_missing")
+    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
+        with TestClient(app) as client:
+            response = client.post("/api/memory/facts/fact_missing/confirm")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Memory fact 'fact_missing' not found."
+
+
+def test_confirm_memory_fact_route_maps_conflict_to_409() -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    mock_mgr = MagicMock()
+    mock_mgr.confirm_fact.side_effect = MemoryConflictError("stale write")
+    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
+        with TestClient(app) as client:
+            response = client.post("/api/memory/facts/fact_edit/confirm")
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Memory changed concurrently; reload and retry."
+
+
+def test_confirm_memory_fact_route_forwards_displayed_identity() -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    mock_mgr = MagicMock()
+    mock_mgr.confirm_fact.return_value = _sample_memory(
+        facts=[
+            {
+                "id": "fact_edit",
+                "content": "User prefers tabs",
+                "category": "preference",
+                "confidence": 0.8,
+                "createdAt": "2026-03-20T00:00:00Z",
+                "source": "manual",
+                "lastConfirmedAt": "2026-08-13T12:00:00Z",
+                "confirmationCount": 1,
+            }
+        ]
+    )
+    with patch("app.gateway.routers.memory.get_memory_manager", return_value=mock_mgr):
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/memory/facts/fact_edit/confirm",
+                json={"expected_revision": 1, "expected_content": "User prefers tabs"},
+            )
+    assert response.status_code == 200
+    assert mock_mgr.confirm_fact.call_args.kwargs["expected_revision"] == 1
+    assert mock_mgr.confirm_fact.call_args.kwargs["expected_content"] == "User prefers tabs"
+
+
+def test_confirm_memory_fact_route_returns_409_for_stale_displayed_identity(tmp_path) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        created = client.post("/api/memory/facts", json={"content": "Use tabs", "category": "preference", "confidence": 0.8})
+        assert created.status_code == 200
+        fact = created.json()["facts"][0]
+        updated = client.patch(f"/api/memory/facts/{fact['id']}", json={"content": "Use spaces"})
+        assert updated.status_code == 200
+        confirmed = client.post(
+            f"/api/memory/facts/{fact['id']}/confirm",
+            json={"expected_revision": fact["revision"], "expected_content": fact["content"]},
+        )
+        assert confirmed.status_code == 409
+        fetched = client.get("/api/memory")
+    stored = fetched.json()["facts"][0]
+    assert stored["content"] == "Use spaces"
+    assert "confirmationCount" not in stored
+    assert "lastConfirmedAt" not in stored
+
+
+def test_confirm_memory_fact_route_rejects_preconditions_the_backend_cannot_enforce(tmp_path) -> None:
+    class _IdOnlyConfirm(DeerMem):
+        def confirm_fact(self, fact_id, *, agent_name=None, user_id=None):
+            return super().confirm_fact(fact_id, agent_name=agent_name, user_id=user_id)
+
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = _IdOnlyConfirm(backend_config={"storage_path": str(tmp_path)})
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        fact = client.post("/api/memory/facts", json={"content": "Use tabs", "category": "preference", "confidence": 0.8}).json()["facts"][0]
+        url = f"/api/memory/facts/{fact['id']}/confirm"
+        rejected = client.post(url, json={"expected_revision": fact["revision"], "expected_content": fact["content"]})
+        assert rejected.status_code == 501
+        assert "confirmationCount" not in client.get("/api/memory").json()["facts"][0]
+        confirmed = client.post(url)
+    assert confirmed.status_code == 200
+    assert confirmed.json()["facts"][0]["confirmationCount"] == 1
+
+
+def test_confirm_memory_fact_route_returns_404_for_malformed_deermem_id(tmp_path) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        response = client.post("/api/memory/facts/fact.1/confirm")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Memory fact 'fact.1' not found."
+
+
+def test_confirm_memory_fact_route_returns_501_for_noop_backend() -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = NoopMemoryManager.from_config({})
+    with patch("app.gateway.routers.memory.get_memory_manager", return_value=manager):
+        with TestClient(app) as client:
+            response = client.post("/api/memory/facts/fact_edit/confirm")
+    assert response.status_code == 501
+    assert "confirm fact" in response.json()["detail"]
+    assert "NoopMemoryManager" in response.json()["detail"]
+
+
+def test_confirm_memory_fact_route_offloads_manager_call_from_event_loop() -> None:
+    event_loop_thread = threading.get_ident()
+    called_from: list[int] = []
+    manager = MagicMock()
+
+    def confirm_fact(fact_id: str, *, user_id: str) -> dict:
+        called_from.append(threading.get_ident())
+        return _sample_memory(
+            facts=[
+                {
+                    "id": fact_id,
+                    "content": "User prefers spaces",
+                    "category": "preference",
+                    "confidence": 0.8,
+                    "createdAt": "2026-03-20T00:00:00Z",
+                    "source": "manual",
+                    "lastConfirmedAt": "2026-08-13T12:00:00Z",
+                    "confirmationCount": 1,
+                }
+            ]
+        )
+
+    manager.confirm_fact.side_effect = confirm_fact
+    request = SimpleNamespace()
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory._resolve_memory_user_id", return_value="user-1"),
+    ):
+        response = asyncio.run(call_unwrapped(memory.confirm_memory_fact_endpoint, "fact_edit", request))
+
+    assert response.facts[0].confirmationCount == 1
+    assert response.facts[0].lastConfirmedAt == "2026-08-13T12:00:00Z"
+    assert called_from and called_from[0] != event_loop_thread
+
+
+def test_scoped_confirm_does_not_cross_agent_bucket_with_same_fact_id(tmp_path) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    shared_id = "fact_01HZZZZZZZZZZZZZZZZZZZZZZZ"
+    agent_a = _sample_memory(
+        facts=[
+            {
+                "id": shared_id,
+                "content": "Agent A original",
+                "category": "context",
+                "confidence": 0.8,
+                "createdAt": "2026-03-20T00:00:00Z",
+                "source": "manual",
+            }
+        ]
+    )
+    agent_b = _sample_memory(
+        facts=[
+            {
+                "id": shared_id,
+                "content": "Agent B original",
+                "category": "context",
+                "confidence": 0.8,
+                "createdAt": "2026-03-20T00:00:00Z",
+                "source": "manual",
+            }
+        ]
+    )
+    manager.import_memory(agent_a, user_id="alice", agent_name="agent-a")
+    manager.import_memory(agent_b, user_id="alice", agent_name="agent-b")
+
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        response = client.post(f"/api/memory/facts/{shared_id}/confirm?agent_name=agent-a")
+
+    assert response.status_code == 200
+    confirmed_a = manager.get_memory(user_id="alice", agent_name="agent-a")["facts"][0]
+    unchanged_b = manager.get_memory(user_id="alice", agent_name="agent-b")["facts"][0]
+    assert confirmed_a["content"] == "Agent A original"
+    assert confirmed_a["confirmationCount"] == 1
+    assert confirmed_a["lastConfirmedAt"]
+    assert "confirmationCount" not in unchanged_b
+    assert "lastConfirmedAt" not in unchanged_b
+    assert unchanged_b["content"] == "Agent B original"
 
 
 # ── config / status ────────────────────────────────────────────────────────
@@ -1023,6 +1291,7 @@ def _unsupported_manager() -> MagicMock:
     mock_mgr.clear_memory.side_effect = NotImplementedError("clear_memory not supported")
     mock_mgr.import_memory.side_effect = NotImplementedError("import_memory not supported")
     mock_mgr.reload_memory.side_effect = NotImplementedError("reload_memory not supported")
+    mock_mgr.confirm_fact.side_effect = NotImplementedError("confirm_fact not supported")
     return mock_mgr
 
 

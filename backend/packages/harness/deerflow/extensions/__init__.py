@@ -51,6 +51,11 @@ def get_agent_build_extensions() -> LoadedExtensions:
     return _agent_build_extensions.get() or get_loaded_extensions()
 
 
+def get_bound_agent_build_extensions() -> LoadedExtensions | None:
+    """Return the explicitly bound agent-build snapshot, or ``None`` outside ``bind_agent_build_extensions``."""
+    return _agent_build_extensions.get()
+
+
 @contextmanager
 def bind_agent_build_extensions(loaded: LoadedExtensions) -> Iterator[None]:
     """Bind one immutable extension snapshot to synchronous graph assembly."""
@@ -145,6 +150,7 @@ __all__ = [
     "LoadedExtensions",
     "bind_agent_build_extensions",
     "get_agent_build_extensions",
+    "get_bound_agent_build_extensions",
     "get_loaded_extensions",
     "get_runtime_diagnostics",
     "initialize_runtime_diagnostics",

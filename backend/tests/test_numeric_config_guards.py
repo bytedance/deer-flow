@@ -330,12 +330,13 @@ class TestSiblingBoolRejection:
         assert config.refresh_skew_seconds == 0
 
 
-class TestTrimTokensToSummarizeGuard:
+class TestSummarizationTokenCountGuards:
     def test_default_and_none_pass(self) -> None:
         assert SummarizationConfig().trim_tokens_to_summarize == 4000
         assert SummarizationConfig(trim_tokens_to_summarize=None).trim_tokens_to_summarize is None
 
+    @pytest.mark.parametrize("field", ["trim_tokens_to_summarize", "max_trigger_tokens"])
     @pytest.mark.parametrize("bad", [0, -1, True])
-    def test_rejects_non_positive_and_boolean(self, bad: int | bool) -> None:
+    def test_rejects_non_positive_and_boolean(self, field: str, bad: int | bool) -> None:
         with pytest.raises(ValidationError):
-            SummarizationConfig(**{"trim_tokens_to_summarize": bad})
+            SummarizationConfig(**{field: bad})

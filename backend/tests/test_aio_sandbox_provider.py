@@ -2096,6 +2096,130 @@ def test_create_sandbox_skips_runtime_when_lark_absent(tmp_path, monkeypatch):
     assert captured["provision_lark_cli_broker"] is False
 
 
+def test_create_sandbox_uses_startup_lark_broker_settings_after_config_reload(tmp_path, monkeypatch):
+    """A config reload must not make a local-startup provider probe a newly configured endpoint."""
+    from deerflow.config import app_config as app_config_mod
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "replicas": 3,
+        "provisioner_url": "",
+        "provisioner_api_key": "",
+    }
+    provider._warm_pool = {}
+    provider._sandbox_infos = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._lock = aio_mod.threading.Lock()
+
+    reloaded_config = SimpleNamespace(
+        sandbox=SimpleNamespace(
+            use="aio",
+            provisioner_url="http://provisioner:8002",
+            provisioner_api_key="",
+        )
+    )
+    monkeypatch.setattr(app_config_mod, "get_app_config", lambda: reloaded_config)
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
+
+    def _must_not_probe(*_args, **_kwargs):
+        raise AssertionError("local-startup provider must not probe a reloaded provisioner")
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _must_not_probe)
+
+    created: list[tuple[str, bool]] = []
+
+    def _create(thread_id, sandbox_id, *, extra_mounts=None, user_id=None, provision_lark_cli_runtime=False, provision_lark_cli_broker=False):
+        created.append((thread_id, provision_lark_cli_broker))
+        return aio_mod.SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox")
+
+    provider._backend = SimpleNamespace(create=_create, destroy=MagicMock(), discover=MagicMock(return_value=None))
+    monkeypatch.setattr(aio_mod, "wait_for_sandbox_ready", lambda *_a, **_k: True)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_a, **_k: [])
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+    monkeypatch.setattr(provider, "_register_created_sandbox", lambda *a, **k: a[1] if len(a) > 1 else k["sandbox_id"])
+
+    provider._create_sandbox("thread-lark-reload-1", "sandbox-lark-reload-1", user_id="alice")
+    provider._create_sandbox("thread-lark-reload-2", "sandbox-lark-reload-2", user_id="alice")
+
+    assert created == [("thread-lark-reload-1", False), ("thread-lark-reload-2", False)]
+
+
+def test_lark_broker_active_uses_startup_remote_settings_after_config_reload(tmp_path, monkeypatch):
+    """A remote-startup provider must keep probing its startup provisioner after reload."""
+    from deerflow.config import app_config as app_config_mod
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "provisioner_url": "http://startup-provisioner:8002",
+        "provisioner_api_key": "startup-key",
+    }
+    reloaded_config = SimpleNamespace(
+        sandbox=SimpleNamespace(
+            use="aio",
+            provisioner_url="http://reloaded-provisioner:8002",
+            provisioner_api_key="reloaded-key",
+        )
+    )
+    monkeypatch.setattr(app_config_mod, "get_app_config", lambda: reloaded_config)
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
+    probed: list[tuple[str, str]] = []
+
+    def _probe(config, *, timeout=5.0):
+        probed.append(
+            (
+                lark_cli._sandbox_config_value(config, "provisioner_url"),
+                lark_cli._sandbox_config_value(config, "provisioner_api_key"),
+            )
+        )
+        return {"lark_cli_init_image": True, "lark_cli_broker_image": True}
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _probe)
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+
+    assert provider._lark_broker_active("alice") is True
+    assert probed == [("http://startup-provisioner:8002", "startup-key")]
+
+
+def test_lark_broker_active_uses_remote_backend_credentials_and_observed_mode(tmp_path, monkeypatch):
+    """Backend-only credentials and attested observed mode reach the broker policy."""
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "provisioner_url": "",
+        "provisioner_api_key": "",
+    }
+    provider._backend = aio_mod.RemoteSandboxBackend("http://provisioner:8002/", api_key=" backend-key ")
+    captured: dict[str, object] = {}
+
+    def _fake_broker_active(config, *, observed_mode=None):
+        captured["url"] = lark_cli._sandbox_config_value(config, "provisioner_url")
+        captured["api_key"] = lark_cli._sandbox_config_value(config, "provisioner_api_key")
+        captured["observed_mode"] = observed_mode
+        return True
+
+    monkeypatch.setattr(lark_cli, "sandbox_lark_broker_active", _fake_broker_active)
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda user_id=None: True)
+
+    assert provider._lark_broker_active("alice", observed_mode=True) is True
+    assert captured == {
+        "url": "http://provisioner:8002",
+        "api_key": "backend-key",
+        "observed_mode": True,
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_create", [False, True])
 async def test_unknown_broker_probe_stops_creation_before_mounts(tmp_path, monkeypatch, async_create):

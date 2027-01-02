@@ -10,7 +10,7 @@ This guide covers setup and the architecture of that pipeline:
 - Mention-handle precedence for `require_mention` triggers
 - `preferred_thread_id = UUID5(repo, number, agent_name)` thread determinism
 - [Configuring GitHub tools for webhook runs](#github-tool-setup)
-- `ConflictError` (HTTP 409) thread-create race recovery
+- Thread creation race recovery (HTTP 409)
 - Why **outbound is log-only**
 - Follow-up buffering while busy (issue #4121): buffer → watch → drain, and the single-process scope limit
 
@@ -56,7 +56,7 @@ sequenceDiagram
     participant Trg as event_should_fire
     participant Bus as MessageBus
     participant Mgr as ChannelManager
-    participant Client as langgraph_sdk client
+    participant Client as ChannelGatewayClient
     participant Gateway as Gateway<br/>/api/webhooks/github
 
     GH->>Router: delivery (event, delivery_id, payload,<br/>X-Hub-Signature-256, X-GitHub-Event)
@@ -257,7 +257,7 @@ sequenceDiagram
     autonumber
     participant Mgr1 as ChannelManager<br/>(delivery 1)
     participant Mgr2 as ChannelManager<br/>(delivery 2)
-    participant Client as langgraph_sdk client
+    participant Client as ChannelGatewayClient
     participant Gateway as Gateway<br/>threads.create
 
     par concurrent deliveries
@@ -269,10 +269,10 @@ sequenceDiagram
     end
 
     Gateway-->>Client: 200 OK (first writer wins)
-    Gateway-->>Client: 409 ConflictError (second writer)
+    Gateway-->>Client: 409 Conflict (second writer)
 
     Client-->>Mgr1: thread (created)
-    Client-->>Mgr2: ConflictError
+    Client-->>Mgr2: GatewayConflictError
 
     Note over Mgr2: Recovery branch
     Mgr2->>Client: threads.get(preferred_thread_id)
@@ -286,13 +286,11 @@ sequenceDiagram
     end
 ```
 
-The recovery is **narrow**: only `langgraph_sdk.errors.ConflictError` (HTTP 409) is treated as a concurrent-create collision. Any other failure (transient DB outage, network error, 5xx) propagates so the delivery can fail/retry rather than silently caching `preferred_thread_id` into the store and mapping every future webhook on this issue/PR to a thread that was never created (every later run would 404 forever with no retry path).
-
-The follow-up `threads.get(preferred_thread_id)` is itself verified before caching — if it also rejects, the store underneath is in an inconsistent state and the failure surfaces.
+Only HTTP 409 (`GatewayConflictError`) triggers the follow-up `threads.get(preferred_thread_id)`. The manager caches the mapping only after that read succeeds. Other errors propagate so a retry can create the thread.
 
 ## Follow-up Buffering While Busy (#4121)
 
-A **different** conflict from the one above: not two deliveries racing to *create* a thread, but a new comment arriving while a *run* is already active on an existing thread. `runs.create()` raises `ConflictError` for that too, and until this fix the manager only logged it and replied with `THREAD_BUSY_MESSAGE` — invisible to the commenter, since `GitHubChannel.send()` is log-only (see below). The comment looked silently ignored.
+When a new comment arrives during an active run, `runs.create()` raises `GatewayConflictError`. The manager buffers the comment until the active run finishes. GitHub's log-only outbound channel records the busy reply in the Gateway log.
 
 ```mermaid
 sequenceDiagram
@@ -300,7 +298,7 @@ sequenceDiagram
     participant C1 as Comment 1
     participant C2 as Comment 2 (while busy)
     participant Mgr as ChannelManager
-    participant Client as langgraph_sdk client
+    participant Client as ChannelGatewayClient
     participant SB as StreamBridge
 
     C1->>Mgr: InboundMessage
@@ -310,7 +308,7 @@ sequenceDiagram
 
     C2->>Mgr: InboundMessage (same thread_id)
     Mgr->>Client: runs.create()
-    Client-->>Mgr: 409 ConflictError
+    Client-->>Mgr: GatewayConflictError (409)
     Mgr->>Mgr: _buffer_followup(thread_id, msg)<br/>(deduped by delivery_id, capped at 20)
     Mgr-->>C2: THREAD_BUSY_MESSAGE (log-only on GitHub)
 
@@ -327,7 +325,7 @@ Key properties:
 - **Dedupe**: buffering keys on the GitHub webhook delivery id (falling back to the generic provider-message-id metadata keys, mirroring `_inbound_dedupe_key`), so a redelivered webhook for a comment already buffered is a no-op rather than a duplicate entry.
 - **Cap**: 20 entries per thread. Overflow drops the *oldest* buffered entry (not the newest) with a WARNING log — recent activity is a more useful signal than the stalest queued comment once a thread is deep enough in the backlog to hit the cap. No reaction/acknowledgment is sent on drop; see the reactions note below.
 - **Batching**: a drain coalesces at most 10 entries into one `<followups-while-busy>` input block. A backlog deeper than 10 is not force-fit into a single turn — the drained run is itself watched, so its own completion triggers another drain cycle for the remainder.
-- **Drain-conflict edge case**: if the drain's own `runs.create()` also hits `ConflictError` — e.g. a manual Web UI turn or a scheduled run raced onto the same thread — the popped batch is requeued (not lost, not retried in a tight loop). It is picked up again the next time this manager successfully creates *and watches* a run on that thread, which is guaranteed to eventually happen once whatever is occupying the thread finishes and any subsequent trigger succeeds.
+- **Conflict during drain**. If another run takes the thread before the drain submits its batch, the manager requeues the batch. The next run watched by this manager triggers another drain when it finishes.
 - **Reactions are out of scope for this slice.** GitHub's reaction API (`eyes`/`confused` acknowledgment) has no existing integration in this codebase and needs its own design pass; buffered comments are coalesced silently, with no per-comment acknowledgment.
 - **Config**: gated behind `ChannelRunPolicy.buffer_followups_on_busy` (default `False`); GitHub's own registration in `app/gateway/github/run_policy.py` opts in, since it is exactly the fire_and_forget + log-only-send channel this was designed for. Any other channel that adopts `fire_and_forget=True` in the future keeps the old silent-drop-with-log behavior unless it opts in too.
 - **Plumbing**: the watcher subscribes to the Gateway's `StreamBridge` singleton (`app.state.stream_bridge`), which `ChannelManager` previously had no way to reach — every other consumer gets it via `get_stream_bridge(request)`, which needs an HTTP `Request` the bus-consumer loop doesn't have. It is threaded as a zero-arg closure from `app.py`'s lifespan (`get_stream_bridge=lambda: getattr(app.state, "stream_bridge", None)`) through `start_channel_service()` → `ChannelService.__init__` → `ChannelManager.__init__`, mirroring the existing `launch_run=lambda **kwargs: launch_scheduled_thread_run(app=app, **kwargs)` closure already used for `ScheduledTaskService` in the same lifespan function.
@@ -359,7 +357,7 @@ Why:
 - **The agent often wants to post intermediate updates** (an issue comment linking the PR, a sub-issue comment, a PR description edit). The auto-post-the-final-message contract didn't model that and forced the final message to play double duty.
 - **The dispatcher's per-agent `_is_self_event` gate** already prevents comments the agent posts from looping the webhook back into a new run for the same agent.
 
-This is also why the GitHub channel registers `ChannelRunPolicy.fire_and_forget=True`: the manager calls `runs.create()` and returns once the run is `pending`, no outbound ferrying, no SDK 300s `httpx.ReadTimeout` on a legitimate long coder run.
+This is also why the GitHub channel registers `ChannelRunPolicy.fire_and_forget=True`: the manager calls `runs.create()` and returns once the run is `pending`, no outbound ferrying, no 300s `httpx.ReadTimeout` on a legitimate long coder run.
 
 ## Cross-references
 

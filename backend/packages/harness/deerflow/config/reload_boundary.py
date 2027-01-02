@@ -49,12 +49,19 @@ STARTUP_ONLY_FIELDS: dict[str, str] = {
     "run_events": ("make_run_event_store() picks the run-event store backend (built-in or extension-provided) at startup and is frozen onto app.state.run_events_config to stay paired with the underlying event store."),
     "agent_storage": ("langgraph_runtime() validates agent_storage.backend against database.backend once at startup, and the db backend's synchronous SQLAlchemy engine is process-cached on first use; switching backend needs a restart."),
     "stream_bridge": ("make_stream_bridge() constructs the stream-bridge singleton once during startup."),
-    "sandbox": ("get_sandbox_provider() caches the provider singleton (``_default_sandbox_provider``); a different ``sandbox.use`` class path only takes effect on next process start."),
+    "sandbox": (
+        "Gateway startup, DeerFlowClient initialization, and unbound cold get_sandbox_provider() validate and bind one process-wide "
+        "EffectiveSandboxBindingSpec (get_active_sandbox_binding()) alongside the cached provider singleton (_default_sandbox_provider); "
+        "bare AppConfig.from_file() does not invoke the validator automatically. After hot-reloading config.yaml, "
+        "get_app_config().sandbox reflects disk state while the active binding, lazy provider construction snapshot, and "
+        "provider singleton remain pinned to startup until process restart."
+    ),
     "sandbox.auto_restart": "AioSandboxProvider captures its cached-container liveness setting when the provider starts.",
     "sandbox.options": (
-        "resolve_and_validate_sandbox_config() validates provider-specific sandbox.options for startup sandbox binding; "
-        "changing sandbox.options in config.yaml will require a process restart once host startup binding is wired in "
-        "(AppConfig.from_file() and get_sandbox_provider() do not yet invoke the validator automatically)."
+        "resolve_and_validate_sandbox_config() validates and binds provider-specific sandbox.options once at Gateway startup, "
+        "DeerFlowClient initialization, and unbound cold get_sandbox_provider() (bare AppConfig.from_file() does not invoke the validator automatically); "
+        "after hot-reloading config.yaml, get_app_config().sandbox reflects disk state while the active binding (get_active_sandbox_binding()), "
+        "lazy provider construction snapshot, and provider singleton remain pinned until process restart."
     ),
     "skills.container_path": (
         "AioSandboxProvider and E2BSandboxProvider normalize and capture the skills mount root when their provider singleton starts; "

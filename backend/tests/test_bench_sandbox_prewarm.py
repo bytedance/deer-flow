@@ -335,13 +335,56 @@ async def test_failed_batch_destroy_is_recorded_and_stops_matrix(setup, monkeypa
     assert rows[1]["errors"] == [{"sandbox_id": rows[0]["sandbox_ids"][0], "error_type": "OSError"}]
 
 
-def test_non_aio_config_rejected_before_provisioning(monkeypatch, tmp_path):
-    config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+@pytest.mark.parametrize(
+    "sandbox_use",
+    [
+        "deerflow.sandbox.local:LocalSandboxProvider",
+        "example.custom:AioSandboxProvider",
+    ],
+)
+def test_non_aio_config_rejected_before_provisioning(monkeypatch, tmp_path, sandbox_use):
+    config = AppConfig(sandbox=SandboxConfig(use=sandbox_use))
     monkeypatch.setattr(bench, "get_app_config", lambda: config)
     monkeypatch.setattr(bench, "_make_aio_provider", lambda config: pytest.fail("must not provision for a mismatched treatment"))
     with pytest.raises(SystemExit) as exc:
         bench.main(["--output", str(tmp_path / "rows.jsonl")])
     assert exc.value.code == 2
+
+
+def test_aio_short_id_config_passes_cli_guard(monkeypatch, tmp_path):
+    config = AppConfig(sandbox=SandboxConfig(use="aio"))
+    monkeypatch.setattr(bench, "get_app_config", lambda: config)
+    monkeypatch.setattr(bench.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="revision" if kwargs.get("text") else b""))
+    provisioned = []
+
+    def fake_make_aio(overrides):
+        provisioned.append(overrides)
+        return object(), {"image": "offline"}
+
+    class Sampler:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def wait_for_first_sample(self, **kwargs):
+            return True
+
+        def stop(self):
+            pass
+
+    async def fake_run_matrix(*args):
+        return True
+
+    monkeypatch.setattr(bench, "_make_aio_provider", fake_make_aio)
+    monkeypatch.setattr(bench, "set_sandbox_provider", lambda provider: None)
+    monkeypatch.setattr(bench, "shutdown_sandbox_provider", lambda: None)
+    monkeypatch.setattr(bench, "DockerResourceSampler", Sampler)
+    monkeypatch.setattr(bench, "run_matrix", fake_run_matrix)
+
+    assert bench.main(["--output", str(tmp_path / "rows.jsonl")]) == 0
+    assert len(provisioned) == 1
 
 
 def test_shutdown_failure_still_stops_sampler_and_propagates(monkeypatch, tmp_path):

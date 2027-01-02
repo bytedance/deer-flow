@@ -230,6 +230,26 @@ def test_every_gateway_location_overwrites_x_real_ip(path: str):
     assert missing == [], f"{path}: gateway locations that pass the client's X-Real-IP through: {missing}"
 
 
+@pytest.mark.parametrize("path", NGINX_CONFIGS)
+def test_every_gateway_location_preserves_x_forwarded_proto(path: str):
+    """An outer TLS proxy's HTTPS scheme must survive every maintained nginx config."""
+    content = read_config(path)
+    forwarded_proto_map = re.search(
+        r"^\s*map\s+\$http_x_forwarded_proto\s+\$forwarded_proto\s*\{(?P<body>.*?)^\s*\}",
+        content,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert forwarded_proto_map, f"{path}: missing $forwarded_proto map"
+    map_body = forwarded_proto_map.group("body")
+    assert re.search(r"^\s*default\s+\$scheme\s*;\s*$", map_body, re.MULTILINE)
+    assert re.search(r'^\s*"~\*\^https"\s+https\s*;\s*$', map_body, re.MULTILINE)
+
+    locations = _gateway_locations(content)
+    assert len(locations) >= 10, f"{path}: found only {len(locations)} gateway locations; did the parser break?"
+    missing = [selector for selector, block in locations if not re.search(r"^\s*proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto\s*;", block, re.MULTILINE)]
+    assert missing == [], f"{path}: gateway locations that fail to preserve the outer proxy scheme: {missing}"
+
+
 # --- test_compose_credentials_key ---
 
 EXPECTED_CREDENTIALS_KEY_ENTRY = "DEER_FLOW_CREDENTIALS_KEY=${DEER_FLOW_CREDENTIALS_KEY:-}"
@@ -488,6 +508,21 @@ def test_extensions_config_is_mounted_writable() -> None:
 def test_app_config_stays_read_only() -> None:
     mount = _gateway_volume_for(APP_CONFIG_TARGET)
     assert "ro" in _mount_options(mount), f"no API writes {APP_CONFIG_TARGET}; it must stay read-only: {mount}"
+
+
+EXTENSIONS_OVERLAY_TARGET = "/var/lib/deer-flow/extensions"
+
+
+def test_runtime_extensions_live_on_their_own_named_volume() -> None:
+    compose = yaml.safe_load(PROD_COMPOSE.read_text(encoding="utf-8"))
+    mount = _gateway_volume_for(EXTENSIONS_OVERLAY_TARGET)
+    assert mount.split(":")[0] == "gateway-extensions", f"runtime extension installs must survive a container recreate: {mount}"
+    assert "ro" not in _mount_options(mount), f"the extension CLI writes {EXTENSIONS_OVERLAY_TARGET}: {mount}"
+    assert "gateway-extensions" in compose["volumes"], "the named volume must be declared so Compose creates it"
+
+    environment = compose["services"]["gateway"]["environment"]
+    entries = [entry for entry in environment if str(entry).startswith("DEER_FLOW_EXTENSIONS_DIR=")]
+    assert entries == [f"DEER_FLOW_EXTENSIONS_DIR={EXTENSIONS_OVERLAY_TARGET}"], f"the Gateway and the extension CLI must agree on the overlay directory: {entries}"
 
 
 # --- test_compose_nginx_image_pin ---

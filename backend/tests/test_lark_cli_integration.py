@@ -810,6 +810,88 @@ def test_status_runtime_mode_none_for_non_aio(monkeypatch, tmp_path) -> None:
     assert probed is True
 
 
+@pytest.mark.parametrize(
+    ("sandbox", "expected_mode"),
+    [
+        (SimpleNamespace(use="aio"), "gateway-download"),
+        (SimpleNamespace(use="local"), "none"),
+        (SimpleNamespace(use="e2b"), "none"),
+        (SimpleNamespace(use="aio_sandbox"), "none"),
+        (SimpleNamespace(use="my_AIO_SANDBOX_pkg:Foo"), "none"),
+    ],
+)
+def test_runtime_readiness_resolves_short_ids_and_fails_closed_for_unregistered_uses(monkeypatch, tmp_path, sandbox, expected_mode) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = sandbox
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    assert (mode, ready, probed) == (expected_mode, False, True)
+    assert detail
+
+
+def test_runtime_readiness_short_aio_id_with_provisioner_is_remote_probe(monkeypatch, tmp_path) -> None:
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002")
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda _config: {"lark_cli_init_image": False, "lark_cli_broker_image": True})
+    assert lark_cli._resolve_sandbox_runtime_readiness(config, probe=True) == ("broker", True, None, True)
+    assert lark_cli._resolve_sandbox_runtime_readiness(config, probe=False) == ("init-container", False, None, False)
+
+
+def test_whitespace_provisioner_url_is_remote_probe_and_readiness_fails_closed(monkeypatch, tmp_path) -> None:
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="aio", provisioner_url="   ")
+    urlopen = MagicMock(name="urlopen")
+    monkeypatch.setattr(lark_cli.urllib.request, "urlopen", urlopen)
+
+    assert lark_cli._resolve_sandbox_runtime_readiness(config, probe=False) == ("init-container", False, None, False)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    assert (mode, ready, probed) == ("init-container", False, True)
+    assert detail
+    urlopen.assert_not_called()
+
+
+def test_whitespace_provisioner_url_broker_raises_capability_unknown(monkeypatch) -> None:
+    _reset_broker_mode_cache()
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="   "))
+    urlopen = MagicMock(name="urlopen")
+    monkeypatch.setattr(lark_cli.urllib.request, "urlopen", urlopen)
+    try:
+        with pytest.raises(lark_cli.LarkBrokerCapabilityUnknownError):
+            lark_cli.sandbox_lark_broker_active(config)
+        urlopen.assert_not_called()
+    finally:
+        _reset_broker_mode_cache()
+
+
+def test_whitespace_provisioner_url_install_skips_gateway_sandbox_runtime(monkeypatch, tmp_path) -> None:
+    reset_skill_storage()
+    _patch_paths(monkeypatch, tmp_path / "home")
+    skills_root = tmp_path / "skills"
+    (skills_root / "public").mkdir(parents=True)
+    (skills_root / "custom").mkdir()
+    config = _config(skills_root)
+    config.sandbox = SimpleNamespace(use="aio", provisioner_url="   ")
+    archive = _make_lark_cli_source_zip(tmp_path)
+    provisioned_versions: list[str] = []
+    urlopen = MagicMock(name="urlopen")
+    monkeypatch.setattr(lark_cli.urllib.request, "urlopen", urlopen)
+
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/usr/bin/lark-cli", version="v1.0.65"))
+    monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda _user_id, **_kwargs: lark_cli.LarkAuthProbe(status="not_configured", message="not configured"))
+    monkeypatch.setattr(
+        lark_cli,
+        "_ensure_managed_sandbox_lark_cli",
+        lambda version, update: provisioned_versions.append(version) or lark_cli.lark_cli_managed_sandbox_dir(),
+    )
+
+    result = lark_cli.install_lark_integration("alice", config, source_archive=archive)
+
+    assert result.success is True
+    assert provisioned_versions == []
+    urlopen.assert_not_called()
+    reset_skill_storage()
+
+
 def test_status_runtime_mode_gateway_download_ready(monkeypatch, tmp_path) -> None:
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
@@ -1105,7 +1187,7 @@ def test_broker_capability_cache_is_scoped_to_provisioner(monkeypatch, tmp_path)
 
 @pytest.mark.parametrize("confirmed", [False, True])
 def test_broker_capability_refreshes_a_conflicting_observation(monkeypatch, confirmed):
-    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002"))
     monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
     probe = MagicMock(side_effect=[{"lark_cli_broker_image": confirmed}, {"lark_cli_broker_image": not confirmed}])
     monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe)
@@ -1116,7 +1198,7 @@ def test_broker_capability_refreshes_a_conflicting_observation(monkeypatch, conf
 
 
 def test_failed_broker_refresh_backs_off_without_extending_confirmation(monkeypatch):
-    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002"))
     monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
@@ -1134,7 +1216,7 @@ def test_failed_broker_refresh_backs_off_without_extending_confirmation(monkeypa
 
 
 def test_failed_conflicting_probe_cannot_reuse_a_cached_negative(monkeypatch):
-    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002"))
     monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
@@ -1153,7 +1235,7 @@ def test_failed_conflicting_probe_cannot_reuse_a_cached_negative(monkeypatch):
 
 @pytest.mark.parametrize("previous_broker", [None, True])
 def test_concurrent_failed_broker_probes_share_one_observation(monkeypatch, previous_broker):
-    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002"))
     monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
@@ -1206,8 +1288,8 @@ def test_concurrent_failed_broker_probes_share_one_observation(monkeypatch, prev
 
 
 def test_slow_broker_probe_does_not_block_another_endpoint_cache(monkeypatch):
-    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://slow-provisioner:8002"))
-    other = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://other-provisioner:8002"))
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="http://slow-provisioner:8002"))
+    other = SimpleNamespace(sandbox=SimpleNamespace(use="aio", provisioner_url="http://other-provisioner:8002"))
     monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))

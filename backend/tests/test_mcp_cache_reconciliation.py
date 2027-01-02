@@ -206,7 +206,7 @@ def _record_sessions(monkeypatch, log: dict) -> None:
         log["cms"].setdefault(key, []).append(cm)
         return cm
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", _create)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", _create)
 
 
 def _install_discovery(

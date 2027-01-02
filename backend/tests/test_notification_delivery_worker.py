@@ -558,23 +558,45 @@ async def test_run_once_marks_failed_when_send_raises():
 
 
 @pytest.mark.asyncio
-async def test_stop_cancels_when_poller_exceeds_timeout():
-    repo = FakeDeliveryRepo([])
-    worker = NotificationDeliveryWorker(
-        delivery_repo=repo,
-        resolve_channel=lambda _provider: None,
-        poll_interval_seconds=60,
-        stop_timeout_seconds=0.05,
-    )
+@pytest.mark.parametrize("cancel_caller", ["never", "before", "during"])
+async def test_stop_cancels_inflight_poll_and_preserves_caller_cancellation(cancel_caller):
+    entered = asyncio.Event()
 
-    async def _hang_forever():
-        await asyncio.Event().wait()
+    class Repo(FakeDeliveryRepo):
+        async def claim_due_deliveries(self, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
 
-    worker._stop.clear()
-    worker._task = asyncio.create_task(_hang_forever())
+    worker = NotificationDeliveryWorker(delivery_repo=Repo(), resolve_channel=lambda _: None, stop_timeout_seconds=5 if cancel_caller == "during" else 0.05)
+    await worker.start()
+    poller = worker._task
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        if cancel_caller == "before":
+            cleaned_up = asyncio.Event()
 
-    await worker.stop()
+            async def owner():
+                try:
+                    asyncio.current_task().cancel("shutdown")
+                    await asyncio.Event().wait()
+                finally:
+                    await worker.stop()
+                    cleaned_up.set()
 
+            with pytest.raises(asyncio.CancelledError, match="shutdown"):
+                await asyncio.create_task(owner())
+            assert cleaned_up.is_set()
+        elif cancel_caller == "during":
+            stopping = asyncio.create_task(worker.stop())
+            await asyncio.wait_for(worker._stop.wait(), timeout=5)
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+        else:
+            await worker.stop()
+        assert poller.cancelled()
+    finally:
+        await worker.stop()
     assert worker._task is None
 
 
@@ -641,6 +663,92 @@ async def test_run_once_isolates_crashes_so_rest_of_batch_still_delivers():
     # sacrificed with it.
     assert repo.sent == ["delivery-2"]
     assert repo.failed == []
+
+
+async def _handle_earlier_cancellation():
+    # Model a dependency that handled a cancellation without clearing its count.
+    task = asyncio.current_task()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.Event().wait()
+    assert task.cancelling() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_failure", ["previous_poll", "same_poll_recovery"])
+async def test_cancelled_claim_dependency_retries_on_the_next_poll(earlier_failure):
+    polled_again = asyncio.Event()
+    cancel_on_claim = 1 if earlier_failure == "same_poll_recovery" else 2
+
+    class Repo(FakeDeliveryRepo):
+        async def reset_stale_sending_rows(self, **kwargs):
+            if earlier_failure == "same_poll_recovery" and not self.claims:
+                await _handle_earlier_cancellation()
+                raise RuntimeError("stale recovery failed")
+            return await super().reset_stale_sending_rows(**kwargs)
+
+        async def claim_due_deliveries(self, **kwargs):
+            rows = await super().claim_due_deliveries(**kwargs)
+            if len(self.claims) < cancel_on_claim:
+                await _handle_earlier_cancellation()
+                return rows
+            if len(self.claims) == cancel_on_claim:
+                query = asyncio.create_task(asyncio.Event().wait())
+                query.cancel()
+                await query
+            polled_again.set()
+            return rows
+
+    worker = NotificationDeliveryWorker(delivery_repo=Repo(), resolve_channel=lambda _: None, poll_interval_seconds=0)
+    await worker.start()
+    try:
+        await asyncio.wait_for(polled_again.wait(), timeout=5)
+        assert not worker._task.done()
+        assert worker._task.cancelling() == (0 if earlier_failure == "same_poll_recovery" else 1)
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_delivery_task_starts_releases_the_whole_batch():
+    released = []
+
+    class Repo(FakeDeliveryRepo):
+        async def claim_due_deliveries(self, **kwargs):
+            rows = await super().claim_due_deliveries(**kwargs)
+            # Queue cancellation ahead of the first delivery task's initial step.
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            return rows
+
+        async def release_unstarted_deliveries(self, claims):
+            released.extend(claims)
+
+    repo = Repo([dict(_delivery_row(delivery_id=name), claim_token=name) for name in ("first", "second")])
+    channel = FakeChannel()
+    worker = _make_worker(repo, channel)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(worker.run_once(now=datetime.now(UTC)))
+    assert channel.sent == []
+    assert released == [("first", "first"), ("second", "second")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_cancelled_poller_does_not_block_restart_or_cancel_stop(restart):
+    worker = _make_worker(FakeDeliveryRepo(), FakeChannel())
+    await worker.start()
+    poller = worker._task
+    poller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await poller
+    try:
+        if restart:
+            await worker.start()
+            assert worker._task is not poller
+            assert not worker._task.done()
+    finally:
+        await worker.stop()
+    assert worker._task is None
 
 
 @pytest.mark.asyncio
@@ -912,6 +1020,27 @@ def _wecom_channel(ws_client=None):
     channel._running = True
     channel._ws_transport_up = ws_client is not None
     return channel
+
+
+@pytest.mark.asyncio
+async def test_cancelled_ack_after_handled_cancellation_does_not_skip_next_delivery():
+    class Transport(FakeWsClient):
+        async def send_message(self, chatid, body):
+            if chatid == "first":
+                await _handle_earlier_cancellation()
+            elif chatid == "second":
+                ack = asyncio.get_running_loop().create_future()
+                ack.cancel()
+                await ack
+            return await super().send_message(chatid, body)
+
+    repo = FakeDeliveryRepo([_delivery_row(delivery_id=name, target=name) for name in ("first", "second", "third")])
+    worker = _make_worker(repo, _wecom_channel(Transport()))
+    # Keep the handled cancellation on the worker task, separate from the test.
+    await asyncio.create_task(worker.run_once(now=datetime.now(UTC)))
+
+    assert repo.sent == ["first", "third"]
+    assert repo.failed == []
 
 
 @pytest.mark.asyncio

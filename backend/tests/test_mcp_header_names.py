@@ -269,7 +269,7 @@ async def test_durable_task_call_sends_one_authorization_header():
         oauth_token_manager=SimpleNamespace(has_oauth_servers=lambda: False, get_authorization_header=AsyncMock(return_value="Bearer oauth-token")),
     )
 
-    with patch("langchain_mcp_adapters.sessions.create_session", _SessionContext):
+    with patch("deerflow.mcp.session.create_session", _SessionContext):
         await caller.call_tool(
             server_name="reports",
             tool_name="status",

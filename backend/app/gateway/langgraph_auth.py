@@ -24,6 +24,7 @@ from app.gateway.auth.errors import TokenError
 from app.gateway.auth.jwt import decode_token
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, is_auth_disabled
 from app.gateway.deps import get_local_provider
+from app.gateway.langgraph_imports import studio_imports
 from app.gateway.utils import constant_time_equals
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
@@ -88,8 +89,9 @@ def _scrub_run_incarnation(value: dict) -> None:
 
 
 async def _read_standalone_thread(thread_id, ctx) -> dict | None:
-    from langgraph_runtime.database import connect
-    from langgraph_runtime.ops import Threads
+    with studio_imports():
+        from langgraph_runtime.database import connect
+        from langgraph_runtime.ops import Threads
 
     try:
         async with connect() as conn:
@@ -127,9 +129,10 @@ async def _ensure_standalone_thread_incarnation(
             raise RuntimeError("Standalone LangGraph thread has an invalid incarnation")
         return stored
 
-    from langgraph_api.utils import AuthContext as RuntimeAuthContext
-    from langgraph_runtime.database import connect
-    from langgraph_runtime.ops import Assistants, Threads
+    with studio_imports():
+        from langgraph_api.utils import AuthContext as RuntimeAuthContext
+        from langgraph_runtime.database import connect
+        from langgraph_runtime.ops import Assistants, Threads
 
     token = _allow_thread_incarnation_write.set(True)
     try:

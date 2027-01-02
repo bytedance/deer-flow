@@ -7,6 +7,7 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { AuthQueryScopeContext } from "@/core/auth/query-scope";
+import type { listWorkerTaskInputs } from "@/core/coordination/api";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   changeRunInput,
@@ -23,12 +24,14 @@ export function ThreadRunInputs({
   canCreate,
   canCancel,
   inputs,
+  taskInputs = [],
 }: {
   threadId?: string;
   isRunning: boolean;
   canCreate: boolean;
   canCancel: boolean;
   inputs: RunInput[];
+  taskInputs?: Awaited<ReturnType<typeof listWorkerTaskInputs>>;
 }) {
   const account = useContext(AuthQueryScopeContext);
   const { t } = useI18n();
@@ -39,9 +42,18 @@ export function ThreadRunInputs({
     setBusy(null);
     return () => action.current?.abort();
   }, [account, threadId]);
-  const items = inputs.filter(
-    (x) => x.status !== "applied" && x.status !== "cancelled",
-  );
+  // Task receipts have no run-scoped retry or cancel operation.
+  const items = [
+    ...inputs.filter((x) => x.status !== "applied" && x.status !== "cancelled"),
+    ...taskInputs.map((row) => ({
+      id: `task-${row.sequence}`,
+      target_run_id: undefined,
+      files: undefined,
+      text: row.content,
+      mode: "queue",
+      status: row.status === "pending" ? "pending" : "not_applied",
+    })),
+  ];
   async function change(input: RunInput, operation: "cancel" | "retry") {
     if (!threadId || busy) return;
     const controller = new AbortController();
@@ -107,7 +119,7 @@ export function ThreadRunInputs({
               </ul>
             )}
           </div>
-          {!isRunning && canCreate && (
+          {input.target_run_id !== undefined && !isRunning && canCreate && (
             <Button
               size="icon-sm"
               variant="ghost"
@@ -119,7 +131,8 @@ export function ThreadRunInputs({
               <RotateCcw className="size-3.5" />
             </Button>
           )}
-          {canCancel &&
+          {input.target_run_id !== undefined &&
+            canCancel &&
             input.status !== "dispatching" &&
             input.status !== "applying" && (
               <Button

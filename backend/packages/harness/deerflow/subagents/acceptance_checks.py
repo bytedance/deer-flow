@@ -84,7 +84,7 @@ from typing import Any, Literal, TypedDict
 from markdown_it import MarkdownIt
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
-from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, normalize_acceptance_criteria
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS, normalize_acceptance_criteria
 
 CHECK_SOURCE = "acceptance_checklist"
 CHECK_REQUIREMENT = "delegation_acceptance_criteria"
@@ -2462,6 +2462,31 @@ def validate_acceptance_verdict(value: object) -> AcceptanceVerdict | None:
     )
 
 
+def _acceptance_marker(leaf: AcceptanceLeaf) -> str:
+    if not leaf["checked"]:
+        return "UNVERIFIED"
+    return "holds" if leaf["holds"] else "does not hold"
+
+
+def visible_acceptance_sections(text: str, value: object) -> tuple[str, str, str] | None:
+    """Split a visible task report from its checklist and offer a shorter version in the same order."""
+    verdict = validate_acceptance_verdict(value)
+    if not verdict or verdict["source"] != CHECK_SOURCE or verdict["requirement"] != CHECK_REQUIREMENT:
+        return None
+    leaves = verdict["leaves"]
+    if not leaves or any(len(leaf["criterion"]) > MAX_CRITERION_CHARS or len(leaf["detail"]) > _DETAIL_MAX_CHARS for leaf in leaves):
+        return None
+
+    # Persisted metadata can outlive redaction or replacement of the visible result.
+    # Use it to recognize the exact suffix, never to recover missing text.
+    report, separator, checklist = text.rpartition("\n\n")
+    if not separator or checklist != render_acceptance_section(verdict):
+        return None
+    outcomes = ", ".join(_acceptance_marker(leaf) for leaf in leaves)
+    compact = f"Task checks in checklist order ({_LIMITATION}): {outcomes}"
+    return report, checklist, compact
+
+
 def render_acceptance_section(verdict: AcceptanceVerdict) -> str:
     """Render the per-criterion checklist section for the result text.
 
@@ -2473,12 +2498,7 @@ def render_acceptance_section(verdict: AcceptanceVerdict) -> str:
     """
     lines = [f"Acceptance checklist (deterministic checks; {_LIMITATION}):"]
     for leaf in verdict["leaves"]:
-        if not leaf["checked"]:
-            marker = "UNVERIFIED"
-        elif leaf["holds"]:
-            marker = "holds"
-        else:
-            marker = "does not hold"
+        marker = _acceptance_marker(leaf)
         lines.append(f"- [{marker}] {' '.join(leaf['criterion'].split())} — {leaf['detail']}")
     return "\n".join(lines)
 

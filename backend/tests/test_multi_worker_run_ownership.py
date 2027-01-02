@@ -25,6 +25,7 @@ from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, RunManager, RunStatus, ThreadOperationKind
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, _generate_worker_id
+from deerflow.runtime.runs.store.base import RunStore
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.runs.worker import RunContext, run_agent
 
@@ -1971,6 +1972,41 @@ async def test_cancel_takeover_from_crashed_worker():
     row = await store.get("run-expired")
     assert row is not None
     assert row["status"] == "error"
+
+
+@pytest.mark.anyio
+async def test_cancel_legacy_store_can_only_take_over_an_expired_run(monkeypatch):
+    monkeypatch.setattr(MemoryRunStore, "request_cancel", RunStore.request_cancel)
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True))
+    now = datetime.now(UTC)
+    for seconds, outcome in [(60, CancelOutcome.lease_valid_elsewhere), (-60, CancelOutcome.taken_over)]:
+        await store.put("legacy", thread_id="t1", status="running", created_at=now.isoformat(), owner_worker_id="peer", lease_expires_at=(now + timedelta(seconds=seconds)).isoformat())
+        assert await manager.cancel("legacy") == outcome
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("race", ["claim_failed", "read_failed", "owner_interrupted"])
+async def test_durable_cancel_survives_takeover_race(race):
+    store = MemoryRunStore()
+    manager = _make_manager(store=store, run_ownership_config=_lease_config(heartbeat_enabled=True))
+    await store.put("expired", thread_id="t1", status="running", created_at=datetime.now(UTC).isoformat(), owner_worker_id="peer")
+
+    async def lose_takeover(run_id, **kwargs):
+        if race == "claim_failed":
+            raise RuntimeError("Takeover unavailable")
+        if race == "read_failed":
+            store.get = AsyncMock(side_effect=RuntimeError("Read unavailable"))
+        else:
+            await store.update_status(run_id, "interrupted")
+        return False
+
+    store.claim_for_takeover = AsyncMock(side_effect=lose_takeover)
+    assert await manager.cancel("expired") == CancelOutcome.requested
+    store.claim_for_takeover.assert_awaited()
+    if race == "read_failed":
+        store.get.assert_awaited()
+    assert (await MemoryRunStore.get(store, "expired"))["cancel_action"] == "interrupt"
 
 
 @pytest.mark.anyio

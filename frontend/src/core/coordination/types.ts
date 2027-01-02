@@ -12,6 +12,7 @@ export type TaskRecord = {
   parent_run_id: string | null;
   title: string | null;
   objective: string;
+  latest_input_seq?: number;
   status: TaskStatus;
   revision: number;
   updated_at: string;

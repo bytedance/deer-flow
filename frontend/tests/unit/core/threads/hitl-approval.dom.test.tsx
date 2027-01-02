@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { invalidateWorkerThreadQueries } from "@/core/coordination/hooks";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -276,6 +277,80 @@ test("resume keeps paused send context, clears stale pending state, and never su
     ).toBe(false);
   });
   expect(mocks.submit).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  // The composer locks its mode menu while an approval is pending, so the user
+  // cannot replace a stored mode that the policy dropped before answering.
+  {
+    stored: "full" as const,
+    policy: {
+      enabled: true,
+      default_mode: "ask",
+      allowed_modes: ["ask", "auto"],
+    },
+  },
+  // Losing Ask here would let the Gateway apply the more permissive default.
+  {
+    stored: "ask" as const,
+    policy: {
+      enabled: false,
+      default_mode: "full",
+      allowed_modes: ["ask", "full"],
+    },
+  },
+])("resume and regenerate send Ask for a stored $stored mode", async (row) => {
+  const baseFetch = globalThis.fetch;
+  rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+    if (String(input).endsWith("/runs/regenerate/prepare"))
+      return Response.json({ input: null, checkpoint: null, metadata: {} });
+    if (!String(input).endsWith("/api/features"))
+      return baseFetch(input as RequestInfo, init);
+    return Response.json({ tool_approval: row.policy });
+  });
+  const { useThreadStream } = await import("@/core/threads/hooks");
+  const { useToolApprovalFeature } =
+    await import("@/core/threads/tool-approvals");
+  const context = {
+    ...DEFAULT_LOCAL_SETTINGS.context,
+    tool_approval_mode: row.stored,
+  };
+  const rendered = renderHook(
+    () => ({
+      policy: useToolApprovalFeature().data,
+      thread: useThreadStream({ context, threadId: "thread-1" }),
+    }),
+    {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(
+          AuthQueryScopeContext.Provider,
+          { value: "user-1" },
+          wrapper({ children }),
+        ),
+    },
+  );
+  // Until the policy arrives, the stored mode is sent unchanged.
+  await waitFor(() =>
+    expect(rendered.result.current.policy).toEqual(row.policy),
+  );
+
+  await act(async () => {
+    await rendered.result.current.thread.submitHitlApproval(
+      "thread-1",
+      request,
+      createHitlApprovalResponses(request, { "call-1": "reject" })!,
+    );
+  });
+  await act(async () => {
+    await rendered.result.current.thread.regenerateMessage("thread-1", "ai-1");
+  });
+  expect(
+    mocks.submit.mock.calls.map(
+      ([, options]) =>
+        (options?.context as { tool_approval_mode?: string })
+          .tool_approval_mode,
+    ),
+  ).toEqual(["ask", "ask"]);
 });
 
 test("queued resume stays pending until accepted and guards duplicate submits", async () => {

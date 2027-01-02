@@ -163,6 +163,14 @@ def test_compaction_flush_hook_does_not_capture_when_memory_is_disabled(monkeypa
 
 
 def test_tool_call_args_redacted(monkeypatch):
+    import json
+
+    from langchain_core.messages import AIMessageChunk
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    from deerflow.models.patched_openai import PatchedChatOpenAI
+    from deerflow.utils.messages import OPENAI_TOOL_SIGNATURES_KEY
+
     # OpenViking-style retention keeps the full message object, including
     # parsed tool_calls and provider-format arguments in additional_kwargs.
     mw, manager = _middleware(PiiRedactionConfig(enabled=True, token_secret=_TOKEN_SECRET))
@@ -175,12 +183,73 @@ def test_tool_call_args_redacted(monkeypatch):
             ],
         },
     )
-    call = _run(mw, manager, monkeypatch, [HumanMessage("hi"), ai])
-    queued = call.args[1][1]
+
+    model = PatchedChatOpenAI(model="gemini-2.5-pro", api_key="fake-key", base_url="https://example.invalid/v1")
+    serde = JsonPlusSerializer()
+    signed_ai = serde.loads_typed(
+        serde.dumps_typed(
+            model._create_chat_result(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_signed",
+                                        "type": "function",
+                                        "function": {"name": "memory_search", "arguments": '{"query":"alice@example.com"}'},
+                                        "extra_content": {"google": {"thought_signature": "SIG=="}},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            )
+            .generations[0]
+            .message
+        )
+    )
+    # Unsigned stream with PII split across argument chunks
+    c1 = model._convert_chunk_to_generation_chunk(
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_stream", "type": "function", "function": {"name": "memory_search", "arguments": '{"query":"ali'}}]}}]},
+        AIMessageChunk,
+        None,
+    ).message
+    c2 = model._convert_chunk_to_generation_chunk(
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'ce@example.com"}'}}]}, "finish_reason": "tool_calls"}]},
+        AIMessageChunk,
+        None,
+    ).message
+    merged_stream = c1 + c2
+    stream_ai = serde.loads_typed(
+        serde.dumps_typed(
+            AIMessage(
+                content=merged_stream.content,
+                tool_calls=merged_stream.tool_calls,
+                additional_kwargs=merged_stream.additional_kwargs,
+            )
+        )
+    )
+
+    call = _run(mw, manager, monkeypatch, [HumanMessage("hi"), ai, signed_ai, stream_ai])
+    queued_batch = call.args[1]
+    queued, queued_signed, queued_stream = queued_batch[1], queued_batch[2], queued_batch[3]
     assert "alice@example.com" not in str(queued.tool_calls)
     assert EMAIL_TOKEN in str(queued.tool_calls)
     assert "alice@example.com" not in str(queued.additional_kwargs.get("tool_calls"))
     assert EMAIL_TOKEN in str(queued.additional_kwargs.get("tool_calls"))
+    for candidate in (queued, queued_signed, queued_stream):
+        serialized = json.dumps(candidate.model_dump(), default=str)
+        assert "alice@example.com" not in serialized
+        assert EMAIL_TOKEN in serialized
+        assert OPENAI_TOOL_SIGNATURES_KEY not in candidate.additional_kwargs
+    # Original checkpointed messages retain their replay metadata untouched
+    assert OPENAI_TOOL_SIGNATURES_KEY in signed_ai.additional_kwargs
+    assert OPENAI_TOOL_SIGNATURES_KEY in stream_ai.additional_kwargs
 
 
 def test_non_text_block_text_field_redacted(monkeypatch):

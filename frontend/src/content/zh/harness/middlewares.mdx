@@ -193,12 +193,16 @@ summarization:
 
   # 触发条件——满足任意一个条件时运行摘要
   trigger:
-    - type: tokens # 当上下文超过 N 个 token 时触发
-      value: 32000
+    - type: fraction # 当上下文达到运行模型 context_window 的 X% 时触发
+      value: 0.8 # 模型未声明 context_window 时，改用 32000 个 token
+    # - type: tokens  # 当上下文超过 N 个 token 时触发
+    #   value: 32000
     # - type: messages  # 当消息数超过 N 时触发
     #   value: 50
-    # - type: fraction  # 当上下文达到模型最大输入的 X% 时触发
-    #   value: 0.8
+
+  # fraction 触发条件的 token 上限。设置上限后，计算比例时还会先扣除为回答预留的 token
+  # （null = 不限制，只按整个窗口计算）
+  max_trigger_tokens: 160000
 
   # 摘要后保留多少最近历史
   keep:

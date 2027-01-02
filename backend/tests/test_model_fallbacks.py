@@ -185,6 +185,14 @@ def test_entries_carry_their_budget_and_a_redacted_policy(built_models: list[tup
     assert "sk-secret-value" not in repr(fallback.policy)
 
 
+def test_output_cap_is_the_one_that_the_built_backup_asks_for() -> None:
+    backup = ModelConfig(name="backup-a", use="langchain_openai:ChatOpenAI", model="gpt-mini", max_tokens="2048", api_key="offline-placeholder")
+
+    (fallback,) = resolve_model_fallbacks("primary", app_config=_app_config(_model("primary", fallbacks=["backup-a"]), backup))
+
+    assert fallback.output_cap == 2048
+
+
 def test_policy_hash_follows_a_backup_setting_change(built_models: list[tuple[str, dict[str, Any]]]) -> None:
     def settings_hash(temperature: float) -> str:
         config = _app_config(

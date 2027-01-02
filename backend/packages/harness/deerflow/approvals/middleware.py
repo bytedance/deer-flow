@@ -4,26 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp
 from langgraph.func import task
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, EDIT_DETAIL_BYTES
 from deerflow.approvals.policy import action_fingerprint, canonical_json, digest, effective_outcome, is_routine_tool, permits_thread_grant, resolve_mode, tool_descriptor
 from deerflow.approvals.reviewer import REVIEW_POLICY_VERSION, review_operation
+from deerflow.approvals.runtime import InvalidApprovalArguments
+from deerflow.approvals.store import ApprovalIdentityMismatch
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.utils.messages import get_original_user_content_text
 
+logger = logging.getLogger(__name__)
 APPROVAL_RUNTIME_KEY = "__tool_approval_runtime"
 
 
@@ -63,6 +68,60 @@ def denial(request, reason: str, *, execution_uncertain: bool = False, feedback:
         status="error",
         additional_kwargs=additional_kwargs,
     )
+
+
+def _changed_fields(before, after, path=()):
+    for key in sorted(before.keys() | after.keys()):
+        field = (*path, key)
+        if key not in after:
+            yield {"path": list(field), "removed": True}
+        elif isinstance(before.get(key), dict) and isinstance(after[key], dict):
+            yield from _changed_fields(before[key], after[key], field)
+        elif key not in before or canonical_json(before[key]) != canonical_json(after[key]):
+            yield {"path": list(field), "value": after[key]}
+
+
+def _approval_edit(before, after, *, redact):
+    """Keep complete values when possible, otherwise identify only the changed field."""
+    if canonical_json(before) == canonical_json(after):
+        return None
+    changes = []
+    edit = {"changes": changes, "omitted": redact}
+    if not redact:
+        remaining = EDIT_DETAIL_BYTES - 2  # Array brackets.
+        for item in _changed_fields(before, after):
+            for candidate in (item, {"path": item["path"], "omitted": True}):
+                size = len(canonical_json(candidate).encode("utf-8", "surrogatepass")) + bool(changes)
+                if size <= remaining:
+                    changes.append(candidate)
+                    remaining -= size
+                    break
+            else:
+                edit["omitted"] = True
+    return edit
+
+
+def _record_edit(result, call_id, edit):
+    messages = result.update.get("messages", []) if isinstance(result, Command) and isinstance(result.update, dict) else result
+    matched = False
+    for message in messages if isinstance(messages, (list, tuple)) else (messages,):
+        if isinstance(message, ToolMessage) and message.tool_call_id == call_id:
+            metadata = message.additional_kwargs
+        elif isinstance(message, dict) and message.get("role", message.get("type")) == "tool" and message.get("tool_call_id") == call_id:
+            message.pop(APPROVED_ARGS_KEY, None)
+            if not edit and APPROVED_ARGS_KEY not in (message.get("additional_kwargs") or {}):
+                continue
+            metadata = message["additional_kwargs"] = dict(message.get("additional_kwargs") or {})
+        else:
+            continue
+        matched = True
+        if edit:
+            metadata[APPROVED_ARGS_KEY] = edit
+        else:
+            metadata.pop(APPROVED_ARGS_KEY, None)
+    if edit and not matched:
+        logger.warning("No matching tool result for approval edit (%s)", type(result).__name__)
+    return result
 
 
 def _discard_tool_calls(last: AIMessage, note: str):
@@ -217,6 +276,14 @@ class ToolApprovalMiddleware(AgentMiddleware):
         }
 
     def _validate_response(self, plan, response):
+        """The decision a response carries for this call, and its arguments.
+
+        Only the identity of the answer is checked here: that the response
+        answers this request and this tool call, and that the option is one
+        the call can honour. The arguments are validated separately, once the
+        answer that is in effect is known, because a winning edit may supply
+        arguments that the proposal did not have.
+        """
         responses = response.get("responses") if isinstance(response, Mapping) else None
         if not isinstance(responses, list):
             raise ValueError("Invalid approval response.")
@@ -229,19 +296,20 @@ class ToolApprovalMiddleware(AgentMiddleware):
             raise ValueError("Unsupported approval decision.")
         if decision == "approve_thread" and not plan["grant_allowed"]:
             raise ValueError("This tool does not support a persistent thread grant.")
-        args = response.get("args") if decision == "edit" else plan["args"]
-        if not isinstance(args, dict):
-            raise ValueError("Edited arguments must be a JSON object.")
-        if len(canonical_json(args).encode()) > self.policy.max_payload_bytes:
-            raise ValueError("Edited arguments exceed the approval size limit.")
+        return decision, response
+
+    def _arguments_valid(self, plan, args):
+        """Apply the same checks to supplied and recorded arguments."""
+        if not isinstance(args, dict) or len(canonical_json(args).encode()) > self.policy.max_payload_bytes:
+            return False
         schema = plan["descriptor"]["schema"]
-        Draft202012Validator(schema).validate(args)
-        # Injected runtime fields are never editable, even when the provider's
-        # public JSON schema permits additional properties.
+        try:
+            Draft202012Validator(schema).validate(args)
+        except ValidationError:
+            return False
         properties = schema.get("properties")
-        if isinstance(properties, dict) and set(args) - set(properties):
-            raise ValueError("Edited arguments contain unknown or injected fields.")
-        return decision, args
+        # Even a schema that allows additional properties cannot expose injected fields.
+        return not isinstance(properties, dict) or set(args) <= properties.keys()
 
     async def _decide(self, request, plan):
         context = _context(request)
@@ -259,7 +327,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         if plan["outcome"] == "allow":
             if bridge is not None:
                 await bridge.record_decision(plan, "allow")
-            return request
+            return request, None
         payload = self._payload(plan, context)
         if len(canonical_json(payload).encode()) > self.policy.max_payload_bytes:
             return denial(request, "The complete approval card exceeds the size limit.")
@@ -275,18 +343,36 @@ class ToolApprovalMiddleware(AgentMiddleware):
         else:
             return denial(request, "This runtime does not support approval resume.")
         try:
-            decision, args = self._validate_response(plan, response)
+            decision, answer = self._validate_response(plan, response)
         except Exception:
             return denial(request, "Invalid, stale, or schema-incompatible approval response.")
+        args = answer.get("args") if decision == "edit" else plan["args"]
         prior_authorization = False
+        feedback = answer.get("value", "") if decision == "reject" else ""
         if bridge is not None:
-            prior_authorization = await bridge.record_decision(plan, decision, arguments=args)
+            try:
+                recorded = await bridge.record_decision(plan, decision, arguments=args, validate_arguments=self._arguments_valid)
+            except ApprovalIdentityMismatch:
+                return denial(request, "The recorded approval answer does not match this call.")
+            except InvalidApprovalArguments:
+                return denial(request, "The approval arguments do not match the tool schema.")
+            prior_authorization = recorded.prior_authorization
+            decision = recorded.decision
+            if not recorded.dispatch and decision in ("approve", "approve_thread", "edit", "allow"):
+                return denial(request, "This operation was already approved and may already have run. Check for side effects before retrying.", execution_uncertain=True)
+            args = recorded.arguments if decision == "edit" else plan["args"]
+            if recorded.feedback is not None:
+                feedback = recorded.feedback
         if decision == "reject":
-            reason = next((item.get("value", "") for item in response["responses"] if item.get("request_id") == plan["request_id"]), "")
-            return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(reason)[:2000])
+            return denial(request, "The user rejected this operation.", execution_uncertain=prior_authorization, feedback=str(feedback)[:2000])
+        if decision not in ("approve", "approve_thread", "edit"):
+            return denial(request, "The approval did not authorize this operation.", execution_uncertain=prior_authorization)
+        if bridge is None and not self._arguments_valid(plan, args):
+            return denial(request, "The approval arguments do not match the tool schema.")
         # The handler includes mandatory authorization and guardrail middleware;
         # it evaluates the edited arguments as well as the original ones.
-        return request.override(tool_call={**request.tool_call, "args": args})
+        edit = _approval_edit(plan["args"], args, redact=self.app_config.pii_redaction.enabled) if decision == "edit" else None
+        return request.override(tool_call={**request.tool_call, "args": args}), edit
 
     async def awrap_tool_call(self, request, handler):
         @task(name="prepare_tool_approval")
@@ -300,7 +386,10 @@ class ToolApprovalMiddleware(AgentMiddleware):
             raise
         except Exception:
             return denial(request, "The approval could not be processed.", execution_uncertain=True)
-        return decision if isinstance(decision, ToolMessage) else await handler(decision)
+        if isinstance(decision, ToolMessage):
+            return decision
+        approved, edit = decision
+        return _record_edit(await handler(approved), plan["tool_call_id"], edit)
 
     def wrap_tool_call(self, request, handler):
         @task(name="prepare_tool_approval")
@@ -314,4 +403,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
             raise
         except Exception:
             return denial(request, "The approval could not be processed.", execution_uncertain=True)
-        return decision if isinstance(decision, ToolMessage) else handler(decision)
+        if isinstance(decision, ToolMessage):
+            return decision
+        approved, edit = decision
+        return _record_edit(handler(approved), plan["tool_call_id"], edit)
