@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from fastapi import WebSocket
 
 from app.gateway.authz import resolve_route_permissions
-from app.gateway.csrf_middleware import _first_header_value, _normalize_origin, get_configured_cors_origins
+from app.gateway.csrf_middleware import is_allowed_browser_origin
 
 if TYPE_CHECKING:
     from types import SimpleNamespace
@@ -46,18 +46,7 @@ async def _authenticate_ws(websocket: WebSocket) -> User | SimpleNamespace | Non
 
 def _ws_origin_allowed(websocket: WebSocket) -> bool:
     """Check browser origins at upgrade time. Native clients may omit Origin."""
-    origin = websocket.headers.get("origin")
-    if not origin:
-        return True
-
-    normalized = _normalize_origin(origin)
-    if normalized is None:
-        return False
-    if normalized in get_configured_cors_origins():
-        return True
-
-    target_host = _first_header_value(websocket.headers.get("x-forwarded-host")) or websocket.headers.get("host")
-    return target_host is not None and normalized.split("://", 1)[-1] == target_host.strip().lower()
+    return is_allowed_browser_origin(websocket)
 
 
 async def authorize_owned_thread_stream(websocket: WebSocket, thread_id: str, *, required_permission: str) -> User | SimpleNamespace | None:
