@@ -1166,17 +1166,14 @@ class TestAdapterContracts:
         """``get``, ``put``, and ``merge``'s read-modify-write all hold ``_lock`` around ``_entries``."""
         cache = AnswerCache(size=2, ttl_seconds=60.0)
         q1, q2 = NoulAnswer(probability=0.9), NoulAnswer(probability=0.1)
-        entered, release = threading.Event(), threading.Event()
-        lock, unlocked_accesses, pause_on_get = cache._lock, 0, False
+        first_released, resume_first = threading.Event(), threading.Event()
+        lock, unlocked_accesses, pause_on_release, paused = cache._lock, 0, False, False
 
         class _ProbeEntries(OrderedDict):
             def get(self, key, default=None):
                 nonlocal unlocked_accesses
                 if not lock.locked():
                     unlocked_accesses += 1
-                if pause_on_get and not entered.is_set():
-                    entered.set()
-                    release.wait(timeout=1.0)
                 return super().get(key, default)
 
             def __setitem__(self, key, value) -> None:
@@ -1185,34 +1182,39 @@ class TestAdapterContracts:
                     unlocked_accesses += 1
                 super().__setitem__(key, value)
 
-        class _ReleaseOnWait:
+        class _PauseAfterFirstRelease:
             def __enter__(self) -> bool:
-                if pause_on_get and entered.is_set() and lock.locked():
-                    release.set()
                 return lock.acquire()
 
             def __exit__(self, *args) -> None:
+                nonlocal paused
                 lock.release()
-                if pause_on_get and entered.is_set():
-                    release.set()
+                if pause_on_release and not paused:
+                    paused = True
+                    first_released.set()
+                    assert resume_first.wait(timeout=5.0)
 
         cache._entries = _ProbeEntries()
-        cache._lock = _ReleaseOnWait()  # type: ignore[assignment]
+        cache._lock = _PauseAfterFirstRelease()  # type: ignore[assignment]
 
         cache.put("k0", CachedVerdict(answers={"a": q1}, models={"a": "m1"}))
         assert cache.get("k0") is not None and unlocked_accesses == 0
 
-        pause_on_get = True
+        pause_on_release = True
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
                 first = executor.submit(cache.merge, "k", answers={"a": q1}, model="m1")
-                assert entered.wait(timeout=5.0)
+                assert first_released.wait(timeout=5.0)
                 cache.merge("k", answers={"b": q2}, model="m2")
+                resume_first.set()
                 first.result(timeout=5.0)
             finally:
-                release.set()
+                resume_first.set()
 
-        assert unlocked_accesses == 0 and set(cache._entries["k"][0].answers) == {"a", "b"}
+        bucket = cache.get("k")
+        assert unlocked_accesses == 0 and bucket is not None
+        assert dict(bucket.answers) == {"a": q1, "b": q2}
+        assert dict(bucket.models) == {"a": "m1", "b": "m2"}
 
     def test_invalid_configuration_fails_at_construction(self):
         with pytest.raises(ValueError, match="skip_threshold"):
