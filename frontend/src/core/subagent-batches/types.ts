@@ -55,6 +55,8 @@ export type SubagentBatchItem = {
   dispatch_started_at?: string | null;
   model_name: string | null;
   result_preview: string | null;
+  acceptance_criteria?: string[] | null;
+  acceptance_verdict?: Record<string, unknown> | null;
   result_truncated: boolean;
   error: string | null;
   stop_reason: string | null;
@@ -104,6 +106,35 @@ export type SubagentBatchItemDetail = {
   completed_at: string | null;
   updated_at: string;
 };
+
+export function summarizeBatchChecks({
+  acceptance_criteria: criteria,
+  acceptance_verdict: verdict,
+}: Pick<SubagentBatchItem, "acceptance_criteria" | "acceptance_verdict">) {
+  if (criteria === null || (Array.isArray(criteria) && criteria.length === 0)) {
+    return verdict == null ? "none" : "unavailable";
+  }
+  if (
+    !Array.isArray(criteria) ||
+    criteria.some((c) => typeof c !== "string" || !c.trim())
+  ) {
+    return "unavailable";
+  }
+
+  // The checker emits one leaf per criterion in order. `unchecked` repeats
+  // inconclusive leaves; missing or mismatched evidence cannot prove a check.
+  const leaves = Array.isArray(verdict?.leaves) ? verdict.leaves : [];
+  if (leaves.length > criteria.length) return "unavailable";
+  let passed = 0;
+  let failed = 0;
+  for (const [index, criterion] of criteria.entries()) {
+    const leaf = leaves[index];
+    if (leaf?.criterion !== criterion || leaf.checked !== true) continue;
+    if (leaf.holds === true) passed++;
+    if (leaf.holds === false) failed++;
+  }
+  return { passed, failed, unverified: criteria.length - passed - failed };
+}
 
 export function isActiveSubagentBatch(batch: SubagentBatch): boolean {
   return (
