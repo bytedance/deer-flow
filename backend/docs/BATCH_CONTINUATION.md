@@ -4,6 +4,11 @@ Optional fields extend the existing SQL-backed batch service. Omitting them keep
 independent batch execution. Items remain read-only or idempotent under the existing
 retry/recovery policy.
 
+Manually retrying a failed item resets it to `pending` with `started_at` and
+`stop_reason` set to `null`, even while the batch is paused. When a worker
+claims a retry, including an automatic one, it records a new start time and
+clears the previous attempt's stop reason. Token usage accumulates across attempts.
+
 ## Conservative recovery (opt-in)
 
 Set `subagent_batches.recovery_policy: conservative` and restart the Gateway to

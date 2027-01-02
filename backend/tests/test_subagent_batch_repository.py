@@ -582,8 +582,8 @@ async def test_retry_item_keeps_paused_batch_paused_until_resume(tmp_path) -> No
         result=None,
         result_preview=None,
         result_truncated=False,
-        error="permanent",
-        stop_reason=None,
+        error="No usable partial result",
+        stop_reason="turn_capped",
         token_usage=None,
         model_name="model-a",
         completed_at=now,
@@ -598,6 +598,7 @@ async def test_retry_item_keeps_paused_batch_paused_until_resume(tmp_path) -> No
     assert retried["status"] == "pending"
     assert retried["attempt"] == 0
     assert retried["error"] is None
+    assert (retried["started_at"], retried["stop_reason"]) == (None, None)
     batch = await repo.get_batch("batch-1", user_id="user-1")
     assert batch is not None and batch["status"] == "paused"
     assert batch["counts"]["pending"] == 1
@@ -613,7 +614,8 @@ async def test_retry_item_keeps_paused_batch_paused_until_resume(tmp_path) -> No
     assert resumed is not None and resumed["status"] == "queued"
     claimed = await repo.claim_items(now=now + timedelta(seconds=3), lease_owner="worker-3", lease_seconds=60, limit=10)
     assert len(claimed) == 3
-    assert failed["id"] in {item["id"] for item in claimed}
+    reclaimed = next(item for item in claimed if item["id"] == failed["id"])
+    assert reclaimed["started_at"] == (now + timedelta(seconds=3)).isoformat()
 
 
 @pytest.mark.asyncio
