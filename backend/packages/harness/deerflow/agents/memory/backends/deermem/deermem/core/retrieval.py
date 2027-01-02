@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any
 
 from .paths import retrieval_index_directory
-from .relevance import cjk_token
+from .relevance import iter_fallback_tokens
+from .word_runs import is_cjk_char
 
 logger = logging.getLogger(__name__)
 
@@ -55,33 +56,20 @@ except ImportError:
     _jieba_available = False
 
 
-# Capturing group so ``re.split`` keeps the CJK runs it separates on.
-_CJK_RUN_RE = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff]+)")
-
-
 def _tokenize(text: str) -> list[str]:
-    """Tokenize text: jieba for Chinese, CJK bigrams otherwise.
+    """Tokenize text: jieba for Chinese, the shared fallback otherwise.
 
-    Without jieba, whitespace-delimited words are kept verbatim except for
-    their CJK runs, which are split into character bigrams with the same
-    ``relevance.cjk_token`` strategy the relevance ranker uses.  Indexing and
-    querying share this function, so unsegmented Chinese text stays matchable
-    in the default (dependency-free) install.
+    Without jieba, words are split by script the same way the relevance
+    ranker splits them: a word of any script stays whole, a change of script
+    ends a word, and CJK runs become character bigrams.  Indexing and querying
+    share this function, so unsegmented Chinese text and a Latin word next to
+    kana or Hangul stay matchable in the default (dependency-free) install.
     """
     if not text or not text.strip():
         return []
     if _jieba_available:
         return [t for t in jieba.cut(text) if t.strip()]
-    tokens: list[str] = []
-    for word in text.split():
-        for part in _CJK_RUN_RE.split(word):
-            if not part:
-                continue
-            if _CJK_RUN_RE.fullmatch(part):
-                tokens.extend(cjk_token(part))
-            else:
-                tokens.append(part)
-    return tokens
+    return list(iter_fallback_tokens(text))
 
 
 # ── FTS5 query preprocessing ──────────────────────────────────────────
@@ -114,9 +102,115 @@ def _quote_fallback_token(token: str) -> str:
     sequence for a literal quote.
     """
     escaped = token.replace(chr(34), chr(34) * 2)
-    if len(token) == 1 and _CJK_RUN_RE.fullmatch(token):
+    if len(token) == 1 and is_cjk_char(token):
         return f'"{escaped}"*'
     return f'"{escaped}"'
+
+
+_FTS5_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
+
+
+def _format_advanced_operand(tokens: list[str], *, prefix: bool) -> str:
+    """Render tokenized operand tokens as one FTS5 atom.
+
+    Tokens produced from a single operand were contiguous in the content, so a
+    multi-token operand becomes a phrase rather than independent terms; the
+    surrounding FTS5 operators and grouping stay intact.  A single CJK
+    character keeps the fallback query's prefix expansion because the index
+    stores Han runs as bigrams.
+    """
+    if len(tokens) == 1:
+        token = tokens[0].replace(chr(34), chr(34) * 2)
+        if prefix or (len(tokens[0]) == 1 and is_cjk_char(tokens[0])):
+            return f'"{token}"*'
+        return f'"{token}"'
+    phrase = " ".join(tokens).replace(chr(34), chr(34) * 2)
+    return f'"{phrase}"*' if prefix else f'"{phrase}"'
+
+
+def _advanced_operand_tokens(text: str) -> list[str]:
+    return [token for token in _tokenize(text) if any(char.isalnum() for char in token)]
+
+
+def _rewrite_advanced_query(query: str) -> str:
+    """Tokenize advanced-query operands the same way as the FTS5 index.
+
+    ``search`` used to pass advanced FTS5 syntax straight to MATCH.  Once the
+    fallback tokenizer splits mixed-script words, a raw operand such as
+    ``Python에서`` no longer equals any indexed token, so phrases, AND and NOT
+    silently stopped matching the facts they describe.  Rewrite only operand
+    text, preserving operators, column filters, parentheses, phrase quotes and
+    prefix ``*``, so each operand becomes the phrase the index actually stores.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(query)
+    while index < length:
+        char = query[index]
+        if char.isspace() or char in "()":
+            out.append(char)
+            index += 1
+            continue
+        if char == '"':
+            end = index + 1
+            content: list[str] = []
+            while end < length:
+                if query[end] == '"':
+                    if end + 1 < length and query[end + 1] == '"':
+                        content.append('"')
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                content.append(query[end])
+                end += 1
+            else:
+                # Unterminated phrase: leave it verbatim so MATCH reports the
+                # same syntax error and the tokenized fallback still runs.
+                out.append(query[index:])
+                break
+            prefix = end < length and query[end] == "*"
+            original = query[index : end + (1 if prefix else 0)]
+            tokens = _advanced_operand_tokens("".join(content))
+            out.append(_format_advanced_operand(tokens, prefix=prefix) if tokens else original)
+            index = end + (1 if prefix else 0)
+            continue
+        start = index
+        brace = False
+        while index < length:
+            current = query[index]
+            if current == "{" and index == start:
+                brace = True
+                index += 1
+                continue
+            if brace:
+                index += 1
+                if current == "}":
+                    brace = False
+                continue
+            if current.isspace() or current in '()"':
+                break
+            index += 1
+        term = query[start:index]
+        if term in _FTS5_OPERATORS:
+            out.append(term)
+            continue
+        # A trailing colon is a column prefix waiting for a phrase or group
+        # (``content:"..."`` / ``content:(...)``); leave it untouched.
+        if term.endswith(":"):
+            out.append(term)
+            continue
+        prefix = term.endswith("*")
+        base = term[:-1] if prefix else term
+        column, separator, body = base.rpartition(":")
+        if not separator or not column or not body:
+            column, separator, body = "", "", base
+        tokens = _advanced_operand_tokens(body)
+        if not tokens:
+            out.append(term)
+            continue
+        out.append(f"{column}{separator}{_format_advanced_operand(tokens, prefix=prefix)}")
+    return "".join(out)
 
 
 # SQLite reports a malformed FTS5 MATCH expression as ``OperationalError``
@@ -438,7 +532,7 @@ class FTS5Retrieval:
 
         # Determine query strategy
         if _is_advanced_query(query):
-            fts5_query = query
+            fts5_query = _rewrite_advanced_query(query)
             strategy = "advanced"
         else:
             fts5_query = _build_fallback_query(query)
