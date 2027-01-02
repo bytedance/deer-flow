@@ -82,7 +82,7 @@ test.each(["online", "visibilitychange"] as const)(
     await wake("visibilitychange");
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(auth.user).toBeNull();
-    expect(owner).toBeUndefined();
+    expect(owner).toBe("account-a");
     expect(push).not.toHaveBeenCalled();
 
     // Reconnect must not wait for the failed visibility check's throttle.
@@ -95,6 +95,24 @@ test.each(["online", "visibilitychange"] as const)(
     expect(push).not.toHaveBeenCalled();
   },
 );
+
+test("a failed refresh keeps the confirmed query scope until logout or an account switch", async () => {
+  const fetch = rs
+    .spyOn(globalThis, "fetch")
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockResolvedValue(new Response(null, { status: 204 }));
+  mount();
+  await wake("visibilitychange");
+  expect(auth.user).toBeNull();
+  expect(owner).toBe("account-a");
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  act(() => auth.applyUser({ ...user, id: "account-b" }));
+  expect(owner).toBe("account-b");
+
+  await act(async () => auth.logout());
+  expect(owner).toBeNull();
+});
 
 test("reconnect events do not overlap an in-flight unknown-auth check", async () => {
   let resolve!: (response: Response) => void;
@@ -231,7 +249,7 @@ test("a hidden-tab reconnect bypasses the failed visible-tab throttle", async ()
   mount();
   await wake("visibilitychange");
   expect(auth.user).toBeNull();
-  expect(owner).toBeUndefined();
+  expect(owner).toBe("account-a");
 
   visibility.mockReturnValue("hidden");
   rs.mocked(Date.now).mockReturnValue(100_001);

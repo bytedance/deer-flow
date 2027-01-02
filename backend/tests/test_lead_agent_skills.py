@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from deerflow.agents.lead_agent.prompt import get_skills_prompt_section
 from deerflow.config.agents_config import AgentConfig, AgentDefinition
+from deerflow.config.tool_artifact_config import ToolArtifactConfig
 from deerflow.skills.types import Skill
 
 
@@ -357,13 +358,15 @@ def test_make_lead_agent_all_legacy_skills_preserve_all_tools(monkeypatch):
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
     mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
+    mock_app_config.tool_artifacts = ToolArtifactConfig()
+    mock_app_config.pii_redaction = None
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     agent_kwargs = lead_agent_module.make_lead_agent({"configurable": {"agent_name": "test"}})
 
     # No skill is active yet, so the configured lead tools remain available.
     tool_names = [tool.name for tool in agent_kwargs["tools"]]
-    assert tool_names == ["bash", "read_file", "update_agent", "describe_skill"]
+    assert tool_names == ["bash", "read_file", "update_agent", "describe_skill", "list_tool_artifacts"]
 
 
 def test_make_lead_agent_passive_empty_skill_policy_preserves_mcp_and_other_tools_when_cache_is_cold(monkeypatch):

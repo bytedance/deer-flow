@@ -19,7 +19,8 @@ export type HumanInputFieldType =
   | "select"
   | "multi_select"
   | "checkbox"
-  | "date";
+  | "date"
+  | "file";
 
 export type HumanInputField = {
   name: string;
@@ -27,6 +28,7 @@ export type HumanInputField = {
   type: HumanInputFieldType;
   required: boolean;
   placeholder?: string;
+  accept?: string[];
   options?: HumanInputOption[];
 };
 
@@ -64,6 +66,7 @@ export type HumanInputResponse =
       request_id: string;
       response_kind: "text";
       value: string;
+      uploads?: Record<string, { filename: string; receipt: string }>;
     };
 
 export type HitlApprovalDecision =
@@ -526,7 +529,8 @@ function isHumanInputFieldType(value: unknown): value is HumanInputFieldType {
     value === "select" ||
     value === "multi_select" ||
     value === "checkbox" ||
-    value === "date"
+    value === "date" ||
+    value === "file"
   );
 }
 
@@ -613,10 +617,25 @@ function parseFields(value: unknown): HumanInputField[] | undefined {
     ) {
       return undefined;
     }
+    const accept = field.accept;
+    if (
+      type === "file" &&
+      accept !== undefined &&
+      (!Array.isArray(accept) ||
+        accept.length > 24 ||
+        !accept.every(
+          (ext) => typeof ext === "string" && /^\.[a-z0-9]{1,10}$/.test(ext),
+        ))
+    ) {
+      return undefined;
+    }
     fields.push({
       name,
       label,
       type,
+      ...(type === "file" && Array.isArray(accept)
+        ? { accept: accept as string[] }
+        : {}),
       required: required === true,
       ...(readOptionalString(field.placeholder)
         ? { placeholder: readOptionalString(field.placeholder) }
