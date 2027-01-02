@@ -128,6 +128,49 @@ async def test_non_success_envelope_is_normalized_and_redacts_api_key() -> None:
     assert "[REDACTED]" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [("mix", "Query returned no results"), ("naive", "No relevant document chunks found.")],
+)
+@pytest.mark.anyio
+async def test_no_results_envelope_is_an_empty_retrieval(mode: str, message: str) -> None:
+    # The exact envelope LightRAG's aquery_data returns when nothing matched.
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"status": "failure", "message": message, "data": {}, "metadata": {"failure_reason": "no_results", "mode": mode}},
+        )
+
+    client = LightRAGClient(base_url="http://lightrag.test", api_key=None, transport=httpx.MockTransport(handler))
+
+    assert await client.query_data("annual leave policy", mode=mode) == {}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(..., id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param([], id="list"),
+        pytest.param({"chunks": [{"content": "Annual leave is 20 days.", "file_path": "policy.md"}]}, id="chunks"),
+    ],
+)
+@pytest.mark.anyio
+async def test_no_results_envelope_with_other_data_is_rejected(data: object) -> None:
+    # LightRAG pairs no_results with data: {}; anything else must not read as zero hits.
+    envelope: dict[str, object] = {"status": "failure", "message": "Query returned no results", "metadata": {"failure_reason": "no_results", "mode": "mix"}}
+    if data is not ...:
+        envelope["data"] = data
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=envelope)
+
+    client = LightRAGClient(base_url="http://lightrag.test", api_key=None, transport=httpx.MockTransport(handler))
+
+    with pytest.raises(LightRAGProtocolError, match="invalid retrieval result"):
+        await client.query_data("annual leave policy")
+
+
 @pytest.mark.anyio
 async def test_http_error_envelope_message_is_used() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
