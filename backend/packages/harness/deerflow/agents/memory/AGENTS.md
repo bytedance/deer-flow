@@ -59,7 +59,10 @@ client or the real storage, because the payload shape is the contract.
   revision data only. It never holds facts or a fact index.
 - **Writes take the user lock and check revisions.** A snapshot operation reloads
   and recomputes after a manifest conflict. The Gateway maps the conflict to
-  HTTP 409.
+  HTTP 409. Extraction retries keep the model's original fact and summary-section
+  preconditions: disjoint edits merge on the fresh snapshot, while a target
+  another writer changed is left intact and the batch returns without advancing
+  its watermark so a later pass can extract from fresh memory.
 - **An unreadable file is corruption, not absence.** Skip an entry that was deleted
   after listing; raise for one that exists and cannot be read. A partial cache is
   never presented as the complete memory document.
