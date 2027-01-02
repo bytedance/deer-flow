@@ -17,6 +17,7 @@ policy, documented in:
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
@@ -78,7 +79,7 @@ class CachedVerdict:
 
 
 class AnswerCache:
-    """FIFO + monotonic-TTL cache of validated answers, one entry per judged state.
+    """Write-ordered FIFO + monotonic-TTL cache of validated answers, one bucket per judged state.
 
     Cache semantics are the memory layer's own, never the shared transport's
     (pre-screening design L11, signal-classification design §2.2.6):
@@ -89,7 +90,10 @@ class AnswerCache:
       partial entry: the consumer must subtract what the entry holds from the
       questions it wants and re-ask the difference, never read a partial entry as a
       full hit (signal-classification design §2.2.6 / S18);
-    * a whole-request failure writes nothing;
+    * whole-bucket TTL and FIFO eviction order are refreshed on each successful
+      write (``put`` / non-empty ``merge``); reads (``get``) and empty/failed
+      responses neither extend TTL nor reorder eviction;
+    * already-expired entries are dropped before merging and never resurrected;
     * ``size <= 0`` or ``ttl_seconds <= 0`` disables caching.
 
     ``key`` is opaque to this class; callers choose the namespace (a single side
@@ -101,32 +105,59 @@ class AnswerCache:
         self._size = size
         self._ttl_seconds = ttl_seconds
         self._entries: OrderedDict[object, tuple[CachedVerdict, float]] = OrderedDict()
+        self._lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
         return self._size > 0 and self._ttl_seconds > 0
 
-    def get(self, key: object) -> CachedVerdict | None:
-        if not self.enabled:
-            return None
+    def _get_unlocked(self, key: object, *, now: float) -> CachedVerdict | None:
         entry = self._entries.get(key)
         if entry is None:
             return None
         verdict, expires_at = entry
-        if expires_at <= time.monotonic():
-            # pop(): the memory queue's Timer thread and an executor-thread flush
-            # can reach the same expired key, and a bare ``del`` would raise where
-            # this must simply be a miss.
+        if expires_at <= now:
+            # pop(): defensive even under the lock if a test double mutates the backing map.
             self._entries.pop(key, None)
             return None
         return verdict
 
+    def _store_unlocked(self, key: object, verdict: CachedVerdict, *, now: float) -> None:
+        self._entries[key] = (verdict, now + self._ttl_seconds)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._size:
+            self._entries.popitem(last=False)
+
+    def get(self, key: object) -> CachedVerdict | None:
+        if not self.enabled:
+            return None
+        with self._lock:
+            return self._get_unlocked(key, now=time.monotonic())
+
     def put(self, key: object, verdict: CachedVerdict) -> None:
         if not self.enabled:
             return
-        self._entries[key] = (verdict, time.monotonic() + self._ttl_seconds)
-        while len(self._entries) > self._size:
-            self._entries.popitem(last=False)
+        with self._lock:
+            self._store_unlocked(key, verdict, now=time.monotonic())
+
+    def merge(self, key: object, *, answers: Mapping[str, Answer], model: str) -> None:
+        """Atomically merge newly validated answers into any live bucket for ``key``.
+
+        Reads the current unexpired entry under the cache lock so a partial
+        update cannot resurrect sibling answers that expired in flight or
+        clobber live sibling answers written concurrently.
+        """
+        if not self.enabled or not answers:
+            return
+        with self._lock:
+            now = time.monotonic()
+            current = self._get_unlocked(key, now=now)
+            merged_answers = dict(current.answers) if current is not None else {}
+            merged_models = dict(current.models) if current is not None else {}
+            merged_answers.update(answers)
+            for question_id in answers:
+                merged_models[question_id] = model
+            self._store_unlocked(key, CachedVerdict(answers=merged_answers, models=merged_models), now=now)
 
 
 __all__ = ["AnswerCache", "CachedVerdict", "batch_chars", "batch_digest", "conversation_tail_state"]

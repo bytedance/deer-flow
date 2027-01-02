@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from deerflow.agents.memory.judging import AnswerCache, CachedVerdict, conversation_tail_state
+from deerflow.agents.memory.judging import AnswerCache, conversation_tail_state
 from deerflow.agents.memory.signals.contract import (
     CONFIGURATION_SOURCE,
     LABEL_CORRECTION,
@@ -197,16 +197,14 @@ class TypeSafeSignalClassifier:
         """
         cached = self._cache.get(request.digest)
         answers: dict[str, Answer] = dict(cached.answers) if cached is not None else {}
-        models: dict[str, str] = dict(cached.models) if cached is not None else {}
         missing = {question_id: question for question_id, question in self._questions.items() if question_id not in answers}
         if not missing:
             assert cached is not None
             return self.interpret(answers, model=cached.model_for(self._questions), cached=True)
         answer_set = self._client.ask(self._judge_state(request.batch_text), missing)
         answers.update(answer_set.answers)
-        models.update({question_id: answer_set.model for question_id in answer_set.answers})
         if answer_set.answers:
-            self._cache.put(request.digest, CachedVerdict(answers=dict(answers), models=dict(models)))
+            self._cache.merge(request.digest, answers=answer_set.answers, model=answer_set.model)
             # A validated answer arrived this round, so the verdict includes a
             # network sample and reports the model that served it.
             return self.interpret(answers, model=answer_set.model, cached=False)
