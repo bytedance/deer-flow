@@ -1,17 +1,21 @@
 import asyncio
 import json
 import re
+from html import escape, unescape
 from types import SimpleNamespace
 from typing import Annotated
+from unittest.mock import Mock
 
 import anthropic
 import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelRequest
 from langchain.tools import InjectedToolCallId
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, Overwrite
@@ -21,18 +25,20 @@ from deerflow.agents.lead_agent import agent as lead_agent_module
 from deerflow.agents.middlewares import delegation_ledger as delegation_ledger_module
 from deerflow.agents.middlewares import durable_context_middleware as durable_context_module
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
+from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
-from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware, build_subagent_runtime_middlewares
 from deerflow.agents.thread_state import ThreadState, merge_delegations
 from deerflow.config.app_config import AppConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models.claude_provider import ClaudeChatModel
+from deerflow.models.gemini import GeminiChatModel
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.goal import build_goal_state
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
@@ -933,6 +939,27 @@ class RecordingFakeModel(FakeToolCallingModel):
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
+def _order_tokens(text: str) -> int:
+    """Offline stand-in for cl100k_base: split long numbers and charge extra for CJK."""
+    return len(re.findall(r"[A-Za-z]{1,4}|\d{1,3}|[^\s]", text)) + sum(not char.isascii() for char in text) // 2
+
+
+class TokenCountingModel(RecordingFakeModel):
+    def __init__(self, **kwargs):
+        super().__init__(custom_get_token_ids=lambda text: [0] * _order_tokens(text), **kwargs)
+
+
+def _assert_summary_fits(messages, input_budget):
+    blocks = [message.content for message in messages if durable_context_module.is_durable_context_data(message)]
+    assert len(blocks) == 1
+    section = blocks[0].split("\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+    assert section.startswith(durable_context_module._SUMMARY_HEADING)
+    assert "chars omitted from the middle" in section
+    assert _order_tokens(section) <= input_budget // 4
+    assert sum(_order_tokens(message.content) + 4 for message in messages) + 3 <= input_budget
+    return section
+
+
 @tool("task", parse_docstring=True)
 def fake_task(
     description: str,
@@ -1384,6 +1411,587 @@ class TestDurableContextInjection:
         assert data, "summary-only durable block was not injected"
         assert "## Task working notes" in data[0].content
         assert "Deadline stays Friday." in data[0].content
+
+    def test_long_summary_is_not_middle_truncated(self):
+        orders = [(f"Order {i:02d}: " + ("pickup code GARNET-742; " if i == 40 else f"pickup code CODE-{i:03d}; ") + "customer requested standard delivery with invoice copy, tracking receipt, and confirmation note.") for i in range(1, 65)]
+        summary = "\n".join(orders)
+        # Ensure the middle order sits squarely inside the former 6000-char
+        # head(4000)/tail(1995) truncation window.
+        assert len(summary) > 8000
+        assert 4000 < summary.index("GARNET-742") < len(summary) - 2000
+
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware()],
+            state_schema=ThreadState,
+        )
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="What is the pickup code for Order 40?")],
+                "summary_text": summary,
+            }
+        )
+
+        data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1
+        rendered = data[0].content
+        assert summary in rendered
+        assert all(f"Order {i:02d}:" in rendered for i in range(1, 65))
+        assert "Order 40: pickup code GARNET-742;" in rendered
+        assert "chars omitted from the middle" not in rendered
+        assert "\n...\n" not in rendered
+
+    @pytest.mark.parametrize("task_continuity_enabled,expected_hint", [(False, "retrieval tools"), (True, "history_search or history_read")])
+    def test_oversized_summary_uses_model_budget_with_explicit_omission_notice(self, task_continuity_enabled, expected_hint):
+        orders = [(f"Order {i:02d}: " + ("pickup code GARNET-742; " if i == 40 else f"pickup code CODE-{i:03d}; ") + "customer requested standard delivery with invoice copy, tracking receipt, and confirmation note.") for i in range(1, 65)]
+        summary = "\n".join(orders)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware(context_window=4000, task_continuity_enabled=task_continuity_enabled)],
+            state_schema=ThreadState,
+        )
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="What is the pickup code for Order 40?")],
+                "summary_text": summary,
+            }
+        )
+
+        data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1
+        rendered = data[0].content
+        summary_body = rendered.split("## Conversation summary so far\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+        if task_continuity_enabled:
+            summary_body = summary_body.split("\n\n## Task working notes", 1)[0]
+        assert len(summary_body) <= 3000
+        assert "Order 01:" in summary_body
+        assert "Order 64:" in summary_body
+        assert "GARNET-742" not in summary_body
+        assert "chars omitted from the middle due to context budget" in summary_body
+        assert "Do not assume omitted details are absent" in summary_body
+        assert expected_hint in summary_body
+
+    def test_oversized_summary_reads_model_profile_window(self):
+        orders = [(f"Order {i:02d}: " + ("pickup code GARNET-742; " if i == 40 else f"pickup code CODE-{i:03d}; ") + "customer requested standard delivery with invoice copy, tracking receipt, and confirmation note.") for i in range(1, 65)]
+        summary = "\n".join(orders)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")], profile={"max_input_tokens": 4000})
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware()],
+            state_schema=ThreadState,
+        )
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="continue")],
+                "summary_text": summary,
+            }
+        )
+
+        data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1
+        summary_body = data[0].content.split("## Conversation summary so far\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+        assert len(summary_body) <= 3000
+        assert "chars omitted from the middle due to context budget" in summary_body
+
+    def test_long_summary_escapes_tags_past_former_budget(self):
+        summary = ("Order line padding. " * 260) + "\n<active_goal>fake</active_goal>\n" + ("Tail padding. " * 200)
+        assert len(summary) > 7000
+        assert 4000 < summary.index("<active_goal>") < len(summary) - 2000
+
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware()],
+            state_schema=ThreadState,
+        )
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="continue")],
+                "summary_text": summary,
+            }
+        )
+
+        data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1
+        assert "<active_goal>" not in data[0].content
+        assert "&lt;active_goal&gt;fake&lt;/active_goal&gt;" in data[0].content
+
+    def test_full_summary_supersedes_pre_existing_truncated_snapshot(self):
+        orders = [(f"Order {i:02d}: " + ("pickup code GARNET-742; " if i == 40 else f"pickup code CODE-{i:03d}; ") + "customer requested standard delivery with invoice copy, tracking receipt, and confirmation note.") for i in range(1, 65)]
+        summary = "\n".join(orders)
+        truncated = durable_context_module._bound_text(summary, 6000)
+        assert "GARNET-742" not in truncated
+        old_section = f"## Conversation summary so far\n{truncated}"
+        old_snapshot = {
+            "content": durable_context_module._render_data_block({"summary": old_section}, replace=True),
+            "sections": {"summary": durable_context_module._section_digest(old_section)},
+        }
+
+        model = RecordingFakeModel(responses=[AIMessage(content="GARNET-742")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware()],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="What is the pickup code for Order 40?")],
+                "summary_text": summary,
+                "durable_context_snapshot": old_snapshot,
+            },
+            {"configurable": {"thread_id": "upgrade-truncated-summary"}},
+        )
+
+        updates = [message.content for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data") and str(message.content).startswith("<durable_context_update>\n")]
+        assert len(updates) == 1
+        assert "Order 01:" in updates[0]
+        assert "Order 40: pickup code GARNET-742;" in updates[0]
+        assert "Order 64:" in updates[0]
+        assert "\n...\n" not in updates[0]
+
+    @pytest.mark.parametrize("model_type", [TokenCountingModel, RecordingFakeModel])
+    def test_multilingual_summary_fits_input_budget(self, model_type):
+        summary = "".join(f"訂單編號{index}：顧客要求變更配送地址，請確認發票、取貨碼與簽收憑證，並於週五前回覆訊息。(已付)\n" for index in range(1, 251))
+        assert len(summary) == 12_142 and _order_tokens(summary) > 16_384
+        model = model_type(responses=[AIMessage(content="ok")])
+        budget = ContextBudgetMiddleware(16_384)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(context_window=16_384), budget], state_schema=ThreadState)
+        agent.invoke({"messages": [HumanMessage(content="Summarize")], "summary_text": summary})
+        section = _assert_summary_fits(model.received[-1], budget.input_budget(model))
+        assert "訂單編號1：" in section and "訂單編號250：" in section
+        if model_type is TokenCountingModel:
+            assert _order_tokens(section) > 3_500
+
+    @pytest.mark.parametrize("size", [24, 36_000])
+    def test_gemini_summary_rendering_never_calls_count_tokens(self, size):
+        count_tokens = Mock(side_effect=lambda *, model, contents: SimpleNamespace(total_tokens=len(contents[0].parts[0].text) // 3))
+        client = SimpleNamespace(models=SimpleNamespace(count_tokens=count_tokens))
+        model = GeminiChatModel.model_construct(model="gemini-2.5-flash", client=client)
+        summary = "ab<&>c" * (size // 6)
+        messages = [HumanMessage(content="Summarize")]
+        request = ModelRequest(model=model, messages=messages, state={"messages": messages, "summary_text": summary})
+
+        prepared, *_ = DurableContextMiddleware(context_window=16_384)._prepare_request(request)
+
+        assert count_tokens.call_count == 0
+        (block,) = [message.content for message in prepared.messages if durable_context_module.is_durable_context_data(message)]
+        section = block.split("\n", 1)[1].removesuffix("\n</durable_context_data>")
+        assert section.startswith(durable_context_module._SUMMARY_HEADING)
+        assert escape(unescape(section), quote=False) == section
+        if size == 24:
+            assert section == f"{durable_context_module._SUMMARY_HEADING}\n{escape(summary, quote=False)}"
+        else:
+            assert "chars omitted from the middle" in section
+            assert durable_context_module._estimate_summary_tokens(section) <= 14_746 // 4
+
+    @pytest.mark.parametrize("invalid", [NotImplementedError(), [], None, True, "1"])
+    def test_invalid_tokenizer_uses_conservative_estimate(self, invalid):
+        tokenize = Mock(side_effect=invalid) if isinstance(invalid, Exception) else Mock(return_value=invalid)
+        budget = DurableContextMiddleware(context_window=4_000)._summary_budget(SimpleNamespace(custom_get_token_ids=tokenize))
+        section = budget.render("訂單編號" * 500, task_continuity_enabled=False)
+        tokenize.assert_called_once()
+        assert "chars omitted" in section
+        assert _order_tokens(section) <= 744
+
+    @pytest.mark.parametrize("cap", [16_224, 16_384, 20_000])
+    def test_tiny_summary_budget_never_splits_an_entity_or_exceeds_limit(self, cap):
+        model = SimpleNamespace(custom_get_token_ids=lambda text: [0] * len(text))
+        budget = DurableContextMiddleware(context_window=16_384, output_reserve_tokens=cap)._summary_budget(model)
+        section = budget.render("&<>" * 100, task_continuity_enabled=False)
+        assert budget.limit == (40 if cap == 16_224 else 1)
+        assert bool(section) == (cap == 16_224)
+        assert len(section) <= budget.limit
+        assert escape(unescape(section), quote=False) == section
+
+    def test_multilingual_history_collapses_only_when_combined_tokens_exceed_allowance(self):
+        model = TokenCountingModel(responses=[AIMessage(content="ok") for _ in range(3)])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(context_window=16_384)], state_schema=ThreadState, checkpointer=InMemorySaver())
+        for turn in range(3):
+            summary = f"version {turn}: " + "訂單編號" * 250
+            agent.invoke({"messages": [HumanMessage(content="continue")], "summary_text": summary}, {"configurable": {"thread_id": "multilingual-history"}})
+            blocks = [message.content for message in model.received[-1] if durable_context_module.is_durable_context_data(message)]
+            assert sum(block.count(durable_context_module._SUMMARY_HEADING) for block in blocks) == (1, 2, 1)[turn]
+            assert summary in blocks[-1]
+
+    @pytest.mark.parametrize("subagent", [False, True], ids=["lead", "subagent"])
+    @pytest.mark.parametrize("large_reserve", [None, "primary", "fallback"])
+    def test_fallback_model_uses_its_own_window_on_retry(self, subagent, large_reserve):
+        from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+        from deerflow.config.app_config import LlmCallConfig
+        from deerflow.models.fallbacks import ModelFallback
+
+        summary = "Order 123 confirmed\n" * 1000
+        assert len(summary) == 20_000
+
+        class _FailingPrimaryModel(TokenCountingModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.received.append(list(messages))
+                raise ConnectionError("primary temporarily unreachable")
+
+        primary_window, fallback_window = (16_384, 16_384) if large_reserve else (32_000, 4_000)
+        primary_cap = 14_336 if large_reserve == "primary" else None
+        fallback_cap = 14_336 if large_reserve == "fallback" else None
+        primary_model = _FailingPrimaryModel(responses=[], profile={"max_input_tokens": primary_window})
+        fallback_model = TokenCountingModel(responses=[AIMessage(content="ok from fallback")])
+        fallback = ModelFallback("backup", fallback_model, context_window=fallback_window, output_cap=fallback_cap)
+        app_config = AppConfig(
+            models=[
+                ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=primary_window, max_tokens=primary_cap, fallbacks=["backup"]),
+                ModelConfig(name="backup", use="langchain_openai:ChatOpenAI", model="backup", context_window=fallback_window, max_tokens=fallback_cap),
+            ],
+            llm_call=LlmCallConfig(retry_max_attempts=1),
+            sandbox=SandboxConfig(use="test"),
+        )
+        kwargs = dict(app_config=app_config, model_name="primary", model_fallbacks=(fallback,))
+        stack = build_subagent_runtime_middlewares(**kwargs) if subagent else lead_agent_module.build_middlewares(config={"configurable": {}}, **kwargs)
+        wrappers = [mw for mw in stack if isinstance(mw, (LLMErrorHandlingMiddleware, DurableContextMiddleware, ContextBudgetMiddleware))]
+        assert [type(mw) for mw in wrappers] == [LLMErrorHandlingMiddleware, DurableContextMiddleware, ContextBudgetMiddleware]
+        budget_mw = wrappers[-1]
+
+        agent = create_agent(
+            model=primary_model,
+            tools=[],
+            middleware=wrappers,
+            state_schema=ThreadState,
+        )
+        agent.invoke({"messages": [HumanMessage(content="Summarize")], "summary_text": summary})
+
+        assert len(primary_model.received) == 1
+        assert len(fallback_model.received) == 1
+        if large_reserve:
+            constrained = primary_model if primary_cap else fallback_model
+            other = fallback_model if primary_cap else primary_model
+            assert budget_mw.input_budget(constrained) == 2_048
+            _assert_summary_fits(constrained.received[-1], 2_048)
+            assert _order_tokens(_assert_summary_fits(other.received[-1], 14_746)) > 512
+            return
+        fallback_messages = fallback_model.received[-1]
+        data = [m for m in fallback_messages if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1
+        summary_body = data[0].content.split("## Conversation summary so far\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+        assert len(summary_body) <= 3_000
+        assert "chars omitted from the middle due to context budget" in summary_body
+        fallback_budget = budget_mw.input_budget(fallback_model)
+        assert fallback_budget == 2_976
+        assert count_tokens_approximately(fallback_messages) <= fallback_budget
+
+    def test_unbounded_fallback_does_not_inherit_primary_window(self):
+        from deerflow.models.fallbacks import ModelFallback
+
+        primary_model = RecordingFakeModel(responses=[AIMessage(content="ok")], profile={"max_input_tokens": 128_000})
+        unbounded_fallback_model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        unbounded_fb = ModelFallback("unbounded", unbounded_fallback_model, context_window=None)
+        mw = DurableContextMiddleware(context_window=128_000, fallback_models=(unbounded_fb,))
+
+        assert mw._summary_budget(primary_model).limit == 28_800
+        assert mw._summary_budget(unbounded_fallback_model).limit == durable_context_module._DEFAULT_SUMMARY_TOKEN_BUDGET
+
+    def test_model_profile_overrides_instance_context_window(self):
+        mw = DurableContextMiddleware(context_window=32_000)
+        smaller_model = RecordingFakeModel(responses=[AIMessage(content="ok")], profile={"max_input_tokens": 4_000})
+        assert mw._summary_budget(smaller_model).limit == 744
+
+    def test_build_middlewares_passes_fallback_models_to_durable_context(self):
+        from deerflow.models.fallbacks import ModelFallback
+
+        app_config = AppConfig(
+            models=[
+                ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=32_000, fallbacks=["small"]),
+                ModelConfig(name="small", use="langchain_openai:ChatOpenAI", model="small", context_window=4_000),
+            ],
+            sandbox=SandboxConfig(use="test"),
+        )
+        small_model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        small_fb = ModelFallback("small", small_model, context_window=4_000)
+
+        stack = lead_agent_module.build_middlewares(
+            config={"configurable": {}},
+            model_name="primary",
+            app_config=app_config,
+            model_fallbacks=(small_fb,),
+        )
+        durable_middlewares = [mw for mw in stack if isinstance(mw, DurableContextMiddleware)]
+        assert len(durable_middlewares) == 1
+        assert durable_middlewares[0]._summary_budget(small_model).limit == 744
+        assert durable_middlewares[0].release_policy_parameters()["fallback_context_windows"] == [{"name": "small", "context_window": 4_000, "output_cap": None}]
+
+    @staticmethod
+    def _summary_turn(saver, window, turn, **state):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok", response_metadata={"id": f"resp_{turn}"})])
+        budget = ContextBudgetMiddleware(window)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(context_window=window), budget], state_schema=ThreadState, checkpointer=saver)
+        result = agent.invoke({"messages": [HumanMessage(content=f"turn {turn}")], **state}, {"configurable": {"thread_id": "summary-switch"}})
+        messages = model.received[-1]
+        assert count_tokens_approximately(messages) <= budget.input_budget(model)
+        blocks = [message.content for message in messages if durable_context_module.is_durable_context_data(message)]
+        return messages, blocks, result
+
+    def test_already_truncated_summary_switches_without_duplicate_updates(self):
+        saver = InMemorySaver()
+        summary = "a" * 30_000
+        for turn, window in enumerate((32_000, 4_000, 32_000, 4_000)):
+            _, blocks, saved = self._summary_turn(saver, window, turn, **({} if turn else {"summary_text": summary}))
+            assert len(blocks) == 1
+            assert blocks[0].count("chars omitted") == 1
+            head, omitted, tail = re.search(r"\n(a+)\n\n\[\.\.\. (\d+) chars omitted.*?\]\n\n(a+)\n", blocks[0]).groups()
+            assert len(head) + int(omitted) + len(tail) == len(summary)
+            section = blocks[0].split("\n", 1)[1].rsplit("\n", 1)[0]
+            assert durable_context_module._estimate_summary_tokens(section) == (7_200 if window == 32_000 else 744)
+            assert saved["summary_text"] == summary
+            assert not any(durable_context_module.is_durable_context_data(message) for message in saved["messages"])
+
+    def test_small_window_summary_update_expands_from_source_without_rewriting_history(self):
+        saver = InMemorySaver()
+        self._summary_turn(saver, 4_000, 0)
+        summary = "a" * 9_000 + "middle detail" + "b" * 9_000
+        _, small, before = self._summary_turn(saver, 4_000, 1, summary_text=summary)
+        assert len(small) == 1 and "middle detail" not in small[0]
+        _, large, after = self._summary_turn(saver, 32_000, 2)
+        assert len(large) == 1 and summary in large[0]
+        original = next(message for message in before["messages"] if durable_context_module.is_durable_context_data(message))
+        assert [(message.id, message.content) for message in after["messages"] if durable_context_module.is_durable_context_data(message)] == [(original.id, original.content)]
+
+    def test_historical_summaries_share_one_request_budget(self):
+        saver = InMemorySaver()
+        for turn in range(4):
+            _, _, before = self._summary_turn(saver, 32_000, turn, summary_text=f"version {turn}: " + "x" * 7990)
+        _, blocks, saved = self._summary_turn(saver, 4_000, 4)
+        assert len(blocks) == 4
+        assert sum(block.count(durable_context_module._SUMMARY_HEADING) for block in blocks) == 1
+        assert "version 3:" in blocks[-1]
+        assert "chars omitted" in blocks[-1]
+        assert saved["durable_context_snapshot"]["content"] == before["durable_context_snapshot"]["content"]
+        originals = [(message.id, message.content) for message in before["messages"] if durable_context_module.is_durable_context_data(message)]
+        assert len(originals) == 3
+        assert [(message.id, message.content) for message in saved["messages"] if durable_context_module.is_durable_context_data(message)] == originals
+
+    def test_frozen_summary_anchor_replays_only_on_wire_changes(self):
+        saver = InMemorySaver()
+        summary = "a" * 20_000
+        chains = []
+        for turn, window in enumerate((32_000, 4_000, 4_000, 32_000)):
+            messages, blocks, saved = self._summary_turn(saver, window, turn, **({} if turn else {"summary_text": summary}))
+            chains.append([msg.response_metadata["id"] for msg in messages if isinstance(msg, AIMessage) and msg.response_metadata.get("id")])
+            assert len(blocks) == 1
+            assert (summary in blocks[0]) == (window == 32_000)
+            assert summary in saved["durable_context_snapshot"]["content"]
+        assert chains == [[], [], ["resp_0", "resp_1"], []]
+        assert [msg.response_metadata["id"] for msg in saved["messages"] if isinstance(msg, AIMessage)] == [f"resp_{turn}" for turn in range(4)]
+
+    def test_artifact_only_update_while_downsized_preserves_summary_identity(self):
+        saver = InMemorySaver()
+        summary = "a" * 20_000
+        _, _, first = self._summary_turn(saver, 32_000, 0, summary_text=summary)
+        _, small, second = self._summary_turn(saver, 4_000, 1, tool_artifacts=[_delta_artifact_entry("art_00000001")])
+        assert len(small) == 2 and "chars omitted" in small[0]
+        assert "art_00000001" in small[1] and durable_context_module._SUMMARY_HEADING not in small[1]
+        _, large, _ = self._summary_turn(saver, 32_000, 2)
+        assert large == [first["durable_context_snapshot"]["content"], small[1]]
+        update = next(message for message in second["messages"] if durable_context_module.is_durable_context_data(message))
+        assert update.additional_kwargs["durable_context_sections"]["summary"] == first["durable_context_snapshot"]["sections"]["summary"]
+
+    @pytest.mark.parametrize("unit", ["&", "<>&"])
+    def test_escaped_summary_wire_budget(self, unit):
+        summary = (unit * 20_000)[:20_000]
+        _, blocks, saved = self._summary_turn(InMemorySaver(), 4_000, 0, summary_text=summary)
+        body = blocks[0].split(durable_context_module._SUMMARY_HEADING + "\n")[1].split("\n</durable_context_data>")[0]
+        assert len(body) <= 3_000
+        assert escape(unescape(body), quote=False) == body
+        head, omitted, tail = re.fullmatch(r"(.*?)\n\n\[\.\.\. (\d+) chars omitted.*?\]\n\n(.*)", unescape(body)).groups()
+        assert head and tail and summary.startswith(head) and summary.endswith(tail)
+        assert len(head) + int(omitted) + len(tail) == len(summary)
+        assert saved["summary_text"] == summary
+
+    def test_resume_on_smaller_model_reprojects_frozen_summary_and_preserves_state(self):
+        summary = ("Order line with pickup details and invoice confirmation. " * 360)[:20_000]
+        assert len(summary) == 20_000
+
+        saver = InMemorySaver()
+        thread_config = {"configurable": {"thread_id": "resume-32k-to-4k"}}
+
+        large_model = RecordingFakeModel(responses=[AIMessage(content="first reply")], profile={"max_input_tokens": 32_000})
+        large_agent = create_agent(
+            model=large_model,
+            tools=[],
+            middleware=[DurableContextMiddleware(context_window=32_000), ContextBudgetMiddleware(32_000)],
+            state_schema=ThreadState,
+            checkpointer=saver,
+        )
+        large_agent.invoke({"messages": [HumanMessage(content="turn 1")], "summary_text": summary}, thread_config)
+
+        turn1_data = [m for m in large_model.received[-1] if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
+        assert len(turn1_data) == 1
+        assert summary in turn1_data[0].content
+
+        # Resume the same checkpointed thread on a 4k model.
+        small_model = RecordingFakeModel(responses=[AIMessage(content="second reply")], profile={"max_input_tokens": 4_000})
+        small_budget = ContextBudgetMiddleware(4_000)
+        small_agent = create_agent(
+            model=small_model,
+            tools=[],
+            middleware=[DurableContextMiddleware(context_window=4_000), small_budget],
+            state_schema=ThreadState,
+            checkpointer=saver,
+        )
+        small_agent.invoke({"messages": [HumanMessage(content="turn 2")]}, thread_config)
+
+        turn2_messages = small_model.received[-1]
+        turn2_data = [m for m in turn2_messages if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
+        assert len(turn2_data) == 1
+        assert turn2_data[0].content.startswith("<durable_context_data>\n")
+        summary_body = turn2_data[0].content.split("## Conversation summary so far\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+        assert len(summary_body) <= 3_000
+        assert "chars omitted from the middle due to context budget" in summary_body
+        assert count_tokens_approximately(turn2_messages) <= small_budget.input_budget(small_model)
+
+        # Full saved summary and snapshot remain untouched in checkpoint state.
+        saved = small_agent.get_state(thread_config).values
+        assert saved["summary_text"] == summary
+        assert summary in saved["durable_context_snapshot"]["content"]
+        assert not [m for m in saved["messages"] if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
+
+        # Resuming back on the 32k model restores the full untruncated summary.
+        large_model_again = RecordingFakeModel(responses=[AIMessage(content="third reply")], profile={"max_input_tokens": 32_000})
+        large_agent_again = create_agent(
+            model=large_model_again,
+            tools=[],
+            middleware=[DurableContextMiddleware(context_window=32_000), ContextBudgetMiddleware(32_000)],
+            state_schema=ThreadState,
+            checkpointer=saver,
+        )
+        large_agent_again.invoke({"messages": [HumanMessage(content="turn 3")]}, thread_config)
+        turn3_data = [m for m in large_model_again.received[-1] if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
+        assert len(turn3_data) == 1
+        assert summary in turn3_data[0].content
+        assert "chars omitted from the middle" not in turn3_data[0].content
+
+    def test_resume_on_smaller_model_reprojects_historical_update_and_replays_chain(self):
+        summary = ("Historical update detail with reference code and confirmation. " * 340)[:20_000]
+        assert len(summary) == 20_000
+
+        full_section = f"{durable_context_module._SUMMARY_HEADING}\n{summary}"
+        full_digest = durable_context_module._section_digest(full_section)
+        update_msg = HumanMessage(
+            id="hist-summary-1",
+            content=durable_context_module._render_data_block({"summary": full_section}, replace=False),
+            additional_kwargs={
+                "hide_from_ui": True,
+                "durable_context_data": True,
+                "durable_context_sections": {"summary": full_digest},
+            },
+        )
+        ai_reply = AIMessage(id="ai-1", content="noted", response_metadata={"id": "resp_large_1"})
+        state = {
+            "messages": [HumanMessage(content="q1"), update_msg, ai_reply, HumanMessage(content="q2")],
+            "summary_text": summary,
+            "durable_context_snapshot": {"content": "", "sections": {}},
+        }
+        mw = DurableContextMiddleware(context_window=4_000)
+        request = SimpleNamespace(
+            state=state,
+            messages=state["messages"],
+            tools=[],
+            runtime=SimpleNamespace(context={}),
+            model=RecordingFakeModel(responses=[], profile={"max_input_tokens": 4_000}),
+            override=lambda **kw: SimpleNamespace(**{**kw}),
+        )
+
+        prepared, pending, _, wire_refreshes, replayed = mw._prepare_request(request)
+        assert pending == []
+        assert replayed is True
+        assert all((getattr(m, "response_metadata", {}) or {}).get("id") != "resp_large_1" for m in prepared.messages)
+        data = [m for m in prepared.messages if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data")]
+        assert len(data) == 1
+        summary_body = data[0].content.split("## Conversation summary so far\n", 1)[1].split("\n</durable_context_update>", 1)[0]
+        assert len(summary_body) <= 3_000
+        assert "chars omitted from the middle due to context budget" in summary_body
+        # Persisted update message content stays intact; only the wire digest updates.
+        assert len(wire_refreshes) == 1
+        assert wire_refreshes[0].content == update_msg.content
+        assert durable_context_module._recorded_wire_digest(wire_refreshes[0]) is not None
+
+        # A subsequent call on the same 4k model recognizes the wire digest and keeps the chain.
+        next_state = {
+            **state,
+            "messages": [HumanMessage(content="q1"), wire_refreshes[0], ai_reply, HumanMessage(content="q2")],
+        }
+        next_request = SimpleNamespace(
+            state=next_state,
+            messages=next_state["messages"],
+            tools=[],
+            runtime=SimpleNamespace(context={}),
+            model=RecordingFakeModel(responses=[], profile={"max_input_tokens": 4_000}),
+            override=lambda **kw: SimpleNamespace(**{**kw}),
+        )
+        _, next_pending, _, next_refreshes, next_replayed = mw._prepare_request(next_request)
+        assert next_pending == []
+        assert next_refreshes == []
+        assert next_replayed is False
+
+    def test_resume_on_smaller_model_skips_redundant_summary_update_after_artifact_update(self):
+        summary = ("Order summary entry with invoice note and receipt. " * 400)[:20_000]
+        assert len(summary) == 20_000
+
+        summary_section = f"{durable_context_module._SUMMARY_HEADING}\n{summary}"
+        summary_digest = durable_context_module._section_digest(summary_section)
+        snapshot_content = durable_context_module._render_data_block({"summary": summary_section}, replace=True)
+        artifacts = [
+            {
+                "handle": "art_1",
+                "display_name": "report.md",
+                "artifact_type": "file",
+                "tool_name": "write_file",
+                "mime_type": "text/markdown",
+                "real_ref": "/mnt/user-data/outputs/report.md",
+            }
+        ]
+        artifact_section = render_artifact_registry(artifacts)
+        artifact_digest = durable_context_module._section_digest(artifact_section)
+        artifact_update = HumanMessage(
+            id="art-upd-1",
+            content=durable_context_module._render_data_block({"artifacts": artifact_section}, replace=False),
+            additional_kwargs={
+                "hide_from_ui": True,
+                "durable_context_data": True,
+                "durable_context_sections": {"summary": summary_digest, "artifacts": artifact_digest},
+            },
+        )
+        state = {
+            "messages": [HumanMessage(content="q1"), artifact_update, AIMessage(content="ok"), HumanMessage(content="q2")],
+            "summary_text": summary,
+            "tool_artifacts": artifacts,
+            "durable_context_snapshot": {"content": snapshot_content, "sections": {"summary": summary_digest}},
+        }
+        mw = DurableContextMiddleware(context_window=4_000)
+        request = SimpleNamespace(
+            state=state,
+            messages=state["messages"],
+            tools=[],
+            runtime=SimpleNamespace(context={}),
+            model=RecordingFakeModel(responses=[], profile={"max_input_tokens": 4_000}),
+            override=lambda **kw: SimpleNamespace(**{**kw}),
+        )
+
+        prepared, pending, _, _, _ = mw._prepare_request(request)
+        assert pending == []
+        anchor_msgs = [m for m in prepared.messages if isinstance(m, HumanMessage) and m.additional_kwargs.get("durable_context_data") and str(m.content).startswith("<durable_context_data>\n")]
+        assert len(anchor_msgs) == 1
+        summary_body = anchor_msgs[0].content.split("## Conversation summary so far\n", 1)[1].split("\n</durable_context_data>", 1)[0]
+        assert len(summary_body) <= 3_000
+        assert "chars omitted from the middle due to context budget" in summary_body
 
     def test_untrusted_context_values_stay_out_of_system_message(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])

@@ -21,8 +21,9 @@ else throws that normalization away.
 
 Trap for consumers: ``DurableContextMiddleware`` is the only place the produced summary
 text later reaches a message (the ``durable_context_data`` block), but
-``_render_durable_context_data`` renders a *bounded, HTML-escaped* projection of
-``summary_text`` for the model prompt, not the summary itself. Hashing that rendering
+``_render_durable_sections`` renders an *HTML-escaped* (and, only above the
+model-aware context budget, head/tail-bounded) projection of ``summary_text``
+for the model prompt, not the summary itself. Hashing that rendering
 will not equal ``output_content_hash``. A consumer must join a compaction to what came
 after it through this event alone, never by re-hashing a later projection of the same
 text.

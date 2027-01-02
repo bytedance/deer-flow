@@ -900,6 +900,9 @@ def build_subagent_runtime_middlewares(
             # middleware under the shared chain token.
             skill_authorization=skill_authorization,
             entry_decisions_owner_token=slash_source_owner_token,
+            context_window=getattr(model_config, "context_window", None),
+            output_reserve_tokens=output_cap or getattr(model_config, "max_tokens", None),
+            fallback_models=model_fallbacks,
         )
     )
 

@@ -649,6 +649,7 @@ def build_middlewares(
     # (summary + ledger + skills) into model calls.
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 
+    model_config = resolved_app_config.get_model_config(model_name) if model_name else None
     middlewares.append(
         DurableContextMiddleware(
             skills_container_path=resolved_app_config.skills.container_path,
@@ -661,6 +662,9 @@ def build_middlewares(
             # middleware under the shared chain token.
             skill_authorization=skill_authorization,
             entry_decisions_owner_token=slash_source_owner_token,
+            context_window=getattr(model_config, "context_window", None),
+            output_reserve_tokens=output_cap or getattr(model_config, "max_tokens", None),
+            fallback_models=model_fallbacks,
         )
     )
 
@@ -723,7 +727,6 @@ def build_middlewares(
 
     # Add ViewImageMiddleware only if the current model supports vision.
     # Use the resolved runtime model_name from make_lead_agent to avoid stale config values.
-    model_config = resolved_app_config.get_model_config(model_name) if model_name else None
     if model_config is not None and model_config.supports_vision:
         middlewares.append(ViewImageMiddleware())
 
