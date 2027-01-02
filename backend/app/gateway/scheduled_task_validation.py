@@ -272,6 +272,7 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
     previous_spec = existing["schedule_spec"]
     schedule_spec = dict(_require_schedule_object(updates.get("schedule_spec", previous_spec)))
     timezone = str(updates.get("timezone", existing["timezone"]))
+    admitted_once = None
     try:
         if schedule_type == "once":
             # Preserve already admitted legacy wall times on no-op edits. New
@@ -284,7 +285,9 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
                 and existing["status"] not in TERMINAL_TASK_STATUSES
                 and existing.get("next_run_at") is not None
             )
-            if not unchanged_definition:
+            if unchanged_definition:
+                admitted_once = as_utc_datetime(existing["next_run_at"])
+            else:
                 _validate_once_wall_time(schedule_spec, timezone)
         if schedule_type == "cron":
             raw_cron = schedule_spec.get("cron")
@@ -307,6 +310,10 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
         else:
             same_cron = schedule_type == existing["schedule_type"] == "cron" and timezone == existing["timezone"] and comparable_cron_spec(schedule_spec) == comparable_cron_spec(previous_spec)
             upcoming = next_run_at(schedule_type, schedule_spec, timezone, now=now, cron_not_before=existing.get("cron_not_before") if same_cron else None)
+            # Still parse the submitted schedule, but a timezone rule update must
+            # not move an accepted one-time run or bring a past one back to life.
+            if admitted_once is not None:
+                upcoming = admitted_once if admitted_once > now else None
             if same_cron and (pending := as_utc_datetime(existing.get("next_run_at"))) is not None:
                 # An enabled cursor may be awaiting its poll. A paused fixed
                 # time keeps a future occurrence, but never catches up on resume.

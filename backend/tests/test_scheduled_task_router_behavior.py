@@ -1918,6 +1918,26 @@ async def test_once_api_stores_explicit_instants_in_utc(http, fixed_schedule_clo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("echo", ["title_only", "timezone", "schedule_spec"])
+async def test_once_patch_keeps_the_stored_instant_after_zone_rules_change(http, fixed_schedule_clock, echo):
+    # Model a task admitted with a different offset, independent of the installed tzdata.
+    zone = "Africa/Casablanca"
+    local = datetime(2027, 7, 15, 9, 30)
+    due = local.replace(tzinfo=ZoneInfo(zone)).astimezone(UTC) - timedelta(hours=1)
+    spec = {"run_at": local.isoformat()}
+    task = await _seed(http.repo, schedule_type="once", schedule_spec=spec, timezone=zone, next_run_at=due)
+    edit = {"title": "Renamed"}
+    if echo != "title_only":
+        edit[echo] = task[echo]
+
+    saved = await http.client.patch(f"/api/scheduled-tasks/{task['id']}", json=edit)
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) == due
+    claimed = await http.repo.claim_due_tasks(now=due, lease_owner="worker", lease_seconds=60, limit=1)
+    assert [row["id"] for row in claimed] == [task["id"]]
+
+
+@pytest.mark.asyncio
 async def test_duplicate_previews_long_cron_from_saved_task(http, fixed_schedule_clock):
     path = "/api/scheduled-tasks"
     minutes, hours, days = (",".join(map(str, values)) for values in (range(60), range(24), range(3, 29)))
