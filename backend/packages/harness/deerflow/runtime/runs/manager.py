@@ -528,8 +528,7 @@ class RunManager:
             return []
         return [record for run_id in run_ids if (record := self._runs.get(run_id)) is not None]
 
-    @staticmethod
-    def _store_put_payload(record: RunRecord, *, error: str | None = None, stop_reason: str | None = None) -> dict[str, Any]:
+    def _store_put_payload(self, record: RunRecord, *, error: str | None = None, stop_reason: str | None = None) -> dict[str, Any]:
         payload = {
             "thread_id": record.thread_id,
             "assistant_id": record.assistant_id,
@@ -546,6 +545,10 @@ class RunManager:
             "idempotency_key": record.idempotency_key,
             "goal_verdict": record.goal_verdict,
         }
+        # Missing-row recovery needs the original rollback even after the
+        # terminal write was acknowledged and only statistics are pending.
+        if record.status == RunStatus.error and record.abort_action == "rollback" and record.abort_event.is_set() and self._store is not None and _store_supports_keyword(self._store, "put", "rolled_back"):
+            payload["rolled_back"] = True
         if record.evidence_origin != "unknown":
             payload["evidence_origin"] = record.evidence_origin
         if record.evidence_agent_id is not None:
@@ -887,6 +890,10 @@ class RunManager:
                 self._acknowledge_terminal(record, outcome, staged_revision)
             return True
         fields = self._status_fields(record, outcome)
+        # Local rollback can settle as error without going through request_cancel.
+        # Persist its cause with the terminal write so recovery can distinguish an ordinary failure.
+        if status == RunStatus.error and record.abort_action == "rollback" and record.abort_event.is_set() and _store_supports_keyword(self._store, "update_status", "rolled_back"):
+            fields["rolled_back"] = True
         if self.heartbeat_enabled and not record.store_only:
             if terminal and self._has_terminal_ack(record, outcome):
                 return True
@@ -1087,6 +1094,12 @@ class RunManager:
                 if recovered_updated_at is None:
                     record.updated_at = _now_iso()
                 row_recovery_payload = self._store_put_payload(record, error=kwargs.get("error"))
+                if self._store is not None and not self.heartbeat_enabled and not record.terminal_status_persisted and kwargs.get("status") == record.status.value:
+                    if record.stop_reason and _store_supports_keyword(self._store, "update_run_completion", "stop_reason"):
+                        kwargs["stop_reason"] = record.stop_reason
+                    if record.status == RunStatus.error and record.abort_action == "rollback" and record.abort_event.is_set():
+                        if _store_supports_keyword(self._store, "update_run_completion", "rolled_back"):
+                            kwargs["rolled_back"] = True
                 if not self.heartbeat_enabled and record._pending_final_output is not None and kwargs.get("status") == record.status.value:
                     kwargs["final_output"] = row_recovery_payload["final_output"] = copy.deepcopy(record._pending_final_output)
         if self._store is None:
@@ -2188,8 +2201,8 @@ class RunManager:
         run_id: str,
         *,
         action: str,
-    ) -> tuple[CancelOutcome | RollbackRejection, str | None]:
-        """Record cancellation and return the first action that won."""
+    ) -> tuple[CancelOutcome | RollbackRejection | None, str | None]:
+        """Return the outcome and winning action. Only legacy stores lack an outcome."""
         if self._store is None:
             return CancelOutcome.unknown, None
         try:
@@ -2199,13 +2212,10 @@ class RunManager:
                 lambda: self._store.request_cancel(run_id, action=action),
             )
         except NotImplementedError:
-            # Keep third-party stores that predate durable cancellation on the
-            # old safe behavior instead of pretending the owner was notified.
-            logger.info(
-                "Run store does not support cross-worker cancellation for run %s",
-                run_id,
-            )
-            return CancelOutcome.lease_valid_elsewhere, None
+            # A legacy store can still take over an expired run, but cannot
+            # notify a live owner. Keep this distinct from a failed write.
+            logger.info("Run store does not support cross-worker cancellation for run %s", run_id)
+            return None, None
         except Exception:
             logger.warning(
                 "Failed to persist cancellation request for run %s",
@@ -2237,19 +2247,6 @@ class RunManager:
         # A legacy/partial store implementation may decline the request while
         # the owner is still live. Preserve the former lease-conflict signal.
         return CancelOutcome.lease_valid_elsewhere, None
-
-    async def _request_remote_cancel(
-        self,
-        run_id: str,
-        *,
-        action: str,
-    ) -> CancelOutcome | RollbackRejection:
-        """Record cancellation for a run whose task belongs to another worker."""
-        outcome, _ = await self._request_durable_cancel(
-            run_id,
-            action=action,
-        )
-        return outcome
 
     async def _signal_local_cancel(
         self,
@@ -2304,15 +2301,16 @@ class RunManager:
         locally as before (in-memory abort + status persisted to store).
 
         When the call lands on a non-owning worker in a multi-worker
-        deployment with heartbeat enabled:
+        deployment with heartbeat enabled, persist the first cancellation
+        action before deciding who will finish the run.
 
         - **Lease expired** — the run's lease has passed the grace
           threshold, so this worker takes ownership and marks it as
           ``error``.  The owning worker is assumed dead (its heartbeat
           stopped renewing).
 
-        - **Lease still valid** — durably records the cancellation action.
-          The owner observes it on its next heartbeat and performs the same
+        - **Lease still valid** — the owner observes the cancellation
+          on its next heartbeat and performs the same
           local abort/finalization path as a directly-routed request.
 
         In single-worker mode (``heartbeat_enabled=False``) store-only
@@ -2359,7 +2357,7 @@ class RunManager:
                     "Proceeding with local cancellation for run %s after durable cancel persistence failed",
                     run_id,
                 )
-            elif outcome != CancelOutcome.lease_valid_elsewhere:
+            elif outcome not in (None, CancelOutcome.lease_valid_elsewhere):
                 return outcome
 
         async with self._run_registry_lock(run_id):
@@ -2452,15 +2450,17 @@ class RunManager:
         grace_seconds = self.grace_seconds
         lease_expires_at: str | None = row.get("lease_expires_at")
 
+        # Both takeover and periodic recovery mark the run as an error. Persist
+        # the request first so linked work can distinguish either from a crash.
+        outcome, winning_action = await self._request_durable_cancel(run_id, action=action)
+        if outcome is None:
+            # Pending coordination wakeups require a durable cancellation fence.
+            if store_status == "pending" and row.get("origin_kind") == "coordination_wakeup":
+                return CancelOutcome.lease_valid_elsewhere
+        elif outcome != CancelOutcome.requested:
+            return outcome
         if not is_lease_expired(lease_expires_at, grace_seconds=grace_seconds):
-            return await self._request_remote_cancel(run_id, action=action)
-
-        if store_status == "pending" and row.get("origin_kind") == "coordination_wakeup":
-            # Both takeover and orphan recovery end in error. Record the user
-            # request first so either winner leaves a cancellation fence.
-            outcome, _ = await self._request_durable_cancel(run_id, action=action)
-            if outcome != CancelOutcome.requested:
-                return outcome
+            return outcome or CancelOutcome.lease_valid_elsewhere
 
         take_over_msg = f"Run reclaimed by worker {self._worker_id}: the owning worker ({row.get('owner_worker_id') or 'unknown'}) stopped renewing its lease and is presumed dead."
         try:
@@ -2481,7 +2481,9 @@ class RunManager:
             )
         except Exception:
             logger.warning("Take-over claim for run %s failed with exception", run_id, exc_info=True)
-            return CancelOutcome.unknown
+            if outcome is None:
+                return CancelOutcome.unknown
+            taken = False
 
         if taken:
             if self._recovery_terminal_publisher is not None:
@@ -2496,30 +2498,25 @@ class RunManager:
                 )
                 if target is not None:
                     await self._recovery_terminal_publisher.publish(target)
-            logger.warning("Run %s taken over by worker %s (action=%s)", run_id, self._worker_id, action)
+            logger.warning("Run %s taken over by worker %s (action=%s)", run_id, self._worker_id, winning_action or action)
             return CancelOutcome.taken_over
 
-        # The conditional UPDATE matched 0 rows. Two causes:
-        #   (a) the owner renewed the lease → persist a cancellation request.
-        #   (b) the row went terminal between our read and the claim
-        #       (run finished, or another worker already took it over)
-        #       → not_cancellable or taken_over.
-        # Re-read to distinguish.
+        # Distinguish a lease renewal from a racing terminal write.
         try:
             fresh = await self._store.get(run_id)
         except Exception:
             fresh = None
         if fresh is None:
-            return CancelOutcome.unknown
+            # A failed read cannot undo a confirmed durable cancellation.
+            return outcome or CancelOutcome.unknown
         fresh_status = fresh.get("status")
-        if fresh_status not in ("pending", "running"):
-            if fresh_status == "error":
-                logger.info("Run %s takeover lost to another worker already at error", run_id)
-                return CancelOutcome.taken_over
-            return self._durable_rollback_rejection(fresh, action) or CancelOutcome.not_cancellable
-        # Row is still active — lease was renewed by the owner while the
-        # takeover raced. Notify that owner instead of exposing routing as 409.
-        return await self._request_remote_cancel(run_id, action=action)
+        if fresh_status in ("pending", "running"):
+            return outcome or CancelOutcome.lease_valid_elsewhere
+        if fresh_status == "error":
+            return CancelOutcome.taken_over
+        if fresh_status == "interrupted":
+            return self._durable_rollback_rejection(fresh, action) or CancelOutcome.requested
+        return CancelOutcome.not_cancellable
 
     def _compute_lease_expires_at(self) -> str | None:
         """Return the lease expiry ISO timestamp for a freshly created run.

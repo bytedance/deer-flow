@@ -1281,12 +1281,15 @@ async def test_cancel_during_tool_assembly_skips_launch(monkeypatch, tmp_path) -
         item_task = asyncio.create_task(service._execute_item(item, lease_owner="assembly-claim"))
         assert await asyncio.to_thread(assembly_started.wait, 15)
 
-        cancelled = await service.cancel_batch(batch_id="batch-1", user_id="user-1")
+        # Ordinary SDK cancellation must still work with the original repository signature.
+        with patch.object(repository, "cancel_batch", wraps=repository.cancel_batch) as cancel:
+            cancelled = await service.cancel_batch(batch_id="batch-1", user_id="user-1")
         assert cancelled is not None
 
         assembly_release.set()
         await asyncio.wait_for(item_task, timeout=10)
 
+        cancel.assert_awaited_once_with("batch-1", user_id="user-1")
         assert launched == [], "cancelled work must not launch after assembly"
         batch = await repository.get_batch("batch-1", user_id="user-1")
         assert batch is not None

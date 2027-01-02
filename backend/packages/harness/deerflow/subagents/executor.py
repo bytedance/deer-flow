@@ -1080,6 +1080,7 @@ class SubagentExecutor:
         parent_sandbox_skills: tuple[str, ...] | None = None,
         *,
         guardrail_recorder: Any | None = None,
+        admission_check: Callable[[], Awaitable[bool]] | None = None,
     ):
         """Initialize the executor.
 
@@ -1175,6 +1176,7 @@ class SubagentExecutor:
         # Guardrail attribution propagated from the parent runtime context.
         self.user_role = user_role
         self._principal_resolver = principal_resolver
+        self._admission_check = admission_check
         self.oauth_provider = oauth_provider
         self.oauth_id = oauth_id
         self.run_id = run_id
@@ -1987,6 +1989,10 @@ class SubagentExecutor:
                         except Exception as exc:
                             result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
                             return result
+                    # A linked batch can lose its lease while queued or resolving its owner.
+                    if self._admission_check is not None and not await self._admission_check():
+                        result.try_set_terminal(SubagentStatus.CANCELLED)
+                        return result
                     with result._state_lock:
                         if result.status.is_terminal:
                             return result
