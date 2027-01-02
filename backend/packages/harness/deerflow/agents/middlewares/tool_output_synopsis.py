@@ -209,8 +209,10 @@ def _build_raw_sample(content: str, *, head_budget: int, tail_budget: int, exist
     If the synopsis already provides a sample (binary-like output), use
     it directly. Otherwise slice head_budget bytes from the start and
     tail_budget bytes from the end, snapping to line boundaries so
-    previews end on clean line breaks. Avoids duplicate bytes when the
-    two slices would overlap.
+    previews end on clean line breaks. A snap gives up at most half of a
+    slice: a long line beside a short one is cut mid-line, because dropping
+    it would leave only the short line. Avoids duplicate bytes when the two
+    slices would overlap.
     """
     if existing:
         return existing
@@ -221,16 +223,16 @@ def _build_raw_sample(content: str, *, head_budget: int, tail_budget: int, exist
     parts: list[str] = []
     if head_budget > 0:
         head = content[:head_budget]
-        # Snap to the last newline within the budget for clean truncation.
-        snap = head.rfind("\n")
+        # Snap to the last newline in the second half for clean truncation.
+        snap = head.rfind("\n", len(head) // 2)
         if snap > 0:
             head = head[:snap]
         parts.append(head)
     if tail_budget > 0 and head_budget + tail_budget < len(content):
         tail = content[-tail_budget:]
-        # Snap to the first newline within the tail for clean truncation.
-        snap = tail.find("\n")
-        if snap >= 0 and snap < len(tail) - 1:
+        # Snap to the first newline in the first half for clean truncation.
+        snap = tail.find("\n", 0, len(tail) // 2)
+        if snap >= 0:
             tail = tail[snap + 1 :]
         parts.append(tail)
     if len(parts) == 2:
