@@ -1,8 +1,15 @@
 """Archive is an owner-scoped list filter, never deletion or run state."""
 
+from uuid import uuid4
+
+import httpx
 import pytest
+from _router_auth_helpers import make_authed_test_app
 from langgraph.store.memory import InMemoryStore
 
+from app.gateway.auth.models import User
+from app.gateway.routers.threads import router as threads_router
+from deerflow.persistence.thread_meta import THREAD_PINNED_METADATA_KEY
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
 
@@ -57,3 +64,49 @@ async def test_restore_preserves_thread_metadata_status_and_timestamps(archive_s
     assert restored["status"] == original["status"]
     assert restored["metadata"] == {"deerflow_pinned": True, ARCHIVED: False}
     assert len(await store.search(archived=False, user_id="owner")) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reader", ["get", "search"])
+async def test_local_metadata_edits_leave_http_search_unchanged(archive_store, reader):
+    user = User(id=uuid4(), email="archive@example.com", password_hash="x", system_role="user")
+    owner = str(user.id)
+    app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
+    app.state.thread_store = archive_store
+    app.include_router(threads_router)
+    metadata = {ARCHIVED: False, THREAD_PINNED_METADATA_KEY: False, "nested": {"items": ["original"]}}
+    await archive_store.create("weekly", user_id=owner, display_name="Weekly report", metadata=metadata)
+    # Sorts before "weekly" even if the store assigns both the same timestamp.
+    await archive_store.create("z-monthly", user_id=owner, display_name="Monthly report")
+
+    filters = {"archived": False, "query": "weekly", "limit": 1}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        before = await client.post("/api/threads/search", json=filters)
+        assert before.status_code == 200
+        assert [row["thread_id"] for row in before.json()] == ["weekly"]
+
+        if reader == "get":
+            view = await archive_store.get("weekly", user_id=owner)
+        else:
+            (view,) = await archive_store.search(query="weekly", user_id=owner)
+        view["metadata"][THREAD_PINNED_METADATA_KEY] = True
+        ordered = await client.post("/api/threads/search", json={"archived": False})
+        assert ordered.status_code == 200
+        assert [row["thread_id"] for row in ordered.json()] == ["z-monthly", "weekly"]
+
+        view["metadata"][ARCHIVED] = True
+        view["metadata"]["nested"]["items"].append("local edit")
+
+        after = await client.post("/api/threads/search", json=filters)
+        assert after.status_code == 200
+        assert after.json() == before.json()
+
+        # The filters are live: an explicit store update still takes effect.
+        await archive_store.update_metadata("weekly", {THREAD_PINNED_METADATA_KEY: True}, touch=False, user_id=owner)
+        pinned = await client.post("/api/threads/search", json={"archived": False})
+        assert pinned.status_code == 200
+        assert [row["thread_id"] for row in pinned.json()] == ["weekly", "z-monthly"]
+        await archive_store.update_metadata("weekly", {ARCHIVED: True}, touch=False, user_id=owner)
+        archived = await client.post("/api/threads/search", json=filters)
+        assert archived.status_code == 200
+        assert archived.json() == []
