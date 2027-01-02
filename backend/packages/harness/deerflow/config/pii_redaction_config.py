@@ -23,6 +23,11 @@ class PiiRedactionConfig(BaseModel):
         default=False,
         description="Whether to enable PII redaction in model-bound context",
     )
+    allow_raw_artifact_handoff: bool = Field(
+        default=False,
+        strict=True,
+        description="Allow opted-in Coordinator Workers to receive unredacted archived files while PII redaction is enabled.",
+    )
     redact_email: bool = Field(
         default=True,
         description="Redact email addresses",
@@ -54,6 +59,10 @@ class PiiRedactionConfig(BaseModel):
             "fingerprint of the raw values."
         ),
     )
+
+    @property
+    def permits_raw_artifact_handoff(self) -> bool:
+        return not self.enabled or self.allow_raw_artifact_handoff
 
     @model_validator(mode="after")
     def _token_secret_required_when_enabled(self) -> "PiiRedactionConfig":

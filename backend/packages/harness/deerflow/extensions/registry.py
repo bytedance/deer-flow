@@ -7,6 +7,7 @@ runtime projection.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import re
 from collections.abc import Callable, Iterator, Sequence
@@ -22,6 +23,8 @@ from deerflow_extension_api import (
     DocumentConverterRegistry,
     ExtensionData,
     ExtensionService,
+    MemoryBackendFactory,
+    MemoryBackendRegistry,
     MiddlewareContributor,
     RunEventStoreFactory,
     RunEventStoreRegistry,
@@ -31,7 +34,12 @@ from deerflow_extension_api import (
 from deerflow_extension_api import ExtensionRegistry as ExtensionRegistryContract
 from deerflow_extension_api.plugins import BrowserAssets, BrowserModule, PluginContribution
 
-from deerflow.constants import BUILTIN_RUN_EVENT_BACKENDS, RUN_EVENTS_BACKEND_PATTERN
+from deerflow.constants import (
+    BUILTIN_MEMORY_BACKENDS,
+    BUILTIN_RUN_EVENT_BACKENDS,
+    MEMORY_BACKEND_NAME_PATTERN,
+    RUN_EVENTS_BACKEND_PATTERN,
+)
 from deerflow.extensions.model_access import ModelInvocationScope, ModelInvocationService
 
 _Entry = tuple[str, Any]
@@ -71,6 +79,8 @@ class LoadedExtensions:
     run_event_store_factories: tuple[tuple[str, tuple[str, RunEventStoreFactory]], ...] = ()
     #: ``(source, (name, suffixes, convert))``; no suffix appears twice.
     document_converters: tuple[tuple[str, tuple[str, tuple[str, ...], DocumentConverter]], ...] = ()
+    #: ``(source, (name, manager_class, factory))``; names are unique and non-built-in.
+    memory_backends: tuple[tuple[str, tuple[str, type[Any], MemoryBackendFactory | None]], ...] = ()
     documentation: tuple[tuple[str, dict], ...] = ()
 
     # Precomputed attributes, not methods: hook sites read one attribute to
@@ -104,6 +114,7 @@ class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
         self._workspace_search_providers: list[_Entry] = []
         self._run_event_stores: list[_Entry] = []
         self._document_converters: list[_Entry] = []
+        self._memory_backends: list[_Entry] = []
         self._current_source: str | None = None
         self._model_access: ModelInvocationScope | None = None
 
@@ -234,6 +245,31 @@ class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
                 raise ValueError(f"Document suffix {shared[0]!r} of converter {name!r} is already converted by {existing!r} from extension {source}")
         self._document_converters.append((self._source(), (name, claimed, convert)))
 
+    def _memory_backend(
+        self,
+        name: str,
+        manager_class: type[Any],
+        *,
+        factory: MemoryBackendFactory | None = None,
+    ) -> None:
+        # Reached only through the MemoryBackendRegistry handle. Import
+        # MemoryManager lazily so extensions/ stays below agents/ at import time.
+        from deerflow.agents.memory.manager import MemoryManager
+
+        if not isinstance(name, str) or not re.fullmatch(MEMORY_BACKEND_NAME_PATTERN, name) or name in BUILTIN_MEMORY_BACKENDS:
+            raise ValueError(f"Invalid or reserved memory backend name: {name!r}")
+        if not isinstance(manager_class, type) or not issubclass(manager_class, MemoryManager) or inspect.isabstract(manager_class):
+            raise ValueError(f"Memory backend {name!r} needs a concrete MemoryManager subclass, got {manager_class!r}")
+        search_overridden = manager_class.search is not MemoryManager.search
+        if manager_class.supports_search != search_overridden:
+            raise ValueError(f"Memory backend {name!r} class {manager_class.__name__}.supports_search={manager_class.supports_search!r} is inconsistent with search()")
+        if factory is not None and not _is_sync_callable(factory):
+            raise ValueError(f"Memory backend {name!r} factory needs a synchronous callable that returns a {manager_class.__name__} instance")
+        for source, (existing, _, _) in self._memory_backends:
+            if existing == name:
+                raise ValueError(f"Duplicate memory backend name {name!r}: already registered by extension {source}")
+        self._memory_backends.append((self._source(), (name, manager_class, factory)))
+
     def task_lifecycle(self, contributor: TaskLifecycleContributor) -> None:
         self._task_lifecycle.append((self._source(), contributor))
 
@@ -281,6 +317,7 @@ class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
             self._workspace_search_providers,
             self._run_event_stores,
             self._document_converters,
+            self._memory_backends,
         ):
             bucket[:] = [entry for entry in bucket if entry[0] != source]
 
@@ -299,6 +336,7 @@ class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
             len(self._workspace_search_providers),
             len(self._run_event_stores),
             len(self._document_converters),
+            len(self._memory_backends),
         )
 
     def rollback_to(self, mark: tuple[int, ...]) -> None:
@@ -322,6 +360,7 @@ class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
                 self._workspace_search_providers,
                 self._run_event_stores,
                 self._document_converters,
+                self._memory_backends,
             ),
             mark,
             strict=True,
@@ -343,12 +382,28 @@ class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
             workspace_search_providers=tuple(self._workspace_search_providers),
             run_event_store_factories=tuple(self._run_event_stores),
             document_converters=tuple(self._document_converters),
+            memory_backends=tuple(self._memory_backends),
             has_middleware_contributors=bool(self._middlewares),
             has_task_lifecycle=bool(self._task_lifecycle),
             has_system_model_observers=bool(self._system_model_observers),
             has_agent_assembly_observers=bool(self._agent_assembly_observers),
             needs_task_store=bool(self._middlewares or self._task_lifecycle or self._system_model_observers or self._context_compaction_observers),
         )
+
+
+def _is_sync_callable(fn: Any) -> bool:
+    """Return True iff ``fn`` is callable and neither coroutine nor async generator."""
+    if not callable(fn):
+        return False
+    target = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
+        return False
+    call_attr = getattr(type(target), "__call__", None)
+    if inspect.iscoroutinefunction(call_attr) or inspect.isasyncgenfunction(call_attr):
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,9 +426,26 @@ class _DocumentConverters:
         self._registry._document_converter(name, suffixes, convert)
 
 
+@dataclass(frozen=True, slots=True)
+class _MemoryBackends:
+    """Use the active install's attribution and rollback bucket on every call."""
+
+    _registry: ExtensionRegistry
+
+    def memory_backend(
+        self,
+        name: str,
+        manager_class: type[Any],
+        *,
+        factory: MemoryBackendFactory | None = None,
+    ) -> None:
+        self._registry._memory_backend(name, manager_class, factory=factory)
+
+
 _CAPABILITY_FACTORIES: dict[type, Callable[[ExtensionRegistry], object]] = {
     RunEventStoreRegistry: _RunEventStores,
     DocumentConverterRegistry: _DocumentConverters,
+    MemoryBackendRegistry: _MemoryBackends,
 }
 
 
