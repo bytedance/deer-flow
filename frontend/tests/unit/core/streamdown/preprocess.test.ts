@@ -152,10 +152,144 @@ test("normalizeStreamdownMathMarkdown leaves fenced and indented code untouched"
   expect(normalizeStreamdownMathMarkdown(input)).toBe(expected);
 });
 
+test("normalizeStreamdownMathMarkdown converts math in nested list items", () => {
+  const input = [
+    "1. Press ` to open:",
+    "    - The root is \\(x_1\\).",
+    "\t- Tab \\(x_2\\)",
+    "",
+    "    \\[",
+    "    x = 1",
+    "\\]",
+    "",
+    "2. Next \\(y\\)",
+  ].join("\n");
+  const expected = [
+    "1. Press ` to open:",
+    "    - The root is $x_1$.",
+    "\t- Tab $x_2$",
+    "",
+    "    $$",
+    "    x = 1",
+    "    $$",
+    "",
+    "2. Next $y$",
+  ].join("\n");
+  expect(normalizeStreamdownMathMarkdown(input)).toBe(expected);
+});
+
+test("normalizeStreamdownMathMarkdown leaves code in list items untouched", () => {
+  const code = [
+    "- Item",
+    "",
+    "      \\(indented\\)",
+    "",
+    "    - ~~~tex",
+    "      \\(tilde\\)",
+    "      ~~~",
+    "    ````md",
+    "    ```tex",
+    "    \\(`nested`\\)",
+    "    ```",
+    "    ````",
+    "",
+    "Outside",
+    "",
+    "    \\(top level\\)",
+    "",
+  ].join("\n");
+  expect(normalizeStreamdownMathMarkdown(`${code}\\(x\\)`)).toBe(`${code}$x$`);
+});
+
+test("normalizeStreamdownMathMarkdown goes back to the enclosing list item", () => {
+  const input = [
+    "- one",
+    "  - two",
+    "    - three",
+    "",
+    "    \\(x\\)",
+    "",
+    "        \\(code in two\\)",
+    "",
+    "  \\(y\\)",
+    "",
+    "      \\(code in one\\)",
+    "  1. four",
+    "",
+    "     \\(z\\)",
+  ].join("\n");
+  const expected = input
+    .replace("\\(x\\)", "$x$")
+    .replace("\\(y\\)", "$y$")
+    .replace("\\(z\\)", "$z$");
+  expect(normalizeStreamdownMathMarkdown(input)).toBe(expected);
+});
+
+test("normalizeStreamdownMathMarkdown converts less indented items after text", () => {
+  // The second line has too little indentation for a nested item, but code
+  // cannot start right after text.
+  expect(
+    normalizeStreamdownMathMarkdown(
+      "  1. one\n    - \\(x\\)\n\n    \\(code\\)",
+    ),
+  ).toBe("  1. one\n    - $x$\n\n    \\(code\\)");
+});
+
+test("normalizeStreamdownMathMarkdown stays linear on long marker runs", () => {
+  // Takes a few milliseconds per line. Rescanning the rest of the line for
+  // every marker or backtick would take seconds to minutes.
+  for (const line of [
+    "- ".repeat(200_000) + "x",
+    "- 1. * ".repeat(100_000) + "x",
+    "- " + " ".repeat(200_000) + "x",
+    "`".repeat(200_000) + " x`",
+    "- \\[ ] x\n".repeat(20_000),
+    "\\(x ".repeat(50_000),
+  ]) {
+    const start = performance.now();
+    const result = normalizeStreamdownMathMarkdown(`\\(y\\)\n\n${line}`);
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(result).toBe(`$y$\n\n${line}`);
+  }
+});
+
 test("compactDisplayMathBlocks keeps display math as display math", () => {
   const input = ["Before", "$$", "x", "=", "y", "$$", "After"].join("\n");
   const expected = ["Before", "$$", "x = y", "$$", "After"].join("\n");
   expect(compactDisplayMathBlocks(input)).toBe(expected);
+});
+
+test("compactDisplayMathBlocks keeps display math in its list item", () => {
+  const input = [
+    "- $$",
+    "  x",
+    "  = y",
+    "  $$",
+    "- Item",
+    "",
+    "  $$",
+    "  a",
+    "  = b",
+    "  $$",
+    "    - Nested",
+  ].join("\n");
+  const expected = [
+    "- $$",
+    "  x = y",
+    "  $$",
+    "- Item",
+    "",
+    "  $$",
+    "  a = b",
+    "  $$",
+    "    - Nested",
+  ].join("\n");
+  expect(compactDisplayMathBlocks(input)).toBe(expected);
+});
+
+test("compactDisplayMathBlocks stops at the end of the list item", () => {
+  const input = ["- $$", "  x", "- Next", "", "$$", "y", "$$"].join("\n");
+  expect(compactDisplayMathBlocks(input)).toBe(input);
 });
 
 test("compactDisplayMathBlocks preserves TeX comments in display math", () => {

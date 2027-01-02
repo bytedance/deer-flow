@@ -221,6 +221,140 @@ test("sanitize step preserves legitimate artifact HTML", () => {
   expect(html).toContain('width="100"');
 });
 
+test("renders LaTeX delimiters inside nested list items", () => {
+  const html = renderSharedMarkdown(
+    [
+      "1. **Solve**",
+      "    - The root is \\(x_1\\).",
+      "",
+      "    \\[",
+      "    x = 1",
+      "    \\]",
+      "",
+      "2. Next",
+    ].join("\n"),
+  );
+  expect(html.match(/class="katex"/g)).toHaveLength(2);
+  expect(html.match(/class="katex-display"/g)).toHaveLength(1);
+  expect(html).not.toContain("(x_1)");
+});
+
+test("keeps LaTeX delimiters in code after a nested list", () => {
+  // The fence has one extra space, but belongs to the outer item.
+  const html = renderSharedMarkdown(
+    [
+      "- one",
+      "  - two",
+      "",
+      "   ~~~",
+      "  \\(literal\\)",
+      "  ~~~",
+      "",
+      "  After \\(x\\)",
+    ].join("\n"),
+  );
+  expect(html).toContain("\\(literal\\)");
+  expect(html.match(/class="katex"/g)).toHaveLength(1);
+});
+
+test("renders the whole display formula next to its delimiters", () => {
+  // remark-math drops text after an opening "$$" and does not see a closing
+  // "$$" that shares its line.
+  const formula = renderSharedMarkdown("$$\nx =\n42\n$$");
+  const katex = /<span class="katex-display">.*<\/span>/.exec(formula)![0];
+  expect(katex).toContain(">x<");
+  expect(katex).toContain(">42<");
+
+  for (const lines of [
+    ["- foo", "    - \\[x =", "      42", "      \\]", "", "- next"],
+    ["- foo", "    - \\[x =", "42\\]", "", "- next"],
+    ["- foo", "    - Then \\[x =", "      42", "      \\], next"],
+    ["- \\[x =", "  42", "  \\]", "- next"],
+    ["\\[x =", "42", "\\]", "", "next"],
+    ["Then \\[x =", "42\\], next"],
+  ]) {
+    const html = renderSharedMarkdown(lines.join("\n"));
+    expect(html).toContain(katex);
+    expect(html.replace(katex, "")).toContain("next");
+    expect(html).not.toContain("$$");
+  }
+});
+
+test("does not turn text after a display formula into code", () => {
+  const html = renderSharedMarkdown(
+    [
+      "- **Energy**",
+      "     \\[",
+      "     E = mc^2",
+      "     \\] where \\(m\\) is mass",
+    ].join("\n"),
+  );
+  expect(html.match(/class="katex"/g)).toHaveLength(2);
+  expect(html).not.toContain("<pre");
+  expect(html).not.toContain("code-block");
+});
+
+test("renders formulas after a code fence that its list item ends", () => {
+  const html = renderSharedMarkdown(
+    [
+      "  1. one",
+      "     ```py",
+      "     x",
+      "",
+      "    \\(y\\)",
+      "     ```",
+      "",
+      "Later \\(z\\)",
+    ].join("\n"),
+  );
+  expect(html).toContain("\\(y\\)");
+  expect(html.match(/class="katex"/g)).toHaveLength(1);
+});
+
+test("keeps text after a bracket that is never closed", () => {
+  for (const [opening, shown] of [
+    ["- \\[ ] Write tests", "[ ] Write tests"],
+    ["- \\[E = mc^2", "[E = mc^2"],
+    ["- a\n    - \\[E = mc^2", "[E = mc^2"],
+    ["- a\n    - Use \\(x here", "Use (x here"],
+  ]) {
+    const html = renderSharedMarkdown(
+      [opening, "- Second", "", "Text", "", "\\[", "y", "\\]", "", "End"].join(
+        "\n",
+      ),
+    );
+    for (const text of [shown!, "Second", "Text", "End"]) {
+      expect(html).toContain(text);
+    }
+    expect(html.match(/class="katex"/g)).toHaveLength(1);
+  }
+});
+
+test("renders display formulas that contain square brackets", () => {
+  for (const formula of [
+    "- \\[1] + x\n  + y\n  \\]",
+    "- \\[ [1]\n  + x\n  + y \\]",
+    "\\[\nx \\\\[2pt]\ny\n\\]",
+  ]) {
+    const html = renderSharedMarkdown(`${formula}\n\nEnd`);
+    expect(html.match(/class="katex-display"/g)).toHaveLength(1);
+    expect(html).toContain("End");
+    expect(html).not.toContain("katex-error");
+  }
+});
+
+test("renders a display formula while it is still streaming", () => {
+  for (const end of ["", "\n"]) {
+    const html = renderSharedMarkdown(`- a\n    - \\[\n      x = 42${end}`);
+    expect(html).toContain('class="katex-display"');
+    expect(html).toContain(">42<");
+  }
+  // Square brackets inside the formula do not turn it back into text.
+  for (const formula of ["E[X] = 1", "x \\in (0, 1]", "a \\\\[2pt] b"]) {
+    expect(renderSharedMarkdown(`\\[ ${formula}`)).toContain('class="katex"');
+  }
+});
+
 test("sanitize step does not break KaTeX math rendering", () => {
   const html = renderArtifactMarkdown(
     ["Inline $x^2$ math", "", "$$", "E=mc^2", "$$"].join("\n"),
