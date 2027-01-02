@@ -129,6 +129,28 @@ def update_agent(
     if channel_name in _UNTRUSTED_CHANNELS:
         return _err(f"update_agent is disabled on the {channel_name!r} channel. Self-mutation requests must come from an operator-trusted surface (chat UI or the HTTP API), not a webhook fan-out.")
 
+    # Operator kill switch. The lead-agent factory and the configured-tool
+    # loader both skip this tool when the switch is off, but a custom factory
+    # can still re-attach it; refuse at execution so the setting holds no
+    # matter how the tool was registered. Prefer the run's trusted config
+    # snapshot; if the policy cannot be resolved, fail closed instead of
+    # treating an unreadable config as permission to write.
+    config_snapshot = runtime.context.get("app_config") if runtime.context else None
+    try:
+        # A tool invocation always carries the run's snapshot in production.
+        # Direct callers (tests, custom factories) may not; keep the historical
+        # enabled default there. Older or partial snapshots may also lack the
+        # section; a missing field is "not opted out", not an unreadable policy.
+        if config_snapshot is None:
+            operator_enabled = True
+        else:
+            agents_api = getattr(config_snapshot, "agents_api", None)
+            operator_enabled = getattr(agents_api, "self_update_enabled", True)
+    except Exception:
+        return _err("Cannot resolve agents_api.self_update_enabled from the operator configuration; refusing update_agent.")
+    if not operator_enabled:
+        return _err("update_agent is disabled by the operator (agents_api.self_update_enabled=false).")
+
     if soul is None and description is None and skills is None and tool_groups is None and model is None:
         return _err('No fields provided. Pass at least one of: soul, description, skills, tool_groups, model. Omit unchanged fields instead of passing null-like strings such as "null", "none", or "undefined".')
 
