@@ -146,6 +146,7 @@ test.each([0, 1, 4, 5])(
     const requests: Array<{
       url: string;
       method: string | undefined;
+      cache: RequestCache | undefined;
       lastEventId: string | null;
     }> = [];
     const fetchFn = rs.fn(async (_url: string | URL, init?: RequestInit) => {
@@ -153,6 +154,7 @@ test.each([0, 1, 4, 5])(
       requests.push({
         url: String(_url),
         method: init?.method,
+        cache: init?.cache,
         lastEventId: headers.get("Last-Event-ID"),
       });
       if (requests.length === 1) {
@@ -208,6 +210,7 @@ test.each([0, 1, 4, 5])(
       {
         url: "http://localhost:2026/mock/api/threads/thread-reconnect/runs/stream",
         method: "POST",
+        cache: undefined,
         lastEventId: null,
       },
       ...Array.from({ length: recoveryFailures + 1 }, (_, attempt) => ({
@@ -218,6 +221,7 @@ test.each([0, 1, 4, 5])(
                 "/threads/thread-reconnect/runs/run-reconnect/stream?",
               ),
         method: "GET",
+        cache: "no-store",
         lastEventId: "1-0",
       })),
     ]);
