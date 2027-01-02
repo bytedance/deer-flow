@@ -200,3 +200,14 @@ def test_article_to_message_with_images():
     art_rel = Article("Test Relative Image", '<img src="/assets/pic.png">', url="https://example.com/base/")
     msg_rel = art_rel.to_message()
     assert any(block.get("type") == "image_url" and block["image_url"]["url"] == "https://example.com/assets/pic.png" for block in msg_rel)
+
+    # Image with a title attribute: markdownify emits ![alt](url "title"),
+    # and the title must not be glued onto the URL.
+    art_title = Article("Test Title Image", '<img src="https://example.com/cat.png" alt="cat" title="A cat">')
+    msg_title = art_title.to_message()
+    assert any(block.get("type") == "image_url" and block["image_url"]["url"] == "https://example.com/cat.png" for block in msg_title)
+
+    # Image URL containing balanced parentheses must not be truncated.
+    art_paren = Article("Test Paren Image", '<img src="https://example.com/b_(1).png">')
+    msg_paren = art_paren.to_message()
+    assert any(block.get("type") == "image_url" and block["image_url"]["url"] == "https://example.com/b_(1).png" for block in msg_paren)
