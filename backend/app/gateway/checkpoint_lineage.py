@@ -14,6 +14,7 @@ from app.gateway.utils import sanitize_log_param
 from deerflow.runtime.checkpoint_classification import _snapshot_versions, has_duration_stamps_without_marker, is_duration_only_checkpoint
 from deerflow.runtime.checkpoint_classification import channel_versions_match as channel_versions_match
 from deerflow.runtime.checkpoint_state import CheckpointStateUnavailable
+from deerflow.runtime.langgraph_thread_state_store import thread_state_store_for_accessor
 
 logger = logging.getLogger(__name__)
 
@@ -111,26 +112,22 @@ async def resolve_history_versions(
 
 
 async def resolve_channel_versions(accessor: Any, snapshot: Any) -> dict[str, Any] | None:
-    """Persisted ``channel_versions`` for *snapshot*, fetching raw when absent.
-
-    Materialized accessor snapshots (``StateSnapshot``) do not carry the
-    checkpoint payload, so the version maps the Postgres stamp fallback needs
-    are re-read from the raw checkpoint tuple. The degraded raw read path
-    already exposes the same map, so it never needs the extra read.
-    """
+    """Use inline versions when available, otherwise read the selected record."""
 
     versions = _snapshot_versions(snapshot)
     if versions is not None:
         return versions
-    getter = getattr(accessor, "aget_tuple", None)
     config = getattr(snapshot, "config", None)
-    if callable(getter) and isinstance(config, dict):
-        try:
-            tup = await getter(config)
-        except Exception:
-            return None
-        return _snapshot_versions(tup)
-    return None
+    if not isinstance(config, dict) or _config_identity(config) is None:
+        return None  # An unpinned read could return a different head.
+    store = thread_state_store_for_accessor(accessor)
+    if store is None:
+        return None
+    try:
+        record = await store.aget_checkpoint(config)
+    except Exception:
+        return None
+    return record.channel_versions if record is not None else None
 
 
 async def resolve_versions_memoized(

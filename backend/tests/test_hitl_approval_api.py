@@ -1250,6 +1250,7 @@ async def test_pending_interrupts_fall_back_to_sync_saver_history():
     from langgraph.types import interrupt
 
     from app.gateway.hitl_approval import _interrupt_from_checkpoint_history, _pending_interrupts_from_checkpoint_history, has_any_pending_interrupt
+    from deerflow.runtime import LangGraphThreadStateStore
 
     class SyncOnlySaver(InMemorySaver):
         def alist(self, *args, **kwargs):
@@ -1270,7 +1271,7 @@ async def test_pending_interrupts_fall_back_to_sync_saver_history():
     config = {"configurable": {"thread_id": "sync-saver-pause"}}
     await graph.ainvoke({"messages": [HumanMessage(content="go")]}, config)
 
-    pending = await _pending_interrupts_from_checkpoint_history(saver, config)
+    pending = await _pending_interrupts_from_checkpoint_history(LangGraphThreadStateStore(saver), config)
     recovered = await _interrupt_from_checkpoint_history(SimpleNamespace(checkpointer=saver), config, payload)
 
     assert len(pending) == 1

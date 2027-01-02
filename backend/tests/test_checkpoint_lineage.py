@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -24,6 +25,7 @@ from app.gateway.checkpoint_lineage import (
     resolve_channel_versions,
     resolve_stamp_candidate_versions,
 )
+from deerflow.runtime import LangGraphThreadStateStore, ThreadCheckpointRecord, ThreadStateSnapshot, ThreadStateStore
 from deerflow.runtime.checkpoint_state import CheckpointStateUnavailable
 
 THREAD_ID = "thread-1"
@@ -557,9 +559,7 @@ def test_degraded_raw_read_accessor_classifies_via_carried_versions() -> None:
         head = await saver.aget_tuple(config)
         await _post_strip_writes(saver, head)
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
-        raw = _RawCheckpointReadAccessor(saver, "full")
+        raw = LangGraphThreadStateStore(saver, "full")
         leaf_snap = await raw.aget(config)
         parent_config = getattr(leaf_snap, "parent_config", None)
         parent_snap = await raw.aget(parent_config) if isinstance(parent_config, dict) else None
@@ -600,10 +600,8 @@ def test_degraded_raw_pending_read_happy_path_projects_valid_writes() -> None:
                 self.reads.append(config.get("configurable", {}).get("checkpoint_id"))
                 return tup
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
         saver = Saver()
-        read = await _RawCheckpointReadAccessor(saver, "full").aget_with_pending_writes({})
+        read = await LangGraphThreadStateStore(saver, "full").aget_with_pending_writes({})
 
         assert read.snapshot.values["messages"][0].content == "visible"
         assert read.checkpoint_id == _RAW_HEAD_ID
@@ -631,10 +629,8 @@ def test_degraded_raw_pending_read_reads_duration_parent_at_most_once() -> None:
                 self.reads.append(checkpoint_id)
                 return parent if checkpoint_id == _RAW_PARENT_ID else head
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
         saver = Saver()
-        read = await _RawCheckpointReadAccessor(saver, "full").aget_with_pending_writes({})
+        read = await LangGraphThreadStateStore(saver, "full").aget_with_pending_writes({})
 
         assert read.head_classification == "duration_only"
         assert saver.reads == [None, _RAW_PARENT_ID]
@@ -668,9 +664,7 @@ def test_degraded_raw_pending_read_tolerates_malformed_shapes(config_value, chec
             async def aget_tuple(self, _config):
                 return tup
 
-        from app.gateway.services import _RawCheckpointReadAccessor
-
-        read = await _RawCheckpointReadAccessor(Saver(), "full").aget_with_pending_writes({})
+        read = await LangGraphThreadStateStore(Saver(), "full").aget_with_pending_writes({})
 
         assert read.snapshot is not None
         assert read.head_classification == "unresolved"
@@ -700,12 +694,8 @@ class _CountingAccessor(_Accessor):
         return await super().aget(config)
 
 
-class _RawVersionAccessor:
-    """Accessor whose snapshots hide the payload, like langgraph's materialized ones.
-
-    ``aget_tuple`` is the only way to reach ``channel_versions`` from such a
-    snapshot, so every call models one serial Postgres roundtrip.
-    """
+class _VersionSaver:
+    """Each raw read behind the store models one serial Postgres roundtrip."""
 
     def __init__(self, tuples: dict[str, object]) -> None:
         self.tuples = tuples
@@ -724,6 +714,36 @@ def _hidden_snapshot(checkpoint_id: str, metadata: dict) -> SimpleNamespace:
         config={"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": "", "checkpoint_id": checkpoint_id}},
         metadata=dict(metadata),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal_changed", [False, True])
+async def test_lineage_resolves_postgres_stamps_through_the_store_protocol(goal_changed):
+    def config(key):
+        return {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": "", "checkpoint_id": key}}
+
+    parent = ThreadStateSnapshot(True, config("parent"), {}, {}, None, None)
+    candidate = ThreadStateSnapshot(True, config("candidate"), {}, _POSTGRES_DURATION_METADATA, parent.config, None)
+    head = ThreadStateSnapshot(True, config("head"), {"messages": [HumanMessage(id="target", content="next")]}, {}, candidate.config, None)
+    snapshots = {"parent": parent, "candidate": candidate}
+    versions = {"messages": 5}
+    records = {
+        "parent": ThreadCheckpointRecord("parent", {}, None, (), versions, None),
+        "candidate": ThreadCheckpointRecord("candidate", candidate.metadata, parent.config, (), {**versions, "goal": 1} if goal_changed else versions, None),
+    }
+    store = create_autospec(ThreadStateStore, instance=True, spec_set=True)
+    store.aget.side_effect = lambda cfg: snapshots[cfg["configurable"]["checkpoint_id"]]
+    store.aget_checkpoint.side_effect = lambda cfg: records[cfg["configurable"]["checkpoint_id"]]
+    assert not hasattr(store, "aget_tuple")
+
+    unpinned = ThreadStateSnapshot(True, {"configurable": {"thread_id": THREAD_ID}}, {}, {}, None, None)
+    assert await resolve_channel_versions(store, unpinned) is None
+    store.aget_checkpoint.assert_not_awaited()
+    resolved = await resolve_channel_versions(store, candidate)
+    parent_versions = await resolve_channel_versions(store, parent)
+    assert is_duration_only_checkpoint(candidate, parent=parent, versions=resolved, parent_versions=parent_versions) is (not goal_changed)
+    base = await find_checkpoint_before_message(store, head, "target", max_depth=3)
+    assert base is (candidate if goal_changed else parent)
 
 
 def test_lineage_walk_reads_a_refused_stamp_candidate_grandparent_once():
@@ -760,22 +780,23 @@ def test_stamp_candidate_versions_are_lazy_and_memoized():
     candidate = _hidden_snapshot("ckpt-candidate", _POSTGRES_DURATION_METADATA)
     parent = _hidden_snapshot("ckpt-parent", _POSTGRES_DURATION_METADATA)
     marker_decided = _hidden_snapshot("ckpt-marker", {"source": "update", "step": 3, "writes": {"runtime_run_duration": {"run_id": "run-1"}}})
-    accessor = _RawVersionAccessor(
+    saver = _VersionSaver(
         {
             "ckpt-candidate": SimpleNamespace(checkpoint={"channel_versions": {"messages": 5}}),
             "ckpt-parent": SimpleNamespace(checkpoint={"channel_versions": {"messages": 5}}),
         }
     )
+    accessor = LangGraphThreadStateStore(saver)
     cache: dict[tuple[str, str, str], object] = {}
 
     assert asyncio.run(resolve_stamp_candidate_versions(accessor, marker_decided, parent, cache)) == (None, None)
-    assert accessor.raw_reads == []
+    assert saver.raw_reads == []
 
     assert asyncio.run(resolve_stamp_candidate_versions(accessor, candidate, parent, cache)) == ({"messages": 5}, {"messages": 5})
-    assert accessor.raw_reads == ["ckpt-candidate", "ckpt-parent"]
+    assert saver.raw_reads == ["ckpt-candidate", "ckpt-parent"]
 
     assert asyncio.run(resolve_stamp_candidate_versions(accessor, parent, candidate, cache)) == ({"messages": 5}, {"messages": 5})
-    assert accessor.raw_reads == ["ckpt-candidate", "ckpt-parent"]
+    assert saver.raw_reads == ["ckpt-candidate", "ckpt-parent"]
 
     assert asyncio.run(resolve_stamp_candidate_versions(accessor, candidate, None, cache)) == (None, None)
-    assert accessor.raw_reads == ["ckpt-candidate", "ckpt-parent"]
+    assert saver.raw_reads == ["ckpt-candidate", "ckpt-parent"]

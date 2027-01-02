@@ -7,6 +7,7 @@ directly from ``deerflow.runtime``.
 
 from .checkpoint_state import CheckpointStateAccessor, CheckpointStateRead, CheckpointStateUnavailable, build_state_mutation_graph
 from .checkpointer import checkpointer_context, get_checkpointer, make_checkpointer, reset_checkpointer
+from .langgraph_thread_state_store import LangGraphThreadStateStore
 from .runs import (
     ORPHAN_RECOVERY_STOP_REASON,
     STARTUP_ORPHAN_RECOVERY_ERROR,
@@ -30,9 +31,15 @@ from .store import get_store, make_store, reset_store, store_context
 # optional extra and importing it here would load ``redis.asyncio`` in every
 # process. Import it from ``deerflow.runtime.stream_bridge.redis`` when needed.
 from .stream_bridge import END_SENTINEL, HEARTBEAT_SENTINEL, MemoryStreamBridge, StreamBridge, StreamEvent, StreamGap, StreamItem, StreamProducerLeaseState, make_stream_bridge
+from .thread_state_store import ThreadCheckpointRecord, ThreadStateRead, ThreadStateSnapshot, ThreadStateStore
 
 __all__ = [
     # checkpoint state
+    "ThreadStateStore",
+    "LangGraphThreadStateStore",
+    "ThreadStateSnapshot",
+    "ThreadStateRead",
+    "ThreadCheckpointRecord",
     "CheckpointStateAccessor",
     "CheckpointStateRead",
     "CheckpointStateUnavailable",

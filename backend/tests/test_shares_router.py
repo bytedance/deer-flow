@@ -186,7 +186,12 @@ async def test_anonymous_snapshot_and_files_are_immutable_and_scoped(share_app):
 async def test_branch_shares_only_artifacts_in_its_workspace(share_app, monkeypatch):
     ctx = share_app
     monkeypatch.setattr(threads, "get_paths", lambda: ctx.paths)
-    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", share_snapshot.build_thread_checkpoint_state_accessor)
+
+    async def branch_source_accessor(req, *, thread_id, **kwargs):
+        acc, cfg = await share_snapshot.build_thread_checkpoint_state_accessor(req, thread_id=thread_id, **kwargs)
+        return acc, cfg, None
+
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", branch_source_accessor)
     # The report predates both turns, so it is also in the replay base.
     source = ctx.config
     for turn in ("recap", "latest"):
@@ -341,6 +346,20 @@ async def test_copy_from_an_earlier_build_is_marked_once_the_thread_is_free(shar
     assert (await threads.get(thread_id, user_id=None))["metadata"][share_fork.SHARE_IMPORT_HISTORY_MARKED_KEY] is True
     await share_fork.ensure_share_import_history_marked(ctx.request, thread_id, threads=threads, metadata_timeout=5)
     assert (await accessor.aget(config)).config == marked.config
+
+
+async def test_import_uses_the_bound_history_beyond_the_recent_window(share_app):
+    from deerflow.utils.messages import IMPORTED_HISTORY_KEY
+
+    ctx = share_app
+    thread_id, accessor, config = await _copy_from_an_earlier_build(ctx)
+    for i in range(20):
+        await accessor.aupdate(config, {"title": f"change {i}"}, as_node="branch")
+    # A reader resolved separately from the bound accessor would miss the import.
+    ctx.app.state.checkpointer = InMemorySaver()
+    assert await share_fork.prepare_share_copy_compaction(ctx.request, thread_id, accessor, config, as_node="branch", metadata_timeout=5)
+    messages = (await accessor.aget(config)).values["messages"]
+    assert {message.id for message in messages if message.additional_kwargs.get(IMPORTED_HISTORY_KEY)} == {"copied-h", "copied-a"}
 
 
 async def test_copy_from_an_earlier_build_keeps_a_pending_interrupt(share_app, monkeypatch):
@@ -574,16 +593,14 @@ async def test_copy_whose_import_history_is_unreadable_is_kept_out_of_memory_unt
 
 def _fail_import_history_reads(ctx, monkeypatch):
     """Make reading a thread's checkpoint history raise, as an unavailable checkpoint store does."""
-    checkpointer = ctx.app.state.checkpointer
+    list_history = ctx.app.state.checkpointer.alist
 
-    class Failing:
-        def alist(self, *args, **kwargs):
+    def fail_complete_history(*args, **kwargs):
+        if kwargs.get("limit") is None:
             raise ConnectionError("checkpoint store unavailable")
+        return list_history(*args, **kwargs)
 
-        def __getattr__(self, name):
-            return getattr(checkpointer, name)
-
-    monkeypatch.setattr(share_fork, "get_checkpointer", lambda request: Failing())
+    monkeypatch.setattr(ctx.app.state.checkpointer, "alist", fail_complete_history)
 
 
 @_requires_db(full=True)

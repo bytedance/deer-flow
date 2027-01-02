@@ -11,6 +11,8 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime.langgraph_thread_state_store import thread_state_store_for_accessor
+from deerflow.runtime.thread_state_store import ThreadStateStore
 from deerflow.utils.messages import SUBAGENT_RESULT_MESSAGE_NAME, find_tool_dispatch_message_id
 
 from .inputs import GRAPH_INVOCATION_KEY, RunInputs
@@ -84,7 +86,7 @@ class ChildInputGate:
                     return None
 
 
-async def recover_steer_receipts(inputs: RunInputs, row: dict, accessor: CheckpointStateAccessor, config: dict) -> dict:
+async def recover_steer_receipts(inputs: RunInputs, row: dict, accessor: ThreadStateStore | CheckpointStateAccessor, config: dict) -> dict:
     """Use committed root channels only. A pending write is not a checkpoint receipt."""
     state = row["run_inputs"]
     groups = {}
@@ -93,19 +95,26 @@ async def recover_steer_receipts(inputs: RunInputs, row: dict, accessor: Checkpo
             invocation = state.get("steer_invocations", {}).get(item["id"])
             groups.setdefault(invocation, []).append(item["id"])
 
+    state_store = thread_state_store_for_accessor(accessor)
+    if state_store is None:
+        logger.warning("Could not verify Steer inputs for Run %s: unsupported checkpoint reader", inputs.run_id)
+        return state
+
     outcomes = {}
     for invocation, keys in groups.items():
         try:
             # Pin the selected root checkpoint before materializing. A live head
             # read can include pending writes and a later Run may now own the head.
             selector = {GRAPH_INVOCATION_KEY: invocation} if invocation else None
-            matches = [c async for c in accessor.checkpointer.alist(config, filter=selector, limit=1)]
+            matches = [record async for record in state_store.acheckpoint_history(config, metadata_filter=selector, limit=1)]
             if not matches:
                 continue
             saved = matches[0]
-            checkpoint_id = saved.checkpoint["id"]
+            checkpoint_id = saved.checkpoint_id
+            if not checkpoint_id:
+                continue
             snapshot = await accessor.aget({**config, "configurable": {**config["configurable"], "checkpoint_id": checkpoint_id}})
-            if snapshot.config["configurable"].get("checkpoint_id") != checkpoint_id or (invocation and snapshot.metadata.get(GRAPH_INVOCATION_KEY) != invocation):
+            if snapshot.config["configurable"].get("checkpoint_id") != checkpoint_id or (invocation and (snapshot.metadata or {}).get(GRAPH_INVOCATION_KEY) != invocation):
                 continue
             values = snapshot.values
             ids = []
@@ -116,7 +125,7 @@ async def recover_steer_receipts(inputs: RunInputs, row: dict, accessor: Checkpo
                 # Before the first delivery the channel can still belong to a previous Run.
                 if progress["run_id"] == inputs.run_id:
                     ids = progress["ids"]
-            elif "applied_run_inputs" in saved.checkpoint["channel_versions"]:
+            elif saved.channel_versions is not None and "applied_run_inputs" in saved.channel_versions:
                 # A version without its value can mean a missing checkpoint blob.
                 continue
             for key in keys:

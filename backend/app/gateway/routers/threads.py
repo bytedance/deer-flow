@@ -51,13 +51,14 @@ from app.gateway.checkpoint_mode_errors import (
 from app.gateway.checkpoint_mode_errors import (
     checkpoint_mode_http_error as _checkpoint_mode_http_error,
 )
-from app.gateway.deps import get_checkpointer, get_config, get_current_user_from_request, get_run_event_store, get_run_manager, get_run_store
+from app.gateway.deps import get_checkpointer, get_config, get_current_user_from_request, get_run_event_store, get_run_manager, get_run_store, get_thread_state_store
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.hitl_approval import find_pending_interrupts
 from app.gateway.internal_auth import get_trusted_internal_owner_user_id
 from app.gateway.services import (
     _THREAD_METADATA_SETUP_TIMEOUT_SECONDS,
     abuild_checkpoint_state_accessor,
+    abuild_checkpoint_state_accessor_with_schema,
     build_checkpoint_state_mutation_accessor,
     build_thread_checkpoint_state_accessor,
     build_thread_checkpoint_state_mutation_accessor,
@@ -75,8 +76,8 @@ from deerflow.config.summarization_config import ContextSize
 from deerflow.extensions import LoadedExtensions
 from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError
-from deerflow.runtime import ThreadOperationKind, serialize_channel_values_for_api
-from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_reducer_channels, graph_state_schema, graph_writable_channels, validate_state_mutation_node
+from deerflow.runtime import LangGraphThreadStateStore, ThreadOperationKind, serialize_channel_values_for_api
+from deerflow.runtime.checkpoint_state import graph_reducer_channels, graph_writable_channels, validate_state_mutation_node
 from deerflow.runtime.checkpointer.seed import delete_thread_checkpoints
 from deerflow.runtime.context_compaction import (
     ContextCompactionDisabled,
@@ -95,7 +96,6 @@ from deerflow.runtime.goal import (
     ensure_thread_checkpoint,
     goal_thread_lock,
     is_active_goal,
-    read_thread_goal,
     write_initial_thread_checkpoint,
     write_thread_goal,
 )
@@ -112,6 +112,7 @@ from deerflow.runtime.runs.schemas import LatestRunStatus, ThreadExecutionStatus
 from deerflow.runtime.runs.worker import RUN_MESSAGE_IDS_METADATA_KEY, valid_duration_entry, valid_run_message_id_entry
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.runtime.serialization import serialize_lc_object
+from deerflow.runtime.thread_state_store import ThreadStateRead
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.uploads.companions import register_companion, resolve_companion
 from deerflow.utils.file_io import await_drained, run_file_io
@@ -768,7 +769,7 @@ def _delete_thread_data(thread_id: str, paths: Paths | None = None, *, user_id: 
     return ThreadDeleteResponse(success=True, message=f"Deleted local thread data for {thread_id}")
 
 
-def _derive_thread_status(read: CheckpointStateRead, *, fallback_status: str = "idle") -> str:
+def _derive_thread_status(read: ThreadStateRead, *, fallback_status: str = "idle") -> str:
     """Derive status from state and task writes materialized from one tuple."""
 
     snapshot = read.snapshot
@@ -1132,6 +1133,9 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
     from app.gateway.deps import get_thread_store
 
     checkpointer = get_checkpointer(request)
+    # Both probes must see the saver that will receive the seed. A reservation
+    # excludes competing writers but cannot make a lagging reader current.
+    state_store = LangGraphThreadStateStore(checkpointer, getattr(request.app.state, "checkpoint_channel_mode", "full"))
     thread_store = get_thread_store(request)
     thread_owner_user_id = get_trusted_internal_owner_user_id(request)
     thread_owner_kwargs = {"user_id": thread_owner_user_id} if thread_owner_user_id else {}
@@ -1139,7 +1143,7 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     try:
         # A retry of a complete thread is read-only, even during a run.
-        if await checkpointer.aget_tuple(config) is not None:
+        if await state_store.aexists(config):
             return _existing_thread_response(thread_id, record)
 
         # The caller holds the process-local lifecycle lock. Reserve the writer
@@ -1153,7 +1157,7 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
             current = await thread_store.get(thread_id, **thread_owner_kwargs)
             if current is None or current.get("incarnation") != record.get("incarnation"):
                 raise HTTPException(status_code=409, detail="Thread changed during creation. Retry the request.")
-            if await checkpointer.aget_tuple(config) is not None:
+            if await state_store.aexists(config):
                 return _existing_thread_response(thread_id, current)
             # The SQL store projects the project ID into row metadata. Only
             # the admitted origin and ordinary client keys belong in a seed.
@@ -1283,7 +1287,7 @@ async def _branch_thread_with_reservation(
     source_metadata = source_record.get("metadata") or {}
     if source_metadata.get(_SIDECAR_METADATA_KEY) is True:
         raise HTTPException(status_code=409, detail="Branching is only available in the main conversation.")
-    source_accessor, source_config = await abuild_checkpoint_state_accessor(
+    source_accessor, source_config, source_state_schema = await abuild_checkpoint_state_accessor_with_schema(
         request,
         thread_id=thread_id,
         assistant_id=source_record.get("assistant_id"),
@@ -1306,7 +1310,7 @@ async def _branch_thread_with_reservation(
     )
     # A copy imported before share provenance moved into state has nothing for
     # the branch to inherit, so the branch gets it from the source's import.
-    branch_provenance = await branch_share_provenance(request, source_metadata, snapshot.values, source_accessor, source_config)
+    branch_provenance = await branch_share_provenance(source_metadata, snapshot.values, source_accessor, source_config)
 
     # Workspace files are not checkpointed, so they only reflect the *current* thread
     # state. Cloning them onto a branch from an older turn would leak files created
@@ -1359,7 +1363,7 @@ async def _branch_thread_with_reservation(
         # The branch write carries the full materialized snapshot; use the
         # source assistant's effective schema so extension middleware channels
         # survive instead of being silently discarded as unknown channels.
-        state_schema=graph_state_schema(getattr(source_accessor, "graph", None)),
+        state_schema=source_state_schema,
     )
     branch_reducer_fields = graph_reducer_channels(getattr(branch_accessor, "graph", None))
     if branch_reducer_fields is None:
@@ -1786,9 +1790,9 @@ async def list_worker_tasks(
 @require_permission("threads", "read", owner_check=True)
 async def get_thread_goal(thread_id: ThreadId, request: Request) -> ThreadGoalResponse:
     """Return the active Claude-style goal for a thread, if any."""
-    checkpointer = get_checkpointer(request)
+    state_store = get_thread_state_store(request)
     try:
-        goal = await read_thread_goal(checkpointer, thread_id)
+        goal = await state_store.aread_goal(thread_id)
     except Exception:
         logger.exception("Failed to read goal for thread %s", sanitize_log_param(thread_id))
         raise HTTPException(status_code=500, detail="Failed to read thread goal") from None
@@ -2169,11 +2173,11 @@ async def update_thread_state(thread_id: ThreadId, body: ThreadStateUpdateReques
         if checkpoint_id is not None:
             selected_config["configurable"]["checkpoint_id"] = checkpoint_id
         try:
-            checkpoint_tuple = await get_checkpointer(request).aget_tuple(selected_config)
+            exists = await get_thread_state_store(request).aexists(selected_config)
         except Exception:
             logger.exception("Failed to get state for thread %s", sanitize_log_param(thread_id))
             raise HTTPException(status_code=500, detail="Failed to get thread state")
-        if checkpoint_tuple is None:
+        if not exists:
             detail = f"Checkpoint {checkpoint_id} not found" if checkpoint_id is not None else "Checkpoint not found"
             raise HTTPException(status_code=404, detail=detail)
 

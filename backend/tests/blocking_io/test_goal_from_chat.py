@@ -18,6 +18,7 @@ from deerflow.config.extensions_config import reset_extensions_config
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.goal import read_thread_goal
 from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
@@ -90,5 +91,5 @@ async def test_goal_from_chat_uses_file_config_and_model_policy(file_config, mon
             assert response.status_code == (200 if allowed else 403), response.text
             if allowed:
                 assert response.json()["goal"]["objective"] == "Reconcile the invoices."
-        goal = await threads.read_thread_goal(app.state.checkpointer, "goal-thread")
+        goal = await read_thread_goal(app.state.checkpointer, "goal-thread")
         assert (goal is not None) is allowed
