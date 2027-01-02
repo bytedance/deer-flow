@@ -117,6 +117,8 @@ If the same rendered summary prompt and model candidates recur, DeerFlow reuses 
 
 Use `/compact` in the Web UI composer to summarize older context for the current thread. DeerFlow keeps the full chat visible, but future model calls use the compacted summary plus recent messages. The command is ignored when there is not enough history to compact, and it is blocked while the thread has a run in flight, including when that run is owned by another Gateway worker. If a multi-worker reservation loses its lease, DeerFlow cancels the checkpoint writer before the replacing run proceeds and returns a retryable conflict after cleanup. Thread-title edits are serialized through the same state-write boundary and show a conflict without closing the rename dialog when a run is active.
 
+A paused run also blocks `/compact` until you finish it or explicitly clear the pending tasks. Updating thread metadata leaves the pause in place. A terminal failure with no remaining work allows compaction. If the Gateway times out while checking the thread’s history, it returns HTTP 409 and leaves the checkpoint unchanged. Retry the command once the checkpoint store is responsive.
+
 Manual compaction also returns HTTP 409 when execution is pending or the checkpoint is unavailable, so it cannot confirm the thread is idle.
 
 While a reply is streaming and the header total is enabled, the visible chat checks the Gateway every five seconds for thread usage, including sub-agent usage already reported to the parent run. A sub-agent card can update before that usage reaches the thread total. The header returns to settled usage when streaming ends.
