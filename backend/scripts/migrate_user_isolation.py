@@ -15,15 +15,18 @@ The script is idempotent — re-running it after a successful migration is a no-
 """
 
 import argparse
+import asyncio
 import logging
 import shutil
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
-from deerflow.config.app_config import get_app_config
+from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.persistence.thread_meta.directory_upgrade import classify_thread_directories, is_provisioner_thread_bucket
+from deerflow.utils.thread_id import validate_thread_id
 
 logger = logging.getLogger(__name__)
 
@@ -344,12 +347,92 @@ def _build_owner_map_from_db(database: DatabaseConfig) -> dict[str, str]:
     return {thread_id: user_id or "default" for thread_id, user_id in rows}
 
 
+async def _recover_checkpoint_threads(config: AppConfig, checkpoint_path: Path, thread_ids: list[str], user_id: str, *, dry_run: bool) -> int:
+    """Backfill selected threads whose ownership the operator verified."""
+    import aiosqlite
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.runtime.checkpointer import make_checkpointer
+
+    engine = create_async_engine(config.database.app_sqlalchemy_url)
+    try:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        owner = await SQLiteUserRepository(sessions).get_user_by_id(user_id)
+        if owner is None or owner.disabled:
+            logger.error("Recovery requires an existing, enabled account.")
+            return 1
+
+        threads = ThreadMetaRepository(sessions)
+        skipped = False
+        async with AsyncExitStack() as stack:
+            if dry_run:
+                # Opening the normal saver initializes its schema and WAL mode.
+                preview = await stack.enter_async_context(aiosqlite.connect(f"{checkpoint_path.as_uri()}?mode=ro", uri=True))
+            else:
+                saver = await stack.enter_async_context(make_checkpointer(config))
+            for thread_id in dict.fromkeys(thread_ids):
+                # An unscoped read prevents replacing an existing row owned by someone else.
+                existing = await threads.get(thread_id, user_id=None)
+                if existing is not None:
+                    if existing["user_id"] != user_id:
+                        logger.warning("Skipping %s: existing metadata has a different or unset owner.", thread_id)
+                        skipped = True
+                    else:
+                        logger.info("Skipping %s: metadata already exists.", thread_id)
+                    continue
+
+                if dry_run:
+                    async with preview.execute("SELECT 1 FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = '' LIMIT 1", (thread_id,)) as cursor:
+                        checkpoint = await cursor.fetchone()
+                else:
+                    checkpoint = await saver.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+                if checkpoint is None:
+                    logger.warning("Skipping %s: no root checkpoint.", thread_id)
+                    skipped = True
+                    continue
+
+                if dry_run:
+                    logger.info("Would recover %s", thread_id)
+                    continue
+
+                title = checkpoint.checkpoint["channel_values"].get("title")
+                display_name = title.strip()[:256] if isinstance(title, str) else None
+                await threads.create(thread_id, user_id=user_id, display_name=display_name or None)
+                logger.info("Recovered %s", thread_id)
+        return int(skipped)
+    except (SQLAlchemyError, aiosqlite.Error) as exc:
+        logger.error("Recovery stopped on a database error (%s). Previously recovered threads can be retried safely.", type(exc).__name__)
+        return 1
+    finally:
+        await engine.dispose()
+
+
+def _recover_sqlite_threads(thread_ids: list[str], user_id: str, *, dry_run: bool) -> int:
+    from deerflow.runtime.store._sqlite_utils import resolve_sqlite_conn_str
+
+    config = get_app_config()
+    legacy = config.checkpointer
+    if config.database.backend != "sqlite" or (legacy is not None and legacy.type != "sqlite"):
+        logger.error("Thread recovery requires SQLite metadata and a file-backed SQLite checkpointer.")
+        return 1
+
+    metadata_path = Path(config.database.sqlite_path)
+    checkpoint_path = Path(resolve_sqlite_conn_str(legacy.connection_string or "store.db")) if legacy is not None else metadata_path
+    if not metadata_path.is_file() or checkpoint_path == Path(":memory:") or not checkpoint_path.is_file():
+        logger.error("Thread recovery requires existing SQLite metadata and checkpoint files.")
+        return 1
+
+    return asyncio.run(_recover_checkpoint_threads(config, checkpoint_path, thread_ids, user_id, dry_run=dry_run))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Migrate DeerFlow data to per-user layout")
     parser.add_argument("--dry-run", action="store_true", help="Log actions without making changes")
     parser.add_argument(
         "--user-id",
-        default="default",
         metavar="USER_ID",
         help=(
             "User ID to claim un-owned legacy data (global memory.json, USER.md profile, and legacy custom agents). Defaults to 'default'. In multi-user installs, set this to the operator account that should inherit those legacy artifacts."
@@ -363,9 +446,26 @@ def main() -> int:
             "every legacy thread is then assigned to 'default'. Only for installs that never recorded thread owners."
         ),
     )
+    parser.add_argument(
+        "--recover-thread",
+        action="append",
+        metavar="THREAD_ID",
+        help="Restore visibility for a verified, undeleted SQLite checkpoint thread using an explicit --user-id. Repeat for each thread.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if args.recover_thread:
+        if not args.user_id or args.allow_missing_thread_owners:
+            parser.error("--recover-thread requires an explicit --user-id and cannot use --allow-missing-thread-owners")
+        try:
+            thread_ids = [validate_thread_id(thread_id) for thread_id in args.recover_thread]
+        except ValueError as exc:
+            parser.error(str(exc))
+        return _recover_sqlite_threads(thread_ids, args.user_id, dry_run=args.dry_run)
+
+    if args.user_id is None:
+        args.user_id = "default"
 
     paths = get_paths()
     logger.info("Base directory: %s", paths.base_dir)

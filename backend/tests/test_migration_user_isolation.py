@@ -1,17 +1,20 @@
 """Tests for per-user data migration."""
 
+import asyncio
 import json
 import logging
 import os
 import sqlite3
 import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
+from deerflow.config.checkpointer_config import CheckpointerConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.paths import Paths
 from deerflow.persistence.base import Base
@@ -398,6 +401,140 @@ def _run_migration(monkeypatch, base_dir: Path, database: DatabaseConfig, *argv:
 def _make_legacy_threads(base_dir: Path, *thread_ids: str) -> None:
     for thread_id in thread_ids:
         (base_dir / "threads" / thread_id / "user-data").mkdir(parents=True)
+
+
+@pytest.mark.asyncio
+async def test_recover_checkpoint_only_thread(tmp_path, monkeypatch, caplog):
+    import httpx
+    from _router_auth_helpers import make_authed_test_app
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.store.memory import InMemoryStore
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.gateway import deps
+    from app.gateway.app import _ensure_admin_user
+    from app.gateway.auth.local_provider import LocalAuthProvider
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository, UserRow
+    from app.gateway.routers import threads
+    from deerflow.persistence import engine as persistence_engine
+    from deerflow.persistence.coordination.model import CoordinationAssignmentRow
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from scripts import migrate_user_isolation as migration
+
+    class ChatState(MessagesState):
+        title: str
+
+    database = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path))
+    checkpoint_path = tmp_path / "legacy.sqlite"
+    app_config = SimpleNamespace(database=database, checkpointer=CheckpointerConfig(type="sqlite", connection_string=str(checkpoint_path)))
+    monkeypatch.setattr(migration, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(migration, "get_paths", lambda: Paths(tmp_path))
+    _make_legacy_threads(tmp_path, "legacy")
+
+    engine = create_async_engine(database.app_sqlalchemy_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=[ThreadMetaRow.__table__, UserRow.__table__, CoordinationAssignmentRow.__table__])
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        provider = LocalAuthProvider(SQLiteUserRepository(sessions))
+        other = await provider.create_user("other@example.com")
+        repo = ThreadMetaRepository(sessions)
+        other_id = str(other.id)
+        await repo.create("already-owned", user_id=other_id, display_name="Existing title")
+        existing = await repo.get("already-owned", user_id=other_id)
+
+        async with AsyncSqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+            builder = StateGraph(ChatState)
+            builder.add_node("answer", lambda _: {"messages": [AIMessage(content="saved reply")]})
+            builder.add_edge(START, "answer")
+            builder.add_edge("answer", END)
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": "legacy"}}
+            for thread_id in ("legacy", "retry", "deleted", "unselected", "already-owned"):
+                await graph.ainvoke(
+                    {"title": "Legacy title", "messages": [HumanMessage(content="saved request")]},
+                    {"configurable": {"thread_id": thread_id}},
+                )
+            before = await graph.aget_state(config)
+            await saver.adelete_thread("deleted")
+
+            monkeypatch.setattr(deps, "get_local_provider", lambda: provider)
+            monkeypatch.setattr(persistence_engine, "get_session_factory", lambda: sessions)
+            boot_app = SimpleNamespace(state=SimpleNamespace(checkpointer=saver, thread_store=repo, store=InMemoryStore()))
+            await boot_app.state.store.aput(("threads",), "old-store-item", {"metadata": {}})
+            await _ensure_admin_user(boot_app)
+            assert await provider.count_admin_users() == 0
+            owner = await provider.create_first_admin(email="owner@example.com", password="Test-admin-password-123!")
+            assert owner is not None
+            owner_id = str(owner.id)
+            await _ensure_admin_user(boot_app)
+            store_item = await boot_app.state.store.aget(("threads",), "old-store-item")
+            assert store_item.value["metadata"]["user_id"] == owner_id
+
+        async def run(*args):
+            monkeypatch.setattr(sys, "argv", ["migrate_user_isolation", *args])
+            return await asyncio.to_thread(migration.main)
+
+        async def search(user):
+            app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
+            app.state.thread_store = repo
+            app.include_router(threads.router)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                response = await client.post("/api/threads/search", json={})
+            response.raise_for_status()
+            return {row["thread_id"]: row["values"] for row in response.json()}
+
+        assert await search(owner) == {}
+        args = ("--user-id", owner_id, "--recover-thread", "legacy")
+        with closing(sqlite3.connect(checkpoint_path)) as conn:
+            assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+            assert await run(*args, "--dry-run") == 0
+            assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert await search(owner) == {}
+        assert await run("--user-id", str(uuid.uuid4()), "--recover-thread", "legacy") == 1
+        batch = (*args, "--recover-thread", "retry")
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TRIGGER reject_recovery BEFORE INSERT ON threads_meta WHEN NEW.thread_id = 'retry' BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END"))
+        assert await run(*batch) == 1
+        assert "Recovery stopped on a database error (IntegrityError)" in caplog.text
+        assert await repo.get("retry", user_id=None) is None
+        row = await repo.get("legacy", user_id=owner_id)
+        assert row is not None
+        assert await search(owner) == {"legacy": {"title": "Legacy title"}}
+        assert await search(other) == {"already-owned": {"title": "Existing title"}}
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER reject_recovery"))
+        assert await run(*batch) == 0
+        assert await search(owner) == {"legacy": {"title": "Legacy title"}, "retry": {"title": "Legacy title"}}
+        assert await run(*args) == 0
+        assert await repo.get("legacy", user_id=owner_id) == row
+        assert await run("--user-id", owner_id, "--recover-thread", "already-owned") == 1
+        assert await repo.get("already-owned", user_id=other_id) == existing
+        assert await run("--user-id", owner_id, "--recover-thread", "deleted") == 1
+        assert await repo.get("deleted", user_id=None) is None
+        assert await repo.get("unselected", user_id=None) is None
+        async with AsyncSqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+            after = await builder.compile(checkpointer=saver).aget_state(config)
+        assert after.config == before.config
+        assert [message.content for message in after.values["messages"]] == ["saved request", "saved reply"]
+        assert (tmp_path / "threads" / "legacy").is_dir()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("checkpointer_type", ["memory", "postgres"])
+def test_checkpoint_recovery_rejects_non_sqlite_saver(tmp_path, monkeypatch, checkpointer_type, caplog):
+    from scripts import migrate_user_isolation as migration
+
+    database = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path))
+    config = SimpleNamespace(database=database, checkpointer=CheckpointerConfig(type=checkpointer_type))
+    monkeypatch.setattr(migration, "get_app_config", lambda: config)
+    monkeypatch.setattr(sys, "argv", ["migrate_user_isolation", "--recover-thread", "legacy", "--user-id", "operator"])
+    assert migration.main() == 1
+    assert "file-backed SQLite checkpointer" in caplog.text
+    assert not Path(database.sqlite_path).exists()
 
 
 class TestThreadOwnersFromDatabase:

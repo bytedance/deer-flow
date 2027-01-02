@@ -144,6 +144,36 @@ on that volume so later runs leave new attachments in place. If the hostPath als
 as the legacy thread root, run the hostPath upgrade before running
 `migrate_user_isolation.py`. The importer skips that tree once the hostPath upgrade begins.
 
+### Recover a legacy SQLite conversation in the session list
+
+An upgrade from an older install can leave a conversation in the SQLite
+checkpointer without the metadata row used by the session list. Once the
+destination account exists, stop all Gateway workers and any other writers,
+including embedded clients, for the duration of recovery. From the repository
+root, with the Gateway's runtime environment and config, preview the recovery:
+
+```bash
+PYTHONPATH=backend uv run --no-sync --project backend python -m scripts.migrate_user_isolation \
+  --user-id <account-id> --recover-thread <thread-id> --dry-run
+```
+
+Supply only thread IDs whose ownership and undeleted status you can verify
+from your pre-upgrade records. A checkpoint alone cannot establish either,
+including if an old backup retained a checkpoint after the conversation was deleted.
+Repeat `--recover-thread` for more verified IDs owned by the same account.
+The first administrator can be the destination for a verified conversation
+from their old single-user install. Account setup and Gateway startup do not
+assign checkpoint-only conversations automatically.
+
+Run the command again without `--dry-run` to create the missing list entries.
+The command requires persistent SQLite for both metadata and checkpoints.
+It skips missing root checkpoints and preserves existing ownership and titles.
+After a partial failure, rerun with the same verified IDs to finish the work.
+The preview checks checkpoint presence through a read-only connection. When
+applying, LangGraph opens the checkpoint database with its usual SQLite setup
+to read any saved titles. Recovery leaves conversation contents in place.
+Attachments and legacy files require separate migration.
+
 An embedded `DeerFlowClient(config_path="custom/config.yaml")` keeps the process
 config singleton on that file, even after a working-directory change. Later edits
 to the file are still detected. Call `reload_app_config()` without a path to resume
