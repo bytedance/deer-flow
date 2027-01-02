@@ -234,9 +234,7 @@ class _DestinationRewriter(HTMLParser):
                     line, column = self.getpos()
                     offset = self.line_offsets[line - 1] + column
                     replacement = '"' + escape(resolved, quote=True) + '"'
-                    self.replacements.append(
-                        (offset + match.start(2), offset + match.end(2), replacement)
-                    )
+                    self.replacements.append((offset + match.start(2), offset + match.end(2), replacement))
             elif attribute != "srcset":
                 line, column = self.getpos()
                 offset = self.line_offsets[line - 1] + column + match.end(1)
