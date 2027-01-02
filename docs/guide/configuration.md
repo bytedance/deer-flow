@@ -5,7 +5,10 @@ Application SQL JSON writes normalize non-finite floats (`NaN`, `Infinity`, `-In
 With `run_events.backend: db`, caller-supplied ISO 8601 event timestamps are normalized to UTC before storage, preserving their instant when SQLite drops timezone information. Timestamps without an offset are treated as UTC. Previously stored timestamps are not rewritten.
 
 Run event streams include `run.terminal` for the owning worker's confirmed final
-Run status, while `run.end` continues to describe each root graph completion.
+Run status, and a single `run.end` that mirrors that confirmed outcome: the
+owning worker publishes it once after the terminal commit, so a goal
+continuation's earlier root completion no longer produces its own end, and a
+delivery-verification failure ends with `status: error`.
 Terminal publication is best effort; event persistence failure does not undo the
 Run outcome or prevent stream completion. Recovery with built-in SQL Run and Event stores
 sharing an engine uses one pooled connection for each guarded event write, so it
