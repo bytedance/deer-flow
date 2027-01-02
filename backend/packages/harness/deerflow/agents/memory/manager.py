@@ -17,6 +17,7 @@ do not impede pluggability.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import inspect
 import itertools
@@ -30,12 +31,13 @@ import time
 import weakref
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretBytes, SecretStr, field_validator, model_validator
 
 from deerflow.config.memory_config import get_memory_config
 from deerflow.constants import BUILTIN_MEMORY_BACKENDS
@@ -82,6 +84,14 @@ _pending_closes: list[MemoryManager] = []
 # ``MemoryManager._judge_signature`` so refreshing one cached manager never hides
 # a config reload from another.
 _memory_judge_signature: str | None = None
+_UNREADABLE = object()
+_MODEL_REBUILD_RETRY_SECONDS = 60.0
+_MAX_MODEL_FAILURE_SETS = 32
+# A lookup whose backend is retired by ``reset_memory_manager()`` re-reads the
+# singleton and retries. Bounded so a reset storm cannot repeat the judge refresh
+# and the client build once per reset on a thread that holds no lock; the lookup
+# then serves the current instance unrefreshed.
+_LOOKUP_REFRESH_ATTEMPTS = 3
 
 
 def _close_manager_best_effort(manager: MemoryManager | None) -> None:
@@ -286,6 +296,10 @@ class MemoryManager(BaseModel):
     # or last refresh this instance's judge (PrivateAttr: never validated or
     # serialized as part of backend state).
     _judge_signature: str | None = PrivateAttr(default=None)
+    # Each extension snapshot owns its recovery gate and per-catalog deadlines.
+    # None means waiting, () means opted out, otherwise the installed digest.
+    _model_armed_signature: tuple[str, ...] | None = PrivateAttr(default=None)
+    _model_failures: dict[object, float] = PrivateAttr(default_factory=dict)
 
     @field_validator("backend_config", mode="before")
     @classmethod
@@ -699,6 +713,39 @@ class MemoryManager(BaseModel):
         """
         return None
 
+    @staticmethod
+    def accepts_host_model(backend_config: dict[str, Any]) -> bool:
+        """Whether the current operator settings still permit a host fallback."""
+        return True
+
+    def needs_host_model(self) -> bool:
+        """Whether the host fallback model would still be used by this backend.
+
+        The re-arm gate: ``get_memory_manager()`` asks this (not "does the merged
+        config list models?") because a deployment can start with a model entry
+        that does not build -- a missing provider package, a typo in ``use`` --
+        and must still recover once that entry is repaired.
+
+        Must stay cheap: a field check, no I/O. It runs on the memory path while
+        a stateful backend still lacks a model, and again under ``_manager_lock``
+        before publishing a re-armed client, so it must not take that lock.
+        Default ``False``: a backend that owns its model never reads the merged
+        config for this.
+        """
+        return False
+
+    def refresh_llm(self, llm: Any) -> None:
+        """Replace the injected host model after a model-config reload.
+
+        Called by :func:`get_memory_manager` while :meth:`needs_host_model` is
+        true: the backend was built without a usable extraction model (no model
+        configured yet, or an entry that failed to build) and one is available
+        now, so extraction starts working without restarting the process. ``llm``
+        is never ``None``: the caller only arms after a successful build.
+        Default: no-op (a backend that owns its own model ignores it).
+        """
+        return None
+
     # ── Async (speculative) ──────────────────────────────────────────────
     # Interface placeholders so a future async LLM client can override without
     # changing the contract. Defaults delegate to the sync methods (no
@@ -1092,23 +1139,47 @@ def _host_default_should_keep_hidden_message(additional_kwargs: Any) -> bool:
     return read_human_input_response(additional_kwargs) is not None
 
 
-def _host_default_llm() -> Any:
-    """deer-flow default for DeerMem's ``host_llm`` slot (zero-config extraction).
+def _build_host_llm(app_config: Any) -> Any:
+    """Build from the same process snapshot used to compute the signature."""
+    from deerflow.models import create_chat_model
 
-    Builds the host's default chat model (``create_chat_model(name=None)`` ->
-    app default, ``attach_tracing=True`` so memory LLM calls surface in langfuse
-    via the callbacks' ``on_memory_llm_call`` metadata merge), mirroring pre-abstraction
-    ``model_name: null``. Returns ``None`` if no model is available (no models
-    configured) so DeerMem no-ops extraction with a clear error rather than
-    crashing startup.
-    """
+    return create_chat_model(name=None, app_config=app_config)
+
+
+def _host_default_llm(app_config: Any) -> Any:
+    """A broken provider must leave the backend available for a later retry."""
     try:
-        from deerflow.models import create_chat_model
-
-        return create_chat_model(name=None)
-    except Exception:  # noqa: BLE001 - no default model is a config state, not a crash
-        logger.warning("Could not build host default model for DeerMem memory extraction; memory extraction will be disabled", exc_info=True)
+        return _build_host_llm(app_config)
+    except Exception:
+        logger.warning("Could not build host default model for memory extraction", exc_info=True)
         return None
+
+
+class _HostModelFactory:
+    """Lazy startup hook. Publish a failure only if the manager is installed."""
+
+    def __init__(self, backend: type[MemoryManager]) -> None:
+        self.backend = backend
+        self.failure: object | None = None
+
+    def __call__(self) -> Any:
+        read = _eligible_host_models(self.backend)
+        if read is None:
+            self.failure = _UNREADABLE
+            return None
+        config, signature = read
+        if not signature:
+            return None
+        llm = _host_default_llm(config)
+        if llm is None:
+            self.failure = signature
+            return None
+        # Startup holds the manager lock, but Settings can still change.
+        current = _eligible_host_models(self.backend)
+        if current is None:
+            self.failure = _UNREADABLE
+            return None
+        return llm if current[1] == signature else None
 
 
 def _host_default_extraction_callback(payload: Any) -> None:
@@ -1202,7 +1273,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_extensions: bool = False) -> dict[str, Any]:
+def _collect_host_hooks(backend: type[MemoryManager] = MemoryManager, *, extensions: LoadedExtensions | None = None, weak_extensions: bool = False) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -1230,7 +1301,7 @@ def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_exte
         "callbacks": LangfuseMemoryCallbacks(extensions=extensions, weak_extensions=True) if weak_extensions and extensions is not None else LangfuseMemoryCallbacks(extensions=extensions),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
-        "host_llm_factory": _host_default_llm,
+        "host_llm_factory": _HostModelFactory(backend),
         "extraction_callback": _host_default_extraction_callback,
         "judge": _host_default_judge(),
     }
@@ -1295,6 +1366,181 @@ def _effective_connection_signature(cfg: Any) -> dict[str, Any]:
             continue
         signature[name] = None if connection is None else {**connection.public_parameters(), "credential": connection.credential_fingerprint()}
     return signature
+
+
+def _model_option_identity(value: Any) -> str:
+    """Compare secrets before JSON masking, and opaque clients without rendering them."""
+    if isinstance(value, (SecretStr, SecretBytes)):
+        secret = value.get_secret_value()
+        data = secret.encode("utf-8") if isinstance(secret, str) else secret
+        return f"{type(value).__name__}:{hashlib.sha256(data).hexdigest()}"
+    cls = type(value)
+    return f"{cls.__module__}.{cls.__qualname__}:{id(value)}"
+
+
+def _model_set_signature(app_config: Any) -> tuple[str, ...]:
+    """Digest of each merged model entry in ``app_config``.
+
+    Hashes the whole ``ModelConfig`` the factory consumes (display metadata
+    excluded), so every input that can change the built client invalidates the
+    signature: endpoint keys (``api_base``, ``base_url``, ``openai_api_base``),
+    provider extras, sampling settings and the credential. Only the digest is
+    kept -- the raw key never enters the signature or a log line. Takes the
+    snapshot instead of reading it, so the caller can build from the same one.
+    """
+    signature = []
+    for model in app_config.models:
+        settings = model.model_dump(mode="python", exclude={"display_name", "description", "aliases"})
+        signature.append(hashlib.sha256(json.dumps(settings, sort_keys=True, default=_model_option_identity).encode("utf-8")).hexdigest())
+    return tuple(signature)
+
+
+def _read_model_set() -> tuple[Any, tuple[str, ...]] | None:
+    """Read the merged app config once and digest the model entries in it.
+
+    Returns ``(app_config, signature)``; the caller builds the client from that
+    same ``app_config``, so the digest and the client cannot describe different
+    catalogs. Reading can fail -- a managed catalog that cannot be decrypted
+    raises -- and this runs on the memory call path, so a failure degrades to
+    ``None`` instead of propagating: the same invariant
+    ``_effective_connection_signature`` holds.
+    """
+    try:
+        from deerflow.config import get_app_config
+
+        # A request may retain an earlier catalog after a model was disabled.
+        # Its snapshot must never select a client for the process singleton.
+        app_config = get_app_config(use_runtime_override=False)
+        return app_config, _model_set_signature(app_config)
+    except Exception:  # noqa: BLE001 - the refresh is best-effort, memory is not
+        logger.warning("Could not read the merged model set; skipping the host memory model refresh", exc_info=True)
+        return None
+
+
+def _eligible_host_models(backend: type[MemoryManager]) -> tuple[Any, tuple[str, ...]] | None:
+    """A dedicated memory endpoint can change without changing the catalog.
+
+    Check the live policy on both reads. An opt-out acts like an empty catalog
+    so it neither triggers a build nor starts a failure window.
+    """
+    from deerflow.config.app_config import app_config_commit_pending
+
+    # Validation and extension installation can observe a candidate on both
+    # reads, even if it is later rejected. Skip it without starting cooldown.
+    if app_config_commit_pending():
+        return None, ()
+    read = _read_model_set()
+    if read is None:
+        return None
+    config, signature = read
+    if signature and (not backend.accepts_host_model(config.memory.backend_config) or not backend.accepts_host_model(get_memory_config().backend_config)):
+        return config, ()
+    return read
+
+
+@contextmanager
+def _model_update_lock():
+    """Drain snapshot finalizers only after the outermost manager lock exits."""
+    deferred = []
+    try:
+        with _manager_lock:
+            _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+            try:
+                yield
+            finally:
+                _lock_state.depth -= 1
+                if _lock_state.depth == 0 and _pending_closes:
+                    deferred.extend(_pending_closes)
+                    _pending_closes.clear()
+    finally:
+        for pending in deferred:
+            _close_manager_best_effort(pending)
+
+
+def _manager_is_live_locked(manager: MemoryManager) -> bool:
+    return manager is _memory_manager or any(entry.manager is manager for entry in tuple(_snapshot_memory_managers.values()))
+
+
+def _manager_is_live(manager: MemoryManager) -> bool:
+    with _model_update_lock():
+        return _manager_is_live_locked(manager)
+
+
+def _record_model_failure(key: object, manager: MemoryManager) -> None:
+    with _model_update_lock():
+        if _manager_is_live_locked(manager):
+            _record_model_failure_locked(manager, key)
+
+
+def _record_model_failure_locked(manager: MemoryManager, key: object) -> None:
+    """Keep independent deadlines across A -> B -> A, pruning on write."""
+    now = time.monotonic()
+    failures = {failed: deadline for failed, deadline in manager._model_failures.items() if deadline > now}
+    failures[key] = now + _MODEL_REBUILD_RETRY_SECONDS
+    while len(failures) > _MAX_MODEL_FAILURE_SETS:
+        # Drop the set that unblocks first; the entry just recorded has the
+        # newest deadline, so it survives unless a caller floods the map.
+        del failures[min(failures, key=failures.__getitem__)]
+    manager._model_failures = failures
+
+
+def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
+    """Retry missing or broken models until the first successful installation.
+
+    Construction runs outside the manager lock. Check the manager, catalog
+    and fallback policy again before sharing the client with queued updates.
+    """
+    if not manager.needs_host_model():
+        with _model_update_lock():
+            if not _manager_is_live_locked(manager):
+                return
+            manager._model_armed_signature = ()
+        return
+    if manager._model_failures.get(_UNREADABLE, 0.0) > time.monotonic():
+        # A broken catalog is a failure like any other: retry once per window
+        # rather than on every memory call (each read is a failed decrypt plus a
+        # traceback). Checked before the read, because the read is what fails.
+        return
+    read = _eligible_host_models(type(manager))
+    if read is None:
+        _record_model_failure(_UNREADABLE, manager)
+        return
+    app_config, signature = read
+    if not signature:
+        # No model configured yet. Not throttled: a model added from Settings
+        # must be picked up on the very next lookup, which is the whole point.
+        return
+    if manager._model_failures.get(signature, 0.0) > time.monotonic():
+        return
+    llm = _host_default_llm(app_config)
+    if llm is None:
+        _record_model_failure(signature, manager)
+        return
+    with _model_update_lock():
+        if not _manager_is_live_locked(manager):
+            return
+        if not manager.needs_host_model():
+            # Another lookup armed this backend while we were building. An
+            # A -> B -> A catalog rollback is enough: B's client is current, and
+            # signature A no longer compares as a duplicate. Re-checking the
+            # cheap capability hook here keeps the first installed model until
+            # reset instead of reopening the one-time re-arm for a stale build.
+            return
+        if manager._model_armed_signature == signature:
+            # Another thread armed this same model set while we were building.
+            return
+        current = _eligible_host_models(type(manager))
+        if current is None:
+            _record_model_failure_locked(manager, _UNREADABLE)
+            return
+        if current[1] != signature:
+            # The config moved on while this client was being built; drop it and
+            # let the next lookup build for whatever is current.
+            return
+        manager.refresh_llm(llm)
+        manager._model_armed_signature = signature
+        manager._model_failures = {}
+    logger.info("Memory host model armed after a model-config change (%d model(s) available)", len(signature))
 
 
 def _refresh_judge_for_reloaded_config(manager: MemoryManager) -> None:
@@ -1407,6 +1653,23 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
     re-resolves against the new snapshot so independent apps/tests never leak
     extension backends across snapshots.
     """
+    for _ in range(_LOOKUP_REFRESH_ATTEMPTS):
+        manager, created = _lookup_memory_manager(extensions)
+        if created:
+            return manager
+        _refresh_judge_for_reloaded_config(manager)
+        if manager._model_armed_signature is None:
+            if not _manager_is_live(manager):
+                continue
+            _refresh_llm_for_reloaded_models(manager)
+        if _manager_is_live(manager):
+            return manager
+    logger.warning("Memory manager kept being reset while a lookup refreshed it; serving the instance that is current")
+    return _lookup_memory_manager(extensions)[0]
+
+
+def _lookup_memory_manager(extensions: LoadedExtensions | None) -> tuple[MemoryManager, bool]:
+    """Resolve the snapshot under the lock. Only cached instances need a refresh."""
     global _memory_manager, _memory_manager_extensions, _memory_judge_signature
     from deerflow.extensions import get_agent_build_extensions, get_loaded_extensions
 
@@ -1415,7 +1678,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
     # reach here. Reading and publishing the cached manager + snapshot pair
     # under _manager_lock prevents torn reads across snapshot swaps and avoids
     # returning None if reset_memory_manager() races concurrently. Judge refresh
-    # always runs AFTER releasing _manager_lock.
+    # and model recovery run after releasing _manager_lock.
     cached: MemoryManager | None = None
     displaced_managers: list[MemoryManager] = []
     created: MemoryManager | None = None
@@ -1454,7 +1717,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
                     # built-in process singletons leave extensions=None so callbacks observe
                     # deferred Gateway extension publication dynamically once startup commits.
                     callback_extensions = target_extensions if (is_isolated_snapshot or ext_source is not None) else None
-                    host_hooks = _collect_host_hooks(extensions=callback_extensions, weak_extensions=is_isolated_snapshot)
+                    host_hooks = _collect_host_hooks(cls, extensions=callback_extensions, weak_extensions=is_isolated_snapshot)
                     # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
                     # (mode=="tool" requires search) can fire on the factory path too.
                     if ext_source is not None:
@@ -1481,6 +1744,10 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
 
                     signature = _judging_config_signature(cfg)
                     setattr(instance, "_judge_signature", signature)
+                    instance._model_armed_signature = None if instance.needs_host_model() else ()
+                    failure = host_hooks["host_llm_factory"].failure
+                    if failure is not None and instance._model_armed_signature is None:
+                        _record_model_failure_locked(instance, failure)
 
                     if is_isolated_snapshot:
                         for dead_key in [k for k, entry in list(_snapshot_memory_managers.items()) if entry.snapshot_ref() is None]:
@@ -1521,9 +1788,9 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
             _close_manager_best_effort(displaced)
 
     if created is not None:
-        return created
-    _refresh_judge_for_reloaded_config(cached)
-    return cached
+        return created, True
+    assert cached is not None
+    return cached, False
 
 
 def memory_read_failures_are_fatal(

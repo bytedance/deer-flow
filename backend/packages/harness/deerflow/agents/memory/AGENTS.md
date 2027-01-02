@@ -90,6 +90,17 @@ client or the real storage, because the payload shape is the contract.
   decides the turn: a refused write under `log_and_drop` must not fail the run.
 - **Shutdown drains active work** before it closes a client.
 
+## Extraction model
+
+- **Re-armed while the backend has none** — `MemoryManager.needs_host_model()`,
+  not "the config lists models": a broken entry heals like a fresh install; an
+  owning backend keeps `False`.
+- **The first client wins until reset**, built from one snapshot. A failed
+  rebuild keeps the last good client, retried per set with a rate limit that
+  outlives a switch to another failing set; an explicit `backend_config.model` wins.
+- **A lookup holds its own manager**, retries a bounded number of times when a
+  reset retires it, then serves what is current; the next lookup finishes.
+
 ## Injection
 
 - Gateway input handling removes forged dynamic-context markers. Only output of

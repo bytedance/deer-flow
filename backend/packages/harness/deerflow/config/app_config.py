@@ -865,6 +865,11 @@ _app_config_skip_commit: ContextVar[bool] = ContextVar(
 )
 
 
+def app_config_commit_pending() -> bool:
+    """Whether this context can see a candidate that is unsafe to cache globally."""
+    return _pending_commit_app_config.get() is not None or _app_config_skip_commit.get()
+
+
 @contextmanager
 def defer_app_config_commit() -> Iterator[None]:
     """Read ``AppConfig`` without publishing the cache or applying config singletons.
@@ -1004,8 +1009,11 @@ def get_app_config(*, use_runtime_override: bool = True) -> AppConfig:
     Credential grant checks set `use_runtime_override=False` so revocation is
     read from the operator configuration even while a run keeps its snapshot.
     """
-    global _app_config, _app_config_path, _app_config_mtime, _app_config_signature
+    return _get_process_config(include_managed_models=True, use_runtime_override=use_runtime_override)
 
+
+def _get_process_config(*, include_managed_models: bool, use_runtime_override: bool = False) -> AppConfig:
+    """Refresh YAML singletons independently of the optional managed catalog."""
     pending_commit = _pending_commit_app_config.get()
     if pending_commit is not None:
         return pending_commit
@@ -1042,6 +1050,9 @@ def get_app_config(*, use_runtime_override: bool = True) -> AppConfig:
                 config = _app_config
         else:
             config = _app_config
+    if not include_managed_models:
+        return config
+
     from deerflow.config.managed_models import merge_managed_models
 
     return merge_managed_models(config)
