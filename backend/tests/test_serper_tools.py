@@ -2,10 +2,13 @@
 
 import json
 import logging
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
 
 
 @pytest.fixture(autouse=True)
@@ -1404,3 +1407,155 @@ class TestSearchTimeRange:
 
         assert post.call_args.args == ("https://google.serper.dev/images",)
         assert post.call_args.kwargs["json"] == {"q": "landscape", "num": 5}
+
+
+_SERPER_TOOLS = [
+    pytest.param("web_search", {"organic": [{"title": "Result", "link": "https://example.com", "snippet": "Snippet"}]}, "organic", id="web_search"),
+    pytest.param("image_search", {"images": [{"title": "Image", "imageUrl": "https://example.com/image.jpg"}]}, "images", id="image_search"),
+]
+
+
+def _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, handler, *, config_extra=None):
+    """Run one full LangChain tool call against a real HTTPX client and transport.
+
+    Returns the resulting ``ToolMessage`` and the requests that actually reached
+    the transport, so tests can prove the provider exchange was exercised.
+    """
+    from deerflow.community.serper import tools
+
+    mock_config_with_key.return_value.get_tool_config.return_value.model_extra = {"api_key": "test-serper-key", "max_results": 5, **(config_extra or {})}
+    clients = []
+    requests = []
+    real_client = httpx.Client
+
+    def recording_handler(request):
+        requests.append(request)
+        return handler(request)
+
+    def client(**kwargs):
+        instance = real_client(transport=httpx.MockTransport(recording_handler), **kwargs)
+        clients.append(instance)
+        return instance
+
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    monkeypatch.setattr(
+        tools,
+        "httpx",
+        SimpleNamespace(Client=client, ConnectError=httpx.ConnectError, ConnectTimeout=httpx.ConnectTimeout, HTTPStatusError=httpx.HTTPStatusError),
+    )
+    call = ToolCall(type="tool_call", name=tool_name, id=f"serper-{tool_name}", args={"query": "test"})
+    message = getattr(tools, f"{tool_name}_tool").invoke(call)
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == call["id"]
+    assert all(instance.is_closed for instance in clients)
+    return message, requests
+
+
+@pytest.mark.parametrize(("status_code", "category"), [(401, "auth"), (403, "auth"), (404, "not_found"), (429, "rate_limited"), (500, "internal"), (503, "transient")])
+@pytest.mark.parametrize(("tool_name", "_payload", "_field"), _SERPER_TOOLS)
+def test_http_errors_report_status_in_artifact_and_classify(monkeypatch, mock_config_with_key, tool_name, _payload, _field, status_code, category):
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
+
+    def handler(request):
+        return httpx.Response(status_code, text="private provider body", request=request)
+
+    message, requests = _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, handler)
+
+    assert len(requests) == 1
+    assert json.loads(message.content) == {"error": f"Serper API error: HTTP {status_code}", "query": "test"}
+    assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
+    assert "private provider body" not in message.content
+    meta = normalize_tool_message(message).additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", category)
+
+
+@pytest.mark.parametrize(("tool_name", "payload", "_field"), _SERPER_TOOLS)
+def test_successful_calls_have_no_status_artifact(monkeypatch, mock_config_with_key, tool_name, payload, _field):
+    message, requests = _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, lambda request: httpx.Response(200, json=payload, request=request))
+
+    assert len(requests) == 1
+    assert message.artifact is None
+    assert json.loads(message.content)["total_results"] == 1
+
+
+@pytest.mark.parametrize(("tool_name", "_payload", "_field"), _SERPER_TOOLS)
+def test_non_http_failures_have_no_status_artifact(monkeypatch, mock_config_with_key, tool_name, _payload, _field):
+    malformed, malformed_requests = _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, lambda request: httpx.Response(200, text="not json", request=request))
+    assert len(malformed_requests) == 1
+    assert malformed_requests[0].url.path.endswith("/images" if tool_name == "image_search" else "/search")
+    assert malformed.artifact is None
+    assert json.loads(malformed.content) == {"error": "Expecting value: line 1 column 1 (char 0)", "query": "test"}
+
+    def fail(request):
+        raise httpx.ConnectError("boom", request=request)
+
+    network, network_requests = _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, fail)
+    assert len(network_requests) == 1
+    assert network.artifact is None
+    assert json.loads(network.content)["error"] == "boom"
+
+
+@pytest.mark.parametrize(("tool_name", "_payload", "_field"), _SERPER_TOOLS)
+def test_non_4xx_5xx_http_failure_has_no_status_artifact(monkeypatch, mock_config_with_key, tool_name, _payload, _field):
+    message, requests = _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, lambda request: httpx.Response(302, text="redirect", request=request))
+
+    assert len(requests) == 1
+    assert message.artifact is None
+    assert json.loads(message.content) == {"error": "Serper API error: HTTP 302", "query": "test"}
+
+
+@pytest.mark.parametrize(("tool_name", "_payload", "field"), _SERPER_TOOLS)
+def test_empty_results_have_no_status_artifact(monkeypatch, mock_config_with_key, tool_name, _payload, field):
+    message, requests = _run_serper_tool(monkeypatch, mock_config_with_key, tool_name, lambda request: httpx.Response(200, json={}, request=request))
+
+    expected = "No images found" if field == "images" else "No results found"
+    assert len(requests) == 1
+    assert message.artifact is None
+    assert json.loads(message.content)["error"] == expected
+
+
+def test_web_http_error_preserves_original_query_with_filtered_request(monkeypatch, mock_config_with_key):
+    message, requests = _run_serper_tool(
+        monkeypatch,
+        mock_config_with_key,
+        "web_search",
+        lambda request: httpx.Response(429, text="slow down", request=request),
+        config_extra={"include_domains": ["example.com"]},
+    )
+
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["q"] == "(test) (site:example.com)"
+    assert json.loads(message.content) == {"error": "Serper API error: HTTP 429", "query": "test"}
+    assert message.artifact == {"deerflow_http_response": {"status_code": 429}}
+
+
+def test_retry_reports_the_last_provider_status(monkeypatch, mock_config_with_key):
+    from deerflow.community.serper import tools
+
+    responses = iter([503, 429])
+    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=lambda _delay: None))
+    message, requests = _run_serper_tool(
+        monkeypatch,
+        mock_config_with_key,
+        "web_search",
+        lambda request: httpx.Response(next(responses), text="failed", request=request),
+        config_extra={"max_retries": 1},
+    )
+
+    assert len(requests) == 2
+    assert json.loads(message.content) == {"error": "Serper API error: HTTP 429", "query": "test"}
+    assert message.artifact == {"deerflow_http_response": {"status_code": 429}}
+
+
+@pytest.mark.parametrize("tool_name", ["web_search", "image_search"])
+def test_missing_key_has_no_status_artifact(monkeypatch, mock_config_with_key, tool_name):
+    from deerflow.community.serper import tools
+
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    call = ToolCall(type="tool_call", name=tool_name, id=f"serper-{tool_name}", args={"query": "test"})
+    message = getattr(tools, f"{tool_name}_tool").invoke(call)
+
+    assert isinstance(message, ToolMessage)
+    assert message.artifact is None
+    assert "SERPER_API_KEY" in json.loads(message.content)["error"]
