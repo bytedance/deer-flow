@@ -84,6 +84,7 @@ from deerflow.runtime.goal import (
     _call_checkpointer_method,
     _is_visible_message,
     _message_type,
+    _visible_message_text,
     attach_goal_evaluation,
     build_goal_outcome,
     build_goal_state,
@@ -3500,7 +3501,7 @@ def _has_durable_goal_turn_receipt(checkpoint_tuple: Any, messages: list[Any]) -
         # Hidden continuations and non-text input also begin a new turn.
         if starts_goal_turn(message):
             return False
-        if _is_visible_message(message) and message_to_text(message).strip():
+        if _is_visible_message(message) and _visible_message_text(message):
             return _message_type(message) == "ai"
     return False
 

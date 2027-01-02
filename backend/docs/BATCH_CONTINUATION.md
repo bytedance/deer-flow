@@ -130,6 +130,22 @@ cleanup fails, the worker logs the failure and retains the provider error and
 hard-stop reason. Use the batch's cancellation control to stop an ordinary
 batch or cancel any eligible batch directly.
 
+Workers check the saved Run state when claiming work, renewing leases and
+leaving the execution queue. A saved interrupt or rollback stops linked
+work immediately, even if the Run later pauses for input or ends in an error.
+Pausing for input alone leaves the work runnable. A peer saves the first
+cancellation action before taking over an expired lease, so recovery can
+distinguish a user stop from an owner crash. Lease expiry alone leaves
+accepted items runnable, including for scheduled Runs.
+
+You can retry a failed item in a finished batch after its source stops.
+The retry leaves the old follow-up cancelled. While the batch is still
+active, a stopped source blocks retries so sibling items cannot restart.
+
+Completed results and independent batches are preserved. Cancellation cannot undo writes
+already in progress. Older rollbacks saved without a rollback action are
+indistinguishable from ordinary errors.
+
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
 and hard stops remain effective. Goal replacement, clearing and thread deletion
