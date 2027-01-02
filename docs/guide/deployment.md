@@ -416,6 +416,9 @@ such a checkout, use `bash ./scripts/<name>.sh ...`.
    errors on non-UTF-8 hosts. Invalid output bytes are replaced so the checker
    can report dependency failures instead of aborting while decoding output.
 
+   Both `make check` and `make doctor` report a failure if `nginx` is on `PATH`
+   but `nginx -v` cannot run or exits with an error.
+
 2. **Install dependencies**:
    ```bash
    make install  # Install backend + frontend dependencies + pre-commit hooks
