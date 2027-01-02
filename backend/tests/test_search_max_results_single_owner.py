@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from deerflow.community.brave import tools as brave_tools
 from deerflow.community.ddg_search import tools as ddg_search_tools
 from deerflow.community.fastcrw import tools as fastcrw_tools
 from deerflow.community.firecrawl import tools as firecrawl_tools
@@ -43,6 +44,7 @@ COMMUNITY_ROOT = Path(ddg_search_tools.__file__).resolve().parent.parent
 # tests (tests/test_fastcrw_tools.py, tests/test_firecrawl_tools.py) stay
 # meaningful; the module is imported so a coercer cannot come back at runtime.
 SHARED_OWNER_PROVIDERS = {
+    "brave": ("Brave Search", brave_tools),
     "ddg_search": ("DDG Search", ddg_search_tools),
     "image_search": ("DDG image search", image_search_tools),
     "serper": ("Serper", serper_tools),
@@ -60,7 +62,6 @@ SHARED_OWNER_PROVIDERS = {
 # test_deferral_list_matches_the_providers_that_still_copy is what forces this
 # list to shrink as they land -- see PRs #5866 / #5867.
 DEFERRED_PROVIDERS = {
-    "brave",
     "exa",
     "groundroute",
     "searxng",

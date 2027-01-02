@@ -18,6 +18,7 @@ import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.search_time_range import BRAVE_FRESHNESS_BY_TIME_RANGE, SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url as _safe_public_url
 from deerflow.config import get_app_config
@@ -40,23 +41,18 @@ def _get_api_key(tool_name: str = "web_search") -> str | None:
     return configured or resolve_api_key(os.getenv("BRAVE_SEARCH_API_KEY"))
 
 
-def _coerce_max_results(
-    value: object,
-    *,
-    default: int = _DEFAULT_MAX_RESULTS,
-    max_allowed: int = _BRAVE_WEB_MAX_COUNT,
-) -> int:
-    try:
-        coerced = int(value)
-    except (TypeError, ValueError, OverflowError):
-        logger.warning(
-            "Invalid Brave Search max_results=%r; using default %s",
-            value,
-            default,
-        )
-        coerced = default
+def _count_for_request(value: object, *, max_allowed: int) -> int:
+    """Coerce ``max_results`` via the shared owner, then mirror Brave's cap.
 
-    return max(1, min(coerced, max_allowed))
+    ``deerflow.community.search_max_results.coerce_max_results`` owns what
+    "invalid" means (booleans, non-integral floats, non-positive values and
+    ``OverflowError`` all fall back to the default); the per-endpoint cap
+    stays here because clamping policy is deliberately per-provider.
+    """
+    return min(
+        coerce_max_results(value, provider="Brave Search", logger=logger, default=_DEFAULT_MAX_RESULTS),
+        max_allowed,
+    )
 
 
 def _clean_query(query: str, *, max_length: int = 400) -> str:
@@ -135,7 +131,7 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
     if config is not None and "max_results" in (config.model_extra or {}):
         max_results = config.model_extra["max_results"]
 
-    count = _coerce_max_results(max_results, max_allowed=_BRAVE_WEB_MAX_COUNT)
+    count = _count_for_request(max_results, max_allowed=_BRAVE_WEB_MAX_COUNT)
     query = _clean_query(query)
 
     api_key = _get_api_key("web_search")
@@ -200,7 +196,7 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
     extra = (config.model_extra or {}) if config is not None else {}
     if "max_results" in extra:
         max_results = extra["max_results"]
-    count = _coerce_max_results(max_results, max_allowed=_BRAVE_IMAGE_MAX_COUNT)
+    count = _count_for_request(max_results, max_allowed=_BRAVE_IMAGE_MAX_COUNT)
     query = _clean_query(query)
 
     api_key = _get_api_key("image_search")
