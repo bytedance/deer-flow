@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
+from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local import local_sandbox
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
@@ -521,6 +522,131 @@ class TestDownloadFileMappings:
 
 
 class TestMultipleMounts:
+    @pytest.fixture
+    def nested_mount(self, tmp_path):
+        project = tmp_path / "project"
+        old = project / "data"
+        old.mkdir(parents=True)
+        current = tmp_path / "current"
+        current.mkdir()
+        (project / "README.md").touch()
+        for name in ("report.csv", "old.csv"):
+            (old / name).write_text("obsolete", encoding="utf-8", newline="")
+        for name in ("report.csv", "new.csv"):
+            (current / name).write_text("current", encoding="utf-8", newline="")
+        return LocalSandbox("test", [PathMapping("/project", str(project), read_only=True), PathMapping("/project/data", str(current), read_only=True)])
+
+    def test_list_dir_replaces_covered_tree_at_remaining_depth(self, nested_mount):
+        top = ["/project/README.md", "/project/data/"]
+        assert nested_mount.list_dir("/project", max_depth=1) == top
+        assert nested_mount.list_dir("/project") == top + ["/project/data/new.csv", "/project/data/report.csv"]
+
+    def test_glob_includes_nested_mount_once(self, nested_mount):
+        matches, truncated = nested_mount.glob("/project", "**/*.csv", max_results=2)
+        expected = ["/project/data/new.csv", "/project/data/report.csv"]
+        assert sorted(matches) == expected
+        assert not truncated
+        entries, _ = nested_mount.glob("/project", "*", include_dirs=True)
+        assert sorted(entries) == ["/project/README.md", "/project/data", *expected]
+
+    def test_grep_reads_nested_mount_instead_of_covered_files(self, nested_mount):
+        assert nested_mount.grep("/project", "obsolete") == ([], False)
+        matches, truncated = nested_mount.grep("/project", "current", glob="data/*.csv")
+        assert sorted(match.path for match in matches) == ["/project/data/new.csv", "/project/data/report.csv"]
+        assert all(match.line == nested_mount.read_file(match.path) for match in matches)
+        assert not truncated
+        limited, truncated = nested_mount.grep("/project", "current", max_results=1)
+        assert len(limited) == 1 and truncated
+
+    def test_nested_file_mount_uses_virtual_filename(self, tmp_path):
+        project = tmp_path / "project"
+        (project / "config").mkdir(parents=True)
+        (project / "config" / "old").write_text("obsolete", encoding="utf-8", newline="")
+        source = tmp_path / "settings.log"
+        source.write_text("current", encoding="utf-8", newline="")
+        sandbox = LocalSandbox("test", [PathMapping("/project", str(project)), PathMapping("/project/config", str(source))])
+
+        assert sandbox.list_dir("/project") == ["/project/config"]
+        assert sandbox.glob("/project", "*", include_dirs=True) == (["/project/config"], False)
+        assert sandbox.glob("/project", "config") == (["/project/config"], False)
+        assert sandbox.grep("/project", "obsolete") == ([], False)
+        matches, truncated = sandbox.grep("/project", "current", glob="config")
+        assert [match.path for match in matches] == ["/project/config"]
+        assert not truncated
+        assert sandbox.grep("/project", "current", glob="*.log") == ([], False)
+
+    def test_nested_file_mount_respects_directory_search_rules(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        source = tmp_path / "source"
+        source.write_text("current", encoding="utf-8", newline="")
+        sandbox = LocalSandbox("test", [PathMapping("/project", str(project)), PathMapping("/project/app.log", str(source))])
+
+        assert sandbox.list_dir("/project") == []
+        assert sandbox.glob("/project", "*") == ([], False)
+        assert sandbox.glob("/project", "*.log") == (["/project/app.log"], False)
+        assert sandbox.grep("/project", "current") == ([], False)
+        assert sandbox.grep("/project", "current", glob="*.log")[0][0].path == "/project/app.log"
+        source.write_bytes(b"current\n" + b" " * (1024 * 1024))
+        assert sandbox.grep("/project", "current", glob="*.log") == ([], False)
+
+    def test_nested_mount_supplies_missing_intermediate_directory(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        data = tmp_path / "data"
+        data.mkdir()
+        (data / "report.csv").write_text("current", encoding="utf-8", newline="")
+        sandbox = LocalSandbox("test", [PathMapping("/project", str(project)), PathMapping("/project/sub/data", str(data))])
+
+        assert sandbox.list_dir("/project", max_depth=1) == ["/project/sub/"]
+        assert sandbox.list_dir("/project") == ["/project/sub/", "/project/sub/data/"]
+        assert sandbox.list_dir("/project/sub", max_depth=1) == ["/project/sub/data/"]
+        assert sandbox.glob("/project", "sub", include_dirs=True) == (["/project/sub"], False)
+        assert sandbox.glob("/project/sub", "data/*.csv") == (["/project/sub/data/report.csv"], False)
+        assert sandbox.grep("/project/sub", "current")[0][0].path == "/project/sub/data/report.csv"
+        assert not (project / "sub").exists()
+        (project / "sub").touch()
+        with pytest.raises(FileNotFoundError) as error:
+            sandbox.list_dir("/project/sub")
+        assert str(project) not in str(error.value)
+
+    def test_missing_nested_mount_reports_virtual_path(self, tmp_path):
+        sandbox = LocalSandbox("test", [PathMapping("/project", str(tmp_path)), PathMapping("/project/data", str(tmp_path / "missing"))])
+        for method, args in [(sandbox.list_dir, ()), (sandbox.glob, ("*",)), (sandbox.grep, ("current",))]:
+            with pytest.raises(FileNotFoundError) as error:
+                method("/project", *args)
+            assert "/project/data" in str(error.value)
+            assert str(tmp_path) not in str(error.value)
+
+    def test_regex_budget_spans_parent_and_nested_mount(self, nested_mount, tmp_path):
+        (tmp_path / "project" / "README.md").write_text("current", encoding="utf-8", newline="")
+        # The parent consumes six seconds and the first child line consumes four.
+        with patch("deerflow.sandbox.search.time") as clock:
+            clock.perf_counter.side_effect = [0, 6, 6, 10, 10, 14]
+            with pytest.raises(RegexSearchTimeoutError):
+                nested_mount.grep("/project", "current")
+
+    def test_shallow_listing_skips_unreachable_mount(self, tmp_path):
+        project = tmp_path / "project"
+        (project / "sub").mkdir(parents=True)
+        sandbox = LocalSandbox("test", [PathMapping("/project", str(project)), PathMapping("/project/sub/data", str(tmp_path / "missing"))])
+
+        assert sandbox.list_dir("/project", max_depth=1) == ["/project/sub/"]
+        with pytest.raises(FileNotFoundError, match="/project/sub/data"):
+            sandbox.list_dir("/project", max_depth=2)
+
+    def test_virtual_parent_obeys_directory_ignore_rules(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        source = tmp_path / "report"
+        source.touch()
+        sandbox = LocalSandbox("test", [PathMapping("/project", str(project)), PathMapping("/project/logs/report.txt", str(source))])
+
+        assert sandbox.list_dir("/project") == []
+        assert sandbox.glob("/project", "*", include_dirs=True) == ([], False)
+        assert sandbox.glob("/project", "logs", include_dirs=True) == (["/project/logs"], False)
+        assert sandbox.glob("/project", "logs/*.txt") == (["/project/logs/report.txt"], False)
+
     def test_multiple_read_write_mounts(self, tmp_path):
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()

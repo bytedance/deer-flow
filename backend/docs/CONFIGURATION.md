@@ -2480,6 +2480,9 @@ module is loaded or the provider is initialized; before first load or when
 undeclared, external providers log a transitional warning once per `sandbox.use`
 value).
 
+For nested mounts in `LocalSandboxProvider`, the most specific mount wins.
+For example, if both `/project` and `/project/data` are mounted, `ls`, `glob`, and `grep` from `/project` see only the child mount’s contents under `data/`, just like direct reads. A mounted file appears under its virtual name, and missing intermediate directories appear without being created on the host.
+
 When `LocalSandboxProvider` runs under `make up`, it runs inside the `deer-flow-gateway` container. In that mode, `sandbox.mounts[].host_path` is resolved from the gateway container's filesystem, not from your Docker host. If you need a local-sandbox custom mount in production Docker, bind the host directory into the gateway service first, then use the in-container path in `config.yaml`:
 
 ```yaml
