@@ -21,19 +21,19 @@ def _symlink_or_skip(link: Path, target: Path | str, *, target_is_directory: boo
         pytest.skip("symlink creation is unavailable on this host (on Windows it requires Developer Mode or elevation)")
 
 
-def run_cli(script, *args, cwd, entrypoint="script"):
+def run_cli(script, *args, cwd, entrypoint="script", io_encoding="utf-8"):
     command = [str(SKILL_CREATOR / "scripts" / f"{script}.py")]
     if entrypoint == "module":
         command = ["-m", f"scripts.{script}"]
         cwd = SKILL_CREATOR
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "PYTHONIOENCODING": io_encoding}
     env.pop("PYTHONPATH", None)
     return subprocess.run(
         [sys.executable, "-B", *command, *args],
         cwd=cwd,
         env=env,
         capture_output=True,
-        encoding="utf-8",
+        encoding=io_encoding,
         timeout=15,
     )
 
@@ -125,6 +125,23 @@ def test_init_preserves_skill_name_when_packaging(tmp_path, name):
     assert result.returncode == 0, result.stdout + result.stderr
     with zipfile.ZipFile(tmp_path / f"{name}.skill") as package:
         assert package.read(f"{name}/SKILL.md") == manifest.read_bytes()
+
+
+@pytest.mark.parametrize("io_encoding", ["ascii", "cp1252", "gbk"])
+@pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
+def test_init_cli_does_not_fail_on_non_utf8_stdout(tmp_path, io_encoding, valid):
+    root = tmp_path / "skills"
+    name = "demo-skill" if valid else "Bad Name"
+    result = run_cli("init_skill", name, "--path", root, cwd=tmp_path, io_encoding=io_encoding)
+
+    assert result.returncode == (0 if valid else 1), result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    if valid:
+        assert "initialized successfully" in result.stdout
+        assert (root / name / "SKILL.md").is_file()
+    else:
+        assert "Skill name must be" in result.stderr
+        assert not root.exists()
 
 
 @pytest.mark.parametrize(("filename", "diagnostic"), [
