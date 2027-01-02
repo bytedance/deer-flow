@@ -100,11 +100,25 @@ Each `omitted_fields` value must be a list of nonempty strings. The helper
 compares the lists as sets, ignoring order and duplicates. Any omissions yield
 `incomplete_assembly_evidence`, with `omitted_fields_mismatch` first if the sets
 differ. Valid component comparisons remain available for incomplete records.
-The host records omissions for a missing model or base prompt hash, a missing
-catalog hash when skills are enabled, or a failed middleware declaration.
-Built-ins such as `ClarificationMiddleware` use best-effort probing. Their
-recorded values participate in policy identity, and probing alone does not
-mark the run incomplete.
+
+The host reports the following omissions in `omitted_fields`.
+
+- `effective_model` or `base_prompt_hash` means the corresponding value is missing or blank.
+- `skill_catalog_hash` means skills are enabled but the catalog digest is missing.
+- `skill_content` means the builder could not read at least one enabled
+  skill's `SKILL.md` as UTF-8. The catalog can still have a digest. Two runs
+  with the same missing instructions remain incomparable. Empty files and
+  files with a UTF-8 BOM count as readable.
+- `middleware_policy_declaration` means a middleware failed to declare its
+  policy. The builder records an explicit failure flag and distinguishes a
+  successful policy containing an `error` option, even when it is the only
+  field. Without a builder flag, only a single `error` field containing a
+  nonempty string counts as a failure marker. Built-ins such as
+  `ClarificationMiddleware` remain comparable through best-effort probing.
+
+Tool schemas are best-effort. If neither schema probe succeeds, the builder
+hashes an empty schema. This can happen for built-in tools with injected runtime
+arguments, so matching tool digests cannot establish that every schema was read.
 
 This compares recorded assembly only. It cannot authenticate a supplied
 record, guarantee identical LLM outputs, pin model aliases, make external MCP

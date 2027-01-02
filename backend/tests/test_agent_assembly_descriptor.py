@@ -234,6 +234,7 @@ class TestLeadAgentAssembly:
     def test_assemble_returns_both_the_graph_and_a_descriptor(self, monkeypatch):
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly, assemble_lead_agent
         from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.runtime.assembly_evidence import ComparableAssemblyKeyConfig, compare_assembly_evidence, project_assembly_evidence
 
         self._isolate_from_the_ambient_config(monkeypatch)
         with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
@@ -244,6 +245,11 @@ class TestLeadAgentAssembly:
         assert assembly.descriptor.effective_model
         assert assembly.effective_model == assembly.descriptor.effective_model
         assert assembly.descriptor.fingerprint
+        assert "middleware_policy_declaration_incomplete" not in assembly.descriptor.effective_policies
+        key = ComparableAssemblyKeyConfig("test", "env", bytes(range(32)))
+        proof = project_assembly_evidence(assembly.descriptor, thread_id="t-1", run_id="run", key_config=key)
+        assert proof["comparable_assembly"]["omitted_fields"] == []
+        assert compare_assembly_evidence(proof, proof).status == "equivalent"
 
     def test_descriptor_hashes_the_same_scoped_prompt_passed_to_the_graph(self, monkeypatch):
         from deerflow_extension_api import canonical_hash
@@ -957,6 +963,7 @@ class TestSkillCatalogHashesContent:
         with_bom = self._build([skill])
 
         assert with_bom.fingerprint == without_bom.fingerprint
+        assert "skill_content_incomplete" not in with_bom.effective_policies
 
     def test_required_secrets_flag_changes_the_fingerprint(self):
         from deerflow.skills.types import SecretRequirement
@@ -980,6 +987,8 @@ class TestSkillCatalogHashesContent:
         skill = self._skill(tmp_path / "missing-skill")
         descriptor = self._build([skill])
         assert descriptor.fingerprint
+        assert descriptor.effective_policies["skill_catalog_hash"]
+        assert descriptor.effective_policies["skill_content_incomplete"] is True
 
 
 class TestProjectDocumentToolRegistration:

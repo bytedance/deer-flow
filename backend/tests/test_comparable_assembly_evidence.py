@@ -11,6 +11,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from deerflow_extension_api import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
@@ -74,8 +76,28 @@ def _config(secret=SECRET, key_id=KEY_ID):
     return load_comparable_assembly_key_config({KEY: secret, ID: key_id})
 
 
-def _proof(**changes):
-    return project_assembly_evidence(replace(DESCRIPTOR, **changes), thread_id="thread", run_id="run", key_config=_config())
+def _proof(descriptor=DESCRIPTOR, **changes):
+    return project_assembly_evidence(replace(descriptor, **changes), thread_id="thread", run_id="run", key_config=_config())
+
+
+def _build(*, skills=(), middlewares=(), tools=(), policies=None):
+    from deerflow.agents.assembly_descriptor import build_assembly_descriptor
+
+    return build_assembly_descriptor(
+        namespace="host",
+        agent_name="reviewer",
+        requested_model=None,
+        effective_model="model",
+        model_config=None,
+        thinking_enabled=False,
+        reasoning_effort=None,
+        rendered_base_prompt="prompt",
+        tools=list(tools),
+        middlewares=list(middlewares),
+        deferred_names=frozenset(),
+        enabled_skills=list(skills),
+        effective_policies=policies or {},
+    )
 
 
 def _key_file(tmp_path, data=SECRET.encode()):
@@ -197,12 +219,130 @@ def test_tool_component_breaks_ties_for_duplicate_names():
 
 
 def test_builtin_policy_probe_remains_comparable():
-    from deerflow.agents.assembly_descriptor import describe_middleware
     from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
     from deerflow.agents.middlewares.title_middleware import TitleMiddleware
 
-    stack = tuple(describe_middleware(m) for m in (TitleMiddleware(), ClarificationMiddleware()))
-    proof = _proof(middlewares=stack)
+    descriptor = _build(middlewares=[TitleMiddleware(), ClarificationMiddleware()])
+    assert descriptor.middlewares[1].policy_parameters["probed"] is True
+    proof = _proof(descriptor)
+    assert proof["comparable_assembly"]["omitted_fields"] == []
+    assert compare_assembly_evidence(proof, proof).status == "equivalent"
+
+
+def test_matching_catalogs_cannot_substitute_for_missing_skill_content(tmp_path):
+    def build(directory):
+        skill = SimpleNamespace(name="review", description="Review", skill_file=tmp_path / directory / "SKILL.md")
+        return _build(skills=[skill])
+
+    left, right = build("one"), build("two")
+    assert left.effective_policies["skill_catalog_hash"] == right.effective_policies["skill_catalog_hash"]
+    a, b = _proof(left), _proof(right)
+    assert a["comparable_assembly"]["omitted_fields"] == b["comparable_assembly"]["omitted_fields"] == ["skill_content"]
+    result = compare_assembly_evidence(a, b)
+    assert result.status == "incomparable" and result.reasons == ("incomplete_assembly_evidence",)
+    assert result.changed_components == ()
+
+
+@pytest.mark.parametrize("other_skill", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_one_unreadable_skill_only_affects_skills(tmp_path, other_skill, missing):
+    path = tmp_path / "SKILL.md"
+    skills = [SimpleNamespace(name="review", skill_file=path)]
+    if other_skill:
+        other = tmp_path / "other" / "SKILL.md"
+        other.parent.mkdir()
+        other.write_bytes(b"Other instructions")
+        skills.insert(0, SimpleNamespace(name="other", skill_file=other))
+    path.write_bytes(b"Review instructions")
+    complete = _proof(_build(skills=skills))
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"\xff")
+    incomplete = _proof(_build(skills=skills))
+    assert complete["comparable_assembly"]["omitted_fields"] == []
+    assert incomplete["comparable_assembly"]["omitted_fields"] == ["skill_content"]
+    result = compare_assembly_evidence(complete, incomplete)
+    assert result.status == "incomparable" and result.reasons == ("omitted_fields_mismatch", "incomplete_assembly_evidence")
+    assert result.changed_components == ("skills",)
+
+
+@pytest.mark.parametrize("body", [None, b"", b"Instructions", b"\xef\xbb\xbfInstructions"])
+def test_complete_builder_clears_stale_omissions_without_changing_identity(tmp_path, body):
+    skills = []
+    if body is not None:
+        path = tmp_path / "SKILL.md"
+        path.write_bytes(body)
+        skills.append(SimpleNamespace(name="review", skill_file=path))
+    stale = {"skill_content_incomplete": True, "middleware_policy_declaration_incomplete": True}
+    descriptor = _build(skills=skills, policies=stale)
+    assert set(descriptor.effective_policies) == {"skill_catalog_hash", "prompt_template_id"}
+    assert descriptor.fingerprint == _build(skills=skills).fingerprint
+    proof = _proof(descriptor)
+    assert proof["comparable_assembly"]["omitted_fields"] == []
+    assert compare_assembly_evidence(proof, proof).status == "equivalent"
+
+
+def test_skill_content_marker_alone_belongs_to_skills():
+    baseline = _proof()
+    incomplete = _proof(effective_policies={**POLICIES, "skill_content_incomplete": True})
+    assert compare_assembly_evidence(baseline, incomplete).changed_components == ("skills",)
+    for value in (False, "true", 1):
+        block = _proof(effective_policies={**POLICIES, "skill_content_incomplete": value})["comparable_assembly"]
+        assert block["omitted_fields"] == []
+        assert block["components"] == baseline["comparable_assembly"]["components"]
+
+
+@pytest.mark.parametrize("policy", [{"error": "retry", "attempts": 3}, {"error": "retry"}, {"error": "RuntimeError"}])
+def test_successful_error_option_is_comparable_even_when_wrapped(policy):
+    declare = Mock(return_value=policy)
+    wrapper = SimpleNamespace(inner=SimpleNamespace(release_policy_parameters=declare), source="extension")
+    descriptor = _build(middlewares=[wrapper], policies={"middleware_policy_declaration_incomplete": True})
+    declare.assert_called_once_with()
+    assert descriptor.middlewares[0].extension == "extension"
+    assert descriptor.middlewares[0].policy_parameters == policy
+    if len(policy) == 1:
+        assert descriptor.effective_policies["middleware_policy_declaration_incomplete"] is False
+    else:
+        assert "middleware_policy_declaration_incomplete" not in descriptor.effective_policies
+    proof = _proof(descriptor)
+    assert proof["comparable_assembly"]["omitted_fields"] == []
+    assert compare_assembly_evidence(proof, proof).status == "equivalent"
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_failed_declaration_takes_precedence_over_successful_error_option(raises):
+    declare = Mock(side_effect=RuntimeError) if raises else Mock(return_value=["bad"])
+    failed = SimpleNamespace(release_policy_parameters=declare)
+    valid = SimpleNamespace(release_policy_parameters=lambda: {"error": "retry"})
+    descriptor = _build(middlewares=[failed, valid], policies={"middleware_policy_declaration_incomplete": False})
+    declare.assert_called_once_with()
+    assert descriptor.middlewares[0].policy_parameters == {"error": "RuntimeError" if raises else "NonMappingDeclaration"}
+    assert descriptor.effective_policies["middleware_policy_declaration_incomplete"] is True
+    proof = _proof(descriptor)
+    assert proof["comparable_assembly"]["omitted_fields"] == ["middleware_policy_declaration"]
+    result = compare_assembly_evidence(proof, proof)
+    assert result.status == "incomparable" and result.reasons == ("incomplete_assembly_evidence",)
+    assert compare_assembly_evidence(_proof(_build()), proof).changed_components == ("policy",)
+
+
+@pytest.mark.parametrize("policy", [{"error": "retry", "attempts": 3}, {"error": ""}, {"error": 1}, {"error": None}])
+def test_manual_policy_requires_exact_failure_marker(policy):
+    proof = _proof(middlewares=(MiddlewareDescriptor("M", "host", policy),))
+    assert proof["comparable_assembly"]["omitted_fields"] == []
+    assert compare_assembly_evidence(proof, proof).status == "equivalent"
+
+
+@pytest.mark.parametrize("schema", [{}, {"type": "object"}])
+def test_tool_schema_fallback_is_complete(schema):
+    from deerflow_extension_api import canonical_hash
+
+    fail = Mock(side_effect=RuntimeError)
+    tool = SimpleNamespace(get_input_schema=fail, args_schema=SimpleNamespace(model_json_schema=lambda: schema))
+    descriptor = _build(tools=[tool])
+    fail.assert_called_once_with()
+    assert descriptor.tools[0].schema_hash == canonical_hash(schema)
+    proof = _proof(descriptor)
     assert proof["comparable_assembly"]["omitted_fields"] == []
     assert compare_assembly_evidence(proof, proof).status == "equivalent"
 
@@ -470,6 +610,8 @@ def test_projection_errors_discard_provider_details(caplog):
     ("name", "changes"),
     [
         ("skill_catalog_hash", {"effective_policies": {}}),
+        ("skill_content", {"effective_policies": {**POLICIES, "skill_content_incomplete": True}}),
+        ("middleware_policy_declaration", {"effective_policies": {**POLICIES, "middleware_policy_declaration_incomplete": True}}),
         ("effective_model", {"effective_model": " "}),
         ("effective_model", {"effective_model": None}),
         ("base_prompt_hash", {"base_prompt_hash": ""}),

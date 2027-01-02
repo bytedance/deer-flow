@@ -29,7 +29,6 @@ from deerflow_extension_api import (
     MiddlewareDescriptor,
     ToolDescriptor,
     canonical_hash,
-    collect_release_policies,
 )
 
 from deerflow.sandbox.env_policy import is_blocked_env_name
@@ -318,22 +317,34 @@ def _unwrap_middleware(middleware: object) -> tuple[object, str | None]:
 
 def describe_middleware(middleware: object) -> MiddlewareDescriptor:
     """Project one middleware, preferring its own declaration over probing."""
+    return _describe_middleware_with_status(middleware)[0]
+
+
+def _describe_middleware_with_status(middleware: object) -> tuple[MiddlewareDescriptor, bool]:
+    """Keep failure status before the collector's error marker becomes ambiguous."""
     described, extension = _unwrap_middleware(middleware)
     name = type(described).__name__
-    declared = collect_release_policies([described])
-    if name in declared:
-        parameters = _plain_value(declared[name])
-        if not isinstance(parameters, dict):
-            logger.warning("%s declared a release policy that is not plain data; recording it as unserialisable", name)
-            parameters = {"error": "UnserialisableDeclaration"}
-    else:
-        parameters = {"probed": True, **_probe_middleware_parameters(described)}
-    return MiddlewareDescriptor(
-        name=name,
-        module=type(described).__module__,
-        policy_parameters=parameters,
-        extension=extension,
-    )
+
+    def result(parameters: dict[str, object], *, failed: bool = False) -> tuple[MiddlewareDescriptor, bool]:
+        return MiddlewareDescriptor(name=name, module=type(described).__module__, policy_parameters=parameters, extension=extension), failed
+
+    declare = getattr(described, "release_policy_parameters", None)
+    if not callable(declare):
+        return result({"probed": True, **_probe_middleware_parameters(described)})
+
+    # Mirror collect_release_policies without evaluating the declaration twice.
+    try:
+        declared = declare()
+    except Exception as exc:
+        logger.warning("middleware %s failed to declare release policy: %s", name, type(exc).__name__)
+        return result({"error": type(exc).__name__}, failed=True)
+    if not isinstance(declared, dict):
+        return result({"error": "NonMappingDeclaration"}, failed=True)
+    parameters = _plain_value(declared)
+    if not isinstance(parameters, dict):
+        logger.warning("%s declared a release policy that is not plain data; recording it as unserialisable", name)
+        return result({"error": "UnserialisableDeclaration"}, failed=True)
+    return result(parameters)
 
 
 def _build_identity() -> dict[str, str]:
@@ -434,7 +445,7 @@ def _skill_content_hash(skill: object) -> str | None:
         # content this digest is defined to describe: ``utf-8-sig`` so a BOM a
         # Windows editor wrote is not part of the digest.
         content = skill_file.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     return canonical_hash(content)
 
@@ -476,6 +487,7 @@ def build_assembly_descriptor(
         }
         for skill in enabled_skills
     ]
+    missing_skill_content = any(entry["content_hash"] is None for entry in skill_catalog)
     assembled_tools = list(tools)
     for middleware in middlewares:
         middleware_tools = getattr(middleware, "tools", None)
@@ -485,6 +497,20 @@ def build_assembly_descriptor(
     resolved_policies = dict(effective_policies)
     resolved_policies["prompt_template_id"] = prompt_template_id
     resolved_policies["skill_catalog_hash"] = canonical_hash(sorted(skill_catalog, key=lambda item: item["name"]))
+    if missing_skill_content:
+        resolved_policies["skill_content_incomplete"] = True
+    else:
+        resolved_policies.pop("skill_content_incomplete", None)
+
+    declarations = [_describe_middleware_with_status(middleware) for middleware in middlewares]
+    middleware_descriptors = tuple(descriptor for descriptor, _ in declarations)
+    if any(failed for _, failed in declarations):
+        resolved_policies["middleware_policy_declaration_incomplete"] = True
+    elif any(len(m.policy_parameters) == 1 and isinstance(m.policy_parameters.get("error"), str) for m in middleware_descriptors):
+        # A successful declaration can look exactly like a collector failure.
+        resolved_policies["middleware_policy_declaration_incomplete"] = False
+    else:
+        resolved_policies.pop("middleware_policy_declaration_incomplete", None)
 
     return AgentAssemblyDescriptor(
         namespace=namespace,
@@ -496,7 +522,7 @@ def build_assembly_descriptor(
         reasoning_effort=_plain_value(reasoning_effort),
         base_prompt_hash=canonical_hash(rendered_base_prompt),
         tools=tuple(describe_tool(tool) for tool in assembled_tools),
-        middlewares=tuple(describe_middleware(middleware) for middleware in middlewares),
+        middlewares=middleware_descriptors,
         deferred_tool_names=tuple(sorted(str(name) for name in deferred_names)),
         enabled_skills=tuple(entry["name"] for entry in skill_catalog),
         effective_policies=resolved_policies,

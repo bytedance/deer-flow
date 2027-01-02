@@ -181,9 +181,13 @@ def _omitted_fields(descriptor: AgentAssemblyDescriptor) -> list[str]:
             missing.append(name)
     if descriptor.enabled_skills and not descriptor.effective_policies.get("skill_catalog_hash"):
         missing.append("skill_catalog_hash")
-    # Some standard lead middleware (including ClarificationMiddleware) is
-    # probed. Include the probe in identity, flag only failed declarations.
-    if any("error" in m.policy_parameters for m in descriptor.middlewares):
+    if descriptor.effective_policies.get("skill_content_incomplete") is True:
+        missing.append("skill_content")
+    # Only descriptors without a builder verdict need the legacy collector heuristic.
+    declaration_incomplete = descriptor.effective_policies.get("middleware_policy_declaration_incomplete")
+    if not isinstance(declaration_incomplete, bool):
+        declaration_incomplete = any(len(m.policy_parameters) == 1 and isinstance(m.policy_parameters.get("error"), str) and bool(m.policy_parameters["error"]) for m in descriptor.middlewares)
+    if declaration_incomplete is True:
         missing.append("middleware_policy_declaration")
     return sorted(missing)
 
@@ -193,6 +197,7 @@ def _project_comparable_assembly(descriptor: AgentAssemblyDescriptor, key_config
     policies = dict(descriptor.effective_policies)
     prompt_template_id = policies.pop("prompt_template_id", None)
     skill_catalog_hash = policies.pop("skill_catalog_hash", None)
+    skill_content_incomplete = policies.pop("skill_content_incomplete", None)
     inputs = {
         "model": {
             "effective_model": descriptor.effective_model,
@@ -210,6 +215,8 @@ def _project_comparable_assembly(descriptor: AgentAssemblyDescriptor, key_config
             "effective_policies": policies,
         },
     }
+    if skill_content_incomplete is True:
+        inputs["skills"]["skill_content_incomplete"] = True
     # Validate every component before the descriptor's more permissive JSON encoder runs.
     components = {name: key_config.digest(name, _canonical_bytes(value)) for name, value in inputs.items()}
     omitted = _omitted_fields(descriptor)
