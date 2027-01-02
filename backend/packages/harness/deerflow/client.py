@@ -41,7 +41,7 @@ from deerflow.agents.lead_agent.prompt import apply_prompt_template, get_enabled
 from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
-from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentDefinition, load_agent_definition
+from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentDefinition, load_agent_definition, validate_agent_name
 from deerflow.config.app_config import get_app_config, reload_app_config, validate_app_config_before_commit
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
@@ -65,10 +65,14 @@ from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_re
 from deerflow.runtime import CheckpointStateAccessor
 from deerflow.runtime.checkpoint_mode import (
     check_checkpoint_config_compatible,
-    ensure_checkpoint_mode_compatible,
     freeze_checkpoint_channel_mode,
     freeze_checkpoint_snapshot_frequency,
     inject_checkpoint_mode,
+    raise_if_checkpoint_tuple_incompatible,
+)
+from deerflow.runtime.context_keys import (
+    CHECKPOINT_AGENT_NAME_METADATA_KEY,
+    DEFAULT_AGENT_NAME_METADATA_VALUE,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
 from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
@@ -116,6 +120,23 @@ _EMBEDDED_AUTHORIZATION_CONTEXT_KEYS = frozenset(
         "authz_attributes",
     }
 )
+
+
+def _resolve_checkpoint_agent_name(metadata: object) -> str | None:
+    """Return the validated custom agent name persisted in checkpoint metadata."""
+    if not isinstance(metadata, Mapping) or CHECKPOINT_AGENT_NAME_METADATA_KEY not in metadata:
+        return None
+    value = metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY]
+    if value is None or value == DEFAULT_AGENT_NAME_METADATA_VALUE:
+        return None
+    if not isinstance(value, str):
+        logger.warning("Ignoring non-string checkpoint agent binding")
+        return None
+    try:
+        return validate_agent_name(value)
+    except ValueError:
+        logger.warning("Ignoring invalid checkpoint agent binding")
+        return None
 
 
 def _stream_with_sandbox_lease_cleanup(items: Iterator[Any], context: dict[str, Any]) -> Iterator[Any]:
@@ -452,19 +473,24 @@ class DeerFlowClient:
         # Anonymous and named "default" share storage, but must never share a tool catalog.
         owner = resolve_context_owner(context)
         effective_user_id = owner or DEFAULT_USER_ID
+        effective_agent_name = self._agent_name
+        if effective_agent_name is None and context is not None:
+            raw_agent_name = context.get("agent_name")
+            if raw_agent_name is not None:
+                effective_agent_name = validate_agent_name(raw_agent_name)
         agent_definition = None
-        if self._agent_name is not None:
-            loaded_key = (self._agent_name, effective_user_id)
+        if effective_agent_name is not None:
+            loaded_key = (effective_agent_name, effective_user_id)
             loaded = getattr(self, "_loaded_agent", None)
             if loaded is not None and loaded[0] == loaded_key:
                 agent_definition = loaded[1]
             else:
                 try:
-                    agent_definition = load_agent_definition(self._agent_name, user_id=effective_user_id)
+                    agent_definition = load_agent_definition(effective_agent_name, user_id=effective_user_id)
                 except (FileNotFoundError, ValueError):
                     logger.warning(
                         "Unable to load config for named agent %s; using the memory-enabled compatibility default",
-                        self._agent_name,
+                        effective_agent_name,
                         exc_info=True,
                     )
                 self._loaded_agent = (loaded_key, agent_definition)
@@ -503,7 +529,7 @@ class DeerFlowClient:
             cfg.get("subagent_enabled"),
             cfg.get("max_concurrent_subagents"),
             cfg.get("max_total_subagents"),
-            self._agent_name,
+            effective_agent_name,
             memory_enabled,
             frozenset(mcp_plugins) if mcp_plugins is not None else None,
             frozenset(tool_groups) if tool_groups is not None else None,
@@ -662,7 +688,7 @@ class DeerFlowClient:
             build_middlewares(
                 config,
                 model_name=model_name,
-                agent_name=self._agent_name,
+                agent_name=effective_agent_name,
                 available_skills=available_skills,
                 memory_enabled=memory_enabled,
                 custom_middlewares=self._middlewares,
@@ -696,7 +722,7 @@ class DeerFlowClient:
                 subagent_enabled=subagent_enabled,
                 max_concurrent_subagents=max_concurrent_subagents,
                 max_total_subagents=max_total_subagents,
-                agent_name=self._agent_name,
+                agent_name=effective_agent_name,
                 agent_soul=(agent_definition.soul or "") if agent_definition is not None else None,
                 available_skills=available_skills,
                 app_config=self._app_config,
@@ -727,7 +753,7 @@ class DeerFlowClient:
             # next one in case a selected server has recovered.
             self._agent_cache = None
             logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
-        logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
+        logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", effective_agent_name, model_name, thinking_enabled)
         return graph, model_name
 
     def _get_tools(
@@ -1212,12 +1238,22 @@ class DeerFlowClient:
             from deerflow.runtime.checkpointer import get_checkpointer
 
             checkpointer = get_checkpointer()
+        checkpoint_tuple = None
         if checkpointer is not None:
-            ensure_checkpoint_mode_compatible(
-                checkpointer,
-                checkpoint_config,
+            if self._checkpoint_channel_mode != "delta" or self._agent_name is None:
+                checkpoint_tuple = checkpointer.get_tuple(checkpoint_config)
+            raise_if_checkpoint_tuple_incompatible(
+                checkpoint_tuple,
                 self._checkpoint_channel_mode,
             )
+
+        checkpoint_metadata = getattr(checkpoint_tuple, "metadata", None) if checkpoint_tuple is not None else None
+        raw_checkpoint_binding = checkpoint_metadata.get(CHECKPOINT_AGENT_NAME_METADATA_KEY) if isinstance(checkpoint_metadata, Mapping) else None
+        effective_agent_name = self._agent_name if self._agent_name is not None else _resolve_checkpoint_agent_name(checkpoint_metadata)
+        if effective_agent_name is not None:
+            config.setdefault("metadata", {})[CHECKPOINT_AGENT_NAME_METADATA_KEY] = effective_agent_name
+        elif raw_checkpoint_binding == DEFAULT_AGENT_NAME_METADATA_VALUE:
+            config.setdefault("metadata", {})[CHECKPOINT_AGENT_NAME_METADATA_KEY] = DEFAULT_AGENT_NAME_METADATA_VALUE
 
         # Inject tracing callbacks and Langfuse trace metadata at the graph
         # invocation root so the embedded client matches the gateway worker's
@@ -1249,13 +1285,15 @@ class DeerFlowClient:
         # bucket with the user named "default", but their MCP catalogs differ.
         context["user_id"] = resolve_context_owner(context)
         effective_user_id = context["user_id"] or DEFAULT_USER_ID
+        if effective_agent_name is not None:
+            context["agent_name"] = effective_agent_name
         agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}
         inject_langfuse_metadata(
             config,
             thread_id=thread_id,
             user_id=effective_user_id,
-            assistant_id=self._agent_name or "lead-agent",
+            assistant_id=effective_agent_name or "lead-agent",
             model_name=effective_model_name or configurable.get("model_name") or self._model_name,
             environment=self._environment or os.environ.get("DEER_FLOW_ENV") or os.environ.get("ENVIRONMENT"),
             deerflow_trace_id=deerflow_trace_id,
@@ -1263,8 +1301,6 @@ class DeerFlowClient:
 
         state: dict[str, Any] = {"messages": [HumanMessage(content=message, additional_kwargs={"run_id": run_id})]}
         context[DEERFLOW_TRACE_METADATA_KEY] = deerflow_trace_id
-        if self._agent_name:
-            context["agent_name"] = self._agent_name
 
         # Last message object seen per id in ``values`` snapshots. A later node,
         # such as a guard's ``after_model``, can replace a message under the same

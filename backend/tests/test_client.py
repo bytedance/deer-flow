@@ -453,6 +453,159 @@ class TestStream:
         assert first_args[0]["messages"][0].additional_kwargs["run_id"] == first_run_id
         assert second_args[0]["messages"][0].additional_kwargs["run_id"] == second_run_id
 
+    def test_resume_uses_checkpoint_agent_binding_without_mutating_client(self, client, caplog):
+        """Resuming threads with an unbound client honors each thread's persisted agent binding."""
+        from langchain.agents import create_agent as real_create_agent
+        from langchain_core.language_models import BaseChatModel
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langgraph.checkpoint.base import empty_checkpoint
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from deerflow.runtime.context_keys import (
+            CHECKPOINT_AGENT_NAME_METADATA_KEY,
+            DEFAULT_AGENT_NAME_METADATA_VALUE,
+        )
+
+        soul = "Unopened desk lamps can be returned within 21 days."
+        recorded_prompts: list[str] = []
+        prompt_calls: list[dict] = []
+
+        class RecordingModel(BaseChatModel):
+            @property
+            def _llm_type(self) -> str:
+                return "recording-fake"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                recorded_prompts.append("\n".join(str(m.content) for m in messages))
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+        def seed_thread(saver: InMemorySaver, thread_id: str, binding: str) -> None:
+            cp = empty_checkpoint()
+            cp["ts"] = "2026-01-01T00:00:00Z"
+            saver.put(
+                {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
+                cp,
+                {"source": "input", "step": -1, "parents": {}, CHECKPOINT_AGENT_NAME_METADATA_KEY: binding},
+                {},
+            )
+
+        saver = InMemorySaver()
+        seed_thread(saver, "t-custom", "northstar-returns")
+        seed_thread(saver, "t-default", DEFAULT_AGENT_NAME_METADATA_VALUE)
+        seed_thread(saver, "t-invalid", "../invalid!")
+        client._checkpointer = saver
+
+        def fake_apply_prompt(**kwargs):
+            prompt_calls.append(kwargs)
+            return f"agent={kwargs.get('agent_name')}|soul={kwargs.get('agent_soul') or ''}"
+
+        def fake_create_agent(**kwargs):
+            return real_create_agent(
+                model=kwargs["model"],
+                tools=[],
+                system_prompt=kwargs["system_prompt"],
+                state_schema=kwargs["state_schema"],
+                checkpointer=kwargs["checkpointer"],
+            )
+
+        def fake_load_agent(name: str, user_id: str):
+            assert name == "northstar-returns"
+            return AgentDefinition(config=AgentConfig(name=name), soul=soul)
+
+        with (
+            patch("deerflow.client.create_chat_model", return_value=RecordingModel()),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", side_effect=fake_apply_prompt),
+            patch("deerflow.client.load_agent_definition", side_effect=fake_load_agent),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+        ):
+            client.chat("Can I return a lamp?", thread_id="t-custom", user_id="u1")
+            assert prompt_calls[-1]["agent_name"] == "northstar-returns"
+            assert prompt_calls[-1]["agent_soul"] == soul
+            assert soul in recorded_prompts[-1]
+            assert client._agent_name is None
+            custom_head = saver.get_tuple({"configurable": {"thread_id": "t-custom", "checkpoint_ns": ""}})
+            assert custom_head.metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] == "northstar-returns"
+
+            client.chat("General question", thread_id="t-default", user_id="u1")
+            assert prompt_calls[-1]["agent_name"] is None
+            assert soul not in recorded_prompts[-1]
+            assert client._agent_name is None
+            default_head = saver.get_tuple({"configurable": {"thread_id": "t-default", "checkpoint_ns": ""}})
+            assert default_head.metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] == DEFAULT_AGENT_NAME_METADATA_VALUE
+
+            client.chat("Invalid binding question", thread_id="t-invalid", user_id="u1")
+            assert prompt_calls[-1]["agent_name"] is None
+            assert soul not in recorded_prompts[-1]
+            assert client._agent_name is None
+            invalid_head = saver.get_tuple({"configurable": {"thread_id": "t-invalid", "checkpoint_ns": ""}})
+            assert CHECKPOINT_AGENT_NAME_METADATA_KEY not in invalid_head.metadata
+            assert "Ignoring invalid checkpoint agent binding" in caplog.text
+
+            # Switching back to the custom-agent thread keeps its binding across turns.
+            client.chat("Follow-up on lamp return", thread_id="t-custom", user_id="u1")
+            assert prompt_calls[-1]["agent_name"] == "northstar-returns"
+            assert soul in recorded_prompts[-1]
+            assert client._agent_name is None
+            custom_head_2 = saver.get_tuple({"configurable": {"thread_id": "t-custom", "checkpoint_ns": ""}})
+            assert custom_head_2.metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] == "northstar-returns"
+
+    def test_explicit_client_agent_name_overrides_checkpoint_binding(self, client):
+        """An explicitly configured client agent_name takes precedence over thread checkpoint metadata."""
+        from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
+
+        captured_config: dict = {}
+        checkpointer = MagicMock()
+        checkpointer.get_tuple.return_value = SimpleNamespace(
+            metadata={CHECKPOINT_AGENT_NAME_METADATA_KEY: "northstar-returns"},
+            checkpoint={"channel_values": {}},
+        )
+        client._checkpointer = checkpointer
+        client._agent_name = "explicit-agent"
+        agent = _make_agent_mock([{"messages": [AIMessage(content="ok", id="ai-1")]}])
+
+        def fake_ensure_agent(config, *, context=None):
+            captured_config["config"] = config
+            captured_config["context"] = dict(context or {})
+            return agent, None
+
+        with patch.object(client, "_ensure_agent", side_effect=fake_ensure_agent):
+            list(client.stream("hi", thread_id="t-bound"))
+
+        assert captured_config["context"]["agent_name"] == "explicit-agent"
+        assert captured_config["config"]["metadata"][CHECKPOINT_AGENT_NAME_METADATA_KEY] == "explicit-agent"
+        assert agent.stream.call_args.kwargs["context"]["agent_name"] == "explicit-agent"
+
+    def test_resume_reads_checkpoint_agent_binding_in_delta_mode(self, client):
+        """Delta mode still resolves a thread's persisted agent binding when client agent_name is unset."""
+        from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
+
+        captured_context: dict = {}
+        checkpointer = MagicMock()
+        checkpointer.get_tuple.return_value = SimpleNamespace(
+            metadata={CHECKPOINT_AGENT_NAME_METADATA_KEY: "northstar-returns"},
+            checkpoint={"channel_values": {}},
+        )
+        client._checkpointer = checkpointer
+        client._checkpoint_channel_mode = "delta"
+        agent = _make_agent_mock([{"messages": [AIMessage(content="ok", id="ai-1")]}])
+
+        def fake_ensure_agent(config, *, context=None):
+            captured_context.update(context or {})
+            return agent, None
+
+        with patch.object(client, "_ensure_agent", side_effect=fake_ensure_agent):
+            list(client.stream("hi", thread_id="t-delta-custom"))
+
+        assert captured_context["agent_name"] == "northstar-returns"
+        assert agent.stream.call_args.kwargs["context"]["agent_name"] == "northstar-returns"
+        assert client._agent_name is None
+
     def test_resumed_stream_does_not_reemit_history_or_count_old_usage(self, client):
         """Only messages generated in this turn belong in the delta stream and usage."""
         old_usage = {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
