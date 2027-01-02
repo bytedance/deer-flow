@@ -94,6 +94,12 @@ Safety-stopped partial text is preserved; it does not trigger a Todo retry.
 A provider safety or output-length stop applies to the response it ended: if an
 unmet goal continues the run, later continuation turns still get todo reminders.
 
+The tool cycle detector counts consecutive model responses with repeating
+patterns of tool requests. It warns by default and only stops the run when
+`cycle_hard_calls` is set. A parallel batch contributes one response to that count.
+A cycle needs at least two different tool names, so varying the batch size of
+one tool (for example two reads, then one read) is not counted as a cycle.
+
 Optional `pii_redaction.enabled` redacts detected identifiers in user messages,
 remote tool results, compaction input, reinjected summaries, configured
 LLM title input, and the `/goal` evaluator's input. Memory admission,
