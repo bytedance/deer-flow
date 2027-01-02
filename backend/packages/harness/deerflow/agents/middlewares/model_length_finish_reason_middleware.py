@@ -43,6 +43,7 @@ from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.model_length_termination_detectors import (
     ModelLengthTermination,
     ModelLengthTerminationDetector,
+    OllamaLengthDetector,
     StreamTruncatedToolCallDetector,
     default_detectors,
 )
@@ -102,7 +103,7 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
 
     def __init__(self, detectors: list[ModelLengthTerminationDetector] | None = None) -> None:
         super().__init__()
-        self._detectors: list[ModelLengthTerminationDetector] = list(detectors) if detectors else [*default_detectors(), StreamTruncatedToolCallDetector()]
+        self._detectors: list[ModelLengthTerminationDetector] = list(detectors) if detectors else [*default_detectors(), OllamaLengthDetector(only_empty=True), StreamTruncatedToolCallDetector()]
         # Consumed by the subagent executor after the run returns; bounded
         # because the lead chain's shared instance never consumes it.
         self._lock = threading.Lock()
@@ -190,7 +191,7 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
         if not contains_tool_call and contains_visible_content and (last.additional_kwargs or {}).get(MODEL_LENGTH_TERMINATION_MARKER):
             return None
 
-        additional_kwargs = dict(last.additional_kwargs or {})
+        additional_kwargs = dict(content_source.additional_kwargs or {})
         suppressed_count, suppressed_names = _tool_call_summary(last, content_source.content) if contains_tool_call else (0, [])
         if contains_tool_call:
             # Tool arguments may be incomplete at a max-token boundary.

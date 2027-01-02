@@ -76,7 +76,7 @@ async def get_batch_item(
     thread_id: ThreadId,
     batch_id: str,
     request: Request,
-    position: int = Path(..., ge=0),
+    position: int = Path(..., ge=0, le=2**63 - 1),
 ) -> dict:
     _repo, user_id, _batch = await _owned_batch(request, thread_id, batch_id)
     item = await get_subagent_batch_service(request).read_browser_batch_item(

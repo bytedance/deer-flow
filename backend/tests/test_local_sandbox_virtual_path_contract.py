@@ -200,6 +200,16 @@ def test_grep_lines_show_virtual_paths_that_write_file_stored_as_host_paths(prov
         assert [(m.path, m.line) for m in matches] == [("/mnt/user-data/workspace/run.py", 'DATA = "/mnt/user-data/workspace/data.csv"')]
 
 
+def test_grep_preserves_trailing_slash_at_mount_root(provider):
+    sbx = provider.get(provider.acquire("alpha"))
+    path = "/mnt/user-data/workspace/run.py"
+    line = 'out = "/mnt/user-data/outputs/"'
+    sbx.write_file(path, line + "\n")
+
+    matches, _ = sbx.grep(path, "out =")
+    assert [match.line for match in matches] == [line]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="filenames with ':' and a symlink fixture need POSIX")
 def test_grep_lines_keep_filenames_that_the_path_scanner_cuts_at_punctuation(provider):
     sbx = provider.get(provider.acquire("alpha"))
@@ -415,7 +425,9 @@ def test_agent_written_paths_per_thread_isolation(provider):
     sid_b = provider.acquire("beta")
     sbx_a = provider.get(sid_a)
     sbx_b = provider.get(sid_b)
-    sbx_a.write_file("/mnt/user-data/workspace/in-a.txt", "marker")
+    sbx_a.write_file("/mnt/user-data/workspace/in-a.sh", "marker\n")
+    # Script writes are translated and therefore tracked; verbatim document
+    # writes are intentionally not tracked (review P2 on PR #9460).
     assert sbx_a._agent_written_paths
     assert not sbx_b._agent_written_paths
 

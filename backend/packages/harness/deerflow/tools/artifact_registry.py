@@ -15,10 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
 from langchain_core.messages import ToolMessage
 from markdown_it.helpers import parseLinkDestination
@@ -64,7 +64,17 @@ _REMOTE_URL_PATTERN = re.compile(
     r"|(?<![\w:/\\])//(?=[^/?#])"
     r")[^\s\"'`<>]+"
 )
-_REMOTE_FILE_EXTENSION_PATTERN = re.compile(r"\.(?:png|jpg|jpeg|gif|html|pdf|csv|json|txt|log|md|xlsx?|pptx?|docx?|zip)\Z", re.IGNORECASE)
+_REMOTE_FILE_EXTENSION_PATTERN = re.compile(
+    r"\.(?:"
+    r"png|jpg|jpeg|gif|webp|svg|bmp|tiff?|avif|heic"
+    r"|html|pdf|csv|json|txt|log|md|zip"
+    r"|xlsx?|pptx?|docx?|pptm|docm|xlsm"
+    r"|odt|ods|odp|rtf|epub"
+    r"|mp3|wav|m4a|ogg|flac|aac|opus"
+    r"|mp4|m4v|mov|webm|mkv|avi"
+    r")\Z",
+    re.IGNORECASE,
+)
 
 # Structured-content keys whose string values are treated as concrete
 # references (paths, URLs, remote task ids) rather than opaque payload.
@@ -87,6 +97,24 @@ _REF_CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{", "）": "（", "】": "�
 # out the render budget; other schemes are equally unresolvable downstream.
 
 _ARTIFACT_RENDER_CHAR_BUDGET = 3000
+ARTIFACT_RENDER_HEADING = "## Available artifact handles"
+ARTIFACT_RENDER_UPDATE_HEADING = "## Artifact handle changes"
+_ARTIFACT_RENDER_PREAMBLE = (
+    "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
+    "Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.",
+)
+_ARTIFACT_RENDER_OMISSION_FRAGMENT = "more artifact handles not shown"
+_ARTIFACT_RENDER_ROW = re.compile(r"^- `(?P<handle>[^`]+)` -> ")
+# Same shape the resolution middleware recognizes: ``art_`` + 8 lowercase hex.
+_ARTIFACT_HANDLE_RE = re.compile(r"art_[0-9a-f]{8}\Z")
+ArtifactListingType = Literal["file", "image"]
+ARTIFACT_LIST_RESULT_KEY = "deerflow_artifact_list_result"
+_ARTIFACT_LIST_CURSOR_PREFIX = {None: "a", "file": "f", "image": "i"}
+_ARTIFACT_LIST_CURSOR_RE = re.compile(r"[afi]\.[0-9a-f]{8}")
+_ARTIFACT_LIST_MAX_ROWS = 20
+_ARTIFACT_LIST_MAX_CHARS = 3000
+_ARTIFACT_LIST_NAME_CHARS = 120
+_ARTIFACT_LIST_TOOL_CHARS = 80
 _STRUCTURED_DATA_MAX_BYTES = 4096
 _STRUCTURED_MAX_NODES = 1024
 _STRUCTURED_MAX_DEPTH = 32
@@ -574,6 +602,7 @@ def extract_artifacts_from_result(
     3. ``content`` blocks of type ``file`` / ``image`` with a top-level ``url``
        or legacy ``source.url`` become ``file`` / ``image`` entries. A present
        top-level URL takes precedence, with MIME metadata from the same shape.
+       MCP image names are carried in the artifact, keyed by the block URL.
     4. ``content`` text blocks and plain-string results are scanned
        conservatively for sandbox paths and remote file URLs (gated by
        ``detect_refs_in_text``).
@@ -582,7 +611,10 @@ def extract_artifacts_from_result(
     result gets its own handle via a sequential ordinal; the same ``real_ref``
     surfaced by several sources (e.g. a ``resource_links`` entry and the
     placeholder text the conversion layer wrote for the same link) is kept
-    only from the first source, so one resource never gets two handles.
+    only from the first source, so one resource never gets two handles. A
+    typed ``file``/``image`` block that repeats a URL the free-text scan
+    already found enriches that earlier entry with its type and MIME metadata
+    in place, keeping its handle and position.
     """
     if _is_error_tool_result(result):
         return []
@@ -592,20 +624,39 @@ def extract_artifacts_from_result(
     tool_call_id = result.tool_call_id or ""
     sink = _EntrySink(thread_id=thread_id, tool_call_id=tool_call_id, call_index=call_index, created_at=now, tool_name=tool_name, occurrence_id=result.id)
     entries: list[ArtifactEntry] = []
-    seen_refs: set[str] = set()
+    entries_by_ref: dict[str, ArtifactEntry] = {}
 
-    def _add_unique(**fields: Any) -> None:
+    def _add_unique(*, from_text: bool = False, explicit_name: str | None = None, **fields: Any) -> None:
         # Several sources can surface the same ref for one result — e.g. the
         # conversion layer's ``resource_links`` channel plus the placeholder
         # text it wrote into a content block. Keep the first entry per ref so
         # one resource never gets two handles; earlier (typed) sources win.
-        if fields["real_ref"] in seen_refs:
-            return
-        seen_refs.add(fields["real_ref"])
-        entries.append(sink.add(**fields))
+        ref = fields["real_ref"]
+        entry = entries_by_ref.get(ref)
+        if entry is None:
+            entry = sink.add(**fields)
+            entries.append(entry)
+            entries_by_ref[ref] = entry
+        elif not from_text:
+            # A typed block can follow the free-text scan for the same URL: the
+            # text matched its suffix before the block supplied its MIME type.
+            # Enrich the earlier entry in place so its handle and position stay.
+            if entry["artifact_type"] == "file" and fields["artifact_type"] == "image":
+                entry["artifact_type"] = "image"
+            mime = fields.get("mime_type")
+            if mime and not entry.get("mime_type"):
+                entry["mime_type"] = mime
+        # A ResourceLink can name a reference already found in structured content.
+        if explicit_name and not entry.get("display_name_explicit"):
+            entry["display_name"] = explicit_name
+            entry["display_name_explicit"] = True
 
     artifact = result.artifact
+    image_resource_names = {}
     if artifact is not None and isinstance(artifact, dict):
+        names = artifact.get("image_resource_names")
+        if isinstance(names, dict):
+            image_resource_names = names
         structured = artifact.get("structured_content")
         if structured:
             found: list[tuple[str, str]] = []
@@ -632,7 +683,8 @@ def extract_artifacts_from_result(
                 mime = link.get("mime_type")
                 _add_unique(
                     artifact_type="file",
-                    display_name=name if isinstance(name, str) and name else _display_name_for_ref(uri),
+                    display_name=_display_name_for_ref(uri),
+                    explicit_name=name if isinstance(name, str) else None,
                     real_ref=uri,
                     mime_type=mime if isinstance(mime, str) and mime else None,
                 )
@@ -641,7 +693,7 @@ def extract_artifacts_from_result(
     if isinstance(content, str):
         if detect_refs_in_text and content:
             for ref in _detect_refs_in_text(content):
-                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"])
+                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
         return entries
     if not isinstance(content, list):
         return entries
@@ -662,9 +714,11 @@ def extract_artifacts_from_result(
                 continue
             url = source.get("url")
             if isinstance(url, str) and url and _is_referenceable_url(url):
+                name = image_resource_names.get(url) if block_type == "image" else None
                 _add_unique(
                     artifact_type="file" if block_type == "file" else "image",
                     display_name=_display_name_for_ref(url),
+                    explicit_name=name if isinstance(name, str) else None,
                     real_ref=url,
                     mime_type=source.get("mime_type") if isinstance(source.get("mime_type"), str) else None,
                 )
@@ -675,8 +729,174 @@ def extract_artifacts_from_result(
             if not isinstance(text, str):
                 continue
             for ref in _detect_refs_in_text(text):
-                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"])
+                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
     return entries
+
+
+def _is_displayable_artifact_entry(entry: object) -> bool:
+    return isinstance(entry, dict) and isinstance(entry.get("handle"), str) and bool(entry["handle"]) and all(isinstance(entry.get(key, ""), str) for key in ("artifact_type", "display_name", "tool_name"))
+
+
+def project_artifact_labels(entry: ArtifactEntry, redact: Callable[[str], str | None]) -> ArtifactEntry:
+    """Copy a row and redact its presentation fields before rendering or encoding."""
+    projected = entry.copy()
+    for field in ("display_name", "artifact_type", "tool_name", "mime_type"):
+        if isinstance(projected.get(field), str):
+            projected[field] = redact(projected[field])
+    return projected
+
+
+def artifact_entries_by_handle(entries: list[ArtifactEntry] | None) -> dict[str, ArtifactEntry]:
+    """Select the last row with a usable reference for each handle, in registry order."""
+    by_handle: dict[str, ArtifactEntry] = {}
+    for entry in entries if isinstance(entries, list) else ():
+        if isinstance(entry, dict) and entry.get("handle") and isinstance(entry.get("real_ref"), str) and entry["real_ref"]:
+            handle = str(entry["handle"])
+            by_handle.pop(handle, None)
+            by_handle[handle] = entry
+    return by_handle
+
+
+def _listing_name(label: str, *, legacy_path_label: bool = False) -> str:
+    if "://" in label or label.startswith("//"):
+        try:
+            url = urlsplit(label)
+        except ValueError:
+            return ""
+        if not (url.scheme or url.netloc):
+            return ""
+        label = unquote(url.path)
+    elif legacy_path_label and ("/" in label or "\\" in label):
+        # Older integrations can store a path-like label with a URL suffix.
+        label = label.partition("?")[0]
+    path = label.replace("\\", "/").rstrip("/")
+    return path.rsplit("/", 1)[-1]
+
+
+def _listing_display_name(entry: ArtifactEntry) -> str:
+    ref = entry["real_ref"]
+    label = entry.get("display_name", "")
+    explicit = entry.get("display_name_explicit") is True
+    # Both historical URL fallbacks took a tail of the full reference. The
+    # free-text scan split on '/' alone, while typed results normalized '\\'.
+    if not explicit and ref.startswith(_HTTP_URL_PREFIXES) and label in (ref.rsplit("/", 1)[-1], _display_name_for_ref(ref)):
+        label = ref
+    return _listing_name(label, legacy_path_label=not explicit and label != ref) or _listing_name(ref) or "artifact"
+
+
+def _encode_listing_json(value: object) -> str:
+    # Keep framework-looking HTML tags inert without changing the decoded fields.
+    return json.dumps(value, separators=(",", ":")).replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
+
+
+def _encode_artifact_page(rows: list[dict[str, str]], next_cursor: str | None) -> str:
+    return _encode_listing_json({"artifacts": rows, "next_cursor": next_cursor})
+
+
+def project_artifact_list_result(message: ToolMessage, redact: Callable[[str], str]) -> str | None:
+    """Reapply the active policy to the decoded labels in a stored list result."""
+    if not (isinstance(message.artifact, dict) and message.artifact.get(ARTIFACT_LIST_RESULT_KEY) is True and isinstance(message.content, str)):
+        return None
+    try:
+        page = json.loads(message.content)
+    except (ValueError, RecursionError):
+        return None
+    rows = page.get("artifacts") if isinstance(page, dict) else None
+    if not isinstance(rows, list):
+        return None
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for field in ("display_name", "source_tool"):
+            label = row.get(field)
+            if isinstance(label, str) and (redacted := redact(label)) != label:
+                row[field] = redacted
+                changed = True
+    return _encode_listing_json(page) if changed else None
+
+
+def _fit_listing_label(label: str, budget: int) -> str:
+    """Use the longest prefix whose encoded content fits, excluding the quotes."""
+    for index, char in enumerate(label):
+        budget -= len(_encode_listing_json(char)) - 2
+        if budget < 0:
+            return label[:index]
+    return label
+
+
+def _listing_error(code: str, message: str, max_chars: int) -> str:
+    for payload in ({"error": code, "message": message}, {"error": code}, {"error": "budget_too_small"}, {}):
+        content = json.dumps(payload, separators=(",", ":"))
+        if len(content) <= max_chars:
+            return content
+    return "0"
+
+
+def list_artifact_page(
+    entries: list[ArtifactEntry] | None,
+    *,
+    artifact_type: ArtifactListingType | None = None,
+    cursor: str | None = None,
+    redact: Callable[[str], str | None] = str,
+    max_chars: int | None = None,
+) -> str:
+    """Encode a bounded page of current, referenceable file and image handles."""
+    max_chars = _ARTIFACT_LIST_MAX_CHARS if max_chars is None else min(_ARTIFACT_LIST_MAX_CHARS, max(1, max_chars))
+    prefix = _ARTIFACT_LIST_CURSOR_PREFIX[artifact_type]
+    if cursor is not None and (_ARTIFACT_LIST_CURSOR_RE.fullmatch(cursor) is None or cursor[0] != prefix):
+        return _listing_error("invalid_cursor", "Use the previous page's next_cursor with the same type filter, or omit cursor to restart.", max_chars)
+
+    # Overwrite writes can leave duplicate handles. Select the resolver's row
+    # before filtering so an older file cannot represent a newer image.
+    by_handle = {
+        handle: entry
+        for handle, entry in artifact_entries_by_handle(entries).items()
+        if _is_displayable_artifact_entry(entry)
+        and _ARTIFACT_HANDLE_RE.fullmatch(handle)
+        and entry.get("artifact_type") in ("file", "image")
+        and (artifact_type is None or entry["artifact_type"] == artifact_type)
+        and _is_referenceable_url(entry["real_ref"])
+    }
+    newest_first = list(reversed(by_handle))
+    if cursor is not None:
+        anchor = f"{_HANDLE_PREFIX}{cursor[2:]}"
+        if anchor not in by_handle:
+            return _listing_error("stale_cursor", "This position is no longer retained. Omit cursor to restart.", max_chars)
+        newest_first = newest_first[newest_first.index(anchor) + 1 :]
+
+    rows: list[dict[str, str]] = []
+    content = _encode_artifact_page([], None)
+    if len(content) > max_chars:
+        return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
+    for index, handle in enumerate(newest_first[:_ARTIFACT_LIST_MAX_ROWS]):
+        entry = by_handle[handle]
+        projected = project_artifact_labels({**entry, "display_name": _listing_display_name(entry), "tool_name": _listing_name(entry.get("tool_name", ""))}, redact)
+        row = {
+            "handle": handle,
+            "display_name": (projected["display_name"] or "")[:_ARTIFACT_LIST_NAME_CHARS],
+            "type": entry["artifact_type"],
+            "source_tool": (projected.get("tool_name") or "")[:_ARTIFACT_LIST_TOOL_CHARS],
+            "status": "consumed" if entry.get("consumed_by") else "available",
+        }
+        rows.append(row)
+        next_cursor = f"{prefix}.{handle[len(_HANDLE_PREFIX) :]}" if index + 1 < len(newest_first) else None
+        candidate = _encode_artifact_page(rows, next_cursor)
+        if len(candidate) > max_chars:
+            if index > 0:
+                break
+            labels = {field: row[field] for field in ("display_name", "source_tool")}
+            row.update(display_name="", source_tool="")
+            budget = max_chars - len(_encode_artifact_page(rows, next_cursor))
+            if budget < 0:
+                return _listing_error("budget_too_small", "Increase the tool output budget to list artifacts.", max_chars)
+            # Preserve as much of the name as possible before spending budget on the tool label.
+            for field, label in labels.items():
+                row[field] = _fit_listing_label(label, budget)
+                budget -= len(_encode_listing_json(row[field])) - 2
+            candidate = _encode_artifact_page(rows, next_cursor)
+        content = candidate
+    return content
 
 
 def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str:
@@ -688,17 +908,13 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     """
     # Checkpoints can contain legacy or integration-written presentation values.
     # Omit unusable rows from this projection without rewriting stored artifacts.
-    entries = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("handle"), str) and entry["handle"] and all(isinstance(entry.get(key, ""), str) for key in ("artifact_type", "display_name", "tool_name"))]
+    entries = [entry for entry in entries if _is_displayable_artifact_entry(entry)]
     if not entries:
         return ""
 
     from html import escape
 
-    lines = [
-        "## Available artifact handles",
-        "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
-    ]
-    lines.append("Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.")
+    lines = [ARTIFACT_RENDER_HEADING, *_ARTIFACT_RENDER_PREAMBLE]
     omitted_marker = f"... {len(entries)} more artifact handles not shown"
     if len("\n".join([*lines, omitted_marker])) > max_chars:
         return omitted_marker[: max(0, max_chars)]
@@ -723,3 +939,60 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     if shown < len(entries):
         lines.append(f"... {len(entries) - shown} more artifact handles not shown")
     return "\n".join(lines)
+
+
+def parse_rendered_artifact_rows(section: str) -> dict[str, str] | None:
+    """Return ``handle -> row line`` for a complete, untruncated full render.
+
+    ``None`` means the text is not a verified full render of the registry: an
+    omission marker (the display budget hid rows), an unexpected line, or a
+    duplicate handle. Callers then fall back to a full list instead of emitting
+    a partial update that could not be reconciled with the earlier value.
+    """
+    lines = section.split("\n")
+    prefix = [ARTIFACT_RENDER_HEADING, *_ARTIFACT_RENDER_PREAMBLE]
+    if lines[: len(prefix)] != prefix:
+        return None
+    rows: dict[str, str] = {}
+    for line in lines[len(prefix) :]:
+        if _ARTIFACT_RENDER_OMISSION_FRAGMENT in line:
+            return None
+        match = _ARTIFACT_RENDER_ROW.match(line)
+        if match is None:
+            return None
+        handle = match.group("handle")
+        if not handle or handle in rows or _ARTIFACT_HANDLE_RE.fullmatch(handle) is None:
+            return None
+        rows[handle] = line
+    return rows
+
+
+def render_artifact_registry_update(previous: str, current: str, *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str | None:
+    """Render only the added or changed rows of *current* relative to *previous*.
+
+    The replacement semantics are stated once in the authority contract, so the
+    update itself carries only its heading and the changed rows.
+
+    Returns ``None`` unless both sections are verified full renders, the change
+    only adds or edits rows in place (no deletion, no reordering, no shift of
+    the truncated display window), and the update body is strictly smaller than
+    the full section. The caller then sends *current* unchanged.
+    """
+    previous_rows = parse_rendered_artifact_rows(previous)
+    current_rows = parse_rendered_artifact_rows(current)
+    if previous_rows is None or current_rows is None or not previous_rows or not current_rows:
+        return None
+    if any(handle not in current_rows for handle in previous_rows):
+        return None
+    # Every surviving previous handle is present in *current*, so the order of
+    # the surviving rows changed when *current* does not otherwise start with
+    # previous's rows in the same order.
+    if [handle for handle in current_rows if handle in previous_rows] != list(previous_rows):
+        return None
+    changed = [row for handle, row in current_rows.items() if previous_rows.get(handle) != row]
+    if not changed:
+        return None
+    text = "\n".join([ARTIFACT_RENDER_UPDATE_HEADING, *changed])
+    if len(text) >= len(current) or len(text) > max_chars:
+        return None
+    return text

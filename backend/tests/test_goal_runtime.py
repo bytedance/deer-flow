@@ -86,6 +86,39 @@ def test_format_visible_conversation_excludes_hidden_and_system_messages():
     assert "internal" not in formatted
 
 
+def test_goal_evidence_ignores_only_assistant_thinking():
+    user = HumanMessage(content="Explain <think>example</think>")
+    reply = AIMessage(content="<think>draft</think> Answer")
+    thinking = AIMessage(content="<think>still planning</think>")
+
+    assert goal.format_visible_conversation([user, reply, thinking]) == "User: Explain <think>example</think>\n\nAssistant: Answer"
+    assert not goal.has_visible_assistant_evidence([user, thinking])
+
+
+@pytest.mark.parametrize("kind", ["text", "output_text"])
+def test_goal_ignores_structured_reasoning_before_cleaning_assistant_text(kind):
+    reply = AIMessage(content=[{"type": "reasoning", "text": "<think>"}, {"type": kind, "text": "Done"}])
+    assert goal.format_visible_conversation([reply]) == "Assistant: Done"
+    assert goal.latest_visible_assistant_signature([reply]) == goal.latest_visible_assistant_signature([AIMessage(content="Done")])
+
+
+def test_goal_preserves_literal_think_tags_in_markdown():
+    first = AIMessage(content="<think>draft</think>Use `<think>` first.")
+    last = AIMessage(content="Use `<think>` last.<think>revision</think>")
+
+    assert goal.format_visible_conversation([first, last]) == "Assistant: Use `<think>` first.\n\nAssistant: Use `<think>` last."
+    assert goal.latest_visible_assistant_signature([first]) != goal.latest_visible_assistant_signature([last])
+
+
+def test_goal_ignores_fences_inside_reasoning_after_inline_code():
+    prefix = "Use `x`.<think>draft\n~~~xml\n</think>\n~~~\n"
+    first = AIMessage(content=prefix + "<think>first</think>\n~~~")
+    second = AIMessage(content=prefix + "<think>second</think>\n~~~")
+
+    assert goal.format_visible_conversation([first]) == "Assistant: Use `x`.\n~~~\n<think>first</think>\n~~~"
+    assert goal.latest_visible_assistant_signature([first]) != goal.latest_visible_assistant_signature([second])
+
+
 def _file_task_messages():
     return [
         HumanMessage(content="Summarize harvest.csv into outputs/summary.json"),
@@ -731,6 +764,7 @@ def test_latest_visible_assistant_signature_tracks_last_ai_evidence():
     sig2 = goal.latest_visible_assistant_signature([HumanMessage(content="go"), AIMessage(content="answer two")])
 
     assert sig1 and sig1 == sig1_again
+    assert goal.latest_visible_assistant_signature([AIMessage(content="<think>draft</think>answer one")]) == sig1
     assert sig1 != sig2
     # Hidden continuations and human-only transcripts contribute no evidence.
     hidden = AIMessage(content="hidden", additional_kwargs={"hide_from_ui": True})

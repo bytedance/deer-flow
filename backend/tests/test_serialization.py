@@ -120,12 +120,14 @@ def test_serialize_channel_values_keeps_durable_snapshot_out_of_public_values():
     raw = {
         "messages": [],
         "durable_context_snapshot": {"content": "middleware-internal"},
+        "dynamic_context_response_fingerprints": {"resp_1": "digest"},
         "title": "Test",
     }
     result = serialize_channel_values(raw)
     assert result == {"messages": [], "title": "Test"}
     assert serialize(raw, mode="values") == result
     assert raw["durable_context_snapshot"]["content"] == "middleware-internal"
+    assert raw["dynamic_context_response_fingerprints"] == {"resp_1": "digest"}
 
 
 def test_serialize_channel_values_keeps_the_shared_thread_skill_view_out_of_public_values():
@@ -586,3 +588,20 @@ def test_serialize_values_mode_strips_base64_from_hidden_messages():
     assert len(result["messages"]) == 1
     assert "data:image/png;base64" not in json.dumps(result)
     assert result["messages"][0]["content"] == [{"type": "text", "text": "context"}]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_approval_changes_stay_in_checkpoint_only(raw):
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY
+    from deerflow.runtime.serialization import serialize, serialize_channel_values_for_api
+
+    edit = {"changes": [{"path": ["recipient"], "value": "b@example.org"}], "omitted": False}
+    msg = ToolMessage(content="OK", tool_call_id="c", additional_kwargs={APPROVED_ARGS_KEY: edit, "keep": 1})
+    item = msg.model_dump() if raw else msg
+    state = {"messages": [item]}
+    for output in (serialize_channel_values_for_api(state)["messages"][0], serialize((item, {}), mode="messages")[0], serialize({"tools": state}, mode="updates")["tools"]["messages"][0]):
+        assert output["additional_kwargs"] == {"keep": 1}
+    assert msg.additional_kwargs[APPROVED_ARGS_KEY] == edit
+    assert serialize_channel_values_for_api(state | {"custom": {APPROVED_ARGS_KEY: 1}})["custom"] == {APPROVED_ARGS_KEY: 1}

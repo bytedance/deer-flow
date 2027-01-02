@@ -13,6 +13,10 @@ can publish with only one pool slot available. See [Run Event Stream](../../back
 
 PostgreSQL async ORM connections and the offline command accept `postgres://`
 and `postgresql://` URLs, including `?sslmode=disable` or `?sslmode=verify-full`.
+Gateway and Alembic accept `?application_name=deerflow_gateway&connect_timeout=5`.
+In these two options, `+` is a literal plus sign. Use `%20` for spaces.
+Positive connection timeouts have a minimum of two seconds. Zero or negative values disable the timeout.
+The separate `database.command_timeout` limits SQL execution time.
 SSL modes are preserved; conflicting `ssl`/`sslmode` settings are rejected.
 Explicit `channel_binding` options are rejected because asyncpg cannot enforce
 them. Synchronous psycopg and LangGraph DSNs retain their libpq options.
@@ -154,6 +158,12 @@ fences, including unclosed fences, in complete and streamed replies.
    InfoQuest web and image search contain malformed HTTP-success payloads the same way: a `search_result` envelope that is not an object, or an `organic`/`top_stories.items`/`images_results` container that is not a list or that holds no usable entry, returns the provider's format error, while malformed entries in an otherwise valid payload are skipped so the usable rows survive. Missing, null, or empty containers keep the existing empty result. Format errors log the container or entry position only, without queries or payload values.
 
    InfoQuest web and image search screen result URLs through the shared public-URL policy and omit rejected rows. Responses without the required `search_result` envelope return a format error instead of exposing the raw provider payload.
+
+   If InfoQuest returns HTTP 403, check your account permissions and service availability in your region.
+   If you cannot use InfoQuest, replace the affected tool entry in `config.yaml` with its default from
+   [`config.example.yaml`](../../config.example.yaml). DuckDuckGo handles `web_search` and `image_search`,
+   and Jina AI Reader handles `web_fetch`. Keep one entry per tool name and restart the Gateway.
+   DeerFlow does not automatically send the failed request to another provider.
 
    Jina, Browserless, and InfoQuest web fetches resolve relative links and image sources using the requested page URL (or a usable HTML base URL), so returned Markdown includes complete destinations. Link resolution preserves the surrounding HTML source, including malformed-page formatting.
 

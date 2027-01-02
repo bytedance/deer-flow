@@ -25,18 +25,20 @@ def find_tool_dispatch_message_id(state: object, tool_call_id: str) -> str | Non
 
 
 #: Names of transient HumanMessages a middleware appends to one model request
-#: (progress, loop, budget and final-turn hints). They never enter graph state, so helpers
+#: (progress, loop, budget, final-turn and delegation-limit hints). They never enter graph state, so helpers
 #: that also inspect request copies must not mistake them for caller input.
 PROGRESS_HINT_MESSAGE_NAME = "progress_hint"
 LOOP_WARNING_MESSAGE_NAME = "loop_warning"
 BUDGET_WARNING_MESSAGE_NAME = "budget_warning"
 FINAL_TURN_MESSAGE_NAME = "final_turn_notice"
+SUBAGENT_LIMIT_MESSAGE_NAME = "subagent_limit_notice"
 SYNTHETIC_HINT_MESSAGE_NAMES = frozenset(
     {
         PROGRESS_HINT_MESSAGE_NAME,
         LOOP_WARNING_MESSAGE_NAME,
         BUDGET_WARNING_MESSAGE_NAME,
         FINAL_TURN_MESSAGE_NAME,
+        SUBAGENT_LIMIT_MESSAGE_NAME,
     }
 )
 
@@ -84,6 +86,20 @@ def without_imported_history(messages: list[Any]) -> list[Any]:
 #: restate that person's details, so extraction must not read them as the user's.
 FOLLOWS_IMPORTED_HISTORY_KEY = "deerflow_follows_imported_history"
 
+#: Provider wire-replay metadata key attached by ``PatchedChatOpenAI``; kept in
+#: checkpoints for model replay but stripped from copies handed to memory.
+OPENAI_TOOL_SIGNATURES_KEY = "__deerflow_openai_tool_signatures__"
+REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS = frozenset({OPENAI_TOOL_SIGNATURES_KEY})
+
+
+def strip_replay_only_metadata(message: Any) -> Any:
+    """Return a message copy with provider replay-only ``additional_kwargs`` keys removed."""
+    kwargs = getattr(message, "additional_kwargs", None)
+    if not isinstance(kwargs, Mapping) or not any(key in kwargs for key in REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS):
+        return message
+    cleaned = {key: value for key, value in kwargs.items() if key not in REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS}
+    return message.model_copy(update={"additional_kwargs": cleaned})
+
 
 def own_messages_for_memory(messages: list[Any], imported_history: object = None) -> list[Any]:
     """Drop imported history and mark the remaining copies when the thread is a copy.
@@ -95,7 +111,7 @@ def own_messages_for_memory(messages: list[Any], imported_history: object = None
     """
     if imported_history == IMPORTED_HISTORY_UNRESOLVED:
         return []
-    own = without_imported_history(messages)
+    own = [strip_replay_only_metadata(message) for message in without_imported_history(messages)]
     is_copy = len(own) != len(messages) or bool(imported_history)
     if not is_copy:
         return own

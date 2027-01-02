@@ -11,7 +11,6 @@ import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import {
   buildHitlApprovalSubmitOptions,
   deriveHitlApprovalState,
-  THREAD_RUN_RECURSION_LIMIT,
 } from "@/core/threads/hooks";
 
 const request: HitlApprovalRequest = {
@@ -71,6 +70,91 @@ describe("parseHitlApprovalRequest", () => {
 });
 
 describe("HITL approval interrupt state", () => {
+  it("recognizes blank v1 IDs without trimming addressable IDs", () => {
+    const parse = (id: string) =>
+      parseHitlApprovalRequest({
+        ...request,
+        actions: [{ ...request.actions[0]!, tool_call_id: id }],
+        pending_tool_call_ids: [id],
+      });
+    for (const char of "\u001c\u001d\u001e\u001f\u0085\ufeff\u00a0\u2003\u2028\u2029\u3000") {
+      expect(parse(char)?.legacyToolCallIds).toEqual([char]);
+      const real = char + "real" + char;
+      expect(parse(real)?.actions[0]?.tool_call_id).toBe(real);
+    }
+    expect(parse("\u200b")?.legacyToolCallIds).toBeUndefined();
+  });
+
+  it("preserves original legacy identities from polling through SDK resume", () => {
+    const value = {
+      ...request,
+      actions: request.actions.map((action) => ({
+        ...action,
+        tool_call_id: null,
+        request_id: "same",
+      })),
+      pending_tool_call_ids: [null, null],
+    };
+    const state = deriveHitlApprovalState({
+      liveInterrupt: { value },
+      restInterrupts: { task: [{ value }] },
+      historyLoading: false,
+      next: [],
+      answeredRequestIds: new Set(),
+    });
+    expect(state.requests).toHaveLength(1);
+    const legacy = state.requests[0]!;
+    const decisions = (option: "approve" | "reject") =>
+      Object.fromEntries(legacy.actions.map((a) => [a.tool_call_id, option]));
+    expect(
+      createHitlApprovalResponses(legacy, decisions("approve")),
+    ).toBeNull();
+    const responses = createHitlApprovalResponses(legacy, decisions("reject"))!;
+    const options = buildHitlApprovalSubmitOptions({
+      threadId: "thread",
+      settings: DEFAULT_LOCAL_SETTINGS.context,
+      responses,
+    });
+    expect(options.checkpoint).toBeNull();
+    expect(options.command.resume.responses.map((r) => r.tool_call_id)).toEqual(
+      [null, null],
+    );
+    expect(parseHitlApprovalRequest({ ...value, version: 2 })).toBeNull();
+    for (const id of ["", " ", 1, false]) {
+      const malformed = {
+        ...request,
+        actions: [{ ...request.actions[0], tool_call_id: id }],
+        pending_tool_call_ids: [id],
+      };
+      if (typeof id === "string") {
+        expect(parseHitlApprovalRequest(malformed)?.legacyToolCallIds).toEqual([
+          id,
+        ]);
+        expect(
+          parseHitlApprovalRequest({ ...malformed, version: 2 }),
+        ).toBeNull();
+      } else {
+        expect(parseHitlApprovalRequest(malformed)).toBeNull();
+        expect(
+          parseHitlApprovalRequest({
+            ...malformed,
+            actions: [...malformed.actions, ...malformed.actions],
+            pending_tool_call_ids: [id, id],
+          }),
+        ).toBeNull();
+      }
+    }
+    expect(
+      parseHitlApprovalRequest({ ...value, transport: "live", run_id: "live" }),
+    ).toBeNull();
+    expect(
+      parseHitlApprovalRequest({
+        ...value,
+        pending_tool_call_ids: [null, "other"],
+      }),
+    ).toBeNull();
+  });
+
   it("filters static breakpoints and locks the reload window by default", () => {
     expect(extractHitlApprovalRequests({ when: "breakpoint" })).toEqual([]);
     const loading = deriveHitlApprovalState({
@@ -172,7 +256,7 @@ describe("HITL approval interrupt state", () => {
 });
 
 describe("HITL approval resume options", () => {
-  it("uses the current head, resumable values stream, normal recursion limit, and paused send context", () => {
+  it("uses the current head, resumable values stream, no hard-coded recursion limit, and paused send context", () => {
     const responses = createHitlApprovalResponses(request, {
       "call-1": "approve",
       "call-2": "approve",
@@ -194,7 +278,6 @@ describe("HITL approval resume options", () => {
       command: { resume: { responses } },
       streamMode: ["values"],
       streamResumable: true,
-      config: { recursion_limit: THREAD_RUN_RECURSION_LIMIT },
       context: {
         thread_id: "thread-1",
         model_name: "model-for-paused-turn",
@@ -202,5 +285,8 @@ describe("HITL approval resume options", () => {
       },
     });
     expect("streamSubgraphs" in options).toBe(false);
+    expect(
+      (options as { config?: Record<string, unknown> }).config?.recursion_limit,
+    ).toBeUndefined();
   });
 });

@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from _router_auth_helpers import make_authed_test_app
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import event, update
 from support.subagent_batches import RetrySession, create_batch, fail_first_item, item_state
 from support.subagent_batches import batch_repository as batch_repository
@@ -72,6 +73,22 @@ def test_gateway_mounts_subagent_batch_routes() -> None:
     assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/items" in paths
     assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/items/{position}" in paths
     assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/results.jsonl" in paths
+
+
+def test_get_batch_item_rejects_position_beyond_sqlite_integer_range(monkeypatch) -> None:
+    app = make_authed_test_app()
+    app.include_router(subagent_batches.router)
+    repo = AsyncMock()
+    repo.get_batch = AsyncMock(return_value=None)
+    app.state.subagent_batch_repo = repo
+    app.state.subagent_batch_service = AsyncMock()
+    monkeypatch.setattr(subagent_batches, "get_current_user", AsyncMock(return_value="user-1"))
+    with TestClient(app) as client:
+        at_limit = client.get("/api/threads/thread-1/subagent-batches/batch-1/items/9223372036854775807")
+        beyond = client.get("/api/threads/thread-1/subagent-batches/batch-1/items/9223372036854775808")
+
+    assert at_limit.status_code == 404
+    assert beyond.status_code == 422
 
 
 @pytest.mark.asyncio

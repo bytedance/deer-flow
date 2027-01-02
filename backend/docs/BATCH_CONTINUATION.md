@@ -46,9 +46,12 @@ Migration `0069_batch_recovery` follows `0068_coordination_parent_thread` and ad
 nullable policy, attempt and dispatch fields; legacy batches retain `retry`.
 Stop batch workers during the metadata upgrade and upgrade all workers before
 enabling this policy. Downgrade is refused while conservative work or unknown
-outcomes remain outstanding, before changing the schema or version stamp.
-From a later revision, PostgreSQL rolls the whole downgrade back; SQLite commits
-each step and stops at `0069_batch_recovery`.
+outcomes remain outstanding. On SQLite and PostgreSQL, a refusal rolls back
+the entire online Alembic command, including any earlier table drops and
+version updates in that command. For example, a refused downgrade from
+`0070_group_shared_agents` to `0068_coordination_parent_thread` preserves group
+memberships, agent shares and the original version. A separate successful
+downgrade to `0069_batch_recovery` commits the removal of those tables.
 Once those guards pass, `downgrade -1` from `0069_batch_recovery` returns to
 `0068_coordination_parent_thread`, removing only recovery columns while preserving
 upstream tables, reports, item retry generations and provider backoff, and the
@@ -126,6 +129,22 @@ a provider fallback, the worker attempts to stop sandbox commands. If that
 cleanup fails, the worker logs the failure and retains the provider error and
 hard-stop reason. Use the batch's cancellation control to stop an ordinary
 batch or cancel any eligible batch directly.
+
+Workers check the saved Run state when claiming work, renewing leases and
+leaving the execution queue. A saved interrupt or rollback stops linked
+work immediately, even if the Run later pauses for input or ends in an error.
+Pausing for input alone leaves the work runnable. A peer saves the first
+cancellation action before taking over an expired lease, so recovery can
+distinguish a user stop from an owner crash. Lease expiry alone leaves
+accepted items runnable, including for scheduled Runs.
+
+You can retry a failed item in a finished batch after its source stops.
+The retry leaves the old follow-up cancelled. While the batch is still
+active, a stopped source blocks retries so sibling items cannot restart.
+
+Completed results and independent batches are preserved. Cancellation cannot undo writes
+already in progress. Older rollbacks saved without a rollback action are
+indistinguishable from ordinary errors.
 
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits

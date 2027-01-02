@@ -178,7 +178,7 @@ the scopes and permissions below.
 | `GET /api/v1/auth/me` | any | — |
 | `GET /api/agents`, `GET /api/agents/check`, `GET /api/agents/{name}` | `agents:read` | — |
 | `POST /api/agents`, `PUT`/`DELETE /api/agents/{name}` | `agents:write` | — |
-| `GET /api/scheduled-tasks`, `GET /api/scheduled-tasks/{task_id}`, `GET .../{task_id}/runs`, `POST /api/scheduled-tasks/preview-cron` | `schedules:read` | `threads:read` |
+| `GET /api/scheduled-tasks`, `GET /api/scheduled-tasks/{task_id}`, `GET .../{task_id}/runs`, `POST /api/scheduled-tasks/preview-cron`, `POST /api/scheduled-tasks/preview-time` | `schedules:read` | `threads:read` |
 | `POST /api/scheduled-tasks`, `PATCH /api/scheduled-tasks/{task_id}`, `POST .../{task_id}/resume`, `POST .../{task_id}/trigger` | `schedules:write` | `threads:write`, `runs:create` |
 | `DELETE /api/scheduled-tasks/{task_id}`, `POST .../{task_id}/pause` | `schedules:write` | `threads:write` |
 | `GET /api/subagents` | `subagents:read` | — (prompts stay hidden, as for non-admins) |
@@ -315,6 +315,15 @@ and one `files` part per file. Set `mode` to `queue`. The text may be empty
 when the message includes files. Upload limits and thread write permission
 apply.
 
+After a Gateway crash, listing inputs or retrying a Steer update checks the
+original graph execution's checkpoint. A saved update becomes `applied` and
+retry returns HTTP 409. A confirmed undelivered update becomes `not_applied`
+and can be retried. If the checkpoint is unavailable or an older Run lacks
+enough evidence, the update stays `applying` and retry returns HTTP 409
+until the Gateway can verify delivery. For unresolved legacy inputs, each Gateway
+may defer the next checkpoint lookup on list requests for 30 seconds. Explicit
+retries always recheck immediately.
+
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry
 or remove those inputs. Their text and staged attachments are retained.
@@ -361,7 +370,10 @@ Idempotency-Key: <unique key for this logical request>  # optional
 
 The thread-scoped create, stream, and wait endpoints accept an optional
 `Idempotency-Key` header. Retrying with the same authenticated user, `thread_id`,
-and key reuses the existing run instead of executing the input again. The key is
+and key reuses the existing run instead of executing the input again. With
+SQLite or PostgreSQL, a finished run can still be replayed after a Gateway
+restart while a later run or an artifact archive is active on the same thread.
+Replaying a key does not interrupt or roll back that later work. The key is
 shared across `/runs`, `/runs/stream`, and `/runs/wait` for a given user and
 thread, so the same key string cannot back two different calls even across those
 endpoints. Reuse is bound to the original `input`, `assistant_id` and
@@ -486,30 +498,42 @@ facts (`presented`, `paths`, and `by_tool`) and add `produced_paths`,
 `stage` (`presented`, `mismatched`, or `not_started`), and `satisfied`. Receipts
 for runs without changed outputs keep their existing shape.
 
-**Recursion Limit:**
+##### Recursion Limit
 
-`config.recursion_limit` caps the number of graph steps LangGraph will execute
-in a single run. The unified Gateway path uses the top-level `recursion_limit`
-from `config.yaml` (default `100`) when a request does not provide one. Clients
-can still set `recursion_limit` explicitly in the request body, and a valid
-request value takes precedence. Scheduled-task launches do not take a client body: they
-use `scheduler.recursion_limit` from `config.yaml` (default `1000`, matching
-the web UI). For safety, the Gateway clamps any supplied
-or configured value to a server ceiling (`max_recursion_limit` in `config.yaml`,
-default `1000`) so a single run cannot execute unbounded graph steps (runaway
-LLM cost / DoS); invalid or non-positive request values fall back to the
-configured default. Both top-level fields are read per run, so edits apply to
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles each middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs default to `lead_agent.max_turns` (default `50`; one turn is one
+model call plus the tools it runs). The runtime converts it into super-steps
+from the middleware chain the run actually assembled. Precedence:
+
+1. A valid positive `recursion_limit` in the request body is a raw super-step
+   override and takes precedence; the Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`; it is operator-owned and is not clamped by
+   `max_recursion_limit` (a resolved value above the ceiling logs a warning and
+   is honored).
+3. When `lead_agent.max_turns` is `null` (or the run uses a bare graph), the
+   top-level `recursion_limit` from `config.yaml` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+Scheduled-task launches do not take a client body; they use
+`scheduler.recursion_limit` from `config.yaml` (default `1000`, a raw
+super-step override). All top-level fields are read per run, so edits apply to
 the next request without restarting the Gateway. IM channel runs get the same
-default unless a channel `session.config` sets `recursion_limit` (GitHub channel
-runs have their own floor; see
+defaults unless a channel `session.config` sets `recursion_limit` (GitHub
+channel runs have their own floor; see
 [CONFIGURATION.md](CONFIGURATION.md#recursion-limits)); embedded
-`DeerFlowClient` runs retain their own defaults and override paths. When the current graph
-invocation has a terminal checkpoint at the limit, the Gateway finalizes the run
-normally. A run with work remaining at the limit ends with status `error` and
-`stop_reason: "recursion_capped"`. Its stream `error` event and the `/wait`
-error envelope use the name
-`GraphRecursionError`, and the message lists up to five outputs the run created
-but did not present.
+`DeerFlowClient` runs retain their own defaults and override paths. When the
+current graph invocation has a terminal checkpoint at the limit, the Gateway
+finalizes the run normally. A run with work remaining at the limit ends with
+status `error` and `stop_reason: "recursion_capped"`. Its stream `error` event
+and the `/wait` error envelope use the name `GraphRecursionError`, and the
+message lists up to five outputs the run created but did not present.
 
 Clients polling `GET /api/threads/{thread_id}/runs/{run_id}`, the run list or
 its paginated form receive an `error` string when `status` is `error`. For
@@ -623,6 +647,91 @@ data: {"content": "Hello! I'd be happy to help.", "role": "assistant"}
 event: end
 data: {}
 ```
+
+#### Request a structured final answer
+
+For a thread-scoped `POST /api/langgraph/threads/{thread_id}/runs`,
+`/runs/wait` or `/runs/stream`, supply an inline JSON Schema in the top-level
+`context.final_response_schema`. Omitting it leaves the normal run unchanged.
+For example, a resource-creation caller could require an ID on success.
+
+```json
+{
+  "assistant_id": "lead_agent",
+  "input": {"messages": [{"role": "user", "content": "Create the requested resource."}]},
+  "context": {
+    "final_response_schema": {
+      "type": "object",
+      "properties": {
+        "outcome": {"enum": ["succeeded", "failed"]},
+        "resource_id": {"type": "string", "minLength": 1}
+      },
+      "required": ["outcome"],
+      "if": {"properties": {"outcome": {"const": "succeeded"}}},
+      "then": {"required": ["resource_id"]},
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+Use a Draft 2020-12 schema with an explicit root `"type": "object"` and no
+references. The shared validator reserves `$ref`, `$dynamicRef` and
+`$recursiveRef` throughout the schema, including property names.
+The validator treats `format` as an annotation only. For example, a string
+can pass `"format": "email"` even if it lacks an `@`. Use `pattern` to
+enforce a specific rule or validate the address in your application.
+
+The canonical schema and answer each have a 64 KiB UTF-8 limit
+and a nesting limit of 32. Invalid schemas, including explicit null, return
+422 before execution. Temporary validator unavailability returns 503.
+Admitted runs wait for a validation slot within the validation timeout.
+If a decimal loses precision during validation or serialization, the Gateway rejects the
+schema with 422 or the worker marks the answer `invalid`. Use JSON integers
+or strings for large identifiers.
+Stateless requests, managed worker runs and schemas passed via `config`
+are unsupported.
+
+Read the completed run with `GET /api/langgraph/threads/{thread_id}/runs/{run_id}`.
+Background creation still returns immediately. Streaming clients can follow
+the `Content-Location` header after completion or a replay gap. The original
+chat messages and SSE events are unchanged. An example run detail excerpt follows.
+
+```json
+{
+  "status": "success",
+  "output_status": "ready",
+  "structured_response": {"outcome": "succeeded", "resource_id": "r-42"}
+}
+```
+
+| `output_status` | Meaning and caller action |
+| --- | --- |
+| `ready` | Consume `structured_response`. Validate business facts against authoritative tool receipts. A valid object can describe a business failure. |
+| `needs_input` | This run paused for input. Check the current thread for an outstanding question or approval. Send the schema again on the new answering run. |
+| `invalid` | The final answer could not be validated or formatted. Inspect the original messages and receipts before deciding what to do. |
+| Absent | No schema was supplied, the run is active, or no complete answer was confirmed, for example after cancellation, an error or a hard stop. |
+
+Only `ready` includes an object. `status` continues to describe execution.
+An approval that has since been answered can leave the original run at
+`success` with its historical `needs_input` result. The answering run owns
+its own result. Subagent approvals handled inside an active run do not end it.
+
+The worker validates the complete visible root answer after tool calls
+and goal continuations. A match costs no additional model call. For a
+mismatch, the worker may send the schema and answer to the run's model in
+one tool-free formatting call, then validate again. This can add latency
+and model charges. Keep secrets out of schemas. A missing or invalid result
+never triggers another business action.
+
+A completed `/wait` adds these fields to the original checkpoint response
+or to the durable status response on replay. Reading this result requires
+`runs:read` in addition to `runs:create` for `/wait`. The result lives on
+the run and never becomes thread state. With the same `Idempotency-Key`,
+adding, dropping or changing the schema on either an input or a resume
+returns 409. Reordering object keys is safe. Use a new key for each new
+turn. During upgrades, send schema-bearing requests and all their retries
+only to upgraded Gateways, or wait until every worker has been upgraded.
 
 #### Referencing a previous conversation
 
@@ -1620,7 +1729,7 @@ Content-Type: multipart/form-data
 
 ```
 
-**Error behavior:** an unexpected storage failure answers `500` with `{"detail": "Failed to upload <filename>."}`; the underlying error, which can name host paths, stays in server logs.
+**Error behavior:** an unexpected storage failure answers `500` with `{"detail": "Failed to upload <filename>."}`; the underlying error, which can name host paths, stays in server logs. If the upload copy lock cannot be opened before publication, the request answers `500` with `{"detail": "Failed to prepare upload storage."}` and writes no files. A batch that exceeds the size limits answers `413`. A rejected or cancelled batch removes only files that still belong to that request; a later upload that reused a deleted name, and its Markdown companion record, stay in place.
 
 **Name collisions:** filenames are claimed unique against the thread's existing uploads and reserved atomically — a same-name upload never replaces the existing file; it lands as `document_1.pdf` (the response's `filename`/`original_filename` reflect the claimed name). Use the artifacts `PUT` endpoint for sanctioned in-place updates.
 
@@ -1980,7 +2089,29 @@ GET    /api/scheduled-tasks/{task_id}/runs?status=&limit=&offset=
 GET    /api/threads/{thread_id}/scheduled-tasks
 GET    /api/threads/{thread_id}/scheduled-task-events?limit=50
 POST   /api/scheduled-tasks/preview-cron
+POST   /api/scheduled-tasks/preview-time
 ```
+
+Both preview routes are read-only. For the next cron occurrence, send
+`cron`, `timezone` and `count: 1` to `preview-cron` and read `occurrences[0]`.
+For a one-time input or a cutoff, send
+`{"time":"2027-07-15T09:30","timezone":"Asia/Shanghai"}` to `preview-time`.
+It returns `{"run_at":"2027-07-15T01:30:00Z","local_time":"2027-07-15T09:30:00+08:00"}`.
+An explicit offset fixes the instant. An offset-free input uses the task
+zone, choosing the earlier occurrence in a repeated hour and rejecting a
+gap with `422 invalid_schedule`. Saving still checks minimum delays and limits.
+
+Personal task responses include `local_times` with offset-bearing projections
+of the saved `next_run_at` and `end_at` when available. For a one-time task
+without a next run, `local_times.run_at` is available if its definition
+contains an explicit instant. These projections use the current zone rules
+without rescheduling the task.
+
+Create and PATCH optionally accept `expected_next_run_at` to check the
+resulting occurrence. PATCH and Resume optionally accept `expected_updated_at`
+to check the task version seen by the editor. Both take timestamps with a
+UTC offset. A mismatch returns `409 task_changed` without writing the task.
+Refresh the preview or reload the task before retrying.
 
 A signed-in system administrator can pass a single `owner_user_id` query parameter to the
 list, detail and pause endpoints. Use the local account UUID from `GET /api/v1/admin/users`.
@@ -2522,7 +2653,6 @@ curl -s -D - -N -X POST http://localhost:2026/api/langgraph/runs/stream \
   -d '{
     "input": {"messages": [{"role": "user", "content": "Hello"}]},
     "config": {
-      "recursion_limit": 100,
       "configurable": {"model_name": "gpt-4"}
     },
     "stream_mode": ["values", "messages-tuple", "custom"]
@@ -2541,7 +2671,7 @@ curl -s -N -X POST http://localhost:2026/api/langgraph/runs/stream \
     "stream_mode": ["values", "messages-tuple", "custom"]
   }'
 
-# Thread-scoped flow — create thread first, then stream
+# Thread-scoped flow — create a thread, then override the budget with 100 raw super-steps
 curl -X POST http://localhost:2026/api/langgraph/threads \
   -H "Content-Type: application/json" \
   -d '{}'
@@ -2559,11 +2689,9 @@ curl -X POST http://localhost:2026/api/langgraph/threads/abc123/runs/stream \
   }'
 ```
 
-> The unified Gateway path defaults `config.recursion_limit` to 100 for
-> plan-mode and subagent-heavy runs. Clients may still set
-> `config.recursion_limit` explicitly — see the [Create Run](#create-run)
-> section for details. Scheduled-task launches use
-> `scheduler.recursion_limit` from `config.yaml` instead of a client body.
+> Omit `config.recursion_limit` to use the Lead Agent's default budget of
+> 50 turns. The last example overrides that budget for one run. See
+> [Recursion Limit](#recursion-limit) for precedence and scheduled-task defaults.
 
 ## Workspace search
 

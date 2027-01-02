@@ -22,7 +22,7 @@ Each automatic continuation starts a new turn. If that turn ends with only a dir
 The evaluator keeps recent work and the latest user request within a fixed evidence budget, using spare room to retain more of long user input.
 If a normally completed evaluator response has an invalid verdict format, DeerFlow evaluates the same evidence once more unless you cancel or change the thread. Both calls are counted; a second failure stops automatic continuation without repeating the task or its tools.
 
-For tool-using turns, successful operation results drive the no-progress count: changing only reply wording or a sandbox tool's UI explanation does not reset it, while newly observed work can keep it going. Text-only turns keep their reply-based check. An unmet goal still stops automatic continuation after a token or loop-detection hard stop, or when the run reaches its step limit, and stays active for a later user turn.
+For tool-using turns, successful operation results drive the no-progress count: changing only reply wording or a sandbox tool's UI explanation does not reset it, while newly observed work can keep it going. Text-only turns compare the latest visible assistant reply. Hidden reasoning alone cannot reset the count or trigger evaluation of an earlier reply. Literal `<think>` tags in Markdown code examples remain visible. An unmet goal still stops automatic continuation after a token or loop-detection hard stop, or when the run reaches its step limit, and stays active for a later user turn.
 
 Regenerating an earlier response keeps the goal currently set for the chat and its used continuation budget. It does not restore a goal that was cleared or achieved. The earlier answer's completion record is removed when its historical checkpoint is replayed.
 
@@ -202,6 +202,10 @@ When Webz returns a non-2xx response, `web_search` records only the HTTP status 
 When Sofya returns a non-2xx response, `web_search` and `web_fetch` record only the HTTP status code in the tool artifact. The agent uses this code to distinguish authentication failures (401/403), rate limits (429) and temporary outages (503). A 2xx response with an empty result list is reported as an error (`No results found`), and a malformed 2xx payload keeps its existing format-error result; neither includes a status artifact.
 
 DeepSeek `web_search` records only the HTTP status code in the tool artifact when the API returns a non-2xx response. A generation error in an HTTP 200 response carries no status artifact, even if the error message mentions HTTP 429.
+
+For You.com `web_search`, the agent uses the HTTP status code alone to classify API failures such as invalid credentials (401), rate limits (429) and temporary outages (503). Errors without an HTTP response carry no status artifact. Direct calls still return the same JSON string.
+
+For a 4xx or 5xx response from BytePlus InfoQuest, `web_search`, `web_fetch`, and `image_search` record only the HTTP status code in the tool artifact. Empty search results, malformed 2xx payloads, and non-HTTP errors carry no HTTP status artifact.
 
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
