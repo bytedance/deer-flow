@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -308,6 +310,9 @@ class TestAuthorizationGuardrailWiring:
             def bind_tools(self, tools, **kwargs):
                 return self
 
+        lock = threading.Lock()
+        per_tool_order: dict[str, list[str]] = {name: [] for name in ("rbac_blocked", "guardrail_blocked", "safe_tool")}
+
         class _SelectiveAuthzProvider:
             name = "selective_authz"
 
@@ -315,7 +320,9 @@ class TestAuthorizationGuardrailWiring:
                 self.seen: list[str] = []
 
             def authorize(self, request):
-                self.seen.append(request.target)
+                with lock:
+                    self.seen.append(request.target)
+                    per_tool_order[request.target].append("authz")
                 if request.target == "rbac_blocked":
                     return AuthzDecision(allow=False, reasons=[AuthzReason(code="authz.denied", message="rbac denied")])
                 return AuthzDecision(allow=True)
@@ -334,7 +341,9 @@ class TestAuthorizationGuardrailWiring:
                 self.seen: list[str] = []
 
             def evaluate(self, request):
-                self.seen.append(request.tool_name)
+                with lock:
+                    self.seen.append(request.tool_name)
+                    per_tool_order[request.tool_name].append("guardrail")
                 if request.tool_name == "guardrail_blocked":
                     return GuardrailDecision(allow=False, reasons=[GuardrailReason(code="guardrail.denied", message="policy denied")])
                 return GuardrailDecision(allow=True)
@@ -348,7 +357,9 @@ class TestAuthorizationGuardrailWiring:
 
         def _make_recording_tool(name: str) -> StructuredTool:
             def _run() -> str:
-                executed.append(name)
+                with lock:
+                    executed.append(name)
+                    per_tool_order[name].append("tool")
                 return f"ok:{name}"
 
             return StructuredTool.from_function(_run, name=name, description=name)
@@ -398,8 +409,13 @@ class TestAuthorizationGuardrailWiring:
         assert tool_messages["call-guardrail"].status == "error" and "guardrail.denied" in tool_messages["call-guardrail"].content
         assert tool_messages["call-safe"].content == "ok:safe_tool"
         assert executed == ["safe_tool"]
-        assert authz.seen == ["rbac_blocked", "guardrail_blocked", "safe_tool"]
-        assert guardrail.seen == ["guardrail_blocked", "safe_tool"]
+        assert Counter(authz.seen) == Counter(["rbac_blocked", "guardrail_blocked", "safe_tool"])
+        assert Counter(guardrail.seen) == Counter(["guardrail_blocked", "safe_tool"])
+        assert per_tool_order == {
+            "rbac_blocked": ["authz"],
+            "guardrail_blocked": ["authz", "guardrail"],
+            "safe_tool": ["authz", "guardrail", "tool"],
+        }
 
     def test_wired_authorization_middleware_denies_execution_with_runtime_principal(self):
         class _DenyingProvider(_FilterProvider):
