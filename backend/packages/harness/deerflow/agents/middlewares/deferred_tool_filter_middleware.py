@@ -1,10 +1,8 @@
 """Middleware to filter deferred tool schemas from model binding.
 
-When tool_search is enabled, MCP tools are still passed to ToolNode for
-execution, but their schemas must NOT be sent to the LLM via bind_tools until
-the model has discovered them via tool_search. This middleware removes the
-still-deferred tools from request.tools before model binding, and blocks tool
-calls to tools that have not been promoted yet.
+ToolNode receives deferred MCP tools and opted-in plugin tools at assembly.
+This middleware withholds their schemas from model binding and blocks their
+execution until the model discovers them through tool_search.
 
 The deferred name set and the catalog hash are injected at construction time
 (no ContextVar). Promotion state is read from graph state (``state["promoted"]``),

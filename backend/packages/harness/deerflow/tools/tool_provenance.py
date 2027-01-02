@@ -1,18 +1,14 @@
 """Host-recorded tool provenance.
 
-Two consumers with different trust needs share this module:
+Display attribution gives assembly descriptors, traces and enterprise context
+a best-effort, consistency-checked source label. Layer-2 infrastructure-tool
+exemptions rely on the concrete bound tool carried by
+``GuardrailRequest.tool_identity``.
 
-* **Display attribution** — which component a tool came from, for assembly
-  descriptors, traces and enterprise context. Best effort and consistency
-  checked; a provenance label is **never** a trust input.
-* **Exemption identity** — the one host decision that needs certainty (the
-  Layer-2 infrastructure-tool exemption) compares the concrete bound tool
-  object, not a label. That reference travels on
-  ``GuardrailRequest.tool_identity``; this module decides nothing.
-
-Only two sources write a tag, both host-written at construction time: MCP tools
-(:mod:`deerflow.tools.mcp_metadata`, written by the loader) and plugin tools
-(:func:`tag_plugin_tool`, written by ``deerflow.extensions.plugin_tools``).
+The host writes MCP metadata through :mod:`deerflow.tools.mcp_metadata` and
+plugin metadata through :func:`tag_plugin_tool` at construction. The
+``deerflow_plugin_deferred`` flag controls deferred discovery of a plugin tool
+when its source tag and bound name agree.
 Every other source keeps a heuristic label computed here, and the resolution
 order is part of the contract:
 
@@ -38,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 PLUGIN_TOOL_METADATA_KEY = "deerflow_plugin"
 PLUGIN_TOOL_SOURCE_METADATA_KEY = "deerflow_plugin_source"
+PLUGIN_TOOL_DEFERRED_METADATA_KEY = "deerflow_plugin_deferred"
 DECLARED_TOOL_SOURCE_METADATA_KEY = "deerflow_tool_source"
 
 # Mirrors the host plugin-namespace registration rule
@@ -80,6 +77,7 @@ def tag_plugin_tool(
     declaration: str,
     installation: str,
     operation: str | None = None,
+    deferred: bool = False,
 ) -> None:
     """Record host-side plugin provenance on ``tool`` (mutates in place).
 
@@ -94,11 +92,16 @@ def tag_plugin_tool(
     }
     if operation is not None:
         source["operation"] = operation
-    tool.metadata = {
+    metadata = {
         **(getattr(tool, "metadata", None) or {}),
         PLUGIN_TOOL_METADATA_KEY: True,
         PLUGIN_TOOL_SOURCE_METADATA_KEY: source,
     }
+    if deferred is True:
+        metadata[PLUGIN_TOOL_DEFERRED_METADATA_KEY] = True
+    else:
+        metadata.pop(PLUGIN_TOOL_DEFERRED_METADATA_KEY, None)
+    tool.metadata = metadata
 
 
 def is_plugin_tool(tool: object) -> bool:
@@ -113,7 +116,7 @@ def get_plugin_source(tool: object) -> dict[str, Any] | None:
     Valid means the flag is set, every required field is a non-empty string, the
     namespace matches the host charset, and ``operation`` is a non-empty string
     when present. The tag's *name consistency* with the tool is checked by
-    :func:`resolve_tool_provenance`, which owns the ``tool.name`` comparison.
+    :func:`resolve_tool_provenance` and :func:`is_deferred_plugin_tool`.
     """
     metadata = getattr(tool, "metadata", None)
     if not isinstance(metadata, Mapping) or metadata.get(PLUGIN_TOOL_METADATA_KEY) is not True:
@@ -139,6 +142,22 @@ def get_plugin_source(tool: object) -> dict[str, Any] | None:
             return None
         resolved["operation"] = operation
     return resolved
+
+
+def _matches_plugin_name(tool: object, plugin: Mapping[str, Any]) -> bool:
+    # The plugin builder imports this module to tag tools at construction.
+    from deerflow.extensions.plugin_tools import plugin_tool_name
+
+    return getattr(tool, "name", None) == plugin_tool_name(plugin["namespace"], plugin["declaration"])
+
+
+def is_deferred_plugin_tool(tool: object) -> bool:
+    """Check the host's deferred flag and plugin attribution."""
+    metadata = getattr(tool, "metadata", None)
+    if not isinstance(metadata, Mapping) or metadata.get(PLUGIN_TOOL_DEFERRED_METADATA_KEY) is not True:
+        return False
+    plugin = get_plugin_source(tool)
+    return plugin is not None and _matches_plugin_name(tool, plugin)
 
 
 def _callable_module(tool: object) -> str:
@@ -167,12 +186,7 @@ def resolve_tool_provenance(tool: object | None) -> ToolProvenance | None:
 
     plugin = get_plugin_source(tool)
     if plugin is not None:
-        # Local import: plugin_tools tags its tools through this module, so a
-        # module-level import here would be a cycle. The consistency check runs
-        # only for tagged tools, which are host-built plugin tools.
-        from deerflow.extensions.plugin_tools import plugin_tool_name
-
-        if getattr(tool, "name", None) == plugin_tool_name(plugin["namespace"], plugin["declaration"]):
+        if _matches_plugin_name(tool, plugin):
             return ToolProvenance(
                 source=f"plugin:{plugin['namespace']}",
                 namespace=plugin["namespace"],

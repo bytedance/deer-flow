@@ -14,9 +14,8 @@ def clamp_auto_promote_top_k(value: int) -> int:
 class ToolSearchConfig(BaseModel):
     """Configuration for deferred tool loading via tool_search.
 
-    When enabled, MCP tools are not loaded into the agent's context directly.
-    Instead, they are listed by name in the system prompt and discoverable
-    via the tool_search tool at runtime.
+    When enabled, the system prompt lists MCP tools and opted-in plugin tools
+    by name. The model retrieves their schemas with tool_search.
     """
 
     enabled: bool = Field(
