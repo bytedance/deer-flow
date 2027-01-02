@@ -663,6 +663,61 @@ def test_archive_rejects_nonportable_zip_names(tmp_path, filename: str) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "CONIN$",
+        "CONIN$.txt",
+        "conout$.log",
+        "COM¹.txt",
+        "COM².txt",
+        "COM³.txt",
+        "LPT¹.txt",
+        "LPT².txt",
+        "LPT³.txt",
+        "NUL .txt",
+        "dir/CONIN$.txt",
+        "COM¹/report.txt",
+    ],
+)
+def test_archive_rejects_windows_reserved_device_aliases_before_stat(tmp_path, monkeypatch, relative_path: str) -> None:
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+
+    def unexpected_lstat(path):
+        raise AssertionError(f"reserved Windows device path reached lstat: {path}")
+
+    monkeypatch.setattr(artifact_archive.os, "lstat", unexpected_lstat)
+
+    with pytest.raises(artifact_archive.ArtifactArchiveError):
+        artifact_archive._member(
+            outputs,
+            f"/mnt/user-data/outputs/{relative_path}",
+            frozenset(),
+            deadline=float("inf"),
+            root_components=(),
+        )
+
+
+def test_archive_allows_non_reserved_lookalike_names(tmp_path) -> None:
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    for filename in ("conin$extra.txt", "my com1.txt"):
+        (outputs / filename).write_text("ok", encoding="utf-8")
+
+    result = artifact_archive.build_artifact_archive(
+        outputs,
+        [
+            "/mnt/user-data/outputs/conin$extra.txt",
+            "/mnt/user-data/outputs/my com1.txt",
+        ],
+        user_data_dir=outputs.parent,
+    )
+
+    with result.file, zipfile.ZipFile(result.file) as archive:
+        assert archive.namelist() == ["conin$extra.txt", "my com1.txt"]
+
+
 def test_archive_allows_emoji_joiner_sequences(tmp_path) -> None:
     outputs = tmp_path / "outputs"
     outputs.mkdir()
