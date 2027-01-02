@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -13,8 +14,8 @@ import pytest
 SKILL_ROOT = Path(__file__).resolve().parents[2] / "skills/public/skill-creator"
 
 
-def _load_evaluator(skill_root):
-    spec = importlib.util.spec_from_file_location("skill_creator_run_eval", skill_root / "scripts/run_eval.py")
+def _load_evaluator(skill_root, rel_path="scripts/run_eval.py", module_name="skill_creator_run_eval"):
+    spec = importlib.util.spec_from_file_location(module_name, skill_root / rel_path)
     module = importlib.util.module_from_spec(spec)
     previous = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -94,3 +95,48 @@ def test_optimizer_rejects_duplicate_queries_before_evaluation(tmp_path, second_
     assert "duplicate query" in result.stderr
     assert "use --runs-per-query" in result.stderr
     assert not result.stdout
+
+
+class _ScriptExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._chunks: list[str] | None = None
+        self.scripts: list[str] = []
+        self.script_end_tags = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "script":
+            self._chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._chunks is not None:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self.script_end_tags += 1
+            if self._chunks is not None:
+                self.scripts.append("".join(self._chunks))
+                self._chunks = None
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["<script>alert(1)</script>", "<!-- comment -->", "a & b > c", r"\u0026 and \u003c", "line1\u2028line2\u2029"],
+    ids=["closing-script-tag", "html-comment", "html-entities", "literal-unicode-escape", "unicode-line-separators"],
+)
+def test_eval_viewer_escapes_embedded_json_for_script_context(tmp_path, content):
+    out = tmp_path / "eval-1" / "with_skill" / "outputs" / "page.html"
+    out.parent.mkdir(parents=True)
+    out.write_text(content, encoding="utf-8")
+    viewer = _load_evaluator(SKILL_ROOT, "eval-viewer/generate_review.py", "skill_creator_generate_review")
+    parser = _ScriptExtractor()
+    parser.feed(viewer.generate_html(viewer.find_runs(tmp_path), "demo"))
+    parser.close()
+    inline_scripts = [script for script in parser.scripts if script.strip()]
+    assert len(inline_scripts) == 1
+    payload_tail = inline_scripts[0].split("const EMBEDDED_DATA = ", 1)[1]
+    embedded, end = json.JSONDecoder().raw_decode(payload_tail)
+    assert parser.script_end_tags == 2
+    assert not any(ch in payload_tail[:end] for ch in ("<", ">", "&", "\u2028", "\u2029"))
+    assert embedded["runs"][0]["outputs"][0]["content"] == content
