@@ -389,6 +389,7 @@ function MessageListContent({
   onRegenerateMessage,
   onEditAndRegenerateMessage,
   onSubmitHumanInput,
+  allowFileUploads = false,
   activeHumanInputRequestId,
   approvalRequests = [],
   approvalExecutionId,
@@ -432,6 +433,7 @@ function MessageListContent({
     workerReferences?: WorkerReferencePayload[],
   ) => boolean | Promise<boolean>;
   activeHumanInputRequestId?: string;
+  allowFileUploads?: boolean;
   onSubmitHumanInput?: (
     request: HumanInputRequest,
     response: HumanInputResponse,
@@ -1666,6 +1668,11 @@ function MessageListContent({
                         value={artifactPaths}
                       >
                         <HumanInputCard
+                          key={JSON.stringify([
+                            threadId,
+                            humanInputRequest.request_id,
+                          ])}
+                          allowFileUploads={allowFileUploads}
                           answeredResponse={answeredResponse}
                           disabled={
                             thread.isLoading ||

@@ -116,6 +116,51 @@ establish that a package is valid or readable. The scope note remains visible
 even when there are no YAML warnings; check Gateway logs for other load failures.
 Parsing remains strict and invalid skills stay unavailable to agents.
 
+## Request a file in Web chat
+
+If an agent needs a missing file, it can call `ask_clarification` with a
+`file` field. For example, an order-processing skill can ask for its input
+after the user has already started a conversation.
+
+```json
+{
+  "question": "Please upload the orders JSON file.",
+  "clarification_type": "missing_info",
+  "fields": [
+    {
+      "name": "orders",
+      "label": "Orders JSON",
+      "type": "file",
+      "required": true,
+      "accept": [".json"]
+    }
+  ]
+}
+```
+
+Choose or drop one file per field. Wait for the card to show **Uploaded**,
+then select **Submit**. You can cancel an upload in progress or choose a
+replacement. Removing an attachment from the card leaves any completed
+upload in the thread. Uploading alone never resumes the agent.
+
+The Gateway accepts UTF-8 JSON, CSV, Markdown and plain text, PDF, PNG,
+JPEG, DOCX and XLSX. Use `accept` to narrow that list. Both `json` and
+`.json` work. An invalid filter turns only that field into a text field.
+The thread's upload limits apply across the submitted fields. The agent receives ordinary
+thread attachments and their stored filenames, so it can distinguish
+`orders_1.json` from an earlier `orders.json`.
+
+Regular Web chat supports file requests when you have thread write access.
+Managed workers and messaging channels ask for a description instead.
+If the required files exceed `uploads.max_files` (10 by default), the form
+also asks for text. You can ask the agent to request files in smaller groups.
+
+If the worker fails to start, you can retry the open card or replace the
+upload first. Once processing starts, the card accepts only the original
+answer. Ask for a fresh card to submit a different file.
+After the agent responds, **Regenerate** reuses the original files. If a file
+has changed or is no longer available, ask for a new card and upload it again.
+
 ## Read-only knowledge sources
 
 Three retrieval tools can be configured independently in `tools[]`: document

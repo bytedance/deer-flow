@@ -169,6 +169,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
     def release_policy_parameters(self) -> dict[str, object]:
         return {
             "context_trim_policy": CONTEXT_TRIM_POLICY,
+            "context_budget_search": "first_fit_v1",
             "max_input_tokens": self._max_input_tokens,
             "output_reserve_tokens": self._output_reserve_tokens,
             "fallback_budgets": [
