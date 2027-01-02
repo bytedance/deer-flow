@@ -434,6 +434,7 @@ async def test_capped_attempt_can_retry_before_releasing_its_dependent(repo):
     await finish(repo, first, succeeded=False, stop_reason="turn_capped", error="No usable partial result")
     retry = (await claim(repo))[0]
     assert retry["item_key"] == "a" and retry["attempt"] == 2
+    assert retry["stop_reason"] is None
     await finish(repo, retry)
     ready = await claim(repo)
     assert [item["item_key"] for item in ready] == ["b"]

@@ -1008,6 +1008,7 @@ class SubagentBatchRepository:
                             started_at=now,
                             updated_at=now,
                             error=None,
+                            stop_reason=None,
                             not_before=None,
                         )
                         .execution_options(synchronize_session=False)
@@ -1513,11 +1514,13 @@ class SubagentBatchRepository:
                     attempt_id=None,
                     dispatch_started_at=None,
                     error=None,
+                    stop_reason=None,
                     result=None,
                     result_artifact=None,
                     result_preview=None,
                     result_truncated=False,
                     acceptance_verdict=None,
+                    started_at=None,
                     completed_at=None,
                     cancel_requested_at=None,
                     not_before=None,
