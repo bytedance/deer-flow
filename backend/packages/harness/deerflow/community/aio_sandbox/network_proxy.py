@@ -87,36 +87,40 @@ _FORBIDDEN_TRAILER_HEADERS = frozenset(
 
 def _connect_db() -> sqlite3.Connection:
     db = sqlite3.connect(POLICY_DB, timeout=5)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS events (
-            request_id TEXT PRIMARY KEY,
-            host TEXT NOT NULL,
-            port INTEGER NOT NULL,
-            method TEXT NOT NULL,
-            created_at REAL NOT NULL,
-            surfaced INTEGER NOT NULL DEFAULT 0,
-            decision TEXT,
-            decided_at REAL
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                request_id TEXT PRIMARY KEY,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                surfaced INTEGER NOT NULL DEFAULT 0,
+                decision TEXT,
+                decided_at REAL
+            )
+            """
         )
-        """
-    )
-    # Databases created before decided_at existed keep their rows; retention
-    # falls back to created_at for them.
-    if "decided_at" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
-        db.execute("ALTER TABLE events ADD COLUMN decided_at REAL")
-    db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS grants (
-            host TEXT NOT NULL,
-            port INTEGER NOT NULL,
-            expires_at REAL,
-            PRIMARY KEY (host, port)
+        # Databases created before decided_at existed keep their rows; retention
+        # falls back to created_at for them.
+        if "decided_at" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
+            db.execute("ALTER TABLE events ADD COLUMN decided_at REAL")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grants (
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                expires_at REAL,
+                PRIMARY KEY (host, port)
+            )
+            """
         )
-        """
-    )
-    db.commit()
+        db.commit()
+    except Exception:
+        db.close()
+        raise
     return db
 
 
@@ -253,7 +257,7 @@ def _policy_mode() -> str:
 
 
 def _is_granted(host: str, port: int, now: float) -> bool:
-    with _connect_db() as db:
+    with contextlib.closing(_connect_db()) as db, db:
         row = db.execute("SELECT expires_at FROM grants WHERE host = ? AND port = ?", (host, port)).fetchone()
         if row is None:
             return False
@@ -336,7 +340,7 @@ def record_denial(host: str, port: int, method: str) -> str:
     # oversized method stored verbatim could fill the tmpfs in a few hundred
     # rows. The denial response itself is unaffected.
     method = method[:MAX_METHOD_CHARS]
-    with _connect_db() as db:
+    with contextlib.closing(_connect_db()) as db, db:
         # Serialize the read-before-insert deduplication so simultaneous proxy
         # requests cannot create multiple approval cards for one destination.
         db.execute("BEGIN IMMEDIATE")
@@ -359,7 +363,7 @@ def record_denial(host: str, port: int, method: str) -> str:
 
 
 def pending_events() -> list[dict[str, object]]:
-    with _connect_db() as db:
+    with contextlib.closing(_connect_db()) as db, db:
         # Tool execution timestamps cannot reliably delimit proxy events: a
         # background process may emit a denial after its launching tool returns,
         # and subagent/non-interactive paths must drain events without prompting.
@@ -381,14 +385,14 @@ def pending_events() -> list[dict[str, object]]:
 
 def deny_pending_events() -> int:
     """Atomically deny every event that has not been surfaced to a user."""
-    with _connect_db() as db:
+    with contextlib.closing(_connect_db()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         result = db.execute("UPDATE events SET surfaced = 1, decision = 'deny', decided_at = ? WHERE surfaced = 0 AND decision IS NULL", (time.time(),))
         return max(result.rowcount, 0)
 
 
 def decide(request_id: str, decision: str, ttl: int) -> bool:
-    with _connect_db() as db:
+    with contextlib.closing(_connect_db()) as db, db:
         row = db.execute("SELECT host, port, decision FROM events WHERE request_id = ?", (request_id,)).fetchone()
         if row is None:
             return False
