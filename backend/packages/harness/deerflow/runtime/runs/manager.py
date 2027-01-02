@@ -1400,6 +1400,7 @@ class RunManager:
         status: str | None = None,
         before_created_at: str | None = None,
         before_run_id: str | None = None,
+        raise_on_store_error: bool = False,
     ) -> list[RunRecord]:
         """Return runs for a given thread, newest first, at most ``limit`` records.
 
@@ -1416,6 +1417,9 @@ class RunManager:
             status: Filter by status before applying the page limit.
             before_created_at: ISO timestamp of the last run on the previous page.
             before_run_id: Run id of the last run on the previous page.
+            raise_on_store_error: Propagate a store failure instead of falling
+                back to in-memory runs. Callers that act on a run being absent
+                need this, because the fallback also returns an empty list.
         """
         before_created_at = _cursor_part(before_created_at)
         before_run_id = _cursor_part(before_run_id)
@@ -1466,6 +1470,8 @@ class RunManager:
         try:
             rows = await self._store.list_by_thread(thread_id, **store_kwargs)
         except Exception:
+            if raise_on_store_error:
+                raise
             logger.warning("Failed to hydrate runs for thread %s from store", thread_id, exc_info=True)
             return _page(memory_records)
         for row in rows:
