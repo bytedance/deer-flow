@@ -4,6 +4,7 @@ from collections.abc import Callable
 from functools import wraps
 from inspect import Parameter, iscoroutinefunction, signature
 from typing import Annotated, Any, get_type_hints
+from weakref import WeakKeyDictionary
 
 from langchain.tools import InjectedToolCallId, ToolRuntime
 from langchain_core.tools import StructuredTool, create_schema_from_function
@@ -13,6 +14,20 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate, discard_event
+
+# Maps adapter wrappers created by _adapt back to their underlying callable so
+# approval policy can verify host implementations without trusting __wrapped__.
+_ADAPTED_CALLABLES: WeakKeyDictionary[Callable, Callable] = WeakKeyDictionary()
+
+
+def unwrap_adapted_callable(fn: Any) -> Any:
+    """Return the underlying callable only for wrappers created by ``_adapt``."""
+    if fn is None:
+        return None
+    try:
+        return _ADAPTED_CALLABLES.get(fn, fn)
+    except TypeError:
+        return fn
 
 
 def _execution_context(runtime: object | None, call_id: str | None = None) -> ToolExecutionContext:
@@ -104,6 +119,7 @@ def _adapt(fn: Callable, *, context_name: str, runtime_name: str, business: set[
         # Reserve its position before ToolNode merges schema annotations.
         wrapper.__annotations__.setdefault("runtime", Any)
     wrapper.__annotations__[runtime_name] = ToolRuntime
+    _ADAPTED_CALLABLES[wrapper] = fn
     return wrapper
 
 

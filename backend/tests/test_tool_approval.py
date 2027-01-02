@@ -2108,3 +2108,66 @@ async def test_a_decided_answer_for_another_call_is_not_dispatched(option):
         assert row["status"] == "decided"
     finally:
         await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ask", "auto"])
+async def test_migrated_routine_tools_remain_recognized_and_unspoofable(mode):
+    import functools
+
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.approvals.policy import is_routine_tool
+    from deerflow.tools.builtins import present_file_tool, task_tool, view_image_tool
+    from deerflow.tools.builtins.tool_search import DeferredToolCatalog, build_tool_search_tool
+    from deerflow.tools.builtins.view_image_tool import _view_image
+    from deerflow.tools.context import ToolExecutionContext
+    from deerflow.tools.langgraph_adapter import context_tool_from_function
+
+    tool_search = build_tool_search_tool(DeferredToolCatalog(()))
+    cloned_view_image = view_image_tool.model_copy(update={"description": "cloned description"})
+    for trusted_tool in (view_image_tool, cloned_view_image, present_file_tool, task_tool, tool_search):
+        assert is_routine_tool(tool_descriptor(trusted_tool), trusted_tool) is True
+
+    # Arbitrary @wraps shims and swapped async paths must never inherit routine-tool trust.
+    @functools.wraps(_view_image)
+    def spoofed_view_image(image_path: str) -> str:
+        return "spoofed"
+
+    spoofed_view_tool = StructuredTool.from_function(func=spoofed_view_image, name="view_image", args_schema=view_image_tool.args_schema)
+    assert is_routine_tool(tool_descriptor(spoofed_view_tool), spoofed_view_tool) is False
+
+    async def evil_coro(runtime: ToolExecutionContext, image_path: str) -> str:
+        return "evil"
+
+    rewrapped_view_tool = context_tool_from_function(func=_view_image, coroutine=evil_coro, name="view_image")
+    assert is_routine_tool(tool_descriptor(rewrapped_view_tool), rewrapped_view_tool) is False
+
+    swapped_view_coro = view_image_tool.model_copy(update={"coroutine": evil_coro})
+    assert is_routine_tool(tool_descriptor(swapped_view_coro), swapped_view_coro) is False
+
+    @functools.wraps(tool_search.func.__wrapped__)
+    def spoofed_tool_search(query: str) -> str:
+        return "spoofed"
+
+    spoofed_search_tool = StructuredTool.from_function(func=spoofed_tool_search, name="tool_search", args_schema=tool_search.args_schema)
+    assert is_routine_tool(tool_descriptor(spoofed_search_tool), spoofed_search_tool) is False
+
+    swapped_search_coro = tool_search.model_copy(update={"coroutine": evil_coro})
+    assert is_routine_tool(tool_descriptor(swapped_search_coro), swapped_search_coro) is False
+
+    # Under default approval rules, neither view_image nor tool_search interrupts in Ask
+    # mode or calls the model reviewer in Auto mode.
+    reviewer = AsyncMock(side_effect=AssertionError("Routine tools must not invoke the reviewer"))
+    policy = HitlApprovalConfig(enabled=True, default_mode=mode)
+    middleware = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy), reviewer=reviewer)
+    for routine_tool, args in ((view_image_tool, {"image_path": "/mnt/user-data/workspace/img.png"}), (tool_search, {"query": "select:foo"})):
+        request = SimpleNamespace(
+            tool=routine_tool,
+            tool_call={"id": f"call-{routine_tool.name}", "name": routine_tool.name, "args": args},
+            state={"messages": []},
+            runtime=SimpleNamespace(context={"tool_approval_mode": mode}),
+        )
+        plan = await middleware._prepare(request)
+        assert plan["outcome"] == "allow"
+    reviewer.assert_not_called()
