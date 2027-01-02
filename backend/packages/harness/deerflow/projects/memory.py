@@ -474,7 +474,7 @@ class ProjectMemoryRepository:
                 if not isinstance(fact_id, str) or fact_id in versions:
                     continue
                 replacement = removal.get("replacementFactIndex")
-                if replacement is not None and (type(replacement) is not int or replacement not in accepted):
+                if "replacementFactIndex" in removal and (type(replacement) is not int or replacement not in accepted):
                     continue
                 facts = [f for f in facts if f["id"] != fact_id or f["id"] == accepted.get(replacement)]
             bounded = _bounded_working_set(facts)
