@@ -278,25 +278,27 @@ class ThreadMetaRepository(ThreadMetaStore):
             if not needle:
                 result = await session.execute(stmt.limit(limit).offset(offset))
                 return [self._row_to_dict(r) for r in result.scalars()]
-            # Casefold is dialect-independent (including ß -> ss). Scan bounded
-            # metadata batches and stop as soon as the requested page is full.
+            # Python casefold is dialect-independent (including ß -> ss).
+            # Stream one ordered result instead of sorting all matching metadata
+            # again for every batch. Stop fetching when the requested page is full.
             matches = []
-            scanned, skipped = 0, 0
-            while len(matches) < limit:
-                result = await session.execute(stmt.limit(200).offset(scanned))
-                batch = list(result.scalars())
-                for row in batch:
-                    if needle not in (row.display_name or "").casefold():
-                        continue
-                    if skipped < offset:
-                        skipped += 1
-                    else:
+            if limit <= 0:
+                return matches
+            skipped = 0
+            result = await session.stream_scalars(stmt.execution_options(yield_per=200))
+            try:
+                async for batch in result.partitions():
+                    for row in batch:
+                        if needle not in (row.display_name or "").casefold():
+                            continue
+                        if skipped < offset:
+                            skipped += 1
+                            continue
                         matches.append(self._row_to_dict(row))
                         if len(matches) == limit:
-                            break
-                if len(batch) < 200:
-                    break
-                scanned += len(batch)
+                            return matches
+            finally:
+                await result.close()
             return matches
 
     async def update_display_name(
