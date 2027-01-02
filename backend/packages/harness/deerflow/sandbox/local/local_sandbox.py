@@ -764,6 +764,15 @@ class LocalSandbox(Sandbox):
         # No mapping found, return original path
         return path_str
 
+    def _remap_oserror(self, error: OSError) -> OSError:
+        """Reverse-resolve host paths attached to an ``OSError`` back to virtual paths."""
+        if error.filename is None:
+            return error
+        # Keep custom-mount host paths out of public listing and search errors.
+        filename = self._reverse_resolve_path(os.fsdecode(error.filename))
+        filename2 = self._reverse_resolve_path(os.fsdecode(error.filename2)) if error.filename2 is not None else None
+        return type(error)(error.errno, error.strerror, filename, getattr(error, "winerror", None), filename2)
+
     def _container_path_for_local(self, local_path: str) -> str | None:
         """Translate a native-separated host path under a mount, or return ``None``."""
         # Try each mapping (longest local path first for more specific matches)
@@ -1439,7 +1448,7 @@ class LocalSandbox(Sandbox):
 
         try:
             entries = list_dir(resolved_path, max_depth, user_data=self._is_user_data_path(path))
-        except FileNotFoundError:
+        except FileNotFoundError as e:
             # The requested path may exist only in the container, as the
             # parent of mounted sub-directories (e.g. /mnt/skills with only
             # per-category mounts and no aggregate root mapping). Continue
@@ -1447,15 +1456,16 @@ class LocalSandbox(Sandbox):
             # missing. An existing file is not a directory and must still
             # raise, as must a path without direct virtual children.
             if not virtual_children or os.path.exists(resolved_path):
-                raise
+                remapped = self._remap_oserror(e)
+                if remapped is e:
+                    raise
+                raise remapped from None
             entries = []
         except OSError as e:
-            if e.filename is None:
+            remapped = self._remap_oserror(e)
+            if remapped is e:
                 raise
-            # Keep custom-mount host paths out of public listing errors.
-            filename = self._reverse_resolve_path(os.fsdecode(e.filename))
-            filename2 = self._reverse_resolve_path(os.fsdecode(e.filename2)) if e.filename2 is not None else None
-            raise type(e)(e.errno, e.strerror, filename, getattr(e, "winerror", None), filename2) from None
+            raise remapped from None
         # Reverse resolve local paths back to container paths and preserve
         # list_dir's trailing "/" marker for directories.
         result: list[str] = []
@@ -1706,12 +1716,10 @@ class LocalSandbox(Sandbox):
             resolved_path = Path(self._resolve_path(path))
             matches, truncated = find_glob_matches(resolved_path, pattern, include_dirs=include_dirs, max_results=max_results, user_data=user_data)
         except OSError as e:
-            if e.filename is None:
+            remapped = self._remap_oserror(e)
+            if remapped is e:
                 raise
-            # Keep custom-mount host paths out of public search errors.
-            filename = self._reverse_resolve_path(os.fsdecode(e.filename))
-            filename2 = self._reverse_resolve_path(os.fsdecode(e.filename2)) if e.filename2 is not None else None
-            raise type(e)(e.errno, e.strerror, filename, getattr(e, "winerror", None), filename2) from None
+            raise remapped from None
         return [self._reverse_resolve_path(match) for match in matches], truncated
 
     def _grep_line_with_virtual_paths(self, line: str) -> str:
@@ -1780,12 +1788,10 @@ class LocalSandbox(Sandbox):
                 coverage=coverage,
             )
         except OSError as e:
-            if e.filename is None:
+            remapped = self._remap_oserror(e)
+            if remapped is e:
                 raise
-            # Keep custom-mount host paths out of public search errors.
-            filename = self._reverse_resolve_path(os.fsdecode(e.filename))
-            filename2 = self._reverse_resolve_path(os.fsdecode(e.filename2)) if e.filename2 is not None else None
-            raise type(e)(e.errno, e.strerror, filename, getattr(e, "winerror", None), filename2) from None
+            raise remapped from None
         return [
             GrepMatch(
                 path=self._reverse_resolve_path(match.path),

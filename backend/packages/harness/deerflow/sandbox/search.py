@@ -79,6 +79,27 @@ IGNORE_PATTERNS = [*REPO_IGNORE_PATTERNS, *USER_DATA_PATTERNS, *STAGING_PATTERNS
 DEFAULT_MAX_FILE_SIZE_BYTES = 1_000_000
 DEFAULT_LINE_SUMMARY_LENGTH = 200
 _GREP_RACE_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, getattr(errno, "ESTALE", errno.ENOENT)}
+_WINERROR_CANT_RESOLVE_FILENAME = 1921
+
+
+def is_symlink_loop_error(error: OSError) -> bool:
+    """Whether *error* reports a symlink resolution loop on POSIX or Windows."""
+    return error.errno == errno.ELOOP or getattr(error, "winerror", None) == _WINERROR_CANT_RESOLVE_FILENAME
+
+
+def resolve_path_strict(path: Path) -> Path:
+    """Resolve *path* strictly and normalize symlink-loop errors across Python versions.
+
+    Python 3.13 changed ``Path.resolve(strict=False)`` so symlink loops no longer
+    raise ``RuntimeError``. Resolving strictly surfaces ``ELOOP`` on 3.13+ while
+    still raising ``RuntimeError`` on 3.12, so translate that ``RuntimeError`` into
+    ``OSError(errno.ELOOP, ...)`` with ``filename`` populated.
+    """
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) from exc
+
 
 # A model-supplied pattern such as ``(a|aa)+$`` backtracks exponentially, even on
 # a short line. ``re`` cannot be stopped and holds the GIL while it matches, so
@@ -314,15 +335,12 @@ def find_glob_matches(
 ) -> tuple[list[str], bool]:
     matches: list[str] = []
     truncated = False
-    try:
-        root = root.resolve()
-    except RuntimeError as exc:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(root)) from exc
+    root = resolve_path_strict(root)
 
     if not root.exists():
-        raise FileNotFoundError(root)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(root))
     if not root.is_dir():
-        raise NotADirectoryError(root)
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(root))
 
     rules = ignore_rules_for(root, glob=pattern, user_data=user_data)
 
@@ -550,16 +568,13 @@ def find_grep_matches(
     """
     matches: list[GrepMatch] = []
     truncated = False
-    try:
-        root = root.resolve()
-    except RuntimeError as exc:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(root)) from exc
+    root = resolve_path_strict(root)
 
     if not root.exists():
-        raise FileNotFoundError(root)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(root))
     root_is_file = root.is_file()
     if not root_is_file and not root.is_dir():
-        raise NotADirectoryError(root)
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(root))
     # The traversal budget keeps a directory walk bounded; a file the caller
     # named is read whatever its size, unless that caller sets its own budget.
     size_limit = DEFAULT_MAX_FILE_SIZE_BYTES if max_file_size is None else max_file_size
@@ -606,7 +621,7 @@ def find_grep_matches(
                 if coverage is not None:
                     coverage.skipped_files = True
                 continue
-            file_path = candidate_path.resolve()
+            file_path = resolve_path_strict(candidate_path)
             if not root_is_file and not file_path.is_relative_to(root):
                 continue
             file_stat = file_path.stat()

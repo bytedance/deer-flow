@@ -1,8 +1,27 @@
 import errno
 import os
+from collections.abc import Callable
 from pathlib import Path
 
-from deerflow.sandbox.search import ignore_rules_for
+from deerflow.sandbox.search import ignore_rules_for, is_symlink_loop_error, resolve_path_strict
+
+_DISAPPEARANCE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, getattr(errno, "ESTALE", errno.ENOENT)})
+
+
+def _is_skippable_entry_error(
+    error: OSError,
+    *,
+    is_symlink: bool,
+    is_within_root: Callable[[Path], bool],
+) -> bool:
+    if is_symlink_loop_error(error) or error.errno in _DISAPPEARANCE_ERRNOS:
+        return True
+    if is_symlink and isinstance(error, PermissionError) and error.filename is not None:
+        # An external symlink targeting an unreadable host directory must not
+        # leak that host path or abort listing of the mounted tree.
+        denied_path = Path(os.fsdecode(error.filename))
+        return denied_path.is_absolute() and not is_within_root(denied_path)
+    return False
 
 
 def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[str]:
@@ -27,14 +46,11 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
             permissions. Callers must not treat this as an empty listing.
     """
     result: list[str] = []
-    try:
-        root_path = Path(path).resolve()
-    except RuntimeError as exc:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path) from exc
+    root_path = resolve_path_strict(Path(path))
     rules = ignore_rules_for(root_path, user_data=user_data)
 
     if not root_path.is_dir():
-        raise FileNotFoundError(path)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
     def _is_within_root(candidate: Path) -> bool:
         try:
@@ -54,19 +70,23 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
 
             if item.is_symlink():
                 try:
-                    item_resolved = item.resolve()
+                    item_resolved = resolve_path_strict(item)
                     if not _is_within_root(item_resolved):
                         continue
-                except (OSError, RuntimeError):
-                    continue
+                except OSError as exc:
+                    if _is_skippable_entry_error(exc, is_symlink=True, is_within_root=_is_within_root):
+                        continue
+                    raise
                 post_fix = "/" if item_resolved.is_dir() else ""
                 result.append(str(item_resolved) + post_fix)
                 continue
 
             try:
-                item_resolved = item.resolve()
-            except (OSError, RuntimeError):
-                continue
+                item_resolved = resolve_path_strict(item)
+            except OSError as exc:
+                if _is_skippable_entry_error(exc, is_symlink=False, is_within_root=_is_within_root):
+                    continue
+                raise
             if not _is_within_root(item_resolved):
                 continue
 

@@ -356,6 +356,7 @@ class TestSymlinkEscapes:
         mount_dir.mkdir()
         _symlink_to(mount_dir / "loop_b", mount_dir / "loop_a")
         _symlink_to(mount_dir / "loop_a", mount_dir / "loop_b")
+        _symlink_to(mount_dir / "self_loop", mount_dir / "self_loop")
 
         sandbox = LocalSandbox(
             "test",
@@ -364,16 +365,73 @@ class TestSymlinkEscapes:
             ],
         )
 
+        for loop_name in ("loop_a", "self_loop"):
+            virtual_path = f"/mnt/data/{loop_name}"
+            for operation in (
+                lambda p=virtual_path: sandbox.list_dir(p),
+                lambda p=virtual_path: sandbox.glob(p, "*"),
+                lambda p=virtual_path: sandbox.grep(p, "hello"),
+            ):
+                with pytest.raises(OSError) as exc_info:
+                    operation()
+                assert exc_info.value.errno == errno.ELOOP
+                assert exc_info.value.filename == virtual_path
+                assert str(mount_dir) not in str(exc_info.value)
+
+    def test_missing_root_preserves_file_not_found_with_virtual_path(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
         for operation in (
-            lambda: sandbox.list_dir("/mnt/data/loop_a"),
-            lambda: sandbox.glob("/mnt/data/loop_a", "*"),
-            lambda: sandbox.grep("/mnt/data/loop_a", "hello"),
+            lambda: sandbox.list_dir("/mnt/data/missing"),
+            lambda: sandbox.glob("/mnt/data/missing", "*"),
+            lambda: sandbox.grep("/mnt/data/missing", "hello"),
         ):
-            with pytest.raises(OSError) as exc_info:
+            with pytest.raises(FileNotFoundError) as exc_info:
                 operation()
-            assert exc_info.value.errno == errno.ELOOP
-            assert exc_info.value.filename == "/mnt/data/loop_a"
+            assert exc_info.value.errno == errno.ENOENT
+            assert exc_info.value.filename == "/mnt/data/missing"
             assert str(mount_dir) not in str(exc_info.value)
+
+    def test_list_dir_propagates_unrelated_entry_io_errors_with_virtual_path(self, tmp_path, monkeypatch):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        ok_file = mount_dir / "ok.txt"
+        failing_file = mount_dir / "failing.txt"
+        ok_file.write_text("ok", encoding="utf-8")
+        failing_file.write_text("boom", encoding="utf-8")
+
+        real_resolve = Path.resolve
+        injected_count = 0
+
+        def fake_resolve(self, strict=False):
+            nonlocal injected_count
+            if self.name == failing_file.name:
+                injected_count += 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(self))
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        with pytest.raises(OSError) as exc_info:
+            sandbox.list_dir("/mnt/data", max_depth=2)
+        assert injected_count == 1
+        assert exc_info.value.errno == errno.EIO
+        assert exc_info.value.filename == "/mnt/data/failing.txt"
+        assert str(mount_dir) not in str(exc_info.value)
 
     def test_list_dir_raises_when_path_is_missing(self, tmp_path):
         mount_dir = tmp_path / "mount"
