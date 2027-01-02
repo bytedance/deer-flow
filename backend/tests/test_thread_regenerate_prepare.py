@@ -2684,9 +2684,18 @@ def test_prepare_edit_regenerate_payload_allows_unchanged_text():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["edit-regenerate", "regenerate"])
+@pytest.mark.parametrize(
+    ("kind", "human_id"),
+    [
+        ("edit-regenerate", "human-1"),
+        ("regenerate", "human-1"),
+        # Legacy ids that still end with the reserved suffix after one strip.
+        ("regenerate", "human-1__user__user"),
+        ("regenerate", "__user"),
+    ],
+)
 @pytest.mark.parametrize("race", [None, "advance", "retry", "peer"])
-async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind, race):
+async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind, human_id, race):
     from langgraph.store.memory import InMemoryStore
 
     from app.gateway import services
@@ -2747,7 +2756,7 @@ async def test_replay_submits_and_persists_message_without_old_conversation_refe
         KNOWLEDGE_SCOPE_KEY: {"version": 1, "mode": "disabled"},
     }
     original = HumanMessage(
-        id="human-1",
+        id=human_id,
         content="question",
         additional_kwargs={
             **context,
@@ -2771,6 +2780,7 @@ async def test_replay_submits_and_persists_message_without_old_conversation_refe
         assert prepared.status_code == 200, prepared.text
         prepared_run = prepared.json()
         assert prepared_run["target_run_id"] == failed.run_id
+        assert not prepared_run["input"]["messages"][0]["id"].endswith("__user")
         if race == "advance":
             # Simulate a peer finishing between validation and the durable slot.
             original_admit = manager.create_or_reject
