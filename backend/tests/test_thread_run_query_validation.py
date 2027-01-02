@@ -136,3 +136,31 @@ def test_runs_page_rejects_invalid_created_at_cursor():
         )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"],
+)
+def test_runs_page_rejects_cursor_that_overflows_utc_conversion(cursor: str):
+    app = _make_app()
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/threads/thread-1/runs/page",
+            params={"before_created_at": cursor, "before_run_id": "run-1"},
+        )
+
+    assert response.status_code == 422
+    app.state.run_manager.list_by_thread.assert_not_awaited()
+
+
+def test_runs_page_accepts_cursor_at_the_edge_of_the_datetime_range():
+    app = _make_app()
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/threads/thread-1/runs/page",
+            params={"before_created_at": "9999-12-31T23:59:59+00:00", "before_run_id": "run-1"},
+        )
+
+    assert response.status_code == 200
+    app.state.run_manager.list_by_thread.assert_awaited_once()
